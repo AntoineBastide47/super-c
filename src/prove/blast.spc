@@ -79,7 +79,6 @@ struct GateSlot {
 }
 
 struct GateTable {
-    ptr: *mut GateSlot,
     cap: usize,
     len: usize,
     now: u32,
@@ -89,7 +88,7 @@ struct GateTable {
 
 extend GateTable {
     fn new() GateTable {
-        return GateTable { ptr: null, cap: 0, len: 0, now: 1, shift: 64, buf: Vector::<GateSlot>::new() };
+        return GateTable { cap: 0, len: 0, now: 1, shift: 64, buf: Vector::<GateSlot>::new() };
     }
 
     const fn clear(self: &mut Self) {
@@ -99,9 +98,9 @@ extend GateTable {
         }
         self.now = self.now.wrapping_add(1);
         if unlikely(self.now == 0) {
-            let sp = self.ptr;
+            let sp = self.buf.as_mut_slice();
             for i in 0..self.cap {
-                unsafe sp[i].stamp = 0;
+                sp[i].stamp = 0;
             }
             self.now = 1;
         }
@@ -115,7 +114,6 @@ extend GateTable {
             let cap_bytes = self.buf.capacity() * sizeof(GateSlot);
             if cap_bytes > VA_CAP {
                 self.buf = Vector::<GateSlot>::new();
-                self.ptr = null;
                 self.cap = 0;
                 self.now = 1;
                 self.shift = 64;
@@ -152,15 +150,15 @@ extend GateTable {
         let mask = cap - 1;
         let key = *k;
         let now = self.now;
-        let sp = self.ptr;
+        let sp = self.buf.as_slice();
         let mut i = GateTable::slot_of(key, self.shift);
         for _ in 0..cap {
-            let s = unsafe sp[i];
+            let s = sp[i];
             if s.stamp != now {
                 return None;
             }
             if s.key == key {
-                return Some(unsafe &sp[i].val);
+                return Some(&self.buf.at(i).val);
             }
             i = i + 1 & mask;
         }
@@ -188,25 +186,24 @@ extend GateTable {
         let mask = new_cap - 1;
         let mut nbuf = Vector::<GateSlot>::with_capacity(new_cap);
         nbuf.resize_default(new_cap);
-        let nsp = nbuf.as_mut_ptr();
-        let osp = self.ptr;
+        let nsp = nbuf.as_mut_slice();
+        let osp = self.buf.as_slice();
         let now = self.now;
         for j in 0..old_cap {
-            let s = unsafe osp[j];
+            let s = osp[j];
             if s.stamp != now {
                 continue;
             }
             let mut i = GateTable::slot_of(s.key, new_shift);
             for _ in 0..new_cap {
-                if unsafe nsp[i].stamp == 0 {
-                    unsafe nsp[i] = GateSlot { key: s.key, val: s.val, stamp: 1 };
+                if nsp[i].stamp == 0 {
+                    nsp[i] = GateSlot { key: s.key, val: s.val, stamp: 1 };
                     break;
                 }
                 i = i + 1 & mask;
             }
         }
         self.buf = nbuf;
-        self.ptr = self.buf.as_mut_ptr();
         self.cap = new_cap;
         self.shift = new_shift;
         self.now = 1;
@@ -222,10 +219,10 @@ extend GateTable {
         let cap = self.cap;
         let mask = cap.wrapping_sub(1);
         let now = self.now;
-        let sp = self.ptr;
+        let sp = self.buf.as_slice();
         let mut i = GateTable::slot_of(key, self.shift);
         for _ in 0..cap {
-            let s = unsafe sp[i];
+            let s = sp[i];
             if s.stamp != now {
                 return (false, i as u32);
             }
@@ -239,7 +236,7 @@ extend GateTable {
 
     @always_inline
     const fn put_at(self: &mut Self, slot: u32, key: u64, val: u32) {
-        unsafe self.ptr[slot as usize] = GateSlot { key: key, val: val, stamp: self.now };
+        self.buf[slot as usize] = GateSlot { key: key, val: val, stamp: self.now };
         self.len = self.len.wrapping_add(1);
     }
 
@@ -251,17 +248,17 @@ extend GateTable {
         let cap = self.cap;
         let mask = cap.wrapping_sub(1);
         let now = self.now;
-        let sp = self.ptr;
+        let sp = self.buf.as_mut_slice();
         let mut i = GateTable::slot_of(k, self.shift);
         for _ in 0..cap {
-            let s = unsafe sp[i];
+            let s = sp[i];
             if s.stamp != now {
-                unsafe sp[i] = GateSlot { key: k, val: v, stamp: now };
+                sp[i] = GateSlot { key: k, val: v, stamp: now };
                 self.len = self.len.wrapping_add(1);
                 return;
             }
             if s.key == k {
-                unsafe sp[i].val = v;
+                sp[i].val = v;
                 return;
             }
             i = i.wrapping_add(1) & mask;
@@ -279,12 +276,20 @@ pub(package) struct Cnf {
     pub(package) pool_words: usize,
     lits_cap: usize,
     ends_cap: usize,
-    pub(package) p_lits: *mut u32,
-    pub(package) p_ends: *mut u32,
     pub(package) units: Vector<u64>,
 }
 
 extend Cnf {
+    @always_inline
+    pub(package) const fn lits_slice(self: &Self) []u32 {
+        return self.lits.as_slice();
+    }
+
+    @always_inline
+    pub(package) const fn ends_slice(self: &Self) []u32 {
+        return self.ends.as_slice();
+    }
+
     pub(package) fn new() Cnf {
         let mut c = Cnf {
             nv: 0,
@@ -295,8 +300,6 @@ extend Cnf {
             pool_words: 0,
             lits_cap: 0,
             ends_cap: 0,
-            p_lits: null,
-            p_ends: null,
             units: Vector::<u64>::new(),
         };
         c.clear();
@@ -332,7 +335,6 @@ extend Cnf {
         }
         vec_grow_zero_u32(&mut self.lits, nc);
         self.lits_cap = nc;
-        self.p_lits = self.lits.as_mut_ptr();
     }
 
     @noinline
@@ -364,7 +366,6 @@ extend Cnf {
         }
         vec_grow_zero_u32(&mut self.ends, nc);
         self.ends_cap = nc;
-        self.p_ends = self.ends.as_mut_ptr();
     }
 
     // No clause but the unit of the true variable.
@@ -380,9 +381,9 @@ extend Cnf {
         if self.ends_cap == 0 {
             self.grow_ends(1);
         }
-        unsafe self.p_lits[0] = L_TRUE;
+        self.lits[0] = L_TRUE;
         self.lits_len = 1;
-        unsafe self.p_ends[0] = 1;
+        self.ends[0] = 1;
         self.ends_len = 1;
     }
 
@@ -394,11 +395,9 @@ extend Cnf {
         vec_decommit_keep(&mut self.lits, keep_bytes, va_lits);
         self.lits_cap = 0;
         self.lits_len = 0;
-        self.p_lits = null;
         vec_decommit_keep(&mut self.ends, keep_bytes, va_ends);
         self.ends_cap = 0;
         self.ends_len = 0;
-        self.p_ends = null;
         vec_decommit_keep(&mut self.units, keep_bytes, va_units);
     }
 
@@ -408,7 +407,7 @@ extend Cnf {
         if unlikely(n == self.lits_cap) {
             self.grow_lits(1);
         }
-        unsafe self.p_lits[n] = l;
+        self.lits[n] = l;
         self.lits_len = n + 1;
     }
 
@@ -421,15 +420,15 @@ extend Cnf {
         let prev = if en == 0 {
             0u32
         } else {
-            unsafe self.p_ends[en - 1]
+            self.ends[en - 1]
         };
         let clen = self.lits_len - prev as usize;
         if clen == 1 {
-            self.units.push(en as u64 << 32 | (unsafe self.p_lits[prev as usize]) as u64);
+            self.units.push(en as u64 << 32 | self.lits[prev as usize] as u64);
         } else if clen >= 3 {
             self.pool_words += clen + 3;
         }
-        unsafe self.p_ends[en] = self.lits_len as u32;
+        self.ends[en] = self.lits_len as u32;
         self.ends_len = en + 1;
     }
 
@@ -439,7 +438,7 @@ extend Cnf {
         if unlikely(n == self.lits_cap) {
             self.grow_lits(1);
         }
-        unsafe self.p_lits[n] = l;
+        self.lits[n] = l;
         let n1 = n + 1;
         self.lits_len = n1;
         let en = self.ends_len;
@@ -447,7 +446,7 @@ extend Cnf {
             self.grow_ends(1);
         }
         self.units.push(en as u64 << 32 | l as u64);
-        unsafe self.p_ends[en] = n1 as u32;
+        self.ends[en] = n1 as u32;
         self.ends_len = en + 1;
     }
 
@@ -457,16 +456,16 @@ extend Cnf {
         if unlikely(n + 2 > self.lits_cap) {
             self.grow_lits(2);
         }
-        let lp = self.p_lits;
-        unsafe lp[n] = a;
-        unsafe lp[n + 1] = b;
+        let lp = self.lits.as_mut_slice();
+        lp[n] = a;
+        lp[n + 1] = b;
         let n2 = n + 2;
         self.lits_len = n2;
         let en = self.ends_len;
         if unlikely(en == self.ends_cap) {
             self.grow_ends(1);
         }
-        unsafe self.p_ends[en] = n2 as u32;
+        self.ends[en] = n2 as u32;
         self.ends_len = en + 1;
     }
 
@@ -476,12 +475,12 @@ extend Cnf {
         if unlikely(n + 3 > self.lits_cap) {
             self.grow_lits(3);
         }
-        let lp = self.p_lits;
-        unsafe lp[n] = a;
-        unsafe lp[n + 1] = b;
+        let lp = self.lits.as_mut_slice();
+        lp[n] = a;
+        lp[n + 1] = b;
         n += 2;
         if c != NONE {
-            unsafe lp[n] = c;
+            lp[n] = c;
             n += 1;
             self.pool_words += 6;
         }
@@ -490,7 +489,7 @@ extend Cnf {
         if unlikely(en == self.ends_cap) {
             self.grow_ends(1);
         }
-        unsafe self.p_ends[en] = n as u32;
+        self.ends[en] = n as u32;
         self.ends_len = en + 1;
     }
 
@@ -500,10 +499,10 @@ extend Cnf {
         if unlikely(n + k > self.lits_cap) {
             self.grow_lits(k);
         }
-        let sp = src.as_ptr();
-        let lp = self.p_lits;
+        let sp = src.as_slice();
+        let lp = self.lits.as_mut_slice();
         for j in 0..k {
-            unsafe lp[n + j] = unsafe sp[j];
+            lp[n + j] = sp[j];
         }
         self.lits_len = n + k;
         self.end();
@@ -519,19 +518,19 @@ extend Cnf {
         if unlikely(en + 3 > self.ends_cap) {
             self.grow_ends(3);
         }
-        let lp = self.p_lits;
-        let ep = self.p_ends;
+        let lp = self.lits.as_mut_slice();
+        let ep = self.ends.as_mut_slice();
         let vn = v ^ 1;
-        unsafe lp[n] = vn;
-        unsafe lp[n + 1] = a;
-        unsafe lp[n + 2] = vn;
-        unsafe lp[n + 3] = b;
-        unsafe lp[n + 4] = v;
-        unsafe lp[n + 5] = a ^ 1;
-        unsafe lp[n + 6] = b ^ 1;
-        unsafe ep[en] = (n + 2) as u32;
-        unsafe ep[en + 1] = (n + 4) as u32;
-        unsafe ep[en + 2] = (n + 7) as u32;
+        lp[n] = vn;
+        lp[n + 1] = a;
+        lp[n + 2] = vn;
+        lp[n + 3] = b;
+        lp[n + 4] = v;
+        lp[n + 5] = a ^ 1;
+        lp[n + 6] = b ^ 1;
+        ep[en] = (n + 2) as u32;
+        ep[en + 1] = (n + 4) as u32;
+        ep[en + 2] = (n + 7) as u32;
         self.lits_len = n + 7;
         self.ends_len = en + 3;
         self.pool_words += 6;
@@ -547,27 +546,27 @@ extend Cnf {
         if unlikely(en + 4 > self.ends_cap) {
             self.grow_ends(4);
         }
-        let lp = self.p_lits;
-        let ep = self.p_ends;
+        let lp = self.lits.as_mut_slice();
+        let ep = self.ends.as_mut_slice();
         let vn = v ^ 1;
         let an = a ^ 1;
         let bn = b ^ 1;
-        unsafe lp[n] = vn;
-        unsafe lp[n + 1] = a;
-        unsafe lp[n + 2] = b;
-        unsafe lp[n + 3] = vn;
-        unsafe lp[n + 4] = an;
-        unsafe lp[n + 5] = bn;
-        unsafe lp[n + 6] = v;
-        unsafe lp[n + 7] = an;
-        unsafe lp[n + 8] = b;
-        unsafe lp[n + 9] = v;
-        unsafe lp[n + 10] = a;
-        unsafe lp[n + 11] = bn;
-        unsafe ep[en] = (n + 3) as u32;
-        unsafe ep[en + 1] = (n + 6) as u32;
-        unsafe ep[en + 2] = (n + 9) as u32;
-        unsafe ep[en + 3] = (n + 12) as u32;
+        lp[n] = vn;
+        lp[n + 1] = a;
+        lp[n + 2] = b;
+        lp[n + 3] = vn;
+        lp[n + 4] = an;
+        lp[n + 5] = bn;
+        lp[n + 6] = v;
+        lp[n + 7] = an;
+        lp[n + 8] = b;
+        lp[n + 9] = v;
+        lp[n + 10] = a;
+        lp[n + 11] = bn;
+        ep[en] = (n + 3) as u32;
+        ep[en + 1] = (n + 6) as u32;
+        ep[en + 2] = (n + 9) as u32;
+        ep[en + 3] = (n + 12) as u32;
         self.lits_len = n + 12;
         self.ends_len = en + 4;
         self.pool_words += 24;
@@ -583,36 +582,36 @@ extend Cnf {
         if unlikely(en + 6 > self.ends_cap) {
             self.grow_ends(6);
         }
-        let lp = self.p_lits;
-        let ep = self.p_ends;
+        let lp = self.lits.as_mut_slice();
+        let ep = self.ends.as_mut_slice();
         let sn = s ^ 1;
         let tn = t ^ 1;
         let en1 = e ^ 1;
         let vn = v ^ 1;
-        unsafe lp[n] = sn;
-        unsafe lp[n + 1] = tn;
-        unsafe lp[n + 2] = v;
-        unsafe lp[n + 3] = sn;
-        unsafe lp[n + 4] = t;
-        unsafe lp[n + 5] = vn;
-        unsafe lp[n + 6] = s;
-        unsafe lp[n + 7] = en1;
-        unsafe lp[n + 8] = v;
-        unsafe lp[n + 9] = s;
-        unsafe lp[n + 10] = e;
-        unsafe lp[n + 11] = vn;
-        unsafe lp[n + 12] = tn;
-        unsafe lp[n + 13] = en1;
-        unsafe lp[n + 14] = v;
-        unsafe lp[n + 15] = t;
-        unsafe lp[n + 16] = e;
-        unsafe lp[n + 17] = vn;
-        unsafe ep[en] = (n + 3) as u32;
-        unsafe ep[en + 1] = (n + 6) as u32;
-        unsafe ep[en + 2] = (n + 9) as u32;
-        unsafe ep[en + 3] = (n + 12) as u32;
-        unsafe ep[en + 4] = (n + 15) as u32;
-        unsafe ep[en + 5] = (n + 18) as u32;
+        lp[n] = sn;
+        lp[n + 1] = tn;
+        lp[n + 2] = v;
+        lp[n + 3] = sn;
+        lp[n + 4] = t;
+        lp[n + 5] = vn;
+        lp[n + 6] = s;
+        lp[n + 7] = en1;
+        lp[n + 8] = v;
+        lp[n + 9] = s;
+        lp[n + 10] = e;
+        lp[n + 11] = vn;
+        lp[n + 12] = tn;
+        lp[n + 13] = en1;
+        lp[n + 14] = v;
+        lp[n + 15] = t;
+        lp[n + 16] = e;
+        lp[n + 17] = vn;
+        ep[en] = (n + 3) as u32;
+        ep[en + 1] = (n + 6) as u32;
+        ep[en + 2] = (n + 9) as u32;
+        ep[en + 3] = (n + 12) as u32;
+        ep[en + 4] = (n + 15) as u32;
+        ep[en + 5] = (n + 18) as u32;
         self.lits_len = n + 18;
         self.ends_len = en + 6;
         self.pool_words += 36;
@@ -628,36 +627,36 @@ extend Cnf {
         if unlikely(en + 6 > self.ends_cap) {
             self.grow_ends(6);
         }
-        let lp = self.p_lits;
-        let ep = self.p_ends;
+        let lp = self.lits.as_mut_slice();
+        let ep = self.ends.as_mut_slice();
         let an = a ^ 1;
         let bn = b ^ 1;
         let cn = c ^ 1;
         let vn = v ^ 1;
-        unsafe lp[n] = an;
-        unsafe lp[n + 1] = bn;
-        unsafe lp[n + 2] = v;
-        unsafe lp[n + 3] = an;
-        unsafe lp[n + 4] = cn;
-        unsafe lp[n + 5] = v;
-        unsafe lp[n + 6] = bn;
-        unsafe lp[n + 7] = cn;
-        unsafe lp[n + 8] = v;
-        unsafe lp[n + 9] = a;
-        unsafe lp[n + 10] = b;
-        unsafe lp[n + 11] = vn;
-        unsafe lp[n + 12] = a;
-        unsafe lp[n + 13] = c;
-        unsafe lp[n + 14] = vn;
-        unsafe lp[n + 15] = b;
-        unsafe lp[n + 16] = c;
-        unsafe lp[n + 17] = vn;
-        unsafe ep[en] = (n + 3) as u32;
-        unsafe ep[en + 1] = (n + 6) as u32;
-        unsafe ep[en + 2] = (n + 9) as u32;
-        unsafe ep[en + 3] = (n + 12) as u32;
-        unsafe ep[en + 4] = (n + 15) as u32;
-        unsafe ep[en + 5] = (n + 18) as u32;
+        lp[n] = an;
+        lp[n + 1] = bn;
+        lp[n + 2] = v;
+        lp[n + 3] = an;
+        lp[n + 4] = cn;
+        lp[n + 5] = v;
+        lp[n + 6] = bn;
+        lp[n + 7] = cn;
+        lp[n + 8] = v;
+        lp[n + 9] = a;
+        lp[n + 10] = b;
+        lp[n + 11] = vn;
+        lp[n + 12] = a;
+        lp[n + 13] = c;
+        lp[n + 14] = vn;
+        lp[n + 15] = b;
+        lp[n + 16] = c;
+        lp[n + 17] = vn;
+        ep[en] = (n + 3) as u32;
+        ep[en + 1] = (n + 6) as u32;
+        ep[en + 2] = (n + 9) as u32;
+        ep[en + 3] = (n + 12) as u32;
+        ep[en + 4] = (n + 15) as u32;
+        ep[en + 5] = (n + 18) as u32;
         self.lits_len = n + 18;
         self.ends_len = en + 6;
         self.pool_words += 36;
@@ -1961,8 +1960,8 @@ extend Blaster {
                 i += 4;
                 continue;
             }
-            let pi = unsafe pp[i];
-            let qi = unsafe qp[i];
+            let pi = p[i];
+            let qi = q[i];
             i += 1;
             if pi == qi {
                 continue;
@@ -2047,7 +2046,7 @@ extend Blaster {
                 i += 4;
                 continue;
             }
-            let d = self.xor2(unsafe pp[i], unsafe qp[i]);
+            let d = self.xor2(p[i], q[i]);
             i += 1;
             if !self.ok {
                 done = true;
@@ -2172,16 +2171,16 @@ extend Blaster {
         if model.len() < cnf.nv as usize || !model[0] {
             return false;
         }
-        let ep = cnf.p_ends;
-        let lp = cnf.p_lits;
-        let mp = model.as_ptr();
+        let ep = cnf.ends_slice();
+        let lp = cnf.lits_slice();
+        let mp = model.as_slice();
         let mut s: u32 = 0;
         for ci in 0..cnf.ends_len {
-            let e = unsafe ep[ci];
+            let e = ep[ci];
             let mut ok = false;
             for j in s as usize..e as usize {
-                let l = unsafe lp[j];
-                if unsafe mp[(l >> 1) as usize] == ((l & 1) == 0) {
+                let l = lp[j];
+                if mp[(l >> 1) as usize] == ((l & 1) == 0) {
                     ok = true;
                     break;
                 }
@@ -2206,12 +2205,12 @@ extend Blaster {
         let zeros = u64x2::splat(0u64);
         let two_batches = self.cnf.nv <= 8192;
         let dag_len = self.dag.len();
-        let dp = self.dag.as_ptr();
-        let ep = self.cnf.p_ends;
-        let lp = self.cnf.p_lits;
+        let dp = self.dag.as_slice();
+        let ep = self.cnf.ends_slice();
+        let lp = self.cnf.lits_slice();
         let ends_len = self.cnf.ends_len;
         let units_len = self.cnf.units.len();
-        let up = self.cnf.units.as_ptr();
+        let up = self.cnf.units.as_slice();
         let bseed0 = (nv as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
         let pol: [u64x2; 2] = [zeros, ones];
         if two_batches {
@@ -2222,26 +2221,26 @@ extend Blaster {
                 val.truncate_copy(need);
                 simd_fill_u64(val.as_mut_ptr() as *mut u64, need * 2, 0u64);
             }
-            let vp = val.as_mut_ptr();
-            unsafe vp[0] = ones;
-            unsafe vp[1] = ones;
+            let vp = val.as_mut_slice();
+            vp[0] = ones;
+            vp[1] = ones;
             for gi in 0..dag_len {
-                let oi = ((unsafe dp[gi]).out_op & 0x3FFFFFFFu32) as usize * 2;
-                unsafe vp[oi] = ones;
+                let oi = (dp[gi].out_op & 0x3FFFFFFFu32) as usize * 2;
+                vp[oi] = ones;
             }
             let bseed1 = 0xD1B54A32D192ED03u64 ^ bseed0;
             for v in 1..nv {
                 let vi = v * 2;
-                if (unsafe vp[vi])[0] != 0 {
+                if vp[vi][0] != 0 {
                     continue;
                 }
                 let vh = (v as u64).wrapping_mul(0xBF58476D1CE4E5B9u64);
                 let s0 = smix64(bseed0 ^ vh);
                 let s1 = smix64(s0);
-                unsafe vp[vi] = u64x2::from_array([s0 & ~1u64 | (v & 1) as u64, s1]);
+                vp[vi] = u64x2::from_array([s0 & ~1u64 | (v & 1) as u64, s1]);
                 let t0 = smix64(bseed1 ^ vh);
                 let t1 = smix64(t0);
-                unsafe vp[vi + 1] = u64x2::from_array([t0, t1]);
+                vp[vi + 1] = u64x2::from_array([t0, t1]);
             }
             for j in 0..self.leaves.len() {
                 let t = self.leaves[j];
@@ -2377,7 +2376,7 @@ extend Blaster {
                         0u64
                     };
                     let vi = v * 2;
-                    unsafe vp[vi] = u64x2::from_array([m16 | m4 | m8 | mhi, r1]);
+                    vp[vi] = u64x2::from_array([m16 | m4 | m8 | mhi, r1]);
                     let q0 = smix64(lseed1 ^ bh);
                     let q1 = smix64(q0 ^ 0xA0761D6478BD642Fu64);
                     let ml = if w == 32 && !sg {
@@ -2422,47 +2421,47 @@ extend Blaster {
                     } else {
                         0u64
                     };
-                    unsafe vp[vi + 1] = u64x2::from_array([ml | mh, q1]);
+                    vp[vi + 1] = u64x2::from_array([ml | mh, q1]);
                 }
             }
             for ui in 0..units_len {
-                let l = (unsafe up[ui]) as u32;
+                let l = up[ui] as u32;
                 let vi = (l & ~1u32) as usize;
                 if vi != 0 {
                     let uv = pick((l & 1) == 0, ones, zeros);
-                    unsafe vp[vi] = uv;
-                    unsafe vp[vi + 1] = uv;
+                    vp[vi] = uv;
+                    vp[vi + 1] = uv;
                 }
             }
             for gi in 0..dag_len {
-                let g = unsafe dp[gi];
+                let g = dp[gi];
                 let ai = (g.a & ~1u32) as usize;
                 let bi = (g.b & ~1u32) as usize;
                 let ma = pol[(g.a & 1) as usize];
                 let mb = pol[(g.b & 1) as usize];
-                let va0 = unsafe vp[ai] ^ ma;
-                let va1 = unsafe vp[ai + 1] ^ ma;
-                let vb0 = unsafe vp[bi] ^ mb;
-                let vb1 = unsafe vp[bi + 1] ^ mb;
+                let va0 = vp[ai] ^ ma;
+                let va1 = vp[ai + 1] ^ ma;
+                let vb0 = vp[bi] ^ mb;
+                let vb1 = vp[bi + 1] ^ mb;
                 let op = (g.out_op >> 30) as u8;
                 let oi = ((g.out_op & 0x3FFFFFFFu32) << 1) as usize;
                 if op == GATE_AND {
-                    unsafe vp[oi] = va0 & vb0;
-                    unsafe vp[oi + 1] = va1 & vb1;
+                    vp[oi] = va0 & vb0;
+                    vp[oi + 1] = va1 & vb1;
                 } else if op == GATE_XOR {
-                    unsafe vp[oi] = va0 ^ vb0;
-                    unsafe vp[oi + 1] = va1 ^ vb1;
+                    vp[oi] = va0 ^ vb0;
+                    vp[oi + 1] = va1 ^ vb1;
                 } else {
                     let ci_ix = (g.c & ~1u32) as usize;
                     let mc = pol[(g.c & 1) as usize];
-                    let vc0 = unsafe vp[ci_ix] ^ mc;
-                    let vc1 = unsafe vp[ci_ix + 1] ^ mc;
+                    let vc0 = vp[ci_ix] ^ mc;
+                    let vc1 = vp[ci_ix + 1] ^ mc;
                     if op == GATE_MUX {
-                        unsafe vp[oi] = vc0 ^ va0 & (vb0 ^ vc0);
-                        unsafe vp[oi + 1] = vc1 ^ va1 & (vb1 ^ vc1);
+                        vp[oi] = vc0 ^ va0 & (vb0 ^ vc0);
+                        vp[oi + 1] = vc1 ^ va1 & (vb1 ^ vc1);
                     } else {
-                        unsafe vp[oi] = va0 & vb0 | vc0 & (va0 | vb0);
-                        unsafe vp[oi + 1] = va1 & vb1 | vc1 & (va1 | vb1);
+                        vp[oi] = va0 & vb0 | vc0 & (va0 | vb0);
+                        vp[oi + 1] = va1 & vb1 | vc1 & (va1 | vb1);
                     }
                 }
             }
@@ -2474,40 +2473,40 @@ extend Blaster {
                 let s = if ci == 0 {
                     0u32
                 } else {
-                    unsafe ep[ci - 1]
+                    ep[ci - 1]
                 };
-                let e = unsafe ep[ci];
+                let e = ep[ci];
                 let clen = e - s;
                 if clen == 3 {
-                    let l0 = unsafe lp[s as usize];
-                    let l1 = unsafe lp[(s + 1) as usize];
-                    let l2 = unsafe lp[(s + 2) as usize];
+                    let l0 = lp[s as usize];
+                    let l1 = lp[(s + 1) as usize];
+                    let l2 = lp[(s + 2) as usize];
                     let i0 = (l0 & ~1u32) as usize;
                     let i1 = (l1 & ~1u32) as usize;
                     let i2 = (l2 & ~1u32) as usize;
                     let m0 = pol[(l0 & 1) as usize];
                     let m1 = pol[(l1 & 1) as usize];
                     let m2 = pol[(l2 & 1) as usize];
-                    alive0 = alive0 & (unsafe vp[i0] ^ m0 | unsafe vp[i1] ^ m1 | unsafe vp[i2] ^ m2);
-                    alive1 = alive1 & (unsafe vp[i0 + 1] ^ m0 | unsafe vp[i1 + 1] ^ m1 | unsafe vp[i2 + 1] ^ m2);
+                    alive0 = alive0 & (vp[i0] ^ m0 | vp[i1] ^ m1 | vp[i2] ^ m2);
+                    alive1 = alive1 & (vp[i0 + 1] ^ m0 | vp[i1 + 1] ^ m1 | vp[i2 + 1] ^ m2);
                 } else if clen == 2 {
-                    let l0 = unsafe lp[s as usize];
-                    let l1 = unsafe lp[(s + 1) as usize];
+                    let l0 = lp[s as usize];
+                    let l1 = lp[(s + 1) as usize];
                     let i0 = (l0 & ~1u32) as usize;
                     let i1 = (l1 & ~1u32) as usize;
                     let m0 = pol[(l0 & 1) as usize];
                     let m1 = pol[(l1 & 1) as usize];
-                    alive0 = alive0 & (unsafe vp[i0] ^ m0 | unsafe vp[i1] ^ m1);
-                    alive1 = alive1 & (unsafe vp[i0 + 1] ^ m0 | unsafe vp[i1 + 1] ^ m1);
+                    alive0 = alive0 & (vp[i0] ^ m0 | vp[i1] ^ m1);
+                    alive1 = alive1 & (vp[i0 + 1] ^ m0 | vp[i1 + 1] ^ m1);
                 } else {
                     let mut sat0 = zeros;
                     let mut sat1 = zeros;
                     for j in s..e {
-                        let l = unsafe lp[j as usize];
+                        let l = lp[j as usize];
                         let li = (l & ~1u32) as usize;
                         let ml = pol[(l & 1) as usize];
-                        sat0 = sat0 | unsafe vp[li] ^ ml;
-                        sat1 = sat1 | unsafe vp[li + 1] ^ ml;
+                        sat0 = sat0 | vp[li] ^ ml;
+                        sat1 = sat1 | vp[li + 1] ^ ml;
                     }
                     alive0 = alive0 & sat0;
                     alive1 = alive1 & sat1;
@@ -2522,7 +2521,7 @@ extend Blaster {
                 model.clear_copy();
                 model.reserve(nv);
                 for v in 0..nv {
-                    model.push(((unsafe vp[v * 2])[word] >> bit & 1) != 0);
+                    model.push((vp[v * 2][word] >> bit & 1) != 0);
                 }
                 if Blaster::verify_model(&self.cnf, model) {
                     return true;
@@ -2534,7 +2533,7 @@ extend Blaster {
                 model.clear_copy();
                 model.reserve(nv);
                 for v in 0..nv {
-                    model.push(((unsafe vp[v * 2 + 1])[word] >> bit & 1) != 0);
+                    model.push((vp[v * 2 + 1][word] >> bit & 1) != 0);
                 }
                 if Blaster::verify_model(&self.cnf, model) {
                     return true;
@@ -2548,18 +2547,18 @@ extend Blaster {
             val.truncate_copy(nv);
             simd_fill_u64(val.as_mut_ptr() as *mut u64, nv * 2, 0u64);
         }
-        let vp = val.as_mut_ptr();
-        unsafe vp[0] = ones;
+        let vp = val.as_mut_slice();
+        vp[0] = ones;
         for gi in 0..dag_len {
-            unsafe vp[((unsafe dp[gi]).out_op & 0x3FFFFFFFu32) as usize] = ones;
+            vp[(dp[gi].out_op & 0x3FFFFFFFu32) as usize] = ones;
         }
         for v in 1..nv {
-            if (unsafe vp[v])[0] != 0 {
+            if vp[v][0] != 0 {
                 continue;
             }
             let s0 = smix64(bseed0 ^ (v as u64).wrapping_mul(0xBF58476D1CE4E5B9u64));
             let s1 = smix64(s0);
-            unsafe vp[v] = u64x2::from_array([s0 & ~1u64 | (v & 1) as u64, s1]);
+            vp[v] = u64x2::from_array([s0 & ~1u64 | (v & 1) as u64, s1]);
         }
         for j in 0..self.leaves.len() {
             let t = self.leaves[j];
@@ -2689,34 +2688,34 @@ extend Blaster {
                 } else {
                     0u64
                 };
-                unsafe vp[v] = u64x2::from_array([m16 | m4 | m8 | mhi, r1]);
+                vp[v] = u64x2::from_array([m16 | m4 | m8 | mhi, r1]);
             }
         }
         for ui in 0..units_len {
-            let l = (unsafe up[ui]) as u32;
+            let l = up[ui] as u32;
             let v = (l >> 1) as usize;
             if v != 0 {
-                unsafe vp[v] = pick((l & 1) == 0, ones, zeros);
+                vp[v] = pick((l & 1) == 0, ones, zeros);
             }
         }
         for gi in 0..dag_len {
-            let g = unsafe dp[gi];
-            let va = unsafe vp[(g.a >> 1) as usize] ^ pol[(g.a & 1) as usize];
-            let vb = unsafe vp[(g.b >> 1) as usize] ^ pol[(g.b & 1) as usize];
+            let g = dp[gi];
+            let va = vp[(g.a >> 1) as usize] ^ pol[(g.a & 1) as usize];
+            let vb = vp[(g.b >> 1) as usize] ^ pol[(g.b & 1) as usize];
             let op = (g.out_op >> 30) as u8;
             let out = if op == GATE_AND {
                 va & vb
             } else if op == GATE_XOR {
                 va ^ vb
             } else {
-                let vc = unsafe vp[(g.c >> 1) as usize] ^ pol[(g.c & 1) as usize];
+                let vc = vp[(g.c >> 1) as usize] ^ pol[(g.c & 1) as usize];
                 if op == GATE_MUX {
                     vc ^ va & (vb ^ vc)
                 } else {
                     va & vb | vc & (va | vb)
                 }
             };
-            unsafe vp[(g.out_op & 0x3FFFFFFFu32) as usize] = out;
+            vp[(g.out_op & 0x3FFFFFFFu32) as usize] = out;
         }
         let mut alive = ones;
         let mut ci = ends_len;
@@ -2725,24 +2724,24 @@ extend Blaster {
             let s = if ci == 0 {
                 0u32
             } else {
-                unsafe ep[ci - 1]
+                ep[ci - 1]
             };
-            let e = unsafe ep[ci];
+            let e = ep[ci];
             let clen = e - s;
             if clen == 3 {
-                let l0 = unsafe lp[s as usize];
-                let l1 = unsafe lp[(s + 1) as usize];
-                let l2 = unsafe lp[(s + 2) as usize];
-                alive = alive & (unsafe vp[(l0 >> 1) as usize] ^ pol[(l0 & 1) as usize] | unsafe vp[(l1 >> 1) as usize] ^ pol[(l1 & 1) as usize] | unsafe vp[(l2 >> 1) as usize] ^ pol[(l2 & 1) as usize]);
+                let l0 = lp[s as usize];
+                let l1 = lp[(s + 1) as usize];
+                let l2 = lp[(s + 2) as usize];
+                alive = alive & (vp[(l0 >> 1) as usize] ^ pol[(l0 & 1) as usize] | vp[(l1 >> 1) as usize] ^ pol[(l1 & 1) as usize] | vp[(l2 >> 1) as usize] ^ pol[(l2 & 1) as usize]);
             } else if clen == 2 {
-                let l0 = unsafe lp[s as usize];
-                let l1 = unsafe lp[(s + 1) as usize];
-                alive = alive & (unsafe vp[(l0 >> 1) as usize] ^ pol[(l0 & 1) as usize] | unsafe vp[(l1 >> 1) as usize] ^ pol[(l1 & 1) as usize]);
+                let l0 = lp[s as usize];
+                let l1 = lp[(s + 1) as usize];
+                alive = alive & (vp[(l0 >> 1) as usize] ^ pol[(l0 & 1) as usize] | vp[(l1 >> 1) as usize] ^ pol[(l1 & 1) as usize]);
             } else {
                 let mut sat = zeros;
                 for j in s..e {
-                    let l = unsafe lp[j as usize];
-                    let v = unsafe vp[(l >> 1) as usize] ^ pol[(l & 1) as usize];
+                    let l = lp[j as usize];
+                    let v = vp[(l >> 1) as usize] ^ pol[(l & 1) as usize];
                     sat = sat | v;
                 }
                 alive = alive & sat;
@@ -2757,7 +2756,7 @@ extend Blaster {
             model.clear_copy();
             model.reserve(nv);
             for v in 0..nv {
-                model.push(((unsafe vp[v])[word] >> bit & 1) != 0);
+                model.push((vp[v][word] >> bit & 1) != 0);
             }
             if Blaster::verify_model(&self.cnf, model) {
                 return true;
@@ -3195,7 +3194,7 @@ extend Blaster {
         let copy_n = ku.min(kku);
         simd_copy_u32(op, unsafe (vp + s), copy_n);
         if ku > copy_n {
-            let sign = unsafe vp[s + kku - 1];
+            let sign = self.vecs[s + kku - 1];
             simd_fill_u32(unsafe (op + copy_n), ku - copy_n, sign);
         }
     }
@@ -3638,7 +3637,7 @@ extend Blaster {
                     i += 4;
                 }
                 while i < kku {
-                    unsafe qp[i] = unsafe qp[i] ^ 1;
+                    q[i] = q[i] ^ 1;
                     i += 1;
                 }
                 self.add(&p, &q, L_TRUE, &mut r);
@@ -3732,7 +3731,7 @@ extend Blaster {
                         for lane in 0usize..4 {
                             let a = vp[lane];
                             let b = vq[lane];
-                            unsafe rp[i + lane] = if x.op == T_BAND {
+                            r[i + lane] = if x.op == T_BAND {
                                 self.and2(a, b)
                             } else if x.op == T_BOR {
                                 self.and2(a ^ 1, b ^ 1) ^ 1
@@ -3744,9 +3743,9 @@ extend Blaster {
                     i += 4;
                 }
                 while i < wu {
-                    let a = unsafe pp[i];
-                    let b = unsafe qp[i];
-                    unsafe rp[i] = if x.op == T_BAND {
+                    let a = p[i];
+                    let b = q[i];
+                    r[i] = if x.op == T_BAND {
                         self.and2(a, b)
                     } else if x.op == T_BOR {
                         self.and2(a ^ 1, b ^ 1) ^ 1
@@ -3765,10 +3764,9 @@ extend Blaster {
                 w
             } as usize;
             vec_prep_u32(&mut r, n);
-            let rp = r.as_mut_ptr();
-            unsafe rp[0] = *self.fm.get(&x.a).unwrap();
+            r[0] = *self.fm.get(&x.a).unwrap();
             if n > 1 {
-                simd_fill_u32(unsafe (rp + 1), n - 1, L_FALSE);
+                simd_fill_u32(unsafe (r.as_mut_ptr() + 1), n - 1, L_FALSE);
             }
             if !exact_w(x.w) {
                 sign_of(&mut r, x.sg);
@@ -3803,7 +3801,7 @@ extend Blaster {
                         i += 4;
                     }
                     while i < wu {
-                        unsafe rp[i] = unsafe pp[i] ^ 1;
+                        r[i] = p[i] ^ 1;
                         i += 1;
                     }
                 } else {
@@ -3996,7 +3994,7 @@ extend Blaster {
     const fn and_of(self: &Self, lit: u32) u64 {
         let vi = (lit >> 1) as usize;
         if vi < self.var_and.len() {
-            return unsafe self.var_and.as_ptr()[vi];
+            return self.var_and[vi];
         }
         return 0;
     }
@@ -4014,7 +4012,7 @@ extend Blaster {
         if unlikely(self.var_and.len() <= vi) {
             self.grow_var_and(vi);
         }
-        unsafe self.var_and.as_mut_ptr()[vi] = a as u64 << 32 | b as u64;
+        self.var_and[vi] = a as u64 << 32 | b as u64;
     }
 
     fn and2(self: &mut Self, a: u32, b: u32) u32 {
@@ -4550,8 +4548,8 @@ extend Blaster {
             i += 4;
         }
         while i < n {
-            let d = self.xor2(unsafe xp[i], unsafe yp[i]);
-            lt = self.mux(d, unsafe yp[i], lt);
+            let d = self.xor2(x[i], y[i]);
+            lt = self.mux(d, y[i], lt);
             i += 1;
         }
         return lt;
@@ -4582,12 +4580,12 @@ extend Blaster {
             i += 4;
         }
         while i < m {
-            let d = self.xor2(unsafe xp[i], unsafe yp[i]);
-            lt = self.mux(d, unsafe yp[i], lt);
+            let d = self.xor2(x[i], y[i]);
+            lt = self.mux(d, y[i], lt);
             i += 1;
         }
-        let d = self.xor2(unsafe xp[m] ^ 1, unsafe yp[m] ^ 1);
-        return self.mux(d, unsafe yp[m] ^ 1, lt);
+        let d = self.xor2(x[m] ^ 1, y[m] ^ 1);
+        return self.mux(d, y[m] ^ 1, lt);
     }
 
     fn eqv(self: &mut Self, x: &Vector<u32>, y: &Vector<u32>) u32 {
@@ -4613,7 +4611,7 @@ extend Blaster {
             i += 4;
         }
         while i < n {
-            let d = self.xor2(unsafe xp[i], unsafe yp[i]);
+            let d = self.xor2(x[i], y[i]);
             e = self.and2(e, d ^ 1);
             i += 1;
         }
@@ -4642,12 +4640,12 @@ extend Blaster {
                 i += 4;
             }
             while i < n {
-                unsafe yp[i] = unsafe xp[i] ^ 1;
+                y[i] = x[i] ^ 1;
                 i += 1;
             }
         } else {
             for i in 0..n {
-                unsafe yp[i] = self.xor2(unsafe xp[i], s);
+                y[i] = self.xor2(x[i], s);
             }
         }
         self.add(&y, &z, s, out);
@@ -4676,15 +4674,15 @@ extend Blaster {
             if simd::reduce_or((vt ^ ve).bitcast::<u64, 2>()) == 0 {
                 unsafe simd::store_unaligned::<u32, 4>(op + i, vt);
             } else {
-                unsafe op[i] = self.mux(s, vt[0], ve[0]);
-                unsafe op[i + 1] = self.mux(s, vt[1], ve[1]);
-                unsafe op[i + 2] = self.mux(s, vt[2], ve[2]);
-                unsafe op[i + 3] = self.mux(s, vt[3], ve[3]);
+                out[i] = self.mux(s, vt[0], ve[0]);
+                out[i + 1] = self.mux(s, vt[1], ve[1]);
+                out[i + 2] = self.mux(s, vt[2], ve[2]);
+                out[i + 3] = self.mux(s, vt[3], ve[3]);
             }
             i += 4;
         }
         while i < n {
-            unsafe op[i] = self.mux(s, unsafe tp[i], unsafe ep[i]);
+            out[i] = self.mux(s, t[i], e[i]);
             i += 1;
         }
     }
@@ -5032,7 +5030,7 @@ extend Blaster {
                     if keep > 0 {
                         simd_copy_u32(np, unsafe (cp + d), keep);
                     }
-                    let fv = pick(fill, unsafe cp[n - 1], L_FALSE);
+                    let fv = pick(fill, cur[n - 1], L_FALSE);
                     if n > keep {
                         simd_fill_u32(unsafe (np + keep), n - keep, fv);
                     }
@@ -5326,7 +5324,7 @@ extend Blaster {
         }
         let lim63 = nu.min(63);
         while i < lim63 {
-            unsafe op[i] = (v as u64 >> i as u64) as u32 & 1 ^ 1;
+            out[i] = (v as u64 >> i as u64) as u32 & 1 ^ 1;
             i += 1;
         }
         if i < nu {
@@ -5353,7 +5351,7 @@ extend Blaster {
             i += 4;
         }
         while i < to {
-            r = self.and2(r ^ 1, unsafe vp[i] ^ 1) ^ 1;
+            r = self.and2(r ^ 1, v[i] ^ 1) ^ 1;
             i += 1;
         }
         return r;
@@ -5378,7 +5376,7 @@ extend Blaster {
             i += 4;
         }
         while i < to {
-            r = self.and2(r, unsafe vp[i]);
+            r = self.and2(r, v[i]);
             i += 1;
         }
         return r;

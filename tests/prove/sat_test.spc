@@ -1536,12 +1536,14 @@ fn midpoint_sums_bound_every_rounding() {
 }
 
 const fn check_sat_model(cnf: &Cnf, sat: &Sat) bool {
+    let ends = cnf.ends_slice();
+    let lits = cnf.lits_slice();
     let mut s: usize = 0;
     for j in 0..cnf.ends_len {
-        let e = (unsafe cnf.p_ends[j]) as usize;
+        let e = ends[j] as usize;
         let mut ok = false;
         for i in s..e {
-            let l = unsafe cnf.p_lits[i];
+            let l = lits[i];
             let v = sat.holds(l >> 1);
             if (l & 1) == 0 && v || (l & 1) != 0 && !v {
                 ok = true;
@@ -2104,7 +2106,7 @@ fn sat_hybrid_lrat_and_online_replay() {
     let php8 = pigeons(8, 7);
     assert_eq(s.solve(&php8, 10000000), SAT_REFUTED);
     lr.begin(&php8);
-    assert(lr.replay_buf(s.proof.as_ptr(), s.proof.len()), "online replay_buf verifies PHP(8,7)");
+    assert(lr.replay_buf(&s.proof), "online replay_buf verifies PHP(8,7)");
     assert(lr.proved(), "online replay_buf derives empty clause");
 }
 

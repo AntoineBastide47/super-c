@@ -285,7 +285,7 @@ pub(package) fn module_bodies(p: &loader::Package, m: usize) usize {
     if !p.modules.at(m).has_ast {
         return 0;
     }
-    let a = unsafe &*p.module_ast_const(m as ModuleId);
+    let a = p.module_ast_const(m as ModuleId);
     let nb9 = a.nodes.len();
     let mut n: usize = 0;
     for i in 0..a.nnodes() {
@@ -425,8 +425,12 @@ pub(package) const fn ci_decl(v: u64) NodeId {
 }
 
 extend Lowerer {
+    pub(package) const fn p<'a>(self: &Self) &'a loader::Package {
+        return unsafe &*self.pkg;
+    }
+
     pub(package) fn new(pkg: *const loader::Package, module: ModuleId, owner: NodeId) Lowerer {
-        let a = unsafe (&*pkg).module_ast_const(module);
+        let a = unsafe (*pkg).module_ast_const(module);
         let sp = unsafe (&*pkg).modules.at(module as usize).source.as_str();
         return Lowerer {
             f: facts::TypedFacts::of(a),
@@ -478,7 +482,7 @@ extend Lowerer {
     /// instance graph lowers the whole package through one scratch Lowerer. Clears any staged
     /// instance `env` (scratch lowerings are always env-free).
     pub(package) fn retarget(self: &mut Self, module: ModuleId) {
-        let p = unsafe &*self.pkg;
+        let p = self.p();
         self.f = facts::TypedFacts::of(p.module_ast_const(module));
         self.module = module;
         let sp = p.modules.at(module as usize).source.as_str();
@@ -512,8 +516,8 @@ extend Lowerer {
         self.t.clear();
         self.body.clear(DefId { module: self.module, node: owner }, self.module);
         if owner != NODE_NONE {
-            let osp = unsafe (&*(&*self.pkg).module_ast_const(self.module)).at_const(owner).span;
-            self.body.inst_ticks = unsafe (&*self.pkg).co_inst_on(self.module, osp);
+            let osp = self.p().module_ast_const(self.module).at_const(owner).span;
+            self.body.inst_ticks = self.p().co_inst_on(self.module, osp);
         }
         self.err = "";
         self.err_node = NODE_NONE;
@@ -552,7 +556,7 @@ extend Lowerer {
         self.chk_lbase = 0;
         self.chk_lbases.truncate(0);
         self.chk_poison.truncate(0);
-        self.chk_narrow = loader::runtime_path(unsafe (&*self.pkg).modules.at(self.module as usize).path.as_str());
+        self.chk_narrow = loader::runtime_path(&self.p().modules.at(self.module as usize).path);
         self.chk_mask = 0;
         self.pending_lets.truncate(0);
         self.forget_known(0);
@@ -576,9 +580,9 @@ extend Lowerer {
         let mut expr = expr0;
         loop {
             let n = self.f.node(expr);
-            if n.kind == NodeKind::NODE_UNARY && (unsafe n.as_data.unary.op == tt::TokenType::Move || unsafe n.as_data.unary.op == tt::TokenType::Unsafe) {
+            if n.kind == NodeKind::NODE_UNARY && (n.as_unary().op == tt::TokenType::Move || n.as_unary().op == tt::TokenType::Unsafe) {
                 expr = n.as_data.unary.operand;
-            } else if n.kind == NodeKind::NODE_MEMBER && !unsafe n.as_data.member.path {
+            } else if n.kind == NodeKind::NODE_MEMBER && !n.as_member().path {
                 expr = n.as_data.member.object;
             } else if n.kind == NodeKind::NODE_INDEX {
                 expr = n.as_data.index.object;
@@ -855,7 +859,7 @@ extend Lowerer {
         }
         let stat = self.decl_kind(r) == NodeKind::NODE_CONST;
         for j in from..args.len {
-            let b = unsafe self.f.list(args)[j as usize];
+            let b = self.f.list(args)[j as usize];
             let w = if stat {
                 self.f.node(b).kind != NodeKind::NODE_LITERAL && self.f.node(b).kind != NodeKind::NODE_IDENTIFIER
             } else {
@@ -876,12 +880,12 @@ extend Lowerer {
         if self.decl_kind(target) != NodeKind::NODE_FUNCTION || !self.checked_here(target.module, target.node) {
             return false;
         }
-        let fa = unsafe &*(&*self.pkg).module_ast_const(target.module);
+        let fa = self.p().module_ast_const(target.module);
         let ps = fa.ext(target.node).function.params;
         if pi >= ps.len as usize {
             return false;
         }
-        let pk = fa.type_at(fa.type_of(unsafe fa.list(ps)[pi])).kind;
+        let pk = fa.type_at(fa.type_of(fa.list(ps)[pi])).kind;
         let ok = self.f.ty(ty).kind;
         return (pk == TypeKind::TYPE_REFERENCE || pk == TypeKind::TYPE_POINTER) && ok != TypeKind::TYPE_REFERENCE && ok != TypeKind::TYPE_POINTER;
     }
@@ -890,14 +894,14 @@ extend Lowerer {
     // none for another root (a call result, a literal). Each step moves to a child node.
     fn root_binding(self: &Self, e: NodeId) DefId {
         let mut c = e;
-        for _i in 0..unsafe (&*self.f.ast).nnodes() {
+        for _i in 0..self.f.a().nnodes() {
             let n = self.f.node(c);
             if n.kind == NodeKind::NODE_IDENTIFIER {
                 return self.f.res(c);
             }
-            if n.kind == NodeKind::NODE_MEMBER && !unsafe n.as_data.member.path {
+            if n.kind == NodeKind::NODE_MEMBER && !n.as_member().path {
                 c = n.as_data.member.object;
-            } else if n.kind == NodeKind::NODE_UNARY && unsafe n.as_data.unary.op == tt::TokenType::Star {
+            } else if n.kind == NodeKind::NODE_UNARY && n.as_unary().op == tt::TokenType::Star {
                 c = n.as_data.unary.operand;
             } else if n.kind == NodeKind::NODE_INDEX {
                 c = n.as_data.index.object;
@@ -922,7 +926,7 @@ extend Lowerer {
             return false;
         }
         if k == NodeKind::NODE_MEMBER {
-            return !unsafe n.as_data.member.path && self.may_write(n.as_data.member.object, r, depth + 1);
+            return !n.as_member().path && self.may_write(n.as_data.member.object, r, depth + 1);
         }
         if k == NodeKind::NODE_CAST {
             return self.may_write(n.as_data.cast.expression, r, depth + 1);
@@ -935,7 +939,7 @@ extend Lowerer {
             );
         }
         if k == NodeKind::NODE_UNARY {
-            let u = unsafe n.as_data.unary;
+            let u = n.as_unary();
             if u.op == tt::TokenType::Ampersand && u.qualifier == TypeQualifier::TYPE_QUAL_MUT && self.same_def(
                 self.root_binding(u.operand),
                 r,
@@ -952,7 +956,7 @@ extend Lowerer {
             );
         }
         if k == NodeKind::NODE_ASSIGNMENT {
-            let bd = unsafe n.as_data.binary;
+            let bd = n.as_binary();
             return self.same_def(self.root_binding(bd.left), r) || self.may_write(bd.left, r, depth + 1) || self.may_write(
                 bd.right,
                 r,
@@ -964,7 +968,7 @@ extend Lowerer {
         }
         let cd = n.as_data.call;
         let cn = self.f.node(cd.callee);
-        if cn.kind == NodeKind::NODE_MEMBER && !unsafe cn.as_data.member.path {
+        if cn.kind == NodeKind::NODE_MEMBER && !cn.as_member().path {
             let obj = cn.as_data.member.object;
             if self.same_def(self.root_binding(obj), r) && !self.shared_receiver(id) || self.may_write(
                 obj,
@@ -979,7 +983,7 @@ extend Lowerer {
             }
         }
         for i in 0..cd.args.len {
-            let b = unsafe self.f.list(cd.args)[i as usize];
+            let b = self.f.list(cd.args)[i as usize];
             if self.same_def(self.root_binding(b), r) || self.may_write(b, r, depth + 1) {
                 return true;
             }
@@ -995,12 +999,12 @@ extend Lowerer {
                 if (v & 0xFFu64) == 0 || self.decl_kind(t) != NodeKind::NODE_FUNCTION {
                     return false;
                 }
-                let fa = unsafe &*(&*self.pkg).module_ast_const(t.module);
+                let fa = self.p().module_ast_const(t.module);
                 let ps = fa.ext(t.node).function.params;
                 if ps.len == 0 {
                     return false;
                 }
-                let pt = fa.at_const(unsafe fa.list(ps)[0]).as_data.parameter.ty;
+                let pt = fa.at_const(fa.list(ps)[0]).as_data.parameter.ty;
                 return pt != NODE_NONE && fa.at_const(pt).kind == NodeKind::NODE_REFERENCE_TYPE && unsafe fa.at_const(
                     pt,
                 ).as_data.indirect_type.qualifier != TypeQualifier::TYPE_QUAL_MUT;
@@ -1228,7 +1232,7 @@ extend Lowerer {
         let mut dkind = ir::LK_NONE;
         if decl != NODE_NONE {
             let n = self.f.node(decl);
-            name = unsafe (&*self.f.ast).decl_name_span(decl);
+            name = self.f.a().decl_name_span(decl);
             if n.kind == NodeKind::NODE_LET {
                 dkind = ir::LK_LET;
             } else if n.kind == NodeKind::NODE_FOR || n.kind == NodeKind::NODE_INLINE_FOR {
@@ -1288,7 +1292,7 @@ extend Lowerer {
             d.module,
             d.node,
         ) {
-            let dt = unsafe (*(&*self.pkg).module_ast_const(d.module)).type_of(d.node);
+            let dt = self.p().module_ast_const(d.module).type_of(d.node);
             if dt != TYPE_NONE {
                 let rt = self.reintern_ty(d.module, dt);
                 if self.f.ty(rt).kind == TypeKind::TYPE_ARRAY {
@@ -1318,14 +1322,14 @@ extend Lowerer {
         // and printer rely on.
         let rets = fd.returns;
         for i in 0..rets.len {
-            let rt = self.ret_ty(unsafe self.f.list(rets)[i as usize]);
+            let rt = self.ret_ty(self.f.list(rets)[i as usize]);
             let _ = self.t.add_local(self.local_decl(rt, ir::LS_RET, true, sp, NODE_NONE));
         }
         self.body.returns = rets.len;
         let params = fd.params;
         for i in 0..params.len {
-            let pn = unsafe self.f.list(params)[i as usize];
-            let pd = unsafe self.f.node(pn).as_data.parameter;
+            let pn = self.f.list(params)[i as usize];
+            let pd = self.f.node(pn).as_parameter();
             let l = self.t.add_local(self.local_decl(self.nty(pn), ir::LS_ARG, pd.is_mutable, self.f.node(pn).span, pn));
             self.bind(pn, l);
         }
@@ -1361,12 +1365,12 @@ extend Lowerer {
                 self.assign(pl, self.rv_use(r, rt), sp);
             }
         } else {
-            let (cs, ce) = unsafe (&*self.f.ast).contracts_of(fnode);
+            let (cs, ce) = self.f.a().contracts_of(fnode);
             if ce != cs {
                 // An `ensures` binder names the result slot.
                 self.contract_fn = fnode;
                 for i in cs..ce {
-                    let bd = unsafe (&*self.f.ast).contracts.at(i as usize).binder;
+                    let bd = self.f.a().contracts.at(i as usize).binder;
                     if bd != NODE_NONE {
                         self.bind(bd, 0);
                     }
@@ -1395,11 +1399,11 @@ extend Lowerer {
     /// ORIGINAL declaring nodes, so the body's uses resolve to them).
     pub(package) fn lower_closure_body(self: &mut Self, cnode: NodeId) bool {
         self.begin_body(cnode);
-        let cd = unsafe self.f.ext(cnode).closure;
+        let cd = self.f.ext_closure(cnode);
         let sp = self.f.node(cnode).span;
         let rets = cd.returns;
         for i in 0..rets.len {
-            let rt = self.ret_ty(unsafe self.f.list(rets)[i as usize]);
+            let rt = self.ret_ty(self.f.list(rets)[i as usize]);
             let _ = self.t.add_local(self.local_decl(rt, ir::LS_RET, true, sp, NODE_NONE));
         }
         self.body.returns = rets.len;
@@ -1408,20 +1412,20 @@ extend Lowerer {
             // expression body's, or what a block's `return`s give); a unit body keeps zero return
             // slots
             let bt = self.nty(cd.body);
-            if bt != TYPE_NONE && !(self.f.ty(bt).kind == TypeKind::TYPE_BUILTIN && unsafe self.f.ty(bt).as_data.builtin == BuiltinType::BT_VOID) {
+            if bt != TYPE_NONE && !(self.f.ty(bt).kind == TypeKind::TYPE_BUILTIN && self.f.ty(bt).builtin() == BuiltinType::BT_VOID) {
                 let _ = self.t.add_local(self.local_decl(bt, ir::LS_RET, true, sp, NODE_NONE));
                 self.body.returns = 1;
             }
         }
         let params = cd.params;
         for i in 0..params.len {
-            let pn = unsafe self.f.list(params)[i as usize];
+            let pn = self.f.list(params)[i as usize];
             let l = self.t.add_local(self.local_decl(self.nty(pn), ir::LS_ARG, false, self.f.node(pn).span, pn));
             self.bind(pn, l);
         }
         let caps = cd.captures;
         for i in 0..caps.len {
-            let c = unsafe self.f.list(caps)[i as usize];
+            let c = self.f.list(caps)[i as usize];
             let decl = self.cap_decl(c);
             let l = self.t.add_local(self.local_decl(self.nty(c), ir::LS_ARG, true, self.f.node(c).span, decl));
             if decl != NODE_NONE {
@@ -1456,7 +1460,7 @@ extend Lowerer {
 
     /// Lower a constant/static initializer expression as a one-return body.
     pub(package) fn lower_const(self: &mut Self, cnode: NodeId) bool {
-        let cd = unsafe self.f.node(cnode).as_data.const_def;
+        let cd = self.f.node(cnode).as_const_def();
         return self.lower_value_body(cd.value, self.nty(cnode), self.f.node(cnode).span);
     }
 
@@ -1501,8 +1505,8 @@ extend Lowerer {
         if self.src.slice(nm.start as usize, nm.end as usize) != "free" || !self.chk_enabled() {
             return false;
         }
-        let pk = unsafe &*self.pkg;
-        let ext = unsafe (&*pk.module_ast_const(self.module)).container_of(fnode);
+        let pk = self.p();
+        let ext = pk.module_ast_const(self.module).container_of(fnode);
         if ext == NODE_NONE || self.f.node(ext).kind != NodeKind::NODE_EXTEND || self.f.ext(ext).extend_def.interface_type == NODE_NONE {
             return false;
         }
@@ -1516,7 +1520,7 @@ extend Lowerer {
 
     // A call to runtime hook `si` (no arguments, no result, no edge).
     fn mask_call(self: &mut Self, si: loader::SugarItem, sp: tok::Span) {
-        let pk = unsafe &*self.pkg;
+        let pk = self.p();
         let c0 = self.t.oper_pool.len() as u32;
         let _ = self.emit_call(
             pk.sugar_item(si),
@@ -1559,8 +1563,8 @@ extend Lowerer {
         let site = !self.ghost_fn && !self.in_site;
         switch k {
             NodeKind::NODE_BLOCK => {
-                let (cs, ce) = unsafe (&*self.f.ast).contracts_of(id);
-                if ce > cs && unsafe (&*self.f.ast).contracts.at(cs as usize).kind == CT_CALC {
+                let (cs, ce) = self.f.a().contracts_of(id);
+                if ce > cs && self.f.a().contracts.at(cs as usize).kind == CT_CALC {
                     self.lower_calc(id, cs, self.in_site);
                 } else if ce > cs && !self.in_site {
                     self.lower_ghost_site(id, CT_ASSERT, cs);
@@ -1645,7 +1649,7 @@ extend Lowerer {
         let mut argv = self.avget();
         let mut i: u32 = 0;
         while i + 1 < d.outputs.len {
-            let pe = unsafe self.f.list(d.outputs)[(i + 1) as usize];
+            let pe = self.f.list(d.outputs)[(i + 1) as usize];
             let pl = self.lower_place(pe);
             if pl == ir::IR_NONE {
                 return;
@@ -1655,7 +1659,7 @@ extend Lowerer {
         }
         i = 0;
         while i + 1 < d.inputs.len {
-            let ve = unsafe self.f.list(d.inputs)[(i + 1) as usize];
+            let ve = self.f.list(d.inputs)[(i + 1) as usize];
             let op = self.lower_expr(ve);
             if op == ir::IR_NONE {
                 return;
@@ -1668,16 +1672,16 @@ extend Lowerer {
         let cons = self.body.asm_spans.len() as u32;
         i = 0;
         while i + 1 < d.outputs.len {
-            self.body.asm_spans.push(self.f.node(unsafe self.f.list(d.outputs)[i as usize]).as_data.literal.raw);
+            self.body.asm_spans.push(self.f.node(self.f.list(d.outputs)[i as usize]).as_data.literal.raw);
             i += 2;
         }
         i = 0;
         while i + 1 < d.inputs.len {
-            self.body.asm_spans.push(self.f.node(unsafe self.f.list(d.inputs)[i as usize]).as_data.literal.raw);
+            self.body.asm_spans.push(self.f.node(self.f.list(d.inputs)[i as usize]).as_data.literal.raw);
             i += 2;
         }
         for k in 0..d.clobbers.len {
-            self.body.asm_spans.push(self.f.node(unsafe self.f.list(d.clobbers)[k as usize]).as_data.literal.raw);
+            self.body.asm_spans.push(self.f.node(self.f.list(d.clobbers)[k as usize]).as_data.literal.raw);
         }
         let rec = self.body.asms.len() as NodeId;
         self.body.asms.push(
@@ -1709,7 +1713,7 @@ extend Lowerer {
     }
 
     fn lower_let(self: &mut Self, id: NodeId) {
-        let ld = unsafe self.f.node(id).as_data.let_stmt;
+        let ld = self.f.node(id).as_let();
         let sp = self.f.node(id).span;
         let nk = self.f.node(ld.name).kind;
         self.tp(ir::TP_MARK_PUSH, 0, id);
@@ -1783,7 +1787,7 @@ extend Lowerer {
         self.scope_enter();
         let stmts = self.f.node(id).as_data.block.statements;
         for i in 0..stmts.len {
-            self.lower_stmt(unsafe self.f.list(stmts)[i as usize]);
+            self.lower_stmt(self.f.list(stmts)[i as usize]);
             if self.err.len() != 0 {
                 return;
             }
@@ -1805,21 +1809,21 @@ extend Lowerer {
         if d.node == NODE_NONE || Ast::in_body(d.node) || self.decl_kind(d) != NodeKind::NODE_FUNCTION {
             return false;
         }
-        return unsafe (&*(&*self.pkg).module_ast_const(d.module)).ext(d.node).function.is_lemma();
+        return self.p().module_ast_const(d.module).ext(d.node).function.is_lemma();
     }
 
     // Whether statement `id` is a `ghost` statement (it owns a CT_GHOST record).
     fn ghost_stmt(self: &Self, id: NodeId) bool {
-        let (cs, ce) = unsafe (&*self.f.ast).contracts_of(id);
+        let (cs, ce) = self.f.a().contracts_of(id);
         return ce > cs;
     }
 
     // The `old(e)` of function `fnode` (its CT_OLD and CT_OLD_RUN records), at the entry after the
     // `requires`: one site each, which computes `e` into a temporary the `old` node reads (`bind`).
     fn lower_olds(self: &mut Self, fnode: NodeId, sp: tok::Span) {
-        let (cs, ce) = unsafe (&*self.f.ast).contracts_of(fnode);
+        let (cs, ce) = self.f.a().contracts_of(fnode);
         for i in cs..ce {
-            let c = *unsafe (&*self.f.ast).contracts.at(i as usize);
+            let c = *self.f.a().contracts.at(i as usize);
             if c.kind != CT_OLD && c.kind != CT_OLD_RUN {
                 continue;
             }
@@ -1866,10 +1870,10 @@ extend Lowerer {
     // `i` is in the range, `E` decides: a `forall` stops at a false `E`, an `exists` at a true one, and
     // sets `result = exists`. `-fcontract-checks` runs it; the prover reads the record.
     fn lower_quantifier(self: &mut Self, id: NodeId, dest: ir::PlaceId) ir::OperandId {
-        let d = unsafe self.f.ext(id).for_stmt;
+        let d = self.f.ext_for(id);
         let sp = self.f.node(id).span;
         let ex = self.f.node(id).kind == NodeKind::NODE_EXISTS;
-        let rd = unsafe self.f.node(d.iterable).as_data.pattern_range;
+        let rd = self.f.node(d.iterable).as_pattern_range();
         let ity = self.nty(d.binding);
         let bt = Ast::builtin(BuiltinType::BT_BOOL);
         let lo = self.lower_expr(rd.start);
@@ -1970,7 +1974,7 @@ extend Lowerer {
             if self.err.len() != 0 {
                 return;
             }
-            let c = *unsafe (&*self.f.ast).contracts.at(clause as usize);
+            let c = *self.f.a().contracts.at(clause as usize);
             let csp = self.f.node(c.expr).span;
             tm.span = tok::Span { start: c.at, end: csp.end };
             self.tp(ir::TP_MARK_PUSH, 0, c.expr);
@@ -2020,8 +2024,7 @@ extend Lowerer {
     // `tm.callee = unfold_def` (for `by unfold(f)`). Outside an enclosing ghost site, each step is its
     // own sequential ghost `ContractSite` so `skip_contracts` drops all of them in non-ghost bodies.
     fn lower_calc(self: &mut Self, id: NodeId, cs: u32, in_outer_site: bool) {
-        let a = self.f.ast;
-        let e0 = unsafe (*a).contracts.at(cs as usize).expr;
+        let e0 = self.f.a().contracts.at(cs as usize).expr;
         let stmts = self.f.node(id).as_data.block.statements;
         if stmts.len == 0 {
             return;
@@ -2032,12 +2035,12 @@ extend Lowerer {
             if self.err.len() != 0 {
                 break;
             }
-            let sid = unsafe self.f.list(stmts)[i as usize];
-            let (scs, sce) = unsafe (*a).contracts_of(sid);
+            let sid = self.f.list(stmts)[i as usize];
+            let (scs, sce) = self.f.a().contracts_of(sid);
             if sce <= scs {
                 continue;
             }
-            let sc = *unsafe (*a).contracts.at(scs as usize);
+            let sc = *self.f.a().contracts.at(scs as usize);
             let op_code = calc_step_op(sc.kind);
             let hint = calc_step_hint(sc.kind);
             let tok_op: tt::TokenType = switch op_code {
@@ -2084,7 +2087,7 @@ extend Lowerer {
             tm.a = cmp_op;
             tm.sw_len = ir::ASSERT_CALC_STEP;
             if hint == CALC_HINT_UNFOLD && sc.binder != NODE_NONE {
-                tm.callee = unsafe (*a).resolution_def(sc.binder);
+                tm.callee = self.f.a().resolution_def(sc.binder);
             }
             if !in_outer_site {
                 self.in_site = outer;
@@ -2189,7 +2192,7 @@ extend Lowerer {
     // `x as? T` at node `id` of type `ty` (`Option<T>`), into `dest`: `Some(x)` when `x` matches pattern
     // type `T` (each bound or the variant tested), else `None`.
     fn lower_checked_cast(self: &mut Self, id: NodeId, ty: TypeId, dest: ir::PlaceId) ir::OperandId {
-        let d = unsafe self.f.node(id).as_data.cast;
+        let d = self.f.node(id).as_cast();
         let sp = self.f.node(id).span;
         let op = self.lower_expr(d.expression);
         if op == ir::IR_NONE {
@@ -2251,7 +2254,7 @@ extend Lowerer {
 
     // Pattern type `t` without its pattern, interned in the body's module.
     fn pat_base_ty(self: &mut Self, t: TypeId) TypeId {
-        return unsafe (&mut *(&*self.pkg).module_ast_ptr(self.body.module)).pat_base(t);
+        return unsafe (&mut *self.p().module_ast_ptr(self.body.module)).pat_base(t);
     }
 
     // The variant of index `k` of enum pattern type `y`'s base.
@@ -2263,17 +2266,17 @@ extend Lowerer {
             dm = it.module;
             dn = it.decl;
         }
-        let ea = unsafe &*(&*self.pkg).module_ast_const(dm);
-        return DefId { module: dm, node: unsafe ea.list(ea.ext(dn).aggregate.members)[k as usize] };
+        let ea = self.p().module_ast_const(dm);
+        return DefId { module: dm, node: ea.list(ea.ext(dn).aggregate.members)[k as usize] };
     }
 
     // The `kind` clauses of `owner` (a function or a loop), each as a contract check
     // (`ir::ContractSite`): the condition evaluates in a scope of its own, and the assertion's span
     // is the condition's, so a failure names its text.
     fn lower_contracts(self: &mut Self, owner: NodeId, kind: u32, sp: tok::Span) {
-        let (cs, ce) = unsafe (&*self.f.ast).contracts_of(owner);
+        let (cs, ce) = self.f.a().contracts_of(owner);
         for i in cs..ce {
-            let c = *unsafe (&*self.f.ast).contracts.at(i as usize);
+            let c = *self.f.a().contracts.at(i as usize);
             if c.kind != kind {
                 continue;
             }
@@ -2321,7 +2324,7 @@ extend Lowerer {
         self.tp(ir::TP_MARK_PUSH, 0, id);
         if rd.values.len == 1 && self.body.returns > 1 {
             // `return pair();`: the call's results, member by member, are the return values.
-            let v = unsafe self.f.list(rd.values)[0];
+            let v = self.f.list(rd.values)[0];
             let cb = self.chk_open(v, false);
             let tpl = self.value_temp(v, true, sp);
             self.chk_close(cb);
@@ -2349,7 +2352,7 @@ extend Lowerer {
             return;
         }
         for i in 0..rd.values.len {
-            let v = unsafe self.f.list(rd.values)[i as usize];
+            let v = self.f.list(rd.values)[i as usize];
             // A later value would evaluate with this one pending: only a lone value is a root.
             let mut root = NODE_NONE;
             if rd.values.len == 1 {
@@ -2551,18 +2554,18 @@ extend Lowerer {
     fn loop_ticks(self: &mut Self) bool {
         let ow9 = self.body.owner;
         if ow9.node != NODE_NONE {
-            let osp = unsafe (&*(&*self.pkg).module_ast_const(ow9.module)).at_const(ow9.node).span;
-            if !unsafe (&*self.pkg).co_on(ow9.module, osp) {
+            let osp = self.p().module_ast_const(ow9.module).at_const(ow9.node).span;
+            if !self.p().co_on(ow9.module, osp) {
                 return false;
             }
-            self.body.inst_ticks = unsafe (&*self.pkg).co_inst_on(ow9.module, osp);
+            self.body.inst_ticks = self.p().co_inst_on(ow9.module, osp);
         }
         return true;
     }
 
     // The safepoint itself: plain, or combined with a cancellation check.
     fn safepoint(self: &mut Self, sp: tok::Span) {
-        if self.in_defer == 0 && self.chk_mask == 0 && unsafe (&*self.pkg).cancel_used && self.chk_enabled() {
+        if self.in_defer == 0 && self.chk_mask == 0 && self.p().cancel_used && self.chk_enabled() {
             self.safepoint_cancel(sp);
             return;
         }
@@ -2598,7 +2601,7 @@ extend Lowerer {
     }
 
     fn lower_while(self: &mut Self, id: NodeId) {
-        let d = unsafe self.f.node(id).as_data.while_stmt;
+        let d = self.f.node(id).as_while();
         let sp = self.f.node(id).span;
         self.tp(ir::TP_LOOP_PUSH, 0, id);
         // A do-while condition replays FIRST (walk order) but lowers at the TAIL (CFG order): the
@@ -2680,7 +2683,7 @@ extend Lowerer {
         let mut ct = t;
         let mut guard = 0;
         while guard < 16 {
-            let y = *unsafe (&*(&*self.pkg).module_ast_const(cm)).type_at(ct);
+            let y = *self.p().module_ast_const(cm).type_at(ct);
             if y.kind != TypeKind::TYPE_GENERIC {
                 *rm = cm;
                 *rt = ct;
@@ -2718,8 +2721,8 @@ extend Lowerer {
             let mut rt = t;
             if self.env_resolve(t, &mut rm, &mut rt) {
                 let r = self.reintern_ty(rm, rt);
-                if unsafe (&*self.pkg).has_gen_syntax {
-                    let gm = unsafe (&*self.pkg).gen_ty_of(r);
+                if self.p().has_gen_syntax {
+                    let gm = self.p().gen_ty_of(r);
                     if gm != TYPE_NONE {
                         return gm;
                     }
@@ -2733,27 +2736,27 @@ extend Lowerer {
             let mut na = src;
             let mut changed = false;
             for i in 0..src.n {
-                unsafe na.args[i as usize] = self.env_subst_ty(unsafe src.args[i as usize]);
-                if unsafe na.args[i as usize] != unsafe src.args[i as usize] {
+                na.args[i as usize] = self.env_subst_ty(src.args[i as usize]);
+                if na.args[i as usize] != src.args[i as usize] {
                     changed = true;
                 }
             }
             let res = if changed {
-                let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+                let sa = unsafe &mut *self.p().module_ast_ptr(self.module);
                 sa.intern_instance(src.module, src.decl, &na.args[0], src.n)
             } else {
                 t
             };
-            if unsafe (&*self.pkg).has_gen_syntax {
-                let gm = unsafe (&*self.pkg).gen_ty_of(res);
+            if self.p().has_gen_syntax {
+                let gm = self.p().gen_ty_of(res);
                 if gm != TYPE_NONE {
                     return gm;
                 }
             }
             return res;
         }
-        if unsafe (&*self.pkg).has_gen_syntax {
-            let gm = unsafe (&*self.pkg).gen_ty_of(t);
+        if self.p().has_gen_syntax {
+            let gm = self.p().gen_ty_of(t);
             if gm != TYPE_NONE {
                 return gm;
             }
@@ -2766,8 +2769,8 @@ extend Lowerer {
         if rm == self.module || rt == TYPE_NONE {
             return rt;
         }
-        let oa = unsafe &*(&*self.pkg).module_ast_const(rm);
-        let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+        let oa = self.p().module_ast_const(rm);
+        let sa = unsafe &mut *self.p().module_ast_ptr(self.module);
         return sa.reintern(oa, rt);
     }
 
@@ -2781,7 +2784,7 @@ extend Lowerer {
         let y = *self.f.ty(t);
         if y.has_pat() {
             // A pattern type: its base and its pattern's bounds, an exclusive one made constant inclusive.
-            let b0 = unsafe (*(&*self.pkg).module_ast_ptr(self.module)).pat_base(t);
+            let b0 = unsafe (*self.p().module_ast_ptr(self.module)).pat_base(t);
             let b = self.proj_ty_map(b0, pm, params, args, n);
             let py = *self.f.ty(y.pat());
             let mut np = py;
@@ -2792,10 +2795,10 @@ extend Lowerer {
             if b == b0 && np.as_data.arr.elem == py.as_data.arr.elem && np.as_data.arr.len == py.as_data.arr.len {
                 return t;
             }
-            let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+            let sa = unsafe &mut *self.p().module_ast_ptr(self.module);
             if np.as_data.arr.len != TYPE_NONE {
                 let hy = *sa.type_at(np.as_data.arr.len);
-                if let Some(v) = pat_hi_incl(&np, &hy, lay::target_for(unsafe (*self.pkg).arch).ptr == 4) {
+                if let Some(v) = pat_hi_incl(&np, &hy, lay::target_for(self.p().arch).ptr == 4) {
                     np.as_data.arr.len = sa.const_value(cval_bits(v), hy.cbt());
                     np.qualifier = np.qualifier & ~PK_HI_EXCL;
                 }
@@ -2804,9 +2807,9 @@ extend Lowerer {
             return sa.with_pat(b, pt);
         }
         if y.kind == TypeKind::TYPE_GENERIC && args != null {
-            let da = unsafe &*(&*self.pkg).module_ast_const(pm);
+            let da = self.p().module_ast_const(pm);
             for i in 0..n {
-                if y.module == pm && unsafe da.list(params)[i as usize] == y.as_data.decl {
+                if y.module == pm && da.list(params)[i as usize] == y.as_data.decl {
                     return unsafe args[i as usize];
                 }
             }
@@ -2836,7 +2839,7 @@ extend Lowerer {
             if e == y.as_data.arr.elem && lt == y.as_data.arr.len {
                 return t;
             }
-            let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+            let sa = unsafe &mut *self.p().module_ast_ptr(self.module);
             return sa.intern_array(y.kind, e, lt);
         }
         if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE || y.kind == TypeKind::TYPE_ARRAY {
@@ -2846,7 +2849,7 @@ extend Lowerer {
             }
             let mut nt = y;
             nt.as_data.elem = e;
-            let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+            let sa = unsafe &mut *self.p().module_ast_ptr(self.module);
             return sa.intern_type(nt);
         }
         if y.kind == TypeKind::TYPE_INSTANCE || y.fn_sig() || y.fn_inst() {
@@ -2854,13 +2857,13 @@ extend Lowerer {
             let mut na = src;
             let mut changed = false;
             for i in 0..src.n {
-                unsafe na.args[i as usize] = self.proj_ty_map(unsafe src.args[i as usize], pm, params, args, n);
-                if unsafe na.args[i as usize] != unsafe src.args[i as usize] {
+                na.args[i as usize] = self.proj_ty_map(src.args[i as usize], pm, params, args, n);
+                if na.args[i as usize] != src.args[i as usize] {
                     changed = true;
                 }
             }
             if changed {
-                let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+                let sa = unsafe &mut *self.p().module_ast_ptr(self.module);
                 if y.fn_sig() {
                     return sa.intern_sig_rec(&na, y.qualifier);
                 }
@@ -2895,14 +2898,14 @@ extend Lowerer {
         if dn == NODE_NONE {
             return NODE_NONE;
         }
-        let da = unsafe &*(&*self.pkg).module_ast_const(*out_m);
+        let da = self.p().module_ast_const(*out_m);
         if da.at_const(dn).kind != NodeKind::NODE_STRUCT {
             return NODE_NONE;
         }
-        let ag = unsafe da.ext(dn).aggregate;
+        let ag = da.ext_agg(dn);
         let mut k: i64 = 0;
         for i in 0..ag.members.len {
-            let fid = unsafe da.list(ag.members)[i as usize];
+            let fid = da.list(ag.members)[i as usize];
             if !ag.is_tuple && da.at_const(fid).kind != NodeKind::NODE_FIELD {
                 continue;
             }
@@ -2928,12 +2931,12 @@ extend Lowerer {
         if pv == NODE_NONE {
             return NODE_NONE;
         }
-        let dap = unsafe &*(&*self.pkg).module_ast_const(*out_m);
+        let dap = self.p().module_ast_const(*out_m);
         let pls = dap.at_const(pv).as_data.variant.payload;
         if fr.idx >= pls.len as i64 {
             return NODE_NONE;
         }
-        return unsafe dap.list(pls)[fr.idx as usize];
+        return dap.list(pls)[fr.idx as usize];
     }
 
     const fn proj_variant_node(self: &Self, owner: TypeId, idx: i64, out_m: &mut ModuleId) NodeId {
@@ -2941,15 +2944,15 @@ extend Lowerer {
         if dn == NODE_NONE {
             return NODE_NONE;
         }
-        let da = unsafe &*(&*self.pkg).module_ast_const(*out_m);
+        let da = self.p().module_ast_const(*out_m);
         if da.at_const(dn).kind != NodeKind::NODE_ENUM {
             return NODE_NONE;
         }
-        let ag = unsafe da.ext(dn).aggregate;
+        let ag = da.ext_agg(dn);
         if idx < 0 || idx >= ag.members.len as i64 {
             return NODE_NONE;
         }
-        return unsafe da.list(ag.members)[idx as usize];
+        return da.list(ag.members)[idx as usize];
     }
 
     // The k-th field's TYPE under the owner's instance args, in THIS pool; TYPE_NONE = unprojectable.
@@ -2968,7 +2971,7 @@ extend Lowerer {
         if !self.checked_here(dm, fid) {
             return TYPE_NONE;
         }
-        let da = unsafe &*(&*self.pkg).module_ast_const(dm);
+        let da = self.p().module_ast_const(dm);
         let ftl = da.type_of(da.member_type_node(fid, true));
         if ftl == TYPE_NONE {
             return TYPE_NONE;
@@ -2977,7 +2980,7 @@ extend Lowerer {
         let y = *self.f.ty(owner);
         if y.kind == TypeKind::TYPE_INSTANCE {
             let it = *self.f.instance(y.as_data.inst);
-            let gda = unsafe &*(&*self.pkg).module_ast_const(it.module);
+            let gda = self.p().module_ast_const(it.module);
             let gens = gda.ext(it.decl).aggregate.generics;
             let mut gn = gens.len;
             if gn > it.n as u32 {
@@ -3033,12 +3036,12 @@ extend Lowerer {
         if vid == NODE_NONE {
             return TYPE_NONE;
         }
-        let da = unsafe &*(&*self.pkg).module_ast_const(dm);
+        let da = self.p().module_ast_const(dm);
         let pls = da.at_const(vid).as_data.variant.payload;
         if k < 0 || k >= pls.len as i64 {
             return TYPE_NONE;
         }
-        return self.proj_member_ty(owner, dm, unsafe da.list(pls)[k as usize]);
+        return self.proj_member_ty(owner, dm, da.list(pls)[k as usize]);
     }
 
     // The C-visible tag value of variant `idx`: its (possibly explicit) discriminant.
@@ -3054,12 +3057,12 @@ extend Lowerer {
     // The C tag value of variant `idx` within enum declaration `dn` of module `dm`: its explicit
     // discriminant, else the previous variant's plus one.
     pub(package) fn tag_of_decl(self: &mut Self, dm: ModuleId, dn: NodeId, idx: i64) i64 {
-        let da = unsafe &*(&*self.pkg).module_ast_const(dm);
+        let da = self.p().module_ast_const(dm);
         let ms = da.ext(dn).aggregate.members;
         let mut cur: i64 = 0 - 1;
         let mut i: i64 = 0;
         while i <= idx && i < ms.len as i64 {
-            cur = self.next_tag(dm, unsafe da.list(ms)[i as usize], cur);
+            cur = self.next_tag(dm, da.list(ms)[i as usize], cur);
             i += 1;
         }
         return cur;
@@ -3069,12 +3072,12 @@ extend Lowerer {
     // truncated to the 32 bits a switch value carries: one pass instead of one `tag_of_decl` per
     // switch edge. True when a tag is negative: the discriminant then reads as i32, else as u32.
     fn tags_of_decl(self: &mut Self, dm: ModuleId, dn: NodeId, out: &mut Vector<u32>) bool {
-        let da = unsafe &*(&*self.pkg).module_ast_const(dm);
+        let da = self.p().module_ast_const(dm);
         let ms = da.ext(dn).aggregate.members;
         let mut cur: i64 = 0 - 1;
         let mut neg = false;
         for i in 0..ms.len {
-            cur = self.next_tag(dm, unsafe da.list(ms)[i as usize], cur);
+            cur = self.next_tag(dm, da.list(ms)[i as usize], cur);
             neg = neg || cur < 0;
             out.push((cur as u64 & 0xFFFFFFFF) as u32);
         }
@@ -3085,7 +3088,7 @@ extend Lowerer {
     // tag of its variant `idx`: i32 when a tag is negative, else u32.
     fn tag_ty(self: &mut Self, dm: ModuleId, dn: NodeId, idx: i64, tag: &mut i64) TypeId {
         let mut neg = false;
-        if !lay::variant_tag(unsafe &*self.pkg, dm, dn, idx, tag, &mut neg) {
+        if !lay::variant_tag(self.p(), dm, dn, idx, tag, &mut neg) {
             self.fail_at("enum-discriminant", dn);
         }
         return Ast::builtin(
@@ -3101,10 +3104,10 @@ extend Lowerer {
     // `lay::variant_tag` folds the same values for a reader without a lowering.
     // An explicit value that does not fold fails the lowering (the type check reports it).
     fn next_tag(self: &mut Self, dm: ModuleId, vid: NodeId, prev: i64) i64 {
-        if (unsafe &*(&*self.pkg).module_ast_const(dm)).at_const(vid).as_data.variant.value == NODE_NONE {
+        if self.p().module_ast_const(dm).at_const(vid).as_data.variant.value == NODE_NONE {
             return prev + 1;
         }
-        let cev = (unsafe (&*self.pkg).cir) as *mut iri::Interp;
+        let cev = self.p().cir as *mut iri::Interp;
         let mut v: i64 = 0;
         if cev == null || !unsafe (*cev).discr(dm, vid, prev, &mut v) {
             self.fail_at("enum-discriminant", vid);
@@ -3120,7 +3123,7 @@ extend Lowerer {
             return ir::IR_NONE;
         }
         let fr = *self.proj_frames.at(fi as usize);
-        let md = unsafe self.f.node(id).as_data.member;
+        let md = self.f.node(id).as_member();
         let nsp = self.f.node(md.member).as_data.name.text;
         let name = self.src.slice(nsp.start as usize, nsp.end as usize);
         let sp = self.f.node(id).span;
@@ -3159,7 +3162,7 @@ extend Lowerer {
                     v = self.lay.field_offset(self.module, fr.owner_st, fid);
                 }
             } else {
-                let pk9 = unsafe &*self.pkg;
+                let pk9 = self.p();
                 let sh = pk9.prelude_lookup("str", true);
                 let lh = pk9.prelude_lookup("Slice", true);
                 if pk9.cir != null && sh.node != NODE_NONE && lh.node != NODE_NONE {
@@ -3200,7 +3203,7 @@ extend Lowerer {
                     ty = Ast::builtin(BuiltinType::BT_USIZE);
                 }
             } else {
-                let dav = unsafe &*(&*self.pkg).module_ast_const(dmv);
+                let dav = self.p().module_ast_const(dmv);
                 v = dav.at_const(vid).as_data.variant.payload.len;
             }
             if ty == TYPE_NONE {
@@ -3216,7 +3219,7 @@ extend Lowerer {
                 self.fail_at("binder-escape", id);
                 return ir::IR_NONE;
             }
-            let dan = unsafe &*(&*self.pkg).module_ast_const(dmn);
+            let dan = self.p().module_ast_const(dmn);
             let nk = dan.at_const(nid2).kind;
             let span2 = if nk == NodeKind::NODE_FIELD {
                 dan.at_const(dan.at_const(nid2).as_data.field.name).as_data.name.text
@@ -3289,12 +3292,12 @@ extend Lowerer {
                 }
                 let mut dmo: ModuleId = 0;
                 let odn = self.proj_owner_decl(fr.owner_st, &mut dmo);
-                let dao = unsafe &*(&*self.pkg).module_ast_const(dmo);
+                let dao = self.p().module_ast_const(dmo);
                 let mut fdata: u32 = 0;
-                if dao.at_const(odn).kind == NodeKind::NODE_STRUCT && unsafe dao.ext(odn).aggregate.is_union {
+                if dao.at_const(odn).kind == NodeKind::NODE_STRUCT && dao.ext_agg(odn).is_union {
                     fdata = ir::PJ_UNION_FIELD;
                 }
-                let daf = unsafe &*(&*self.pkg).module_ast_const(dmf);
+                let daf = self.p().module_ast_const(dmf);
                 let fsub = if daf.at_const(fid).kind == NodeKind::NODE_FIELD {
                     fid
                 } else {
@@ -3317,9 +3320,9 @@ extend Lowerer {
                 base,
                 ir::Projection { kind: ir::PJ_DOWNCAST, data: vk as u32, sub: vid, ty: fr.owner_st },
             );
-            let dav = unsafe &*(&*self.pkg).module_ast_const(dmv);
+            let dav = self.p().module_ast_const(dmv);
             let pls = dav.at_const(vid).as_data.variant.payload;
-            let pe = unsafe dav.list(pls)[pk as usize];
+            let pe = dav.list(pls)[pk as usize];
             let psub = pick(dav.at_const(pe).kind == NodeKind::NODE_FIELD, pe, NODE_NONE);
             return self.place_project(dcast, ir::Projection { kind: ir::PJ_FIELD, data: pk as u32, sub: psub, ty: pty });
         }
@@ -3338,14 +3341,14 @@ extend Lowerer {
             return -1;
         }
         let cn = *self.f.node(d.callee);
-        if unsafe cn.as_data.member.path || cn.as_data.member.object == NODE_NONE {
+        if cn.as_member().path || cn.as_data.member.object == NODE_NONE {
             return -1;
         }
         let mobj = cn.as_data.member.object;
         if self.f.node(mobj).kind != NodeKind::NODE_IDENTIFIER {
             return -1;
         }
-        let blid = unsafe (&*self.f.ast).resolution(mobj);
+        let blid = self.f.a().resolution(mobj);
         if blid == NODE_NONE || self.f.node(blid).kind != NodeKind::NODE_INLINE_FOR {
             return -1;
         }
@@ -3365,7 +3368,7 @@ extend Lowerer {
         if d.args.len != 1 {
             return -1;
         }
-        let a0 = unsafe self.f.list(d.args)[0];
+        let a0 = self.f.list(d.args)[0];
         if self.f.node(a0).kind != NodeKind::NODE_LITERAL {
             return -1;
         }
@@ -3383,8 +3386,8 @@ extend Lowerer {
             vspan: tok::Span::empty(),
         };
         if node != NODE_NONE {
-            let da = unsafe &*(&*self.pkg).module_ast_const(dm);
-            let dsrc = unsafe (&*self.pkg).modules.at(dm as usize).source.as_str();
+            let da = self.p().module_ast_const(dm);
+            let dsrc = self.p().modules.at(dm as usize).source.as_str();
             for i in 0..da.metas.len() {
                 let m2 = *da.metas.at(i);
                 if m2.owner == node && dsrc.slice(m2.key.start as usize, m2.key.end as usize) == key {
@@ -3437,7 +3440,7 @@ extend Lowerer {
         if k == 2 {
             let mut rsp = tok::Span::empty();
             if v >= 0 {
-                let da = unsafe &*(&*self.pkg).module_ast_const(dm);
+                let da = self.p().module_ast_const(dm);
                 let ma = *da.metas.at(v as usize);
                 if ma.vkind == 2 {
                     rsp = ma.vspan;
@@ -3478,7 +3481,7 @@ extend Lowerer {
             }
             return -1;
         }
-        if k == NodeKind::NODE_UNARY && unsafe self.f.node(cond).as_data.unary.op == tt::TokenType::Bang {
+        if k == NodeKind::NODE_UNARY && self.f.node(cond).as_unary().op == tt::TokenType::Bang {
             let inner = self.binder_cond(self.f.node(cond).as_data.unary.operand);
             if inner >= 0 {
                 return 1 - inner;
@@ -3488,7 +3491,7 @@ extend Lowerer {
         if k != NodeKind::NODE_BINARY {
             return -1;
         }
-        let b = unsafe self.f.node(cond).as_data.binary;
+        let b = self.f.node(cond).as_binary();
         {
             let mut mmv: i64 = 0;
             let mut mdm2: ModuleId = 0;
@@ -3506,14 +3509,14 @@ extend Lowerer {
             if mk2 == 2 && (b.op == tt::TokenType::EqualEqual || b.op == tt::TokenType::BangEqual) {
                 let mlit2 = pick(mside == b.left, b.right, b.left);
                 let ln = *self.f.node(mlit2);
-                if ln.kind == NodeKind::NODE_LITERAL && unsafe ln.as_data.literal.token_type == tt::TokenType::StringLiteral {
+                if ln.kind == NodeKind::NODE_LITERAL && ln.as_literal().token_type == tt::TokenType::StringLiteral {
                     let want = self.src.slice((ln.span.start + 1) as usize, (ln.span.end - 1) as usize);
                     let mut eqv = false;
                     if mmv >= 0 {
-                        let da3 = unsafe &*(&*self.pkg).module_ast_const(mdm2);
+                        let da3 = self.p().module_ast_const(mdm2);
                         let ma3 = *da3.metas.at(mmv as usize);
                         if ma3.vkind == 2 {
-                            let dsrc3 = unsafe (&*self.pkg).modules.at(mdm2 as usize).source.as_str();
+                            let dsrc3 = self.p().modules.at(mdm2 as usize).source.as_str();
                             eqv = dsrc3.slice(ma3.vspan.start as usize, ma3.vspan.end as usize) == want;
                         }
                     } else {
@@ -3533,14 +3536,14 @@ extend Lowerer {
             mem = b.right;
             lit = b.left;
         }
-        if self.f.node(mem).kind != NodeKind::NODE_MEMBER || unsafe self.f.node(mem).as_data.member.path {
+        if self.f.node(mem).kind != NodeKind::NODE_MEMBER || self.f.node(mem).as_member().path {
             return -1;
         }
         let obj = self.f.node(mem).as_data.member.object;
         if self.f.node(obj).kind != NodeKind::NODE_IDENTIFIER {
             return -1;
         }
-        let lid = unsafe (&*self.f.ast).resolution(obj);
+        let lid = self.f.a().resolution(obj);
         if lid == NODE_NONE || self.f.node(lid).kind != NodeKind::NODE_INLINE_FOR {
             return -1;
         }
@@ -3564,7 +3567,7 @@ extend Lowerer {
             if vid == NODE_NONE {
                 return -1;
             }
-            let dax = unsafe &*(&*self.pkg).module_ast_const(dmx);
+            let dax = self.p().module_ast_const(dmx);
             mv = dax.at_const(vid).as_data.variant.payload.len;
         } else {
             return -1;
@@ -3580,7 +3583,7 @@ extend Lowerer {
     // decide): 1 or 0 when the engine folds it, else -1. Only the taken branch lowers, so the
     // dead one reaches no later stage and no emitted C.
     fn bc_cond(self: &mut Self, cond: NodeId) i32 {
-        let pk = unsafe &*self.pkg;
+        let pk = self.p();
         if pk.build_module < 0 || pk.cir == null || self.bc_closed(cond, pk.build_module, 0) != 2 {
             return -1;
         }
@@ -3622,18 +3625,18 @@ extend Lowerer {
                 r
             };
         }
-        if n.kind != NodeKind::NODE_IDENTIFIER && (n.kind != NodeKind::NODE_MEMBER || !unsafe n.as_data.member.path) {
+        if n.kind != NodeKind::NODE_IDENTIFIER && (n.kind != NodeKind::NODE_MEMBER || !n.as_member().path) {
             return 0;
         }
         let d = self.f.res(nid);
         if d.node == NODE_NONE {
             return 0;
         }
-        let dn = unsafe (*(&*self.pkg).module_ast_const(d.module)).at_const(d.node);
+        let dn = self.p().module_ast_const(d.module).at_const(d.node);
         if dn.kind == NodeKind::NODE_VARIANT {
             return 1;
         }
-        if dn.kind != NodeKind::NODE_CONST || unsafe dn.as_data.const_def.is_static_mut || unsafe dn.as_data.const_def.is_extern {
+        if dn.kind != NodeKind::NODE_CONST || dn.as_const_def().is_static_mut || dn.as_const_def().is_extern {
             return 0;
         }
         return ast::pick(d.module as i32 == bm, 2, 1);
@@ -3642,7 +3645,7 @@ extend Lowerer {
     // The body of the arm a `switch PROFILE` takes, when every arm is a string literal, an
     // alternative of them or `_`, and no arm has a guard; else NODE_NONE.
     fn bc_profile_arm(self: &Self, d: MatchData) NodeId {
-        let pk = unsafe &*self.pkg;
+        let pk = self.p();
         let vn = self.f.node(d.value);
         if vn.kind != NodeKind::NODE_IDENTIFIER || self.f.res(d.value).module as i32 != pk.build_module {
             return NODE_NONE;
@@ -3653,7 +3656,7 @@ extend Lowerer {
         }
         let mut taken = NODE_NONE;
         for i in 0..d.arms.len {
-            let ad = self.f.node(unsafe self.f.list(d.arms)[i as usize]).as_data.match_arm;
+            let ad = self.f.node(self.f.list(d.arms)[i as usize]).as_data.match_arm;
             if ad.guard != NODE_NONE {
                 return NODE_NONE;
             }
@@ -3662,10 +3665,7 @@ extend Lowerer {
             if pn.kind == NodeKind::NODE_PATTERN_OR {
                 hit = 0;
                 for j in 0..pn.as_data.pattern.children.len {
-                    let h = self.bc_profile_hit(
-                        unsafe self.f.list(pn.as_data.pattern.children)[j as usize],
-                        pk.profile_name(),
-                    );
+                    let h = self.bc_profile_hit(self.f.list(pn.as_data.pattern.children)[j as usize], pk.profile_name());
                     if h < 0 {
                         return NODE_NONE;
                     }
@@ -3693,7 +3693,7 @@ extend Lowerer {
             return -1;
         }
         let ln = self.f.node(pn.as_data.single.value);
-        if ln.kind != NodeKind::NODE_LITERAL || unsafe ln.as_data.literal.token_type != tt::TokenType::StringLiteral {
+        if ln.kind != NodeKind::NODE_LITERAL || ln.as_literal().token_type != tt::TokenType::StringLiteral {
             return -1;
         }
         let raw = ln.as_data.literal.raw;
@@ -3709,7 +3709,7 @@ extend Lowerer {
         if n.kind != NodeKind::NODE_BINARY {
             return -1;
         }
-        let bd = unsafe n.as_data.binary;
+        let bd = n.as_binary();
         let lk = self.f.node(bd.left).kind;
         let rk = self.f.node(bd.right).kind;
         let lm = lk == NodeKind::NODE_SIZEOF || lk == NodeKind::NODE_ALIGNOF;
@@ -3726,10 +3726,10 @@ extend Lowerer {
         // only zero comparisons fold: their outcome is a pure function of the args' ZST bits,
         // which is what lets instantiations share one folded body per bit signature
         {
-            if unsafe (&*self.pkg).cir == null {
+            if self.p().cir == null {
                 return -1;
             }
-            let cev0 = unsafe &mut *((&*self.pkg).cir as *mut iri::Interp);
+            let cev0 = unsafe &mut *(self.p().cir as *mut iri::Interp);
             let cv0 = cev0.eval(self.module, ln);
             if cv0.kind != iri::IV_INT || cv0.i != 0 {
                 return -1;
@@ -3797,10 +3797,10 @@ extend Lowerer {
     // The shared tail of the binder-const `if` fold: the constant side `mv` against the literal
     // side, honoring operand order for the ordered comparisons.
     fn binder_cond_cmp(self: &mut Self, cond: NodeId, mv: i64, lit: NodeId, mem_left: bool) i32 {
-        if unsafe (&*self.pkg).cir == null {
+        if self.p().cir == null {
             return -1;
         }
-        let cev = unsafe &mut *((&*self.pkg).cir as *mut iri::Interp);
+        let cev = unsafe &mut *(self.p().cir as *mut iri::Interp);
         let cv = cev.eval(self.module, lit);
         if cv.kind != iri::IV_INT {
             return -1;
@@ -3808,7 +3808,7 @@ extend Lowerer {
         // (a, b) in source operand order
         let a = pick(mem_left, mv, cv.i);
         let b = pick(mem_left, cv.i, mv);
-        let op = unsafe self.f.node(cond).as_data.binary.op;
+        let op = self.f.node(cond).as_binary().op;
         let mut r = false;
         if op == tt::TokenType::EqualEqual {
             r = a == b;
@@ -3831,7 +3831,7 @@ extend Lowerer {
     // Expand `inline for <bind> in fields/variants/payloads(..)` over the CONCRETE owner: the body
     // lowers once per copy with a frame on the stack. False = owner symbolic (caller falls back).
     fn expand_binder(self: &mut Self, id: NodeId) bool {
-        let d = unsafe self.f.ext(id).for_stmt;
+        let d = self.f.ext_for(id);
         let pt = self.nty(id);
         if pt == TYPE_NONE || self.f.ty(pt).kind != TypeKind::TYPE_FIELD_PROJECTION {
             return false;
@@ -3855,7 +3855,7 @@ extend Lowerer {
             return false;
         }
         let mut owner = self.reintern_ty(orm, ort);
-        if self.env.len() != 0 || unsafe (&*self.pkg).has_gen_syntax {
+        if self.env.len() != 0 || self.p().has_gen_syntax {
             owner = self.env_subst_ty(owner);
         }
         let mut dm0: ModuleId = 0;
@@ -3866,9 +3866,9 @@ extend Lowerer {
             // the placeholder for the per-instance re-lowering.
             return concrete_kind(self.f.ty(owner).kind);
         }
-        if unsafe (&*self.pkg).has_gen_syntax {
-            let da0 = unsafe &*(&*self.pkg).module_ast_const(dm0);
-            if da0.at_const(od0).kind == NodeKind::NODE_STRUCT && unsafe da0.ext(od0).aggregate.is_generative {
+        if self.p().has_gen_syntax {
+            let da0 = self.p().module_ast_const(dm0);
+            if da0.at_const(od0).kind == NodeKind::NODE_STRUCT && da0.ext_agg(od0).is_generative {
                 return false;
             }
         }
@@ -3877,8 +3877,8 @@ extend Lowerer {
         let sp = self.f.node(id).span;
         if mode == 2 {
             // payloads(v): shares the OUTER variants binder's subjects and current variant
-            let pav = unsafe self.f.list(cd.args)[0];
-            let outer = unsafe (&*self.f.ast).resolution(pav);
+            let pav = self.f.list(cd.args)[0];
+            let outer = self.f.a().resolution(pav);
             let ofi = self.proj_frame_of(outer);
             if ofi < 0 {
                 return false;
@@ -3891,7 +3891,7 @@ extend Lowerer {
             if vid == NODE_NONE {
                 return false;
             }
-            let dav = unsafe &*(&*self.pkg).module_ast_const(dmv);
+            let dav = self.p().module_ast_const(dmv);
             let np = dav.at_const(vid).as_data.variant.payload.len;
             let mut k: i64 = 0;
             while k < np as i64 {
@@ -3908,7 +3908,7 @@ extend Lowerer {
             return true;
         }
         for i in 0..cd.args.len {
-            let a = unsafe self.f.list(cd.args)[i as usize];
+            let a = self.f.list(cd.args)[i as usize];
             let op = self.lower_expr(a);
             if op == ir::IR_NONE {
                 return true; // consumed (error recorded)
@@ -3952,7 +3952,7 @@ extend Lowerer {
         if node == NODE_NONE {
             return false;
         }
-        let cev = unsafe &mut *((&*self.pkg).cir as *mut iri::Interp);
+        let cev = unsafe &mut *(self.p().cir as *mut iri::Interp);
         let cv = cev.eval(self.module, node);
         if cv.kind == iri::IV_INT {
             *out = cv.i;
@@ -3965,7 +3965,7 @@ extend Lowerer {
                 i -= 1;
                 let sb = *self.env.at(i);
                 if sb.pm == d.module && sb.pnode == d.node {
-                    let y = *unsafe (&*(&*self.pkg).module_ast_const(sb.am)).type_at(sb.at);
+                    let y = *self.p().module_ast_const(sb.am).type_at(sb.at);
                     if y.kind == TypeKind::TYPE_CONST {
                         *out = y.as_data.value;
                         return true;
@@ -3994,7 +3994,7 @@ extend Lowerer {
         if n.kind != NodeKind::NODE_MEMBER {
             return false;
         }
-        let md = unsafe n.as_data.member;
+        let md = n.as_member();
         if !self.node_name_eq(md.member, "len") {
             return false;
         }
@@ -4002,7 +4002,7 @@ extend Lowerer {
         if objn.kind != NodeKind::NODE_MEMBER {
             return false;
         }
-        let md2 = unsafe objn.as_data.member;
+        let md2 = objn.as_member();
         let is_fields = self.node_name_eq(md2.member, "fields");
         if !is_fields && !self.node_name_eq(md2.member, "variants") {
             return false;
@@ -4014,30 +4014,37 @@ extend Lowerer {
         if !self.is_intrinsic_callee(call.as_data.call.callee, "type_info") {
             return false;
         }
-        let mu = self.f.type_args(md2.object);
-        if mu == null || unsafe (*mu).n == 0 {
-            return false;
+        let mut tt = TYPE_NONE;
+        switch self.f.type_args_opt(md2.object) {
+            Some(mu) => {
+                if mu.n == 0 {
+                    return false;
+                }
+                tt = mu.args[0];
+            },
+            None => {
+                return false;
+            },
         }
         let mut tm = self.module;
-        let mut tt = unsafe (*mu).args[0];
         if !self.env_resolve(tt, &mut tm, &mut tt) {
             return false;
         }
-        let y = *unsafe (&*(&*self.pkg).module_ast_const(tm)).type_at(tt);
+        let y = *self.p().module_ast_const(tm).type_at(tt);
         let mut dm = tm;
         let mut dn = NODE_NONE;
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
             dm = y.module;
             dn = y.as_data.decl;
         } else if y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *unsafe (&*(&*self.pkg).module_ast_const(tm)).instance(y.as_data.inst);
+            let it = *self.p().module_ast_const(tm).instance(y.as_data.inst);
             dm = it.module;
             dn = it.decl;
         }
         if dn == NODE_NONE {
             return false;
         }
-        let cev = unsafe &mut *((&*self.pkg).cir as *mut iri::Interp);
+        let cev = unsafe &mut *(self.p().cir as *mut iri::Interp);
         *out = if is_fields {
             cev.field_count(dm, dn)
         } else {
@@ -4050,7 +4057,7 @@ extend Lowerer {
     // `payloads` binders: the CONCRETE-owner path expands per copy (expand_binder); a symbolic
     // owner keeps the IN_REFLECT placeholder and flags the body for per-instance re-lowering.
     fn lower_for(self: &mut Self, id: NodeId) {
-        let d = unsafe self.f.ext(id).for_stmt;
+        let d = self.f.ext_for(id);
         let sp = self.f.node(id).span;
         if self.f.node(d.iterable).kind == NodeKind::NODE_CALL {
             let cd = self.f.node(d.iterable).as_data.call;
@@ -4074,7 +4081,7 @@ extend Lowerer {
                 let ity = self.nty(id);
                 let mut argv = self.avget();
                 for i in 0..cd.args.len {
-                    let a = unsafe self.f.list(cd.args)[i as usize];
+                    let a = self.f.list(cd.args)[i as usize];
                     let op = self.lower_expr(a);
                     if op == ir::IR_NONE {
                         return;
@@ -4129,9 +4136,9 @@ extend Lowerer {
             self.fail_at("for-iterable", id);
             return;
         }
-        let rd = unsafe self.f.node(d.iterable).as_data.pattern_range;
+        let rd = self.f.node(d.iterable).as_pattern_range();
         let ity = self.nty(id);
-        if self.f.node(id).kind == NodeKind::NODE_INLINE_FOR && unsafe (&*self.pkg).cir != null {
+        if self.f.node(id).kind == NodeKind::NODE_INLINE_FOR && self.p().cir != null {
             // Physical unroll: inline-for bounds are compile-time constants. A const-generic bound
             // (`0..N`) is symbolic during the generic pre-pass and resolves only once an instance
             // binds N, so eval_bound consults the instance env; an open start counts from zero. When a
@@ -4208,14 +4215,14 @@ extend Lowerer {
         // unless cancellation checks are enabled.
         let mut tiny = false;
         if rd.end != NODE_NONE && ecst != ir::IR_NONE && self.counted_ty(ity) && !self.binding_mut(d.binding) && self.loop_ticks() {
-            let cancel_on = self.in_defer == 0 && self.chk_mask == 0 && unsafe (&*self.pkg).cancel_used && self.chk_enabled();
+            let cancel_on = self.in_defer == 0 && self.chk_mask == 0 && self.p().cancel_used && self.chk_enabled();
             let so = *self.t.operands.at(sop as usize);
             let ec = *self.t.constants.at(ecst as usize);
             if !cancel_on && so.kind == ir::OP_CONST && self.t.constants.at(so.data as usize).kind == ir::CK_INT && ec.kind == ir::CK_INT {
                 let lo = self.t.constants.at(so.data as usize).val;
                 let hi = ec.val;
                 let lim: u64 = pick(rd.inclusive, 63u64, 64u64);
-                let sg = !bt_is_unsigned(unsafe self.f.ty(ity).as_data.builtin);
+                let sg = !bt_is_unsigned(self.f.ty(ity).builtin());
                 tiny = if sg {
                     lo <= hi && (hi as u64).wrapping_sub(lo as u64) <= lim
                 } else {
@@ -4281,7 +4288,7 @@ extend Lowerer {
     // The range `s..e` of a loop `for x in iter::rev(s..e)` over a builtin integer whose binding the
     // body cannot assign, else NODE_NONE: such a loop counts down (`lower_for_rev`).
     fn rev_range(self: &mut Self, id: NodeId) NodeId {
-        let d = unsafe self.f.ext(id).for_stmt;
+        let d = self.f.ext_for(id);
         if self.f.node(id).kind == NodeKind::NODE_INLINE_FOR || self.f.node(d.iterable).kind != NodeKind::NODE_CALL {
             return NODE_NONE;
         }
@@ -4289,11 +4296,11 @@ extend Lowerer {
         if cd.args.len != 1 || !self.counted_ty(self.nty(id)) || self.binding_mut(d.binding) {
             return NODE_NONE;
         }
-        let r = unsafe self.f.list(cd.args)[0];
+        let r = self.f.list(cd.args)[0];
         if self.f.node(r).kind != NodeKind::NODE_RANGE {
             return NODE_NONE;
         }
-        let rd = unsafe self.f.node(r).as_data.pattern_range;
+        let rd = self.f.node(r).as_pattern_range();
         if rd.inclusive || rd.start == NODE_NONE || rd.end == NODE_NONE {
             return NODE_NONE;
         }
@@ -4301,11 +4308,11 @@ extend Lowerer {
             Some(ci) => DefId { module: ci_module(ci), node: ci_decl(ci) },
             None => DefId { module: 0, node: NODE_NONE },
         };
-        let p = unsafe &*self.pkg;
+        let p = self.p();
         if t.node == NODE_NONE || !p.modules.at(t.module as usize).prelude {
             return NODE_NONE;
         }
-        let a = unsafe &*p.module_ast_const(t.module);
+        let a = p.module_ast_const(t.module);
         if a.at_const(t.node).kind != NodeKind::NODE_FUNCTION {
             return NODE_NONE;
         }
@@ -4319,9 +4326,9 @@ extend Lowerer {
     // `for x in iter::rev(s..e)` (`rev_range`): x from e while x > s, stepping down by one before
     // the body, the values `e - 1` down to `s` the iterator yields.
     fn lower_for_rev(self: &mut Self, id: NodeId, range: NodeId) {
-        let d = unsafe self.f.ext(id).for_stmt;
+        let d = self.f.ext_for(id);
         let sp = self.f.node(id).span;
-        let rd = unsafe self.f.node(range).as_data.pattern_range;
+        let rd = self.f.node(range).as_pattern_range();
         let ity = self.nty(id);
         let sop = self.lower_expr(rd.start);
         if sop == ir::IR_NONE {
@@ -4380,7 +4387,7 @@ extend Lowerer {
         if y.kind != TypeKind::TYPE_BUILTIN {
             return false;
         }
-        let bt = (unsafe y.as_data.builtin) as u32;
+        let bt = y.builtin() as u32;
         return bt >= BuiltinType::BT_I8 as u32 && bt <= BuiltinType::BT_USIZE as u32;
     }
 
@@ -4480,17 +4487,17 @@ extend Lowerer {
             return false;
         }
         let it = *self.f.instance(y.as_data.inst);
-        let hit = unsafe (&*self.pkg).prelude_lookup("Range", true);
+        let hit = self.p().prelude_lookup("Range", true);
         return hit.node != NODE_NONE && it.module == hit.mid && it.decl == hit.node;
     }
 
     // The declared field ordinal + decl of `name` on struct `sd`; -1 when absent.
     fn field_of(self: &Self, sd: DefId, name: str, decl: &mut NodeId) i64 {
-        let a = unsafe &*(&*self.pkg).module_ast_const(sd.module);
-        let src = unsafe (&*self.pkg).modules.at(sd.module as usize).source.as_str();
+        let a = self.p().module_ast_const(sd.module);
+        let src = self.p().modules.at(sd.module as usize).source.as_str();
         let ms = a.ext(sd.node).aggregate.members;
         for i in 0..ms.len {
-            let fid = unsafe a.list(ms)[i as usize];
+            let fid = a.list(ms)[i as usize];
             if a.at_const(fid).kind != NodeKind::NODE_FIELD {
                 continue;
             }
@@ -4506,7 +4513,7 @@ extend Lowerer {
     // `for x in r` over a prelude Range VALUE: x from r.start while (r.inclusive ? x <= r.end
     // : x < r.end), stepping by one -- the emitter's established range-value semantics.
     fn lower_for_range_value(self: &mut Self, id: NodeId) {
-        let d = unsafe self.f.ext(id).for_stmt;
+        let d = self.f.ext_for(id);
         let sp = self.f.node(id).span;
         let rpl = self.lower_place(d.iterable);
         if rpl == ir::IR_NONE {
@@ -4585,18 +4592,26 @@ extend Lowerer {
     // continues while it yields the payload variant. This is the real protocol -- one call
     // terminator, one discriminant read, one downcast per iteration.
     fn lower_for_iter(self: &mut Self, id: NodeId, next_def: DefId) {
-        let d = unsafe self.f.ext(id).for_stmt;
+        let d = self.f.ext_for(id);
         let sp = self.f.node(id).span;
         let it_pl = self.lower_place(d.iterable);
         if it_pl == ir::IR_NONE {
             return;
         }
-        let mu = self.f.type_args(id);
-        if mu == null || unsafe (*mu).n == 0 {
-            self.fail_at("iter-opt-type", id);
-            return;
+        let mut opt_ty = TYPE_NONE;
+        switch self.f.type_args_opt(id) {
+            Some(mu) => {
+                if mu.n == 0 {
+                    self.fail_at("iter-opt-type", id);
+                    return;
+                }
+                opt_ty = mu.args[0];
+            },
+            None => {
+                self.fail_at("iter-opt-type", id);
+                return;
+            },
         }
-        let opt_ty = unsafe (*mu).args[0];
         let elem = self.nty(id);
         let mut ok_ord: i64 = -1;
         let vd = self.carrier_variant(opt_ty, "Some", "Ok", &mut ok_ord);
@@ -4658,7 +4673,7 @@ extend Lowerer {
     // `for` over an indexable sequence (array, slice, sequence value): an index loop over RV_LEN
     // with an explicit element load per iteration.
     fn lower_for_indexed(self: &mut Self, id: NodeId) {
-        let d = unsafe self.f.ext(id).for_stmt;
+        let d = self.f.ext_for(id);
         let sp = self.f.node(id).span;
         let mut ipl = self.lower_place(d.iterable);
         if ipl == ir::IR_NONE {
@@ -4944,7 +4959,7 @@ extend Lowerer {
         if d.node == NODE_NONE || sub == NODE_NONE {
             return -1;
         }
-        let da = unsafe &*(&*self.pkg).module_ast_const(d.module);
+        let da = self.p().module_ast_const(d.module);
         let nd = da.at_const(d.node);
         let ms = if nd.kind == NodeKind::NODE_VARIANT {
             nd.as_data.variant.payload
@@ -4954,7 +4969,7 @@ extend Lowerer {
             return -1;
         };
         for j in 0..ms.len {
-            if unsafe da.list(ms)[j as usize] == sub {
+            if da.list(ms)[j as usize] == sub {
                 return j;
             }
         }
@@ -4968,7 +4983,7 @@ extend Lowerer {
             return false;
         }
         let n = self.f.node(id);
-        let star = n.kind == NodeKind::NODE_UNARY && unsafe n.as_data.unary.op == tt::TokenType::Star;
+        let star = n.kind == NodeKind::NODE_UNARY && n.as_unary().op == tt::TokenType::Star;
         return n.kind == NodeKind::NODE_MEMBER || star || self.f.derefs(id) == null;
     }
 
@@ -4983,14 +4998,15 @@ extend Lowerer {
             let mut aop = NODE_NONE;
             let mut pty = TYPE_NONE;
             let n = self.f.node(id);
-            if n.kind == NodeKind::NODE_UNARY && unsafe n.as_data.unary.op == tt::TokenType::Ampersand {
-                let co = self.f.coercion(id);
-                if co != null && unsafe (*co).method.node == NODE_NONE {
-                    let target = unsafe (*co).target;
-                    if target != TYPE_NONE && self.f.ty(target).kind == TypeKind::TYPE_POINTER {
-                        aop = n.as_data.unary.operand;
-                        pty = target;
-                    }
+            if n.kind == NodeKind::NODE_UNARY && n.as_unary().op == tt::TokenType::Ampersand {
+                switch self.f.coercion_opt(id) {
+                    Some(co) => {
+                        if co.method.node == NODE_NONE && co.target != TYPE_NONE && self.f.ty(co.target).kind == TypeKind::TYPE_POINTER {
+                            aop = n.as_data.unary.operand;
+                            pty = co.target;
+                        }
+                    },
+                    None => {},
                 }
             }
             if aop != NODE_NONE {
@@ -5028,39 +5044,40 @@ extend Lowerer {
         // `Target*` and read the wrong storage.
         {
             let nk = self.f.node(id).kind;
-            let star = nk == NodeKind::NODE_UNARY && unsafe self.f.node(id).as_data.unary.op == tt::TokenType::Star;
+            let star = nk == NodeKind::NODE_UNARY && self.f.node(id).as_unary().op == tt::TokenType::Star;
             if nk != NodeKind::NODE_MEMBER && !star {
-                let du = self.f.derefs(id);
-                if du != null {
-                    let steps = unsafe (*du).n;
-                    for s in 0..steps {
-                        let m = unsafe (*du).method[s as usize];
-                        if m.node == NODE_NONE {
-                            continue; // a raw pointer/reference hop changes no representation
+                switch self.f.derefs_opt(id) {
+                    Some(du) => {
+                        for s in 0..du.n {
+                            let m = du.method[s as usize];
+                            if m.node == NODE_NONE {
+                                continue; // a raw pointer/reference hop changes no representation
+                            }
+                            let rt = du.recv[s as usize];
+                            let mut rt2 = self.deref_ret_ty(m, rt);
+                            if rt2 == TYPE_NONE {
+                                rt2 = rt;
+                            }
+                            let start = self.t.oper_pool.len() as u32;
+                            self.t.oper_pool.push(op);
+                            let rpl = self.emit_call_to(
+                                m,
+                                ir::IR_NONE,
+                                start,
+                                1,
+                                0,
+                                0,
+                                TYPE_NONE,
+                                TYPE_NONE,
+                                rt2,
+                                sp,
+                                ir::IR_NONE,
+                            );
+                            self.maybe_cancel_check(id, m, false, 0, rpl, rt2, sp);
+                            op = self.copy_op(rpl);
                         }
-                        let rt = unsafe (*du).recv[s as usize];
-                        let mut rt2 = self.deref_ret_ty(m, rt);
-                        if rt2 == TYPE_NONE {
-                            rt2 = rt;
-                        }
-                        let start = self.t.oper_pool.len() as u32;
-                        self.t.oper_pool.push(op);
-                        let rpl = self.emit_call_to(
-                            m,
-                            ir::IR_NONE,
-                            start,
-                            1,
-                            0,
-                            0,
-                            TYPE_NONE,
-                            TYPE_NONE,
-                            rt2,
-                            sp,
-                            ir::IR_NONE,
-                        );
-                        self.maybe_cancel_check(id, m, false, 0, rpl, rt2, sp);
-                        op = self.copy_op(rpl);
-                    }
+                    },
+                    None => {},
                 }
             }
         }
@@ -5069,17 +5086,25 @@ extend Lowerer {
         // borrows the array (`b` = the view kind), so an array temporary lives to the scope's end.
         // A call records the view as a conversion and keeps its array type.
         // Each conversion below stores into `dest` when no later one follows it.
-        let mut co = self.f.coercion(id);
+        let mut has_co = false;
+        let mut cov = CoerceUse {};
+        switch self.f.coercion_opt(id) {
+            Some(c) => {
+                has_co = true;
+                cov = c;
+            },
+            None => {},
+        }
         let dy = self.f.dyn_conv(id);
         {
             let ot = self.t.operands.at(op as usize).ty;
             if ot != TYPE_NONE && self.f.ty(ot).kind == TypeKind::TYPE_ARRAY {
                 let mut vt = self.nty(id);
-                if co != null && self.view_kind(unsafe (*co).target) != 0 {
-                    vt = unsafe (*co).target;
-                    co = null;
+                if has_co && self.view_kind(cov.target) != 0 {
+                    vt = cov.target;
+                    has_co = false;
                 }
-                let fin = pick(co == null && dy == null, dest, ir::IR_NONE);
+                let fin = pick(!has_co && dy == null, dest, ir::IR_NONE);
                 let vk = self.view_kind(vt);
                 if vk != 0 {
                     op = self.view_of(op, id, vt, vk, sp, fin);
@@ -5092,41 +5117,39 @@ extend Lowerer {
                 }
             }
         }
-        if co != null && self.view_kind(unsafe (*co).target) == 1 && self.view_kind(self.t.operands.at(op as usize).ty) == 2 {
+        if has_co && self.view_kind(cov.target) == 1 && self.view_kind(self.t.operands.at(op as usize).ty) == 2 {
             // `[]mut T` as `[]T`: the shared view borrows the view, as an array's view borrows it.
-            op = self.rv_out(pick(dy == null, dest, ir::IR_NONE), ir::rv(ir::RV_USE, op, 1, 0, unsafe (*co).target), sp);
+            op = self.rv_out(pick(dy == null, dest, ir::IR_NONE), ir::rv(ir::RV_USE, op, 1, 0, cov.target), sp);
             if op == WROTE {
                 return op;
             }
-            co = null;
+            has_co = false;
         }
-        if co != null && self.f.wide_lit(id) != null {
+        if has_co && self.f.wide_lit(id) != null {
             // a wide literal already CARRIES the target-width limbs: the widening `from` shim
             // would truncate through its scalar parameter, so the constant retypes instead
-            let target = unsafe (*co).target;
-            let wi = unsafe (&*(&*self.pkg).module_ast_const(self.body.module)).wide_lit_of(id);
+            let target = cov.target;
+            let wi = self.p().module_ast_const(self.body.module).wide_lit_of(id);
             return self.kop(ir::CK_WIDE, target, wi, sp);
         }
-        if co != null && unsafe (*co).method.node == NODE_NONE && self.f.ty(unsafe (*co).target).has_pat() && self.f.node(
-            id,
-        ).kind == NodeKind::NODE_ASSIGNMENT {
+        if has_co && cov.method.node == NODE_NONE && self.f.ty(cov.target).has_pat() && self.f.node(id).kind == NodeKind::NODE_ASSIGNMENT {
             // `x op= y` into a pattern type: `lower_assignment` checks the result; the unit value is no
             // conversion.
-            co = null;
+            has_co = false;
         }
-        if co != null && unsafe (*co).method.node == NODE_NONE && self.f.ty(unsafe (*co).target).has_pat() {
+        if has_co && cov.method.node == NODE_NONE && self.f.ty(cov.target).has_pat() {
             // Into a pattern type: the value, checked against the pattern.
-            let target = unsafe (*co).target;
+            let target = cov.target;
             self.lower_pat_check(op, target, sp);
             op = self.rv_out(pick(dy == null, dest, ir::IR_NONE), self.rv_use(op, target), sp);
             if op == WROTE {
                 return op;
             }
-            co = null;
+            has_co = false;
         }
-        if co != null {
-            let target = unsafe (*co).target;
-            let method = unsafe (*co).method;
+        if has_co {
+            let target = cov.target;
+            let method = cov.method;
             let ck: u8 = pick(method.node != NODE_NONE, ir::CAST_COERCE_FROM, ir::CAST_NUMERIC);
             op = self.rv_out(
                 pick(dy == null, dest, ir::IR_NONE),
@@ -5148,19 +5171,19 @@ extend Lowerer {
     // raw-pointer type?
     fn param_is_ptr(self: &mut Self, target: DefId, callee_op: ir::OperandId, i: u32) bool {
         if target.node != NODE_NONE {
-            let ca = unsafe &*(&*self.pkg).module_ast_const(target.module);
+            let ca = self.p().module_ast_const(target.module);
             let n = ca.at_const(target.node);
             if n.kind != NodeKind::NODE_FUNCTION || i >= ca.ext(target.node).function.params.len {
                 return false;
             }
-            let pn = ca.at_const(unsafe ca.list(ca.ext(target.node).function.params)[i as usize]).as_data.parameter.ty;
+            let pn = ca.at_const(ca.list(ca.ext(target.node).function.params)[i as usize]).as_data.parameter.ty;
             return pn != NODE_NONE && ca.at_const(pn).kind == NodeKind::NODE_POINTER_TYPE;
         }
         if callee_op == ir::IR_NONE {
             return false;
         }
         let fy = *self.f.ty(self.t.operands.at(callee_op as usize).ty);
-        let sa = unsafe &*(&*self.pkg).module_ast_const(self.module);
+        let sa = self.p().module_ast_const(self.module);
         if !fy.fn_sig() || i >= sa.sig_len(&fy, false) {
             return false;
         }
@@ -5184,7 +5207,7 @@ extend Lowerer {
             TypeQualifier::TYPE_QUAL_MUT as u8,
             TypeQualifier::TYPE_QUAL_CONST as u8,
         );
-        let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+        let sa = unsafe &mut *self.p().module_ast_ptr(self.module);
         let pt = sa.intern_type(Ty { kind: TYPE_POINTER, qualifier: q, as_data: TyAs { elem: y.as_data.elem } });
         let r = self.copy_op(self.rv_temp(ir::rv(ir::RV_CAST, op, self.cast_kind(ot, pt), 0, pt), sp));
         self.tp(ir::TP_CAST_ERASE, 0, e);
@@ -5226,9 +5249,13 @@ extend Lowerer {
                 self.f.node(call).as_data.call.callee,
                 "type_info",
             ) {
-                let mu = self.f.type_args(call);
-                if mu != null && unsafe (*mu).n != 0 {
-                    return self.intrinsic_value(ir::IN_TYPE_NAME, unsafe (*mu).args[0], ty, sp, dest);
+                switch self.f.type_args_opt(call) {
+                    Some(mu) => {
+                        if mu.n != 0 {
+                            return self.intrinsic_value(ir::IN_TYPE_NAME, mu.args[0], ty, sp, dest);
+                        }
+                    },
+                    None => {},
                 }
             }
         }
@@ -5262,7 +5289,7 @@ extend Lowerer {
         if k == NodeKind::NODE_UNARY {
             // `unsafe`/`move` are transparent over places: keep the operand's PLACE-ness (a
             // `&mut` receiver must mutate the real location, not a value temp)
-            let uop0 = unsafe self.f.node(id).as_data.unary.op;
+            let uop0 = self.f.node(id).as_unary().op;
             if uop0 == tt::TokenType::Unsafe || uop0 == tt::TokenType::Move {
                 if uop0 == tt::TokenType::Unsafe {
                     self.note_unsafe(id);
@@ -5270,10 +5297,10 @@ extend Lowerer {
                 let mut inner0 = self.f.node(id).as_data.unary.operand;
                 loop {
                     let inn = self.f.node(inner0);
-                    if inn.kind == NodeKind::NODE_UNARY && (unsafe inn.as_data.unary.op == tt::TokenType::Unsafe || unsafe inn.as_data.unary.op == tt::TokenType::Move) {
+                    if inn.kind == NodeKind::NODE_UNARY && (inn.as_unary().op == tt::TokenType::Unsafe || inn.as_unary().op == tt::TokenType::Move) {
                         let outer = inner0;
                         inner0 = inn.as_data.unary.operand;
-                        if unsafe inn.as_data.unary.op == tt::TokenType::Unsafe {
+                        if inn.as_unary().op == tt::TokenType::Unsafe {
                             self.note_unsafe(outer);
                         }
                         continue;
@@ -5281,7 +5308,7 @@ extend Lowerer {
                     break;
                 }
                 let ik = self.f.node(inner0).kind;
-                let deref0 = ik == NodeKind::NODE_UNARY && unsafe self.f.node(inner0).as_data.unary.op == tt::TokenType::Star;
+                let deref0 = ik == NodeKind::NODE_UNARY && self.f.node(inner0).as_unary().op == tt::TokenType::Star;
                 if ik == NodeKind::NODE_IDENTIFIER || ik == NodeKind::NODE_MEMBER || ik == NodeKind::NODE_INDEX || deref0 {
                     let pl = self.lower_place(id);
                     if pl == ir::IR_NONE {
@@ -5301,11 +5328,11 @@ extend Lowerer {
         if k == NodeKind::NODE_CALL {
             return self.lower_call(id, dest);
         }
-        if k == NodeKind::NODE_CAST && unsafe self.f.node(id).as_data.cast.checked {
+        if k == NodeKind::NODE_CAST && self.f.node(id).as_cast().checked {
             return self.lower_checked_cast(id, ty, dest);
         }
         if k == NodeKind::NODE_CAST {
-            let d = unsafe self.f.node(id).as_data.cast;
+            let d = self.f.node(id).as_cast();
             // the walk erases the borrow on any ref -> ptr cast
             let er9 = ty != TYPE_NONE && self.f.ty(ty).kind == TypeKind::TYPE_POINTER && self.nty(d.expression) != TYPE_NONE && self.f.ty(
                 self.nty(d.expression),
@@ -5316,10 +5343,10 @@ extend Lowerer {
                 let mut e = d.expression;
                 loop {
                     let en = self.f.node(e);
-                    if en.kind == NodeKind::NODE_UNARY && (unsafe en.as_data.unary.op == tt::TokenType::Move || unsafe en.as_data.unary.op == tt::TokenType::Unsafe) {
+                    if en.kind == NodeKind::NODE_UNARY && (en.as_unary().op == tt::TokenType::Move || en.as_unary().op == tt::TokenType::Unsafe) {
                         let outer = e;
                         e = en.as_data.unary.operand;
-                        if unsafe en.as_data.unary.op == tt::TokenType::Unsafe {
+                        if en.as_unary().op == tt::TokenType::Unsafe {
                             self.note_unsafe(outer);
                         }
                     } else {
@@ -5329,7 +5356,7 @@ extend Lowerer {
                 let mut aop = NODE_NONE;
                 {
                     let en = self.f.node(e);
-                    if en.kind == NodeKind::NODE_UNARY && unsafe en.as_data.unary.op == tt::TokenType::Ampersand && self.f.coercion(
+                    if en.kind == NodeKind::NODE_UNARY && en.as_unary().op == tt::TokenType::Ampersand && self.f.coercion(
                         e,
                     ) == null {
                         aop = en.as_data.unary.operand;
@@ -5360,13 +5387,13 @@ extend Lowerer {
                     let rd9 = self.f.res(d.ty);
                     let mut bb9: i32 = -1;
                     if rd9.node != NODE_NONE {
-                        bb9 = unsafe (&*self.pkg).builtin_of_decl(rd9.module, rd9.node);
+                        bb9 = self.p().builtin_of_decl(rd9.module, rd9.node);
                     } else if tk9 == NodeKind::NODE_IDENTIFIER {
                         bb9 = bt_of_name(self.src, self.f.node(d.ty).as_data.name.text);
                     } else {
                         let parts9 = self.f.node(d.ty).as_data.type_path.parts;
                         if parts9.len == 1 {
-                            bb9 = bt_of_name(self.src, self.f.node(unsafe self.f.list(parts9)[0]).as_data.name.text);
+                            bb9 = bt_of_name(self.src, self.f.node(self.f.list(parts9)[0]).as_data.name.text);
                         }
                     }
                     if bb9 >= 0 {
@@ -5468,12 +5495,12 @@ extend Lowerer {
     }
 
     fn lower_literal(self: &mut Self, id: NodeId) ir::OperandId {
-        let d = unsafe self.f.node(id).as_data.literal;
+        let d = self.f.node(id).as_literal();
         let ty = self.nty(id);
         let w = self.f.wide_lit(id);
         if w != null {
             // `val` carries the wide_lits pool INDEX (the emitter reads the limbs back by it)
-            let wi = unsafe (&*(&*self.pkg).module_ast_const(self.body.module)).wide_lit_of(id);
+            let wi = self.p().module_ast_const(self.body.module).wide_lit_of(id);
             return self.kop(ir::CK_WIDE, ty, wi, d.raw);
         }
         let t = d.token_type;
@@ -5515,7 +5542,7 @@ extend Lowerer {
     }
 
     fn lower_unary(self: &mut Self, id: NodeId, dest: ir::PlaceId) ir::OperandId {
-        let d = unsafe self.f.node(id).as_data.unary;
+        let d = self.f.node(id).as_unary();
         if d.op == tt::TokenType::Move || d.op == tt::TokenType::Unsafe {
             // `move` or `unsafe` over a value that is not a place (a literal, a closure, a call) is
             // that value: no temporary hides it from the analyses that read it. `lower_expr` noted
@@ -5536,9 +5563,7 @@ extend Lowerer {
             // no temporary holds it only to be dereferenced. A reborrow through a raw pointer holds
             // no loan either way.
             let on = *self.f.node(d.operand);
-            if on.kind == NodeKind::NODE_UNARY && unsafe on.as_data.unary.op == tt::TokenType::Star && self.f.derefs(
-                d.operand,
-            ) == null {
+            if on.kind == NodeKind::NODE_UNARY && on.as_unary().op == tt::TokenType::Star && self.f.derefs(d.operand) == null {
                 let inner = on.as_data.unary.operand;
                 let it = self.nty(inner);
                 let ik = self.f.node(inner).kind;
@@ -5588,7 +5613,7 @@ extend Lowerer {
                     pick(mutable == 1, TypeQualifier::TYPE_QUAL_MUT as u8, TypeQualifier::TYPE_QUAL_NONE as u8)
                 };
                 let pty = self.t.places.at(pl as usize).ty;
-                let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+                let sa = unsafe &mut *self.p().module_ast_ptr(self.module);
                 bty = sa.intern_type(Ty { kind: TYPE_REFERENCE, qualifier: q, as_data: TyAs { elem: pty } });
             }
             return self.rv_out(dest, ir::rv(rk, pl, mutable, 0, bty), sp);
@@ -5605,7 +5630,7 @@ extend Lowerer {
         }
         // A negative wide literal records its (two's-complemented) limbs on the UNARY node.
         if self.f.wide_lit(id) != null {
-            let wi = unsafe (&*(&*self.pkg).module_ast_const(self.body.module)).wide_lit_of(id);
+            let wi = self.p().module_ast_const(self.body.module).wide_lit_of(id);
             return self.kop(ir::CK_WIDE, ty, wi, sp);
         }
         // A negative integer literal folds to ONE constant; a spelled value too wide for the
@@ -5628,7 +5653,7 @@ extend Lowerer {
                         let mut ty9 = ty;
                         if (v9 < -2147483648 || v9 > 2147483647) && ty9 != TYPE_NONE {
                             let yv = *self.f.ty(ty9);
-                            if yv.kind == TypeKind::TYPE_BUILTIN && (unsafe yv.as_data.builtin == BuiltinType::BT_I32 || unsafe yv.as_data.builtin == BuiltinType::BT_I16 || unsafe yv.as_data.builtin == BuiltinType::BT_I8) {
+                            if yv.kind == TypeKind::TYPE_BUILTIN && (yv.builtin() == BuiltinType::BT_I32 || yv.builtin() == BuiltinType::BT_I16 || yv.builtin() == BuiltinType::BT_I8) {
                                 ty9 = Ast::builtin(BuiltinType::BT_I64);
                             }
                         }
@@ -5760,7 +5785,7 @@ extend Lowerer {
 
     // Whether variant `vd` carries a payload.
     const fn has_payload(self: &Self, vd: DefId) bool {
-        return unsafe (&*(&*self.pkg).module_ast_const(vd.module)).at_const(vd.node).as_data.variant.payload.len != 0;
+        return self.p().module_ast_const(vd.module).at_const(vd.node).as_data.variant.payload.len != 0;
     }
 
     // The variant spelled `n1` or `n2` of enum-carrier type `t` (Option/Result, an enum or its
@@ -5789,14 +5814,14 @@ extend Lowerer {
         if e.node == NODE_NONE {
             return e;
         }
-        let a = unsafe &*(&*self.pkg).module_ast_const(e.module);
+        let a = self.p().module_ast_const(e.module);
         if a.at_const(e.node).kind != NodeKind::NODE_ENUM {
             return DefId { module: 0, node: NODE_NONE };
         }
-        let src = unsafe (&*self.pkg).modules.at(e.module as usize).source.as_str();
+        let src = self.p().modules.at(e.module as usize).source.as_str();
         let ms = a.ext(e.node).aggregate.members;
         for j in 0..ms.len {
-            let vn = unsafe a.list(ms)[j as usize];
+            let vn = a.list(ms)[j as usize];
             let nsp = a.at_const(a.at_const(vn).as_data.variant.name).as_data.name.text;
             let nm = src.slice(nsp.start as usize, nsp.end as usize);
             if nm == n1 || nm == n2 {
@@ -5849,7 +5874,7 @@ extend Lowerer {
     // Whether node `id` is an `&&` or `||`.
     const fn short_circuit(self: &Self, id: NodeId) bool {
         let n = self.f.node(id);
-        return n.kind == NodeKind::NODE_BINARY && (unsafe n.as_data.binary.op == tt::TokenType::AmpersandAmpersand || unsafe n.as_data.binary.op == tt::TokenType::PipePipe || unsafe n.as_data.binary.op == tt::TokenType::Implies);
+        return n.kind == NodeKind::NODE_BINARY && (n.as_binary().op == tt::TokenType::AmpersandAmpersand || n.as_binary().op == tt::TokenType::PipePipe || n.as_binary().op == tt::TokenType::Implies);
     }
 
     // The work of binary node `id` before its left operand: the result place of `&&`/`||`, which is
@@ -5865,7 +5890,7 @@ extend Lowerer {
     // into `rpl`, `lower_binary`); `rpl` is its setup place, and the value lands in `dest`
     // (`rv_out`).
     fn lower_binary_rest(self: &mut Self, id: NodeId, rpl: ir::PlaceId, lop: ir::OperandId, dest: ir::PlaceId) ir::OperandId {
-        let d = unsafe self.f.node(id).as_data.binary;
+        let d = self.f.node(id).as_binary();
         let ty = self.nty(id);
         let sp = self.f.node(id).span;
         if d.op == tt::TokenType::AmpersandAmpersand || d.op == tt::TokenType::PipePipe || d.op == tt::TokenType::Implies {
@@ -5973,7 +5998,7 @@ extend Lowerer {
         if !cmp || raw == TYPE_NONE || raw == TYPE_ERROR {
             return false;
         }
-        let rk = unsafe (&*(&*self.pkg).module_ast_const(self.module)).type_at(raw).kind;
+        let rk = self.p().module_ast_const(self.module).type_at(raw).kind;
         return rk == TypeKind::TYPE_GENERIC || rk == TypeKind::TYPE_ASSOC;
     }
 
@@ -6062,7 +6087,7 @@ extend Lowerer {
                 } else {
                     ro.data
                 };
-                let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+                let sa = unsafe &mut *self.p().module_ast_ptr(self.module);
                 let rty = sa.intern_type(
                     Ty { kind: TYPE_REFERENCE, as_data: TyAs { elem: self.t.places.at(pl as usize).ty } },
                 );
@@ -6104,34 +6129,34 @@ extend Lowerer {
 
     // Whether parameter `i` of function `f` is declared a reference.
     const fn param_is_ref(self: &Self, f: DefId, i: u32) bool {
-        let fa = unsafe (&*self.pkg).module_ast_const(f.module);
-        let fnn = unsafe (*fa).at_const(f.node);
-        if fnn.kind != NodeKind::NODE_FUNCTION || i >= unsafe (*fa).ext(f.node).function.params.len {
+        let fa = self.p().module_ast_const(f.module);
+        let fnn = fa.at_const(f.node);
+        if fnn.kind != NodeKind::NODE_FUNCTION || i >= fa.ext(f.node).function.params.len {
             return false;
         }
-        let pn = unsafe (*fa).at_const(unsafe (*fa).list(unsafe (*fa).ext(f.node).function.params)[i as usize]);
+        let pn = fa.at_const(fa.list(fa.ext(f.node).function.params)[i as usize]);
         if pn.kind != NodeKind::NODE_PARAMETER || pn.as_data.parameter.ty == NODE_NONE {
             return false;
         }
-        return unsafe (*fa).at_const(pn.as_data.parameter.ty).kind == NodeKind::NODE_REFERENCE_TYPE;
+        return fa.at_const(pn.as_data.parameter.ty).kind == NodeKind::NODE_REFERENCE_TYPE;
     }
 
     // Copy the checker's bound generic arguments for `node` into targ_pool; returns the count
     // (the range starts at the pool length the caller sampled first).
     fn copy_targs(self: &mut Self, node: NodeId) u32 {
-        let mu = self.f.type_args(node);
-        if mu == null {
-            return 0;
-        }
-        let n = unsafe (*mu).n;
-        for i in 0..n {
-            if unsafe (*mu).args[i as usize] == TYPE_ERROR {
-                self.fail_at(ERR_TYPE_SLUG, node);
-            }
-            let ta = self.proj_subst_ty(unsafe (*mu).args[i as usize]);
-            self.body.targ_pool.push(ta);
-        }
-        return n;
+        return switch self.f.type_args_opt(node) {
+            Some(mu) => {
+                for i in 0..mu.n {
+                    if mu.args[i as usize] == TYPE_ERROR {
+                        self.fail_at(ERR_TYPE_SLUG, node);
+                    }
+                    let ta = self.proj_subst_ty(mu.args[i as usize]);
+                    self.body.targ_pool.push(ta);
+                }
+                mu.n
+            },
+            None => 0,
+        };
     }
 
     // Shared call emission: args already in oper_pool[start, start+n); `iface` is the conformance a
@@ -6210,7 +6235,7 @@ extend Lowerer {
         if callee.node == NODE_NONE {
             return ir::CI_NONE;
         }
-        let a = unsafe &*(&*self.pkg).module_ast_const(callee.module);
+        let a = self.p().module_ast_const(callee.module);
         let nd = a.at_const(callee.node);
         if nd.kind != NodeKind::NODE_FUNCTION || !a.ext(callee.node).function.is_extern() {
             return ir::CI_NONE;
@@ -6221,7 +6246,7 @@ extend Lowerer {
         } else {
             a.at_const(a.ext_name(callee.node)).as_data.name.text
         };
-        let src = unsafe (&*self.pkg).modules.at(callee.module as usize).source.as_str();
+        let src = self.p().modules.at(callee.module as usize).source.as_str();
         let k = ir::ci_of_name(src.slice(nsp.start as usize, nsp.end as usize));
         if k == ir::CI_NONE || ir::ci_arity(k) != n {
             return ir::CI_NONE;
@@ -6254,13 +6279,11 @@ extend Lowerer {
         {
             let vd = self.path_res(d.callee);
             let vk = self.decl_kind(vd);
-            let is_tuple_ctor = vk == NodeKind::NODE_STRUCT && unsafe (&*(&*self.pkg).module_ast_const(vd.module)).ext(
-                vd.node,
-            ).aggregate.is_tuple;
+            let is_tuple_ctor = vk == NodeKind::NODE_STRUCT && unsafe self.p().module_ast_const(vd.module).ext(vd.node).aggregate.is_tuple;
             if vd.node != NODE_NONE && (vk == NodeKind::NODE_VARIANT || is_tuple_ctor) {
                 let mut argv = self.avget();
                 for i in 0..d.args.len {
-                    let op = self.lower_expr(unsafe self.f.list(d.args)[i as usize]);
+                    let op = self.lower_expr(self.f.list(d.args)[i as usize]);
                     if op == ir::IR_NONE {
                         return ir::IR_NONE;
                     }
@@ -6280,7 +6303,7 @@ extend Lowerer {
             Some(v) => {
                 // A field callee (`t.1()`, `w.f()`) whose type names a function item records that
                 // function with no receiver slot: it calls the stored value, like a fn-pointer field.
-                if ck != NodeKind::NODE_MEMBER || unsafe self.f.node(d.callee).as_data.member.path || (v & 0xFFu64) != 0 {
+                if ck != NodeKind::NODE_MEMBER || self.f.node(d.callee).as_member().path || (v & 0xFFu64) != 0 {
                     target = DefId { module: ci_module(v), node: ci_decl(v) };
                 }
             },
@@ -6308,17 +6331,21 @@ extend Lowerer {
         // `type_info::<T>()` / `zeroed::<T>()`: compiler intrinsics, not resolved functions.
         if target.node == NODE_NONE && self.is_intrinsic_callee(d.callee, "type_info") {
             // the subject type rides in `b` so the backend can name the exported descriptor
-            let mu = self.f.type_args(id);
             let mut bt9 = TYPE_NONE;
-            if mu != null && unsafe (*mu).n != 0 {
-                bt9 = unsafe (*mu).args[0];
+            switch self.f.type_args_opt(id) {
+                Some(mu) => {
+                    if mu.n != 0 {
+                        bt9 = mu.args[0];
+                    }
+                },
+                None => {},
             }
             return self.intrinsic_value(ir::IN_TYPE_INFO, bt9, ty, sp, dest);
         }
         // `dyn_cast::<T>(v)`: ordinary IR -- a vtable type-id test branching into Some/None
         // construction, so every downstream pass (drops, borrows, backend) sees plain code.
         if target.node == NODE_NONE && self.is_intrinsic_callee(d.callee, "dyn_cast") && d.args.len == 1 {
-            let av = self.lower_expr(unsafe self.f.list(d.args)[0]);
+            let av = self.lower_expr(self.f.list(d.args)[0]);
             if av == ir::IR_NONE {
                 return ir::IR_NONE;
             }
@@ -6376,10 +6403,14 @@ extend Lowerer {
         }
         if target.node == NODE_NONE && self.is_intrinsic_callee(d.callee, "dangling") {
             // the pointee rides in `b` so the backend can pick the sentinel alignment
-            let mu = self.f.type_args(id);
             let mut bt9 = TYPE_NONE;
-            if mu != null && unsafe (*mu).n != 0 {
-                bt9 = unsafe (*mu).args[0];
+            switch self.f.type_args_opt(id) {
+                Some(mu) => {
+                    if mu.n != 0 {
+                        bt9 = mu.args[0];
+                    }
+                },
+                None => {},
             }
             return self.intrinsic_value(ir::IN_DANGLING, bt9, ty, sp, dest);
         }
@@ -6401,7 +6432,7 @@ extend Lowerer {
         // `x.free()` with no resolved method (a dyn value, or a synthesized destructor): destruction
         // IS the call. Lower it as an explicit drop so the analyses see the consume and the backend
         // prints glue.
-        if target.node == NODE_NONE && unsafe (&*self.f.ast).is_free_call(id, self.src) {
+        if target.node == NODE_NONE && self.f.a().is_free_call(id, self.src) {
             let obj = self.f.node(d.callee).as_data.member.object;
             let opl = self.lower_place(obj);
             if opl == ir::IR_NONE {
@@ -6417,7 +6448,7 @@ extend Lowerer {
         }
         let mut argv = self.avget();
         let mut callee_op = ir::IR_NONE;
-        if ck == NodeKind::NODE_MEMBER && !unsafe self.f.node(d.callee).as_data.member.path && target.node != NODE_NONE {
+        if ck == NodeKind::NODE_MEMBER && !self.f.node(d.callee).as_member().path && target.node != NODE_NONE {
             let recv = self.f.node(d.callee).as_data.member.object;
             // A receiver that resolved through the checker's auto-deref chain lowers each hop
             // (exactly as `*x` and field access do), so the operand the call carries has the
@@ -6447,10 +6478,10 @@ extend Lowerer {
             }
             // A by-value receiver is a USER consumption (the walk's check_call_receiver move);
             // Deref-adapted receivers are borrowed through the impl instead.
-            let fa1 = unsafe &*(&*self.pkg).module_ast_const(target.module);
+            let fa1 = self.p().module_ast_const(target.module);
             let tf1 = fa1.at_const(target.node);
             if tf1.kind == NodeKind::NODE_FUNCTION && fa1.ext(target.node).function.params.len >= 1 {
-                let p1 = unsafe fa1.list(fa1.ext(target.node).function.params)[0];
+                let p1 = fa1.list(fa1.ext(target.node).function.params)[0];
                 let pt1 = fa1.at_const(p1).as_data.parameter.ty;
                 let mut ptk1 = NodeKind::NODE_NONE_KIND;
                 if pt1 != NODE_NONE {
@@ -6520,7 +6551,7 @@ extend Lowerer {
             lst = ik >> 8 == ir::SI_SIMD && ir::simd_op(ik as u8).rule == ir::SR_INDEX;
         }
         for i in 0..d.args.len {
-            let a = unsafe self.f.list(d.args)[i as usize];
+            let a = self.f.list(d.args)[i as usize];
             if lst && i + 1 == d.args.len {
                 self.list_node = a;
                 continue;
@@ -6544,9 +6575,9 @@ extend Lowerer {
             // call of its own (`x.m::<u8>().get()`), whose arguments are not this call's. A member of
             // an extend without parameters (`extend String { fn mk() .. }`) binds none, so the
             // qualifier's (`String<Global>`) are not its call's.
-            if tn == 0 && self.f.node(d.callee).kind == NodeKind::NODE_MEMBER && unsafe self.f.node(d.callee).as_data.member.path && (target.node == NODE_NONE || unsafe (*(&*self.pkg).module_ast_const(
+            if tn == 0 && self.f.node(d.callee).kind == NodeKind::NODE_MEMBER && self.f.node(d.callee).as_member().path && (target.node == NODE_NONE || self.p().module_ast_const(
                 target.module,
-            )).extend_arity(target.node) != 0) {
+            ).extend_arity(target.node) != 0) {
                 let ob9 = self.f.node(d.callee).as_data.member.object;
                 tn = self.copy_targs(ob9);
                 if tn == 0 {
@@ -6567,7 +6598,7 @@ extend Lowerer {
                     let mut it9 = TyInstance {};
                     if is_ty9 && oty9 != TYPE_NONE && self.f.targs_of(oty9, &mut it9) {
                         for k9 in 0..it9.n {
-                            self.body.targ_pool.push(unsafe it9.args[k9 as usize]);
+                            self.body.targ_pool.push(it9.args[k9 as usize]);
                         }
                         tn = it9.n;
                     }
@@ -6594,22 +6625,22 @@ extend Lowerer {
             // `Type::<Args>::f::<U>()`: the qualifying instance names the receiver of a function
             // whose own arguments are the call's.
             let in9 = self.f.node(d.callee).as_data.specialization.expression;
-            if self.f.node(in9).kind == NodeKind::NODE_MEMBER && unsafe self.f.node(in9).as_data.member.path {
+            if self.f.node(in9).kind == NodeKind::NODE_MEMBER && self.f.node(in9).as_member().path {
                 pm9 = in9;
                 let q9 = self.nty(self.f.node(in9).as_data.member.object);
                 if q9 != TYPE_NONE && (self.f.ty(q9).kind == TypeKind::TYPE_INSTANCE || self.f.ty(q9).is_vec()) {
                     impl9 = q9;
                 }
             }
-        } else if ck == NodeKind::NODE_MEMBER && unsafe self.f.node(d.callee).as_data.member.path {
+        } else if ck == NodeKind::NODE_MEMBER && self.f.node(d.callee).as_member().path {
             pm9 = d.callee;
             // `Type::<Args>::f(..)`: the qualifying instance names the receiver of an associated
             // function of a generic extend (it has no receiver value), and of a function with
             // parameters of its own (the call's bound args are the function's, as under a turbofish).
-            let fa9 = unsafe (&*self.pkg).module_ast_const(target.module);
-            if target.node != NODE_NONE && (unsafe (*fa9).extend_arity(target.node) > 0 && !unsafe (&*self.pkg).self_first(
+            let fa9 = self.p().module_ast_const(target.module);
+            if target.node != NODE_NONE && (fa9.extend_arity(target.node) > 0 && !self.p().self_first(target) || self.decl_kind(
                 target,
-            ) || self.decl_kind(target) == NodeKind::NODE_FUNCTION && unsafe (*fa9).ext(target.node).function.generics.len != 0) {
+            ) == NodeKind::NODE_FUNCTION && fa9.ext(target.node).function.generics.len != 0) {
                 let q9 = self.nty(self.f.node(d.callee).as_data.member.object);
                 if q9 != TYPE_NONE && (self.f.ty(q9).kind == TypeKind::TYPE_INSTANCE || self.f.ty(q9).is_vec()) {
                     impl9 = q9;
@@ -6617,12 +6648,12 @@ extend Lowerer {
             }
         }
         if impl9 == TYPE_NONE && pm9 != NODE_NONE && target.node != NODE_NONE && iface_of_member(
-            unsafe &*(&*self.pkg).module_ast_const(target.module),
+            self.p().module_ast_const(target.module),
             target.node,
         ) != NODE_NONE {
             let od9 = self.f.res(self.f.node(pm9).as_data.member.object);
             if od9.node != NODE_NONE && (self.decl_kind(od9) == NodeKind::NODE_GENERIC_PARAM || self.decl_kind(od9) == NodeKind::NODE_INTERFACE) {
-                let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+                let sa = unsafe &mut *self.p().module_ast_ptr(self.module);
                 impl9 = sa.intern_type(Ty { kind: TYPE_GENERIC, module: od9.module, as_data: TyAs { decl: od9.node } });
             } else {
                 impl9 = self.nty(self.f.node(pm9).as_data.member.object);
@@ -6651,14 +6682,14 @@ extend Lowerer {
     fn chk_enabled(self: &mut Self) bool {
         if self.chk_on == 0 {
             self.chk_on = 1;
-            let pk = unsafe &*self.pkg;
+            let pk = self.p();
             let ow = self.body.owner;
             if pk.cancel_state == 1 && ow.node != NODE_NONE {
                 let probe = pk.sugar_item(loader::SugarItem::SI_CANCEL_PROBE);
                 let lbegin = pk.sugar_item(loader::SugarItem::SI_CANCEL_LBEGIN);
                 let lend = pk.sugar_item(loader::SugarItem::SI_CANCEL_LEND);
                 if probe.node != NODE_NONE && lbegin.node != NODE_NONE && lend.node != NODE_NONE {
-                    let osp = unsafe (&*pk.module_ast_const(ow.module)).at_const(ow.node).span;
+                    let osp = pk.module_ast_const(ow.module).at_const(ow.node).span;
                     if pk.co_on(ow.module, osp) && pk.modules.at(ow.module as usize).path.as_str() != "std::parallel::runtime" {
                         self.chk_on = 2;
                         let rt = pk.find("std::parallel::runtime");
@@ -6701,7 +6732,7 @@ extend Lowerer {
         if !self.chk_enabled() {
             return false;
         }
-        let pk = unsafe &*self.pkg;
+        let pk = self.p();
         if is_fn_value {
             if !pk.cancel_fnv {
                 return false;
@@ -6724,7 +6755,7 @@ extend Lowerer {
         if target.node == NODE_NONE {
             return false;
         }
-        let ta = unsafe &*pk.module_ast_const(target.module);
+        let ta = pk.module_ast_const(target.module);
         if ta.at_const(target.node).kind != NodeKind::NODE_FUNCTION {
             return false;
         }
@@ -6783,7 +6814,7 @@ extend Lowerer {
         if !self.chk_callee(target, is_fn_value, nargs, ty) {
             return;
         }
-        let pk = unsafe &*self.pkg;
+        let pk = self.p();
         let probe = pk.sugar_item(loader::SugarItem::SI_CANCEL_PROBE);
         let it = Ast::builtin(BuiltinType::BT_I32);
         let c0 = self.t.oper_pool.len() as u32;
@@ -6848,7 +6879,7 @@ extend Lowerer {
         if !self.chk_callee(target, is_fn_value, nargs, ty) {
             return;
         }
-        let pk = unsafe &*self.pkg;
+        let pk = self.p();
         let probe = pk.sugar_item(loader::SugarItem::SI_CANCEL_PROBE);
         let it = Ast::builtin(BuiltinType::BT_I32);
         let ut = Ast::builtin(BuiltinType::BT_VOID);
@@ -6937,11 +6968,11 @@ extend Lowerer {
             let k = nd.kind;
             if k == NodeKind::NODE_CALL {
                 let c = nd.as_data.call.callee;
-                if self.f.node(c).kind == NodeKind::NODE_MEMBER && !unsafe self.f.node(c).as_data.member.path {
+                if self.f.node(c).kind == NodeKind::NODE_MEMBER && !self.f.node(c).as_member().path {
                     self.chk_nodes.push(self.f.node(c).as_data.member.object);
                 }
             } else if k == NodeKind::NODE_MEMBER {
-                if !unsafe nd.as_data.member.path {
+                if !nd.as_member().path {
                     self.chk_nodes.push(nd.as_data.member.object);
                 }
             } else if k == NodeKind::NODE_UNARY {
@@ -6950,7 +6981,7 @@ extend Lowerer {
                 self.chk_nodes.push(nd.as_data.cast.expression);
             } else if k == NodeKind::NODE_BINARY {
                 self.chk_nodes.push(nd.as_data.binary.left);
-                let bo = unsafe nd.as_data.binary.op;
+                let bo = nd.as_binary().op;
                 if bo == tt::TokenType::AmpersandAmpersand || bo == tt::TokenType::PipePipe || bo == tt::TokenType::Implies {
                     self.chk_nodes.push(nd.as_data.binary.right);
                 }
@@ -6963,7 +6994,7 @@ extend Lowerer {
                 let md = nd.as_data.match_expr;
                 self.chk_nodes.push(md.value);
                 for a in 0..md.arms.len {
-                    self.chk_nodes.push(self.f.node(unsafe self.f.list(md.arms)[a as usize]).as_data.match_arm.body);
+                    self.chk_nodes.push(self.f.node(self.f.list(md.arms)[a as usize]).as_data.match_arm.body);
                 }
             } else if k == NodeKind::NODE_IF {
                 let fd = nd.as_data.if_stmt;
@@ -6993,8 +7024,8 @@ extend Lowerer {
         if d.node == NODE_NONE || d.module != self.module {
             return ir::IR_NONE;
         }
-        let dn = unsafe (&*(&*self.pkg).module_ast_const(d.module)).at_const(d.node);
-        if dn.kind != NodeKind::NODE_LET || dn.as_data.let_stmt.value != NODE_NONE || unsafe dn.as_data.let_stmt.is_mutable {
+        let dn = self.p().module_ast_const(d.module).at_const(d.node);
+        if dn.kind != NodeKind::NODE_LET || dn.as_data.let_stmt.value != NODE_NONE || dn.as_let().is_mutable {
             return ir::IR_NONE;
         }
         return self.local_of(d.node);
@@ -7024,8 +7055,8 @@ extend Lowerer {
                 if d.node == NODE_NONE || d.module != self.module {
                     return true;
                 }
-                let dn = unsafe (&*(&*self.pkg).module_ast_const(d.module)).at_const(d.node);
-                if dn.kind != NodeKind::NODE_LET || dn.as_data.let_stmt.value != NODE_NONE || !unsafe dn.as_data.let_stmt.is_mutable {
+                let dn = self.p().module_ast_const(d.module).at_const(d.node);
+                if dn.kind != NodeKind::NODE_LET || dn.as_data.let_stmt.value != NODE_NONE || !dn.as_let().is_mutable {
                     return true;
                 }
                 let l = self.local_of(d.node);
@@ -7035,9 +7066,9 @@ extend Lowerer {
                 let tk = self.f.ty(self.t.locals.at(l as usize).ty).kind;
                 return tk == TypeKind::TYPE_BUILTIN || tk == TypeKind::TYPE_POINTER;
             }
-            if nd.kind == NodeKind::NODE_MEMBER && !unsafe nd.as_data.member.path {
+            if nd.kind == NodeKind::NODE_MEMBER && !nd.as_member().path {
                 n = nd.as_data.member.object;
-            } else if nd.kind == NodeKind::NODE_UNARY && unsafe nd.as_data.unary.op == tt::TokenType::Star {
+            } else if nd.kind == NodeKind::NODE_UNARY && nd.as_unary().op == tt::TokenType::Star {
                 n = nd.as_data.unary.operand;
             } else if nd.kind == NodeKind::NODE_INDEX {
                 let ik = self.f.node(nd.as_data.index.index).kind;
@@ -7054,7 +7085,7 @@ extend Lowerer {
     // The cancellation ladder in the open block: masked cleanup of every defer and scope local,
     // then a cancel return; writing continues in `next`.
     fn cancel_ladder(self: &mut Self, next: ir::BlockId, sp: tok::Span) {
-        let pk = unsafe &*self.pkg;
+        let pk = self.p();
         let ut = Ast::builtin(BuiltinType::BT_VOID);
         let b0 = self.t.oper_pool.len() as u32;
         let _ = self.emit_call(
@@ -7107,8 +7138,8 @@ extend Lowerer {
 
     // Whether `f` is an `@intrinsic` function: a call lowers to the operation it names.
     const fn is_intrinsic_fn(self: &Self, f: DefId) bool {
-        let n = unsafe (&*(&*self.pkg).module_ast_const(f.module)).at_const(f.node);
-        return n.kind == NodeKind::NODE_FUNCTION && unsafe (&*(&*self.pkg).module_ast_const(f.module)).ext(f.node).function.is_intrinsic();
+        let n = self.p().module_ast_const(f.module).at_const(f.node);
+        return n.kind == NodeKind::NODE_FUNCTION && self.p().module_ast_const(f.module).ext(f.node).function.is_intrinsic();
     }
 
     // The place operand `op` reads, or a temp holding it.
@@ -7151,11 +7182,11 @@ extend Lowerer {
             self.fail_at(UNKNOWN_INTRINSIC_SLUG, NODE_NONE);
             return ir::IR_NONE;
         }
-        let fa = unsafe &*(&*self.pkg).module_ast_const(f.module);
+        let fa = self.p().module_ast_const(f.module);
         let ps = fa.ext(f.node).function.params;
         for i in 0..ops.len() {
             let ot = self.t.operands.at(ops[i] as usize).ty;
-            let pt = fa.at_const(unsafe fa.list(ps)[i]).as_data.parameter.ty;
+            let pt = fa.at_const(fa.list(ps)[i]).as_data.parameter.ty;
             if self.f.ty(ot).kind == TypeKind::TYPE_REFERENCE && pt != NODE_NONE && fa.at_const(pt).kind == NodeKind::NODE_REFERENCE_TYPE {
                 let pl = self.op_place(ops[i], sp);
                 let d = self.place_project(
@@ -7228,11 +7259,11 @@ extend Lowerer {
 
     // The `ir::simd_intrinsic` lowering of `@intrinsic` function `f`, 0 for none.
     fn intrinsic_code(self: &Self, f: DefId) u32 {
-        let at = unsafe (&*(&*self.pkg).module_ast_const(f.module)).attr_of(f.node, AttrKind::ATTR_INTRINSIC);
+        let at = self.p().module_ast_const(f.module).attr_of(f.node, AttrKind::ATTR_INTRINSIC);
         if at == null {
             return 0;
         }
-        let src = unsafe (&*self.pkg).modules.at(f.module as usize).source.as_str();
+        let src = self.p().modules.at(f.module as usize).source.as_str();
         return ir::simd_intrinsic(
             src.slice((unsafe (*at).str_span.start) as usize, (unsafe (*at).str_span.end) as usize),
         );
@@ -7255,7 +7286,7 @@ extend Lowerer {
         if n != 0 || !self.env_resolve(self.f.ty(vt).as_data.arr.len, &mut rm, &mut rt) {
             return n;
         }
-        let y = *unsafe (&*(&*self.pkg).module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         return pick(y.kind == TypeKind::TYPE_CONST, y.as_data.value as u64, 0u64);
     }
 
@@ -7271,8 +7302,8 @@ extend Lowerer {
         let n = self.env_lanes(self.t.operands.at(ops[0] as usize).ty);
         let mut lst = Vector::<u64>::new();
         let mut st: u8 = 2;
-        if node != NODE_NONE && unsafe (&*self.pkg).cir != null {
-            st = unsafe (*((&*self.pkg).cir as *mut iri::Interp)).eval_lanes(self.module, node, &self.env, &mut lst);
+        if node != NODE_NONE && self.p().cir != null {
+            st = unsafe (*(self.p().cir as *mut iri::Interp)).eval_lanes(self.module, node, &self.env, &mut lst);
         }
         if node == NODE_NONE || self.env.len() == 0 && (st == 1 || st == 0 && n == 0) {
             self.body.has_lists = true;
@@ -7317,11 +7348,11 @@ extend Lowerer {
     // 1 assert / 2 assert_eq / 3 assert_ne when `t` is the prelude's builtin placeholder (the
     // typechecker's own gate: a prelude-module function with one of the three names).
     const fn assert_kind(self: &Self, t: DefId) u8 {
-        let p = unsafe &*self.pkg;
+        let p = self.p();
         if !p.modules.at(t.module as usize).prelude {
             return 0;
         }
-        let a = unsafe &*p.module_ast_const(t.module);
+        let a = p.module_ast_const(t.module);
         let n = a.at_const(t.node);
         if n.kind != NodeKind::NODE_FUNCTION {
             return 0;
@@ -7354,7 +7385,7 @@ extend Lowerer {
     fn lower_assert(self: &mut Self, id: NodeId, ak: u8, ty: TypeId, sp: tok::Span, dest: ir::PlaceId) ir::OperandId {
         let d = self.f.node(id).as_data.call;
         if ak == 4 || ak == 5 {
-            let pk = unsafe &*self.pkg;
+            let pk = self.p();
             let ac_hit = pk.prelude_lookup("alloc_count", false);
             let ad_hit = pk.prelude_lookup("alloc_delta", false);
             if ac_hit.node == NODE_NONE || ad_hit.node == NODE_NONE {
@@ -7369,13 +7400,13 @@ extend Lowerer {
             let mut max_span = sp;
             if ak == 4 {
                 max_op = self.kop(ir::CK_INT, u64_ty, 0, sp);
-                expr_node = unsafe self.f.list(d.args)[0];
+                expr_node = self.f.list(d.args)[0];
             } else {
                 if d.args.len < 2 {
                     self.fail_at("assert-alloc-args", id);
                     return ir::IR_NONE;
                 }
-                let max_node = unsafe self.f.list(d.args)[0];
+                let max_node = self.f.list(d.args)[0];
                 max_span = self.f.node(max_node).span;
                 max_op = self.lower_expr(max_node);
                 if max_op == ir::IR_NONE {
@@ -7384,10 +7415,10 @@ extend Lowerer {
                 if self.t.operands.at(max_op as usize).ty != u64_ty {
                     max_op = self.copy_op(self.rv_temp(ir::rv(ir::RV_CAST, max_op, 0, 0, u64_ty), max_span));
                 }
-                expr_node = unsafe self.f.list(d.args)[1];
+                expr_node = self.f.list(d.args)[1];
             }
             let before = self.emit_call(ac_def, ir::IR_NONE, 0, 0, 0, 0, TYPE_NONE, TYPE_NONE, u64_ty, sp);
-            let is_unit = ty == TYPE_NONE || self.f.ty(ty).kind == TypeKind::TYPE_BUILTIN && unsafe self.f.ty(ty).as_data.builtin == BuiltinType::BT_VOID || self.f.ty(
+            let is_unit = ty == TYPE_NONE || self.f.ty(ty).kind == TypeKind::TYPE_BUILTIN && self.f.ty(ty).builtin() == BuiltinType::BT_VOID || self.f.ty(
                 ty,
             ).kind == TypeKind::TYPE_NEVER;
             let mut rpl = ir::IR_NONE;
@@ -7450,7 +7481,7 @@ extend Lowerer {
             }
             return self.out_op(dest, rpl);
         }
-        let a0 = unsafe self.f.list(d.args)[0];
+        let a0 = self.f.list(d.args)[0];
         let mut cond = ir::IR_NONE;
         let mut msg = ir::IR_NONE;
         let mut lsave = ir::IR_NONE;
@@ -7459,7 +7490,7 @@ extend Lowerer {
         if ak == 1 {
             cond = self.lower_expr(a0);
             if d.args.len >= 2 {
-                msg = self.lower_expr(unsafe self.f.list(d.args)[1]);
+                msg = self.lower_expr(self.f.list(d.args)[1]);
                 if msg == ir::IR_NONE {
                     return ir::IR_NONE;
                 }
@@ -7470,14 +7501,14 @@ extend Lowerer {
                 return ir::IR_NONE;
             }
             let l = self.lower_expr(a0);
-            let r = self.lower_expr(unsafe self.f.list(d.args)[1]);
+            let r = self.lower_expr(self.f.list(d.args)[1]);
             if l == ir::IR_NONE || r == ir::IR_NONE {
                 return ir::IR_NONE;
             }
             // The comparison and the failure report only read the two values: a temporary side
             // is dropped by its scope.
             self.own_operand(l, a0);
-            self.own_operand(r, unsafe self.f.list(d.args)[1]);
+            self.own_operand(r, self.f.list(d.args)[1]);
             lsave = l;
             rsave = r;
             tsp = self.f.node(id).span;
@@ -7499,7 +7530,7 @@ extend Lowerer {
         if ak != 1 {
             // assert_eq/ne diagnostics: [left value, right value, left spelling, right spelling];
             // sw_len records the flavor so the failure prints ` == ` vs ` != `
-            let a1n = unsafe self.f.list(d.args)[1];
+            let a1n = self.f.list(d.args)[1];
             let no9 = DefId { module: 0, node: NODE_NONE };
             let bt9 = Ast::builtin(BuiltinType::BT_BOOL);
             let lsc = self.const_op(
@@ -7546,15 +7577,15 @@ extend Lowerer {
     fn check_discriminant(self: &mut Self, op: ir::OperandId, ty: TypeId, sp: tok::Span) {
         let src = self.t.operands.at(op as usize).ty;
         if ty == TYPE_NONE || src == TYPE_NONE || self.f.ty(ty).kind != TypeKind::TYPE_ENUM || self.f.ty(src).kind != TypeKind::TYPE_BUILTIN || bt_int_width(
-            unsafe self.f.ty(src).as_data.builtin,
+            self.f.ty(src).builtin(),
             false,
         ) == 0 {
             return;
         }
-        let pk = unsafe &*self.pkg;
+        let pk = self.p();
         let y = *self.f.ty(ty);
-        let a = unsafe &*pk.module_ast_const(y.module);
-        if unsafe a.ext(y.as_data.decl).aggregate.is_extern || pk.cir == null {
+        let a = pk.module_ast_const(y.module);
+        if a.ext_agg(y.as_data.decl).is_extern || pk.cir == null {
             return;
         }
         let cev = unsafe &mut *(pk.cir as *mut iri::Interp);
@@ -7562,7 +7593,7 @@ extend Lowerer {
         let mut vals = Vector::<i64>::with_capacity(ms.len as usize);
         let mut cur: i64 = -1;
         for k in 0..ms.len {
-            if !cev.discr(y.module, unsafe a.list(ms)[k as usize], cur, &mut cur) {
+            if !cev.discr(y.module, a.list(ms)[k as usize], cur, &mut cur) {
                 return;
             }
             vals.push(cur);
@@ -7576,7 +7607,7 @@ extend Lowerer {
             lo = lo.min(*v);
             hi = hi.max(*v);
         }
-        let signed = !bt_is_unsigned(unsafe self.f.ty(src).as_data.builtin);
+        let signed = !bt_is_unsigned(self.f.ty(src).builtin());
         let mut cond = ir::IR_NONE;
         if hi - lo + 1 == vals.len() as i64 {
             let kh = self.kop(ir::CK_INT, src, hi, sp);
@@ -7609,7 +7640,7 @@ extend Lowerer {
         if self.f.node(c).kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
             c = self.f.node(c).as_data.specialization.expression;
         }
-        if self.f.node(c).kind == NodeKind::NODE_MEMBER && unsafe self.f.node(c).as_data.member.path {
+        if self.f.node(c).kind == NodeKind::NODE_MEMBER && self.f.node(c).as_member().path {
             if self.f.res(c).node != NODE_NONE {
                 return false;
             }
@@ -7619,15 +7650,15 @@ extend Lowerer {
                 return false;
             }
             let od = self.f.res(ob);
-            if od.node == NODE_NONE || !unsafe (&*self.pkg).modules[od.module as usize].prelude {
+            if od.node == NODE_NONE || !self.p().modules[od.module as usize].prelude {
                 return false;
             }
-            let oa = unsafe (&*self.pkg).module_ast_const(od.module);
-            if unsafe (*oa).at_const(od.node).kind != NodeKind::NODE_STRUCT {
+            let oa = self.p().module_ast_const(od.module);
+            if oa.at_const(od.node).kind != NodeKind::NODE_STRUCT {
                 return false;
             }
-            let onm = unsafe (*oa).at_const((*oa).ext_name(od.node)).as_data.name.text;
-            let osrc = unsafe (&*self.pkg).modules[od.module as usize].source.as_str();
+            let onm = oa.at_const(oa.ext_name(od.node)).as_data.name.text;
+            let osrc = self.p().modules[od.module as usize].source.as_str();
             if osrc.slice(onm.start as usize, onm.end as usize) != "Reflect" {
                 return false;
             }
@@ -7655,7 +7686,7 @@ extend Lowerer {
     }
 
     fn lower_assignment(self: &mut Self, id: NodeId) ir::OperandId {
-        let d = unsafe self.f.node(id).as_data.binary;
+        let d = self.f.node(id).as_binary();
         let ty = self.nty(id);
         let sp = self.f.node(id).span;
         self.note_mut_bind(d.left);
@@ -7756,7 +7787,7 @@ extend Lowerer {
         if self.f.node(d.ty).kind == NodeKind::NODE_TYPE_PATH {
             let parts = self.f.node(d.ty).as_data.type_path.parts;
             if parts.len >= 2 {
-                let vd9 = self.f.res(unsafe self.f.list(parts)[(parts.len - 1) as usize]);
+                let vd9 = self.f.res(self.f.list(parts)[(parts.len - 1) as usize]);
                 if vd9.node != NODE_NONE && self.decl_kind(vd9) == NodeKind::NODE_VARIANT {
                     sd = vd9;
                 }
@@ -7777,8 +7808,8 @@ extend Lowerer {
         let mut argv = self.avget();
         let is_var = sd.node != NODE_NONE && self.decl_kind(sd) == NodeKind::NODE_VARIANT;
         if sd.node != NODE_NONE {
-            let da = unsafe &*(&*self.pkg).module_ast_const(sd.module);
-            let dsrc = unsafe (&*self.pkg).modules.at(sd.module as usize).source.as_str();
+            let da = self.p().module_ast_const(sd.module);
+            let dsrc = self.p().modules.at(sd.module as usize).source.as_str();
             let members = if is_var {
                 da.at_const(sd.node).as_data.variant.payload
             } else {
@@ -7788,13 +7819,13 @@ extend Lowerer {
                 argv.push(ir::IR_NONE);
             }
             for i in 0..d.fields.len {
-                let fi = unsafe self.f.list(d.fields)[i as usize];
+                let fi = self.f.list(d.fields)[i as usize];
                 let fnm = self.f.node(self.f.node(fi).as_data.field_initializer.name).as_data.name.text;
                 let ntxt = self.src.slice(fnm.start as usize, fnm.end as usize);
                 let fv = self.f.node(fi).as_data.field_initializer.value;
                 let mut idx: i64 = -1;
                 for j in 0..members.len {
-                    let fid = unsafe da.list(members)[j as usize];
+                    let fid = da.list(members)[j as usize];
                     let ms = da.at_const(da.at_const(fid).as_data.field.name).as_data.name.text;
                     if dsrc.slice(ms.start as usize, ms.end as usize) == ntxt {
                         idx = j;
@@ -7805,7 +7836,7 @@ extend Lowerer {
                     self.fail_at("struct-field", id);
                     return ir::IR_NONE;
                 }
-                let fty = da.at_const(unsafe da.list(members)[idx as usize]).as_data.field.ty;
+                let fty = da.at_const(da.list(members)[idx as usize]).as_data.field.ty;
                 let op = self.lower_slot(
                     fv,
                     fty != NODE_NONE && da.at_const(fty).kind == NodeKind::NODE_POINTER_TYPE,
@@ -7830,7 +7861,7 @@ extend Lowerer {
                 self.scope_locals.push(bl);
                 for j in 0..members.len {
                     if argv[j as usize] == ir::IR_NONE {
-                        let fid = unsafe da.list(members)[j as usize];
+                        let fid = da.list(members)[j as usize];
                         let fty = self.proj_field_ty(ty, j);
                         let fpl = self.place_project(
                             bpl,
@@ -7843,7 +7874,7 @@ extend Lowerer {
             }
         } else {
             for i in 0..d.fields.len {
-                let fi = unsafe self.f.list(d.fields)[i as usize];
+                let fi = self.f.list(d.fields)[i as usize];
                 let op = self.lower_expr(self.f.node(fi).as_data.field_initializer.value);
                 if op == ir::IR_NONE {
                     return ir::IR_NONE;
@@ -7878,13 +7909,13 @@ extend Lowerer {
     }
 
     fn lower_array_or_tuple(self: &mut Self, id: NodeId, dest: ir::PlaceId) ir::OperandId {
-        let d = unsafe self.f.node(id).as_data.array_literal;
+        let d = self.f.node(id).as_array_literal();
         let ty = self.nty(id);
         let sp = self.f.node(id).span;
         let k = self.f.node(id).kind;
         if k == NodeKind::NODE_ARRAY_LITERAL && d.repeat {
-            let v = unsafe self.f.list(d.elements)[0];
-            let c = unsafe self.f.list(d.elements)[1];
+            let v = self.f.list(d.elements)[0];
+            let c = self.f.list(d.elements)[1];
             let vop = self.lower_expr(v);
             if vop == ir::IR_NONE {
                 return ir::IR_NONE;
@@ -7904,8 +7935,8 @@ extend Lowerer {
             // A repeat coerced to a slice: fill an array temp of the checked count; `apply_adjust`
             // views it.
             let mut n: i64 = -1;
-            if unsafe (&*self.pkg).cir != null {
-                let cv = unsafe (&mut *((&*self.pkg).cir as *mut iri::Interp)).eval(self.module, c);
+            if self.p().cir != null {
+                let cv = unsafe (&mut *(self.p().cir as *mut iri::Interp)).eval(self.module, c);
                 if cv.kind == iri::IV_INT {
                     n = cv.i;
                 }
@@ -7915,7 +7946,7 @@ extend Lowerer {
                 return ir::IR_NONE;
             }
             let elem = self.f.instance(self.f.ty(ty).as_data.inst).args[0];
-            let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+            let sa = unsafe &mut *self.p().module_ast_ptr(self.module);
             let aty = sa.intern_type(
                 Ty { kind: TYPE_ARRAY, as_data: TyAs { arr: TyArr { elem: elem, len: n as u32 } } },
             );
@@ -7932,14 +7963,14 @@ extend Lowerer {
             et = self.f.instance(self.f.ty(ty).as_data.inst).args[0];
         }
         for i in 0..d.elements.len {
-            let mut e = unsafe self.f.list(d.elements)[i as usize];
+            let mut e = self.f.list(d.elements)[i as usize];
             if self.f.node(e).kind == NodeKind::NODE_FIELD_INITIALIZER {
                 // designated array initializer `[idx] = value`: the designator folds to the SLOT,
                 // later elements continue from it (C semantics); omitted slots zero-fill
                 let ie = self.f.node(e).as_data.field_initializer.name;
                 let mut iv: i64 = -1;
-                if unsafe (&*self.pkg).cir != null {
-                    let cevA = unsafe &mut *((&*self.pkg).cir as *mut iri::Interp);
+                if self.p().cir != null {
+                    let cevA = unsafe &mut *(self.p().cir as *mut iri::Interp);
                     let cvA = cevA.eval(self.module, ie);
                     if cvA.kind == iri::IV_INT {
                         iv = cvA.i;
@@ -7988,7 +8019,7 @@ extend Lowerer {
             aty = self.vec_array_ty(ty);
         } else if self.slice_view(ty) {
             let elem = self.f.instance(self.f.ty(ty).as_data.inst).args[0];
-            let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+            let sa = unsafe &mut *self.p().module_ast_ptr(self.module);
             aty = sa.intern_type(
                 Ty { kind: TYPE_ARRAY, as_data: TyAs { arr: TyArr { elem: elem, len: argv.len() as u32 } } },
             );
@@ -7999,7 +8030,7 @@ extend Lowerer {
     }
 
     fn lower_range(self: &mut Self, id: NodeId, dest: ir::PlaceId) ir::OperandId {
-        let d = unsafe self.f.node(id).as_data.pattern_range;
+        let d = self.f.node(id).as_pattern_range();
         let ty = self.nty(id);
         let sp = self.f.node(id).span;
         // fixed decl-order slots {start, end, inclusive}: absent bounds are IR_NONE holes
@@ -8095,7 +8126,7 @@ extend Lowerer {
         if stmts.len == 0 {
             return NODE_NONE;
         }
-        let s = unsafe self.f.list(stmts)[(stmts.len - 1) as usize];
+        let s = self.f.list(stmts)[(stmts.len - 1) as usize];
         return tail_value(self.f.node(s), s);
     }
 
@@ -8122,7 +8153,7 @@ extend Lowerer {
         let ty = self.t.places.at(dest as usize).ty;
         let mut wrote = false;
         for i in 0..stmts.len {
-            let s = unsafe self.f.list(stmts)[i as usize];
+            let s = self.f.list(stmts)[i as usize];
             let v = tail_value(self.f.node(s), s);
             if i == stmts.len - 1 && v != NODE_NONE {
                 self.tp(ir::TP_MARK_PUSH, 0, s);
@@ -8174,7 +8205,7 @@ extend Lowerer {
         if masked {
             self.chk_mask += 1;
         }
-        let d = unsafe self.f.node(id).as_data.while_stmt;
+        let d = self.f.node(id).as_while();
         let sp = self.f.node(id).span;
         let head = self.open_block();
         let exit = self.open_block();
@@ -8381,7 +8412,7 @@ extend Lowerer {
         let caps = self.f.captures(id);
         let mut argv = self.avget();
         for i in 0..caps.len {
-            let c = unsafe self.f.list(caps)[i as usize];
+            let c = self.f.list(caps)[i as usize];
             let mut l = self.local_of(self.cap_decl(c));
             if l == ir::IR_NONE {
                 l = self.local_of(c); // pattern-shorthand: the binding hangs off the capture node
@@ -8430,7 +8461,7 @@ extend Lowerer {
         }
         let k = self.f.node(id).kind;
         if k == NodeKind::NODE_MEMBER {
-            let md = unsafe self.f.node(id).as_data.member;
+            let md = self.f.node(id).as_member();
             let d2 = self.f.res(md.member);
             if d2.node != NODE_NONE {
                 return d2;
@@ -8440,7 +8471,7 @@ extend Lowerer {
         if k == NodeKind::NODE_TYPE_PATH {
             let parts = self.f.node(id).as_data.type_path.parts;
             if parts.len != 0 {
-                return self.f.res(unsafe self.f.list(parts)[(parts.len - 1) as usize]);
+                return self.f.res(self.f.list(parts)[(parts.len - 1) as usize]);
             }
         }
         if k == NodeKind::NODE_GENERIC_SPECIALIZATION {
@@ -8479,7 +8510,7 @@ extend Lowerer {
             }
             return none;
         }
-        if n.kind != NodeKind::NODE_MEMBER || !unsafe n.as_data.member.path {
+        if n.kind != NodeKind::NODE_MEMBER || !n.as_member().path {
             return none;
         }
         let pd = self.path_res(id);
@@ -8502,7 +8533,7 @@ extend Lowerer {
         if (d.node == NODE_NONE || self.decl_kind(d) == NodeKind::NODE_ENUM) && self.f.node(id).kind == NodeKind::NODE_MEMBER && unsafe self.f.node(
             id,
         ).as_data.member.path {
-            let md0 = unsafe self.f.node(id).as_data.member;
+            let md0 = self.f.node(id).as_member();
             let mut od = self.f.res(md0.object);
             if od.node == NODE_NONE && self.decl_kind(d) == NodeKind::NODE_ENUM {
                 od = d;
@@ -8538,7 +8569,7 @@ extend Lowerer {
         if dk == NodeKind::NODE_CONST && self.retyped_int_const(d, ty) {
             // A builtin limit that literal-only arithmetic or a pattern reads as the literal of its
             // value has the use's type, which its C object does not: it lowers to that literal.
-            let cev = (unsafe (&*self.pkg).cir) as *mut iri::Interp;
+            let cev = self.p().cir as *mut iri::Interp;
             if cev != null {
                 let cv = unsafe (*cev).eval(d.module, d.node);
                 if cv.kind == iri::IV_INT {
@@ -8557,8 +8588,8 @@ extend Lowerer {
         if d.node == NODE_NONE {
             return NODE_NONE_KIND;
         }
-        let a = unsafe (&*self.pkg).module_ast_const(d.module);
-        return unsafe (&*a).at_const(d.node).kind;
+        let a = self.p().module_ast_const(d.module);
+        return a.at_const(d.node).kind;
     }
 
     // Whether constant `d`, read at a use of type `ty`, is an integer constant of another integer
@@ -8567,15 +8598,15 @@ extend Lowerer {
         if !self.seen_here(d.module, d.node) {
             return false;
         }
-        let dt = unsafe (*(&*self.pkg).module_ast_const(d.module)).type_of(d.node);
+        let dt = self.p().module_ast_const(d.module).type_of(d.node);
         if dt == TYPE_NONE || ty == TYPE_NONE {
             return false;
         }
         let rt = self.reintern_ty(d.module, dt);
         return rt != ty && self.f.ty(rt).kind == TypeKind::TYPE_BUILTIN && self.f.ty(ty).kind == TypeKind::TYPE_BUILTIN && bt_int_width(
-            unsafe self.f.ty(rt).as_data.builtin,
+            self.f.ty(rt).builtin(),
             false,
-        ) != 0 && bt_int_width(unsafe self.f.ty(ty).as_data.builtin, false) != 0;
+        ) != 0 && bt_int_width(self.f.ty(ty).builtin(), false) != 0;
     }
 
     // ---- places -----------------------------------------------------------------------------------
@@ -8586,7 +8617,7 @@ extend Lowerer {
         }
         // `unsafe expr` / `move expr` wrap a place without changing it; peel before shaping.
         if self.f.node(id).kind == NodeKind::NODE_UNARY {
-            let uop = unsafe self.f.node(id).as_data.unary.op;
+            let uop = self.f.node(id).as_unary().op;
             if uop == tt::TokenType::Unsafe || uop == tt::TokenType::Move {
                 if uop == tt::TokenType::Unsafe {
                     self.note_unsafe(id);
@@ -8625,9 +8656,9 @@ extend Lowerer {
             return self.place_of_local(l2);
         }
         if k == NodeKind::NODE_MEMBER {
-            let md0 = unsafe self.f.node(id).as_data.member;
+            let md0 = self.f.node(id).as_member();
             if !md0.path && md0.object != NODE_NONE && self.f.node(md0.object).kind == NodeKind::NODE_IDENTIFIER {
-                let blid = unsafe (&*self.f.ast).resolution(md0.object);
+                let blid = self.f.a().resolution(md0.object);
                 if blid != NODE_NONE && self.f.node(blid).kind == NodeKind::NODE_INLINE_FOR && self.proj_frame_of(blid) >= 0 {
                     // an ACTIVE copy frame resolves the binder member; the frameless (symbolic
                     // owner) pre-pass lowers it as a plain member -- that body is never emitted
@@ -8639,7 +8670,7 @@ extend Lowerer {
         if k == NodeKind::NODE_INDEX {
             return self.lower_index_place(id);
         }
-        if k == NodeKind::NODE_UNARY && unsafe self.f.node(id).as_data.unary.op == tt::TokenType::Star {
+        if k == NodeKind::NODE_UNARY && self.f.node(id).as_unary().op == tt::TokenType::Star {
             let mut base = self.lower_place(self.f.node(id).as_data.unary.operand);
             if base == ir::IR_NONE {
                 return ir::IR_NONE;
@@ -8682,11 +8713,12 @@ extend Lowerer {
     // spills its `&Target` result, a builtin hop projects a deref. IR_NONE when a call fails.
     // `key`: the node the hops apply to; a user hop there is an implicit call, checked like an
     // explicit one (`maybe_cancel_check`).
-    fn apply_place_derefs(self: &mut Self, base0: ir::PlaceId, du: *const DerefUse, key: NodeId, sp: tok::Span) ir::PlaceId {
+    fn apply_place_derefs(self: &mut Self, base0: ir::PlaceId, du0: *const DerefUse, key: NodeId, sp: tok::Span) ir::PlaceId {
         let mut base = base0;
-        for s in 0..unsafe (*du).n {
-            let m = unsafe (*du).method[s as usize];
-            let rt = unsafe (*du).recv[s as usize];
+        let du = *unsafe &*du0;
+        for s in 0..du.n {
+            let m = du.method[s as usize];
+            let rt = du.recv[s as usize];
             if m.node != NODE_NONE {
                 let mut rt2 = self.deref_ret_ty(m, self.t.places.at(base as usize).ty);
                 if rt2 == TYPE_NONE {
@@ -8723,12 +8755,12 @@ extend Lowerer {
         if !self.checked_here(m.module, m.node) {
             return TYPE_NONE;
         }
-        let fa = unsafe &*(&*self.pkg).module_ast_const(m.module);
+        let fa = self.p().module_ast_const(m.module);
         let fr = fa.ext(m.node).function.returns;
         if fr.len == 0 {
             return TYPE_NONE;
         }
-        let rtn = fa.type_of(unsafe fa.list(fr)[0]);
+        let rtn = fa.type_of(fa.list(fr)[0]);
         if rtn == TYPE_NONE {
             return TYPE_NONE;
         }
@@ -8745,14 +8777,14 @@ extend Lowerer {
         }
         let items = fa.at_const(fa.root).as_data.program.items;
         for i in 0..items.len {
-            let nid = unsafe fa.list(items)[i as usize];
+            let nid = fa.list(items)[i as usize];
             if fa.at_const(nid).kind != NodeKind::NODE_EXTEND {
                 continue;
             }
             let ms = fa.ext(nid).extend_def.items;
             let mut has = false;
             for j in 0..ms.len {
-                if unsafe fa.list(ms)[j as usize] == m.node {
+                if fa.list(ms)[j as usize] == m.node {
                     has = true;
                     break;
                 }
@@ -8776,12 +8808,12 @@ extend Lowerer {
             let np = ext_arity(fa, nid, pi.n);
             let mut j: u32 = 0;
             while j < np && j < it.n as u32 {
-                let x = xarg_of(fa, unsafe pi.args[j as usize], fa, m.module, gens);
+                let x = xarg_of(fa, pi.args[j as usize], fa, m.module, gens);
                 if x.par < 8 && x.kind == XA_PARAM {
-                    unsafe ea[x.par as usize] = unsafe it.args[j as usize];
+                    ea[x.par as usize] = it.args[j as usize];
                 } else if x.par < 8 && x.kind == XA_FORM {
-                    let bt = (unsafe &*self.pkg).const_param_bt(m.module, unsafe fa.list(gens)[x.par as usize]);
-                    unsafe ea[x.par as usize] = self.ext_form_arg(&x, unsafe it.args[j as usize], bt);
+                    let bt = self.p().const_param_bt(m.module, fa.list(gens)[x.par as usize]);
+                    ea[x.par as usize] = self.ext_form_arg(&x, it.args[j as usize], bt);
                 }
                 j += 1;
             }
@@ -8794,18 +8826,18 @@ extend Lowerer {
     // pool): a constant for a constant, else the form `(r - k) / c` (`xarg_solve_lin`), bare when it
     // is one parameter of type `bt`. TYPE_NONE when it does not solve.
     fn ext_form_arg(self: &mut Self, x: &XArg, r: TypeId, bt: BuiltinType) TypeId {
-        let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+        let sa = unsafe &mut *self.p().module_ast_ptr(self.module);
         let y = *self.f.ty(r);
         if y.kind == TypeKind::TYPE_CONST {
             let mut q = i128::zero();
-            if !xarg_solve(x, y.cval(), bt, lay::target_for((unsafe &*self.pkg).arch).ptr == 4, &mut q) {
+            if !xarg_solve(x, y.cval(), bt, lay::target_for(self.p().arch).ptr == 4, &mut q) {
                 return TYPE_NONE;
             }
             return sa.const_value(cval_bits(q), bt);
         }
         let mut rl = ConstLin::new(bt);
         if y.kind == TypeKind::TYPE_GENERIC {
-            rl = ConstLin::new((unsafe &*self.pkg).const_param_bt(y.module, y.as_data.decl));
+            rl = ConstLin::new(self.p().const_param_bt(y.module, y.as_data.decl));
             let _ = rl.add_term(DefId { module: y.module, node: y.as_data.decl }, i128::one());
         } else if y.kind == TypeKind::TYPE_CONST_EXPR {
             rl = *sa.const_lin_at(y.as_data.inst);
@@ -8817,8 +8849,8 @@ extend Lowerer {
             return TYPE_NONE;
         }
         let p0 = s.p[0];
-        let pk = (unsafe &*(&*self.pkg).module_ast_const(p0.module)).at_const(p0.node).kind;
-        if s.n == 1 && s.k.is_zero() && s.c[0] == i128::one() && pk == NodeKind::NODE_GENERIC_PARAM && (unsafe &*self.pkg).const_param_bt(
+        let pk = self.p().module_ast_const(p0.module).at_const(p0.node).kind;
+        if s.n == 1 && s.k.is_zero() && s.c[0] == i128::one() && pk == NodeKind::NODE_GENERIC_PARAM && self.p().const_param_bt(
             p0.module,
             p0.node,
         ) == bt {
@@ -8828,7 +8860,7 @@ extend Lowerer {
     }
 
     fn lower_member_place(self: &mut Self, id: NodeId) ir::PlaceId {
-        let d = unsafe self.f.node(id).as_data.member;
+        let d = self.f.node(id).as_member();
         let ty = self.nty(id);
         let sp = self.f.node(id).span;
         if d.path {
@@ -8883,7 +8915,7 @@ extend Lowerer {
             if by.has_pat() && (self.f.ty(by.pat()).qualifier & PK_VARIANT) != 0 {
                 let vd = self.pat_variant(by, self.f.ty(self.f.ty(by.pat()).as_data.arr.elem).as_data.value as u32);
                 let mut ord: i64 = 0;
-                let _ = unsafe (&*self.pkg).variant_enum(vd, &mut ord);
+                let _ = self.p().variant_enum(vd, &mut ord);
                 let dc = self.place_project(
                     base,
                     ir::Projection {
@@ -8893,10 +8925,10 @@ extend Lowerer {
                         ty: self.t.places.at(base as usize).ty,
                     },
                 );
-                let va = unsafe (&*(&*self.pkg).module_ast_const(vd.module)).at_const(vd.node).as_data.variant;
-                let pa = unsafe &*(&*self.pkg).module_ast_const(vd.module);
+                let va = self.p().module_ast_const(vd.module).at_const(vd.node).as_variant();
+                let pa = self.p().module_ast_const(vd.module);
                 for i in 0..va.payload.len {
-                    if unsafe pa.list(va.payload)[i as usize] == fd.node {
+                    if pa.list(va.payload)[i as usize] == fd.node {
                         return if va.struct_payload {
                             self.struct_field(dc, i, fd.node, id)
                         } else {
@@ -8917,16 +8949,16 @@ extend Lowerer {
             if bty2 != TYPE_NONE {
                 let od = self.nominal_of(bty2);
                 if od.node != NODE_NONE {
-                    let da = unsafe &*(&*self.pkg).module_ast_const(od.module);
+                    let da = self.p().module_ast_const(od.module);
                     let nd = da.at_const(od.node);
-                    if nd.kind == NodeKind::NODE_STRUCT && unsafe da.ext(od.node).aggregate.is_union {
+                    if nd.kind == NodeKind::NODE_STRUCT && da.ext_agg(od.node).is_union {
                         fdata = ir::PJ_UNION_FIELD;
-                    } else if nd.kind == NodeKind::NODE_STRUCT && unsafe da.ext(od.node).aggregate.is_tuple {
+                    } else if nd.kind == NodeKind::NODE_STRUCT && da.ext_agg(od.node).is_tuple {
                         // tuple member: the resolution pins the positional TYPE node, not a NODE_FIELD;
                         // emit it as `._<index>` from its ordinal in the member list
                         let ms = da.ext(od.node).aggregate.members;
                         for mi in 0..ms.len {
-                            if unsafe da.list(ms)[mi as usize] == fd.node {
+                            if da.list(ms)[mi as usize] == fd.node {
                                 fsub = NODE_NONE;
                                 fdata = mi;
                                 break;
@@ -8968,7 +9000,7 @@ extend Lowerer {
     // call to run: a generic body, a run-time argument, a trap, another result type, a lowering the
     // evaluator drives for its own run, or no evaluator (lint).
     fn fold_call(self: &mut Self, id: NodeId, target: DefId, ty: TypeId, sp: tok::Span) ir::OperandId {
-        let pk = unsafe &*self.pkg;
+        let pk = self.p();
         if self.body.is_generic || ty == TYPE_NONE || pk.cir == null || self.decl_kind(target) != NodeKind::NODE_FUNCTION {
             return ir::IR_NONE;
         }
@@ -8976,7 +9008,7 @@ extend Lowerer {
         if !cev.record_folds || cev.folding_self() {
             return ir::IR_NONE;
         }
-        let fa = unsafe &*pk.module_ast_const(target.module);
+        let fa = pk.module_ast_const(target.module);
         let fd = fa.ext(target.node).function;
         if !fd.is_const() || fd.is_extern() || fd.body == NODE_NONE || !self.foldable_ty(ty, 0) || !self.maybe_const(id) {
             return ir::IR_NONE;
@@ -9001,7 +9033,7 @@ extend Lowerer {
         // The replay still sees the call boundary, and each by-value argument's consumption is
         // marked explicitly: no IR op survives to carry it.
         let d = self.f.node(id).as_data.call;
-        let recv = self.f.node(d.callee).kind == NodeKind::NODE_MEMBER && !unsafe self.f.node(d.callee).as_data.member.path && fd.params.len == d.args.len + 1;
+        let recv = self.f.node(d.callee).kind == NodeKind::NODE_MEMBER && !self.f.node(d.callee).as_member().path && fd.params.len == d.args.len + 1;
         self.tp(ir::TP_CALL_MARK, 0, id);
         if recv && !self.by_ref_param(target, 0) {
             self.tp(ir::TP_CONST_MOVE, 0, self.f.node(d.callee).as_data.member.object);
@@ -9013,7 +9045,7 @@ extend Lowerer {
                 i
             };
             if !self.by_ref_param(target, pi as usize) {
-                self.tp(ir::TP_CONST_MOVE, 0, unsafe self.f.list(d.args)[i as usize]);
+                self.tp(ir::TP_CONST_MOVE, 0, self.f.list(d.args)[i as usize]);
             }
         }
         self.tp(ir::TP_CALL, 0, id);
@@ -9029,12 +9061,12 @@ extend Lowerer {
         if ck != NodeKind::NODE_MEMBER || d.args.len != 0 || self.f.ty(ty).kind != TypeKind::TYPE_POINTER {
             return ir::IR_NONE;
         }
-        let m = unsafe self.f.node(d.callee).as_data.member;
+        let m = self.f.node(d.callee).as_member();
         if m.path || self.f.node(m.object).kind != NodeKind::NODE_LITERAL {
             return ir::IR_NONE;
         }
         let obj = m.object;
-        let lit = unsafe self.f.node(obj).as_data.literal;
+        let lit = self.f.node(obj).as_literal();
         let t = lit.token_type;
         let oty = self.nty(obj);
         let ot = *self.f.ty(oty);
@@ -9058,11 +9090,11 @@ extend Lowerer {
         }
         let y = *self.f.ty(ty);
         if y.kind == TypeKind::TYPE_BUILTIN {
-            let bt = unsafe y.as_data.builtin;
+            let bt = y.builtin();
             return bt != BuiltinType::BT_VOID && bt != BuiltinType::BT_VALIST && bt != BuiltinType::BT_C32 && bt != BuiltinType::BT_C64;
         }
         if y.kind == TypeKind::TYPE_ENUM {
-            let ea = unsafe &*(&*self.pkg).module_ast_const(y.module);
+            let ea = self.p().module_ast_const(y.module);
             return !ea.enum_has_payload(y.as_data.decl);
         }
         if y.kind == TypeKind::TYPE_ARRAY {
@@ -9076,8 +9108,8 @@ extend Lowerer {
         }
         let mut dm: ModuleId = 0;
         let dn = self.proj_owner_decl(ty, &mut dm);
-        let da = unsafe &*(&*self.pkg).module_ast_const(dm);
-        if dn == NODE_NONE || da.at_const(dn).kind != NodeKind::NODE_STRUCT || unsafe da.ext(dn).aggregate.is_union {
+        let da = self.p().module_ast_const(dm);
+        if dn == NODE_NONE || da.at_const(dn).kind != NodeKind::NODE_STRUCT || da.ext_agg(dn).is_union {
             return false;
         }
         let ms = da.ext(dn).aggregate.members;
@@ -9085,7 +9117,7 @@ extend Lowerer {
             return false;
         }
         for i in 0..ms.len {
-            if !unsafe da.ext(dn).aggregate.is_tuple && da.at_const(unsafe da.list(ms)[i as usize]).kind != NodeKind::NODE_FIELD {
+            if !da.ext_agg(dn).is_tuple && da.at_const(da.list(ms)[i as usize]).kind != NodeKind::NODE_FIELD {
                 return false;
             }
             if !self.foldable_ty(self.proj_field_ty(ty, i), depth + 1) {
@@ -9120,7 +9152,7 @@ extend Lowerer {
             if y.kind == TypeKind::TYPE_ENUM {
                 return self.fold_variant(ty, l, sp);
             }
-            let bt = unsafe y.as_data.builtin;
+            let bt = y.builtin();
             if bt == BuiltinType::BT_F32 || bt == BuiltinType::BT_F64 {
                 if l.kind != iri::LF_FLOAT {
                     return ir::IR_NONE;
@@ -9151,7 +9183,7 @@ extend Lowerer {
         } else {
             let mut dm: ModuleId = 0;
             let dn = self.proj_owner_decl(ty, &mut dm);
-            let ag = unsafe (unsafe &*(&*self.pkg).module_ast_const(dm)).ext(dn).aggregate;
+            let ag = unsafe self.p().module_ast_const(dm).ext(dn).aggregate;
             agg = pick(ag.is_tuple, ir::AGG_TUPLE, ir::AGG_STRUCT);
             item = DefId { module: dm, node: dn };
             for i in 0..ag.members.len {
@@ -9172,15 +9204,12 @@ extend Lowerer {
         if l.kind != iri::LF_INT {
             return ir::IR_NONE;
         }
-        let ord = (unsafe &mut *((&*self.pkg).cir as *mut iri::Interp)).variant_of(y.module, y.as_data.decl, l.v);
+        let ord = (unsafe &mut *(self.p().cir as *mut iri::Interp)).variant_of(y.module, y.as_data.decl, l.v);
         if ord < 0 {
             return ir::IR_NONE;
         }
-        let ea = unsafe &*(&*self.pkg).module_ast_const(y.module);
-        let vd = DefId {
-            module: y.module,
-            node: unsafe ea.list(ea.ext(y.as_data.decl).aggregate.members)[ord as usize],
-        };
+        let ea = self.p().module_ast_const(y.module);
+        let vd = DefId { module: y.module, node: ea.list(ea.ext(y.as_data.decl).aggregate.members)[ord as usize] };
         let argv = self.avget();
         let op = self.finish_aggregate(ir::AGG_VARIANT, vd, &argv, ty, sp, ir::IR_NONE);
         self.avput(argv);
@@ -9190,12 +9219,12 @@ extend Lowerer {
     // Whether parameter `pi` of function `target` is a reference or a pointer: its argument is
     // borrowed (an implicit autoref included), not moved.
     fn by_ref_param(self: &Self, target: DefId, pi: usize) bool {
-        let fa = unsafe &*(&*self.pkg).module_ast_const(target.module);
+        let fa = self.p().module_ast_const(target.module);
         let ps = fa.ext(target.node).function.params;
         if pi >= ps.len as usize {
             return false;
         }
-        let pt = fa.type_of(unsafe fa.list(ps)[pi]);
+        let pt = fa.type_of(fa.list(ps)[pi]);
         if pt == TYPE_NONE {
             return false;
         }
@@ -9237,7 +9266,7 @@ extend Lowerer {
         }
         if k == NodeKind::NODE_ARRAY_LITERAL || k == NodeKind::NODE_TUPLE {
             for i in 0..n.as_data.array_literal.elements.len {
-                if !self.maybe_const(unsafe self.f.list(n.as_data.array_literal.elements)[i as usize]) {
+                if !self.maybe_const(self.f.list(n.as_data.array_literal.elements)[i as usize]) {
                     return false;
                 }
             }
@@ -9245,7 +9274,7 @@ extend Lowerer {
         }
         if k == NodeKind::NODE_STRUCT_INITIALIZER {
             for i in 0..n.as_data.struct_initializer.fields.len {
-                let fi = unsafe self.f.list(n.as_data.struct_initializer.fields)[i as usize];
+                let fi = self.f.list(n.as_data.struct_initializer.fields)[i as usize];
                 if !self.maybe_const(self.f.node(fi).as_data.field_initializer.value) {
                     return false;
                 }
@@ -9256,7 +9285,7 @@ extend Lowerer {
             let c = n.as_data.call;
             // A `const fn` (a method's receiver too), a variant or a tuple struct.
             let ck = self.f.node(c.callee).kind;
-            if ck == NodeKind::NODE_MEMBER && !unsafe self.f.node(c.callee).as_data.member.path {
+            if ck == NodeKind::NODE_MEMBER && !self.f.node(c.callee).as_member().path {
                 if !self.maybe_const(self.f.node(c.callee).as_data.member.object) {
                     return false;
                 }
@@ -9274,17 +9303,17 @@ extend Lowerer {
                 return false;
             }
             let tk = self.decl_kind(t);
-            if tk == NodeKind::NODE_FUNCTION && !(unsafe &*(&*self.pkg).module_ast_const(t.module)).ext(t.node).function.is_const() || tk != NodeKind::NODE_FUNCTION && tk != NodeKind::NODE_VARIANT && tk != NodeKind::NODE_STRUCT {
+            if tk == NodeKind::NODE_FUNCTION && !self.p().module_ast_const(t.module).ext(t.node).function.is_const() || tk != NodeKind::NODE_FUNCTION && tk != NodeKind::NODE_VARIANT && tk != NodeKind::NODE_STRUCT {
                 return false;
             }
             for i in 0..c.args.len {
-                if !self.maybe_const(unsafe self.f.list(c.args)[i as usize]) {
+                if !self.maybe_const(self.f.list(c.args)[i as usize]) {
                     return false;
                 }
             }
             return true;
         }
-        if k == NodeKind::NODE_MEMBER && !unsafe n.as_data.member.path {
+        if k == NodeKind::NODE_MEMBER && !n.as_member().path {
             return self.maybe_const(n.as_data.member.object);
         }
         if k == NodeKind::NODE_IDENTIFIER || k == NodeKind::NODE_MEMBER || k == NodeKind::NODE_TYPE_PATH || k == NodeKind::NODE_GENERIC_SPECIALIZATION {
@@ -9297,7 +9326,7 @@ extend Lowerer {
                 return true;
             }
             if dk == NodeKind::NODE_CONST {
-                let cd = unsafe (unsafe &*(&*self.pkg).module_ast_const(d.module)).at_const(d.node).as_data.const_def;
+                let cd = unsafe self.p().module_ast_const(d.module).at_const(d.node).as_data.const_def;
                 return cd.value != NODE_NONE && !cd.is_static_mut;
             }
             return false;
@@ -9308,7 +9337,7 @@ extend Lowerer {
     /// The prelude view decls, resolved on first use and cached for the Lowerer's lifetime.
     fn view_decls(self: &mut Self) ViewDecls {
         if !self.views.ok {
-            let pk = unsafe &*self.pkg;
+            let pk = self.p();
             let hs = pk.prelude_lookup("str", true);
             let hl = pk.prelude_lookup("Slice", true);
             let hm = pk.prelude_lookup("SliceMut", true);
@@ -9424,7 +9453,7 @@ extend Lowerer {
     /// `[T; N]` for vector type `Simd<T, N>` `t`, in this pool.
     fn vec_array_ty(self: &mut Self, t: TypeId) TypeId {
         let y = *self.f.ty(t);
-        let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+        let sa = unsafe &mut *self.p().module_ast_ptr(self.module);
         return sa.intern_array(TypeKind::TYPE_ARRAY, y.as_data.arr.elem, y.as_data.arr.len);
     }
 
@@ -9479,7 +9508,7 @@ extend Lowerer {
         // A temporary object (`mk()[1..3]`) is the scope's to drop, as an operator's left operand.
         self.own_operand(lop, d.object);
         let recv = self.op_recv(md, lop, sp);
-        let rd = unsafe self.f.node(d.index).as_data.pattern_range;
+        let rd = self.f.node(d.index).as_pattern_range();
         let ut = Ast::builtin(BuiltinType::BT_USIZE);
         let mut sop = ir::IR_NONE;
         if rd.start != NODE_NONE {
@@ -9592,16 +9621,16 @@ extend Lowerer {
                 // A temporary object (`mk()[1]`) is the scope's to drop, as an operator's left operand.
                 self.own_operand(lop, d.object);
                 // `&E` from `index`, `&mut E` from `index_mut`: the method's declared result.
-                let ma = unsafe (&*self.pkg).module_ast_const((m >> 32) as ModuleId);
-                let mf = unsafe (*ma).ext((m & 0xFFFFFFFFu64) as NodeId).function;
+                let ma = self.p().module_ast_const((m >> 32) as ModuleId);
+                let mf = ma.ext((m & 0xFFFFFFFFu64) as NodeId).function;
                 let mut q = TypeQualifier::TYPE_QUAL_NONE as u8;
                 if mf.returns.len == 1 {
-                    let rn = unsafe (*ma).at_const(unsafe (*ma).slot_type_node(unsafe (*ma).list(mf.returns)[0]));
-                    if rn.kind == NodeKind::NODE_REFERENCE_TYPE && unsafe rn.as_data.indirect_type.qualifier == TypeQualifier::TYPE_QUAL_MUT {
+                    let rn = ma.at_const(ma.slot_type_node(ma.list(mf.returns)[0]));
+                    if rn.kind == NodeKind::NODE_REFERENCE_TYPE && rn.as_indirect_type().qualifier == TypeQualifier::TYPE_QUAL_MUT {
                         q = TypeQualifier::TYPE_QUAL_MUT as u8;
                     }
                 }
-                let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+                let sa = unsafe &mut *self.p().module_ast_ptr(self.module);
                 let rty = sa.intern_type(Ty { kind: TYPE_REFERENCE, qualifier: q, as_data: TyAs { elem: ty } });
                 let res = self.lower_op_call_from(
                     id,
@@ -9628,7 +9657,7 @@ extend Lowerer {
         if self.f.node(d.index).kind == NodeKind::NODE_RANGE {
             // `s[lo..hi]` slicing stays STRUCTURAL: bounds lower directly (start first), so
             // end-openness survives without a Range value
-            let rd = unsafe self.f.node(d.index).as_data.pattern_range;
+            let rd = self.f.node(d.index).as_pattern_range();
             let mut sop = ir::IR_NONE;
             if rd.start != NODE_NONE {
                 sop = self.lower_expr(rd.start);
@@ -9783,7 +9812,7 @@ extend Lowerer {
         }
         let mut guarded = false;
         for i in 0..d.arms.len {
-            guarded = guarded || self.f.node(unsafe self.f.list(d.arms)[i as usize]).as_data.match_arm.guard != NODE_NONE;
+            guarded = guarded || self.f.node(self.f.list(d.arms)[i as usize]).as_data.match_arm.guard != NODE_NONE;
         }
         // The scrutinee evaluates once into a temp the tests read. A local of a type that owns
         // nothing is tested in place when no guard runs between the tests: only the arm bodies,
@@ -9843,15 +9872,15 @@ extend Lowerer {
         // guards run after their arm's tests and before its body either way.
         let mut sequential = false;
         for i in 0..d.arms.len {
-            let ad = self.f.node(unsafe self.f.list(d.arms)[i as usize]).as_data.match_arm;
+            let ad = self.f.node(self.f.list(d.arms)[i as usize]).as_data.match_arm;
             if ad.guard != NODE_NONE || self.or_pattern_binds(ad.pattern) || self.has_nested_match_view(ad.pattern) {
                 sequential = true;
             }
         }
         if !sequential {
-            let mut cx = pat::PatCx::new(self.pkg, self.f.ast, self.src);
+            let mut cx = pat::PatCx::new(self.p(), self.f.a(), self.src);
             for i in 0..d.arms.len {
-                let ad = self.f.node(unsafe self.f.list(d.arms)[i as usize]).as_data.match_arm;
+                let ad = self.f.node(self.f.list(d.arms)[i as usize]).as_data.match_arm;
                 cx.add_arm(ad.pattern, i);
             }
             let tree = cx.build_tree();
@@ -9863,7 +9892,7 @@ extend Lowerer {
         }
         let join = self.open_block();
         for i in 0..d.arms.len {
-            let arm = unsafe self.f.list(d.arms)[i as usize];
+            let arm = self.f.list(d.arms)[i as usize];
             let ad = self.f.node(arm).as_data.match_arm;
             let next_arm = self.open_block();
             self.scope_enter();
@@ -9963,7 +9992,7 @@ extend Lowerer {
     // (downcast projection) for sub-pattern tests.
     fn variant_test(self: &mut Self, v: ir::PlaceId, vd: DefId, sp: tok::Span, payload: &mut ir::PlaceId) ir::OperandId {
         let mut ord: i64 = 0;
-        let en = unsafe (&*self.pkg).variant_enum(vd, &mut ord);
+        let en = self.p().variant_enum(vd, &mut ord);
         if ord < 0 {
             self.fail_at("variant-ordinal", vd.node);
             return ir::IR_NONE;
@@ -10006,7 +10035,7 @@ extend Lowerer {
         if k == NodeKind::NODE_PATTERN_NAME || k == NodeKind::NODE_PATTERN_TUPLE || k == NodeKind::NODE_PATTERN_STRUCT || k == NodeKind::NODE_PATTERN_OR || k == NodeKind::NODE_PATTERN_FIELD || k == NodeKind::NODE_PATTERN_SLICE {
             let ch = self.f.node(p).as_data.pattern.children;
             for i in 0..ch.len {
-                if self.pattern_binds(unsafe self.f.list(ch)[i as usize]) {
+                if self.pattern_binds(self.f.list(ch)[i as usize]) {
                     return true;
                 }
             }
@@ -10028,7 +10057,7 @@ extend Lowerer {
 
     // Emit a shared borrow `&pl` of place `pl`.
     fn emit_ref_of(self: &mut Self, pl: ir::PlaceId, sp: tok::Span) ir::OperandId {
-        let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+        let sa = unsafe &mut *self.p().module_ast_ptr(self.module);
         let rty = sa.intern_type(Ty { kind: TYPE_REFERENCE, as_data: TyAs { elem: self.t.places.at(pl as usize).ty } });
         return self.copy_op(self.rv_temp(ir::rv(ir::RV_REF, pl, 0, 0, rty), sp));
     }
@@ -10067,7 +10096,7 @@ extend Lowerer {
         if k == NodeKind::NODE_PATTERN_NAME || k == NodeKind::NODE_PATTERN_TUPLE || k == NodeKind::NODE_PATTERN_STRUCT || k == NodeKind::NODE_PATTERN_OR || k == NodeKind::NODE_PATTERN_FIELD || k == NodeKind::NODE_PATTERN_SLICE {
             let ch = self.f.node(p).as_data.pattern.children;
             for i in 0..ch.len {
-                if self.has_nested_match_view(unsafe self.f.list(ch)[i as usize]) {
+                if self.has_nested_match_view(self.f.list(ch)[i as usize]) {
                     return true;
                 }
             }
@@ -10143,7 +10172,7 @@ extend Lowerer {
             }
             if pd.children.len != 0 {
                 // `name @ subpattern`: test the subpattern, then bind the name.
-                self.lower_pattern_test(unsafe self.f.list(pd.children)[0], v, on_fail);
+                self.lower_pattern_test(self.f.list(pd.children)[0], v, on_fail);
             }
             self.bind_name(p, v, sp);
             return;
@@ -10159,7 +10188,7 @@ extend Lowerer {
             return;
         }
         if k == NodeKind::NODE_PATTERN_RANGE {
-            let rd = unsafe self.f.node(p).as_data.pattern_range;
+            let rd = self.f.node(p).as_pattern_range();
             let rv = self.pat_deref(v);
             if rd.start != NODE_NONE {
                 let lo = self.pattern_bound(rd.start);
@@ -10186,7 +10215,7 @@ extend Lowerer {
             let pd = self.f.node(p).as_data.pattern;
             if pd.name == NODE_NONE && pd.children.len == 1 {
                 // a parenthesized pattern
-                self.lower_pattern_test(unsafe self.f.list(pd.children)[0], v, on_fail);
+                self.lower_pattern_test(self.f.list(pd.children)[0], v, on_fail);
                 return;
             }
             let dv = self.pat_deref(v);
@@ -10196,7 +10225,7 @@ extend Lowerer {
             }
             // element sub-patterns against payload/tuple fields _i
             for i in 0..pd.children.len {
-                let c = unsafe self.f.list(pd.children)[i as usize];
+                let c = self.f.list(pd.children)[i as usize];
                 let cpl = self.tuple_field(base, i, c);
                 self.lower_pattern_test(c, cpl, on_fail);
                 if self.err.len() != 0 {
@@ -10219,12 +10248,12 @@ extend Lowerer {
                 self.mention_parts(v, base);
             }
             for i in 0..pd.children.len {
-                let fid = unsafe self.f.list(pd.children)[i as usize];
+                let fid = self.f.list(pd.children)[i as usize];
                 let fpd = self.f.node(fid).as_data.pattern;
                 if fpd.children.len == 0 {
                     continue;
                 }
-                let subp = unsafe self.f.list(fpd.children)[0];
+                let subp = self.f.list(fpd.children)[0];
                 let mut fsub = NODE_NONE;
                 if fpd.name != NODE_NONE {
                     let fd = self.f.res(fpd.name);
@@ -10265,7 +10294,7 @@ extend Lowerer {
             let mut suf = Vector::<NodeId>::new();
             let mut rest_node = NODE_NONE;
             for i in 0..pd.children.len {
-                let cid = unsafe self.f.list(pd.children)[i as usize];
+                let cid = self.f.list(pd.children)[i as usize];
                 if self.f.node(cid).kind == NodeKind::NODE_PATTERN_REST {
                     rest_node = cid;
                 } else if rest_node == NODE_NONE {
@@ -10330,7 +10359,7 @@ extend Lowerer {
             let rest_ty = self.proj_subst_ty(spu.rest_ty);
             let range_ty = self.proj_subst_ty(spu.range_ty);
             let index_bc = self.proj_subst_ty(spu.index_bc);
-            let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
+            let sa = unsafe &mut *self.p().module_ast_ptr(self.module);
             let elem_ref_ty = sa.intern_type(Ty { kind: TYPE_REFERENCE, as_data: TyAs { elem: elem_ty } });
             let need_len = rest_node == NODE_NONE || min_len > 0 || slen > 0 || rpat != NODE_NONE;
             let mut len_pl = ir::IR_NONE;
@@ -10422,7 +10451,7 @@ extend Lowerer {
             }
             let ok_b = self.open_block();
             for i in 0..pd.children.len {
-                let c = unsafe self.f.list(pd.children)[i as usize];
+                let c = self.f.list(pd.children)[i as usize];
                 let last = i == pd.children.len - 1;
                 let next_alt: ir::BlockId = if last {
                     on_fail
@@ -10454,7 +10483,7 @@ extend Lowerer {
         if k == NodeKind::NODE_PATTERN_NAME || k == NodeKind::NODE_PATTERN_TUPLE || k == NodeKind::NODE_PATTERN_STRUCT || k == NodeKind::NODE_PATTERN_FIELD || k == NodeKind::NODE_PATTERN_SLICE {
             let ch = self.f.node(p).as_data.pattern.children;
             for i in 0..ch.len {
-                if self.or_pattern_binds(unsafe self.f.list(ch)[i as usize]) {
+                if self.or_pattern_binds(self.f.list(ch)[i as usize]) {
                     return true;
                 }
             }
@@ -10546,7 +10575,7 @@ extend Lowerer {
                 return; // a bare variant test binds nothing
             }
             if pd.children.len != 0 {
-                self.pattern_bind_total(unsafe self.f.list(pd.children)[0], v);
+                self.pattern_bind_total(self.f.list(pd.children)[0], v);
             }
             self.bind_name(p, v, sp);
             return;
@@ -10555,7 +10584,7 @@ extend Lowerer {
             let pd = self.f.node(p).as_data.pattern;
             if k == NodeKind::NODE_PATTERN_TUPLE && pd.name == NODE_NONE && pd.children.len == 1 {
                 // a parenthesized pattern
-                self.pattern_bind_total(unsafe self.f.list(pd.children)[0], v);
+                self.pattern_bind_total(self.f.list(pd.children)[0], v);
                 return;
             }
             let mut base = self.pat_deref(v);
@@ -10568,7 +10597,7 @@ extend Lowerer {
             let isv = vd.node != NODE_NONE && self.decl_kind(vd) == NodeKind::NODE_VARIANT;
             if isv {
                 let mut ord: i64 = 0;
-                let _ = unsafe (&*self.pkg).variant_enum(vd, &mut ord);
+                let _ = self.p().variant_enum(vd, &mut ord);
                 if ord >= 0 {
                     let bty = self.t.places.at(base as usize).ty;
                     base = self.place_project(
@@ -10578,13 +10607,13 @@ extend Lowerer {
                 }
             }
             for i in 0..pd.children.len {
-                let cid = unsafe self.f.list(pd.children)[i as usize];
+                let cid = self.f.list(pd.children)[i as usize];
                 if k == NodeKind::NODE_PATTERN_STRUCT {
                     let fpd = self.f.node(cid).as_data.pattern;
                     if fpd.children.len == 0 {
                         continue;
                     }
-                    let subp = unsafe self.f.list(fpd.children)[0];
+                    let subp = self.f.list(fpd.children)[0];
                     let fpl = self.struct_field(base, i, self.f.res(fpd.name).node, subp);
                     self.pattern_bind_total(subp, fpl);
                 } else {
@@ -10663,7 +10692,7 @@ extend Lowerer {
                     // its arm alone (`CFlow`). The other arms would read payload bytes the value never
                     // set.
                     let mut ord: i64 = 0;
-                    let _ = unsafe (&*self.pkg).variant_enum(kv, &mut ord);
+                    let _ = self.p().variant_enum(kv, &mut ord);
                     let tv: u64 = if td9 != NODE_NONE {
                         tags[ord as usize]
                     } else {
@@ -10821,7 +10850,7 @@ extend Lowerer {
                     };
                 }
             } else if ep.kind == pat::PC_RANGE {
-                let rd = unsafe self.f.node(ep.node).as_data.pattern_range;
+                let rd = self.f.node(ep.node).as_pattern_range();
                 let mut ok = true;
                 if rd.start != NODE_NONE {
                     let lo = self.pattern_bound(rd.start);
@@ -10888,7 +10917,7 @@ extend Lowerer {
         if self.f.node(lit).kind != NodeKind::NODE_LITERAL || self.f.wide_lit(lit) != null {
             return None;
         }
-        let l = unsafe self.f.node(lit).as_data.literal;
+        let l = self.f.node(lit).as_literal();
         let raw = self.src.slice(l.raw.start as usize, l.raw.end as usize);
         if l.token_type != tt::TokenType::StringLiteral || l.seg || raw.len() < 2 || raw.byte_at(0) != b'"' || raw.byte_at(
             raw.len() - 1,
@@ -11181,7 +11210,7 @@ extend Lowerer {
         for i in 0..d.arms.len {
             self.cur = armb[i as usize];
             self.run_start = self.t.statements.len() as u32;
-            let arm9 = unsafe self.f.list(d.arms)[i as usize];
+            let arm9 = self.f.list(d.arms)[i as usize];
             let ad = self.f.node(arm9).as_data.match_arm;
             // Arm bindings live in the arm's own scope: payload storage ends at the arm's end.
             self.scope_enter();
@@ -11272,7 +11301,7 @@ extend Lowerer {
     fn named_member(self: &Self, owner: TypeId, i: u32) NodeId {
         let mut dm: ModuleId = 0;
         let fid = self.proj_field_node(owner, i, &mut dm);
-        if fid == NODE_NONE || unsafe (&*(&*self.pkg).module_ast_const(dm)).at_const(fid).kind != NodeKind::NODE_FIELD {
+        if fid == NODE_NONE || self.p().module_ast_const(dm).at_const(fid).kind != NodeKind::NODE_FIELD {
             return NODE_NONE;
         }
         return fid;
@@ -11306,10 +11335,10 @@ extend Lowerer {
         if dn == NODE_NONE {
             return;
         }
-        if unsafe (&*(&*self.pkg).module_ast_const(dm)).at_const(dn).kind != NodeKind::NODE_STRUCT {
+        if self.p().module_ast_const(dm).at_const(dn).kind != NodeKind::NODE_STRUCT {
             return;
         }
-        let ag = unsafe (&*(&*self.pkg).module_ast_const(dm)).ext(dn).aggregate;
+        let ag = self.p().module_ast_const(dm).ext_agg(dn);
         if ag.is_union {
             return;
         }
@@ -11336,11 +11365,11 @@ extend Lowerer {
         if vid == NODE_NONE {
             return;
         }
-        let pls = unsafe (&*(&*self.pkg).module_ast_const(dm)).at_const(vid).as_data.variant.payload;
+        let pls = self.p().module_ast_const(dm).at_const(vid).as_data.variant.payload;
         for k in 0..pls.len {
-            let pid = unsafe (&*(&*self.pkg).module_ast_const(dm)).list(pls)[k as usize];
+            let pid = self.p().module_ast_const(dm).list(pls)[k as usize];
             let mut fsub = NODE_NONE;
-            if unsafe (&*(&*self.pkg).module_ast_const(dm)).at_const(pid).kind == NodeKind::NODE_FIELD {
+            if self.p().module_ast_const(dm).at_const(pid).kind == NodeKind::NODE_FIELD {
                 fsub = pid;
             }
             let fty = self.proj_payload_ty(lp.ty, lp.data, k);
@@ -11397,7 +11426,7 @@ extend Lowerer {
         if k == NodeKind::NODE_PATTERN_NAME || k == NodeKind::NODE_IDENTIFIER {
             let pd = self.f.node(p).as_data.pattern;
             if k == NodeKind::NODE_PATTERN_NAME && pd.children.len != 0 {
-                self.pattern_bind(unsafe self.f.list(pd.children)[0], v);
+                self.pattern_bind(self.f.list(pd.children)[0], v);
             }
             self.bind_name(p, v, sp);
             return;
@@ -11405,7 +11434,7 @@ extend Lowerer {
         if k == NodeKind::NODE_PATTERN_TUPLE {
             let pd = self.f.node(p).as_data.pattern;
             for i in 0..pd.children.len {
-                let c = unsafe self.f.list(pd.children)[i as usize];
+                let c = self.f.list(pd.children)[i as usize];
                 let cpl = self.tuple_field(v, i, c);
                 self.pattern_bind(c, cpl);
                 if self.err.len() != 0 {

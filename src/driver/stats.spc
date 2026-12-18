@@ -323,7 +323,7 @@ pub(package) fn json(g: &BuildStats, out: &mut String) {
         if k != 1 {
             out.push_byte(b',');
         }
-        ljson::dump_escaped(unsafe PHASE_NAMES[k - 1], out);
+        ljson::dump_escaped(PHASE_NAMES[k - 1], out);
         out.push_byte(b':');
         push_ms(out, g.t[k] - g.t[k - 1]);
     }
@@ -342,7 +342,7 @@ pub(package) fn json(g: &BuildStats, out: &mut String) {
         }
         out.push_byte(b'{');
         out.push_str("\"at\":");
-        ljson::dump_escaped(unsafe MEM_NAMES[k], out);
+        ljson::dump_escaped(MEM_NAMES[k], out);
         out.push_str(",\"rss_mib\":");
         push_mib(out, g.rss[k] as u64);
         out.push_str(",\"alloc_n\":");
@@ -367,7 +367,7 @@ pub(package) fn json(g: &BuildStats, out: &mut String) {
                 out.push_byte(b',');
             }
             out.push_str("{\"from\":");
-            ljson::dump_escaped(unsafe MEM_NAMES[e], out);
+            ljson::dump_escaped(MEM_NAMES[e], out);
             out.push_str(",\"n\":");
             out.push_u64(g.live[(k * EPOCHS + e) * 2]);
             out.push_str(",\"mib\":");

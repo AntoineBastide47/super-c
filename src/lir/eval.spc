@@ -1304,7 +1304,7 @@ extend Eval {
         let n = self.tmp.len();
         let mut args: [u64; 4] = [0, 0, 0, 0];
         for k in 0..n.min(4) {
-            unsafe args[k] = self.tmp[k];
+            args[k] = self.tmp[k];
         }
         switch ic {
             Ic::MALLOC | Ic::ALIGNED | Ic::CALLOC => {
@@ -1326,7 +1326,7 @@ extend Eval {
                 // calls, bytes, one thread, no shared line.
                 let words: [u64; 4] = [self.acct_calls, self.acct_bytes, 1, 0];
                 for k in 0..4u64 {
-                    if !self.store1(args[0] + k * 8, T_I64, unsafe words[k as usize]) {
+                    if !self.store1(args[0] + k * 8, T_I64, words[k as usize]) {
                         return false;
                     }
                 }
@@ -1514,10 +1514,10 @@ extend Eval {
         if (rt == T_F32 || rt == T_F64) && n >= 1 && n <= 3 {
             let mut x: [f64; 3] = [0.0, 0.0, 0.0];
             for k in 0..n {
-                unsafe x[k] = if f32suf {
-                    fl::f32_from_bits((unsafe args[k]) as u32)
+                x[k] = if f32suf {
+                    fl::f32_from_bits(args[k] as u32)
                 } else {
-                    fl::f64_from_bits(unsafe args[k])
+                    fl::f64_from_bits(args[k])
                 };
             }
             let mut r = iri::DblRes { ok: false, v: 0.0 };
@@ -1656,8 +1656,8 @@ extend Eval {
         let mut ty: [u8; 4] = [T_NONE, T_NONE, T_NONE, T_NONE];
         for k in 0..ast::pick(t.b < 4, t.b, 4) {
             let v = b.pool[(t.a + k) as usize];
-            unsafe w[k as usize] = self.word(f, b, v);
-            unsafe ty[k as usize] = b.type_of(v);
+            w[k as usize] = self.word(f, b, v);
+            ty[k as usize] = b.type_of(v);
         }
         if code == core::OP_CAST {
             return self.vcast(t, w[0], ty[0], dst);
@@ -2950,8 +2950,8 @@ extend Eval {
             }
             start = trunc_bits(self.vals[w[1] as usize], ptr * 8);
         }
-        let vt = ast::pick(load, t.ty, unsafe ty[ast::pick(raw, 1usize, 2)]);
-        let vw = ast::pick(load, dst, unsafe w[ast::pick(raw, 1usize, 2)]);
+        let vt = ast::pick(load, t.ty, ty[ast::pick(raw, 1usize, 2)]);
+        let vw = ast::pick(load, dst, w[ast::pick(raw, 1usize, 2)]);
         for i in 0..lanes(vt) {
             if !self.lane_mem(p, start + i as u64, lane_type(vt), vw, i, load) {
                 return false;
@@ -2967,8 +2967,8 @@ extend Eval {
         let op = core::simd_op(c);
         let ar = op.arity as usize;
         let store = op.rule == core::SR_MSTORE;
-        let vt = unsafe ty[ar - 1];
-        let vw0 = unsafe w[ar - 1];
+        let vt = ty[ar - 1];
+        let vw0 = w[ar - 1];
         let lt = lane_type(vt);
         let n = lanes(vt);
         let ptrs = c == core::SIMD_GATHER_PTR || c == core::SIMD_SCATTER_PTR;
@@ -2998,7 +2998,7 @@ extend Eval {
         let mut act: u64 = if c == core::SIMD_LOAD_OR {
             0
         } else {
-            self.vals[(unsafe w[ar - 2]) as usize]
+            self.vals[w[ar - 2] as usize]
         };
         if c == core::SIMD_LOAD_OR {
             for i in 0..n {

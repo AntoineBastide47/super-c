@@ -52,7 +52,7 @@ fn lower_marker(ast: &mut Ast, package: *const loader::Package, i: NodeId) {
         lower_select(ast, package, i);
     } else if kind == NodeKind::NODE_PARALLEL_FOR {
         lower_parallel_for(ast, package, i);
-    } else if kind == NodeKind::NODE_BINARY && unsafe ast.at_const(i).as_data.binary.op == tt::TokenType::PipeGreater {
+    } else if kind == NodeKind::NODE_BINARY && ast.at_const(i).as_binary().op == tt::TokenType::PipeGreater {
         lower_pipe(ast, i);
     } else if kind == NodeKind::NODE_MATCHES {
         lower_matches(ast, i);
@@ -109,7 +109,7 @@ fn lower_matches(ast: &mut Ast, id: NodeId) {
 // `lhs |> callee(a0, a1)` becomes `callee(lhs, a0, a1)`; `lhs |> callee` becomes `callee(lhs)`.
 // Rewritten in place so the outer node keeps its id and span for chains `(a |> f) |> g(b)`.
 fn lower_pipe(ast: &mut Ast, id: NodeId) {
-    let b = unsafe ast.at_const(id).as_data.binary;
+    let b = ast.at_const(id).as_binary();
     let lhs = b.left;
     let rhs = b.right;
     let rkind = ast.at_const(rhs).kind;
@@ -119,7 +119,7 @@ fn lower_pipe(ast: &mut Ast, id: NodeId) {
         let rc = ast.at_const(rhs).as_data.call;
         callee = rc.callee;
         for k in 0..rc.args.len {
-            extra.push(unsafe ast.list(rc.args)[k as usize]);
+            extra.push(ast.list(rc.args)[k as usize]);
         }
     }
     let mark = ast.mark();
@@ -199,8 +199,8 @@ fn lower_select(ast: &mut Ast, package: *const loader::Package, id: NodeId) {
     let mut timeout_dur = NODE_NONE;
     let mut has_default = false;
     for i in 0..arms.len {
-        let a = unsafe ast.list(arms)[i as usize];
-        let ad = unsafe ast.at_const(a).as_data.select_arm;
+        let a = ast.list(arms)[i as usize];
+        let ad = ast.at_const(a).as_select_arm();
         let asp = ast.at_const(a).span;
         if ad.kind == SelectArmKind::SELECT_TIMEOUT {
             timeout_body = ad.body;
@@ -233,8 +233,8 @@ fn lower_select(ast: &mut Ast, package: *const loader::Package, id: NodeId) {
     let mut k = arms.len;
     while k > 0 {
         k = k - 1;
-        let a = unsafe ast.list(arms)[k as usize];
-        let ad = unsafe ast.at_const(a).as_data.select_arm;
+        let a = ast.list(arms)[k as usize];
+        let ad = ast.at_const(a).as_select_arm();
         if ad.kind == SelectArmKind::SELECT_TIMEOUT || ad.kind == SelectArmKind::SELECT_DEFAULT {
             continue;
         }
@@ -292,7 +292,7 @@ fn lower_parallel_for(ast: &mut Ast, package: *const loader::Package, id: NodeId
     if f.node == NODE_NONE {
         return;
     }
-    let fr = unsafe ast.ext(id).for_stmt;
+    let fr = ast.ext_for(id);
     let span = ast.at_const(id).span;
     let kw = tok::Span::new(span.start, span.start + 8); // the `parallel` keyword's own text
 
@@ -490,7 +490,7 @@ fn parse_int_lit(ast: &Ast, src: str, id: NodeId, out: &mut i64) bool {
     let e = ast.peel(id, false);
     let n = ast.at_const(e);
     if n.kind == NodeKind::NODE_UNARY {
-        let op = unsafe n.as_data.unary.op;
+        let op = n.as_unary().op;
         if op == tt::TokenType::Minus {
             let mut v: i64 = 0;
             if parse_int_lit(ast, src, n.as_data.unary.operand, &mut v) {
@@ -503,7 +503,7 @@ fn parse_int_lit(ast: &Ast, src: str, id: NodeId, out: &mut i64) bool {
     if n.kind != NodeKind::NODE_LITERAL {
         return false;
     }
-    let lit = unsafe n.as_data.literal;
+    let lit = n.as_literal();
     if lit.token_type != tt::TokenType::IntegerLiteral {
         return false;
     }
@@ -605,7 +605,7 @@ fn match_range_field(
     if ast.at_const(e).kind != NodeKind::NODE_MEMBER {
         return false;
     }
-    let md = unsafe ast.at_const(e).as_data.member;
+    let md = ast.at_const(e).as_member();
     if md.path || md.member == NODE_NONE {
         return false;
     }
@@ -703,7 +703,7 @@ fn parse_linear(ast: &Ast, src: str, ctx: &ParforCtx, id: NodeId) LinearExpr {
         return linear_fail();
     }
     if n.kind == NodeKind::NODE_BINARY {
-        let bin = unsafe n.as_data.binary;
+        let bin = n.as_binary();
         if bin.op == tt::TokenType::Plus || bin.op == tt::TokenType::Minus {
             let l = parse_linear(ast, src, ctx, bin.left);
             if !l.ok {
@@ -978,9 +978,9 @@ fn written_cap_root(ast: &Ast, ctx: &ParforCtx, expr0: NodeId) i32 {
             return -1;
         }
         let n = ast.at_const(e);
-        if n.kind == NodeKind::NODE_MEMBER && !unsafe n.as_data.member.path {
+        if n.kind == NodeKind::NODE_MEMBER && !n.as_member().path {
             e = n.as_data.member.object;
-        } else if n.kind == NodeKind::NODE_UNARY && unsafe n.as_data.unary.op == tt::TokenType::Star {
+        } else if n.kind == NodeKind::NODE_UNARY && n.as_unary().op == tt::TokenType::Star {
             e = n.as_data.unary.operand;
         } else if n.kind == NodeKind::NODE_INDEX {
             let obj = ast.peel(n.as_data.index.object, false);
@@ -1010,11 +1010,11 @@ fn record_place_mutated(ast: &Ast, expr0: NodeId, mutated: &mut Vector<NodeId>) 
             return;
         }
         let n = ast.at_const(e);
-        if n.kind == NodeKind::NODE_MEMBER && !unsafe n.as_data.member.path {
+        if n.kind == NodeKind::NODE_MEMBER && !n.as_member().path {
             e = n.as_data.member.object;
         } else if n.kind == NodeKind::NODE_INDEX {
             e = n.as_data.index.object;
-        } else if n.kind == NodeKind::NODE_UNARY && unsafe n.as_data.unary.op == tt::TokenType::Star {
+        } else if n.kind == NodeKind::NODE_UNARY && n.as_unary().op == tt::TokenType::Star {
             e = n.as_data.unary.operand;
         } else {
             break;
@@ -1038,11 +1038,11 @@ fn collect_mutated(ast: &Ast, id: NodeId, mutated: &mut Vector<NodeId>) {
         NODE_BLOCK | NODE_INTERP => {
             let stmts = n.as_data.block.statements;
             for i in 0..stmts.len {
-                collect_mutated(ast, unsafe ast.list(stmts)[i as usize], mutated);
+                collect_mutated(ast, ast.list(stmts)[i as usize], mutated);
             }
         },
         NODE_LET => {
-            let ld = unsafe n.as_data.let_stmt;
+            let ld = n.as_let();
             if ld.is_mutable {
                 vec_push_unique(mutated, id);
             }
@@ -1054,7 +1054,7 @@ fn collect_mutated(ast: &Ast, id: NodeId, mutated: &mut Vector<NodeId>) {
         NODE_RETURN => {
             let vals = n.as_data.return_stmt.values;
             for i in 0..vals.len {
-                collect_mutated(ast, unsafe ast.list(vals)[i as usize], mutated);
+                collect_mutated(ast, ast.list(vals)[i as usize], mutated);
             }
         },
         NODE_BREAK | NODE_CONTINUE => {
@@ -1067,28 +1067,28 @@ fn collect_mutated(ast: &Ast, id: NodeId, mutated: &mut Vector<NodeId>) {
             collect_mutated(ast, ifs.else_branch, mutated);
         },
         NODE_WHILE => {
-            let ws = unsafe n.as_data.while_stmt;
+            let ws = n.as_while();
             collect_mutated(ast, ws.condition, mutated);
             collect_mutated(ast, ws.body, mutated);
         },
         NODE_FOR | NODE_INLINE_FOR | NODE_FORALL | NODE_EXISTS => {
-            let fs = unsafe ast.ext(id).for_stmt;
+            let fs = ast.ext_for(id);
             collect_mutated(ast, fs.iterable, mutated);
             collect_mutated(ast, fs.body, mutated);
         },
         NODE_ASSIGNMENT => {
-            let b = unsafe n.as_data.binary;
+            let b = n.as_binary();
             record_place_mutated(ast, b.left, mutated);
             collect_mutated(ast, b.left, mutated);
             collect_mutated(ast, b.right, mutated);
         },
         NODE_BINARY => {
-            let b = unsafe n.as_data.binary;
+            let b = n.as_binary();
             collect_mutated(ast, b.left, mutated);
             collect_mutated(ast, b.right, mutated);
         },
         NODE_UNARY => {
-            let u = unsafe n.as_data.unary;
+            let u = n.as_unary();
             if u.op == tt::TokenType::Ampersand && u.qualifier == TYPE_QUAL_MUT {
                 record_place_mutated(ast, u.operand, mutated);
             }
@@ -1098,7 +1098,7 @@ fn collect_mutated(ast: &Ast, id: NodeId, mutated: &mut Vector<NodeId>) {
             let c = n.as_data.call;
             collect_mutated(ast, c.callee, mutated);
             for i in 0..c.args.len {
-                collect_mutated(ast, unsafe ast.list(c.args)[i as usize], mutated);
+                collect_mutated(ast, ast.list(c.args)[i as usize], mutated);
             }
         },
         NODE_INDEX => {
@@ -1119,7 +1119,7 @@ fn collect_mutated(ast: &Ast, id: NodeId, mutated: &mut Vector<NodeId>) {
             let m = n.as_data.match_expr;
             collect_mutated(ast, m.value, mutated);
             for i in 0..m.arms.len {
-                collect_mutated(ast, unsafe ast.list(m.arms)[i as usize], mutated);
+                collect_mutated(ast, ast.list(m.arms)[i as usize], mutated);
             }
         },
         NODE_MATCH_ARM => {
@@ -1128,33 +1128,33 @@ fn collect_mutated(ast: &Ast, id: NodeId, mutated: &mut Vector<NodeId>) {
             collect_mutated(ast, a.body, mutated);
         },
         NODE_RANGE => {
-            let r = unsafe n.as_data.pattern_range;
+            let r = n.as_pattern_range();
             collect_mutated(ast, r.start, mutated);
             collect_mutated(ast, r.end, mutated);
         },
         NODE_ARRAY_LITERAL => {
             let els = n.as_data.array_literal.elements;
             for i in 0..els.len {
-                collect_mutated(ast, unsafe ast.list(els)[i as usize], mutated);
+                collect_mutated(ast, ast.list(els)[i as usize], mutated);
             }
         },
         NODE_TUPLE => {
             let els = n.as_data.return_stmt.values;
             for i in 0..els.len {
-                collect_mutated(ast, unsafe ast.list(els)[i as usize], mutated);
+                collect_mutated(ast, ast.list(els)[i as usize], mutated);
             }
         },
         NODE_STRUCT_INITIALIZER => {
             let flds = n.as_data.struct_initializer.fields;
             for i in 0..flds.len {
-                collect_mutated(ast, unsafe ast.list(flds)[i as usize], mutated);
+                collect_mutated(ast, ast.list(flds)[i as usize], mutated);
             }
         },
         NODE_FIELD_INITIALIZER => {
             collect_mutated(ast, n.as_data.field_initializer.value, mutated);
         },
         NODE_CLOSURE => {
-            let cl = unsafe ast.ext(id).closure;
+            let cl = ast.ext_closure(id);
             collect_mutated(ast, cl.body, mutated);
         },
         _ => {},
@@ -1178,9 +1178,9 @@ fn taint_caps_in_subtree(ast: &Ast, ctx: &mut ParforCtx, id: NodeId) {
         return;
     }
     if n.kind == NodeKind::NODE_CLOSURE {
-        let cl = unsafe ast.ext(id).closure;
+        let cl = ast.ext_closure(id);
         for i in 0..cl.captures.len {
-            let cdecl = unsafe ast.list(cl.captures)[i as usize];
+            let cdecl = ast.list(cl.captures)[i as usize];
             let ci = find_cap(ctx, cdecl);
             if ci >= 0 {
                 ctx.caps[ci as usize].bad_use = true;
@@ -1192,10 +1192,10 @@ fn taint_caps_in_subtree(ast: &Ast, ctx: &mut ParforCtx, id: NodeId) {
     if n.kind == NodeKind::NODE_ASM {
         let a = ast.ext(id).asm_stmt;
         for i in 0..a.outputs.len {
-            taint_caps_in_subtree(ast, ctx, unsafe ast.list(a.outputs)[i as usize]);
+            taint_caps_in_subtree(ast, ctx, ast.list(a.outputs)[i as usize]);
         }
         for i in 0..a.inputs.len {
-            taint_caps_in_subtree(ast, ctx, unsafe ast.list(a.inputs)[i as usize]);
+            taint_caps_in_subtree(ast, ctx, ast.list(a.inputs)[i as usize]);
         }
         return;
     }
@@ -1204,7 +1204,7 @@ fn taint_caps_in_subtree(ast: &Ast, ctx: &mut ParforCtx, id: NodeId) {
         NODE_BLOCK | NODE_INTERP => {
             let stmts = n.as_data.block.statements;
             for i in 0..stmts.len {
-                taint_caps_in_subtree(ast, ctx, unsafe ast.list(stmts)[i as usize]);
+                taint_caps_in_subtree(ast, ctx, ast.list(stmts)[i as usize]);
             }
         },
         NODE_LET => {
@@ -1216,7 +1216,7 @@ fn taint_caps_in_subtree(ast: &Ast, ctx: &mut ParforCtx, id: NodeId) {
         NODE_RETURN | NODE_TUPLE => {
             let vals = n.as_data.return_stmt.values;
             for i in 0..vals.len {
-                taint_caps_in_subtree(ast, ctx, unsafe ast.list(vals)[i as usize]);
+                taint_caps_in_subtree(ast, ctx, ast.list(vals)[i as usize]);
             }
         },
         NODE_IF => {
@@ -1226,17 +1226,17 @@ fn taint_caps_in_subtree(ast: &Ast, ctx: &mut ParforCtx, id: NodeId) {
             taint_caps_in_subtree(ast, ctx, ifs.else_branch);
         },
         NODE_WHILE => {
-            let ws = unsafe n.as_data.while_stmt;
+            let ws = n.as_while();
             taint_caps_in_subtree(ast, ctx, ws.condition);
             taint_caps_in_subtree(ast, ctx, ws.body);
         },
         NODE_FOR | NODE_INLINE_FOR => {
-            let fs = unsafe ast.ext(id).for_stmt;
+            let fs = ast.ext_for(id);
             taint_caps_in_subtree(ast, ctx, fs.iterable);
             taint_caps_in_subtree(ast, ctx, fs.body);
         },
         NODE_ASSIGNMENT | NODE_BINARY => {
-            let b = unsafe n.as_data.binary;
+            let b = n.as_binary();
             taint_caps_in_subtree(ast, ctx, b.left);
             taint_caps_in_subtree(ast, ctx, b.right);
         },
@@ -1247,7 +1247,7 @@ fn taint_caps_in_subtree(ast: &Ast, ctx: &mut ParforCtx, id: NodeId) {
             let c = n.as_data.call;
             taint_caps_in_subtree(ast, ctx, c.callee);
             for i in 0..c.args.len {
-                taint_caps_in_subtree(ast, ctx, unsafe ast.list(c.args)[i as usize]);
+                taint_caps_in_subtree(ast, ctx, ast.list(c.args)[i as usize]);
             }
         },
         NODE_INDEX => {
@@ -1265,7 +1265,7 @@ fn taint_caps_in_subtree(ast: &Ast, ctx: &mut ParforCtx, id: NodeId) {
             let m = n.as_data.match_expr;
             taint_caps_in_subtree(ast, ctx, m.value);
             for i in 0..m.arms.len {
-                taint_caps_in_subtree(ast, ctx, unsafe ast.list(m.arms)[i as usize]);
+                taint_caps_in_subtree(ast, ctx, ast.list(m.arms)[i as usize]);
             }
         },
         NODE_MATCH_ARM => {
@@ -1320,7 +1320,7 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
             walk_parfor_body(ast, src, ctx, ix.index);
         },
         NODE_ASSIGNMENT => {
-            let b = unsafe n.as_data.binary;
+            let b = n.as_binary();
             let ci = written_cap_root(ast, ctx, b.left);
             if ci >= 0 {
                 ctx.caps[ci as usize].written = true;
@@ -1329,7 +1329,7 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
             walk_parfor_body(ast, src, ctx, b.right);
         },
         NODE_UNARY => {
-            let u = unsafe n.as_data.unary;
+            let u = n.as_unary();
             if u.op == tt::TokenType::Ampersand && u.qualifier == TYPE_QUAL_MUT {
                 let ci = written_cap_root(ast, ctx, u.operand);
                 if ci >= 0 {
@@ -1344,7 +1344,7 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
             let saved_rp = ctx.range_pairs.len();
             let stmts = n.as_data.block.statements;
             for i in 0..stmts.len {
-                walk_parfor_body(ast, src, ctx, unsafe ast.list(stmts)[i as usize]);
+                walk_parfor_body(ast, src, ctx, ast.list(stmts)[i as usize]);
             }
             while ctx.distinct_locals.len() > saved_dl {
                 let _ = ctx.distinct_locals.pop();
@@ -1357,7 +1357,7 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
             }
         },
         NODE_LET => {
-            let ld = unsafe n.as_data.let_stmt;
+            let ld = n.as_let();
             walk_parfor_body(ast, src, ctx, ld.value);
             if !ld.is_mutable && ld.value != NODE_NONE && !vec_contains_node(&ctx.mutated, id) {
                 let mut wdef = DefId { module: 0, node: NODE_NONE };
@@ -1371,8 +1371,8 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
                     } else if nk == NodeKind::NODE_PATTERN_TUPLE {
                         let ch = ast.at_const(ld.name).as_data.pattern.children;
                         if ch.len == 2 {
-                            let c0 = unsafe ast.list(ch)[0];
-                            let c1 = unsafe ast.list(ch)[1];
+                            let c0 = ast.list(ch)[0];
+                            let c1 = ast.list(ch)[1];
                             if !vec_contains_node(&ctx.mutated, c0) && !vec_contains_node(&ctx.mutated, c1) {
                                 ctx.range_pairs.push(
                                     RangePairLocal { lo_decl: c0, hi_decl: c1, range_def: wdef, idx_node: wnode },
@@ -1384,13 +1384,13 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
             }
         },
         NODE_FOR => {
-            let fs = unsafe ast.ext(id).for_stmt;
+            let fs = ast.ext_for(id);
             walk_parfor_body(ast, src, ctx, fs.iterable);
             let mut pushed_tile = false;
             let mut pushed_range = false;
             let it = ast.peel(fs.iterable, false);
             if ast.at_const(it).kind == NodeKind::NODE_RANGE {
-                let rng = unsafe ast.at_const(it).as_data.pattern_range;
+                let rng = ast.at_const(it).as_pattern_range();
                 if !rng.inclusive && rng.start != NODE_NONE && rng.end != NODE_NONE {
                     // Check tile loop `for j in 0..W`
                     let mut st_v: i64 = -1;
@@ -1473,7 +1473,7 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
             }
         },
         NODE_INLINE_FOR | NODE_FORALL | NODE_EXISTS => {
-            let fs = unsafe ast.ext(id).for_stmt;
+            let fs = ast.ext_for(id);
             walk_parfor_body(ast, src, ctx, fs.iterable);
             walk_parfor_body(ast, src, ctx, fs.body);
         },
@@ -1483,7 +1483,7 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
         NODE_RETURN | NODE_TUPLE => {
             let vals = n.as_data.return_stmt.values;
             for i in 0..vals.len {
-                walk_parfor_body(ast, src, ctx, unsafe ast.list(vals)[i as usize]);
+                walk_parfor_body(ast, src, ctx, ast.list(vals)[i as usize]);
             }
         },
         NODE_BREAK | NODE_CONTINUE => {
@@ -1496,12 +1496,12 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
             walk_parfor_body(ast, src, ctx, ifs.else_branch);
         },
         NODE_WHILE => {
-            let ws = unsafe n.as_data.while_stmt;
+            let ws = n.as_while();
             walk_parfor_body(ast, src, ctx, ws.condition);
             walk_parfor_body(ast, src, ctx, ws.body);
         },
         NODE_BINARY => {
-            let b = unsafe n.as_data.binary;
+            let b = n.as_binary();
             walk_parfor_body(ast, src, ctx, b.left);
             walk_parfor_body(ast, src, ctx, b.right);
         },
@@ -1509,7 +1509,7 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
             let c = n.as_data.call;
             walk_parfor_body(ast, src, ctx, c.callee);
             for i in 0..c.args.len {
-                walk_parfor_body(ast, src, ctx, unsafe ast.list(c.args)[i as usize]);
+                walk_parfor_body(ast, src, ctx, ast.list(c.args)[i as usize]);
             }
         },
         NODE_MEMBER => {
@@ -1525,7 +1525,7 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
             let m = n.as_data.match_expr;
             walk_parfor_body(ast, src, ctx, m.value);
             for i in 0..m.arms.len {
-                walk_parfor_body(ast, src, ctx, unsafe ast.list(m.arms)[i as usize]);
+                walk_parfor_body(ast, src, ctx, ast.list(m.arms)[i as usize]);
             }
         },
         NODE_MATCH_ARM => {
@@ -1534,20 +1534,20 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
             walk_parfor_body(ast, src, ctx, a.body);
         },
         NODE_RANGE => {
-            let r = unsafe n.as_data.pattern_range;
+            let r = n.as_pattern_range();
             walk_parfor_body(ast, src, ctx, r.start);
             walk_parfor_body(ast, src, ctx, r.end);
         },
         NODE_ARRAY_LITERAL => {
             let els = n.as_data.array_literal.elements;
             for i in 0..els.len {
-                walk_parfor_body(ast, src, ctx, unsafe ast.list(els)[i as usize]);
+                walk_parfor_body(ast, src, ctx, ast.list(els)[i as usize]);
             }
         },
         NODE_STRUCT_INITIALIZER => {
             let flds = n.as_data.struct_initializer.fields;
             for i in 0..flds.len {
-                walk_parfor_body(ast, src, ctx, unsafe ast.list(flds)[i as usize]);
+                walk_parfor_body(ast, src, ctx, ast.list(flds)[i as usize]);
             }
         },
         NODE_FIELD_INITIALIZER => {
@@ -1564,17 +1564,17 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
 fn decl_is_ref(ast: &Ast, decl: NodeId) bool {
     let n = ast.at_const(decl);
     if n.kind == NodeKind::NODE_PARAMETER {
-        let p = unsafe n.as_data.parameter;
+        let p = n.as_parameter();
         return p.ty != NODE_NONE && ast.at_const(p.ty).kind == NodeKind::NODE_REFERENCE_TYPE;
     }
     if n.kind == NodeKind::NODE_LET {
-        let ld = unsafe n.as_data.let_stmt;
+        let ld = n.as_let();
         if ld.ty != NODE_NONE && ast.at_const(ld.ty).kind == NodeKind::NODE_REFERENCE_TYPE {
             return true;
         }
         if ld.value != NODE_NONE {
             let v = ast.peel(ld.value, false);
-            if ast.at_const(v).kind == NodeKind::NODE_UNARY && unsafe ast.at_const(v).as_data.unary.op == tt::TokenType::Ampersand {
+            if ast.at_const(v).kind == NodeKind::NODE_UNARY && ast.at_const(v).as_unary().op == tt::TokenType::Ampersand {
                 return true;
             }
         }
@@ -1586,7 +1586,7 @@ fn decl_is_ref(ast: &Ast, decl: NodeId) bool {
 fn decl_is_mut_binding(ast: &Ast, decl: NodeId) bool {
     let n = ast.at_const(decl);
     if n.kind == NodeKind::NODE_LET {
-        return unsafe n.as_data.let_stmt.is_mutable;
+        return n.as_let().is_mutable;
     }
     if n.kind == NodeKind::NODE_PARAMETER {
         let nm = n.as_data.parameter.name;
@@ -1654,11 +1654,11 @@ fn lower_parfor_disjoint(
     if ast.at_const(clos_id).kind != NodeKind::NODE_CLOSURE {
         return lets;
     }
-    let cl = unsafe ast.ext(clos_id).closure;
+    let cl = ast.ext_closure(clos_id);
     if cl.params.len != 1 || cl.captures.len == 0 {
         return lets;
     }
-    let i_decl = unsafe ast.list(cl.params)[0];
+    let i_decl = ast.list(cl.params)[0];
 
     let mut ctx = ParforCtx {
         i_decl: i_decl,
@@ -1672,7 +1672,7 @@ fn lower_parfor_disjoint(
     };
     ctx.caps.reserve(cl.captures.len as usize);
     for ci in 0..cl.captures.len {
-        let cdecl = unsafe ast.list(cl.captures)[ci as usize];
+        let cdecl = ast.list(cl.captures)[ci as usize];
         ctx.caps.push(
             CapProof {
                 decl: cdecl,
@@ -1875,7 +1875,7 @@ fn block_of(ast: &mut Ast, statements: NodeList, span: tok::Span) NodeId {
 fn clone_place(ast: &mut Ast, id: NodeId) NodeId {
     let n = *ast.at_const(id);
     let copy = if n.kind == NodeKind::NODE_MEMBER {
-        let md = unsafe n.as_data.member;
+        let md = n.as_member();
         let obj = clone_place(ast, md.object);
         add_node(
             ast,

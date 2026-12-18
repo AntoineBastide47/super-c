@@ -1050,7 +1050,7 @@ fn named_node(a: &Ast, n0: NodeId) NodeId {
     let mut n = n0;
     loop {
         let nd = a.at_const(n);
-        if nd.kind == NodeKind::NODE_UNARY && (unsafe nd.as_data.unary.op == tt::TokenType::Ampersand || unsafe nd.as_data.unary.op == tt::TokenType::Move || unsafe nd.as_data.unary.op == tt::TokenType::Unsafe) {
+        if nd.kind == NodeKind::NODE_UNARY && (nd.as_unary().op == tt::TokenType::Ampersand || nd.as_unary().op == tt::TokenType::Move || nd.as_unary().op == tt::TokenType::Unsafe) {
             n = nd.as_data.unary.operand;
         } else if nd.kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
             n = nd.as_data.specialization.expression;
@@ -1078,7 +1078,7 @@ fn param_index(a: &Ast, d: NodeId, p: NodeId) i64 {
         a.ext(d).closure.params
     };
     for i in 0..ps.len {
-        if unsafe a.list(ps)[i as usize] == p {
+        if a.list(ps)[i as usize] == p {
             return i;
         }
     }
@@ -1091,7 +1091,7 @@ const fn site_arg(a: &Ast, ni: NodeId, p: u32) NodeId {
     let cd = a.at_const(ni).as_data.call;
     let c = a.at_const(cd.callee);
     let mut i = p;
-    if c.kind == NodeKind::NODE_MEMBER && !unsafe c.as_data.member.path {
+    if c.kind == NodeKind::NODE_MEMBER && !c.as_member().path {
         if p == 0 {
             return NODE_NONE;
         }
@@ -1100,13 +1100,13 @@ const fn site_arg(a: &Ast, ni: NodeId, p: u32) NodeId {
     if i >= cd.args.len {
         return NODE_NONE;
     }
-    return unsafe a.list(cd.args)[i as usize];
+    return a.list(cd.args)[i as usize];
 }
 
 // Is call `ni` a method call through a `dyn` receiver (behind references and pointers)?
 fn dyn_receiver(a: &Ast, ni: NodeId) bool {
     let c = a.at_const(a.at_const(ni).as_data.call.callee);
-    if c.kind != NodeKind::NODE_MEMBER || unsafe c.as_data.member.path {
+    if c.kind != NodeKind::NODE_MEMBER || c.as_member().path {
         return false;
     }
     let mut t = a.type_of(c.as_data.member.object);
@@ -1166,7 +1166,7 @@ fn agg_op_name(a: &Ast, n: &Node) str<'static> {
     if k != TypeKind::TYPE_STRUCT && k != TypeKind::TYPE_INSTANCE && k != TypeKind::TYPE_ENUM && k != TypeKind::TYPE_GENERIC && k != TypeKind::TYPE_MASK {
         return "";
     }
-    let op = unsafe n.as_data.binary.op;
+    let op = n.as_binary().op;
     if op == tt::TokenType::EqualEqual || op == tt::TokenType::BangEqual {
         return "eq";
     }
@@ -1184,7 +1184,7 @@ fn fn_bounded(a: &Ast, gm: ModuleId, gp: NodeId) bool {
     }
     let bs = a.ext(gp).generic_param.bounds;
     for i in 0..bs.len {
-        if a.at_const(unsafe a.list(bs)[i as usize]).kind == NodeKind::NODE_FUNCTION_TYPE {
+        if a.at_const(a.list(bs)[i as usize]).kind == NodeKind::NODE_FUNCTION_TYPE {
             return true;
         }
     }
@@ -1194,7 +1194,7 @@ fn fn_bounded(a: &Ast, gm: ModuleId, gp: NodeId) bool {
             continue;
         }
         for i in 0..wp.bounds.len {
-            if a.at_const(unsafe a.list(wp.bounds)[i as usize]).kind == NodeKind::NODE_FUNCTION_TYPE {
+            if a.at_const(a.list(wp.bounds)[i as usize]).kind == NodeKind::NODE_FUNCTION_TYPE {
                 return true;
             }
         }
@@ -1995,7 +1995,7 @@ pub(package) fn join_parts(ast: &Ast, src: str, parts: NodeList, sep: str) Strin
         if i != 0 {
             out.push_str(sep);
         }
-        let sp = ast.at_const(unsafe ids[i as usize]).as_data.name.text;
+        let sp = ast.at_const(ids[i as usize]).as_data.name.text;
         out.push_str(src.slice(sp.start as usize, sp.end as usize));
         i = i + 1;
     }
@@ -2353,7 +2353,7 @@ pub(package) fn imports_resolve(path: str, root_dir: str, alt_root: str, std_dir
     let mut dc = DirCache {};
     let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
-        let n = a.at_const(unsafe a.list(items)[i as usize]);
+        let n = a.at_const(a.list(items)[i as usize]);
         if n.kind == NodeKind::NODE_IMPORT {
             let f = resolve_import_file(
                 &mut dc,
@@ -2952,8 +2952,8 @@ struct PubKey {
 
 const fn pub_key_cmp(a: &PubKey, b: &PubKey) i32 {
     for i in 0..11 {
-        let x = unsafe a.w[i];
-        let y = unsafe b.w[i];
+        let x = a.w[i];
+        let y = b.w[i];
         if x != y {
             return pick(x < y, -1, 1);
         }
@@ -2969,37 +2969,37 @@ const fn pub_child_ids(batch: &TypePool, b: usize, out: &mut [u32; 10]) usize {
     let mut raw: [TypeId; 10] = [[0] = 0];
     let mut nr: usize = 0;
     if k == TypeKind::TYPE_POINTER || k == TypeKind::TYPE_REFERENCE || k == TypeKind::TYPE_SLICE {
-        unsafe raw[nr] = y.as_data.elem;
+        raw[nr] = y.as_data.elem;
         nr += 1;
     } else if y.arr_like() {
-        unsafe raw[nr] = y.as_data.arr.elem;
+        raw[nr] = y.as_data.arr.elem;
         nr += 1;
         if y.arr_sym() {
-            unsafe raw[nr] = y.as_data.arr.len;
+            raw[nr] = y.as_data.arr.len;
             nr += 1;
         }
     } else if k == TypeKind::TYPE_FIELD_PROJECTION {
-        unsafe raw[nr] = y.as_data.proj.owner;
+        raw[nr] = y.as_data.proj.owner;
         nr += 1;
     } else if k == TypeKind::TYPE_PATTERN {
-        unsafe raw[nr] = y.as_data.arr.elem;
-        unsafe raw[nr + 1] = y.as_data.arr.len;
+        raw[nr] = y.as_data.arr.elem;
+        raw[nr + 1] = y.as_data.arr.len;
         nr += 2;
     } else if y.rec() != NO_REC && (y.rec() & TYPE_PROV) != 0 {
         let it = batch.instance((y.rec() & TYPE_PROV_MASK) as usize);
         for q in 0..it.n {
-            unsafe raw[nr] = unsafe it.args[q as usize];
+            raw[nr] = it.args[q as usize];
             nr += 1;
         }
     }
     if y.has_pat() {
-        unsafe raw[nr] = y.pat();
+        raw[nr] = y.pat();
         nr += 1;
     }
     for i in 0..nr {
-        let t = unsafe raw[i];
+        let t = raw[i];
         if (t & TYPE_PROV) != 0 {
-            unsafe out[n] = t & TYPE_PROV_MASK;
+            out[n] = t & TYPE_PROV_MASK;
             n += 1;
         }
     }
@@ -3013,7 +3013,7 @@ const fn pub_depth(batch: &TypePool, depth: &Vector<u32>, b: usize) u32 {
     let n = pub_child_ids(batch, b, &mut kids);
     let mut d: u32 = 0;
     for i in 0..n {
-        d = d.max(depth[(unsafe kids[i]) as usize] + 1);
+        d = d.max(depth[kids[i] as usize] + 1);
     }
     return d;
 }
@@ -3023,7 +3023,7 @@ fn pub_children(batch: &TypePool, b: usize, out: &mut Vector<u32>) {
     let mut kids: [u32; 10] = [[0] = 0];
     let n = pub_child_ids(batch, b, &mut kids);
     for i in 0..n {
-        out.push(unsafe kids[i]);
+        out.push(kids[i]);
     }
 }
 
@@ -3057,7 +3057,7 @@ fn pub_final_rec(batch: &TypePool, fin: &Vector<TypeId>, ifin: &mut Vector<u32>,
         if ifin[bi] == 0xFFFFFFFFu32 {
             let mut it = *batch.instance(bi);
             for q in 0..it.n {
-                unsafe it.args[q as usize] = pub_fin(fin, unsafe it.args[q as usize]);
+                it.args[q as usize] = pub_fin(fin, it.args[q as usize]);
             }
             ifin[bi] = g.insert_inst(&it);
         }
@@ -3086,7 +3086,7 @@ fn pub_key(batch: &TypePool, fin: &Vector<TypeId>, ifin: &mut Vector<u32>, g: &m
         let it = g.instance(y.rec() as usize);
         k.w[1] = it.module as u64 << 40 | it.decl as u64 << 8 | it.n as u64;
         for q in 0..it.n {
-            unsafe k.w[2 + q as usize] = unsafe it.args[q as usize];
+            k.w[2 + q as usize] = it.args[q as usize];
         }
         k.w[10] = if y.fn_inst() {
             y.as_data.fnp.decl
@@ -3201,7 +3201,7 @@ extend Package {
         if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.modules.at(d.module as usize).has_ast {
             return false;
         }
-        let a = unsafe &*self.module_ast_const(d.module);
+        let a = self.module_ast_const(d.module);
         return a.at_const(d.node).kind == NodeKind::NODE_FUNCTION && a.ext(d.node).function.is_ghost();
     }
 
@@ -3305,7 +3305,7 @@ extend Package {
             }
             for i in 0..it.n {
                 let w = ltf_vary(g, v.slot_variance(it.module, it.decl, nlt + i));
-                self.lt_walk(a, unsafe it.args[i as usize], w, out, depth + 1, v);
+                self.lt_walk(a, it.args[i as usize], w, out, depth + 1, v);
             }
         }
     }
@@ -3427,7 +3427,7 @@ extend Package {
         let mut fns = false;
         let mut plain = false;
         for j in 0..eb.items.len {
-            let f = unsafe a.list(eb.items)[j as usize];
+            let f = a.list(eb.items)[j as usize];
             if a.at_const(f).kind == NodeKind::NODE_FUNCTION {
                 fns = true;
                 plain = plain || cf::is_empty(self.fn_features(m, f));
@@ -3457,13 +3457,13 @@ extend Package {
             let a = self.modules[m].ast.get_ref();
             let its = a.at_const(a.root).as_data.program.items;
             for i in 0..its.len {
-                let b = unsafe a.list(its)[i as usize];
+                let b = a.list(its)[i as usize];
                 if a.at_const(b).kind != NodeKind::NODE_EXTERN_BLOCK || !self.extern_header_scoped(m as ModuleId, b) {
                     continue;
                 }
                 let items = a.at_const(b).as_data.extern_block.items;
                 for j in 0..items.len {
-                    set.insert(m as u64 << 32 | (unsafe a.list(items)[j as usize]) as u64);
+                    set.insert(m as u64 << 32 | a.list(items)[j as usize] as u64);
                 }
             }
         }
@@ -3495,7 +3495,7 @@ extend Package {
     /// named function's type; never a closure's.
     pub(package) const fn fn_value_type(self: &Self, a: &Ast, t: TypeId) bool {
         let y = a.type_at(t);
-        return y.kind == TypeKind::TYPE_FUNCTION && (y.fn_sig() || unsafe (*self.module_ast_const(y.module)).at_const(
+        return y.kind == TypeKind::TYPE_FUNCTION && (y.fn_sig() || self.module_ast_const(y.module).at_const(
             y.as_data.decl,
         ).kind == NodeKind::NODE_FUNCTION);
     }
@@ -3739,7 +3739,7 @@ extend Package {
         }
         let items = a.at_const(a.root).as_data.program.items;
         for j in 0..items.len {
-            if unsafe a.list(items)[j as usize] == f {
+            if a.list(items)[j as usize] == f {
                 return true;
             }
         }
@@ -3852,7 +3852,7 @@ extend Package {
             } else {
                 let arms = n.as_data.match_expr.arms;
                 for k in 0..arms.len {
-                    let arm = unsafe ast.list(arms)[k as usize];
+                    let arm = ast.list(arms)[k as usize];
                     if ast.at_const(arm).as_data.match_arm.body != take {
                         ast.bc_dead.push(ast.at_const(arm).span);
                     }
@@ -3922,7 +3922,7 @@ extend Package {
         if n.kind != NodeKind::NODE_BINARY {
             return -1;
         }
-        let b = unsafe n.as_data.binary;
+        let b = n.as_binary();
         if b.op == tt::TokenType::AmpersandAmpersand || b.op == tt::TokenType::PipePipe {
             let l = self.bc_eval(mi, b.left);
             let r = self.bc_eval(mi, b.right);
@@ -3966,7 +3966,7 @@ extend Package {
             if xn.kind != NodeKind::NODE_LITERAL {
                 return -1;
             }
-            let t = unsafe xn.as_data.literal.token_type;
+            let t = xn.as_literal().token_type;
             let v = if t == tt::TokenType::True {
                 1
             } else if t == tt::TokenType::False {
@@ -3982,7 +3982,7 @@ extend Package {
                 (v == cur) as i32
             };
         }
-        if xn.kind != NodeKind::NODE_MEMBER || !unsafe xn.as_data.member.path {
+        if xn.kind != NodeKind::NODE_MEMBER || !xn.as_member().path {
             return -1;
         }
         let sp = a.at_const(xn.as_data.member.member).as_data.name.text;
@@ -3999,11 +3999,11 @@ extend Package {
         }
         let a = self.modules[mi].ast.get_ref();
         for i in 0..arms.len {
-            let arm = a.at_const(unsafe a.list(arms)[i as usize]).as_data.match_arm;
+            let arm = a.at_const(a.list(arms)[i as usize]).as_data.match_arm;
             let pn = a.at_const(arm.pattern);
             if pn.kind == NodeKind::NODE_PATTERN_OR {
                 for j in 0..pn.as_data.pattern.children.len {
-                    if self.bc_arm_hit(mi, k, cur, unsafe a.list(pn.as_data.pattern.children)[j as usize]) {
+                    if self.bc_arm_hit(mi, k, cur, a.list(pn.as_data.pattern.children)[j as usize]) {
                         return arm.body;
                     }
                 }
@@ -4071,7 +4071,7 @@ extend Package {
         let items = m.ast.get_mut().at_const(root).as_data.program.items;
         let mut w: u32 = 0;
         for j in 0..items.len {
-            let id = unsafe m.ast.get_mut().list(items)[j as usize];
+            let id = m.ast.get_mut().list(items)[j as usize];
             if dropped.binary_search(&id).is_err() {
                 m.ast.get_mut().children.set((items.start + w) as usize, id);
                 w = w + 1;
@@ -4087,7 +4087,7 @@ extend Package {
                     };
                     let mut kept: u32 = 0;
                     for k in 0..its.len {
-                        let mid = unsafe m.ast.get_mut().list(its)[k as usize];
+                        let mid = m.ast.get_mut().list(its)[k as usize];
                         if dropped.binary_search(&mid).is_err() {
                             m.ast.get_mut().children.set((its.start + kept) as usize, mid);
                             kept = kept + 1;
@@ -4153,7 +4153,7 @@ extend Package {
         let a = self.modules[m as usize].ast.get_ref();
         let items = a.at_const(a.root).as_data.program.items;
         for i in 0..items.len {
-            let id = unsafe a.list(items)[i as usize];
+            let id = a.list(items)[i as usize];
             let n = a.at_const(id);
             if n.kind == kind {
                 let sp = a.at_const(a.ext_name(id)).as_data.name.text;
@@ -4195,16 +4195,16 @@ extend Package {
             return a.to as u8 < b.to as u8;
         }
         for i in 0..a.n {
-            let pa = unsafe a.p[i as usize];
-            let pb = unsafe b.p[i as usize];
+            let pa = a.p[i as usize];
+            let pb = b.p[i as usize];
             if pa.module != pb.module {
                 return pa.module < pb.module;
             }
             if pa.node != pb.node {
                 return pa.node < pb.node;
             }
-            if unsafe a.c[i as usize] != unsafe b.c[i as usize] {
-                return unsafe a.c[i as usize] < unsafe b.c[i as usize];
+            if a.c[i as usize] != b.c[i as usize] {
+                return a.c[i as usize] < b.c[i as usize];
             }
         }
         return false;
@@ -4297,7 +4297,7 @@ extend Package {
                                 if imap[pi] == 0xFFFFFFFFu32 {
                                     let mut it = *a.pool.instance(pi);
                                     for q in 0..it.n {
-                                        unsafe it.args[q as usize] = pub_child(&map, unsafe it.args[q as usize], i);
+                                        it.args[q as usize] = pub_child(&map, it.args[q as usize], i);
                                     }
                                     imap[pi] = batch.insert_inst(&it) | TYPE_PROV;
                                 }
@@ -4339,16 +4339,16 @@ extend Package {
                 if it.kind != ItemKind::IK_FUNCTION as u8 && it.kind != ItemKind::IK_METHOD as u8 {
                     continue;
                 }
-                let a = unsafe &*self.module_ast_const(it.module);
+                let a = self.module_ast_const(it.module);
                 if !a.valid(it.node) || a.at_const(it.node).kind != NodeKind::NODE_FUNCTION || a.gt.p == null {
                     continue;
                 }
                 let fd = a.ext(it.node).function;
                 for pi in 0..fd.params.len + fd.returns.len {
                     let nd = if pi < fd.params.len {
-                        unsafe a.list(fd.params)[pi as usize]
+                        a.list(fd.params)[pi as usize]
                     } else {
-                        unsafe a.list(fd.returns)[(pi - fd.params.len) as usize]
+                        a.list(fd.returns)[(pi - fd.params.len) as usize]
                     };
                     let t = a.type_of(nd);
                     if (t & TYPE_PROV) != 0 {
@@ -4491,7 +4491,7 @@ extend Package {
                 out.push_u64(it.n);
                 for q in 0..it.n {
                     out.push_byte(b' ');
-                    out.push_u64(unsafe it.args[q as usize]);
+                    out.push_u64(it.args[q as usize]);
                 }
                 if it.lts != 0 {
                     out.push_str(" L");
@@ -4634,7 +4634,7 @@ extend Package {
     // module keeps (a call or a name reaches another module's body arena never).
     fn decl_kind(self: &Self, m: usize, d: DefId) NodeKind {
         assert(d.module as usize == m || (d.node & NODE_BODY) == 0, "another module's body node is never named");
-        return unsafe (&*self.module_ast_const(d.module)).at_const(d.node).kind;
+        return self.module_ast_const(d.module).at_const(d.node).kind;
     }
 
     /// Scan module `m` for the reachability (`ReachScan`): its bodies and checked tables must be live.
@@ -4645,7 +4645,7 @@ extend Package {
         if !cx.rt || !self.modules.at(m).has_ast {
             return s;
         }
-        let a = unsafe &*self.module_ast_const(m as ModuleId);
+        let a = self.module_ast_const(m as ModuleId);
         let src = self.modules.at(m).source.as_str();
         let pth = self.modules.at(m).path.as_str();
         let spar = runtime_path(pth);
@@ -4674,7 +4674,7 @@ extend Package {
             } else if nk == NodeKind::NODE_FOR {
                 sites.push(ni);
                 site_named.push(0);
-            } else if !spar && nk == NodeKind::NODE_UNARY && unsafe n.as_data.unary.op == tt::TokenType::Question {
+            } else if !spar && nk == NodeKind::NODE_UNARY && n.as_unary().op == tt::TokenType::Question {
                 sites.push(ni);
                 site_named.push(1);
             } else if nk == NodeKind::NODE_BINARY || nk == NodeKind::NODE_ASSIGNMENT {
@@ -4683,7 +4683,7 @@ extend Package {
                     site_named.push(2);
                 }
             } else if nk != NodeKind::NODE_CALL {
-                if !spar && (nk == NodeKind::NODE_IDENTIFIER || nk == NodeKind::NODE_MEMBER && unsafe n.as_data.member.path || nk == NodeKind::NODE_GENERIC_SPECIALIZATION) {
+                if !spar && (nk == NodeKind::NODE_IDENTIFIER || nk == NodeKind::NODE_MEMBER && n.as_member().path || nk == NodeKind::NODE_GENERIC_SPECIALIZATION) {
                     let nt = a.type_of(ni);
                     if nt != TYPE_NONE && a.type_at(nt).kind == TypeKind::TYPE_FUNCTION {
                         sites.push(ni);
@@ -4943,7 +4943,7 @@ extend Package {
             let dsp = a.at_const(du.node).span;
             let d = s.decl_at(dsp);
             for k in 0..du.n {
-                let dm = unsafe du.method[k as usize];
+                let dm = du.method[k as usize];
                 if dm.node == NODE_NONE {
                     continue;
                 }
@@ -5051,7 +5051,7 @@ extend Package {
         if !spar && tpar {
             let args = a.at_const(ni).as_data.call.args;
             for j in 0..args.len {
-                let arg = unsafe a.list(args)[j as usize];
+                let arg = a.list(args)[j as usize];
                 if !fn_valued(a, arg) {
                     continue;
                 }
@@ -5640,7 +5640,7 @@ extend Package {
         for i in 0..ifm.len() {
             let h = ifm[i] >> 32; // the name hash
             let dm = defs[(ifm[i] & 0xFFFFFFFFu64) as usize];
-            let msp = unsafe (&*self.module_ast_const((dm >> 32) as ModuleId)).at_const((dm & 0xFFFFFFFFu64) as NodeId).span;
+            let msp = self.module_ast_const((dm >> 32) as ModuleId).at_const((dm & 0xFFFFFFFFu64) as NodeId).span;
             let mut l: usize = 0;
             let mut hi = imp.len();
             while l < hi {
@@ -5700,7 +5700,7 @@ extend Package {
             let em = g.module_of(e as u32);
             if self.cancel_marks.at(em).contains(&g.span[e]) {
                 self.cancel_fnv = true;
-                let ea = unsafe &*self.module_ast_const(em as ModuleId);
+                let ea = self.module_ast_const(em as ModuleId);
                 let en = g.node[e];
                 let nk = ea.at_const(en).kind;
                 if nk == NodeKind::NODE_FUNCTION {
@@ -5714,7 +5714,7 @@ extend Package {
                         } else if fd.returns.len > 1 {
                             self.cancel_fnv_mask |= 1u64 << 32 + ar;
                         } else {
-                            let rty = ea.type_of(unsafe ea.list(fd.returns)[0]);
+                            let rty = ea.type_of(ea.list(fd.returns)[0]);
                             if rty == Ast::builtin(BuiltinType::BT_VOID) {
                                 self.cancel_fnv_mask |= 1u64 << ar;
                             } else if rty != TYPE_NONE && rty != TYPE_ERROR {
@@ -5747,28 +5747,28 @@ extend Package {
     // entry parameter index of each.
     fn co_entries(self: &Self, out: &mut Vector<u64>, par: &mut Vector<u32>) {
         for e in 0..CO_ENTRY_N {
-            let mi = self.find(unsafe CO_ENTRY_MOD[e]);
+            let mi = self.find(CO_ENTRY_MOD[e]);
             if mi < 0 {
                 continue;
             }
             let mid = mi as ModuleId;
-            if unsafe CO_ENTRY_TYPE[e].len() == 0 {
-                let h = self.glob_lookup(mid, unsafe CO_ENTRY_FN[e], false);
+            if CO_ENTRY_TYPE[e].len() == 0 {
+                let h = self.glob_lookup(mid, CO_ENTRY_FN[e], false);
                 if h.node != NODE_NONE && h.mid == mid {
                     out.push(mid as u64 << 32 | h.node as u64);
-                    par.push(unsafe CO_ENTRY_PARAM[e]);
+                    par.push(CO_ENTRY_PARAM[e]);
                 }
                 continue;
             }
-            let ty = self.glob_lookup(mid, unsafe CO_ENTRY_TYPE[e], true);
+            let ty = self.glob_lookup(mid, CO_ENTRY_TYPE[e], true);
             if ty.node == NODE_NONE || ty.mid != mid {
                 continue;
             }
-            let a = unsafe &*self.module_ast_const(mid);
+            let a = self.module_ast_const(mid);
             let src = self.modules.at(mid as usize).source.as_str();
             let items = a.at_const(a.root).as_data.program.items;
             for i in 0..items.len {
-                let it = unsafe a.list(items)[i as usize];
+                let it = a.list(items)[i as usize];
                 let n = a.at_const(it);
                 if n.kind != NodeKind::NODE_EXTEND || a.ext(it).extend_def.interface_type != NODE_NONE {
                     continue;
@@ -5779,10 +5779,10 @@ extend Package {
                 }
                 let ms = a.ext(it).extend_def.items;
                 for j in 0..ms.len {
-                    let f = unsafe a.list(ms)[j as usize];
-                    if a.at_const(f).kind == NodeKind::NODE_FUNCTION && fn_name(a, src, f) == unsafe CO_ENTRY_FN[e] {
+                    let f = a.list(ms)[j as usize];
+                    if a.at_const(f).kind == NodeKind::NODE_FUNCTION && fn_name(a, src, f) == CO_ENTRY_FN[e] {
                         out.push(mid as u64 << 32 | f as u64);
-                        par.push(unsafe CO_ENTRY_PARAM[e]);
+                        par.push(CO_ENTRY_PARAM[e]);
                     }
                 }
             }
@@ -5794,23 +5794,23 @@ extend Package {
     // to 32 bits: a collision only adds an edge.
     fn co_dispatch(self: &Self, ifm: &mut Vector<u64>, imp: &mut Vector<u64>, defs: &mut Vector<u64>) {
         for m in 0..self.modules.len() {
-            let a = unsafe &*self.module_ast_const(m as ModuleId);
+            let a = self.module_ast_const(m as ModuleId);
             let src = self.modules.at(m).source.as_str();
             let items = a.at_const(a.root).as_data.program.items;
             for i in 0..items.len {
-                let n = a.at_const(unsafe a.list(items)[i as usize]);
+                let n = a.at_const(a.list(items)[i as usize]);
                 let mut ms = NodeList {};
                 let mut conf = false;
                 if n.kind == NodeKind::NODE_INTERFACE {
-                    ms = a.ext(unsafe a.list(items)[i as usize]).interface_def.items;
-                } else if n.kind == NodeKind::NODE_EXTEND && a.ext(unsafe a.list(items)[i as usize]).extend_def.interface_type != NODE_NONE {
-                    ms = a.ext(unsafe a.list(items)[i as usize]).extend_def.items;
+                    ms = a.ext(a.list(items)[i as usize]).interface_def.items;
+                } else if n.kind == NodeKind::NODE_EXTEND && a.ext(a.list(items)[i as usize]).extend_def.interface_type != NODE_NONE {
+                    ms = a.ext(a.list(items)[i as usize]).extend_def.items;
                     conf = true;
                 } else {
                     continue;
                 }
                 for j in 0..ms.len {
-                    let f = unsafe a.list(ms)[j as usize];
+                    let f = a.list(ms)[j as usize];
                     if a.at_const(f).kind != NodeKind::NODE_FUNCTION {
                         continue;
                     }
@@ -5843,8 +5843,11 @@ extend Package {
     /// Read-only view of module `mid`'s Ast for consumers outside the package (the Core IR lowerer). Asts
     /// live IN PLACE in the module table for their whole life: a stage mutates its module's Ast through a
     /// raw pointer into this slot, never by moving it out, so this read is always the live tree.
-    pub(package) const fn module_ast_const(self: &Self, mid: ModuleId) *const Ast {
-        return self.module_ast_ptr(mid);
+    pub(package) const fn module_ast_const(self: &Self, mid: ModuleId) &Ast {
+        if self.wl_on {
+            self.wl_take_ast(mid, self.modules[mid as usize].ast.get());
+        }
+        return self.modules[mid as usize].ast.get_ref();
     }
 
     /// `module_ast_const` for a change: the tree lives in a cell (`Module.ast`), which the parallel stages
@@ -5859,10 +5862,10 @@ extend Package {
 
     /// Module `mid`'s syntax and resolutions without its write lock (`module_ast_const`): what a scan
     /// over every module reads before it picks a candidate; both are frozen in a parallel stage.
-    pub(package) const fn module_syntax(self: &Self, mid: ModuleId) *const Ast
+    pub(package) const fn module_syntax(self: &Self, mid: ModuleId) &Ast
         panics if mid as int >= self.modules.view().len()
     {
-        return self.modules[mid as usize].ast.get();
+        return self.modules[mid as usize].ast.get_ref();
     }
 
     pub(package) fn wl_init(self: &mut Self) {
@@ -5923,12 +5926,12 @@ extend Package {
     /// Whether interface method `f`'s first parameter is of type `Self` (behind references or
     /// pointers): its argument then names the implementor.
     pub(package) const fn self_typed_param0(self: &Self, f: DefId) bool {
-        let a = unsafe &*self.module_ast_const(f.module);
+        let a = self.module_ast_const(f.module);
         let ps = a.ext(f.node).function.params;
         if ps.len == 0 {
             return false;
         }
-        let p0 = a.at_const(unsafe a.list(ps)[0]);
+        let p0 = a.at_const(a.list(ps)[0]);
         if p0.kind != NodeKind::NODE_PARAMETER || p0.as_data.parameter.ty == NODE_NONE {
             return false;
         }
@@ -5948,12 +5951,12 @@ extend Package {
 
     /// Whether function `f`'s first parameter is `self` (a method, not an associated function).
     pub(package) const fn self_first(self: &Self, f: DefId) bool {
-        let a = unsafe &*self.module_ast_const(f.module);
+        let a = self.module_ast_const(f.module);
         let ps = a.ext(f.node).function.params;
         if ps.len == 0 {
             return false;
         }
-        let nm = a.at_const(a.at_const(unsafe a.list(ps)[0]).as_data.parameter.name).as_data.name.text;
+        let nm = a.at_const(a.at_const(a.list(ps)[0]).as_data.parameter.name).as_data.name.text;
         return self.modules[f.module as usize].source.as_str().slice(nm.start as usize, nm.end as usize) == "self";
     }
 
@@ -5985,10 +5988,10 @@ extend Package {
         }
         let mut lo = self.idx().mod_items[m as usize] as usize;
         let mut hi = self.idx().mod_items[m as usize + 1] as usize;
-        let ptr = self.sched.by_node_key.as_ptr();
+        let ptr = self.sched.by_node_key.as_slice();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let kv = unsafe ptr[mid];
+            let kv = ptr[mid];
             let n = (kv >> 32) as NodeId;
             if n < node {
                 lo = mid + 1;
@@ -6011,7 +6014,7 @@ extend Package {
         if delta == 0 {
             return;
         }
-        let idx = unsafe &mut *self.index.get();
+        let idx = self.index.get_mut();
         if m + 1 >= idx.mod_items.len() {
             return;
         }
@@ -6592,12 +6595,12 @@ extend Package {
         let items = a.at_const(a.root).as_data.program.items;
         let ids = a.list(items);
         for i in 0..items.len {
-            let n = a.at_const(unsafe ids[i as usize]);
+            let n = a.at_const(ids[i as usize]);
             if n.kind == NodeKind::NODE_IMPORT {
                 // `@platform`-gated OUT for this target: the module is not loaded at all, so its file
                 // need not exist here and nothing in it has to compile for a platform it disclaims.
                 // An owner carries each attribute kind at most once, so one indexed lookup per gate.
-                let id = unsafe ids[i as usize];
+                let id = ids[i as usize];
                 let pl = a.attr_of(id, AttrKind::ATTR_PLATFORM);
                 let ar = a.attr_of(id, AttrKind::ATTR_ARCH);
                 let wh = a.attr_of(id, AttrKind::ATTR_WHEN);
@@ -7048,7 +7051,7 @@ extend Package {
                         tok::Span::empty(),
                         NodeExt { aggregate: AggregateData { name: NODE_NONE, vis: VIS_PUB } },
                     );
-                    unsafe self.builtin_decls[b] = id;
+                    self.builtin_decls[b] = id;
                 }
                 self.core_module = i as ModuleId;
                 self.core_seeded = true;
@@ -7060,7 +7063,7 @@ extend Package {
     /// The synthetic decl node anchoring builtin `b` in the core module, or NODE_NONE if builtins weren't seeded.
     pub(package) const fn builtin_decl(self: &Self, b: BuiltinType) NodeId {
         if self.core_seeded && b as usize < BT_COUNT_N {
-            return unsafe self.builtin_decls[b as usize];
+            return self.builtin_decls[b as usize];
         }
         return NODE_NONE;
     }
@@ -7071,7 +7074,7 @@ extend Package {
             return -1;
         }
         for b in 0..BT_COUNT_N {
-            if unsafe self.builtin_decls[b] == node {
+            if self.builtin_decls[b] == node {
                 return b as i32;
             }
         }
@@ -7097,7 +7100,7 @@ extend Package {
             return true;
         }
         let ia = self.module_ast_const(iface.module);
-        let inn = unsafe (*ia).at_const(iface.node);
+        let inn = ia.at_const(iface.node);
         if inn.kind != NodeKind::NODE_INTERFACE {
             return true;
         }
@@ -7106,21 +7109,21 @@ extend Package {
                 return true;
             }
         }
-        let da = self.module_ast_ptr(dm);
-        let y = *unsafe (*da).type_at(t);
+        let da = unsafe &mut *self.module_ast_ptr(dm);
+        let y = *da.type_at(t);
         let mut it = TyInstance { module: y.module, decl: NODE_NONE, n: 0 };
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
             it.decl = y.as_data.decl;
-        } else if unsafe (*da).targs_of(t, &mut it) {} else if y.kind == TypeKind::TYPE_BUILTIN {
+        } else if da.targs_of(t, &mut it) {} else if y.kind == TypeKind::TYPE_BUILTIN {
             it.module = self.core_module;
-            it.decl = self.builtin_decl(unsafe y.as_data.builtin);
+            it.decl = self.builtin_decl(y.builtin());
         }
         if it.decl == NODE_NONE {
             // A type parameter, `dyn`, a reference, a pointer, an array: conformances the checker
             // derives beyond the written ones.
             return true;
         }
-        let want = unsafe (*da).intern_dyn(iface.module, iface.node, wa, wn as u8, TypeQualifier::TYPE_QUAL_NONE as u8);
+        let want = da.intern_dyn(iface.module, iface.node, wa, wn as u8, TypeQualifier::TYPE_QUAL_NONE as u8);
         // The extends conforming to `iface` in package order: the index once the package metadata
         // is built (`ensure_sigs`), else a scan.
         let mut scan = Vector::<u64>::new();
@@ -7184,23 +7187,23 @@ extend Package {
         ln: &mut u32,
     ) bool {
         let ea = self.module_ast_const(em);
-        let ed = unsafe (*ea).ext(ext).extend_def;
+        let ed = ea.ext_extend(ext);
         if ed.generics.len > 8 {
             return false;
         }
-        let bp = ext_blanket(unsafe &*ea, unsafe (*ea).type_of(ed.target_type), unsafe &*ea, em, ext);
+        let bp = ext_blanket(ea, ea.type_of(ed.target_type), ea, em, ext);
         if bp >= 0 != (pass == 1) {
             return false;
         }
-        let tg = unsafe (*ea).resolution_def(ed.target_type);
-        let dt = unsafe (*ea).type_of(ed.interface_type);
+        let tg = ea.resolution_def(ed.target_type);
+        let dt = ea.type_of(ed.interface_type);
         if bp < 0 && (tg.module != it.module || tg.node != it.decl) || dt == TYPE_NONE {
             return false;
         }
         if bp >= 0 {
             *ln = ed.generics.len;
             for g in 0..*ln {
-                unsafe lp[g as usize] = DefId { module: em, node: unsafe (*ea).list(ed.generics)[g as usize] };
+                unsafe lp[g as usize] = DefId { module: em, node: ea.list(ed.generics)[g as usize] };
                 unsafe la[g as usize] = TYPE_NONE;
             }
             unsafe la[bp as usize] = t;
@@ -7234,33 +7237,33 @@ extend Package {
         depth: u32,
     ) bool {
         let ea = self.module_ast_const(em);
-        let gens = unsafe (*ea).ext(ext).extend_def.generics;
-        let da = self.module_ast_ptr(dm);
+        let gens = ea.ext(ext).extend_def.generics;
+        let da = self.module_ast_const(dm);
         let mut g: u32 = 0;
         while g < gens.len && g < ln {
             let v = unsafe la[g as usize];
-            let gp = unsafe (*ea).list(gens)[g as usize];
+            let gp = ea.list(gens)[g as usize];
             g += 1;
-            if v == TYPE_NONE || unsafe (*ea).ext(gp).generic_param.is_const {
+            if v == TYPE_NONE || ea.ext_gparam(gp).is_const {
                 continue;
             }
-            let bs = unsafe (*ea).ext(gp).generic_param.bounds;
+            let bs = ea.ext(gp).generic_param.bounds;
             for b in 0..bs.len {
-                let bid = unsafe (*ea).list(bs)[b as usize];
-                let bi = unsafe (*ea).resolution_def(bid);
+                let bid = ea.list(bs)[b as usize];
+                let bi = ea.resolution_def(bid);
                 if bi.node == NODE_NONE {
                     continue;
                 }
                 // The bound's interface arguments under the extend's values (its recorded `dyn I<..>`).
                 let mut wa = TyInstance {};
-                let bt = unsafe (*ea).type_of(bid);
-                if bt != TYPE_NONE && unsafe (*ea).type_at(bt).kind == TypeKind::TYPE_DYN {
+                let bt = ea.type_of(bid);
+                if bt != TYPE_NONE && ea.type_at(bt).kind == TypeKind::TYPE_DYN {
                     let mut gb = TYPE_NONE;
-                    if !self.ground_local(em, bt, dm, lp, la, ln, &mut gb, depth + 1) || unsafe (*da).type_at(gb).kind != TypeKind::TYPE_DYN {
+                    if !self.ground_local(em, bt, dm, lp, la, ln, &mut gb, depth + 1) || da.type_at(gb).kind != TypeKind::TYPE_DYN {
                         continue;
                     }
-                    wa = *unsafe (*da).instance(unsafe (*da).type_at(gb).rec());
-                } else if unsafe (*ea).at_const(bid).kind != NodeKind::NODE_TYPE_PATH || unsafe (*ea).at_const(bid).as_data.type_path.args.len != 0 {
+                    wa = *da.instance(da.type_at(gb).rec());
+                } else if ea.at_const(bid).kind != NodeKind::NODE_TYPE_PATH || ea.at_const(bid).as_data.type_path.args.len != 0 {
                     continue;
                 }
                 if !self.conf_holds(dm, v, bi, &wa.args[0], wa.n, depth + 1) {
@@ -7281,28 +7284,28 @@ extend Package {
         if depth > 16 {
             return false;
         }
-        let da = self.module_ast_ptr(dm);
-        let y = *unsafe (*da).type_at(ai.args[0]);
+        let da = unsafe &mut *self.module_ast_ptr(dm);
+        let y = *da.type_at(ai.args[0]);
         let mut it = TyInstance { module: y.module, decl: NODE_NONE, n: 0 };
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
             it.decl = y.as_data.decl;
-        } else if unsafe (*da).targs_of(ai.args[0], &mut it) {} else if y.kind == TypeKind::TYPE_BUILTIN {
+        } else if da.targs_of(ai.args[0], &mut it) {} else if y.kind == TypeKind::TYPE_BUILTIN {
             it.module = self.core_module;
-            it.decl = self.builtin_decl(unsafe y.as_data.builtin);
+            it.decl = self.builtin_decl(y.builtin());
         }
         let ia = self.module_ast_const(ai.module);
-        let iface = iface_of_member(unsafe &*ia, ai.decl);
+        let iface = iface_of_member(ia, ai.decl);
         if it.decl == NODE_NONE || iface == NODE_NONE {
             return false;
         }
-        let want = unsafe (*da).intern_dyn(
+        let want = da.intern_dyn(
             ai.module,
             iface,
             unsafe ((&ai.args[0]) as *const TypeId + 1),
             ai.n - 1,
             TypeQualifier::TYPE_QUAL_NONE as u8,
         );
-        let an = unsafe (*ia).at_const(unsafe (*ia).at_const(ai.decl).as_data.type_alias.name).as_data.name.text;
+        let an = ia.at_const(ia.at_const(ai.decl).as_data.type_alias.name).as_data.name.text;
         let aname = self.modules.at(ai.module as usize).source.as_str().slice(an.start as usize, an.end as usize);
         // The conformances by target first, then the generic ones (`T as I`), as every other
         // conformance lookup orders them: a generic one applies only where no own one does.
@@ -7313,17 +7316,17 @@ extend Package {
                 }
                 let em = xm as ModuleId;
                 let ea = self.module_ast_const(em);
-                let items = unsafe (*ea).at_const((*ea).root).as_data.program.items;
+                let items = ea.at_const(ea.root).as_data.program.items;
                 for i in 0..items.len {
-                    let ext = unsafe (*ea).list(items)[i as usize];
-                    if unsafe (*ea).at_const(ext).kind != NodeKind::NODE_EXTEND {
+                    let ext = ea.list(items)[i as usize];
+                    if ea.at_const(ext).kind != NodeKind::NODE_EXTEND {
                         continue;
                     }
-                    let ed = unsafe (*ea).ext(ext).extend_def;
+                    let ed = ea.ext_extend(ext);
                     if ed.interface_type == NODE_NONE {
                         continue;
                     }
-                    let ir = unsafe (*ea).resolution_def(ed.interface_type);
+                    let ir = ea.resolution_def(ed.interface_type);
                     if ir.module != ai.module || ir.node != iface {
                         continue;
                     }
@@ -7346,16 +7349,16 @@ extend Package {
                         continue;
                     }
                     for j in 0..ed.items.len {
-                        let hid = unsafe (*ea).list(ed.items)[j as usize];
-                        let hn = unsafe (*ea).at_const(hid);
+                        let hid = ea.list(ed.items)[j as usize];
+                        let hn = ea.at_const(hid);
                         if hn.kind != NodeKind::NODE_TYPE_ALIAS || hn.as_data.type_alias.ty == NODE_NONE {
                             continue;
                         }
-                        let hs = unsafe (*ea).at_const(hn.as_data.type_alias.name).as_data.name.text;
+                        let hs = ea.at_const(hn.as_data.type_alias.name).as_data.name.text;
                         if self.modules.at(xm).source.as_str().slice(hs.start as usize, hs.end as usize) != aname {
                             continue;
                         }
-                        let at = unsafe (*ea).type_of(hn.as_data.type_alias.ty);
+                        let at = ea.type_of(hn.as_data.type_alias.ty);
                         return at != TYPE_NONE && self.ground_local(em, at, dm, &lp[0], &la[0], ln, out, depth + 1);
                     }
                     return false;
@@ -7379,19 +7382,19 @@ extend Package {
         ln: &mut u32,
     ) bool {
         let ea = self.module_ast_const(em);
-        let da = self.module_ast_ptr(dm);
-        let gens = unsafe (*ea).ext(ext).extend_def.generics;
+        let da = unsafe &mut *self.module_ast_ptr(dm);
+        let gens = ea.ext(ext).extend_def.generics;
         if gens.len > 8 {
             return false;
         }
         *ln = gens.len;
         for i in 0..gens.len {
-            unsafe lp[i as usize] = DefId { module: em, node: unsafe (*ea).list(gens)[i as usize] };
+            unsafe lp[i as usize] = DefId { module: em, node: ea.list(gens)[i as usize] };
             unsafe la[i as usize] = TYPE_NONE;
         }
-        let pat = unsafe (*ea).type_of(unsafe (*ea).ext(ext).extend_def.target_type);
-        let free = ext_free_params(unsafe &*ea, pat, unsafe &*ea, em, ext);
-        if ext_is_identity(unsafe &*ea, pat, unsafe &*ea, em, ext) {
+        let pat = ea.type_of(ea.ext(ext).extend_def.target_type);
+        let free = ext_free_params(ea, pat, ea, em, ext);
+        if ext_is_identity(ea, pat, ea, em, ext) {
             for i in 0..gens.len {
                 if (free >> i as u64 & 1u64) != 0 {
                     continue;
@@ -7399,22 +7402,22 @@ extend Package {
                 if i >= it.n as u32 {
                     return false;
                 }
-                unsafe la[i as usize] = unsafe it.args[i as usize];
+                unsafe la[i as usize] = it.args[i as usize];
             }
             return true;
         }
         let mut pi = TyInstance {};
-        let _ = unsafe (*ea).targs_of(pat, &mut pi);
-        let np = ext_arity(unsafe &*ea, ext, pi.n);
+        let _ = ea.targs_of(pat, &mut pi);
+        let np = ext_arity(ea, ext, pi.n);
         if np > it.n {
             return false;
         }
         for j in 0..np {
-            let pj = unsafe pi.args[j as usize];
-            let aj = unsafe it.args[j as usize];
-            let x = xarg_of(unsafe &*ea, pj, unsafe &*ea, em, gens);
+            let pj = pi.args[j as usize];
+            let aj = it.args[j as usize];
+            let x = xarg_of(ea, pj, ea, em, gens);
             if x.kind == XA_FIXED {
-                if unsafe (*da).reintern(unsafe &*ea, pj) != aj {
+                if da.reintern(ea, pj) != aj {
                     return false;
                 }
                 continue;
@@ -7423,8 +7426,8 @@ extend Package {
             if x.kind == XA_PARAM {
                 v = aj;
             } else if x.kind == XA_FORM {
-                let ay = *unsafe (*da).type_at(aj);
-                let bt = self.const_param_bt(em, unsafe (*ea).list(gens)[x.par as usize]);
+                let ay = *da.type_at(aj);
+                let bt = self.const_param_bt(em, ea.list(gens)[x.par as usize]);
                 let mut q = i128::zero();
                 if ay.kind != TypeKind::TYPE_CONST || !xarg_solve(
                     &x,
@@ -7435,7 +7438,7 @@ extend Package {
                 ) {
                     return false;
                 }
-                v = unsafe (*da).const_value(cval_bits(q), bt);
+                v = da.const_value(cval_bits(q), bt);
             } else {
                 return false;
             }
@@ -7471,11 +7474,11 @@ extend Package {
             return false;
         }
         let ea = self.module_ast_const(em);
-        let da = self.module_ast_ptr(dm);
-        let py = *unsafe (*ea).type_at(pt);
+        let da = unsafe &mut *self.module_ast_ptr(dm);
+        let py = *ea.type_at(pt);
         if py.kind == TypeKind::TYPE_GENERIC && py.module == em {
             for i in 0..gens.len {
-                if unsafe (*ea).list(gens)[i as usize] == py.as_data.decl {
+                if ea.list(gens)[i as usize] == py.as_data.decl {
                     if unsafe la[i as usize] == TYPE_NONE {
                         unsafe la[i as usize] = at;
                     }
@@ -7483,21 +7486,21 @@ extend Package {
                 }
             }
         }
-        if unsafe (*ea).type_concrete(pt) {
-            return unsafe (*da).reintern(unsafe &*ea, pt) == at;
+        if ea.type_concrete(pt) {
+            return da.reintern(ea, pt) == at;
         }
-        let ay = *unsafe (*da).type_at(at);
+        let ay = *da.type_at(at);
         if py.kind != ay.kind {
             return false;
         }
         if py.kind == TypeKind::TYPE_INSTANCE || py.kind == TypeKind::TYPE_DYN {
-            let pi = *unsafe (*ea).instance(py.as_data.inst);
-            let ai = *unsafe (*da).instance(ay.as_data.inst);
+            let pi = *ea.instance(py.as_data.inst);
+            let ai = *da.instance(ay.as_data.inst);
             if pi.module != ai.module || pi.decl != ai.decl || pi.n != ai.n {
                 return false;
             }
             for k in 0..pi.n {
-                if !self.lunify(em, unsafe pi.args[k as usize], dm, unsafe ai.args[k as usize], gens, la, depth + 1) {
+                if !self.lunify(em, pi.args[k as usize], dm, ai.args[k as usize], gens, la, depth + 1) {
                     return false;
                 }
             }
@@ -7521,9 +7524,9 @@ extend Package {
             if py.arr_sym() && !ay.arr_sym() {
                 // A concrete array holds its length as a count: a length parameter takes it as a
                 // constant of the parameter's type.
-                let ly = *unsafe (*ea).type_at(py.as_data.arr.len);
+                let ly = *ea.type_at(py.as_data.arr.len);
                 if ly.kind == TypeKind::TYPE_GENERIC && ly.module == em {
-                    let ct = unsafe (*da).const_value(ay.as_data.arr.len, self.const_param_bt(em, ly.as_data.decl));
+                    let ct = da.const_value(ay.as_data.arr.len, self.const_param_bt(em, ly.as_data.decl));
                     return self.lunify(em, py.as_data.arr.len, dm, ct, gens, la, depth + 1);
                 }
                 return true;
@@ -7554,10 +7557,10 @@ extend Package {
             return false;
         }
         let pa = self.module_ast_const(pm);
-        let da = self.module_ast_ptr(dm);
-        let y = *unsafe (*pa).type_at(t);
-        if unsafe (*pa).type_concrete(t) {
-            *out = unsafe (*da).reintern(unsafe &*pa, t);
+        let da = unsafe &mut *self.module_ast_ptr(dm);
+        let y = *pa.type_at(t);
+        if pa.type_concrete(t) {
+            *out = da.reintern(pa, t);
             return true;
         }
         if y.kind == TypeKind::TYPE_GENERIC {
@@ -7570,19 +7573,19 @@ extend Package {
             return false;
         }
         if y.kind == TypeKind::TYPE_CONST_EXPR {
-            let l = *unsafe (*pa).const_lin_at(y.as_data.inst);
+            let l = *pa.const_lin_at(y.as_data.inst);
             let mut dl = ConstLin::new(l.ty);
             dl.to = l.to;
             let ptr32 = lay::target_for(self.arch).ptr == 4;
             let mut v = i128::zero();
-            if !lin_subst_form(unsafe &*da, &l, lp, la, ln as i32, &mut dl, ptr32, 0) || !dl.is_concrete() || !dl.finish(
+            if !lin_subst_form(da, &l, lp, la, ln as i32, &mut dl, ptr32, 0) || !dl.is_concrete() || !dl.finish(
                 dl.k,
                 ptr32,
                 &mut v,
             ) {
                 return false;
             }
-            *out = unsafe (*da).const_value(cval_bits(v), dl.to);
+            *out = da.const_value(cval_bits(v), dl.to);
             return true;
         }
         if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE || y.arr_like() {
@@ -7595,37 +7598,37 @@ extend Package {
                 if !self.ground_local(pm, y.as_data.arr.len, dm, lp, la, ln, &mut lt, depth + 1) {
                     return false;
                 }
-                *out = unsafe (*da).intern_array(y.kind, e, lt);
+                *out = da.intern_array(y.kind, e, lt);
                 return true;
             }
             let mut nt = y;
             nt.as_data.elem = e;
-            *out = unsafe (*da).intern_type(nt);
+            *out = da.intern_type(nt);
             return true;
         }
         if y.kind == TypeKind::TYPE_INSTANCE || y.kind == TypeKind::TYPE_ASSOC || y.kind == TypeKind::TYPE_DYN || y.fn_sig() || y.fn_inst() {
-            let mut it = *unsafe (*pa).instance(y.rec());
+            let mut it = *pa.instance(y.rec());
             if y.kind == TypeKind::TYPE_DYN && it.decl == NODE_NONE {
                 return false;
             }
             for i in 0..it.n {
                 let mut g = TYPE_NONE;
-                if !self.ground_local(pm, unsafe it.args[i as usize], dm, lp, la, ln, &mut g, depth + 1) {
+                if !self.ground_local(pm, it.args[i as usize], dm, lp, la, ln, &mut g, depth + 1) {
                     return false;
                 }
-                unsafe it.args[i as usize] = g;
+                it.args[i as usize] = g;
             }
             if y.kind == TypeKind::TYPE_ASSOC {
                 return self.assoc_norm(dm, &it, out, depth + 1);
             }
             *out = if y.fn_sig() {
-                unsafe (*da).intern_sig_rec(&it, y.qualifier)
+                da.intern_sig_rec(&it, y.qualifier)
             } else if y.fn_inst() {
-                unsafe (*da).intern_closure_inst(y.module, y.as_data.fnp.decl, it.decl, &it.args[0], it.n)
+                da.intern_closure_inst(y.module, y.as_data.fnp.decl, it.decl, &it.args[0], it.n)
             } else if y.kind == TypeKind::TYPE_DYN {
-                unsafe (*da).intern_dyn(it.module, it.decl, &it.args[0], it.n, y.qualifier)
+                da.intern_dyn(it.module, it.decl, &it.args[0], it.n, y.qualifier)
             } else {
-                unsafe (*da).intern_instance(it.module, it.decl, &it.args[0], it.n)
+                da.intern_instance(it.module, it.decl, &it.args[0], it.n)
             };
             return true;
         }
@@ -7638,15 +7641,15 @@ extend Package {
     pub(package) fn const_param_bt(self: &Self, m: ModuleId, gp: NodeId) BuiltinType {
         let mut tm = m;
         let mut a = self.module_ast_const(m);
-        let mut tn = unsafe (*a).ext(gp).generic_param.const_type;
+        let mut tn = a.ext(gp).generic_param.const_type;
         let mut hops: u32 = 0;
         while tn != NODE_NONE && hops < 8 {
-            let d = unsafe (*a).resolution_def(tn);
+            let d = a.resolution_def(tn);
             if d.node == NODE_NONE {
                 // A builtin type name resolves to nothing: it is known by its spelling.
-                let n = unsafe (*a).at_const(tn);
-                let sp = if n.kind == NodeKind::NODE_TYPE_PATH && unsafe (*a).at_const(tn).as_data.type_path.parts.len == 1 {
-                    unsafe (*a).at_const(unsafe (*a).list(unsafe (*a).at_const(tn).as_data.type_path.parts)[0]).as_data.name.text
+                let n = a.at_const(tn);
+                let sp = if n.kind == NodeKind::NODE_TYPE_PATH && a.at_const(tn).as_data.type_path.parts.len == 1 {
+                    a.at_const(a.list(a.at_const(tn).as_data.type_path.parts)[0]).as_data.name.text
                 } else if n.kind == NodeKind::NODE_IDENTIFIER {
                     n.as_data.name.text
                 } else {
@@ -7664,7 +7667,7 @@ extend Package {
             }
             tm = d.module;
             a = self.module_ast_const(d.module);
-            let dn = unsafe (*a).at_const(d.node);
+            let dn = a.at_const(d.node);
             if dn.kind == NodeKind::NODE_ENUM {
                 return BT_I32;
             }
@@ -7684,12 +7687,12 @@ extend Package {
         let mut t = tn;
         let mut hops: u32 = 0;
         while t != NODE_NONE && hops < 8 {
-            let d = unsafe (*a).resolution_def(t);
+            let d = a.resolution_def(t);
             if d.node == NODE_NONE {
                 break;
             }
             a = self.module_ast_const(d.module);
-            let dn = unsafe (*a).at_const(d.node);
+            let dn = a.at_const(d.node);
             if dn.kind == NodeKind::NODE_ENUM {
                 return d;
             }
@@ -7714,7 +7717,7 @@ extend Package {
         assert((d.node & NODE_BODY) == 0, "a method declaration is module syntax");
         if self.method_used[m].len() <= d.node as usize {
             // Size once to the module's node count so later marks are pure set()s.
-            let mut n = unsafe (*self.module_ast_const(d.module)).nodes.len();
+            let mut n = self.module_ast_const(d.module).nodes.len();
             if n <= d.node as usize {
                 n = d.node as usize + 1;
             }
@@ -7807,7 +7810,7 @@ extend Package {
                     continue;
                 }
                 idx.pl_names.insert(im.name);
-                if im.is_type || im.kind == ItemKind::IK_FUNCTION as u8 && unsafe (*self.module_ast_const(m as ModuleId)).ext(
+                if im.is_type || im.kind == ItemKind::IK_FUNCTION as u8 && self.module_ast_const(m as ModuleId).ext(
                     im.node,
                 ).function.generics.len != 0 {
                     idx.pl_stems.insert(im.name);
@@ -7887,7 +7890,7 @@ extend Package {
             if it.kind != ItemKind::IK_FUNCTION as u8 && it.kind != ItemKind::IK_METHOD as u8 {
                 continue;
             }
-            let a = unsafe &*self.module_ast_const(it.module);
+            let a = self.module_ast_const(it.module);
             // An unchecked module (or a node past its typed range) records nothing: the query
             // then answers null exactly where the typed facts hold no signature either.
             if !a.valid(it.node) || a.at_const(it.node).kind != NodeKind::NODE_FUNCTION {
@@ -7896,10 +7899,16 @@ extend Package {
             let fd = a.ext(it.node).function;
             let start = self.idx().sig_types.len() as u32;
             for pi in 0..fd.params.len {
-                self.idx_mut().sig_types.push(a.type_of(unsafe a.list(fd.params)[pi as usize]));
+                let pt = self.module_ast_const(it.module).type_of(
+                    self.module_ast_const(it.module).list(fd.params)[pi as usize],
+                );
+                self.idx_mut().sig_types.push(pt);
             }
             for ri in 0..fd.returns.len {
-                self.idx_mut().sig_types.push(a.type_of(unsafe a.list(fd.returns)[ri as usize]));
+                let rt = self.module_ast_const(it.module).type_of(
+                    self.module_ast_const(it.module).list(fd.returns)[ri as usize],
+                );
+                self.idx_mut().sig_types.push(rt);
             }
             let at = self.idx().sigs.len() as u32;
             self.idx_mut().sig_of.insert(skey_mix(0, it.module as u64 << 32 | it.node as u64), at);
@@ -7957,11 +7966,11 @@ extend Package {
     // NONE for a plain extend.
     pub(package) fn ext_iface(self: &Self, row: u64) DefId {
         let a = self.module_ast_const((row >> 32) as ModuleId);
-        let ip = unsafe (*a).ext(row as NodeId).extend_def.interface_type;
+        let ip = a.ext(row as NodeId).extend_def.interface_type;
         if ip == NODE_NONE {
             return DefId { module: 0, node: NODE_NONE };
         }
-        return unsafe (*a).resolution_def(ip);
+        return a.resolution_def(ip);
     }
 
     /// The one written conformance to interface `iface` (`module << 32 | extend node`) when the package
@@ -8007,7 +8016,7 @@ extend Package {
 
     /// The package declaration index, to change.
     pub(package) const fn idx_mut(self: &mut Self) &mut PkgIndex {
-        return unsafe &mut *self.index.get();
+        return self.index.get_mut();
     }
 
     // Record one named declaration: intern the name, append its ItemMeta, and (for top-level names
@@ -8015,7 +8024,7 @@ extend Package {
     // A function or const under an extend (`owner`) is a method or an associated const; a node of
     // any other kind records nothing.
     fn index_decl(self: &Self, idx: &mut PkgIndex, mid: ModuleId, srcp: *const char, node: NodeId, owner: ItemId) {
-        let ast = unsafe &*self.module_ast_const(mid);
+        let ast = self.module_ast_const(mid);
         let n = ast.at_const(node);
         let mut is_type = true;
         let mut vis = VIS_PRIVATE;
@@ -8029,7 +8038,7 @@ extend Package {
                     kind = IK_ENUM;
                     let ms = ast.ext(node).aggregate.members;
                     for i in 0..ms.len {
-                        let vsp = ast.at_const(ast.at_const(unsafe ast.list(ms)[i as usize]).as_data.variant.name).as_data.name.text;
+                        let vsp = ast.at_const(ast.at_const(ast.list(ms)[i as usize]).as_data.variant.name).as_data.name.text;
                         let vp = (unsafe (srcp + vsp.start as usize)) as *const u8;
                         idx.variant_names.insert(
                             idx.syms.intern(unsafe str::from_raw(vp, (vsp.end - vsp.start) as usize)),
@@ -8156,7 +8165,7 @@ extend Package {
         if user == n {
             return;
         }
-        let ast = unsafe &*self.module_ast_const(user as ModuleId);
+        let ast = self.module_ast_const(user as ModuleId);
         for it in idx.mod_items[user] as usize..idx.mod_items[user + 1] as usize {
             let im = idx.items.at(it);
             if im.owner != ITEM_NONE || im.name == SYM_NONE || !idx.pl_names.contains(&im.name) {
@@ -8166,8 +8175,8 @@ extend Package {
             let d = ast.at_const(im.node);
             let ext = switch d.kind {
                 NODE_FUNCTION => ast.ext(im.node).function.is_extern(),
-                NODE_STRUCT | NODE_ENUM => unsafe ast.ext(im.node).aggregate.is_extern,
-                NODE_CONST => unsafe d.as_data.const_def.is_extern,
+                NODE_STRUCT | NODE_ENUM => ast.ext_agg(im.node).is_extern,
+                NODE_CONST => d.as_const_def().is_extern,
                 _ => false,
             };
             if !ext {
@@ -8185,11 +8194,11 @@ extend Package {
         // `ast` comes from a raw ptr (not a tracked self-borrow), so reading it across them is fine.
         let srcp = self.modules[m].source.as_str().ptr() as *const char;
         let src = unsafe str::from_raw(srcp as *const u8, self.modules[m].source.len());
-        let ast = unsafe &*self.module_ast_const(mid);
+        let ast = self.module_ast_const(mid);
         let items = ast.at_const(ast.root).as_data.program.items;
         let ids = ast.list(items);
         for i in 0..items.len {
-            let nid = unsafe ids[i as usize];
+            let nid = ids[i as usize];
             let n = ast.at_const(nid);
             if n.kind == NodeKind::NODE_IMPORT {
                 let path = join_parts(ast, src, n.as_data.import_decl.path, "::");
@@ -8205,7 +8214,7 @@ extend Package {
                     if !dup {
                         idx.imports.push(c as ModuleId);
                     }
-                    let mut gdup = !unsafe n.as_data.import_decl.glob;
+                    let mut gdup = !n.as_import().glob;
                     for e in idx.mod_globs[m] as usize..idx.globs.len() {
                         gdup = gdup || idx.globs[e] == c as ModuleId;
                     }
@@ -8219,7 +8228,7 @@ extend Package {
                 // variants come from the C header, so they get no variant records).
                 let inner = n.as_data.extern_block.items;
                 for j in 0..inner.len {
-                    self.index_decl(idx, mid, srcp, unsafe ast.list(inner)[j as usize], ITEM_NONE);
+                    self.index_decl(idx, mid, srcp, ast.list(inner)[j as usize], ITEM_NONE);
                 }
             } else if n.kind == NodeKind::NODE_EXTEND {
                 // The extend itself anchors its associated items (owner links); it claims no name.
@@ -8242,7 +8251,7 @@ extend Package {
                 // Only methods and associated consts: an extend-body type alias is not indexed.
                 let inner = ast.ext(nid).extend_def.items;
                 for j in 0..inner.len {
-                    let iid = unsafe ast.list(inner)[j as usize];
+                    let iid = ast.list(inner)[j as usize];
                     let ik = ast.at_const(iid).kind;
                     if ik == NodeKind::NODE_FUNCTION || ik == NodeKind::NODE_CONST {
                         self.index_decl(idx, mid, srcp, iid, eid);
@@ -8253,7 +8262,7 @@ extend Package {
                 if n.kind == NodeKind::NODE_ENUM {
                     let ms = ast.ext(nid).aggregate.members;
                     for k in 0..ms.len {
-                        let vk = mid as u64 << 32 | (unsafe ast.list(ms)[k as usize]) as u64;
+                        let vk = mid as u64 << 32 | ast.list(ms)[k as usize] as u64;
                         idx.variants.insert(skey_mix(0, vk), nid as u64 << 32 | k as u64);
                     }
                 }
@@ -8360,7 +8369,7 @@ extend Package {
 
     /// The `VIS_*` of declaration `node` of module `mid`.
     pub(package) fn decl_vis(self: &Self, mid: ModuleId, node: NodeId) u8 {
-        return node_vis(unsafe &*self.module_ast_const(mid), node);
+        return node_vis(self.module_ast_const(mid), node);
     }
 
     /// Like lookup but across every prelude module (the first in module order wins); the hit's `mid`
@@ -8584,7 +8593,7 @@ extend Package {
     /// home is a user module or imports the instance's own module, else the instance's module.
     pub(package) fn instance_home_in(self: &Self, am: ModuleId, it: &TyInstance) ModuleId {
         for i in 0..it.n {
-            let h = self.type_user_home(am, unsafe it.args[i as usize]);
+            let h = self.type_user_home(am, it.args[i as usize]);
             if h != 0xFFFF as ModuleId && (self.module_is_user(h) || self.module_imports(h, it.module)) {
                 return h;
             }
@@ -8606,8 +8615,8 @@ extend Package {
         let mut dep = Set::<ModuleId>::new();
         let aa = self.module_ast_const(a as ModuleId);
         let mut i: usize = 0;
-        while i < unsafe (*aa).ninstances() {
-            let it = *unsafe (*aa).used_instance(i);
+        while i < aa.ninstances() {
+            let it = *aa.used_instance(i);
             let bi = it.module as usize;
             if bi >= n || bi == a || dep.contains(&it.module) {
                 i = i + 1;
@@ -8615,7 +8624,7 @@ extend Package {
             }
             let mut concrete = true;
             for k in 0..it.n {
-                if !unsafe (*aa).type_concrete(it.args[k as usize]) {
+                if !unsafe aa.type_concrete(it.args[k as usize]) {
                     concrete = false;
                 }
             }
@@ -8626,19 +8635,19 @@ extend Package {
             i = i + 1;
         }
         i = 0;
-        while i < unsafe (*aa).mono.len() {
-            let mnode = unsafe (*aa).mono[i].node;
-            if unsafe (*aa).at_const(mnode).kind != NodeKind::NODE_CALL {
+        while i < aa.mono.len() {
+            let mnode = aa.mono[i].node;
+            if aa.at_const(mnode).kind != NodeKind::NODE_CALL {
                 i = i + 1;
                 continue;
             }
-            let callee_id = unsafe (*aa).at_const(mnode).as_data.call.callee;
-            let ck = unsafe (*aa).at_const(callee_id).kind;
+            let callee_id = aa.at_const(mnode).as_data.call.callee;
+            let ck = aa.at_const(callee_id).kind;
             let fd = if ck == NodeKind::NODE_GENERIC_SPECIALIZATION {
-                let e = unsafe (*aa).at_const(callee_id).as_data.specialization.expression;
-                unsafe (*aa).resolution_def(e)
+                let e = aa.at_const(callee_id).as_data.specialization.expression;
+                aa.resolution_def(e)
             } else {
-                unsafe (*aa).resolution_def(callee_id)
+                aa.resolution_def(callee_id)
             };
             let bi = fd.module as usize;
             if fd.node == NODE_NONE || bi >= n || bi == a || dep.contains(&fd.module) {
@@ -8650,7 +8659,7 @@ extend Package {
                 continue;
             }
             let bast = self.module_ast_const(fd.module);
-            if unsafe (*bast).at_const(fd.node).kind != NodeKind::NODE_FUNCTION {
+            if bast.at_const(fd.node).kind != NodeKind::NODE_FUNCTION {
                 i = i + 1;
                 continue;
             }
@@ -9150,7 +9159,7 @@ extend Package {
             return false;
         }
         let ta = self.modules[td.module as usize].ast.get_ref();
-        return ta.at_const(td.node).kind == NodeKind::NODE_STRUCT && unsafe ta.ext(td.node).aggregate.is_generative;
+        return ta.at_const(td.node).kind == NodeKind::NODE_STRUCT && ta.ext_agg(td.node).is_generative;
     }
 
     /// True when `(m, node)` is a synthesized concrete struct or `extend` block from generative desugaring.
@@ -9237,7 +9246,7 @@ extend Package {
         let src = mo.source.as_str();
         let items = a.at_const(a.root).as_data.program.items;
         for i in 0..items.len {
-            let it = unsafe a.list(items)[i as usize];
+            let it = a.list(items)[i as usize];
             if a.at_const(it).kind == NodeKind::NODE_FUNCTION {
                 let nm = a.ext_name(it);
                 if nm != NODE_NONE {

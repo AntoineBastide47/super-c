@@ -96,7 +96,7 @@ extend TuEmit {
         self.out.push_string(body);
     }
 
-    const fn p(self: &Self) &loader::Package {
+    const fn p<'a>(self: &Self) &'a loader::Package {
         return unsafe &*self.pkg;
     }
 
@@ -107,13 +107,13 @@ extend TuEmit {
             return 0;
         }
         let aa = self.p().module_ast_const(it.amod);
-        let y = *unsafe (*aa).type_at(it.aty);
+        let y = *aa.type_at(it.aty);
         if y.kind != TypeKind::TYPE_INSTANCE {
             return -1;
         }
-        let inst = *unsafe (*aa).instance(y.as_data.inst);
+        let inst = *aa.instance(y.as_data.inst);
         let da = self.p().module_ast_const(it.m);
-        let gens = unsafe (*da).ext(it.decl).aggregate.generics;
+        let gens = da.ext(it.decl).aggregate.generics;
         if gens.len as u8 > inst.n {
             return -1;
         }
@@ -123,7 +123,7 @@ extend TuEmit {
     // The mangled C type name of the item (instance names come from the anchor).
     fn item_name(self: &mut Self, it: &AggItem, out: &mut String) bool {
         if it.aty == TYPE_NONE {
-            self.mg.qualified(it.m, unsafe (*self.p().module_ast_const(it.m)).ext_name(it.decl), out);
+            self.mg.qualified(it.m, self.p().module_ast_const(it.m).ext_name(it.decl), out);
             return true;
         }
         return self.mg.type_name(it.amod, it.aty, out);
@@ -163,7 +163,7 @@ extend TuEmit {
     // subset counts as skipped.
     fn agg_chunk(self: &mut Self, it: &AggItem, nm: str, nb: usize) {
         let da = self.p().module_ast_const(it.m);
-        let is_enum = unsafe (*da).at_const(it.decl).kind == NodeKind::NODE_ENUM;
+        let is_enum = da.at_const(it.decl).kind == NodeKind::NODE_ENUM;
         let mut body = self.bodies.pop().unwrap_or(String::new());
         let ok = if is_enum {
             self.enum_body(it, nm, &mut body)
@@ -172,7 +172,7 @@ extend TuEmit {
         };
         self.mg.pop_subs(nb);
         if ok {
-            self.finish_chunk(&body, nm, it.m, is_enum && !unsafe (*da).enum_has_payload(it.decl));
+            self.finish_chunk(&body, nm, it.m, is_enum && !da.enum_has_payload(it.decl));
         } else {
             self.skipped += 1;
             self.refused += 1;
@@ -198,13 +198,13 @@ extend TuEmit {
             return false;
         }
         let a = self.p().module_ast_const(rm);
-        let y = *unsafe (*a).type_at(rt);
+        let y = *a.type_at(rt);
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
             let dep = AggItem { m: y.module, decl: y.as_data.decl, amod: rm, aty: TYPE_NONE };
             return self.emit_agg(&dep);
         }
         if y.kind == TypeKind::TYPE_INSTANCE {
-            let inst = *unsafe (*a).instance(y.as_data.inst);
+            let inst = *a.instance(y.as_data.inst);
             let dep = AggItem { m: inst.module, decl: inst.decl, amod: rm, aty: rt };
             return self.emit_agg(&dep);
         }
@@ -218,11 +218,11 @@ extend TuEmit {
             let mut em2 = rm;
             let mut et2 = y.as_data.elem;
             if self.mg.resolve(rm, y.as_data.elem, &mut em2, &mut et2) {
-                let e = *unsafe (*self.p().module_ast_const(em2)).type_at(et2);
+                let e = *self.p().module_ast_const(em2).type_at(et2);
                 if e.kind == TypeKind::TYPE_STRUCT || e.kind == TypeKind::TYPE_ENUM {
                     self.emit_fwd(&AggItem { m: e.module, decl: e.as_data.decl, amod: em2, aty: TYPE_NONE });
                 } else if e.kind == TypeKind::TYPE_INSTANCE {
-                    let inst = *unsafe (*self.p().module_ast_const(em2)).instance(e.as_data.inst);
+                    let inst = *self.p().module_ast_const(em2).instance(e.as_data.inst);
                     self.emit_fwd(&AggItem { m: inst.module, decl: inst.decl, amod: em2, aty: et2 });
                 }
             }
@@ -232,7 +232,7 @@ extend TuEmit {
             // A stored CLOSURE VALUE embeds its env struct: define it here (captures first), and
             // record the name so the body emitter skips its own copy.
             let ca = self.p().module_ast_const(y.module);
-            let cf = unsafe (*ca).closure_fact(y.as_data.decl);
+            let cf = ca.closure_fact(y.as_data.decl);
             if cf != null && unsafe (&*cf).ncaps != 0 {
                 let h0 = self.mg.hide_from(env, rm, rt);
                 let mut nm = String::new();
@@ -264,7 +264,7 @@ extend TuEmit {
                 let mut ok = true;
                 let mut cmat: usize = 0;
                 for k in 0..unsafe (&*cf).ncaps {
-                    let cty = unsafe (*ca).caps_of(cf)[k as usize].ty;
+                    let cty = unsafe ca.caps_of(cf)[k as usize].ty;
                     if cty == TYPE_NONE {
                         ok = false;
                         break;
@@ -278,7 +278,7 @@ extend TuEmit {
                         ok = false;
                         break;
                     }
-                    let csp = unsafe (*ca).caps_of(cf)[k as usize].name;
+                    let csp = unsafe ca.caps_of(cf)[k as usize].name;
                     let mut cnm = String::new();
                     self.mg.ident(y.module, csp, &mut cnm);
                     if !self.mg.env_field(y.module, cty, &cnm, unsafe &*cf, k, &mut body) {
@@ -319,7 +319,7 @@ extend TuEmit {
         }
         if !self.lay_built[m as usize] {
             self.lay_built.set(m as usize, true);
-            let a = unsafe &*self.p().module_ast_const(m);
+            let a = self.p().module_ast_const(m);
             for i in 0..a.attrs.len() {
                 let at = a.attrs.at(i);
                 let packed = at.kind == AttrKind::ATTR_PACKED as u8;
@@ -358,13 +358,13 @@ extend TuEmit {
 
     fn struct_body(self: &mut Self, it: &AggItem, nm: str, body: &mut String) bool {
         let da = self.p().module_ast_const(it.m);
-        if unsafe (*da).ext(it.decl).aggregate.is_extern {
+        if da.ext_agg(it.decl).is_extern {
             // Extern aggregates are defined by their backing C header.
             return true;
         }
-        let is_union = unsafe (*da).ext(it.decl).aggregate.is_union;
-        let is_tuple = unsafe (*da).ext(it.decl).aggregate.is_tuple;
-        let ms = unsafe (*da).ext(it.decl).aggregate.members;
+        let is_union = da.ext_agg(it.decl).is_union;
+        let is_tuple = da.ext_agg(it.decl).is_tuple;
+        let ms = da.ext(it.decl).aggregate.members;
         let la = self.layout_attrs(it.m, it.decl);
         let packed = (la & 1) != 0;
         let align_attr = la >> 1;
@@ -379,13 +379,13 @@ extend TuEmit {
         let mut mat: usize = 0;
         let mut zalign_hi = false;
         for i in 0..ms.len {
-            let fid = unsafe (*da).list(ms)[i as usize];
+            let fid = da.list(ms)[i as usize];
             // Tuple members are bare type nodes named positionally `_i`; named members are NODE_FIELD.
-            if !is_tuple && unsafe (*da).at_const(fid).kind != NodeKind::NODE_FIELD {
+            if !is_tuple && da.at_const(fid).kind != NodeKind::NODE_FIELD {
                 keep.push(2);
                 continue;
             }
-            let fty = unsafe (*da).member_ty(fid);
+            let fty = da.member_ty(fid);
             if fty == TYPE_NONE {
                 return false;
             }
@@ -447,8 +447,8 @@ extend TuEmit {
             if keep[i as usize] != 1 {
                 continue;
             }
-            let fid = unsafe (*da).list(ms)[i as usize];
-            let fty = unsafe (*da).member_ty(fid);
+            let fid = da.list(ms)[i as usize];
+            let fty = da.member_ty(fid);
             if !self.field_dep(it.m, fty) {
                 return false;
             }
@@ -464,11 +464,7 @@ extend TuEmit {
                 fnm.push_str("_");
                 fnm.push_u64(i);
             } else {
-                self.mg.ident(
-                    it.m,
-                    unsafe (*da).at_const(unsafe (*da).at_const(fid).as_data.field.name).as_data.name.text,
-                    &mut fnm,
-                );
+                self.mg.ident(it.m, da.at_const(da.at_const(fid).as_data.field.name).as_data.name.text, &mut fnm);
             }
             body.push_str("  ");
             if mi == 0 && force_align != 0 {
@@ -508,15 +504,15 @@ extend TuEmit {
         let da = self.p().module_ast_const(it.m);
         let mut v = Vector::<lay::MemberAt>::new();
         for i in 0..ms.len {
-            let fid = unsafe (*da).list(ms)[i as usize];
-            if !all && unsafe (*da).at_const(fid).kind != NodeKind::NODE_FIELD {
+            let fid = da.list(ms)[i as usize];
+            if !all && da.at_const(fid).kind != NodeKind::NODE_FIELD {
                 continue;
             }
             let mut at = lay::MemberAt { pos: i, size: 0, align: 1, off: 0 };
             // A `void` or `never` member (a generic instantiated at it) has no layout: it is stored
             // nowhere, size 0 and alignment 1 as lowering lays it out.
-            if prefix != lay::ORDER_ALL && (self.mg.zclass(it.m, unsafe (*da).member_ty(fid)) & 4) == 0 {
-                let lo = self.mg.layout_sub(it.m, unsafe (*da).member_ty(fid));
+            if prefix != lay::ORDER_ALL && (self.mg.zclass(it.m, da.member_ty(fid)) & 4) == 0 {
+                let lo = self.mg.layout_sub(it.m, da.member_ty(fid));
                 if !lo.ok {
                     return false;
                 }
@@ -554,7 +550,7 @@ extend TuEmit {
         force_align: &mut u64,
     ) bool {
         let da = self.p().module_ast_const(it.m);
-        let ms = unsafe (*da).ext(it.decl).aggregate.members;
+        let ms = da.ext(it.decl).aggregate.members;
         let mut soff: u64 = 0; // semantic running offset (all fields)
         let mut moff: u64 = 0; // natural C offset (stored fields only)
         let mut samax: u64 = 1;
@@ -564,8 +560,8 @@ extend TuEmit {
         let mut diverged = false;
         for oi in 0..order.len() {
             let i = order[oi];
-            let fid = unsafe (*da).list(ms)[i as usize];
-            let fty = unsafe (*da).member_ty(fid);
+            let fid = da.list(ms)[i as usize];
+            let fty = da.member_ty(fid);
             let lo = self.mg.layout_sub(it.m, fty);
             if !lo.ok {
                 return false;
@@ -639,15 +635,15 @@ extend TuEmit {
 
     fn enum_body(self: &mut Self, it: &AggItem, nm: str, body: &mut String) bool {
         let da = self.p().module_ast_const(it.m);
-        if unsafe (*da).ext(it.decl).aggregate.is_extern {
+        if da.ext_agg(it.decl).is_extern {
             return true;
         }
-        let ms = unsafe (*da).ext(it.decl).aggregate.members;
-        let has_payload = unsafe (*da).enum_has_payload(it.decl);
+        let ms = da.ext(it.decl).aggregate.members;
+        let has_payload = da.enum_has_payload(it.decl);
         // The tag enum (or the whole payload-less enum) belongs to the GENERIC declaration and is
         // shared by every instance: guard it and spell it from the decl, not the anchor.
         let mut q = String::new();
-        self.mg.qualified(it.m, unsafe (*da).ext_name(it.decl), &mut q);
+        self.mg.qualified(it.m, da.ext_name(it.decl), &mut q);
         body.push_str(mbe::if_s(has_payload, "#ifndef SUPER_ENUMTAG_", "#ifndef SUPER_ENUM_"));
         body.push_string(&q);
         body.push_str("\n");
@@ -665,8 +661,8 @@ extend TuEmit {
         let mut first = true;
         let mut cur: i64 = 0 - 1;
         for i in 0..ms.len {
-            let vid = unsafe (*da).list(ms)[i as usize];
-            if unsafe (*da).at_const(vid).kind != NodeKind::NODE_VARIANT {
+            let vid = da.list(ms)[i as usize];
+            if da.at_const(vid).kind != NodeKind::NODE_VARIANT {
                 continue;
             }
             if !first {
@@ -676,7 +672,7 @@ extend TuEmit {
             self.mg.enum_tag(it.m, it.decl, vid, body);
             // an explicit discriminant pins the C value (`Code_Bad = 404`): casts, tag tests and
             // switches observe it
-            if unsafe (*da).at_const(vid).as_data.variant.value == NODE_NONE {
+            if da.at_const(vid).as_data.variant.value == NODE_NONE {
                 cur += 1;
                 continue;
             }
@@ -710,7 +706,7 @@ extend TuEmit {
         let mut nn = NODE_NONE;
         let nk = self.mg.niche(it.m, it.decl, &mut ns, &mut nn);
         if nk.kind == lay::NK_NONE {
-            if unsafe (*da).enum_tag_is_byte(it.decl) {
+            if da.enum_tag_is_byte(it.decl) {
                 body.push_str("  uint8_t tag;\n");
             } else {
                 body.push_str("  ");
@@ -724,8 +720,8 @@ extend TuEmit {
         body.push_str("  union {\n");
         let mut upay: usize = 0; // union members emitted (all-ZST variants take none)
         for i in 0..ms.len {
-            let vid = unsafe (*da).list(ms)[i as usize];
-            let vn = unsafe (*da).at_const(vid);
+            let vid = da.list(ms)[i as usize];
+            let vn = da.at_const(vid);
             if vn.kind != NodeKind::NODE_VARIANT || vn.as_data.variant.payload.len == 0 {
                 continue;
             }
@@ -734,8 +730,8 @@ extend TuEmit {
             // takes no union member at all (its accesses are erased with it).
             let mut vmat: usize = 0;
             for k in 0..pl.len {
-                let pid = unsafe (*da).list(pl)[k as usize];
-                let pty = unsafe (*da).member_ty(pid);
+                let pid = da.list(pl)[k as usize];
+                let pty = da.member_ty(pid);
                 if pty == TYPE_NONE {
                     return false;
                 }
@@ -754,8 +750,8 @@ extend TuEmit {
             body.push_str("    struct { ");
             for oi in 0..order.len() {
                 let k = order[oi];
-                let pid = unsafe (*da).list(pl)[k as usize];
-                let pty = unsafe (*da).member_ty(pid);
+                let pid = da.list(pl)[k as usize];
+                let pty = da.member_ty(pid);
                 if self.mg.is_zst(it.m, pty) {
                     continue;
                 }
@@ -763,12 +759,8 @@ extend TuEmit {
                     return false;
                 }
                 let mut fnm = String::new();
-                if unsafe vn.as_data.variant.struct_payload && unsafe (*da).at_const(pid).kind == NodeKind::NODE_FIELD {
-                    self.mg.ident(
-                        it.m,
-                        unsafe (*da).at_const(unsafe (*da).at_const(pid).as_data.field.name).as_data.name.text,
-                        &mut fnm,
-                    );
+                if vn.as_variant().struct_payload && da.at_const(pid).kind == NodeKind::NODE_FIELD {
+                    self.mg.ident(it.m, da.at_const(da.at_const(pid).as_data.field.name).as_data.name.text, &mut fnm);
                 } else {
                     fnm.push_str("_");
                     fnm.push_u64(k);
@@ -779,7 +771,7 @@ extend TuEmit {
                 body.push_str("; ");
             }
             body.push_str("} ");
-            self.mg.ident(it.m, unsafe (*da).at_const(vn.as_data.variant.name).as_data.name.text, body);
+            self.mg.ident(it.m, da.at_const(vn.as_data.variant.name).as_data.name.text, body);
             body.push_str(";\n");
         }
         if upay == 0 {
@@ -806,8 +798,8 @@ extend TuEmit {
 
     fn emit_fwd_named(self: &mut Self, m: ModuleId, decl: NodeId, nm: str) {
         let da = self.p().module_ast_const(m);
-        let n = unsafe (*da).at_const(decl);
-        if unsafe (*da).ext(decl).aggregate.is_extern {
+        let n = da.at_const(decl);
+        if da.ext_agg(decl).is_extern {
             return;
         }
         let fk = fnv(nm);
@@ -820,15 +812,11 @@ extend TuEmit {
         self.fwds.insert(fk, 1);
         if n.kind == NodeKind::NODE_ENUM {
             // Payload-less enums typedef in their own guarded block; payload enums fwd as structs.
-            if !unsafe (*da).enum_has_payload(decl) {
+            if !da.enum_has_payload(decl) {
                 return;
             }
         }
-        let kw = mbe::if_s(
-            n.kind != NodeKind::NODE_ENUM && unsafe (*da).ext(decl).aggregate.is_union,
-            "union",
-            "struct",
-        );
+        let kw = mbe::if_s(n.kind != NodeKind::NODE_ENUM && da.ext_agg(decl).is_union, "union", "struct");
         self.fwd2.push_str("typedef ");
         self.fwd2.push_str(kw);
         self.fwd2.push_str(" ");
@@ -867,7 +855,7 @@ extend TuEmit {
         if st != 0 {
             return st != 1;
         }
-        let gens = unsafe (*self.p().module_ast_const(inst.module)).ext(inst.decl).aggregate.generics;
+        let gens = self.p().module_ast_const(inst.module).ext(inst.decl).aggregate.generics;
         if gens.len as u8 > inst.n {
             self.skipped += 1;
             return true;

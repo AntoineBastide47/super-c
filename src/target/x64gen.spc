@@ -13373,7 +13373,7 @@ extend Gen {
                 return;
             }
             let ops: [u32; 4] = [0x7A, 0x7B, 0x7C, 0x7C];
-            self.c.evex_rr(0x66, 2, unsafe ops[eb.trailing_zeros()], eb == 8, rd, 0, rs);
+            self.c.evex_rr(0x66, 2, ops[eb.trailing_zeros()], eb == 8, rd, 0, rs);
             return;
         }
         if type_bytes(t.ty, 8) == 32 && self.in_reg(t.ty) {
@@ -13397,7 +13397,7 @@ extend Gen {
             }
             let ops: [u32; 4] = [0x78, 0x79, 0x58, 0x59];
             self.c.vex_rr(0x66, 1, 0x6E, eb == 8, false, rd, 0, rs);
-            self.c.vex_rr(0x66, 2, unsafe ops[eb.trailing_zeros()], false, true, rd, 0, rd);
+            self.c.vex_rr(0x66, 2, ops[eb.trailing_zeros()], false, true, rd, 0, rd);
             return;
         }
         if !in_vreg(t.ty) {

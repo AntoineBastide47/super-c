@@ -829,20 +829,20 @@ extend Mangler {
         if !self.own_built[m as usize] {
             self.own_built.set(m as usize, true);
             let a = self.p().module_ast_const(m);
-            let items = unsafe (*a).at_const((*a).root).as_data.program.items;
+            let items = a.at_const(a.root).as_data.program.items;
             for i in 0..items.len {
-                let iid = unsafe (*a).list(items)[i as usize];
-                let k = unsafe (*a).at_const(iid).kind;
+                let iid = a.list(items)[i as usize];
+                let k = a.at_const(iid).kind;
                 if k == NodeKind::NODE_EXTEND {
-                    let ms = unsafe (*a).ext(iid).extend_def.items;
+                    let ms = a.ext(iid).extend_def.items;
                     for j in 0..ms.len {
-                        let mid = unsafe (*a).list(ms)[j as usize];
+                        let mid = a.list(ms)[j as usize];
                         self.own_idx.insert(skey_mix(0, m as u64 << 32 | mid as u64), iid as u64 << 32);
                     }
                 } else if k == NodeKind::NODE_INTERFACE {
-                    let ms = unsafe (*a).ext(iid).interface_def.items;
+                    let ms = a.ext(iid).interface_def.items;
                     for j in 0..ms.len {
-                        let mid = unsafe (*a).list(ms)[j as usize];
+                        let mid = a.list(ms)[j as usize];
                         self.own_idx.insert(skey_mix(0, m as u64 << 32 | mid as u64), iid);
                     }
                 }
@@ -872,7 +872,7 @@ extend Mangler {
         let a = self.p().module_ast_const(pm);
         let mut n: u32 = 0;
         while n < gens.len && n as u8 < it.n {
-            self.push_sub(pm, unsafe (*a).list(gens)[n as usize], am, unsafe it.args[n as usize]);
+            self.push_sub(pm, a.list(gens)[n as usize], am, it.args[n as usize]);
             n += 1;
         }
         return n as usize;
@@ -883,15 +883,13 @@ extend Mangler {
         if !y.fn_inst() {
             return 0;
         }
-        let it = *unsafe (*self.p().module_ast_const(am)).instance(y.as_data.fnp.sig);
+        let it = *self.p().module_ast_const(am).instance(y.as_data.fnp.sig);
         let mut pbuf: [NodeId; 8] = [[0] = NODE_NONE];
-        let np = unsafe (*self.p().module_ast_const(it.module)).fn_enclosing_generics(it.decl, &mut pbuf[0]);
+        let np = self.p().module_ast_const(it.module).fn_enclosing_generics(it.decl, &mut pbuf[0]);
         let lim = self.subs.len() as u32;
         let mut n: u32 = 0;
         while n < np && n < it.n as u32 {
-            self.subs.push(
-                MSub { pm: it.module, pnode: pbuf[n as usize], am: am, at: unsafe it.args[n as usize], lim: lim },
-            );
+            self.subs.push(MSub { pm: it.module, pnode: pbuf[n as usize], am: am, at: it.args[n as usize], lim: lim });
             n += 1;
         }
         if n != 0 {
@@ -951,7 +949,7 @@ extend Mangler {
         lim: usize,
     ) bool {
         let l = lim.min(self.subs.len());
-        let y = *unsafe (*self.p().module_ast_const(am)).type_at(at);
+        let y = *self.p().module_ast_const(am).type_at(at);
         if y.kind == TypeKind::TYPE_CONST {
             *out_val = y.as_data.value;
             *bt = y.cbt();
@@ -980,7 +978,7 @@ extend Mangler {
                 continue;
             }
             let kl = (sb.lim as usize).min(k);
-            let by = *unsafe (*self.p().module_ast_const(sb.am)).type_at(sb.at);
+            let by = *self.p().module_ast_const(sb.am).type_at(sb.at);
             if by.kind == TypeKind::TYPE_CONST {
                 *out_val = by.as_data.value;
                 *bt = by.cbt();
@@ -1012,15 +1010,15 @@ extend Mangler {
             return false;
         }
         let a = self.p().module_ast_const(pm);
-        let y = *unsafe (*a).type_at(t);
-        let l = *unsafe (*a).const_lin_at(y.as_data.inst);
+        let y = *a.type_at(t);
+        let l = *a.const_lin_at(y.as_data.inst);
         let mut v = l.k;
         for i in 0..l.n {
-            let c = unsafe l.c[i as usize];
+            let c = l.c[i as usize];
             if c.is_zero() {
                 continue;
             }
-            let pd = unsafe l.p[i as usize];
+            let pd = l.p[i as usize];
             // Bindings try innermost-first with backtracking, but a frame's payload resolves only
             // through frames BELOW it (its env when pushed); a width bound to a derived
             // expression of itself must apply exactly once, grounding in the outer value.
@@ -1041,7 +1039,7 @@ extend Mangler {
                 if !self.resolve_from(sb.am, sb.at, &mut rm, &mut rt, 0, kl, &mut env) {
                     continue;
                 }
-                let by = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+                let by = *self.p().module_ast_const(rm).type_at(rt);
                 if by.kind == TypeKind::TYPE_CONST {
                     bv = by.as_data.value;
                     bb = by.cbt();
@@ -1055,9 +1053,9 @@ extend Mangler {
             if !got {
                 // A term naming a module CONST (not a generic param): the evaluator has its value.
                 let pa = self.p().module_ast_const(pd.module);
-                if unsafe (*pa).at_const(pd.node).kind == NodeKind::NODE_CONST && self.p().cir != null {
+                if pa.at_const(pd.node).kind == NodeKind::NODE_CONST && self.p().cir != null {
                     let cev = unsafe &mut *(self.p().cir as *mut iri::Interp);
-                    let cv = cev.eval(pd.module, unsafe (*pa).at_const(pd.node).as_data.const_def.value);
+                    let cv = cev.eval(pd.module, pa.at_const(pd.node).as_data.const_def.value);
                     if cv.kind == iri::IV_INT && lin_acc(&mut v, c, iri::iv_exact(&cv)) {
                         continue;
                     }
@@ -1102,7 +1100,7 @@ extend Mangler {
     /// forever. A concrete payload names no param and moves nothing. Returns the mark `unhide` takes.
     pub(package) fn hide_from(self: &mut Self, env: usize, rm: ModuleId, rt: TypeId) usize {
         let h0 = self.hidden.len();
-        if env < self.subs.len() && !unsafe (*self.p().module_ast_const(rm)).type_concrete(rt) {
+        if env < self.subs.len() && !self.p().module_ast_const(rm).type_concrete(rt) {
             for i in env..self.subs.len() {
                 self.hidden.push(*self.subs.at(i));
             }
@@ -1146,9 +1144,9 @@ extend Mangler {
         }
         let pa = self.p().module_ast_const(pm);
         let da = self.p().module_ast_ptr(dm);
-        let y = *unsafe (*pa).type_at(t);
-        if unsafe (*pa).type_concrete(t) {
-            let mut r0 = unsafe (*da).reintern(unsafe &*pa, t);
+        let y = *pa.type_at(t);
+        if pa.type_concrete(t) {
+            let mut r0 = unsafe (*da).reintern(pa, t);
             if self.p().has_gen_syntax {
                 let gm0 = self.p().gen_ty_of(r0);
                 if gm0 != TYPE_NONE {
@@ -1168,7 +1166,7 @@ extend Mangler {
             if !self.ground_ty(pm, TYPE_NONE, by, dm, lim, &mut b, depth) {
                 return false;
             }
-            let p = *unsafe (*pa).type_at(y.pat());
+            let p = *pa.type_at(y.pat());
             let mut np = p;
             for k in 0..2 {
                 let bt = pick(k == 0, p.as_data.arr.elem, p.as_data.arr.len);
@@ -1246,16 +1244,16 @@ extend Mangler {
             return true;
         }
         if y.kind == TypeKind::TYPE_INSTANCE || y.kind == TypeKind::TYPE_ASSOC || y.kind == TypeKind::TYPE_DYN || y.fn_sig() || y.fn_inst() {
-            let mut it = *unsafe (*pa).instance(y.rec());
+            let mut it = *pa.instance(y.rec());
             if y.kind == TypeKind::TYPE_DYN && it.decl == NODE_NONE {
                 return false; // a `dyn fn` over parameters
             }
             for i in 0..it.n {
                 let mut g = TYPE_NONE;
-                if !self.ground_l(pm, unsafe it.args[i as usize], dm, lim, &mut g, depth + 1) {
+                if !self.ground_l(pm, it.args[i as usize], dm, lim, &mut g, depth + 1) {
                     return false;
                 }
-                unsafe it.args[i as usize] = g;
+                it.args[i as usize] = g;
             }
             if y.kind == TypeKind::TYPE_ASSOC {
                 return self.p().assoc_norm(dm, &it, out, depth + 1);
@@ -1304,9 +1302,9 @@ extend Mangler {
             rm = pm;
             rt = t;
         }
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         let mut v: u64 = 1;
-        if y.kind == TypeKind::TYPE_NEVER || y.kind == TypeKind::TYPE_BUILTIN && unsafe y.as_data.builtin == BuiltinType::BT_VOID {
+        if y.kind == TypeKind::TYPE_NEVER || y.kind == TypeKind::TYPE_BUILTIN && y.builtin() == BuiltinType::BT_VOID {
             v = v | 4;
         } else if bound && y.kind != TypeKind::TYPE_BUILTIN && y.kind != TypeKind::TYPE_POINTER && y.kind != TypeKind::TYPE_REFERENCE && y.kind != TypeKind::TYPE_FUNCTION && y.kind != TypeKind::TYPE_DYN {
             let lo = self.layout_at(rm, rt, env);
@@ -1335,7 +1333,7 @@ extend Mangler {
     // layout frame whose lookup continues at the binding below it and whose payload reads under
     // the frames below its `lim`, the env `resolve_from` reads it in.
     fn layout_at(self: &mut Self, rm: ModuleId, rt: TypeId, env: usize) lay::Layout {
-        if env == 0 || unsafe (*self.p().module_ast_const(rm)).type_concrete(rt) {
+        if env == 0 || self.p().module_ast_const(rm).type_concrete(rt) {
             return self.lay.layout(rm, rt);
         }
         self.zenv.clear();
@@ -1379,7 +1377,7 @@ extend Mangler {
             // Macro templates keep unresolved params: no per-instance layout exists.
             return false;
         }
-        let k = unsafe (*self.p().module_ast_const(pm)).type_at(t).kind;
+        let k = self.p().module_ast_const(pm).type_at(t).kind;
         if k == TypeKind::TYPE_BUILTIN || k == TypeKind::TYPE_POINTER || k == TypeKind::TYPE_REFERENCE || k == TypeKind::TYPE_FUNCTION || k == TypeKind::TYPE_DYN {
             return false;
         }
@@ -1414,7 +1412,7 @@ extend Mangler {
         has_lo: &mut bool,
         has_hi: &mut bool,
     ) bool {
-        let y = *unsafe (*self.p().module_ast_const(pm)).type_at(p);
+        let y = *self.p().module_ast_const(pm).type_at(p);
         if y.kind != TypeKind::TYPE_PATTERN || (y.qualifier & PK_VARIANT) != 0 {
             return false;
         }
@@ -1444,7 +1442,7 @@ extend Mangler {
     // level) is its enum's.
     fn variant_segment(self: &Self, pm: ModuleId, y: &Ty, out: &mut String) {
         if y.has_pat() && !(self.own_top && self.seg_depth == 1) {
-            let a = unsafe &*self.p().module_ast_const(pm);
+            let a = self.p().module_ast_const(pm);
             out.push_str("_v");
             out.push_u64(a.type_at(a.type_at(y.pat()).as_data.arr.elem).as_data.value as u64);
         }
@@ -1474,13 +1472,13 @@ extend Mangler {
         if !self.pat_bounds(pm, y.pat(), &mut lo, &mut hi, &mut has_lo, &mut has_hi) {
             return lay::NO_NICHE;
         }
-        return lay::range_niche(self.p(), unsafe y.as_data.builtin, lo, hi, has_lo, has_hi);
+        return lay::range_niche(self.p(), y.builtin(), lo, hi, has_lo, has_hi);
     }
 
     // The niche of variant pattern type `t` of pool `pm` (`lay::NK_TAG`, `NK_DISC`, `NK_NEST`), as the
     // layout service decides it (`Svc::variant_niche_on`); NO_NICHE when no value is free.
     fn variant_niche(self: &Self, pm: ModuleId, t: TypeId) lay::Niche {
-        let a = unsafe &*self.p().module_ast_const(pm);
+        let a = self.p().module_ast_const(pm);
         let y = *a.type_at(t);
         let v = a.type_at(a.type_at(y.pat()).as_data.arr.elem).as_data.value;
         let mut dm = y.module;
@@ -1490,7 +1488,7 @@ extend Mangler {
             dm = it.module;
             dn = it.decl;
         }
-        let da = unsafe &*self.p().module_ast_const(dm);
+        let da = self.p().module_ast_const(dm);
         let mut none: u64 = 0;
         if !da.enum_has_payload(dn) {
             let bytes = (lay::bare_int(self.p(), dm, dn) & ~ENUM_INT_SIGNED) as u32;
@@ -1503,7 +1501,7 @@ extend Mangler {
         let inner = self.niche_ty(pm, t, &mut im, &mut idn, &mut is, &mut inn);
         if inner.kind != lay::NK_NONE {
             // The pattern's variant is `some`: the word never holds `none`; else it always does.
-            let flip: u64 = pick(unsafe da.list(da.ext(dn).aggregate.members)[v as usize] == is, 0u64, 1u64);
+            let flip: u64 = pick(da.list(da.ext(dn).aggregate.members)[v as usize] == is, 0u64, 1u64);
             return lay::Niche {
                 kind: lay::NK_NEST,
                 off: inner.off,
@@ -1548,7 +1546,7 @@ extend Mangler {
         lim: usize,
         env: &mut usize,
     ) bool {
-        let y = *unsafe (*self.p().module_ast_const(pm)).type_at(t);
+        let y = *self.p().module_ast_const(pm).type_at(t);
         if y.kind == TypeKind::TYPE_ASSOC {
             // `T::Output`: the conformance's type, grounded (`assoc_norm`).
             let mut g = TYPE_NONE;
@@ -1561,9 +1559,9 @@ extend Mangler {
             return true;
         }
         if self.p().has_gen_syntax && y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *unsafe (*self.p().module_ast_const(pm)).instance(y.as_data.inst);
+            let it = *self.p().module_ast_const(pm).instance(y.as_data.inst);
             let da = self.p().module_ast_const(it.module);
-            if unsafe (*da).at_const(it.decl).kind == NodeKind::NODE_STRUCT && unsafe (*da).ext(it.decl).aggregate.is_generative {
+            if da.at_const(it.decl).kind == NodeKind::NODE_STRUCT && da.ext_agg(it.decl).is_generative {
                 let mut g = TYPE_NONE;
                 if self.ground_l(pm, t, pm, lim, &mut g, 0) && g != t {
                     *rm = pm;
@@ -1875,7 +1873,7 @@ extend Mangler {
         if !self.tn_on || self.no_edges || t == TYPE_NONE {
             return;
         }
-        let y = *unsafe (*self.p().module_ast_const(pm)).type_at(t);
+        let y = *self.p().module_ast_const(pm).type_at(t);
         // An instance's name is a function of the pool type and the substitutions.
         let fixed = y.concrete && (y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM);
         if (fixed || y.kind == TypeKind::TYPE_INSTANCE) && self.tn_recent(
@@ -1903,7 +1901,7 @@ extend Mangler {
         if !self.resolve_env(pm, t, &mut rm, &mut rt, &mut env) {
             return 0;
         }
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         if y.kind == TypeKind::TYPE_ARRAY {
             let h0 = self.hide_from(env, rm, rt);
             let k = self.def_key(rm, y.as_data.arr.elem);
@@ -1928,7 +1926,7 @@ extend Mangler {
                 key = 1u64 << 62 | rm as u64 << 32 | rt as u64;
             }
         } else if y.kind == TypeKind::TYPE_FUNCTION {
-            let cf = unsafe (*self.p().module_ast_const(y.module)).closure_fact(y.as_data.decl);
+            let cf = self.p().module_ast_const(y.module).closure_fact(y.as_data.decl);
             if cf == null || unsafe (&*cf).ncaps == 0 {
                 return 0;
             }
@@ -1960,7 +1958,7 @@ extend Mangler {
         nm.clear();
         let mut ok = true;
         if y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *unsafe (*self.p().module_ast_const(rm)).instance(y.as_data.inst);
+            let it = *self.p().module_ast_const(rm).instance(y.as_data.inst);
             ok = self.inst_name(rm, &it, &mut nm);
         } else {
             ok = self.closure_sym_ty(rm, &y, &mut nm);
@@ -1983,7 +1981,7 @@ extend Mangler {
 
     // `def_key` of the non-generic aggregate `decl` of module `m` (0 for an extern one).
     fn decl_key(self: &mut Self, m: ModuleId, decl: NodeId) u64 {
-        if unsafe (*self.p().module_ast_const(m)).ext(decl).aggregate.is_extern {
+        if self.p().module_ast_const(m).ext_agg(decl).is_extern {
             return 0;
         }
         let key = 1u64 << 63 | m as u64 << 32 | decl as u64;
@@ -1994,7 +1992,7 @@ extend Mangler {
                 self.no_edges = true;
                 let mut nm = replace(&mut self.tn_buf, String::new());
                 nm.clear();
-                self.qualified(m, unsafe (*self.p().module_ast_const(m)).ext_name(decl), &mut nm);
+                self.qualified(m, self.p().module_ast_const(m).ext_name(decl), &mut nm);
                 self.no_edges = ne;
                 let h9 = fnv(&nm);
                 self.tn_buf = nm;
@@ -2013,18 +2011,18 @@ extend Mangler {
         if !self.resolve(pm, t, &mut rm, &mut rt) {
             return -1;
         }
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
             return y.module;
         }
         if y.kind == TypeKind::TYPE_INSTANCE {
-            return unsafe (*self.p().module_ast_const(rm)).instance(y.as_data.inst).module;
+            return self.p().module_ast_const(rm).instance(y.as_data.inst).module;
         }
         if y.kind == TypeKind::TYPE_ARRAY {
             return self.owner_dep(rm, y.as_data.arr.elem);
         }
         if y.kind == TypeKind::TYPE_FUNCTION {
-            let cf = unsafe (*self.p().module_ast_const(y.module)).closure_fact(y.as_data.decl);
+            let cf = self.p().module_ast_const(y.module).closure_fact(y.as_data.decl);
             if cf != null && unsafe (&*cf).ncaps != 0 {
                 return y.module;
             }
@@ -2141,10 +2139,10 @@ extend Mangler {
     /// (`Ast.has_member_pins`), else the field's name as `ident` spells it.
     pub(package) fn field_ident(self: &mut Self, m: ModuleId, fid: NodeId, out: &mut String) {
         let a = self.p().module_ast_const(m);
-        if unsafe (*a).has_member_pins && self.sym_override(m, fid, out) {
+        if a.has_member_pins && self.sym_override(m, fid, out) {
             return;
         }
-        self.ident(m, unsafe (*a).at_const(unsafe (*a).at_const(fid).as_data.field.name).as_data.name.text, out);
+        self.ident(m, a.at_const(a.at_const(fid).as_data.field.name).as_data.name.text, out);
     }
 
     /// An extern name as C spells it: the declared symbol, suffixed only when it is a C keyword. A
@@ -2163,7 +2161,7 @@ extend Mangler {
         let st = out.len();
         self.modpfx(owner, out);
         let bare = out.len() == st;
-        let s = unsafe (*self.p().module_ast_const(owner)).at_const(name_node).as_data.name.text;
+        let s = self.p().module_ast_const(owner).at_const(name_node).as_data.name.text;
         self.ident(owner, s, out);
         if bare {
             self.lib_escape(out, st);
@@ -2209,10 +2207,10 @@ extend Mangler {
         let st = out.len();
         self.closure_sym_base(y.module, y.as_data.decl, out);
         if y.fn_inst() {
-            let it = *unsafe (*self.p().module_ast_const(pm)).instance(y.as_data.fnp.sig);
+            let it = *self.p().module_ast_const(pm).instance(y.as_data.fnp.sig);
             for i in 0..it.n {
                 out.push_str("__");
-                if !self.type_m(pm, unsafe it.args[i as usize], out) {
+                if !self.type_m(pm, it.args[i as usize], out) {
                     out.truncate(st);
                     return false;
                 }
@@ -2235,9 +2233,9 @@ extend Mangler {
     /// else `clos_sfx` for local closures).
     pub(package) fn closure_sym(self: &mut Self, m: ModuleId, id: NodeId, out: &mut String) {
         if !Ast::in_body(id) {
-            let ct = unsafe (*self.p().module_ast_const(m)).type_of(id);
+            let ct = self.p().module_ast_const(m).type_of(id);
             if ct != TYPE_NONE {
-                let cy = *unsafe (*self.p().module_ast_const(m)).type_at(ct);
+                let cy = *self.p().module_ast_const(m).type_at(ct);
                 if cy.fn_inst() {
                     let _ = self.closure_sym_ty(m, &cy, out);
                     return;
@@ -2278,14 +2276,14 @@ extend Mangler {
 
     fn type_m_i(self: &mut Self, pm: ModuleId, t: TypeId, out: &mut String) bool {
         let a = self.p().module_ast_const(pm);
-        let y = *unsafe (*a).type_at(t);
+        let y = *a.type_at(t);
         if y.kind == TypeKind::TYPE_BUILTIN {
-            out.push_str(bt_name(unsafe y.as_data.builtin));
+            out.push_str(bt_name(y.builtin()));
             // A range pattern type as an argument may change the instance's layout (a niche).
             return !y.has_pat() || self.pat_segment(pm, y.pat(), out);
         }
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
-            let nm = unsafe (*self.p().module_ast_const(y.module)).ext_name(y.as_data.decl);
+            let nm = self.p().module_ast_const(y.module).ext_name(y.as_data.decl);
             self.qualified(y.module, nm, out);
             self.variant_segment(pm, &y, out);
             return true;
@@ -2324,7 +2322,7 @@ extend Mangler {
             return self.type_m(pm, y.as_data.arr.elem, out);
         }
         if y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *unsafe (*a).instance(y.as_data.inst);
+            let it = *a.instance(y.as_data.inst);
             let ok = self.inst_name(pm, &it, out);
             self.variant_segment(pm, &y, out);
             return ok;
@@ -2351,8 +2349,8 @@ extend Mangler {
         if y.fn_sig() {
             // `fn[m]<params>[r[<results>]]`, then each result and parameter: a signature's
             // spelling, whatever wrote it.
-            let nr = unsafe (*a).sig_len(&y, true);
-            let np = unsafe (*a).sig_len(&y, false);
+            let nr = a.sig_len(&y, true);
+            let np = a.sig_len(&y, false);
             out.push_str(if_s((y.qualifier & FN_MOVE) != 0, "fnm", "fn"));
             out.push_u64(np);
             if nr != 0 {
@@ -2364,9 +2362,9 @@ extend Mangler {
             for i in 0..nr + np {
                 out.push_str("_");
                 let st = if i < nr {
-                    unsafe (*a).sig_at(&y, true, i)
+                    a.sig_at(&y, true, i)
                 } else {
-                    unsafe (*a).sig_at(&y, false, i - nr)
+                    a.sig_at(&y, false, i - nr)
                 };
                 if !self.type_m(pm, st, out) {
                     return false;
@@ -2375,12 +2373,12 @@ extend Mangler {
             return true;
         }
         if y.kind == TypeKind::TYPE_FUNCTION {
-            let cf = unsafe (*self.p().module_ast_const(y.module)).closure_fact(y.as_data.decl);
+            let cf = self.p().module_ast_const(y.module).closure_fact(y.as_data.decl);
             if cf != null && unsafe (&*cf).is_closure {
                 return self.closure_sym_ty(pm, &y, out);
             }
-            if cf == null && unsafe (*self.p().module_ast_const(y.module)).at_const(y.as_data.decl).kind == NodeKind::NODE_FUNCTION {
-                self.qualified(y.module, unsafe (*self.p().module_ast_const(y.module)).ext_name(y.as_data.decl), out);
+            if cf == null && self.p().module_ast_const(y.module).at_const(y.as_data.decl).kind == NodeKind::NODE_FUNCTION {
+                self.qualified(y.module, self.p().module_ast_const(y.module).ext_name(y.as_data.decl), out);
                 return true;
             }
             out.push_str("fnt");
@@ -2419,17 +2417,17 @@ extend Mangler {
         }
         if self.pat_params && y.kind == TypeKind::TYPE_CONST_EXPR {
             // `_E<k>`, then `_<c>_P<name>` per term, then `_D<div>`; each i128 as its two limbs.
-            let l = *unsafe (*a).const_lin_at(y.as_data.inst);
+            let l = *a.const_lin_at(y.as_data.inst);
             out.push_str("_E");
             push_i128_limbs(out, &l.k);
             for i in 0..l.n {
                 out.push_str("_");
-                push_i128_limbs(out, &unsafe l.c[i as usize]);
+                push_i128_limbs(out, &l.c[i as usize]);
                 out.push_str("_P");
-                let pa = self.p().module_ast_const(unsafe l.p[i as usize].module);
+                let pa = self.p().module_ast_const(l.p[i as usize].module);
                 self.ident(
-                    unsafe l.p[i as usize].module,
-                    unsafe (*pa).at_const(unsafe (*pa).ext_name(unsafe l.p[i as usize].node)).as_data.name.text,
+                    l.p[i as usize].module,
+                    pa.at_const(pa.ext_name(l.p[i as usize].node)).as_data.name.text,
                     out,
                 );
             }
@@ -2479,7 +2477,7 @@ extend Mangler {
             out.push_str("o");
             self.ident(
                 y.module,
-                unsafe (*da).at_const(unsafe (*da).at_const(y.as_data.decl).as_data.type_alias.name).as_data.name.text,
+                da.at_const(da.at_const(y.as_data.decl).as_data.type_alias.name).as_data.name.text,
                 out,
             );
             return true;
@@ -2491,30 +2489,30 @@ extend Mangler {
     // The source name of the generic-param decl behind an unresolved TYPE_GENERIC.
     fn generic_param_name(self: &mut Self, y: &Ty, out: &mut String) {
         let da = self.p().module_ast_const(y.module);
-        self.ident(y.module, unsafe (*da).at_const(unsafe (*da).ext_name(y.as_data.decl)).as_data.name.text, out);
+        self.ident(y.module, da.at_const(da.ext_name(y.as_data.decl)).as_data.name.text, out);
     }
 
     /// True when argument `i` of an instance of aggregate `(dm, dn)`, resolved to `(am, at)`, is the
     /// struct its parameter defaults to: instance names elide such trailing arguments (`A = Global`:
     /// `Vector<T, Global>` -> `Vector__T`). One value per position elides, so the names stay distinct.
     pub(package) const fn is_default_arg(self: &Self, dm: ModuleId, dn: NodeId, i: u32, am: ModuleId, at: TypeId) bool {
-        let y = *unsafe (*self.p().module_ast_const(am)).type_at(at);
+        let y = *self.p().module_ast_const(am).type_at(at);
         let da = self.p().module_ast_const(dm);
-        let gens = unsafe (*da).ext(dn).aggregate.generics;
+        let gens = da.ext(dn).aggregate.generics;
         if y.kind != TypeKind::TYPE_STRUCT || i >= gens.len {
             return false;
         }
-        let d = unsafe (*da).ext(unsafe (*da).list(gens)[i as usize]).generic_param.default_type;
+        let d = da.ext(da.list(gens)[i as usize]).generic_param.default_type;
         if d == NODE_NONE {
             return false;
         }
-        let r = unsafe (*da).resolution_def(d);
+        let r = da.resolution_def(d);
         return r.node == y.as_data.decl && r.module == y.module;
     }
 
     /// True when `(pm, t)` is the prelude `Global` allocator type.
     pub(package) const fn is_global(self: &Self, pm: ModuleId, t: TypeId) bool {
-        let y = *unsafe (*self.p().module_ast_const(pm)).type_at(t);
+        let y = *self.p().module_ast_const(pm).type_at(t);
         return y.kind == TypeKind::TYPE_STRUCT && y.module == self.ph_global.mid && y.as_data.decl == self.ph_global.node;
     }
 
@@ -2529,14 +2527,14 @@ extend Mangler {
 
     fn dyn_stem_i(self: &mut Self, pm: ModuleId, dy: &Ty, out: &mut String) bool {
         let a = self.p().module_ast_const(pm);
-        let it = *unsafe (*a).instance(dy.as_data.inst);
+        let it = *a.instance(dy.as_data.inst);
         if it.decl == NODE_NONE {
             // A `dyn fn`: its signature's spelling.
             out.push_str("dyn");
             return self.type_m(pm, it.args[0], out);
         }
         let da = self.p().module_ast_const(it.module);
-        self.qualified(it.module, unsafe (*da).ext_name(it.decl), out);
+        self.qualified(it.module, da.ext_name(it.decl), out);
         return self.args_m(pm, &it, it.n, out);
     }
 
@@ -2544,7 +2542,7 @@ extend Mangler {
     pub(package) fn args_m(self: &mut Self, pm: ModuleId, it: &TyInstance, n: u8, out: &mut String) bool {
         for i in 0..n {
             out.push_str("__");
-            if !self.type_m(pm, unsafe it.args[i as usize], out) {
+            if !self.type_m(pm, it.args[i as usize], out) {
                 return false;
             }
         }
@@ -2558,7 +2556,7 @@ extend Mangler {
         // closure item its declaration (or recorded facts) in its declaring module.
         let sm = pick(y.fn_sig(), pm, y.module);
         let fa = self.p().module_ast_const(sm);
-        let cf = unsafe (*fa).closure_fact(y.as_data.decl);
+        let cf = fa.closure_fact(y.as_data.decl);
         let cn = self.push_closure_subs(pm, y);
         let nr = sig_len(fa, y, cf, true);
         let rty = if nr == 1 {
@@ -2615,15 +2613,7 @@ extend Mangler {
 
     // `(*<decl>)(<params>)` of function value type `y` into `dst`. Zero-sized by-value params take no
     // slot (must match every lowered sig).
-    fn fn_ptr_decl(
-        self: &mut Self,
-        sm: ModuleId,
-        fa: *const Ast,
-        y: &Ty,
-        cf: *const ClosureFact,
-        decl: str,
-        dst: &mut String,
-    ) bool {
+    fn fn_ptr_decl(self: &mut Self, sm: ModuleId, fa: &Ast, y: &Ty, cf: *const ClosureFact, decl: str, dst: &mut String) bool {
         dst.push_str("(*");
         dst.push_str(decl);
         dst.push_str(")(");
@@ -2656,8 +2646,8 @@ extend Mangler {
         let a = self.p().module_ast_const(m);
         if !self.pin_built[m as usize] {
             self.pin_built.set(m as usize, true);
-            for i in 0..unsafe (*a).attrs.len() {
-                let at = unsafe (*a).attrs.at(i);
+            for i in 0..a.attrs.len() {
+                let at = a.attrs.at(i);
                 let k = skey_mix(0, m as u64 << 32 | at.owner as u64);
                 let pin = at.kind == AttrKind::ATTR_EXPORT as u8 || at.kind == AttrKind::ATTR_IMPORT as u8;
                 if pin && !self.pin_idx.contains_key(&k) {
@@ -2672,7 +2662,7 @@ extend Mangler {
         if ai < 0 {
             return false;
         }
-        let at = unsafe (*a).attrs.at(ai as usize);
+        let at = a.attrs.at(ai as usize);
         let src = self.p().modules.at(m as usize).source.as_str();
         out.push_str(src.slice(at.str_span.start as usize, at.str_span.end as usize));
         return true;
@@ -2723,24 +2713,24 @@ extend Mangler {
     ) i32 {
         let a = self.p().module_ast_const(m);
         let msrc = self.p().modules.at(m as usize).source.as_str();
-        let items = unsafe (*a).at_const((*a).root).as_data.program.items;
+        let items = a.at_const(a.root).as_data.program.items;
         let mut n: i32 = 0;
         for i in 0..items.len {
-            let iid = unsafe (*a).list(items)[i as usize];
-            if unsafe (*a).at_const(iid).kind != NodeKind::NODE_EXTEND || unsafe (*a).ext(iid).extend_def.target_type == NODE_NONE {
+            let iid = a.list(items)[i as usize];
+            if a.at_const(iid).kind != NodeKind::NODE_EXTEND || a.ext(iid).extend_def.target_type == NODE_NONE {
                 continue;
             }
             let tg = self.ext_target(m, iid);
             if tg.module != tmod || tg.node != tdecl {
                 continue;
             }
-            let ms = unsafe (*a).ext(iid).extend_def.items;
+            let ms = a.ext(iid).extend_def.items;
             for j in 0..ms.len {
-                let mid = unsafe (*a).list(ms)[j as usize];
-                if unsafe (*a).at_const(mid).kind != NodeKind::NODE_FUNCTION {
+                let mid = a.list(ms)[j as usize];
+                if a.at_const(mid).kind != NodeKind::NODE_FUNCTION {
                     continue;
                 }
-                let s2 = unsafe (*a).at_const(unsafe (*a).ext_name(mid)).as_data.name.text;
+                let s2 = a.at_const(a.ext_name(mid)).as_data.name.text;
                 if msrc.slice(s2.start as usize, s2.end as usize) == ntxt {
                     n += 1;
                     if first_only {
@@ -2763,11 +2753,11 @@ extend Mangler {
         if ext == NODE_NONE {
             return true;
         }
-        let ity = unsafe (*a).ext(ext).extend_def.interface_type;
+        let ity = a.ext(ext).extend_def.interface_type;
         if ity == NODE_NONE {
             return true;
         }
-        let name = unsafe (*a).at_const(unsafe (*a).ext_name(fnode)).as_data.name.text;
+        let name = a.at_const(a.ext_name(fnode)).as_data.name.text;
         let src = self.p().modules.at(fm as usize).source.as_str();
         let ntxt = src.slice(name.start as usize, name.end as usize);
         if ntxt == "from" || ntxt == "try_from" {
@@ -2777,23 +2767,23 @@ extend Mangler {
         if tg.node == NODE_NONE || self.overload_count(fm, tg.module, tg.node, fm, name) < 2 {
             return true;
         }
-        let tr = unsafe (*a).resolution_def(ity);
+        let tr = a.resolution_def(ity);
         if tr.node == NODE_NONE {
             return true;
         }
         out.push_str("__");
-        let inm = unsafe (*self.p().module_ast_const(tr.module)).ext_name(tr.node);
-        self.ident(tr.module, unsafe (*self.p().module_ast_const(tr.module)).at_const(inm).as_data.name.text, out);
-        if unsafe (*a).at_const(ity).kind != NodeKind::NODE_TYPE_PATH {
+        let inm = self.p().module_ast_const(tr.module).ext_name(tr.node);
+        self.ident(tr.module, self.p().module_ast_const(tr.module).at_const(inm).as_data.name.text, out);
+        if a.at_const(ity).kind != NodeKind::NODE_TYPE_PATH {
             return true;
         }
-        let args = unsafe (*a).at_const(ity).as_data.type_path.args;
+        let args = a.at_const(ity).as_data.type_path.args;
         for i in 0..args.len {
-            let aid = unsafe (*a).list(args)[i as usize];
-            if unsafe (*a).at_const(aid).kind == NodeKind::NODE_LIFETIME {
+            let aid = a.list(args)[i as usize];
+            if a.at_const(aid).kind == NodeKind::NODE_LIFETIME {
                 continue;
             }
-            let t = unsafe (*a).type_of(aid);
+            let t = a.type_of(aid);
             if t == TYPE_NONE {
                 continue;
             }
@@ -2814,11 +2804,11 @@ extend Mangler {
             return (0, 0);
         }
         let a = self.p().module_ast_const(m);
-        let y = *unsafe (*a).type_at(t);
+        let y = *a.type_at(t);
         if y.kind != TypeKind::TYPE_INSTANCE {
             return (0, 0);
         }
-        let it = *unsafe (*a).instance(y.as_data.inst);
+        let it = *a.instance(y.as_data.inst);
         if it.n != 1 {
             return (0, 0);
         }
@@ -2826,7 +2816,7 @@ extend Mangler {
         // expression of a generic's parameters (`UInt<{F + 1}>`) folded as the instance's name folds it.
         let mut wm = m;
         let mut wt = it.args[0];
-        if unsafe (*a).type_at(wt).kind != TypeKind::TYPE_CONST && !self.resolve(m, it.args[0], &mut wm, &mut wt) {
+        if a.type_at(wt).kind != TypeKind::TYPE_CONST && !self.resolve(m, it.args[0], &mut wm, &mut wt) {
             return (0, 0);
         }
         let mut w: i64 = 0;
@@ -2839,7 +2829,7 @@ extend Mangler {
             return (0, 0);
         }
         let da = self.p().module_ast_const(it.module);
-        let sp = unsafe (*da).at_const(unsafe (*da).ext_name(it.decl)).as_data.name.text;
+        let sp = da.at_const(da.ext_name(it.decl)).as_data.name.text;
         let n = self.p().modules.at(it.module as usize).source.as_str().slice(sp.start as usize, sp.end as usize);
         if n == "Int" {
             return (1, w as u32);
@@ -2890,13 +2880,13 @@ extend Mangler {
 
     pub(package) fn fn_sym(self: &mut Self, fm: ModuleId, fnode: NodeId, target: DefId, out: &mut String) bool {
         let st = out.len();
-        if !unsafe (*self.p().module_ast_const(fm)).ext(fnode).function.is_extern() {
+        if !self.p().module_ast_const(fm).ext(fnode).function.is_extern() {
             self.fn_ref(fm, fnode);
         }
         if self.sym_override(fm, fnode, out) {
             // An `@export` function is still its module's: the spelling unit needs that module's
             // prototype header, as for a prefixed symbol.
-            if !unsafe (*self.p().module_ast_const(fm)).ext(fnode).function.is_extern() {
+            if !self.p().module_ast_const(fm).ext(fnode).function.is_extern() {
                 self.spell_edge(fm);
             } else if !self.tracked_alloc(fm, out, st) {
                 x_alias(self.p(), DefId { module: fm, node: fnode }, out, st);
@@ -2904,8 +2894,8 @@ extend Mangler {
             return true;
         }
         let a = self.p().module_ast_const(fm);
-        let fname = unsafe (*a).at_const(unsafe (*a).ext_name(fnode)).as_data.name.text;
-        if unsafe (*a).ext(fnode).function.is_extern() {
+        let fname = a.at_const(a.ext_name(fnode)).as_data.name.text;
+        if a.ext(fnode).function.is_extern() {
             // An extern function IS its C symbol: never prefixed, never suffixed.
             self.c_ident(fm, fname, out);
             if !self.tracked_alloc(fm, out, st) {
@@ -2926,17 +2916,13 @@ extend Mangler {
             if bb >= 0 {
                 out.push_str(bt_name(bb as BuiltinType));
             } else if !self.spec_inst_name(fm, fnode, target, out) {
-                let dn = unsafe (*self.p().module_ast_const(target.module)).at_const(target.node);
+                let dn = self.p().module_ast_const(target.module).at_const(target.node);
                 let nm = if dn.kind == NodeKind::NODE_TYPE_ALIAS {
                     dn.as_data.type_alias.name
                 } else {
-                    unsafe (*self.p().module_ast_const(target.module)).ext_name(target.node)
+                    self.p().module_ast_const(target.module).ext_name(target.node)
                 };
-                self.ident(
-                    target.module,
-                    unsafe (*self.p().module_ast_const(target.module)).at_const(nm).as_data.name.text,
-                    out,
-                );
+                self.ident(target.module, self.p().module_ast_const(target.module).at_const(nm).as_data.name.text, out);
             }
             out.push_str("__");
         }
@@ -2944,14 +2930,14 @@ extend Mangler {
         if bare {
             self.lib_escape(out, st);
         }
-        let params = unsafe (*a).ext(fnode).function.params;
+        let params = a.ext(fnode).function.params;
         let is_conv = ftxt == "from" || ftxt == "try_from";
         if is_conv && target.node != NODE_NONE && params.len != 0 {
             if self.overload_count(fm, target.module, target.node, fm, fname) < 2 {
                 return true;
             }
-            let p0 = unsafe (*a).list(params)[0];
-            let p0ty = unsafe (*a).type_of(unsafe (*a).at_const(p0).as_data.parameter.ty);
+            let p0 = a.list(params)[0];
+            let p0ty = a.type_of(a.at_const(p0).as_data.parameter.ty);
             if p0ty == TYPE_NONE {
                 return true;
             }
@@ -2989,12 +2975,12 @@ extend Mangler {
             return false;
         }
         let a = self.p().module_ast_const(fm);
-        let ed = unsafe (*a).ext(ext).extend_def;
-        let pat = unsafe (*a).type_of(ed.target_type);
-        if ed.generics.len != 0 || pat == TYPE_NONE || unsafe (*a).type_at(pat).kind != TypeKind::TYPE_INSTANCE {
+        let ed = a.ext_extend(ext);
+        let pat = a.type_of(ed.target_type);
+        if ed.generics.len != 0 || pat == TYPE_NONE || a.type_at(pat).kind != TypeKind::TYPE_INSTANCE {
             return false;
         }
-        let it = *unsafe (*a).instance(unsafe (*a).type_at(pat).as_data.inst);
+        let it = *a.instance(a.type_at(pat).as_data.inst);
         if it.module != target.module || it.decl != target.node {
             return false;
         }
@@ -3015,23 +3001,23 @@ extend Mangler {
     /// the type it stands for, as every receiver and call does; `node == NODE_NONE` when unresolved.
     pub(package) fn ext_target(self: &Self, m: ModuleId, ext: NodeId) DefId {
         let a = self.p().module_ast_const(m);
-        let tn = unsafe (*a).ext(ext).extend_def.target_type;
+        let tn = a.ext(ext).extend_def.target_type;
         if tn == NODE_NONE {
             return DefId { module: m, node: NODE_NONE };
         }
-        let d = unsafe (*a).resolution_def(tn);
-        if d.node == NODE_NONE || unsafe (*self.p().module_ast_const(d.module)).at_const(d.node).kind != NodeKind::NODE_TYPE_ALIAS {
+        let d = a.resolution_def(tn);
+        if d.node == NODE_NONE || self.p().module_ast_const(d.module).at_const(d.node).kind != NodeKind::NODE_TYPE_ALIAS {
             return d;
         }
-        let y = *unsafe (*a).type_at(unsafe (*a).type_of(tn));
+        let y = *a.type_at(a.type_of(tn));
         if y.kind == TypeKind::TYPE_BUILTIN {
-            return DefId { module: self.p().core_module, node: self.p().builtin_decl(unsafe y.as_data.builtin) };
+            return DefId { module: self.p().core_module, node: self.p().builtin_decl(y.builtin()) };
         }
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
             return DefId { module: y.module, node: y.as_data.decl };
         }
         let mut it = TyInstance {};
-        if unsafe (*a).targs_of(unsafe (*a).type_of(tn), &mut it) {
+        if a.targs_of(a.type_of(tn), &mut it) {
             return DefId { module: it.module, node: it.decl };
         }
         return d;
@@ -3051,14 +3037,14 @@ extend Mangler {
     /// Does the extend that owns `fnode` declare generic parameters (its methods emit per receiver
     /// instance, outside the frozen non-generic symbol families)?
     pub(package) fn in_generic_extend(self: &Self, m: ModuleId, fnode: NodeId) bool {
-        return unsafe (*self.p().module_ast_const(m)).extend_arity(fnode) > 0;
+        return self.p().module_ast_const(m).extend_arity(fnode) > 0;
     }
 
     /// Whether the extend that owns `fnode` is keyed (`ext_keyed`): a call names all of the extend's
     /// arguments, in order, ahead of the method's own.
     pub(package) fn in_keyed_extend(self: &mut Self, m: ModuleId, fnode: NodeId) bool {
         let ext = (self.owner_of(m, fnode) >> 32) as NodeId;
-        return ext != NODE_NONE && ext_keyed(unsafe &*self.p().module_ast_const(m), ext);
+        return ext != NODE_NONE && ext_keyed(self.p().module_ast_const(m), ext);
     }
 
     // Scan every extend in the package conforming to `iface`: when `tgt.node != NODE_NONE`, keyed
@@ -3070,19 +3056,19 @@ extend Mangler {
             let a = self.p().module_ast_const(m as ModuleId);
             for i in x.mod_exts[m]..x.mod_exts[m + 1] {
                 let e = x.exts[i as usize];
-                let ed = unsafe (*a).ext(e).extend_def;
+                let ed = a.ext_extend(e);
                 if ed.interface_type == NODE_NONE {
                     continue;
                 }
-                let tr = unsafe (*a).resolution_def(ed.interface_type);
+                let tr = a.resolution_def(ed.interface_type);
                 if tr.module != iface.module || tr.node != iface.node {
                     continue;
                 }
                 let ok = if tgt.node != NODE_NONE {
-                    let tg = unsafe (*a).resolution_def(ed.target_type);
-                    ext_keyed(unsafe &*a, e) && tg.module == tgt.module && tg.node == tgt.node
+                    let tg = a.resolution_def(ed.target_type);
+                    ext_keyed(a, e) && tg.module == tgt.module && tg.node == tgt.node
                 } else {
-                    ext_blanket(unsafe &*a, unsafe (*a).type_of(ed.target_type), unsafe &*a, m as ModuleId, e) >= 0
+                    ext_blanket(a, a.type_of(ed.target_type), a, m as ModuleId, e) >= 0
                 };
                 if ok {
                     out.push(DefId { module: m as ModuleId, node: e });
@@ -3096,14 +3082,14 @@ extend Mangler {
     /// goes through chooses among (`CEmit::bind_keyed`).
     pub(package) fn keyed_confs(self: &mut Self, rm: ModuleId, rt: TypeId, iface: DefId, out: &mut Vector<DefId>) {
         out.clear();
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         let mut it = TyInstance { module: y.module, decl: NODE_NONE, n: 0 };
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
             it.decl = y.as_data.decl;
         } else if y.kind == TypeKind::TYPE_BUILTIN {
             it.module = self.p().core_module;
-            it.decl = self.p().builtin_decl(unsafe y.as_data.builtin);
-        } else if !unsafe (*self.p().module_ast_const(rm)).targs_of(rt, &mut it) {
+            it.decl = self.p().builtin_decl(y.builtin());
+        } else if !self.p().module_ast_const(rm).targs_of(rt, &mut it) {
             return;
         }
         if it.decl != NODE_NONE {
@@ -3124,22 +3110,22 @@ extend Mangler {
     pub(package) fn keyed_sym(self: &mut Self, m: ModuleId, fnode: NodeId, out: &mut String) bool {
         let ext = (self.owner_of(m, fnode) >> 32) as NodeId;
         let a = self.p().module_ast_const(m);
-        let ed = unsafe (*a).ext(ext).extend_def;
-        let pat = unsafe (*a).type_of(ed.target_type);
-        if ext_blanket(unsafe &*a, pat, unsafe &*a, m, ext) < 0 {
+        let ed = a.ext_extend(ext);
+        let pat = a.type_of(ed.target_type);
+        if ext_blanket(a, pat, a, m, ext) < 0 {
             let outer = self.pat_params;
             self.pat_params = true;
             let ok = self.fn_sym(m, fnode, self.method_target(m, fnode), out);
             self.pat_params = outer;
             return ok;
         }
-        let tr = unsafe (*a).resolution_def(ed.interface_type);
+        let tr = a.resolution_def(ed.interface_type);
         if tr.node == NODE_NONE {
             return false;
         }
         self.modpfx(m, out);
         let ia = self.p().module_ast_const(tr.module);
-        self.ident(tr.module, unsafe (*ia).at_const(unsafe (*ia).ext_name(tr.node)).as_data.name.text, out);
+        self.ident(tr.module, ia.at_const(ia.ext_name(tr.node)).as_data.name.text, out);
         let mut ord: u32 = 0;
         let x = self.p().idx();
         for i in x.mod_exts[m as usize]..x.mod_exts[m as usize + 1] {
@@ -3147,14 +3133,14 @@ extend Mangler {
             if e == ext {
                 break;
             }
-            let ee = unsafe (*a).ext(e).extend_def;
-            let ep = unsafe (*a).type_of(ee.target_type);
+            let ee = a.ext_extend(e);
+            let ep = a.type_of(ee.target_type);
             let er = if ee.interface_type != NODE_NONE {
-                unsafe (*a).resolution_def(ee.interface_type)
+                a.resolution_def(ee.interface_type)
             } else {
                 DefId { module: 0, node: NODE_NONE }
             };
-            if er.module == tr.module && er.node == tr.node && ext_blanket(unsafe &*a, ep, unsafe &*a, m, e) >= 0 {
+            if er.module == tr.module && er.node == tr.node && ext_blanket(a, ep, a, m, e) >= 0 {
                 ord += 1;
             }
         }
@@ -3163,7 +3149,7 @@ extend Mangler {
             out.push_str(format("{}", ord).as_str());
         }
         out.push_str("__");
-        self.ident(m, unsafe (*a).at_const(unsafe (*a).ext_name(fnode)).as_data.name.text, out);
+        self.ident(m, a.at_const(a.ext_name(fnode)).as_data.name.text, out);
         return true;
     }
 
@@ -3172,8 +3158,8 @@ extend Mangler {
     pub(package) fn const_sym(self: &mut Self, m: ModuleId, cnode: NodeId, out: &mut String) bool {
         let a = self.p().module_ast_const(m);
         // An extern block constant's `@import` names the C macro its check reads, not its symbol.
-        let own = unsafe (*a).at_const(cnode).kind == NodeKind::NODE_CONST && unsafe (*a).at_const(cnode).as_data.const_def.c_macro;
-        let ext = unsafe (*a).at_const(cnode).kind == NodeKind::NODE_CONST && unsafe (*a).at_const(cnode).as_data.const_def.is_extern;
+        let own = a.at_const(cnode).kind == NodeKind::NODE_CONST && a.at_const(cnode).as_const_def().c_macro;
+        let ext = a.at_const(cnode).kind == NodeKind::NODE_CONST && a.at_const(cnode).as_const_def().is_extern;
         let st = out.len();
         if !own && self.sym_override(m, cnode, out) {
             if ext {
@@ -3183,18 +3169,14 @@ extend Mangler {
         }
         if ext {
             // An extern-block static binds the C symbol the header declares.
-            self.c_ident(
-                m,
-                unsafe (*a).at_const(unsafe (*a).at_const(cnode).as_data.const_def.name).as_data.name.text,
-                out,
-            );
+            self.c_ident(m, a.at_const(a.at_const(cnode).as_data.const_def.name).as_data.name.text, out);
             x_alias(self.p(), DefId { module: m, node: cnode }, out, st);
             return true;
         }
         let tgt = self.method_target(m, cnode);
         if tgt.node == NODE_NONE {
-            self.qualified(m, unsafe (*a).at_const(cnode).as_data.const_def.name, out);
-            let cd = unsafe (*a).at_const(cnode).as_data.const_def;
+            self.qualified(m, a.at_const(cnode).as_data.const_def.name, out);
+            let cd = a.at_const(cnode).as_const_def();
             if cd.is_local || cd.c_macro {
                 // Another body may declare a constant of the same name; an extern block's constant
                 // has the header's name, which C defines.
@@ -3214,16 +3196,16 @@ extend Mangler {
         } else if !self.spec_inst_name(m, cnode, tgt, out) {
             // A specialized extend (`extend P<u8>`) names its instance, as its methods do: disjoint
             // extends may each define the constant.
-            let dn = unsafe (*self.p().module_ast_const(tgt.module)).at_const(tgt.node);
+            let dn = self.p().module_ast_const(tgt.module).at_const(tgt.node);
             let nm = if dn.kind == NodeKind::NODE_TYPE_ALIAS {
                 dn.as_data.type_alias.name
             } else {
-                unsafe (*self.p().module_ast_const(tgt.module)).ext_name(tgt.node)
+                self.p().module_ast_const(tgt.module).ext_name(tgt.node)
             };
-            self.ident(tgt.module, unsafe (*self.p().module_ast_const(tgt.module)).at_const(nm).as_data.name.text, out);
+            self.ident(tgt.module, self.p().module_ast_const(tgt.module).at_const(nm).as_data.name.text, out);
         }
         out.push_str("__");
-        self.ident(m, unsafe (*a).at_const(unsafe (*a).at_const(cnode).as_data.const_def.name).as_data.name.text, out);
+        self.ident(m, a.at_const(a.at_const(cnode).as_data.const_def.name).as_data.name.text, out);
         return true;
     }
 
@@ -3238,7 +3220,7 @@ extend Mangler {
         }
         let mut it = TyInstance {};
         // A generic extend's method emits per receiver instance; a concrete extend's has its own symbol.
-        if self.in_generic_extend(md.module, md.node) && unsafe (*self.p().module_ast_const(rm)).targs_of(rt, &mut it) {
+        if self.in_generic_extend(md.module, md.node) && self.p().module_ast_const(rm).targs_of(rt, &mut it) {
             if !self.inst_name(rm, &it, out) {
                 return false;
             }
@@ -3256,7 +3238,7 @@ extend Mangler {
     pub(package) fn inst_method(self: &mut Self, md: DefId, out: &mut String) bool {
         out.push_str("__");
         let a = self.p().module_ast_const(md.module);
-        self.ident(md.module, unsafe (*a).at_const(unsafe (*a).ext_name(md.node)).as_data.name.text, out);
+        self.ident(md.module, a.at_const(a.ext_name(md.node)).as_data.name.text, out);
         let outer = self.pat_params;
         self.pat_params = true;
         let ok = self.iface_suffix(md.module, md.node, out);
@@ -3277,15 +3259,15 @@ extend Mangler {
     ) bool {
         let ea = self.p().module_ast_const(em);
         let esrc = self.p().modules.at(em as usize).source.as_str();
-        let ms = unsafe (*ea).ext(ext).extend_def.items;
+        let ms = ea.ext(ext).extend_def.items;
         let mut md = DefId { module: 0, node: NODE_NONE };
         for j in 0..ms.len {
-            let mid = unsafe (*ea).list(ms)[j as usize];
-            let mn = unsafe (*ea).at_const(mid);
+            let mid = ea.list(ms)[j as usize];
+            let mn = ea.at_const(mid);
             if mn.kind != NodeKind::NODE_FUNCTION {
                 continue;
             }
-            let s2 = unsafe (*ea).at_const(unsafe (*ea).ext_name(mid)).as_data.name.text;
+            let s2 = ea.at_const(ea.ext_name(mid)).as_data.name.text;
             if esrc.slice(s2.start as usize, s2.end as usize) == mname {
                 md = DefId { module: em, node: mid };
                 break;
@@ -3297,10 +3279,7 @@ extend Mangler {
         self.last_method_def = md;
         let mut it = TyInstance {};
         // A generic extend's method emits per receiver instance; a concrete extend's has its own symbol.
-        if unsafe (*ea).ext(ext).extend_def.generics.len != 0 && unsafe (*self.p().module_ast_const(rm)).targs_of(
-            rt,
-            &mut it,
-        ) {
+        if ea.ext(ext).extend_def.generics.len != 0 && self.p().module_ast_const(rm).targs_of(rt, &mut it) {
             if !self.inst_name(rm, &it, out) {
                 return false;
             }
@@ -3320,13 +3299,13 @@ extend Mangler {
         }
         let none = DefId { module: 0, node: NODE_NONE };
         let a = self.p().module_ast_const(rm);
-        let y = *unsafe (*a).type_at(rt);
+        let y = *a.type_at(rt);
         let mut dm = y.module;
         let mut dd = NODE_NONE;
         let mut it = TyInstance { module: 0, decl: NODE_NONE, n: 0 };
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
             dd = y.as_data.decl;
-        } else if unsafe (*a).targs_of(rt, &mut it) {
+        } else if a.targs_of(rt, &mut it) {
             dm = it.module;
             dd = it.decl;
         }
@@ -3334,7 +3313,7 @@ extend Mangler {
             return none;
         }
         let mut miss_key = if dd == NODE_NONE {
-            1u64 << 63 | (unsafe y.as_data.builtin) as u64
+            1u64 << 63 | y.builtin() as u64
         } else {
             dm as u64 << 32 | dd as u64
         };
@@ -3348,7 +3327,7 @@ extend Mangler {
         if dd == NODE_NONE {
             // Builtin receivers: their extends usually live in the prelude, but any module
             // may extend a builtin (std::parallel's AtomicOps conformances do).
-            let bt = DefId { module: self.p().core_module, node: self.p().builtin_decl(unsafe y.as_data.builtin) };
+            let bt = DefId { module: self.p().core_module, node: self.p().builtin_decl(y.builtin()) };
             let et = unsafe &*self.ext_tabs();
             let mut r = Mangler::ext_first(et, bt);
             while r != EXT_END {
@@ -3453,14 +3432,14 @@ extend Mangler {
     fn ext_method(self: &Self, em: ModuleId, ext: NodeId, mname: str) NodeId {
         let da = self.p().module_ast_const(em);
         let src = self.p().modules.at(em as usize).source.as_str();
-        let ms = unsafe (*da).ext(ext).extend_def.items;
+        let ms = da.ext(ext).extend_def.items;
         for j in 0..ms.len {
-            let mid = unsafe (*da).list(ms)[j as usize];
-            let mn = unsafe (*da).at_const(mid);
+            let mid = da.list(ms)[j as usize];
+            let mn = da.at_const(mid);
             if mn.kind != NodeKind::NODE_FUNCTION {
                 continue;
             }
-            let sp = unsafe (*da).at_const(unsafe (*da).ext_name(mid)).as_data.name.text;
+            let sp = da.at_const(da.ext_name(mid)).as_data.name.text;
             if src.slice(sp.start as usize, sp.end as usize) == mname {
                 return mid;
             }
@@ -3471,15 +3450,15 @@ extend Mangler {
     /// The extend conforming resolved aggregate `(rm, rt)` to interface `iface` that applies to it,
     /// with its module in `em`; NODE_NONE when none does.
     pub(package) fn conform_ext(self: &mut Self, rm: ModuleId, rt: TypeId, iface: DefId, em: &mut ModuleId) NodeId {
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         let mut it = TyInstance { module: y.module, decl: NODE_NONE, n: 0 };
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
             it.decl = y.as_data.decl;
         } else if y.kind == TypeKind::TYPE_BUILTIN {
             // A builtin's conformances target its core declaration.
             it.module = self.p().core_module;
-            it.decl = self.p().builtin_decl(unsafe y.as_data.builtin);
-        } else if !unsafe (*self.p().module_ast_const(rm)).targs_of(rt, &mut it) {
+            it.decl = self.p().builtin_decl(y.builtin());
+        } else if !self.p().module_ast_const(rm).targs_of(rt, &mut it) {
             return NODE_NONE;
         }
         let key = skey_mix(
@@ -3505,17 +3484,17 @@ extend Mangler {
             let xm = (row >> 32) as ModuleId;
             let iid = row as NodeId;
             let da = self.p().module_ast_const(xm);
-            let ed = unsafe (*da).ext(iid).extend_def;
+            let ed = da.ext_extend(iid);
             if ed.interface_type == NODE_NONE {
                 continue;
             }
-            let ir = unsafe (*da).resolution_def(ed.interface_type);
+            let ir = da.resolution_def(ed.interface_type);
             if ir.module != iface.module || ir.node != iface.node {
                 continue;
             }
             any_iface = true;
-            let pat = unsafe (*da).type_of(ed.target_type);
-            let identity = ext_is_identity(unsafe &*da, pat, unsafe &*da, xm, iid);
+            let pat = da.type_of(ed.target_type);
+            let identity = ext_is_identity(da, pat, da, xm, iid);
             if !identity && (it.n == 0 || !self.ext_applies_inst(xm, iid, rm, &it)) {
                 continue;
             }
@@ -3523,7 +3502,7 @@ extend Mangler {
             // (`V<T: Int, N>` is not `V<bool, 2>`'s); only a bound-free one answers every instance.
             let mut bounded = false;
             for g in 0..ed.generics.len {
-                bounded = bounded || unsafe (*da).ext(unsafe (*da).list(ed.generics)[g as usize]).generic_param.bounds.len != 0;
+                bounded = bounded || da.ext(da.list(ed.generics)[g as usize]).generic_param.bounds.len != 0;
             }
             if bounded {
                 let mut lp: [DefId; 8] = [[0] = DefId { module: 0, node: NODE_NONE }];
@@ -3556,31 +3535,31 @@ extend Mangler {
     /// through the substitution stack): every argument its target constrains matches (`xarg_of`).
     pub(package) fn ext_applies_inst(self: &mut Self, em: ModuleId, ext: NodeId, rm: ModuleId, it: &TyInstance) bool {
         let ea = self.p().module_ast_const(em);
-        let pat = unsafe (*ea).type_of(unsafe (*ea).ext(ext).extend_def.target_type);
-        if ext_is_identity(unsafe &*ea, pat, unsafe &*ea, em, ext) {
+        let pat = ea.type_of(ea.ext(ext).extend_def.target_type);
+        if ext_is_identity(ea, pat, ea, em, ext) {
             return true;
         }
         let mut pi = TyInstance {};
-        let _ = unsafe (*ea).targs_of(pat, &mut pi);
-        let gens = unsafe (*ea).ext(ext).extend_def.generics;
-        let np = ext_arity(unsafe &*ea, ext, pi.n);
+        let _ = ea.targs_of(pat, &mut pi);
+        let gens = ea.ext(ext).extend_def.generics;
+        let np = ext_arity(ea, ext, pi.n);
         if np > it.n {
             return false;
         }
         for j in 0..np {
-            let pj = unsafe pi.args[j as usize];
-            let x = xarg_of(unsafe &*ea, pj, unsafe &*ea, em, gens);
+            let pj = pi.args[j as usize];
+            let x = xarg_of(ea, pj, ea, em, gens);
             if x.kind == XA_FIXED {
                 let mut g = TYPE_NONE;
-                if !self.ground(rm, unsafe it.args[j as usize], rm, &mut g) || g != pj {
+                if !self.ground(rm, it.args[j as usize], rm, &mut g) || g != pj {
                     return false;
                 }
             } else if x.kind == XA_FORM {
                 let mut v: i64 = 0;
                 let mut vbt = BuiltinType::BT_COUNT;
                 let mut q = i128::zero();
-                let bt = self.p().const_param_bt(em, unsafe (*ea).list(gens)[x.par as usize]);
-                if !self.fold_cval_at(rm, unsafe it.args[j as usize], &mut v, &mut vbt, self.subs.len()) || !xarg_solve(
+                let bt = self.p().const_param_bt(em, ea.list(gens)[x.par as usize]);
+                if !self.fold_cval_at(rm, it.args[j as usize], &mut v, &mut vbt, self.subs.len()) || !xarg_solve(
                     &x,
                     cval_exact(v, vbt),
                     bt,
@@ -3625,11 +3604,11 @@ extend Mangler {
     /// not cover.
     pub(package) fn free_target(self: &mut Self, rm: ModuleId, rt: TypeId, user: bool, out: &mut String) bool {
         let a = self.p().module_ast_const(rm);
-        let y = *unsafe (*a).type_at(rt);
+        let y = *a.type_at(rt);
         if y.kind == TypeKind::TYPE_FUNCTION {
             // A closure dropped without ever being called: no user `free` can extend a closure, so
             // its destructor is always the derived env glue (which frees the owning captures).
-            let cf = unsafe (*self.p().module_ast_const(y.module)).closure_fact(y.as_data.decl);
+            let cf = self.p().module_ast_const(y.module).closure_fact(y.as_data.decl);
             if cf == null || !unsafe (&*cf).is_closure {
                 return false;
             }
@@ -3645,7 +3624,7 @@ extend Mangler {
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
             dd = y.as_data.decl;
         } else if y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *unsafe (*a).instance(y.as_data.inst);
+            let it = *a.instance(y.as_data.inst);
             dm = it.module;
             dd = it.decl;
         }
@@ -3660,7 +3639,7 @@ extend Mangler {
         };
         if mid != NODE_NONE {
             if y.kind == TypeKind::TYPE_INSTANCE {
-                let it2 = *unsafe (*a).instance(y.as_data.inst);
+                let it2 = *a.instance(y.as_data.inst);
                 if !self.inst_name(rm, &it2, out) {
                     return false;
                 }
@@ -3685,14 +3664,14 @@ extend Mangler {
     pub(package) fn enum_tag(self: &mut Self, m: ModuleId, decl: NodeId, variant: NodeId, out: &mut String) {
         let a = self.p().module_ast_const(m);
         let src = self.p().modules.at(m as usize).source.as_str();
-        let vs = unsafe (*a).at_const(unsafe (*a).at_const(variant).as_data.variant.name).as_data.name.text;
-        if unsafe (*a).ext(decl).aggregate.is_extern {
+        let vs = a.at_const(a.at_const(variant).as_data.variant.name).as_data.name.text;
+        if a.ext_agg(decl).is_extern {
             let st = out.len();
             out.push_str(src.slice(vs.start as usize, vs.end as usize));
             x_alias(self.p(), DefId { module: m, node: decl }, out, st);
             return;
         }
-        if self.tn_on && unsafe (*a).ext(decl).aggregate.generics.len == 0 {
+        if self.tn_on && a.ext(decl).aggregate.generics.len == 0 {
             // The constant is an enumerator of the enum's definition.
             let h = self.decl_key(m, decl);
             if h != 0 {
@@ -3701,7 +3680,7 @@ extend Mangler {
         }
         let start = out.len();
         self.modpfx(m, out);
-        let es = unsafe (*a).at_const(unsafe (*a).ext_name(decl)).as_data.name.text;
+        let es = a.at_const(a.ext_name(decl)).as_data.name.text;
         let en = src.slice(es.start as usize, es.end as usize);
         out.push_str(en);
         if self.shadows(m) && escaped_stem(en, |w: str| self.shadowed(w)) {
@@ -3719,23 +3698,23 @@ extend Mangler {
     /// The niche (`lay::niche_kind`, `lay::niche_of`) of payload enum `(m, decl)` under the substitution
     /// stack, with its `some` and `none` variants; NO_NICHE when the enum keeps its tag.
     pub(package) fn niche(self: &Self, m: ModuleId, decl: NodeId, some: &mut NodeId, none: &mut NodeId) lay::Niche {
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         if !a.niche_shape(decl, some, none) {
             return lay::NO_NICHE;
         }
-        let pty = a.member_ty(unsafe a.list(a.at_const(*some).as_data.variant.payload)[0]);
+        let pty = a.member_ty(a.list(a.at_const(*some).as_data.variant.payload)[0]);
         let mut rm = m;
         let mut rt = TYPE_NONE;
         if pty == TYPE_NONE || !self.resolve(m, pty, &mut rm, &mut rt) {
             return lay::NO_NICHE;
         }
-        let ra = unsafe &*self.p().module_ast_const(rm);
+        let ra = self.p().module_ast_const(rm);
         let k = lay::niche_kind_of(self.p(), ra, self.nd, rt);
         if k == lay::NK_BOX {
             let it = *ra.instance(ra.type_at(rt).as_data.inst);
             let mut vm = rm;
             let mut vt = TYPE_NONE;
-            if !self.resolve(rm, it.args[0], &mut vm, &mut vt) || unsafe (*self.p().module_ast_const(vm)).type_at(vt).kind == TypeKind::TYPE_DYN {
+            if !self.resolve(rm, it.args[0], &mut vm, &mut vt) || self.p().module_ast_const(vm).type_at(vt).kind == TypeKind::TYPE_DYN {
                 return lay::NO_NICHE;
             }
         }
@@ -3753,19 +3732,19 @@ extend Mangler {
         some: &mut NodeId,
         none: &mut NodeId,
     ) lay::Niche {
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         let mut it = TyInstance { n: 0 };
         if y.kind == TypeKind::TYPE_ENUM {
             *dm = y.module;
             *dn = y.as_data.decl;
         } else if y.kind == TypeKind::TYPE_INSTANCE {
-            it = *unsafe (*self.p().module_ast_const(rm)).instance(y.as_data.inst);
+            it = *self.p().module_ast_const(rm).instance(y.as_data.inst);
             *dm = it.module;
             *dn = it.decl;
         } else {
             return lay::NO_NICHE;
         }
-        let a = unsafe &*self.p().module_ast_const(*dm);
+        let a = self.p().module_ast_const(*dm);
         if !a.niche_shape(*dn, some, none) {
             return lay::NO_NICHE;
         }
@@ -3776,13 +3755,13 @@ extend Mangler {
             *dn,
             &it,
             rm,
-            a.member_ty(unsafe a.list(a.at_const(*some).as_data.variant.payload)[0]),
+            a.member_ty(a.list(a.at_const(*some).as_data.variant.payload)[0]),
             &mut pm,
             &mut pt,
         ) {
             return lay::NO_NICHE;
         }
-        let pa = unsafe &*self.p().module_ast_const(pm);
+        let pa = self.p().module_ast_const(pm);
         let k = lay::niche_kind_of(self.p(), pa, self.nd, pt);
         if k == lay::NK_BOX {
             let bi = *pa.instance(pa.type_at(pt).as_data.inst);
@@ -3794,7 +3773,7 @@ extend Mangler {
             } else {
                 self.resolve(pm, bi.args[0], &mut vm, &mut vt)
             };
-            if !ok || unsafe (*self.p().module_ast_const(vm)).type_at(vt).kind == TypeKind::TYPE_DYN {
+            if !ok || self.p().module_ast_const(vm).type_at(vt).kind == TypeKind::TYPE_DYN {
                 return lay::NO_NICHE;
             }
         }
@@ -3816,7 +3795,7 @@ extend Mangler {
         if t == TYPE_NONE {
             return false;
         }
-        let a = unsafe &*self.p().module_ast_const(dm);
+        let a = self.p().module_ast_const(dm);
         let y = *a.type_at(t);
         if y.kind == TypeKind::TYPE_GENERIC && y.module == dm {
             let gens = a.ext(dn).aggregate.generics;
@@ -3824,8 +3803,8 @@ extend Mangler {
                 if i as u8 >= it.n {
                     break;
                 }
-                if unsafe a.list(gens)[i as usize] == y.as_data.decl {
-                    return self.resolve(am, unsafe it.args[i as usize], rm, rt);
+                if a.list(gens)[i as usize] == y.as_data.decl {
+                    return self.resolve(am, it.args[i as usize], rm, rt);
                 }
             }
         }
@@ -3848,10 +3827,10 @@ extend Mangler {
         if self.secret.node == NODE_NONE {
             return false;
         }
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         let ps = a.ext(node).function.params;
         for i in 0..ps.len {
-            let t = a.type_of(a.at_const(unsafe a.list(ps)[i as usize]).as_data.parameter.ty);
+            let t = a.type_of(a.at_const(a.list(ps)[i as usize]).as_data.parameter.ty);
             if t != TYPE_NONE && self.holds_secret(m, t) {
                 return true;
             }
@@ -3888,14 +3867,14 @@ extend Mangler {
 
     /// Whether a parameter or result of function `node` of module `m` reaches a `dyn` value (`reaches_dyn`).
     pub(package) fn sig_reaches_dyn(self: &mut Self, m: ModuleId, node: NodeId) bool {
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         let mut ps = NodeList { start: 0, len: 0 };
         let mut rs = NodeList { start: 0, len: 0 };
         let _ = a.sig_lists(node, &mut ps, &mut rs);
         for k in 0..2u32 {
             let l = ast::pick(k == 0, ps, rs);
             for i in 0..l.len {
-                let id = unsafe a.list(l)[i as usize];
+                let id = a.list(l)[i as usize];
                 let n = a.at_const(id);
                 let t = if n.kind == NodeKind::NODE_PARAMETER {
                     a.type_of(n.as_data.parameter.ty)
@@ -3926,7 +3905,7 @@ extend Mangler {
         if t == TYPE_NONE || !self.resolve(m, t, &mut rm, &mut rt) {
             return false;
         }
-        let ra = unsafe &*self.p().module_ast_const(rm);
+        let ra = self.p().module_ast_const(rm);
         let y = *ra.type_at(rt);
         if mode == 0 && (y.kind == TypeKind::TYPE_DYN || y.kind == TypeKind::TYPE_GENERIC) {
             return true;
@@ -3942,7 +3921,7 @@ extend Mangler {
         if mode == 0 && y.kind == TypeKind::TYPE_FUNCTION {
             let sm = pick(y.fn_sig(), rm, y.module);
             let fa = self.p().module_ast_const(sm);
-            let cf = unsafe (*fa).closure_fact(y.as_data.decl);
+            let cf = fa.closure_fact(y.as_data.decl);
             let cn = self.push_closure_subs(rm, &y);
             let mut hit = false;
             for k in 0..2u32 {
@@ -3958,7 +3937,7 @@ extend Mangler {
             }
             if !hit && !y.fn_sig() && cf != null {
                 for i in 0..unsafe (*cf).ncaps {
-                    if self.reaches_kind(sm, unsafe (*fa).caps_of(cf)[i as usize].ty, seen, depth + 1, mode) {
+                    if self.reaches_kind(sm, unsafe fa.caps_of(cf)[i as usize].ty, seen, depth + 1, mode) {
                         hit = true;
                         break;
                     }
@@ -3995,7 +3974,7 @@ extend Mangler {
             }
             unsafe (*seen).insert(key);
         }
-        let da = unsafe &*self.p().module_ast_const(dm);
+        let da = self.p().module_ast_const(dm);
         let n = da.at_const(dn);
         if n.kind != NodeKind::NODE_STRUCT && n.kind != NodeKind::NODE_ENUM || mode == 2 && n.kind == NodeKind::NODE_STRUCT && unsafe da.ext(
             dn,
@@ -4006,11 +3985,11 @@ extend Mangler {
         if it.n != 0 {
             nb = self.push_generics(dm, da.ext(dn).aggregate.generics, rm, &it);
         }
-        let is_tuple = unsafe da.ext(dn).aggregate.is_tuple;
+        let is_tuple = da.ext_agg(dn).is_tuple;
         let ms = da.ext(dn).aggregate.members;
         let mut hit = false;
         for i in 0..ms.len {
-            let mid = unsafe da.list(ms)[i as usize];
+            let mid = da.list(ms)[i as usize];
             let mk = da.at_const(mid).kind;
             if n.kind == NodeKind::NODE_STRUCT && (mk == NodeKind::NODE_FIELD || is_tuple) {
                 if self.reaches_kind(dm, da.member_ty(mid), seen, depth + 1, mode) {
@@ -4020,7 +3999,7 @@ extend Mangler {
             } else if n.kind == NodeKind::NODE_ENUM && mk == NodeKind::NODE_VARIANT {
                 let pl = da.at_const(mid).as_data.variant.payload;
                 for j in 0..pl.len {
-                    if self.reaches_kind(dm, da.member_ty(unsafe da.list(pl)[j as usize]), seen, depth + 1, mode) {
+                    if self.reaches_kind(dm, da.member_ty(da.list(pl)[j as usize]), seen, depth + 1, mode) {
                         hit = true;
                         break;
                     }
@@ -4054,8 +4033,8 @@ extend Mangler {
     /// NK_VIEW; a `bool`'s byte (NK_BOOL) is the union's `__sc_niche`, which holds 2 as well.
     pub(package) fn niche_path(self: &mut Self, m: ModuleId, some: NodeId, k: lay::Niche, sep: str, out: &mut String) {
         let kind = k.kind;
-        let a = unsafe &*self.p().module_ast_const(m);
-        let vd = unsafe a.at_const(some).as_data.variant;
+        let a = self.p().module_ast_const(m);
+        let vd = a.at_const(some).as_variant();
         out.push_str(sep);
         out.push_str("payload.");
         if kind == lay::NK_BOOL {
@@ -4063,7 +4042,7 @@ extend Mangler {
             return;
         }
         self.ident(m, a.at_const(vd.name).as_data.name.text, out);
-        let pid = unsafe a.list(vd.payload)[0];
+        let pid = a.list(vd.payload)[0];
         if vd.struct_payload && a.at_const(pid).kind == NodeKind::NODE_FIELD {
             out.push_str(".");
             self.ident(m, a.at_const(a.at_const(pid).as_data.field.name).as_data.name.text, out);
@@ -4083,11 +4062,11 @@ extend Mangler {
         }
         if kind == lay::NK_VIEW {
             // `str`, `Slice` and `SliceMut` name their length `len`, their second field.
-            let sa = unsafe &*self.p().module_ast_const(self.nd.strd.mid);
+            let sa = self.p().module_ast_const(self.nd.strd.mid);
             let ms = sa.ext(self.nd.strd.node).aggregate.members;
             let mut n: u32 = 0;
             for i in 0..ms.len {
-                let fid = unsafe sa.list(ms)[i as usize];
+                let fid = sa.list(ms)[i as usize];
                 if sa.at_const(fid).kind == NodeKind::NODE_FIELD {
                     n += 1;
                     if n == 2 {
@@ -4102,10 +4081,10 @@ extend Mangler {
         if kind != lay::NK_BOX {
             return;
         }
-        let ba = unsafe &*self.p().module_ast_const(self.ph_box.mid);
+        let ba = self.p().module_ast_const(self.ph_box.mid);
         let ms = ba.ext(self.ph_box.node).aggregate.members;
         for i in 0..ms.len {
-            let fid = unsafe ba.list(ms)[i as usize];
+            let fid = ba.list(ms)[i as usize];
             if ba.at_const(fid).kind == NodeKind::NODE_FIELD {
                 out.push_str(".");
                 self.field_ident(self.ph_box.mid, fid, out);
@@ -4193,7 +4172,7 @@ extend Mangler {
         if self.c128_decl(ast::pick(res, rm, pm), ast::pick(res, rt, t), decl, out) {
             return true;
         }
-        if res && unsafe (*self.p().module_ast_const(rm)).type_at(rt).kind == TypeKind::TYPE_ARRAY {
+        if res && self.p().module_ast_const(rm).type_at(rt).kind == TypeKind::TYPE_ARRAY {
             self.arr_const = true;
         }
         let ok = self.ctype(pm, t, decl, out);
@@ -4225,15 +4204,15 @@ extend Mangler {
 
     fn ctype_i(self: &mut Self, pm: ModuleId, t: TypeId, decl: str, out: &mut String) bool {
         let a = self.p().module_ast_const(pm);
-        let y = *unsafe (*a).type_at(t);
+        let y = *a.type_at(t);
         if y.kind == TypeKind::TYPE_BUILTIN {
-            self.join_decl(bt_c_decl(unsafe y.as_data.builtin), decl, out);
+            self.join_decl(bt_c_decl(y.builtin()), decl, out);
             return true;
         }
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
             // Base spellings go straight into `out`, then the declarator follows (join_decl with an
             // empty base): no temporary per spelling on this path.
-            if unsafe (*self.p().module_ast_const(y.module)).ext(y.as_data.decl).aggregate.is_extern {
+            if self.p().module_ast_const(y.module).ext_agg(y.as_data.decl).is_extern {
                 // A header struct, union or enum is its C tag (`struct stat`, `enum color`);
                 // `@import("pthread_attr_t")` pins a typedef name.
                 let st = out.len();
@@ -4243,7 +4222,7 @@ extend Mangler {
                     } else {
                         out.push_str(
                             if_s(
-                                unsafe (*self.p().module_ast_const(y.module)).ext(y.as_data.decl).aggregate.is_union,
+                                self.p().module_ast_const(y.module).ext_agg(y.as_data.decl).is_union,
                                 "union ",
                                 "struct ",
                             ),
@@ -4251,8 +4230,8 @@ extend Mangler {
                     }
                     self.c_ident(
                         y.module,
-                        unsafe (*self.p().module_ast_const(y.module)).at_const(
-                            unsafe (*self.p().module_ast_const(y.module)).ext_name(y.as_data.decl),
+                        self.p().module_ast_const(y.module).at_const(
+                            self.p().module_ast_const(y.module).ext_name(y.as_data.decl),
                         ).as_data.name.text,
                         out,
                     );
@@ -4260,7 +4239,7 @@ extend Mangler {
                 x_alias(self.p(), DefId { module: y.module, node: y.as_data.decl }, out, st);
             } else {
                 let st = out.len();
-                self.qualified(y.module, unsafe (*self.p().module_ast_const(y.module)).ext_name(y.as_data.decl), out);
+                self.qualified(y.module, self.p().module_ast_const(y.module).ext_name(y.as_data.decl), out);
                 if self.tn_on && !self.no_edges && !self.tn_recent(pm, t, self.ptr_depth == 0, 0) {
                     self.need_name(fnv(out.as_str().slice(st, out.len())), self.ptr_depth == 0);
                 }
@@ -4337,7 +4316,7 @@ extend Mangler {
             return true;
         }
         if y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *unsafe (*a).instance(y.as_data.inst);
+            let it = *a.instance(y.as_data.inst);
             let st = out.len();
             if !self.inst_name(pm, &it, out) {
                 out.truncate(st);
@@ -4359,10 +4338,10 @@ extend Mangler {
             // that only declare the TAG need `struct x` written out), else the source name.
             let st = out.len();
             if !self.sym_override(y.module, y.as_data.decl, out) {
-                let dn = unsafe (*self.p().module_ast_const(y.module)).at_const(y.as_data.decl);
+                let dn = self.p().module_ast_const(y.module).at_const(y.as_data.decl);
                 self.c_ident(
                     y.module,
-                    unsafe (*self.p().module_ast_const(y.module)).at_const(dn.as_data.type_alias.name).as_data.name.text,
+                    self.p().module_ast_const(y.module).at_const(dn.as_data.type_alias.name).as_data.name.text,
                     out,
                 );
             }
@@ -4371,7 +4350,7 @@ extend Mangler {
             return true;
         }
         if y.kind == TypeKind::TYPE_FUNCTION {
-            let cf = unsafe (*self.p().module_ast_const(y.module)).closure_fact(y.as_data.decl);
+            let cf = self.p().module_ast_const(y.module).closure_fact(y.as_data.decl);
             if cf != null && unsafe (&*cf).ncaps != 0 {
                 let st = out.len();
                 if !self.closure_sym_ty(pm, &y, out) {
@@ -4411,7 +4390,7 @@ extend Mangler {
             // Unbound param: fall through to the void spelling.
             elt = y.as_data.elem;
         }
-        let el = *unsafe (*self.p().module_ast_const(elm)).type_at(elt);
+        let el = *self.p().module_ast_const(elm).type_at(elt);
         let mut cp = y.qualifier == TypeQualifier::TYPE_QUAL_CONST as u8;
         if y.kind == TypeKind::TYPE_REFERENCE {
             cp = y.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8;
@@ -4453,7 +4432,7 @@ extend Mangler {
         let mut el_ptr = el.kind == TypeKind::TYPE_POINTER || el.kind == TypeKind::TYPE_REFERENCE;
         if el.kind == TypeKind::TYPE_FUNCTION {
             // A function value spells as a function pointer unless it is a closure environment.
-            let cf = unsafe (*self.p().module_ast_const(el.module)).closure_fact(el.as_data.decl);
+            let cf = self.p().module_ast_const(el.module).closure_fact(el.as_data.decl);
             el_ptr = cf == null || unsafe (&*cf).ncaps == 0;
         }
         if cp && el_ptr {
@@ -4490,7 +4469,7 @@ extend Mangler {
         if !self.resolve_env(pm, t, &mut rm, &mut rt, &mut env) {
             return false;
         }
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         if y.kind != TypeKind::TYPE_ARRAY || self.arr_len(rm, &y) <= 0 {
             return false;
         }
@@ -4799,7 +4778,7 @@ extend Mangler {
         if t == TYPE_NONE || !self.resolve(pm, t, &mut rm, &mut rt) {
             return false;
         }
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         return y.kind == TypeKind::TYPE_ARRAY && self.arr_len(rm, &y) > 0;
     }
 
@@ -4813,13 +4792,13 @@ extend Mangler {
             if !self.resolve(rm, rt, &mut rm, &mut rt) {
                 return false;
             }
-            let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+            let y = *self.p().module_ast_const(rm).type_at(rt);
             if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER {
                 rt = y.as_data.elem;
                 continue;
             }
             if y.kind == TypeKind::TYPE_DYN {
-                let it = *unsafe (*self.p().module_ast_const(rm)).instance(y.as_data.inst);
+                let it = *self.p().module_ast_const(rm).instance(y.as_data.inst);
                 if it.decl != NODE_NONE {
                     return false;
                 }
@@ -4831,7 +4810,7 @@ extend Mangler {
             }
             let sm = pick(y.fn_sig(), rm, y.module);
             let fa = self.p().module_ast_const(sm);
-            let cf = unsafe (*fa).closure_fact(y.as_data.decl);
+            let cf = fa.closure_fact(y.as_data.decl);
             let cn = self.push_closure_subs(rm, &y);
             let nr = sig_len(fa, &y, cf, true);
             if nr == 0 || nr == 1 && !self.arr_result(sm, sig_ty(fa, &y, cf, true, 0)) {
@@ -4883,7 +4862,7 @@ extend Mangler {
             return false;
         }
         let a = self.p().module_ast_const(rm);
-        let y = *unsafe (*a).type_at(rt);
+        let y = *a.type_at(rt);
         if y.kind == TypeKind::TYPE_INSTANCE {
             return true;
         }
@@ -4900,10 +4879,10 @@ extend Mangler {
             return false;
         }
         let da = self.p().module_ast_const(y.module);
-        if unsafe (*da).ext(y.as_data.decl).aggregate.is_extern {
+        if da.ext_agg(y.as_data.decl).is_extern {
             return false;
         }
-        return y.kind == TypeKind::TYPE_STRUCT || unsafe (*da).enum_has_payload(y.as_data.decl);
+        return y.kind == TypeKind::TYPE_STRUCT || da.enum_has_payload(y.as_data.decl);
     }
 
     // The remaining kinds of `(pm, t)` (`y`): dyn fat values, generic parameters, `void`.
@@ -4967,12 +4946,12 @@ extend Mangler {
     fn inst_name_i(self: &mut Self, pm: ModuleId, it: &TyInstance, out: &mut String) bool {
         if self.p().has_gen_syntax {
             let da = self.p().module_ast_const(it.module);
-            if unsafe (*da).at_const(it.decl).kind == NodeKind::NODE_STRUCT && unsafe (*da).ext(it.decl).aggregate.is_generative {
+            if da.at_const(it.decl).kind == NodeKind::NODE_STRUCT && da.ext_agg(it.decl).is_generative {
                 let mut ga: [TypeId; 8] = [TYPE_NONE; 8];
                 let mut all_ok = true;
                 for k in 0..it.n {
                     let mut g = TYPE_NONE;
-                    if !self.ground_l(pm, unsafe it.args[k as usize], pm, self.subs.len(), &mut g, 0) {
+                    if !self.ground_l(pm, it.args[k as usize], pm, self.subs.len(), &mut g, 0) {
                         all_ok = false;
                         break;
                     }
@@ -4984,7 +4963,7 @@ extend Mangler {
                     let gm = self.p().gen_ty_of(raw);
                     if gm != TYPE_NONE {
                         let gy = *unsafe (*pa).type_at(gm);
-                        let gnm = unsafe (*self.p().module_ast_const(gy.module)).ext_name(gy.as_data.decl);
+                        let gnm = self.p().module_ast_const(gy.module).ext_name(gy.as_data.decl);
                         self.qualified(gy.module, gnm, out);
                         return true;
                     }
@@ -4992,12 +4971,12 @@ extend Mangler {
             }
         }
         let base9 = out.len();
-        let nm = unsafe (*self.p().module_ast_const(it.module)).ext_name(it.decl);
+        let nm = self.p().module_ast_const(it.module).ext_name(it.decl);
         self.qualified(it.module, nm, out);
         let mut ne = it.n;
         while ne > 0 {
             let mut gm = pm;
-            let mut gt = unsafe it.args[(ne - 1) as usize];
+            let mut gt = it.args[(ne - 1) as usize];
             if !self.resolve(pm, gt, &mut gm, &mut gt) {
                 break;
             }
@@ -5033,7 +5012,7 @@ extend Mangler {
                 ev.c = it.decl;
                 ev.d = it.n;
                 for k9 in 0..it.n {
-                    ev.xs.push(unsafe it.args[k9 as usize]);
+                    ev.xs.push(it.args[k9 as usize]);
                 }
                 ev.subs = subs_copy(&self.subs);
                 self.rec.push(ev);
@@ -5065,7 +5044,7 @@ extend Mangler {
         self.agg_seen.insert(ev.h, 1);
         let mut it = TyInstance { module: ev.b as ModuleId, decl: ev.c, n: ev.d as u8 };
         for k in 0..it.n {
-            unsafe it.args[k as usize] = ev.xs[k as usize];
+            it.args[k as usize] = ev.xs[k as usize];
         }
         let sn = subs_copy(&ev.subs);
         self.agg_reqs.push(AggReq { pm: ev.a as ModuleId, it: it, subs: sn });
@@ -5074,9 +5053,9 @@ extend Mangler {
 
 // The parameter (`ret` false) or return (`ret` true) list length of function value type `y`: a closure's
 // from its recorded facts `cf` (its syntax may be released), anything else's from its declaration.
-const fn sig_len(fa: *const Ast, y: &Ty, cf: *const ClosureFact, ret: bool) u32 {
+const fn sig_len(fa: &Ast, y: &Ty, cf: *const ClosureFact, ret: bool) u32 {
     if y.fn_sig() {
-        return unsafe (*fa).sig_len(y, ret);
+        return fa.sig_len(y, ret);
     }
     if cf != null {
         let c = unsafe &*cf;
@@ -5086,17 +5065,17 @@ const fn sig_len(fa: *const Ast, y: &Ty, cf: *const ClosureFact, ret: bool) u32 
 }
 
 // The declared parameter or return list of function or function type `y`.
-const fn sig_list(fa: *const Ast, y: &Ty, ret: bool) NodeList {
+const fn sig_list(fa: &Ast, y: &Ty, ret: bool) NodeList {
     let mut ps = NodeList { start: 0, len: 0 };
     let mut rs = NodeList { start: 0, len: 0 };
-    let _ = unsafe (*fa).sig_lists(y.as_data.decl, &mut ps, &mut rs);
+    let _ = fa.sig_lists(y.as_data.decl, &mut ps, &mut rs);
     return pick(ret, rs, ps);
 }
 
 // Type `i` of that list. An unannotated parameter takes the type recorded on the parameter itself.
-fn sig_ty(fa: *const Ast, y: &Ty, cf: *const ClosureFact, ret: bool, i: u32) TypeId {
+fn sig_ty(fa: &Ast, y: &Ty, cf: *const ClosureFact, ret: bool, i: u32) TypeId {
     if y.fn_sig() {
-        return unsafe (*fa).sig_at(y, ret, i);
+        return fa.sig_at(y, ret, i);
     }
     if cf != null {
         let c = unsafe &*cf;
@@ -5105,14 +5084,14 @@ fn sig_ty(fa: *const Ast, y: &Ty, cf: *const ClosureFact, ret: bool, i: u32) Typ
         } else {
             c.ncaps + i
         };
-        return unsafe (*fa).caps_of(cf)[k as usize].ty;
+        return unsafe fa.caps_of(cf)[k as usize].ty;
     }
-    let id = unsafe (*fa).list(sig_list(fa, y, ret))[i as usize];
-    let n = unsafe (*fa).at_const(id);
+    let id = fa.list(sig_list(fa, y, ret))[i as usize];
+    let n = fa.at_const(id);
     if n.kind == NodeKind::NODE_PARAMETER && (ret || n.as_data.parameter.ty != NODE_NONE) {
-        return unsafe (*fa).type_of(n.as_data.parameter.ty);
+        return fa.type_of(n.as_data.parameter.ty);
     }
-    return unsafe (*fa).type_of(id);
+    return fa.type_of(id);
 }
 
 /// `a` when `c` holds, else `b`.
@@ -5136,7 +5115,7 @@ pub(package) fn niche_none(k: lay::Niche, out: &mut String) {
 /// that name.
 pub(package) fn conf_key(p: &loader::Package, iface: DefId) u64 {
     let a = p.module_ast_const(iface.module);
-    let n = unsafe (*a).at_const(unsafe (*a).ext_name(iface.node)).as_data.name.text;
+    let n = a.at_const(a.ext_name(iface.node)).as_data.name.text;
     return fnv(p.modules.at(iface.module as usize).source.as_str().slice(n.start as usize, n.end as usize)) ^ CONF_SALT;
 }
 

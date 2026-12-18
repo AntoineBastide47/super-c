@@ -602,7 +602,7 @@ pub(package) fn find_lib(o: &Opts, name: str, path: &mut String) u8 {
             format("{}/usr/lib", o.sdk.as_str())
         };
         for k in 0..3usize {
-            let c = format("{}/lib{}{}", dir.as_str(), name, unsafe exts[k]);
+            let c = format("{}/lib{}{}", dir.as_str(), name, exts[k]);
             if lu::is_file(&c) {
                 path.clear();
                 path.push_string(&c);
@@ -2808,7 +2808,7 @@ fn hash_pages(img: &Vector<u8>, end: usize, pg0: usize, c: []mut u8) {
         let a = 4096 * (pg0 + k);
         sha::digest(img.index_range(a..(a + 4096).min(end)), &mut dg);
         for i in 0..32usize {
-            c[32 * k + i] = unsafe dg[i];
+            c[32 * k + i] = dg[i];
         }
     }
 }
@@ -2934,7 +2934,7 @@ fn sign(l: &L, img: &mut Vector<u8>, ident: str, sig_off: u64, uuid_at: usize, j
     let mut dg = [0u8; 32];
     sha::digest(&hashes, &mut dg);
     for i in 0..16usize {
-        img[uuid_at + i] = unsafe dg[i];
+        img[uuid_at + i] = dg[i];
     }
     img[uuid_at + 6] = img[uuid_at + 6] & 0x0F | 0x40;
     img[uuid_at + 8] = img[uuid_at + 8] & 0x3F | 0x80;
@@ -2942,7 +2942,7 @@ fn sign(l: &L, img: &mut Vector<u8>, ident: str, sig_off: u64, uuid_at: usize, j
     for q in pg..(uuid_at + 15) / 4096 + 1 {
         sha::digest(img.index_range(4096 * q..(4096 * q + 4096).min(end)), &mut dg);
         for i in 0..32usize {
-            hashes[32 * q + i] = unsafe dg[i];
+            hashes[32 * q + i] = dg[i];
         }
     }
     s.extend_from_slice(&hashes);

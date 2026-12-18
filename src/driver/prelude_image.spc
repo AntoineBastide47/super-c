@@ -242,9 +242,9 @@ fn save_into(q: &loader::Package, e: &iri::Interp, w: &mut Writer) {
     // The prelude check's evaluations, by site (`Package.ce_reads`) and by function (`Package.ce_breads`),
     // and the constant values they computed (`Package.ce_vals`): a build that loads the image keys its modules on them as the build that checked
     // the prelude does.
-    (unsafe &*q.ce_reads.get()).save(w);
-    (unsafe &*q.ce_vals.get()).save(w);
-    (unsafe &*q.ce_breads.get()).save(w);
+    q.ce_reads.get_ref().save(w);
+    q.ce_vals.get_ref().save(w);
+    q.ce_breads.get_ref().save(w);
     e.pending.save(w);
     e.pending_consts.save(w);
     e.pending_strict.save(w);
@@ -276,9 +276,9 @@ pub(package) fn load(p: &mut loader::Package, e: &mut iri::Interp, img: str) boo
     p.idx_mut().load(&mut r);
     p.lint_warnings.load(&mut r);
     p.carry.load(&mut r);
-    (unsafe &mut *p.ce_reads.get()).load(&mut r);
-    (unsafe &mut *p.ce_vals.get()).load(&mut r);
-    (unsafe &mut *p.ce_breads.get()).load(&mut r);
+    p.ce_reads.get_mut().load(&mut r);
+    p.ce_vals.get_mut().load(&mut r);
+    p.ce_breads.get_mut().load(&mut r);
     e.pending.load(&mut r);
     e.pending_consts.load(&mut r);
     e.pending_strict.load(&mut r);

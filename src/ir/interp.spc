@@ -5,7 +5,6 @@
 // eligibility scan, and the always-panics probe. The arithmetic mirrors the language's pinned
 // semantics: `+ - *` overflow at the type's width, negation of MIN, division by zero, out-of-range
 // shifts, and MIN / -1 trap.
-import string as cstring;
 import atomic;
 import sc_runtime;
 import std::spec::seq as *;
@@ -323,20 +322,20 @@ extend Interp {
             }
             // Only the `nargs` live arguments: a reused object keeps stale ones past them.
             for k in 0..o.nargs as usize {
-                unsafe o.at[k] = rm_ty(p, unsafe o.am[k], unsafe o.at[k]);
+                o.at[k] = rm_ty(p, o.am[k], o.at[k]);
             }
             o.et = rm_ty(p, o.em, o.et);
         }
         for i in 0..self.inst_asserts.len() {
             let r = self.inst_asserts.index_mut(i);
             for k in 0..r.np {
-                unsafe r.ats[k as usize] = rm_ty(p, unsafe r.ams[k as usize], unsafe r.ats[k as usize]);
+                r.ats[k as usize] = rm_ty(p, r.ams[k as usize], r.ats[k as usize]);
             }
         }
         for i in 0..self.statics.len() {
             let so = self.statics.index_mut(i);
             for k in 0..so.nargs as usize {
-                unsafe so.at[k] = rm_ty(p, unsafe so.am[k], unsafe so.at[k]);
+                so.at[k] = rm_ty(p, so.am[k], so.at[k]);
             }
             so.ety = rm_ty(p, so.etm, so.ety);
             so.vt = rm_ty(p, so.vm, so.vt);
@@ -1247,10 +1246,10 @@ pub(package) fn interp_master(pkg: *const loader::Package, steps: u32, mem: u64)
 // The type node of field ordinal `ord` of aggregate `dn` (a tuple member is its own type node);
 // NODE_NONE when out of range.
 fn field_type_node(a: &Ast, dn: NodeId, ord: u32) NodeId {
-    let agg = unsafe a.ext(dn).aggregate;
+    let agg = a.ext_agg(dn);
     let mut oi: u32 = 0;
     for i in 0..agg.members.len {
-        let fid = unsafe a.list(agg.members)[i as usize];
+        let fid = a.list(agg.members)[i as usize];
         if !agg.is_tuple && a.at_const(fid).kind != NodeKind::NODE_FIELD {
             continue;
         }
@@ -1268,7 +1267,7 @@ fn gen_index(a: &Ast, dn: NodeId, nargs: u8, p: NodeId) i32 {
     let gens = a.ext(dn).aggregate.generics;
     let mut gi: u32 = 0;
     while gi < gens.len && gi < nargs as u32 {
-        if unsafe a.list(gens)[gi as usize] == p {
+        if a.list(gens)[gi as usize] == p {
             return gi as i32;
         }
         gi += 1;
@@ -1286,7 +1285,7 @@ fn ext_all_bound(list: &Vector<ISub>, xa: &Ast, xm: ModuleId, ext: NodeId, pat: 
     for j in 0..gens.len {
         let mut bound = j < 64 && (free >> j as u64 & 1u64) != 0;
         for k in 0..list.len() {
-            if list.at(k).pmod == xm && list.at(k).pnode == unsafe gids[j as usize] {
+            if list.at(k).pmod == xm && list.at(k).pnode == gids[j as usize] {
                 bound = true;
             }
         }
@@ -1305,7 +1304,7 @@ const fn ti_tuple_name<'a>(buf: *mut u8, k: u32) str<'a> {
     let mut v = k;
     let mut nd: usize = 0;
     do {
-        unsafe digits[nd] = 48 + (v % 10) as u8;
+        digits[nd] = 48 + (v % 10) as u8;
         nd += 1;
         v = v / 10;
     } while v != 0;
@@ -1322,7 +1321,7 @@ fn closure_past_decls(p: &loader::Package, m: ModuleId, n: NodeId) bool {
     if (n & NODE_BODY) != 0 || m as usize >= p.modules.len() || !p.modules.at(m as usize).has_ast {
         return false;
     }
-    let a = unsafe &*p.module_ast_const(m);
+    let a = p.module_ast_const(m);
     return a.past_decls(n) && a.valid(n) && a.at_const(n).kind != NodeKind::NODE_FUNCTION;
 }
 
@@ -1425,7 +1424,7 @@ extend Interp {
         if (s.end - s.start) as usize != n {
             return false;
         }
-        return unsafe cstring::memcmp(self.src_of(m).ptr() + s.start as usize, lit.ptr(), n) == 0;
+        return self.src_of(m).slice(s.start as usize, s.end as usize) == lit;
     }
 
     @cold
@@ -1439,7 +1438,7 @@ extend Interp {
             self.trap_nframes = n as u8;
             self.trap_span = self.top_span;
             for i in 0..n {
-                unsafe self.trap_stack[i as usize] = unsafe self.fstack[i as usize];
+                self.trap_stack[i as usize] = self.fstack[i as usize];
             }
         }
         self.failed = true;
@@ -1452,26 +1451,25 @@ extend Interp {
     }
 
     // A vector's lanes object (`vec_tag`) as static data: an array of its lanes inside its struct.
-    const fn st_vec(self: &Self, g: &mut StaticObj, op: *mut IObj) {
-        if unsafe (*op).heap != 0 || unsafe (*op).et == TYPE_NONE {
+    const fn st_vec(self: &Self, g: &mut StaticObj, op: &IObj) {
+        if op.heap != 0 || op.et == TYPE_NONE {
             return;
         }
         g.shape = SS_ARRAY;
-        g.n = (unsafe (*op).slots.len()) as u32;
-        g.vm = unsafe (*op).em;
-        g.vt = unsafe (*op).et;
+        g.n = op.slots.len() as u32;
+        g.vm = op.em;
+        g.vt = op.et;
         g.etm = g.vm;
-        g.ety = (unsafe &*self.p().module_ast_const(g.vm)).type_at(g.vt).as_data.arr.elem;
+        g.ety = self.p().module_ast_const(g.vm).type_at(g.vt).as_data.arr.elem;
     }
 
     // Tag lanes object `id` with its vector type `(m, t)` (`IObj.et`), or untag it when `t` is no
     // vector: static data spells a vector's lanes inside its struct.
     fn vec_tag(self: &mut Self, id: u32, m: ModuleId, t: TypeId) {
         let mut g = TYPE_NONE;
-        let vec = self.ground_i(m, t, m, &mut g, 0) && (unsafe &*self.p().module_ast_const(m)).type_at(g).kind == TypeKind::TYPE_SIMD;
-        let o = self.obj_ptr(id);
-        unsafe (*o).em = pick(vec, m, 0);
-        unsafe (*o).et = pick(vec, g, TYPE_NONE);
+        let vec = self.ground_i(m, t, m, &mut g, 0) && self.p().module_ast_const(m).type_at(g).kind == TypeKind::TYPE_SIMD;
+        self.obj_mut(id).em = pick(vec, m, 0);
+        self.obj_mut(id).et = pick(vec, g, TYPE_NONE);
     }
 
     // `it_trap` with a text built at the trap (`trap_texts`).
@@ -1534,6 +1532,11 @@ extend Interp {
 
     // ---- object store -----------------------------------------------------------------------------
 
+    @always_inline
+    const fn obj_valid(self: &Self, id: u32) bool {
+        return id != 0 && id as usize <= self.objs_live;
+    }
+
     // Object ids are 1-based; 0 is the abstract null pointer, and ids past objs_live are stale.
     const fn obj_ptr(self: &Self, id: u32) *mut IObj {
         if id == 0 || id as usize > self.objs_live {
@@ -1542,12 +1545,28 @@ extend Interp {
         return unsafe ((*self.objs.get()).as_mut_ptr() + (id - 1) as usize);
     }
 
+    @always_inline
+    const fn obj_ref(self: &Self, id: u32) &IObj {
+        if id == 0 || id as usize > self.objs_live {
+            panic("Interp::obj_ref: invalid object id");
+        }
+        return self.objs.get_ref().at((id - 1) as usize);
+    }
+
+    @always_inline
+    const fn obj_mut(self: &mut Self, id: u32) &mut IObj {
+        if id == 0 || id as usize > self.objs_live {
+            panic("Interp::obj_mut: invalid object id");
+        }
+        return self.objs.get_mut().index_mut((id - 1) as usize);
+    }
+
     // A new `n`-slot object of decl (dm, dn); 0 = failed.
     fn obj_decl(self: &mut Self, n: u32, dm: ModuleId, dn: NodeId) u32 {
         let o = self.obj_new(n);
         if o != 0 {
-            unsafe (*self.obj_ptr(o)).dm = dm;
-            unsafe (*self.obj_ptr(o)).dn = dn;
+            self.obj_mut(o).dm = dm;
+            self.obj_mut(o).dn = dn;
         }
         return o;
     }
@@ -1568,32 +1587,34 @@ extend Interp {
         }
         if id as usize <= self.objs.get_ref().len() {
             // reuse a retained object: refit its slot vector, zero the metadata push{} would zero
-            let o = unsafe (self.objs.get_mut().as_mut_ptr() + (id - 1) as usize);
-            unsafe (*o).slots.clear();
+            let mut cap_delta: u64 = 0;
+            let o = self.objs.get_mut().index_mut((id - 1) as usize);
+            o.slots.clear();
             if len != 0 {
-                let c0 = unsafe (*o).slots.capacity();
-                unsafe (*o).slots.reserve(len as usize);
+                let c0 = o.slots.capacity();
+                o.slots.reserve(len as usize);
                 for _ in 0..len {
-                    unsafe (*o).slots.push(none());
+                    o.slots.push(none());
                 }
-                self.slot_cap += (unsafe (*o).slots.capacity() - c0) as u64;
+                cap_delta = (o.slots.capacity() - c0) as u64;
             }
-            unsafe (*o).dead = 0;
-            unsafe (*o).is_enum = 0;
-            unsafe (*o).heap = 0;
-            unsafe (*o).clos = 0;
-            unsafe (*o).item = 0;
-            unsafe (*o).frame = 0;
-            unsafe (*o).nargs = 0;
-            unsafe (*o).uactive = -1;
-            unsafe (*o).dm = 0;
-            unsafe (*o).dn = NODE_NONE;
-            unsafe (*o).bytes = 0;
-            unsafe (*o).em = 0;
-            unsafe (*o).et = TYPE_NONE;
-            unsafe (*o).esz = 0;
-            unsafe (*o).esc = 0;
-            unsafe (*o).unchg = 0;
+            o.dead = 0;
+            o.is_enum = 0;
+            o.heap = 0;
+            o.clos = 0;
+            o.item = 0;
+            o.frame = 0;
+            o.nargs = 0;
+            o.uactive = -1;
+            o.dm = 0;
+            o.dn = NODE_NONE;
+            o.bytes = 0;
+            o.em = 0;
+            o.et = TYPE_NONE;
+            o.esz = 0;
+            o.esc = 0;
+            o.unchg = 0;
+            self.slot_cap += cap_delta;
         } else {
             let mut slots = Vector::<IVal>::new();
             if len != 0 {
@@ -1605,7 +1626,7 @@ extend Interp {
             self.slot_cap += slots.capacity() as u64;
             self.objs.get_mut().push(IObj { slots: slots, uactive: -1, dn: NODE_NONE });
         }
-        unsafe (*self.obj_ptr(id)).lvl = self.lvl;
+        self.obj_mut(id).lvl = self.lvl;
         self.alog.push(id);
         self.live_slots += len + OBJ_SLOTS;
         return id;
@@ -1615,7 +1636,7 @@ extend Interp {
     fn obj_static(self: &mut Self, len: u64) u32 {
         let id = self.obj_new(len);
         if id != 0 {
-            unsafe (*self.obj_ptr(id)).lvl = 0;
+            self.obj_mut(id).lvl = 0;
         }
         return id;
     }
@@ -1624,21 +1645,28 @@ extend Interp {
     // stays a dead header, level 0, so an access through a pointer to it traps). The charge it held
     // comes back to the caller, which owns the budget's accounting.
     fn obj_release(self: &mut Self, id: u32, keep: bool) u64 {
-        let o = self.obj_ptr(id);
-        let mut charge = (unsafe (*o).slots.len()) as u64;
-        unsafe (*o).slots.clear();
-        unsafe (*o).esc = 0;
-        if keep {
-            unsafe (*o).dead = DEAD_RETURNED;
-            unsafe (*o).lvl = 0;
-        } else {
-            unsafe (*o).dead = DEAD_FREED;
-            unsafe (*o).item = 0;
-            unsafe (*o).frame = 0;
-            self.free_ids.push(id);
-            charge += OBJ_SLOTS;
+        let mut charge: u64 = 0;
+        let mut unchg: u8 = 0;
+        {
+            let o = self.obj_mut(id);
+            charge = o.slots.len() as u64;
+            o.slots.clear();
+            o.esc = 0;
+            if keep {
+                o.dead = DEAD_RETURNED;
+                o.lvl = 0;
+            } else {
+                o.dead = DEAD_FREED;
+                o.item = 0;
+                o.frame = 0;
+                charge += OBJ_SLOTS;
+            }
+            unchg = o.unchg;
         }
-        if unsafe (*o).unchg != 0 {
+        if !keep {
+            self.free_ids.push(id);
+        }
+        if unchg != 0 {
             return 0;
         }
         return charge;
@@ -1649,37 +1677,37 @@ extend Interp {
     // stack walks the embedding tree.
     fn esc_to(self: &mut Self, v: IVal, l: u8) {
         if v.kind == IV_PTR {
-            let t = self.obj_ptr(pv_obj(v));
-            if t != null && unsafe (*t).lvl > l {
-                unsafe (*t).esc = 1;
+            let tid = pv_obj(v);
+            if self.obj_valid(tid) && self.obj_ref(tid).lvl > l {
+                self.obj_mut(tid).esc = 1;
             }
             return;
         }
         if v.kind != IV_OBJ {
             return;
         }
-        let p0 = self.obj_ptr(v.i as u32);
-        if p0 == null || unsafe (*p0).lvl <= l {
+        let r0 = v.i as u32;
+        if !self.obj_valid(r0) || self.obj_ref(r0).lvl <= l {
             return;
         }
         self.esc_work.truncate(0);
         self.esc_ptrs.truncate(0);
-        self.esc_work.push(v.i as u32);
+        self.esc_work.push(r0);
         // each object is embedded in at most one parent, so it enters the stack at most once
         while self.esc_work.len() != 0 {
             let id = self.esc_work[self.esc_work.len() - 1];
             self.esc_work.truncate(self.esc_work.len() - 1);
-            let o = self.obj_ptr(id);
-            if unsafe (*o).lvl <= l {
+            if self.obj_ref(id).lvl <= l {
                 continue;
             }
-            unsafe (*o).lvl = l;
-            for k in 0..unsafe (*o).slots.len() {
-                let sv = unsafe (*o).slots[k];
+            self.obj_mut(id).lvl = l;
+            let nslots = self.obj_ref(id).slots.len();
+            for k in 0..nslots {
+                let sv = self.obj_ref(id).slots[k];
                 if sv.kind == IV_OBJ {
-                    let c = self.obj_ptr(sv.i as u32);
-                    if c != null && unsafe (*c).lvl > l {
-                        self.esc_work.push(sv.i as u32);
+                    let cid = sv.i as u32;
+                    if self.obj_valid(cid) && self.obj_ref(cid).lvl > l {
+                        self.esc_work.push(cid);
                     }
                 } else if sv.kind == IV_PTR && pv_obj(sv) != 0 {
                     self.esc_ptrs.push(pv_obj(sv));
@@ -1688,18 +1716,20 @@ extend Interp {
         }
         // after the moves: a pointer into the moved tree itself does not escape
         for k in 0..self.esc_ptrs.len() {
-            let t = self.obj_ptr(self.esc_ptrs[k]);
-            if t != null && unsafe (*t).lvl > l {
-                unsafe (*t).esc = 1;
+            let tid = self.esc_ptrs[k];
+            if self.obj_valid(tid) && self.obj_ref(tid).lvl > l {
+                self.obj_mut(tid).esc = 1;
             }
         }
     }
 
     // Store `v` into slot `slot` of object `id`, moving what it embeds to the object's level.
     fn store(self: &mut Self, id: u32, slot: usize, v: IVal) {
-        let o = self.obj_ptr(id);
-        unsafe (*o).slots.set(slot, v);
-        let l = unsafe (*o).lvl;
+        let l = {
+            let o = self.obj_mut(id);
+            o.slots.set(slot, v);
+            o.lvl
+        };
         if l < self.lvl && (v.kind == IV_OBJ || v.kind == IV_PTR) {
             self.esc_to(v, l);
         }
@@ -1718,11 +1748,12 @@ extend Interp {
         let mut w = a0;
         for k in a0..self.alog.len() {
             let id = self.alog[k];
-            let o = self.obj_ptr(id);
-            if unsafe (*o).lvl < depth {
+            let olvl = self.obj_ref(id).lvl;
+            let oesc = self.obj_ref(id).esc;
+            if olvl < depth {
                 self.alog.set(w, id);
                 w += 1;
-            } else if unsafe (*o).esc != 0 {
+            } else if oesc != 0 {
                 self.live_slots -= self.obj_release(id, true);
                 self.alog.set(w, id);
                 w += 1;
@@ -1775,16 +1806,16 @@ extend Interp {
             let mut i = inner;
             while i > 0 {
                 i -= 1;
-                unsafe self.trap_stack[(s.nframes + i) as usize] = unsafe self.trap_stack[i as usize];
+                self.trap_stack[(s.nframes + i) as usize] = self.trap_stack[i as usize];
             }
             for k in 0..s.nframes {
-                unsafe self.trap_stack[k as usize] = unsafe s.fstack[k as usize];
+                self.trap_stack[k as usize] = s.fstack[k as usize];
             }
             self.trap_nframes = (s.nframes + inner) as u8;
         }
         if keep {
             for k in s.a0..self.alog.len() {
-                unsafe (*self.obj_ptr(self.alog[k])).unchg = 1;
+                self.obj_mut(self.alog[k]).unchg = 1;
             }
         } else {
             self.rollback(s.a0, 0);
@@ -1807,7 +1838,7 @@ extend Interp {
         }
         self.alog.truncate(a0);
         self.live_slots = live0;
-        if self.zcell != 0 && unsafe (*self.obj_ptr(self.zcell)).dead == DEAD_FREED {
+        if self.zcell != 0 && self.obj_ref(self.zcell).dead == DEAD_FREED {
             self.zcell = 0;
         }
         if self.item_objs.len() != 0 {
@@ -1826,7 +1857,7 @@ extend Interp {
             for i in 0..keys.len() {
                 let v = *self.item_objs.get(&keys[i]).unwrap();
                 let t = pick(v.kind == IV_OBJ, v.i as u32, pv_obj(v));
-                if (v.kind == IV_OBJ || v.kind == IV_PTR) && t != 0 && unsafe (*self.obj_ptr(t)).dead == DEAD_FREED {
+                if (v.kind == IV_OBJ || v.kind == IV_PTR) && t != 0 && self.obj_ref(t).dead == DEAD_FREED {
                     let _ = self.item_objs.remove(&keys[i]);
                 }
             }
@@ -1834,9 +1865,9 @@ extend Interp {
     }
 
     fn obj_resize(self: &mut Self, id: u32, len: u64) bool {
-        let cur = (unsafe (*self.obj_ptr(id)).slots.len()) as u64;
+        let cur = self.obj_ref(id).slots.len() as u64;
         // storage kept outside the budget joins it before it changes size
-        let adopt = pick(unsafe (*self.obj_ptr(id)).unchg != 0, cur + OBJ_SLOTS, 0u64);
+        let adopt = pick(self.obj_ref(id).unchg != 0, cur + OBJ_SLOTS, 0u64);
         let mut grow: u64 = 0;
         if len > cur {
             grow = len - cur;
@@ -1845,21 +1876,28 @@ extend Interp {
             self.it_trap(IT_TRAP_BUDGET_MEMORY, "const-eval memory budget exceeded");
             return false;
         }
-        let o = self.obj_ptr(id);
-        unsafe (*o).unchg = 0;
         self.live_slots += adopt;
-        if len > cur {
-            let c0 = unsafe (*o).slots.capacity();
-            unsafe (*o).slots.reserve_exact((len - cur) as usize);
-            let mut i = cur;
-            while i < len {
-                unsafe (*o).slots.push(none());
-                i += 1;
+        let mut cap_delta: u64 = 0;
+        {
+            let o = self.obj_mut(id);
+            o.unchg = 0;
+            if len > cur {
+                let c0 = o.slots.capacity();
+                o.slots.reserve_exact((len - cur) as usize);
+                let mut i = cur;
+                while i < len {
+                    o.slots.push(none());
+                    i += 1;
+                }
+                cap_delta = (o.slots.capacity() - c0) as u64;
+            } else if len < cur {
+                o.slots.truncate(len as usize);
             }
-            self.slot_cap += (unsafe (*o).slots.capacity() - c0) as u64;
+        }
+        if len > cur {
+            self.slot_cap += cap_delta;
             self.live_slots += len - cur;
         } else if len < cur {
-            unsafe (*o).slots.truncate(len as usize);
             self.live_slots -= cur - len;
         }
         return true;
@@ -1886,23 +1924,22 @@ extend Interp {
             return v;
         }
         let sid = v.i as u32;
-        let srcp = self.obj_ptr(sid);
-        if srcp == null || unsafe (*srcp).dead != 0 {
+        if !self.obj_valid(sid) || self.obj_ref(sid).dead != 0 {
             return none();
         }
-        let srclen = (unsafe (*srcp).slots.len()) as u32;
+        let srclen = self.obj_ref(sid).slots.len() as u32;
         let id = self.obj_new(srclen);
         if id == 0 {
             return none();
         }
         obj_meta(unsafe &mut *self.obj_ptr(id), unsafe &*self.obj_ptr(sid));
         for i in 0..srclen {
-            let sv = unsafe (*self.obj_ptr(sid)).slots[i as usize];
+            let sv = self.obj_ref(sid).slots[i as usize];
             let cloned = self.obj_clone(sv, depth + 1);
             if sv.kind != IV_NONE && cloned.kind == IV_NONE {
                 return none();
             }
-            unsafe (*self.obj_ptr(id)).slots.set(i as usize, cloned);
+            self.obj_mut(id).slots.set(i as usize, cloned);
         }
         let mut out = v;
         out.i = id;
@@ -1920,14 +1957,14 @@ extend Interp {
             return v;
         }
         let sid = v.i as u32;
-        if unsafe (*self.obj_ptr(sid)).dead != 0 {
+        if self.obj_ref(sid).dead != 0 {
             return none();
         }
-        let n = unsafe (*self.obj_ptr(sid)).slots.len();
+        let n = self.obj_ref(sid).slots.len();
         let mut slots = Vector::<IVal>::new();
         slots.reserve(n);
         for i in 0..n {
-            let sv = unsafe (*self.obj_ptr(sid)).slots[i];
+            let sv = self.obj_ref(sid).slots[i];
             let f = self.obj_freeze(sv, depth + 1);
             if sv.kind != IV_NONE && f.kind == IV_NONE {
                 return none();
@@ -1935,7 +1972,7 @@ extend Interp {
             slots.push(f);
         }
         let mut o = IObj { slots: slots, uactive: -1, dn: NODE_NONE };
-        obj_meta(&mut o, unsafe &*self.obj_ptr(sid));
+        obj_meta(&mut o, self.obj_ref(sid));
         self.item_frozen.push(o);
         let mut out = v;
         out.i = (self.item_frozen.len() - 1) as i64;
@@ -1960,48 +1997,47 @@ extend Interp {
             if fv.kind != IV_NONE && c.kind == IV_NONE {
                 return none();
             }
-            unsafe (*self.obj_ptr(id)).slots.set(i, c);
+            self.obj_mut(id).slots.set(i, c);
         }
         let mut out = v;
         out.i = id;
         return out;
     }
 
-    // Validate pointer `pv` against null and dead traps and return its live object (or null).
-    const fn deref_obj(self: &mut Self, pv: IVal) *mut IObj {
+    // Validate pointer `pv` against null and dead traps and return its live object id (or 0).
+    const fn deref_id(self: &mut Self, pv: IVal) u32 {
         if pv.kind != IV_PTR {
-            return null;
+            return 0;
         }
         let id = pv_obj(pv);
         if id == 0 {
             if pv_off(pv) != 0 {
                 let _ = self.fail();
-                return null;
+                return 0;
             }
             self.it_trap(IT_TRAP_UB_NULL_DEREF, "null dereference");
-            return null;
+            return 0;
         }
-        let o = self.obj_ptr(id);
-        if o == null {
-            return null;
+        if !self.obj_valid(id) {
+            return 0;
         }
-        if unsafe (*o).dead != 0 {
-            let _ = self.dead_trap(unsafe (*o).dead);
-            return null;
+        let d = self.obj_ref(id).dead;
+        if d != 0 {
+            let _ = self.dead_trap(d);
+            return 0;
         }
-        return o;
+        return id;
     }
 
     // Write `v` through abstract pointer `pv` with `loadp`'s trap ladder; an aggregate the pointer
     // addresses takes `v`'s contents in place, as `*r = v` does (`write_place`).
     fn store_through(self: &mut Self, pv: IVal, v: IVal) bool {
-        let o = self.deref_obj(pv);
-        if o == null {
+        let id = self.deref_id(pv);
+        if id == 0 {
             return false;
         }
-        let id = pv_obj(pv);
         let off = pv_off(pv) as usize;
-        if off >= unsafe (*o).slots.len() {
+        if off >= self.obj_ref(id).slots.len() {
             self.it_trap(IT_TRAP_UB_OOB, "out-of-bounds access");
             return false;
         }
@@ -2009,15 +2045,17 @@ extend Interp {
         if v.kind != IV_NONE && cv.kind == IV_NONE {
             return false;
         }
-        let cur = unsafe (*o).slots[off];
+        let cur = self.obj_ref(id).slots[off];
         if cur.kind == IV_OBJ && cv.kind == IV_OBJ {
-            let dst = self.obj_ptr(cur.i as u32);
-            let src = self.obj_ptr(cv.i as u32);
-            if dst == null || src == null || unsafe (*dst).slots.len() != unsafe (*src).slots.len() {
+            let did = cur.i as u32;
+            let sid = cv.i as u32;
+            if !self.obj_valid(did) || !self.obj_valid(sid) || self.obj_ref(did).slots.len() != self.obj_ref(sid).slots.len() {
                 return false;
             }
-            for k in 0..unsafe (*src).slots.len() {
-                self.store(cur.i as u32, k, unsafe (*self.obj_ptr(cv.i as u32)).slots[k]);
+            let nslots = self.obj_ref(sid).slots.len();
+            for k in 0..nslots {
+                let sv = self.obj_ref(sid).slots[k];
+                self.store(did, k, sv);
             }
             return true;
         }
@@ -2027,17 +2065,16 @@ extend Interp {
 
     // Read through an abstract pointer with the null/dead/bounds trap ladder.
     const fn loadp(self: &mut Self, pv: IVal, out: &mut IVal) bool {
-        let o = self.deref_obj(pv);
-        if o == null {
+        let id = self.deref_id(pv);
+        if id == 0 {
             return false;
         }
-        let id = pv_obj(pv);
-        if pv_off(pv) as usize >= unsafe (*o).slots.len() {
+        if pv_off(pv) as usize >= self.obj_ref(id).slots.len() {
             let mut fo: u32 = 0;
             let mut fs: u32 = 0;
             let fe = self.flat_elem(id, pv_off(pv), &mut fo, &mut fs);
             if fe == FE_OK {
-                *out = unsafe (*self.obj_ptr(fo)).slots[fs as usize];
+                *out = self.obj_ref(fo).slots[fs as usize];
                 return out.kind != IV_NONE;
             }
             if fe == FE_UNKNOWN {
@@ -2046,7 +2083,7 @@ extend Interp {
             self.it_trap(IT_TRAP_UB_OOB, "out-of-bounds access");
             return false;
         }
-        *out = unsafe (*o).slots[pv_off(pv) as usize];
+        *out = self.obj_ref(id).slots[pv_off(pv) as usize];
         return out.kind != IV_NONE;
     }
 
@@ -2068,16 +2105,16 @@ extend Interp {
             if md.prelude || md.ast.get_ref().nodes.len() == 0 {
                 continue;
             }
-            let a = unsafe &*self.p().module_ast_const(mm as ModuleId);
+            let a = self.p().module_ast_const(mm as ModuleId);
             let items = a.at_const(a.root).as_data.program.items;
             for ii in 0..items.len {
-                let iid = unsafe a.list(items)[ii as usize];
+                let iid = a.list(items)[ii as usize];
                 if a.at_const(iid).kind != NodeKind::NODE_EXTEND || a.ext(iid).extend_def.target_type == NODE_NONE {
                     continue;
                 }
                 let ms = a.ext(iid).extend_def.items;
                 for k in 0..ms.len {
-                    let mid = unsafe a.list(ms)[k as usize];
+                    let mid = a.list(ms)[k as usize];
                     if a.at_const(mid).kind == NodeKind::NODE_FUNCTION {
                         let mname = a.at_const(a.ext_name(mid)).as_data.name.text;
                         if self.span_is(mm as ModuleId, mname, "free") {
@@ -2098,10 +2135,10 @@ extend Interp {
         if depth > 16 || t == TYPE_NONE {
             return false;
         }
-        let a = unsafe &*self.p().module_ast_const(m);
-        let da = self.p().module_ast_ptr(dm);
+        let a = self.p().module_ast_const(m);
+        let da = unsafe &mut *self.p().module_ast_ptr(dm);
         if a.type_concrete(t) {
-            *out = unsafe (*da).reintern(a, t);
+            *out = da.reintern(a, t);
             return true;
         }
         let y = *a.type_at(t);
@@ -2120,9 +2157,9 @@ extend Interp {
             let mut sum = l.k;
             let mut v = i128::zero();
             for i in 0..l.n {
-                if !self.cparam_val(unsafe l.p[i as usize], 0, NODE_NONE, 0, null, null, &mut v) || !lin_acc(
+                if !self.cparam_val(l.p[i as usize], 0, NODE_NONE, 0, null, null, &mut v) || !lin_acc(
                     &mut sum,
-                    unsafe l.c[i as usize],
+                    l.c[i as usize],
                     v,
                 ) {
                     return false;
@@ -2131,7 +2168,7 @@ extend Interp {
             if !l.finish(sum, lay::target_for(self.p().arch).ptr == 4, &mut v) {
                 return false;
             }
-            *out = unsafe (*da).const_value(cval_bits(v), l.to);
+            *out = da.const_value(cval_bits(v), l.to);
             return true;
         }
         if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE || y.kind == TypeKind::TYPE_ARRAY && !y.arr_sym() {
@@ -2141,7 +2178,7 @@ extend Interp {
             }
             let mut nt = y;
             nt.as_data.elem = e;
-            *out = unsafe (*da).intern_type(nt);
+            *out = da.intern_type(nt);
             return true;
         }
         if y.kind == TypeKind::TYPE_ARRAY {
@@ -2157,7 +2194,7 @@ extend Interp {
             ) {
                 return false;
             }
-            *out = unsafe (*da).intern_array(TypeKind::TYPE_ARRAY, e, lt);
+            *out = da.intern_array(TypeKind::TYPE_ARRAY, e, lt);
             return true;
         }
         if y.kind == TypeKind::TYPE_INSTANCE || y.is_vec() || y.kind == TypeKind::TYPE_ASSOC || y.kind == TypeKind::TYPE_DYN && a.instance(
@@ -2169,22 +2206,22 @@ extend Interp {
             }
             for i in 0..it.n {
                 let mut g = TYPE_NONE;
-                if !self.ground_i(m, unsafe it.args[i as usize], dm, &mut g, depth + 1) {
+                if !self.ground_i(m, it.args[i as usize], dm, &mut g, depth + 1) {
                     return false;
                 }
-                unsafe it.args[i as usize] = g;
+                it.args[i as usize] = g;
             }
             if y.kind == TypeKind::TYPE_ASSOC {
                 return self.p().assoc_norm(dm, &it, out, depth + 1);
             }
             *out = if y.fn_sig() {
-                unsafe (*da).intern_sig_rec(&it, y.qualifier)
+                da.intern_sig_rec(&it, y.qualifier)
             } else if y.fn_inst() {
-                unsafe (*da).intern_closure_inst(y.module, y.as_data.fnp.decl, it.decl, &it.args[0], it.n)
+                da.intern_closure_inst(y.module, y.as_data.fnp.decl, it.decl, &it.args[0], it.n)
             } else if y.kind == TypeKind::TYPE_DYN {
-                unsafe (*da).intern_dyn(it.module, it.decl, &it.args[0], it.n, y.qualifier)
+                da.intern_dyn(it.module, it.decl, &it.args[0], it.n, y.qualifier)
             } else {
-                let r0 = unsafe (*da).intern_instance(it.module, it.decl, &it.args[0], it.n);
+                let r0 = da.intern_instance(it.module, it.decl, &it.args[0], it.n);
                 if self.p().has_gen_syntax {
                     let gm0 = self.p().gen_ty_of(r0);
                     pick(gm0 != TYPE_NONE, gm0, r0)
@@ -2214,7 +2251,7 @@ extend Interp {
                 *ot = t;
                 return true;
             }
-            let a = unsafe &*self.p().module_ast_const(m);
+            let a = self.p().module_ast_const(m);
             if !a.type_valid(t) {
                 return false; // a foreign-pool id: unanswerable in this pool
             }
@@ -2253,7 +2290,7 @@ extend Interp {
         if !self.rty(m0, t0, om, ot) {
             return false;
         }
-        if (unsafe &*self.p().module_ast_const(*om)).type_concrete(*ot) {
+        if self.p().module_ast_const(*om).type_concrete(*ot) {
             return true;
         }
         let mut g = TYPE_NONE;
@@ -2271,7 +2308,7 @@ extend Interp {
             return false;
         }
         let mut g = TYPE_NONE;
-        if *ot > BuiltinType::BT_COUNT as u32 && unsafe (*self.p().module_ast_const(*om)).type_at(*ot).kind == TypeKind::TYPE_CONST_EXPR && self.ground_i(
+        if *ot > BuiltinType::BT_COUNT as u32 && self.p().module_ast_const(*om).type_at(*ot).kind == TypeKind::TYPE_CONST_EXPR && self.ground_i(
             *om,
             *ot,
             *om,
@@ -2305,11 +2342,11 @@ extend Interp {
             let mut sum = s.lin.k;
             let mut bound = true;
             for t in 0..s.lin.n {
-                let c = unsafe s.lin.c[t as usize];
+                let c = s.lin.c[t as usize];
                 if c.is_zero() {
                     continue;
                 }
-                let pd = unsafe s.lin.p[t as usize];
+                let pd = s.lin.p[t as usize];
                 let mut v = i128::zero();
                 if !self.cparam_val(pd, 0, NODE_NONE, 0, null, null, &mut v) || !lin_acc(&mut sum, c, v) {
                     bound = false;
@@ -2344,7 +2381,7 @@ extend Interp {
         let mut m = pd.module;
         let mut t = TYPE_NONE;
         if dn != NODE_NONE && pd.module == dm {
-            let gi = gen_index(unsafe &*self.p().module_ast_const(dm), dn, nargs, pd.node);
+            let gi = gen_index(self.p().module_ast_const(dm), dn, nargs, pd.node);
             if gi >= 0 {
                 m = unsafe am[gi as usize];
                 t = unsafe at[gi as usize];
@@ -2365,7 +2402,7 @@ extend Interp {
         if t == TYPE_NONE || !self.rty(m, t, &mut rm, &mut rt) {
             return false;
         }
-        let y = *(unsafe &*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         if y.kind != TypeKind::TYPE_CONST {
             return false;
         }
@@ -2388,7 +2425,7 @@ extend Interp {
         if !y.arr_sym() {
             return y.as_data.arr.len;
         }
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         let ly = *a.type_at(y.as_data.arr.len);
         let mut v = i128::zero();
         if ly.kind == TypeKind::TYPE_CONST {
@@ -2407,9 +2444,9 @@ extend Interp {
         let l = *a.const_lin_at(ly.as_data.inst);
         let mut sum = l.k;
         for i in 0..l.n {
-            if !self.cparam_val(unsafe l.p[i as usize], dm, dn, nargs, am, at, &mut v) || !lin_acc(
+            if !self.cparam_val(l.p[i as usize], dm, dn, nargs, am, at, &mut v) || !lin_acc(
                 &mut sum,
-                unsafe l.c[i as usize],
+                l.c[i as usize],
                 v,
             ) {
                 return -1; // no array has a length past i128
@@ -2433,12 +2470,12 @@ extend Interp {
             *out = ((rt - 1) as u8) as BuiltinType;
             return true;
         }
-        let a = unsafe &*self.p().module_ast_const(rm);
+        let a = self.p().module_ast_const(rm);
         let y = *a.type_at(rt);
         if y.kind != TypeKind::TYPE_BUILTIN {
             return false;
         }
-        *out = unsafe y.as_data.builtin;
+        *out = y.builtin();
         return true;
     }
 
@@ -2448,7 +2485,7 @@ extend Interp {
         if t == TYPE_NONE || depth > 16 {
             return false;
         }
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         let y = *a.type_at(t);
         if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE || y.kind == TypeKind::TYPE_ARRAY {
             return self.ty_no_const(m, y.as_data.elem, depth + 1);
@@ -2462,7 +2499,7 @@ extend Interp {
                 return true;
             }
             for i in 0..it.n {
-                if self.ty_no_const(m, unsafe it.args[i as usize], depth + 1) {
+                if self.ty_no_const(m, it.args[i as usize], depth + 1) {
                     return true;
                 }
             }
@@ -2471,7 +2508,7 @@ extend Interp {
     }
 
     const fn has_attr(self: &Self, m: ModuleId, owner: NodeId, kind: AttrKind) bool {
-        return unsafe (*self.p().module_ast_const(m)).attr_of(owner, kind) != null;
+        return self.p().module_ast_const(m).attr_of(owner, kind) != null;
     }
 
     // Add one binding to `list` (dedup checks the SAME substitution; mixed param modules refuse,
@@ -2508,7 +2545,7 @@ extend Interp {
         if depth > 8 || pt == TYPE_NONE || at == TYPE_NONE {
             return false;
         }
-        let pa = unsafe &*self.p().module_ast_const(pm);
+        let pa = self.p().module_ast_const(pm);
         let py = *pa.type_at(pt);
         let mut rm: ModuleId = 0;
         let mut rt = TYPE_NONE;
@@ -2516,9 +2553,9 @@ extend Interp {
             return false;
         }
         if py.kind == TypeKind::TYPE_GENERIC && py.module == gm {
-            let ga = unsafe &*self.p().module_ast_const(gm);
+            let ga = self.p().module_ast_const(gm);
             for i in 0..gens.len {
-                if unsafe ga.list(gens)[i as usize] == py.as_data.decl {
+                if ga.list(gens)[i as usize] == py.as_data.decl {
                     return self.subst_add(list, gm, py.as_data.decl, rm, rt);
                 }
             }
@@ -2526,7 +2563,7 @@ extend Interp {
         if pa.type_concrete(pt) {
             return self.teq(pm, pt, rm, rt);
         }
-        let ra = unsafe &*self.p().module_ast_const(rm);
+        let ra = self.p().module_ast_const(rm);
         let ay = *ra.type_at(rt);
         if py.kind != ay.kind {
             return false;
@@ -2538,16 +2575,7 @@ extend Interp {
                 return false;
             }
             for k in 0..pi.n {
-                if !self.iunify(
-                    pm,
-                    unsafe pi.args[k as usize],
-                    rm,
-                    unsafe ai.args[k as usize],
-                    gm,
-                    gens,
-                    list,
-                    depth + 1,
-                ) {
+                if !self.iunify(pm, pi.args[k as usize], rm, ai.args[k as usize], gm, gens, list, depth + 1) {
                     return false;
                 }
             }
@@ -2604,13 +2632,13 @@ extend Interp {
         list: &mut Vector<ISub>,
         obinds: &mut Vector<ISub>,
     ) bool {
-        let xa = unsafe &*self.p().module_syntax(xm);
+        let xa = self.p().module_syntax(xm);
         let ci = *xa.instance(xa.type_at(dt).as_data.inst);
         if ci.n != dn {
             return false;
         }
         for k in 0..ci.n {
-            if !self.iunify(xm, unsafe ci.args[k as usize], wm[k as usize], wt[k as usize], xm, gens, list, 0) {
+            if !self.iunify(xm, ci.args[k as usize], wm[k as usize], wt[k as usize], xm, gens, list, 0) {
                 return false;
             }
         }
@@ -2629,10 +2657,10 @@ extend Interp {
         DefId,
         u8
     ) {
-        let ba = unsafe &*self.p().module_ast_const(bmod);
+        let ba = self.p().module_ast_const(bmod);
         let di = *ba.instance(ba.type_at(iface).as_data.inst);
         for k in 0..di.n {
-            if !self.rty(bmod, unsafe di.args[k as usize], &mut wm[k as usize], &mut wt[k as usize]) {
+            if !self.rty(bmod, di.args[k as usize], &mut wm[k as usize], &mut wt[k as usize]) {
                 return (false, DefId { module: di.module, node: di.decl }, di.n);
             }
         }
@@ -2668,8 +2696,8 @@ extend Interp {
         for ci0 in 0..cands.len() {
             let xm = cands.at(ci0).module;
             let iid = cands.at(ci0).node;
-            let xa = unsafe &*self.p().module_syntax(xm);
-            let ed = unsafe xa.ext(iid).extend_def;
+            let xa = self.p().module_syntax(xm);
+            let ed = xa.ext_extend(iid);
             let bp = ext_blanket_syn(xa, xm, iid);
             if bp < 0 {
                 continue;
@@ -2678,7 +2706,7 @@ extend Interp {
                 return none;
             }
             let mut list = Vector::<ISub>::new();
-            if !self.subst_add(&mut list, xm, unsafe xa.list(ed.generics)[bp as usize], sm, st) {
+            if !self.subst_add(&mut list, xm, xa.list(ed.generics)[bp as usize], sm, st) {
                 continue;
             }
             let dt = xa.type_of(ed.interface_type);
@@ -2704,7 +2732,7 @@ extend Interp {
     // (`Package::ext_bounds_concrete`, grounded into pool `dm`): of conformances whose interface
     // arguments fit, the call takes the one whose bounds hold, as the checker does.
     fn isub_bounds_hold(self: &Self, em: ModuleId, ext: NodeId, list: &Vector<ISub>, dm: ModuleId) bool {
-        let xa = unsafe &*self.p().module_ast_const(em);
+        let xa = self.p().module_ast_const(em);
         let gens = xa.ext(ext).extend_def.generics;
         if gens.len > 8 {
             return true;
@@ -2712,13 +2740,13 @@ extend Interp {
         let mut lp: [DefId; 8] = [[0] = DefId { module: 0, node: NODE_NONE }];
         let mut la: [TypeId; 8] = [[0] = TYPE_NONE];
         for g in 0..gens.len {
-            let gid = unsafe xa.list(gens)[g as usize];
-            unsafe lp[g as usize] = DefId { module: em, node: gid };
+            let gid = xa.list(gens)[g as usize];
+            lp[g as usize] = DefId { module: em, node: gid };
             for q in 0..list.len() {
                 if list.at(q).pmod == em && list.at(q).pnode == gid {
                     let mut gt = TYPE_NONE;
                     if self.ground_i(list.at(q).am, list.at(q).at, dm, &mut gt, 0) {
-                        unsafe la[g as usize] = gt;
+                        la[g as usize] = gt;
                     }
                 }
             }
@@ -2747,13 +2775,13 @@ extend Interp {
             }
             m = rm;
             t = rt;
-            let y = *(unsafe &*self.p().module_ast_const(m)).type_at(t);
+            let y = *self.p().module_ast_const(m).type_at(t);
             if y.kind != TypeKind::TYPE_REFERENCE && y.kind != TypeKind::TYPE_POINTER {
                 break;
             }
             t = y.as_data.elem;
         }
-        let y = *(unsafe &*self.p().module_ast_const(m)).type_at(t);
+        let y = *self.p().module_ast_const(m).type_at(t);
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
             *dm = y.module;
             *dn = y.as_data.decl;
@@ -2761,7 +2789,7 @@ extend Interp {
             return true;
         }
         let mut it = TyInstance {};
-        if (unsafe &*self.p().module_ast_const(m)).targs_of(t, &mut it) {
+        if self.p().module_ast_const(m).targs_of(t, &mut it) {
             *dm = it.module;
             *dn = it.decl;
             *n = it.n;
@@ -2770,13 +2798,13 @@ extend Interp {
                 // spells its instance with the frame's own parameters
                 let mut gm: ModuleId = 0;
                 let mut gt = TYPE_NONE;
-                if !self.rty(m, unsafe it.args[i as usize], &mut gm, &mut gt) {
+                if !self.rty(m, it.args[i as usize], &mut gm, &mut gt) {
                     return false;
                 }
                 // An argument built from the frame's parameters (`UInt<{1 + E + F}>`) grounds through
                 // them; one that does not ground stays symbolic.
                 let mut g = TYPE_NONE;
-                if !(unsafe &*self.p().module_ast_const(gm)).type_concrete(gt) && self.ground_i(gm, gt, gm, &mut g, 0) {
+                if !self.p().module_ast_const(gm).type_concrete(gt) && self.ground_i(gm, gt, gm, &mut g, 0) {
                     gt = g;
                 }
                 unsafe am[i as usize] = gm;
@@ -2798,7 +2826,7 @@ extend Interp {
         ram: *const ModuleId,
         rat: *const TypeId,
     ) bool {
-        let xa = unsafe &*self.p().module_ast_const(xm);
+        let xa = self.p().module_ast_const(xm);
         let gens = xa.ext(extnode).extend_def.generics;
         let target = xa.ext(extnode).extend_def.target_type;
         let pat = self.tof(xm, xa, target);
@@ -2829,22 +2857,22 @@ extend Interp {
         let targs = xa.at_const(target).as_data.type_path.args;
         let mut nt: u32 = 0;
         for k in 0..targs.len {
-            nt += (xa.at_const(unsafe xa.list(targs)[k as usize]).kind != NodeKind::NODE_LIFETIME) as u32;
+            nt += (xa.at_const(xa.list(targs)[k as usize]).kind != NodeKind::NODE_LIFETIME) as u32;
         }
         if nt != rn as u32 {
             return false;
         }
         let mut j: u32 = 0;
         for i in 0..rn {
-            while xa.at_const(unsafe xa.list(targs)[j as usize]).kind == NodeKind::NODE_LIFETIME {
+            while xa.at_const(xa.list(targs)[j as usize]).kind == NodeKind::NODE_LIFETIME {
                 j += 1;
             }
-            let aid = unsafe xa.list(targs)[j as usize];
+            let aid = xa.list(targs)[j as usize];
             j += 1;
             let ad = xa.resolution_def(aid);
             let ram_i = unsafe ram[i as usize];
             let rat_i = unsafe rat[i as usize];
-            if ad.node != NODE_NONE && (unsafe &*self.p().module_ast_const(ad.module)).at_const(ad.node).kind == NodeKind::NODE_GENERIC_PARAM {
+            if ad.node != NODE_NONE && self.p().module_ast_const(ad.module).at_const(ad.node).kind == NodeKind::NODE_GENERIC_PARAM {
                 if !self.subst_add(list, ad.module, ad.node, ram_i, rat_i) {
                     return false;
                 }
@@ -2879,7 +2907,7 @@ extend Interp {
         ram: *const ModuleId,
         rat: *const TypeId,
     ) bool {
-        let xa = unsafe &*self.p().module_ast_const(xm);
+        let xa = self.p().module_ast_const(xm);
         let gens = xa.ext(extnode).extend_def.generics;
         let mut pi = TyInstance {};
         let _ = xa.targs_of(pat, &mut pi);
@@ -2892,12 +2920,12 @@ extend Interp {
             let ram_j = unsafe ram[j as usize];
             let rat_j = unsafe rat[j as usize];
             if x.kind == XA_FIXED {
-                if !self.teq(xm, unsafe pi.args[j as usize], ram_j, rat_j) {
+                if !self.teq(xm, pi.args[j as usize], ram_j, rat_j) {
                     return false;
                 }
                 continue;
             }
-            let gid = unsafe xa.list(gens)[x.par as usize];
+            let gid = xa.list(gens)[x.par as usize];
             if x.kind == XA_PARAM {
                 if !self.subst_add(list, xm, gid, ram_j, rat_j) {
                     return false;
@@ -2909,7 +2937,7 @@ extend Interp {
             if x.kind != XA_FORM || !self.rty(ram_j, rat_j, &mut rm, &mut rt) {
                 return false;
             }
-            let y = *(unsafe &*self.p().module_ast_const(rm)).type_at(rt);
+            let y = *self.p().module_ast_const(rm).type_at(rt);
             let bt = self.p().const_param_bt(xm, gid);
             let mut q = i128::zero();
             if y.kind != TypeKind::TYPE_CONST || !xarg_solve(
@@ -2935,10 +2963,10 @@ extend Interp {
         if depth > CLONE_MAX_DEPTH || t == TYPE_NONE {
             return none();
         }
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         let y = *a.type_at(t);
         if y.kind == TypeKind::TYPE_BUILTIN {
-            let b = unsafe y.as_data.builtin;
+            let b = y.builtin();
             if b == BuiltinType::BT_BOOL {
                 return iv_bool(m, t, false);
             }
@@ -2989,13 +3017,13 @@ extend Interp {
                 dn = inst.decl;
                 has_inst = true;
             }
-            let da = unsafe &*self.p().module_ast_const(dm);
+            let da = self.p().module_ast_const(dm);
             if da.at_const(dn).kind != NodeKind::NODE_STRUCT || has_inst && self.is_prelude_decl(dm, dn, "Box") {
                 // A Box has no zero value: constant evaluation stops, and the run-time instance panics.
                 return none();
             }
             // A union's zero is its first member's, as C's static initialization.
-            let is_union = unsafe da.ext(dn).aggregate.is_union;
+            let is_union = da.ext_agg(dn).is_union;
             if self.user_free(dm, dn) {
                 return none();
             }
@@ -3005,13 +3033,13 @@ extend Interp {
                 return none();
             }
             if has_inst {
-                unsafe (*self.obj_ptr(id)).nargs = inst.n;
+                self.obj_mut(id).nargs = inst.n;
                 for gi in 0..inst.n {
                     let mut gm2: ModuleId = m;
-                    let mut gt2 = unsafe inst.args[gi as usize];
-                    let _ = self.rty_arg(m, unsafe inst.args[gi as usize], &mut gm2, &mut gt2);
-                    unsafe (*self.obj_ptr(id)).am[gi as usize] = gm2;
-                    unsafe (*self.obj_ptr(id)).at[gi as usize] = gt2;
+                    let mut gt2 = inst.args[gi as usize];
+                    let _ = self.rty_arg(m, inst.args[gi as usize], &mut gm2, &mut gt2);
+                    self.obj_mut(id).am[gi as usize] = gm2;
+                    self.obj_mut(id).at[gi as usize] = gt2;
                 }
             }
             // The fields take the arguments as the frame binds them: a generic body zeroes `W<T>`.
@@ -3021,8 +3049,8 @@ extend Interp {
             if has_inst {
                 zn = inst.n;
                 for gi in 0..zn {
-                    unsafe zam[gi as usize] = unsafe (*self.obj_ptr(id)).am[gi as usize];
-                    unsafe zat[gi as usize] = unsafe (*self.obj_ptr(id)).at[gi as usize];
+                    zam[gi as usize] = self.obj_ref(id).am[gi as usize];
+                    zat[gi as usize] = self.obj_ref(id).at[gi as usize];
                 }
             }
             let mut si: usize = 0;
@@ -3032,11 +3060,11 @@ extend Interp {
                 if fv.kind == IV_NONE {
                     return none();
                 }
-                unsafe (*self.obj_ptr(id)).slots.set(si, fv);
+                self.obj_mut(id).slots.set(si, fv);
                 si += 1;
             }
             if is_union && nf != 0 {
-                unsafe (*self.obj_ptr(id)).uactive = 0;
+                self.obj_mut(id).uactive = 0;
             }
             return IVal { kind: IV_OBJ, tm: m, ty: t, i: id, f: 0.0 };
         }
@@ -3061,7 +3089,7 @@ extend Interp {
         if env == 0 {
             return none();
         }
-        unsafe (*self.obj_ptr(env)).frame = 1;
+        self.obj_mut(env).frame = 1;
         self.in_run += 1;
         for i in 0..args.len() {
             let li = b.returns as usize + i;
@@ -3080,7 +3108,7 @@ extend Interp {
                 if av.kind == IV_OBJ || av.kind == IV_PTR {
                     av = self.maybe_slice_wrap(b.module, lty, av);
                 }
-                unsafe (*self.obj_ptr(env)).slots.set(li, av);
+                self.obj_mut(env).slots.set(li, av);
             }
         }
         // Contract checks run under `-fcontract-checks` and in a proof's runs (`pa_on`) only.
@@ -3171,7 +3199,7 @@ extend Interp {
                 self.rets.truncate(0);
                 if b.returns != 0 {
                     for ri in 0..b.returns {
-                        self.rets.push(unsafe (*self.obj_ptr(env)).slots[ri as usize]);
+                        self.rets.push(self.obj_ref(env).slots[ri as usize]);
                     }
                     r = *self.rets.at(0);
                 } else {
@@ -3266,7 +3294,7 @@ extend Interp {
             let bn = if closure {
                 fnode
             } else {
-                unsafe (&*self.p().module_ast_const(m)).ext(fnode).function.body
+                self.p().module_ast_const(m).ext(fnode).function.body
             };
             if !self.body_avail(m, bn) {
                 return -1;
@@ -3384,7 +3412,7 @@ extend Interp {
             None => {
                 let mut b = true;
                 if (fnode & NODE_BODY) == 0 {
-                    let a = unsafe &*self.p().module_ast_const(m);
+                    let a = self.p().module_ast_const(m);
                     b = key as NodeId == NODE_NONE || a.valid(fnode) && a.at_const(fnode).kind == NodeKind::NODE_FUNCTION && a.ext(
                         fnode,
                     ).function.body != NODE_NONE && (Ast::in_body(a.ext(fnode).function.body) || a.past_decls(
@@ -3526,7 +3554,7 @@ extend Interp {
         let p = self.p();
         let mut body = (n & NODE_BODY) != 0;
         if !body && m < p.modules.len() && p.modules.at(m).has_ast {
-            body = (unsafe &*p.module_ast_const(m as ModuleId)).past_decls(n);
+            body = p.module_ast_const(m as ModuleId).past_decls(n);
         }
         return m as u32 | pick(val, RD_VAL, 0) | pick(body, RD_BODY, 0);
     }
@@ -3559,7 +3587,7 @@ extend Interp {
             self.cinit_mods.insert(m);
             let p = self.p();
             if p.sched.built && m as usize + 1 < p.idx().mod_items.len() && p.modules.at(m as usize).has_ast {
-                let a = unsafe &*p.module_ast_const(m as ModuleId);
+                let a = p.module_ast_const(m as ModuleId);
                 for i in p.idx().mod_items[m as usize]..p.idx().mod_items[m as usize + 1] {
                     let it = p.idx().items.at(i as usize);
                     if it.kind != loader::ItemKind::IK_CONST as u8 && it.kind != loader::ItemKind::IK_ASSOC_CONST as u8 || !a.valid(
@@ -3567,7 +3595,7 @@ extend Interp {
                     ) || a.at_const(it.node).kind != NodeKind::NODE_CONST {
                         continue;
                     }
-                    let cd = unsafe a.at_const(it.node).as_data.const_def;
+                    let cd = a.at_const(it.node).as_const_def();
                     if !cd.is_static_mut && !cd.is_extern && cd.value != NODE_NONE {
                         self.cinit.insert(m as u64 << 32 | cd.value as u64, m as u64 << 32 | it.node as u64);
                     }
@@ -3619,7 +3647,7 @@ extend Interp {
             }
             h = gitems::type_hash(self.p(), ob.em, ob.et, h);
             for i in 0..ob.nargs as usize {
-                h = gitems::type_hash(self.p(), unsafe ob.am[i], unsafe ob.at[i], h);
+                h = gitems::type_hash(self.p(), ob.am[i], ob.at[i], h);
             }
             for i in 0..ob.slots.len() {
                 h = self.val_mix(h, ob.slots[i], &mut ord, &mut objs);
@@ -3695,7 +3723,7 @@ extend Interp {
         if m as usize >= self.p().modules.len() || !self.p().modules.at(m as usize).has_ast {
             return 0;
         }
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         if !a.valid(n) || (n & NODE_BODY) == 0 && !a.past_decls(n) {
             return 0;
         }
@@ -3811,7 +3839,7 @@ extend Interp {
         if !Ast::in_body(id) {
             return true;
         }
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         let ok = !a.b.released && a.b.types.len() >= a.b.nodes.len();
         if !ok {
             self.note_missing(m);
@@ -4032,7 +4060,7 @@ extend Interp {
     fn unsup_text(self: &mut Self, out: &mut String) {
         let rv = self.unsup_rv;
         if self.unsup_term == ir::TM_CALL && self.unsup_callee.node != NODE_NONE {
-            let ca = unsafe &*self.p().module_ast_const(self.unsup_callee.module);
+            let ca = self.p().module_ast_const(self.unsup_callee.module);
             let nd = ca.at_const(self.unsup_callee.node);
             out.push_str("the call of '");
             if nd.kind == NodeKind::NODE_FUNCTION {
@@ -4095,7 +4123,7 @@ extend Interp {
             return false;
         }
         // Only an instance of the extended declaration binds its parameters.
-        let xa = unsafe &*self.p().module_ast_const(fm);
+        let xa = self.p().module_ast_const(fm);
         let pat = self.tof(fm, xa, xa.ext(ext).extend_def.target_type);
         let mut pi = TyInstance {};
         if pat != TYPE_NONE && xa.targs_of(pat, &mut pi) && (pi.module != rdm || pi.decl != rdn) {
@@ -4113,7 +4141,7 @@ extend Interp {
         b: &ir::CoreBody,
         start: u32,
         fm: ModuleId,
-        ids: *const NodeId,
+        ids: []NodeId,
         n: u32,
     ) bool {
         for i in 0..n {
@@ -4125,7 +4153,7 @@ extend Interp {
             if self.ty_no_const(am2, at2, 0) {
                 return false;
             }
-            if !self.subst_add(binds, fm, unsafe ids[i as usize], am2, at2) {
+            if !self.subst_add(binds, fm, ids[i as usize], am2, at2) {
                 return false;
             }
         }
@@ -4146,7 +4174,7 @@ extend Interp {
         fnode: NodeId,
         args: &mut Vector<IVal>,
     ) bool {
-        let fa = unsafe &*self.p().module_ast_const(fm);
+        let fa = self.p().module_ast_const(fm);
         let ps = fa.ext(fnode).function.params;
         let n = (t.args_len as usize).min(ps.len as usize);
         for i in 0..n {
@@ -4154,16 +4182,16 @@ extend Interp {
             if i == 0 && v.kind == IV_PTR {
                 // A by-value scalar receiver reached through a reference (`x.wrapping_sub(1)` with
                 // `x: &u32`): the call reads the referent, as the emitted C does.
-                let pn0 = fa.at_const(unsafe fa.list(ps)[0]);
+                let pn0 = fa.at_const(fa.list(ps)[0]);
                 let pt0 = if pn0.kind == NodeKind::NODE_PARAMETER && pn0.as_data.parameter.ty != NODE_NONE {
                     self.tof(fm, fa, pn0.as_data.parameter.ty)
                 } else {
                     TYPE_NONE
                 };
                 let ot = b.operand(b.oper_arg(t.args_start as usize)).ty;
-                if pt0 != TYPE_NONE && fa.type_at(pt0).kind == TypeKind::TYPE_BUILTIN && ot != TYPE_NONE && (unsafe &*self.p().module_ast_const(
+                if pt0 != TYPE_NONE && fa.type_at(pt0).kind == TypeKind::TYPE_BUILTIN && ot != TYPE_NONE && self.p().module_ast_const(
                     b.module,
-                )).type_at(ot).kind == TypeKind::TYPE_REFERENCE {
+                ).type_at(ot).kind == TypeKind::TYPE_REFERENCE {
                     let mut lv = none();
                     if !self.loadp(v, &mut lv) {
                         return false;
@@ -4175,7 +4203,7 @@ extend Interp {
             if v.kind == IV_PTR {
                 continue;
             }
-            let pn = fa.at_const(unsafe fa.list(ps)[i]);
+            let pn = fa.at_const(fa.list(ps)[i]);
             if pn.kind != NodeKind::NODE_PARAMETER || pn.as_data.parameter.ty == NODE_NONE {
                 continue;
             }
@@ -4199,7 +4227,7 @@ extend Interp {
                 if obj == 0 {
                     return false;
                 }
-                unsafe (*self.obj_ptr(obj)).slots.set(0, v);
+                self.obj_mut(obj).slots.set(0, v);
             }
             args.set(i, iv_ptr(fm, pty, obj, slot));
         }
@@ -4244,7 +4272,7 @@ extend Interp {
                 clos_ty = fv.ty;
                 let ncap = unsafe (*op).slots.len();
                 for ci in 0..ncap {
-                    args.push(unsafe (*self.obj_ptr(fv.i as u32)).slots[ci]);
+                    args.push(self.obj_ref(fv.i as u32).slots[ci]);
                 }
             } else {
                 return self.fail();
@@ -4255,16 +4283,14 @@ extend Interp {
             let mut ctm = clos_tm;
             let mut ctt = clos_ty;
             let _ = self.rty(clos_tm, clos_ty, &mut ctm, &mut ctt);
-            let cy = *unsafe (*self.p().module_ast_const(ctm)).type_at(ctt);
+            let cy = *self.p().module_ast_const(ctm).type_at(ctt);
             if cy.fn_inst() {
-                let it = *unsafe (*self.p().module_ast_const(ctm)).instance(cy.as_data.fnp.sig);
+                let it = *self.p().module_ast_const(ctm).instance(cy.as_data.fnp.sig);
                 let mut pbuf: [NodeId; 8] = [[0] = NODE_NONE];
-                let np = unsafe (*self.p().module_ast_const(it.module)).fn_enclosing_generics(it.decl, &mut pbuf[0]);
+                let np = self.p().module_ast_const(it.module).fn_enclosing_generics(it.decl, &mut pbuf[0]);
                 let mut k: u32 = 0;
                 while k < np && k < it.n as u32 {
-                    binds.push(
-                        ISub { pmod: it.module, pnode: pbuf[k as usize], am: ctm, at: unsafe it.args[k as usize] },
-                    );
+                    binds.push(ISub { pmod: it.module, pnode: pbuf[k as usize], am: ctm, at: it.args[k as usize] });
                     k += 1;
                 }
             }
@@ -4277,7 +4303,7 @@ extend Interp {
                 // by now (its kept body is looked up under its own node).
                 closure = true;
             } else {
-                let da = unsafe &*self.p().module_ast_const(fm);
+                let da = self.p().module_ast_const(fm);
                 let k = da.at_const(fnode).kind;
                 if closure || k == NodeKind::NODE_CLOSURE {
                     closure = true;
@@ -4360,7 +4386,7 @@ extend Interp {
                 }
                 // peel references/pointers to the receiver value type, re-resolving each hop
                 for _ in 0..3 {
-                    let y2 = *(unsafe &*self.p().module_ast_const(sm2)).type_at(st2);
+                    let y2 = *self.p().module_ast_const(sm2).type_at(st2);
                     if y2.kind != TypeKind::TYPE_REFERENCE && y2.kind != TypeKind::TYPE_POINTER {
                         break;
                     }
@@ -4378,13 +4404,13 @@ extend Interp {
                 let mut ram: [ModuleId; OBJ_ARGS] = [[0] = 0];
                 let mut rat: [TypeId; OBJ_ARGS] = [[0] = TYPE_NONE];
                 let mut rb = BuiltinType::BT_COUNT;
-                let yr = *(unsafe &*self.p().module_ast_const(sm2)).type_at(st2);
+                let yr = *self.p().module_ast_const(sm2).type_at(st2);
                 if yr.kind == TypeKind::TYPE_BUILTIN {
-                    rb = unsafe yr.as_data.builtin;
+                    rb = yr.builtin();
                 } else if !self.recv_of(sm2, st2, &mut rdm, &mut rdn, &mut rn, &mut ram[0], &mut rat[0]) {
                     return self.fail();
                 }
-                let fa0 = unsafe &*self.p().module_ast_const(fm);
+                let fa0 = self.p().module_ast_const(fm);
                 let mnm = fa0.at_const(fa0.ext_name(fnode)).as_data.name.text;
                 if rb != BuiltinType::BT_COUNT {
                     // A builtin receiver's conformances target its core declaration.
@@ -4422,18 +4448,18 @@ extend Interp {
                     kext = ext;
                     let own = self.ext_own_method(ext, fm, mnm);
                     if own.node == NODE_NONE {
-                        let di = *(unsafe &*self.p().module_ast_const(b.module)).instance(
-                            (unsafe &*self.p().module_ast_const(b.module)).type_at(t.iface).as_data.inst,
+                        let di = *self.p().module_ast_const(b.module).instance(
+                            self.p().module_ast_const(b.module).type_at(t.iface).as_data.inst,
                         );
                         let igens = fa0.ext(container).interface_def.generics;
                         let mut gi: u32 = 0;
                         while gi < igens.len && gi < di.n as u32 {
                             let mut wm: ModuleId = 0;
                             let mut wt = TYPE_NONE;
-                            if !self.rty_ground(b.module, unsafe di.args[gi as usize], &mut wm, &mut wt) || !self.subst_add(
+                            if !self.rty_ground(b.module, di.args[gi as usize], &mut wm, &mut wt) || !self.subst_add(
                                 &mut binds,
                                 fm,
-                                unsafe fa0.list(igens)[gi as usize],
+                                fa0.list(igens)[gi as usize],
                                 wm,
                                 wt,
                             ) {
@@ -4478,7 +4504,7 @@ extend Interp {
                     mk
                 };
                 if md.node != NODE_NONE && kext.node != NODE_NONE && ext_keyed(
-                    unsafe &*self.p().module_ast_const(kext.module),
+                    self.p().module_ast_const(kext.module),
                     kext.node,
                 ) {
                     // A keyed conformance's method: every parameter of its extend is bound here.
@@ -4498,7 +4524,7 @@ extend Interp {
                 if md.node != NODE_NONE {
                     fm = md.module;
                     fnode = md.node;
-                    let fa1 = unsafe &*self.p().module_ast_const(fm);
+                    let fa1 = self.p().module_ast_const(fm);
                     if fa1.at_const(fnode).kind != NodeKind::NODE_FUNCTION || fa1.ext(fnode).function.body == NODE_NONE {
                         return self.fail();
                     }
@@ -4522,7 +4548,7 @@ extend Interp {
             {
                 // a bodyless callee survives only long enough for the interface dispatch above
                 // to redirect it; anything still without a body cannot fold
-                let fa9 = unsafe &*self.p().module_ast_const(fm);
+                let fa9 = self.p().module_ast_const(fm);
                 if fa9.ext(fnode).function.body == NODE_NONE {
                     return self.fail();
                 }
@@ -4531,7 +4557,7 @@ extend Interp {
             // instance, the function's own from the call's type arguments
             let mut ext = NODE_NONE;
             if !ext_bound && self.container_of(fm, fnode, &mut ext) == 1 {
-                let xa = unsafe &*self.p().module_ast_const(fm);
+                let xa = self.p().module_ast_const(fm);
                 let xgens = xa.ext(ext).extend_def.generics;
                 if xgens.len != 0 {
                     // the receiver's instance binds the extend parameters; a receiver-less
@@ -4560,7 +4586,7 @@ extend Interp {
                     }
                     if !bound {
                         // The leading type arguments are the extend's only ahead of the function's own.
-                        let own = (unsafe &*self.p().module_ast_const(fm)).ext(fnode).function.generics.len;
+                        let own = self.p().module_ast_const(fm).ext(fnode).function.generics.len;
                         if t.targs_len < xgens.len + own {
                             return self.fail();
                         }
@@ -4570,7 +4596,7 @@ extend Interp {
                     }
                 }
             }
-            let fa = unsafe &*self.p().module_ast_const(fm);
+            let fa = self.p().module_ast_const(fm);
             let fg = fa.ext(fnode).function.generics;
             if fg.len != 0 {
                 if t.targs_len < fg.len {
@@ -4608,7 +4634,7 @@ extend Interp {
         // promotable (silent ones synthesize the definite trap once the package is fully typed).
         let mut is_constfn = false;
         if !closure {
-            let fa2 = unsafe &*self.p().module_ast_const(fm);
+            let fa2 = self.p().module_ast_const(fm);
             is_constfn = fa2.ext(fnode).function.is_const();
         }
         let bidx = self.body_of(fm, fnode, &binds, closure);
@@ -4650,7 +4676,7 @@ extend Interp {
                 return false;
             }
         }
-        unsafe self.fstack[self.nframes as usize] = DefId { module: fm, node: fnode };
+        self.fstack[self.nframes as usize] = DefId { module: fm, node: fnode };
         self.nframes += 1;
         // the call's region: its frame and what it allocates, released at its return
         let l0 = self.lvl;
@@ -4685,7 +4711,8 @@ extend Interp {
                 return false;
             }
             for k in 0..self.rets.len() {
-                unsafe (*self.obj_ptr(id)).slots.set(k, *self.rets.at(k));
+                let rv = *self.rets.at(k);
+                self.obj_mut(id).slots.set(k, rv);
             }
             let dty = b.place(b.dest_arg(t.dests_start as usize)).ty;
             r = IVal { kind: IV_OBJ, tm: b.module, ty: self.vty(b, dty), i: id, f: 0.0 };
@@ -4711,7 +4738,7 @@ extend Interp {
 
     // The C symbol of extern function `fnode` of module `fm`: its `@import` string, else its name.
     const fn c_sym(self: &Self, fm: ModuleId, fnode: NodeId) tok::Span {
-        let da = unsafe &*self.p().module_ast_const(fm);
+        let da = self.p().module_ast_const(fm);
         let pin = da.attr_of(fnode, AttrKind::ATTR_IMPORT);
         if pin != null {
             return unsafe (*pin).str_span;
@@ -4726,7 +4753,7 @@ extend Interp {
         if lm < 0 {
             return NODE_NONE;
         }
-        let la = unsafe &*self.p().module_ast_const(lm as ModuleId);
+        let la = self.p().module_ast_const(lm as ModuleId);
         let ls = self.src_of(lm as ModuleId);
         if !self.libm_built {
             self.libm_built = true;
@@ -4774,8 +4801,8 @@ extend Interp {
         if o == 0 {
             return false;
         }
-        unsafe (*self.obj_ptr(o)).heap = 1;
-        unsafe (*self.obj_ptr(o)).bytes = bytes;
+        self.obj_mut(o).heap = 1;
+        self.obj_mut(o).bytes = bytes;
         *out = iv_ptr(tm, ty, o, 0);
         return true;
     }
@@ -4789,21 +4816,22 @@ extend Interp {
         while self.esc_work.len() != 0 {
             let oid = self.esc_work[self.esc_work.len() - 1];
             self.esc_work.truncate(self.esc_work.len() - 1);
-            let o = self.obj_ptr(oid);
-            for k in 0..unsafe (*o).slots.len() {
-                let sv = unsafe (*o).slots[k];
+            let nslots = self.obj_ref(oid).slots.len();
+            for k in 0..nslots {
+                let sv = self.obj_ref(oid).slots[k];
                 if sv.kind == IV_OBJ {
-                    let c = self.obj_ptr(sv.i as u32);
-                    if c != null && unsafe (*c).dead == 0 {
-                        self.esc_work.push(sv.i as u32);
+                    let cid = sv.i as u32;
+                    if self.obj_valid(cid) && self.obj_ref(cid).dead == 0 {
+                        self.esc_work.push(cid);
                     }
                 }
             }
-            if unsafe (*o).unchg == 0 {
-                self.live_slots -= (unsafe (*o).slots.len()) as u64;
+            if self.obj_ref(oid).unchg == 0 {
+                self.live_slots -= nslots as u64;
             }
-            unsafe (*o).slots.clear();
-            unsafe (*o).dead = DEAD_FREED;
+            let o = self.obj_mut(oid);
+            o.slots.clear();
+            o.dead = DEAD_FREED;
         }
     }
 
@@ -4816,7 +4844,7 @@ extend Interp {
             },
             None => {},
         }
-        let da = unsafe &*self.p().module_ast_const(fm);
+        let da = self.p().module_ast_const(fm);
         let nm = da.at_const(da.ext_name(fnode)).as_data.name.text;
         let mut tag: u16 = FO_NONE;
         if is_extern {
@@ -4850,13 +4878,13 @@ extend Interp {
             let fd = da.ext(fnode).function;
             let mut ext = NODE_NONE;
             if fd.is_const() && fd.body != NODE_NONE && fd.generics.len == 0 && self.container_of(fm, fnode, &mut ext) == 1 {
-                let xd = unsafe da.ext(ext).extend_def;
+                let xd = da.ext_extend(ext);
                 if xd.generics.len == 0 && xd.interface_type == NODE_NONE && xd.target_type != NODE_NONE {
                     let tty = self.tof(fm, da, xd.target_type);
                     if tty != TYPE_NONE {
                         let ty = *da.type_at(tty);
                         if ty.kind == TypeKind::TYPE_BUILTIN {
-                            let bt = unsafe ty.as_data.builtin;
+                            let bt = ty.builtin();
                             if bt_signed(bt) || bt_unsigned(bt) && bt != BuiltinType::BT_CHAR {
                                 let op = if self.span_is(fm, nm, "wrapping_add") {
                                     FO_WADD
@@ -5119,7 +5147,7 @@ extend Interp {
         fnode: NodeId,
         args: &Vector<IVal>,
     ) bool {
-        let da = unsafe &*self.p().module_ast_const(fm);
+        let da = self.p().module_ast_const(fm);
         let nm = da.at_const(da.ext_name(fnode)).as_data.name.text;
         let nargs = args.len();
         // The memory routines dispatch on the lowering's verified tag; a call through a function
@@ -5169,7 +5197,7 @@ extend Interp {
                         return false;
                     }
                 }
-                unsafe (*self.obj_ptr(pid)).bytes = nbytes;
+                self.obj_mut(pid).bytes = nbytes;
                 out = iv_ptr(b.module, rt, pid, 0);
             }
         } else if self.span_is(fm, nm, "free") || self.span_is(fm, nm, "sc_lk_free_sized") {
@@ -5308,7 +5336,7 @@ extend Interp {
                 if args.at(i).kind != IV_FLOAT {
                     return self.fail();
                 }
-                unsafe inv[i] = args.at(i).f;
+                inv[i] = args.at(i).f;
             }
             let mut v: f64 = 0.0;
             let mut okm = false;
@@ -5366,31 +5394,30 @@ extend Interp {
             *out = *args.at(0);
             return true;
         }
-        let blk = self.obj_ptr(pid);
-        if blk == null || unsafe (*blk).heap == 0 {
+        if !self.obj_valid(pid) || self.obj_ref(pid).heap == 0 {
             return self.fail();
         }
-        if unsafe (*blk).dead != 0 {
-            return self.dead_trap(unsafe (*blk).dead);
+        if self.obj_ref(pid).dead != 0 {
+            let d = self.obj_ref(pid).dead;
+            return self.dead_trap(d);
         }
-        if unsafe (*blk).et == TYPE_NONE && pv_off(*args.at(0)) == 0 {
-            let bytes = unsafe (*blk).bytes;
+        if self.obj_ref(pid).et == TYPE_NONE && pv_off(*args.at(0)) == 0 {
+            let bytes = self.obj_ref(pid).bytes;
             if !self.obj_resize(pid, bytes) {
                 return false;
             }
-            let b2 = self.obj_ptr(pid);
-            unsafe (*b2).em = 0;
-            unsafe (*b2).et = Ast::builtin(BuiltinType::BT_U8);
-            unsafe (*b2).esz = 1;
+            let b2 = self.obj_mut(pid);
+            b2.em = 0;
+            b2.et = Ast::builtin(BuiltinType::BT_U8);
+            b2.esz = 1;
         }
-        let bb = self.obj_ptr(pid);
-        let esz = unsafe (*bb).esz;
+        let esz = self.obj_ref(pid).esz;
         if esz == 0 || n % esz != 0 {
             return self.fail();
         }
         let count = n / esz;
         let off = pv_off(*args.at(0)) as u64;
-        if off + count > (unsafe (*bb).slots.len()) as u64 {
+        if off + count > self.obj_ref(pid).slots.len() as u64 {
             self.it_trap(IT_TRAP_UB_OOB, "out-of-bounds access");
             return false;
         }
@@ -5401,7 +5428,9 @@ extend Interp {
             if args.at(1).i != 0 {
                 return self.fail();
             }
-            fill = self.zero_of(unsafe (*bb).em, unsafe (*bb).et, 0);
+            let bem = self.obj_ref(pid).em;
+            let bet = self.obj_ref(pid).et;
+            fill = self.zero_of(bem, bet, 0);
             if fill.kind == IV_NONE {
                 return self.fail();
             }
@@ -5416,13 +5445,13 @@ extend Interp {
         if v.ty == TYPE_NONE {
             return false;
         }
-        let a = unsafe &*self.p().module_ast_const(v.tm);
+        let a = self.p().module_ast_const(v.tm);
         let y = *a.type_at(v.ty);
         if y.kind != TypeKind::TYPE_POINTER && y.kind != TypeKind::TYPE_REFERENCE {
             return false;
         }
         let e = *a.type_at(y.as_data.elem);
-        return e.kind == TypeKind::TYPE_BUILTIN && (unsafe e.as_data.builtin == BuiltinType::BT_U8 || unsafe e.as_data.builtin == BuiltinType::BT_I8 || unsafe e.as_data.builtin == BuiltinType::BT_CHAR);
+        return e.kind == TypeKind::TYPE_BUILTIN && (e.builtin() == BuiltinType::BT_U8 || e.builtin() == BuiltinType::BT_I8 || e.builtin() == BuiltinType::BT_CHAR);
     }
 
     // memcpy, or memmove when `mv`: an overlapping move copies from the end down when the
@@ -5443,37 +5472,39 @@ extend Interp {
         if did == 0 || sid == 0 {
             return self.fail();
         }
-        let dp = self.obj_ptr(did);
-        let sp2 = self.obj_ptr(sid);
-        if dp == null || sp2 == null {
+        if !self.obj_valid(did) || !self.obj_valid(sid) {
             return self.fail();
         }
-        if unsafe (*dp).dead != 0 || unsafe (*sp2).dead != 0 {
-            return self.dead_trap(pick(unsafe (*dp).dead != 0, unsafe (*dp).dead, unsafe (*sp2).dead));
+        let ddead = self.obj_ref(did).dead;
+        let sdead = self.obj_ref(sid).dead;
+        if ddead != 0 || sdead != 0 {
+            return self.dead_trap(pick(ddead != 0, ddead, sdead));
         }
         // A fresh HEAP block with no element type yet adopts the source's, exactly as memset does.
         // An inline array (String's small buffer) is not a heap block and must not be reshaped.
-        if unsafe (*dp).heap != 0 && unsafe (*dp).et == TYPE_NONE && pv_off(*args.at(0)) == 0 && unsafe (*sp2).esz != 0 {
-            let bytes = unsafe (*dp).bytes;
-            let esz0 = unsafe (*sp2).esz;
+        if self.obj_ref(did).heap != 0 && self.obj_ref(did).et == TYPE_NONE && pv_off(*args.at(0)) == 0 && self.obj_ref(
+            sid,
+        ).esz != 0 {
+            let bytes = self.obj_ref(did).bytes;
+            let esz0 = self.obj_ref(sid).esz;
+            let sem = self.obj_ref(sid).em;
+            let set = self.obj_ref(sid).et;
             if bytes % esz0 == 0 && self.obj_resize(did, bytes / esz0) {
-                let d2 = self.obj_ptr(did);
-                unsafe (*d2).em = unsafe (*sp2).em;
-                unsafe (*d2).et = unsafe (*sp2).et;
-                unsafe (*d2).esz = esz0;
+                let d2 = self.obj_mut(did);
+                d2.em = sem;
+                d2.et = set;
+                d2.esz = esz0;
             }
         }
-        let db = self.obj_ptr(did);
-        let sb = self.obj_ptr(sid);
-        let mut esz = unsafe (*db).esz;
-        if unsafe (*db).heap == 0 {
+        let mut esz = self.obj_ref(did).esz;
+        if self.obj_ref(did).heap == 0 {
             esz = 0;
             if self.ptr_elem_is_byte(*args.at(0)) {
                 esz = 1;
             }
         }
-        let mut ssz = unsafe (*sb).esz;
-        if unsafe (*sb).heap == 0 {
+        let mut ssz = self.obj_ref(sid).esz;
+        if self.obj_ref(sid).heap == 0 {
             ssz = 0;
             if self.ptr_elem_is_byte(*args.at(1)) {
                 ssz = 1;
@@ -5485,7 +5516,7 @@ extend Interp {
         let count = n / esz;
         let doff = pv_off(*args.at(0)) as u64;
         let soff = pv_off(*args.at(1)) as u64;
-        if doff + count > (unsafe (*db).slots.len()) as u64 || soff + count > (unsafe (*sb).slots.len()) as u64 {
+        if doff + count > self.obj_ref(did).slots.len() as u64 || soff + count > self.obj_ref(sid).slots.len() as u64 {
             self.it_trap(IT_TRAP_UB_OOB, "out-of-bounds access");
             return false;
         }
@@ -5496,7 +5527,7 @@ extend Interp {
             } else {
                 k
             };
-            let sv = unsafe (*self.obj_ptr(sid)).slots[(soff + i) as usize];
+            let sv = self.obj_ref(sid).slots[(soff + i) as usize];
             if sv.kind == IV_NONE {
                 return self.fail();
             }
@@ -5511,9 +5542,9 @@ extend Interp {
     }
 
     // Whether `o`, reached through pointer `p`, holds 1-byte elements.
-    const fn byte_block(self: &Self, o: *const IObj, p: IVal) bool {
-        if unsafe (*o).heap != 0 {
-            return unsafe (*o).esz == 1;
+    const fn byte_block(self: &Self, o: &IObj, p: IVal) bool {
+        if o.heap != 0 {
+            return o.esz == 1;
         }
         return self.ptr_elem_is_byte(p);
     }
@@ -5529,26 +5560,31 @@ extend Interp {
             *out = iv_int(b.module, rt, 0);
             return true;
         }
-        let b1 = self.obj_ptr(pv_obj(*args.at(0)));
-        let b2 = self.obj_ptr(pv_obj(*args.at(1)));
+        let id1 = pv_obj(*args.at(0));
+        let id2 = pv_obj(*args.at(1));
         // Byte-exact comparison is modeled for 1-byte elements: a heap block of bytes, or (as in
         // `mem_cpy`) an inline byte array such as String's small buffer, judged by the pointer's type.
-        if b1 == null || b2 == null || !self.byte_block(b1, *args.at(0)) || !self.byte_block(b2, *args.at(1)) {
+        if !self.obj_valid(id1) || !self.obj_valid(id2) || !self.byte_block(self.obj_ref(id1), *args.at(0)) || !self.byte_block(
+            self.obj_ref(id2),
+            *args.at(1),
+        ) {
             return self.fail();
         }
-        if unsafe (*b1).dead != 0 || unsafe (*b2).dead != 0 {
-            return self.dead_trap(pick(unsafe (*b1).dead != 0, unsafe (*b1).dead, unsafe (*b2).dead));
+        let d1 = self.obj_ref(id1).dead;
+        let d2 = self.obj_ref(id2).dead;
+        if d1 != 0 || d2 != 0 {
+            return self.dead_trap(pick(d1 != 0, d1, d2));
         }
         let o1 = pv_off(*args.at(0)) as u64;
         let o2 = pv_off(*args.at(1)) as u64;
-        if o1 + n > (unsafe (*b1).slots.len()) as u64 || o2 + n > (unsafe (*b2).slots.len()) as u64 {
+        if o1 + n > self.obj_ref(id1).slots.len() as u64 || o2 + n > self.obj_ref(id2).slots.len() as u64 {
             self.it_trap(IT_TRAP_UB_OOB, "out-of-bounds access");
             return false;
         }
         let mut r: i64 = 0;
         for i in 0..n {
-            let s1 = unsafe (*b1).slots[(o1 + i) as usize];
-            let s2 = unsafe (*b2).slots[(o2 + i) as usize];
+            let s1 = self.obj_ref(id1).slots[(o1 + i) as usize];
+            let s2 = self.obj_ref(id2).slots[(o2 + i) as usize];
             if s1.kind != IV_INT || s2.kind != IV_INT {
                 let _ = self.bail(); // uninitialized bytes: not comparable
                 return false;
@@ -5571,12 +5607,12 @@ extend Interp {
 
     /// Field/tuple-member count of aggregate decl `(dm, dn)` -- `type_info::<T>().fields.len`.
     pub(package) fn field_count(self: &Self, dm: ModuleId, dn: NodeId) u32 {
-        let a = unsafe &*self.p().module_ast_const(dm);
-        let is_tuple = unsafe a.ext(dn).aggregate.is_tuple;
+        let a = self.p().module_ast_const(dm);
+        let is_tuple = a.ext_agg(dn).is_tuple;
         let ms = a.ext(dn).aggregate.members;
         let mut n: u32 = 0;
         for i in 0..ms.len {
-            let fid = unsafe a.list(ms)[i as usize];
+            let fid = a.list(ms)[i as usize];
             if !is_tuple && a.at_const(fid).kind != NodeKind::NODE_FIELD {
                 continue;
             }
@@ -5587,24 +5623,24 @@ extend Interp {
 
     // Field ordinal of decl `sub` inside its aggregate (payload fields ride the variant slot walk).
     fn field_ordinal(self: &Self, dm: ModuleId, owner: NodeId, sub: NodeId) i64 {
-        let a = unsafe &*self.p().module_ast_const(dm);
+        let a = self.p().module_ast_const(dm);
         let ms = a.ext(owner).aggregate.members;
         if a.at_const(owner).kind == NodeKind::NODE_ENUM {
             // a struct-payload member (after a downcast): its position in its variant's payload
             for i in 0..ms.len {
-                let pl = a.at_const(unsafe a.list(ms)[i as usize]).as_data.variant.payload;
+                let pl = a.at_const(a.list(ms)[i as usize]).as_data.variant.payload;
                 for k in 0..pl.len {
-                    if unsafe a.list(pl)[k as usize] == sub {
+                    if a.list(pl)[k as usize] == sub {
                         return k;
                     }
                 }
             }
             return -1;
         }
-        let is_tuple = unsafe a.ext(owner).aggregate.is_tuple;
+        let is_tuple = a.ext_agg(owner).is_tuple;
         let mut ord: i64 = 0;
         for i in 0..ms.len {
-            let fid = unsafe a.list(ms)[i as usize];
+            let fid = a.list(ms)[i as usize];
             // tuple members are bare type nodes; named members are NODE_FIELD
             if !is_tuple && a.at_const(fid).kind != NodeKind::NODE_FIELD {
                 continue;
@@ -5645,7 +5681,7 @@ extend Interp {
             None => {},
         }
         let mut dv = DeclView { p: -1, l: -1, fp: -1, fl: -1, kind: 0 };
-        let k = (unsafe &*self.p().module_ast_const(dm)).at_const(dn).kind;
+        let k = self.p().module_ast_const(dm).at_const(dn).kind;
         if k == NodeKind::NODE_STRUCT || k == NodeKind::NODE_ENUM {
             // only an aggregate has fields (a closure object's decl is its closure node)
             dv.fp = self.ti_findf(dm, dn, "ptr");
@@ -5692,7 +5728,7 @@ extend Interp {
             },
             None => {},
         }
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         if a.at_const(cnode).kind == NodeKind::NODE_FUNCTION {
             return IVal { kind: IV_FN, tm: m, ty: TYPE_NONE, i: m as i64 << 32 | cnode as i64, f: 0.0 };
         }
@@ -5703,7 +5739,7 @@ extend Interp {
             while i2 < self.subst.len() {
                 let sb2 = *self.subst.at(i2);
                 if sb2.pmod == m && sb2.pnode == cnode {
-                    let ya = unsafe &*self.p().module_ast_const(sb2.am);
+                    let ya = self.p().module_ast_const(sb2.am);
                     if ya.type_valid(sb2.at) {
                         let yv = *ya.type_at(sb2.at);
                         if yv.kind == TypeKind::TYPE_CONST {
@@ -5771,7 +5807,7 @@ extend Interp {
         if a.at_const(cnode).kind != NodeKind::NODE_CONST {
             return self.bail();
         }
-        let cd = unsafe a.at_const(cnode).as_data.const_def;
+        let cd = a.at_const(cnode).as_const_def();
         if cd.value == NODE_NONE || cd.is_extern || cd.is_static_mut {
             return self.bail();
         }
@@ -6034,21 +6070,21 @@ extend Interp {
         let mut rat: [TypeId; OBJ_ARGS] = [[0] = TYPE_NONE];
         for i in 0..n {
             let t0 = b.targ_pool[c.targ_start() as usize + i];
-            let y0 = *(unsafe &*self.p().module_ast_const(b.module)).type_at(t0);
+            let y0 = *self.p().module_ast_const(b.module).type_at(t0);
             if y0.kind == TypeKind::TYPE_GENERIC {
-                unsafe rpm[i] = y0.module;
-                unsafe rpn[i] = y0.as_data.decl;
+                rpm[i] = y0.module;
+                rpn[i] = y0.as_data.decl;
             }
             let mut gm: ModuleId = 0;
             let mut gt = TYPE_NONE;
             if !self.rty(b.module, t0, &mut gm, &mut gt) {
                 return self.bail();
             }
-            if !(unsafe &*self.p().module_ast_const(gm)).type_concrete(gt) || self.ty_no_const(gm, gt, 0) {
+            if !self.p().module_ast_const(gm).type_concrete(gt) || self.ty_no_const(gm, gt, 0) {
                 return self.bail();
             }
-            unsafe ram[i] = gm;
-            unsafe rat[i] = gt;
+            ram[i] = gm;
+            rat[i] = gt;
         }
         return self.inst_value(c.item.module, c.item.node, &rpm[0], &rpn[0], &ram[0], &rat[0], n);
     }
@@ -6068,7 +6104,7 @@ extend Interp {
         n: usize,
     ) IVal {
         let mut ext = NODE_NONE;
-        let ca = unsafe &*self.p().module_ast_const(m);
+        let ca = self.p().module_ast_const(m);
         if ca.at_const(cnode).kind != NodeKind::NODE_CONST {
             return self.bail();
         }
@@ -6077,7 +6113,7 @@ extend Interp {
             if !self.bind_extend(&mut binds, m, ext, n as u8, am, at) {
                 return self.bail();
             }
-        } else if unsafe ca.at_const(cnode).as_data.const_def.is_local {
+        } else if ca.at_const(cnode).as_const_def().is_local {
             for i in 0..n {
                 if unsafe pn[i] == NODE_NONE || !self.subst_add(
                     &mut binds,
@@ -6154,9 +6190,9 @@ extend Interp {
     /// const-generic parameter's binding) has one cell per frame. 0 when the value fails.
     fn item_cell(self: &mut Self, it: DefId) u32 {
         let key = it.module as u64 << 32 | it.node as u64;
-        let nd = (unsafe &*self.p().module_ast_const(it.module)).at_const(it.node);
+        let nd = self.p().module_ast_const(it.module).at_const(it.node);
         let is_const = nd.kind == NodeKind::NODE_CONST;
-        let is_static = is_const && unsafe nd.as_data.const_def.is_static_mut;
+        let is_static = is_const && nd.as_const_def().is_static_mut;
         switch self.item_cells.get(&key) {
             Some(c) => {
                 // a cell a rolled-back speculation created is gone, or its id names another object
@@ -6180,9 +6216,9 @@ extend Interp {
         }
         self.store(cell, 0, v);
         if is_const {
-            unsafe (*self.obj_ptr(cell)).item = pick(is_static, 2u8, 1u8);
-            unsafe (*self.obj_ptr(cell)).dm = it.module;
-            unsafe (*self.obj_ptr(cell)).dn = it.node;
+            self.obj_mut(cell).item = pick(is_static, 2u8, 1u8);
+            self.obj_mut(cell).dm = it.module;
+            self.obj_mut(cell).dn = it.node;
             self.item_cells.insert(key, cell);
         }
         return cell;
@@ -6240,8 +6276,8 @@ extend Interp {
     }
 
     fn item_queue(self: &mut Self, d: DefId, work: &mut Vector<u64>, ready: &mut Vector<bool>) {
-        let nd = (unsafe &*self.p().module_ast_const(d.module)).at_const(d.node);
-        if nd.kind != NodeKind::NODE_CONST || nd.as_data.const_def.value == NODE_NONE || unsafe nd.as_data.const_def.is_extern || unsafe nd.as_data.const_def.is_static_mut {
+        let nd = self.p().module_ast_const(d.module).at_const(d.node);
+        if nd.kind != NodeKind::NODE_CONST || nd.as_data.const_def.value == NODE_NONE || nd.as_const_def().is_extern || nd.as_const_def().is_static_mut {
             return;
         }
         let key = d.module as u64 << 32 | d.node as u64;
@@ -6297,7 +6333,7 @@ extend Interp {
         if own {
             dsteps = self.trap_steps;
             for i in self.nframes..self.trap_nframes as u32 {
-                frames.push(unsafe self.trap_stack[i as usize]);
+                frames.push(self.trap_stack[i as usize]);
             }
         }
         return ItemFail {
@@ -6322,7 +6358,7 @@ extend Interp {
             self.trap_span = self.top_span;
             let mut n = self.nframes;
             for i in 0..n {
-                unsafe self.trap_stack[i as usize] = unsafe self.fstack[i as usize];
+                self.trap_stack[i as usize] = self.fstack[i as usize];
             }
             let frames = if dead {
                 &self.item_dead_frames
@@ -6331,7 +6367,7 @@ extend Interp {
             };
             for i in 0..f.flen {
                 if n < IT_MAX_FRAMES {
-                    unsafe self.trap_stack[n as usize] = *frames.at((f.fstart + i) as usize);
+                    self.trap_stack[n as usize] = *frames.at((f.fstart + i) as usize);
                     n += 1;
                 }
             }
@@ -6439,19 +6475,18 @@ extend Interp {
         if block == 0 {
             return none();
         }
-        let bo = self.obj_ptr(block);
-        unsafe (*bo).heap = 1;
-        unsafe (*bo).bytes = nb + 1;
-        unsafe (*bo).em = 0;
-        unsafe (*bo).et = Ast::builtin(BuiltinType::BT_U8);
-        unsafe (*bo).esz = 1;
+        self.obj_mut(block).heap = 1;
+        self.obj_mut(block).bytes = nb + 1;
+        self.obj_mut(block).em = 0;
+        self.obj_mut(block).et = Ast::builtin(BuiltinType::BT_U8);
+        self.obj_mut(block).esz = 1;
         for k in 0..nb {
-            unsafe (*self.obj_ptr(block)).slots.set(
+            self.obj_mut(block).slots.set(
                 k as usize,
                 iv_int(0, Ast::builtin(BuiltinType::BT_U8), unsafe ptr[k as usize]),
             );
         }
-        unsafe (*self.obj_ptr(block)).slots.set(nb as usize, iv_int(0, Ast::builtin(BuiltinType::BT_U8), 0));
+        self.obj_mut(block).slots.set(nb as usize, iv_int(0, Ast::builtin(BuiltinType::BT_U8), 0));
         if as_ptr {
             return iv_ptr(0, ty, block, 0);
         }
@@ -6467,15 +6502,15 @@ extend Interp {
         if so == 0 {
             return none();
         }
-        unsafe (*self.obj_ptr(so)).slots.set(dv.fp as usize, iv_ptr(0, TYPE_NONE, block, 0));
-        unsafe (*self.obj_ptr(so)).slots.set(dv.fl as usize, iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), nb));
+        self.obj_mut(so).slots.set(dv.fp as usize, iv_ptr(0, TYPE_NONE, block, 0));
+        self.obj_mut(so).slots.set(dv.fl as usize, iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), nb));
         return IVal { kind: IV_OBJ, tm: tm, ty: ty, i: so, f: 0.0 };
     }
 
     // A `str` value of type `ty` (of module `m`) over a static copy of `bytes`; for a pointer type, the
     // copy's address.
     fn str_object(self: &mut Self, m: ModuleId, ty: TypeId, bytes: &mut Vector<u8>) IVal {
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         let mut dm: ModuleId = 0;
         let mut dn = NODE_NONE;
         let ptr = ty != TYPE_NONE && a.type_at(ty).kind == TypeKind::TYPE_POINTER;
@@ -6502,14 +6537,17 @@ extend Interp {
     // tail at the destination, so the object grows zeroed slots to the destination extent here.
     fn arr_widen(self: &mut Self, rm: ModuleId, y: Ty, v: IVal) IVal {
         let want_len = self.arr_count(rm, &y, 0, NODE_NONE, 0, null, null);
-        let op = self.obj_ptr(v.i as u32);
-        if op == null || want_len <= 0 {
+        let vid = v.i as u32;
+        if !self.obj_valid(vid) || want_len <= 0 {
             return v;
         }
-        if unsafe (*op).dn != NODE_NONE || unsafe (*op).heap != 0 || unsafe (*op).is_enum != 0 || unsafe (*op).clos != 0 {
-            return v;
+        {
+            let op = self.obj_ref(vid);
+            if op.dn != NODE_NONE || op.heap != 0 || op.is_enum != 0 || op.clos != 0 {
+                return v;
+            }
         }
-        let have = (unsafe (*op).slots.len()) as i64;
+        let have = self.obj_ref(vid).slots.len() as i64;
         if have >= want_len {
             return v;
         }
@@ -6527,10 +6565,10 @@ extend Interp {
         self.live_slots += (want_len - have) as u64;
         for _ in have..want_len {
             let cloned = self.obj_clone(ez, 0);
-            let c0 = unsafe (*self.obj_ptr(v.i as u32)).slots.capacity();
-            unsafe (*self.obj_ptr(v.i as u32)).slots.push(none());
-            self.slot_cap += (unsafe (*self.obj_ptr(v.i as u32)).slots.capacity() - c0) as u64;
-            self.store(v.i as u32, unsafe (*self.obj_ptr(v.i as u32)).slots.len() - 1, cloned);
+            let c0 = self.obj_ref(v.i as u32).slots.capacity();
+            self.obj_mut(v.i as u32).slots.push(none());
+            self.slot_cap += (self.obj_ref(v.i as u32).slots.capacity() - c0) as u64;
+            self.store(v.i as u32, self.obj_ref(v.i as u32).slots.len() - 1, cloned);
         }
         return v;
     }
@@ -6544,30 +6582,33 @@ extend Interp {
         if !self.rty(m, want, &mut rm, &mut rt) {
             return v;
         }
-        let y = *(unsafe &*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         if y.kind == TypeKind::TYPE_ARRAY {
             return self.arr_widen(rm, y, v);
         }
         if y.kind != TypeKind::TYPE_INSTANCE {
             return v;
         }
-        let it = *(unsafe &*self.p().module_ast_const(rm)).instance(y.as_data.inst);
+        let it = *self.p().module_ast_const(rm).instance(y.as_data.inst);
         let dv = self.decl_view(it.module, it.decl);
         if dv.fp < 0 || dv.fl < 0 {
             return v; // not a slice-family destination
         }
-        let op = self.obj_ptr(v.i as u32);
-        if op == null {
+        let vid = v.i as u32;
+        if !self.obj_valid(vid) {
             return v;
         }
-        if unsafe (*op).dm == it.module && unsafe (*op).dn == it.decl {
-            return v; // already the view
-        }
-        if unsafe (*op).dn != NODE_NONE || unsafe (*op).heap != 0 || unsafe (*op).is_enum != 0 || unsafe (*op).clos != 0 {
-            return v; // only shapeless (array) objects wrap
-        }
-        let n = (unsafe (*op).slots.len()) as i64;
-        let w = self.slice_view(m, want, v.i as u32, 0, n);
+        let n = {
+            let op = self.obj_ref(vid);
+            if op.dm == it.module && op.dn == it.decl {
+                return v; // already the view
+            }
+            if op.dn != NODE_NONE || op.heap != 0 || op.is_enum != 0 || op.clos != 0 {
+                return v; // only shapeless (array) objects wrap
+            }
+            op.slots.len() as i64
+        };
+        let w = self.slice_view(m, want, vid, 0, n);
         if w.kind == IV_OBJ {
             return w;
         }
@@ -6583,11 +6624,11 @@ extend Interp {
         if !self.rty(m, sty, &mut rm, &mut rt) {
             return none();
         }
-        let y = *(unsafe &*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         if y.kind != TypeKind::TYPE_INSTANCE {
             return none();
         }
-        let it = *(unsafe &*self.p().module_ast_const(rm)).instance(y.as_data.inst);
+        let it = *self.p().module_ast_const(rm).instance(y.as_data.inst);
         let sm = it.module;
         let sn = it.decl;
         let dv = self.decl_view(sm, sn);
@@ -6600,19 +6641,19 @@ extend Interp {
         if so == 0 {
             return none();
         }
-        unsafe (*self.obj_ptr(so)).nargs = 1;
-        unsafe (*self.obj_ptr(so)).am[0] = if it.n > 0 {
+        self.obj_mut(so).nargs = 1;
+        self.obj_mut(so).am[0] = if it.n > 0 {
             rm
         } else {
             0
         };
-        unsafe (*self.obj_ptr(so)).at[0] = if it.n > 0 {
+        self.obj_mut(so).at[0] = if it.n > 0 {
             it.args[0]
         } else {
             TYPE_NONE
         };
-        unsafe (*self.obj_ptr(so)).slots.set(ptr_i as usize, iv_ptr(0, TYPE_NONE, obj, off));
-        unsafe (*self.obj_ptr(so)).slots.set(len_i as usize, iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), n));
+        self.obj_mut(so).slots.set(ptr_i as usize, iv_ptr(0, TYPE_NONE, obj, off));
+        self.obj_mut(so).slots.set(len_i as usize, iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), n));
         return IVal { kind: IV_OBJ, tm: m, ty: sty, i: so, f: 0.0 };
     }
 
@@ -6630,19 +6671,21 @@ extend Interp {
         if sv.kind != IV_OBJ {
             return false;
         }
-        let op = self.obj_ptr(sv.i as u32);
-        if op == null || unsafe (*op).dn == NODE_NONE {
+        let sid = sv.i as u32;
+        if !self.obj_valid(sid) || self.obj_ref(sid).dn == NODE_NONE {
             return false;
         }
-        let dm = unsafe (*op).dm;
-        let dn = unsafe (*op).dn;
+        let dm = self.obj_ref(sid).dm;
+        let dn = self.obj_ref(sid).dn;
         let dv = self.decl_view(dm, dn);
         let ptr_i = dv.fp;
         let len_i = dv.fl;
         if ptr_i < 0 || len_i < 0 {
             return false;
         }
-        return self.ptr_bytes(unsafe (*op).slots[ptr_i as usize], unsafe (*op).slots[len_i as usize], out);
+        let pv = self.obj_ref(sid).slots[ptr_i as usize];
+        let lv = self.obj_ref(sid).slots[len_i as usize];
+        return self.ptr_bytes(pv, lv, out);
     }
 
     // The `lv` bytes pointer `pv` addresses, appended to `out`; false when they are not all known.
@@ -6656,16 +6699,16 @@ extend Interp {
         if pv.kind != IV_PTR || pv_obj(pv) == 0 {
             return false;
         }
-        let blk = self.obj_ptr(pv_obj(pv));
-        if blk == null || unsafe (*blk).dead != 0 {
+        let bid = pv_obj(pv);
+        if !self.obj_valid(bid) || self.obj_ref(bid).dead != 0 {
             return false;
         }
         let off = pv_off(pv) as u64;
-        if off + lv.i as u64 > (unsafe (*blk).slots.len()) as u64 {
+        if off + lv.i as u64 > self.obj_ref(bid).slots.len() as u64 {
             return false;
         }
         for i in 0..lv.i {
-            let bv = unsafe (*self.obj_ptr(pv_obj(pv))).slots[(off + i as u64) as usize];
+            let bv = self.obj_ref(bid).slots[(off + i as u64) as usize];
             if bv.kind != IV_INT {
                 return false;
             }
@@ -6697,7 +6740,7 @@ extend Interp {
         if tid == 0 {
             if pv_off(p) != 0 {
                 if self.zst_cell(b, ty, obj, slot) {
-                    *out = unsafe (*self.obj_ptr(*obj)).slots[0];
+                    *out = self.obj_ref(*obj).slots[0];
                     return true;
                 }
                 return self.fail(); // sentinel pointer: benign, not provable UB
@@ -6705,19 +6748,19 @@ extend Interp {
             self.it_trap(IT_TRAP_UB_NULL_DEREF, "null dereference");
             return false;
         }
-        let top = self.obj_ptr(tid);
-        if top == null || unsafe (*top).item == 2 {
+        if !self.obj_valid(tid) || self.obj_ref(tid).item == 2 {
             return self.fail(); // a `static mut` is read and written at run time only
         }
-        if unsafe (*top).dead != 0 {
-            return self.dead_trap(unsafe (*top).dead);
+        let td = self.obj_ref(tid).dead;
+        if td != 0 {
+            return self.dead_trap(td);
         }
         let no = pv_off(p) as i64 + idx;
-        if no < 0 || no as usize >= unsafe (*top).slots.len() {
+        if no < 0 || no as usize >= self.obj_ref(tid).slots.len() {
             // Past a member array: the enclosing object's scalars, as C lays them out.
             let fe = self.flat_elem(tid, no, obj, slot);
             if fe == FE_OK {
-                *out = unsafe (*self.obj_ptr(*obj)).slots[(*slot) as usize];
+                *out = self.obj_ref(*obj).slots[(*slot) as usize];
                 return true;
             }
             if fe == FE_UNKNOWN {
@@ -6728,7 +6771,7 @@ extend Interp {
         }
         *obj = tid;
         *slot = no as u32;
-        *out = unsafe (*top).slots[no as usize];
+        *out = self.obj_ref(tid).slots[no as usize];
         return true;
     }
 
@@ -6748,7 +6791,7 @@ extend Interp {
             }
             root = h;
         }
-        if root == tid || unsafe (*self.obj_ptr(tid)).slots.len() == 0 {
+        if root == tid || self.obj_ref(tid).slots.len() == 0 {
             return FE_OUT;
         }
         let mut leaves = Vector::<u64>::new();
@@ -6765,7 +6808,7 @@ extend Interp {
         if start < 0 || at < 0 || at as usize >= leaves.len() {
             return FE_OUT;
         }
-        let v0 = unsafe (*self.obj_ptr(tid)).slots[0];
+        let v0 = self.obj_ref(tid).slots[0];
         let mut b0 = BuiltinType::BT_COUNT;
         if v0.kind != IV_INT && v0.kind != IV_FLOAT || !self.bt_of(v0.tm, v0.ty, &mut b0) {
             return FE_UNKNOWN;
@@ -6778,7 +6821,7 @@ extend Interp {
         }
         for k in lo..hi + 1 {
             let o = (leaves[k as usize] >> 32) as u32;
-            let v = unsafe (*self.obj_ptr(o)).slots[(leaves[k as usize] as u32) as usize];
+            let v = self.obj_ref(o).slots[(leaves[k as usize] as u32) as usize];
             let mut b = BuiltinType::BT_COUNT;
             if v.kind != v0.kind || !self.bt_of(v.tm, v.ty, &mut b) || b != b0 {
                 return FE_UNKNOWN;
@@ -6793,12 +6836,12 @@ extend Interp {
     // and an item cell hold variables, not members.
     const fn holder_of(self: &Self, id: u32) u32 {
         for o in 1..self.objs_live as u32 + 1 {
-            let ob = self.obj_ptr(o);
-            if unsafe (*ob).dead != 0 || unsafe (*ob).frame != 0 || unsafe (*ob).clos != 0 || unsafe (*ob).item != 0 {
+            let ob = self.obj_ref(o);
+            if ob.dead != 0 || ob.frame != 0 || ob.clos != 0 || ob.item != 0 {
                 continue;
             }
-            for k in 0..unsafe (*ob).slots.len() {
-                let v = unsafe (*ob).slots[k];
+            for k in 0..ob.slots.len() {
+                let v = ob.slots[k];
                 if v.kind == IV_OBJ && v.i == id as i64 {
                     return o;
                 }
@@ -6810,12 +6853,12 @@ extend Interp {
     // The scalar slots of object `o` and of the objects its slots hold, in member order, as
     // object << 32 | slot.
     const fn leaves_of(self: &Self, o: u32, out: &mut Vector<u64>, depth: u32) {
-        let ob = self.obj_ptr(o);
-        if ob == null || depth > 16 {
+        if !self.obj_valid(o) || depth > 16 {
             return;
         }
-        for k in 0..unsafe (*ob).slots.len() {
-            let v = unsafe (*ob).slots[k];
+        let n = self.obj_ref(o).slots.len();
+        for k in 0..n {
+            let v = self.obj_ref(o).slots[k];
             if v.kind == IV_OBJ {
                 self.leaves_of(v.i as u32, out, depth + 1);
             } else {
@@ -6831,22 +6874,22 @@ extend Interp {
         if b.local(pl.base).storage == ir::LS_STATIC_REF {
             // a referenced item: its place is its cell, which the local slot points at from the
             // first touch on, so projections read through it like any other local
-            let mut cref = unsafe (*self.obj_ptr(env)).slots[pl.base as usize];
+            let mut cref = self.obj_ref(env).slots[pl.base as usize];
             if cref.kind == IV_NONE {
                 let cell = self.item_cell(b.local(pl.base).item);
                 if cell == 0 {
                     return false;
                 }
                 cref = iv_ptr(0, TYPE_NONE, cell, 0);
-                unsafe (*self.obj_ptr(env)).slots.set(pl.base as usize, cref);
+                self.obj_mut(env).slots.set(pl.base as usize, cref);
             }
             *obj = pv_obj(cref);
             *slot = 0;
-            if unsafe (*self.obj_ptr(*obj)).item == 2 {
+            if self.obj_ref(*obj).item == 2 {
                 return self.fail(); // a `static mut` is read and written at run time only
             }
         }
-        let mut cur = unsafe (*self.obj_ptr(*obj)).slots[(*slot) as usize];
+        let mut cur = self.obj_ref(*obj).slots[(*slot) as usize];
         for i in 0..pl.proj_len {
             let pj = b.proj(pl.proj_start + i);
             // a string literal materializes into its object form the moment a projection reads
@@ -6889,14 +6932,14 @@ extend Interp {
                     let mut dm: ModuleId = 0;
                     let mut dn = NODE_NONE;
                     if cur.kind == IV_OBJ {
-                        let op = self.obj_ptr(cur.i as u32);
-                        if op != null && unsafe (*op).dn != NODE_NONE {
-                            dm = unsafe (*op).dm;
-                            dn = unsafe (*op).dn;
+                        let cid = cur.i as u32;
+                        if self.obj_valid(cid) && self.obj_ref(cid).dn != NODE_NONE {
+                            dm = self.obj_ref(cid).dm;
+                            dn = self.obj_ref(cid).dn;
                         }
                     }
                     if dn == NODE_NONE {
-                        let a = unsafe &*self.p().module_ast_const(cur.tm);
+                        let a = self.p().module_ast_const(cur.tm);
                         if cur.ty == TYPE_NONE {
                             return self.fail();
                         }
@@ -6937,24 +6980,26 @@ extend Interp {
             if cur.kind == IV_OBJ && (pj.kind == ir::PJ_INDEX_CONST || pj.kind == ir::PJ_INDEX_OP) {
                 // subscripting a length-carrying view (str/Slice/SliceMut/Vector) or an Array
                 // routes through its storage member, exactly as cemit subscripts `.ptr`/`.data`
-                let vop = self.obj_ptr(cur.i as u32);
-                if vop != null && unsafe (*vop).dn != NODE_NONE {
-                    let dv = self.decl_view(unsafe (*vop).dm, unsafe (*vop).dn);
+                let vid = cur.i as u32;
+                if self.obj_valid(vid) && self.obj_ref(vid).dn != NODE_NONE {
+                    let vdm = self.obj_ref(vid).dm;
+                    let vdn = self.obj_ref(vid).dn;
+                    let dv = self.decl_view(vdm, vdn);
                     let vk = dv.kind;
                     let pord = dv.p;
                     let lord = dv.l;
                     if vk == 1 {
-                        let lenv = unsafe (*vop).slots[lord as usize];
+                        let lenv = self.obj_ref(vid).slots[lord as usize];
                         if lenv.kind == IV_INT && (idx < 0 || idx >= lenv.i) {
                             self.it_trap(IT_TRAP_UB_OOB, "out-of-bounds access");
                             return false;
                         }
-                        cur = unsafe (*vop).slots[pord as usize];
+                        cur = self.obj_ref(vid).slots[pord as usize];
                         if cur.kind != IV_PTR {
                             return self.fail();
                         }
                     } else if vk == 2 {
-                        cur = unsafe (*vop).slots[pord as usize];
+                        cur = self.obj_ref(vid).slots[pord as usize];
                     }
                 }
             }
@@ -6969,43 +7014,41 @@ extend Interp {
                 // pointer-style element addressing: the index moves the SLOT position within the
                 // addressed object's storage (the abstract heap is slot-indexed); an UNINITIALIZED
                 // base is unknown storage, a benign failure, never a provable OOB
-                let op2 = self.obj_ptr(*obj);
-                if op2 == null {
+                if !self.obj_valid(*obj) {
                     return self.fail();
                 }
                 let ns = (*slot) as i64 + idx;
-                if ns < 0 || ns as usize >= unsafe (*op2).slots.len() {
+                if ns < 0 || ns as usize >= self.obj_ref(*obj).slots.len() {
                     let fe = self.flat_elem(*obj, ns, obj, slot);
                     if fe == FE_OK {
-                        cur = unsafe (*self.obj_ptr(*obj)).slots[(*slot) as usize];
+                        cur = self.obj_ref(*obj).slots[(*slot) as usize];
                         continue;
                     }
                     if fe == FE_UNKNOWN {
                         return self.fail();
                     }
                 }
-                if ns < 0 || ns as usize >= unsafe (*op2).slots.len() {
+                if ns < 0 || ns as usize >= self.obj_ref(*obj).slots.len() {
                     self.it_trap(IT_TRAP_UB_OOB, "out-of-bounds access");
                     return false;
                 }
                 *slot = ns as u32;
-                cur = unsafe (*op2).slots[ns as usize];
+                cur = self.obj_ref(*obj).slots[ns as usize];
                 continue;
             }
             if idx < 0 || cur.kind != IV_OBJ {
                 return self.fail();
             }
             let id = cur.i as u32;
-            let mut op = self.obj_ptr(id);
-            if op == null {
+            if !self.obj_valid(id) {
                 return self.fail();
             }
             // enum payload objects store the tag at slot 0
             let mut base_slot = idx;
-            if unsafe (*op).is_enum != 0 {
+            if self.obj_ref(id).is_enum != 0 {
                 base_slot = idx + 1;
             }
-            if base_slot < 0 || base_slot as usize >= unsafe (*op).slots.len() {
+            if base_slot < 0 || base_slot as usize >= self.obj_ref(id).slots.len() {
                 if pj.kind == ir::PJ_INDEX_CONST || pj.kind == ir::PJ_INDEX_OP {
                     self.it_trap(IT_TRAP_UB_OOB, "out-of-bounds access");
                 } else {
@@ -7017,7 +7060,10 @@ extend Interp {
             // path re-marks the active member after resolution. A plain read or write of a scalar
             // member while another scalar is active (`f64_bits`) resolves to the active one, the
             // member asked for in `pun_slot`, and the caller retypes the bits.
-            if is_union && unsafe (*op).uactive >= 0 && unsafe (*op).uactive != base_slot as i32 && unsafe (*op).slots[base_slot as usize].kind == IV_NONE && unsafe (*op).slots[(unsafe (*op).uactive) as usize].kind == IV_INT && (!self.pun_ok || i + 1 != pl.proj_len) {
+            let uact0 = self.obj_ref(id).uactive;
+            if is_union && uact0 >= 0 && uact0 != base_slot as i32 && self.obj_ref(id).slots[base_slot as usize].kind == IV_NONE && self.obj_ref(
+                id,
+            ).slots[uact0 as usize].kind == IV_INT && (!self.pun_ok || i + 1 != pl.proj_len) {
                 // Storage that holds no value yet (`Uninit`: a scalar placeholder written, the member
                 // asked for never): the member becomes the active one, zero-filled as C's storage, and
                 // its parts are written through it. A Box has no zero: the evaluation stops.
@@ -7025,33 +7071,35 @@ extend Interp {
                 // instance arguments, and the object is found again after it.
                 let mut zam: [ModuleId; OBJ_ARGS] = [[0] = 0];
                 let mut zat: [TypeId; OBJ_ARGS] = [[0] = TYPE_NONE];
-                let zn = unsafe (*op).nargs;
+                let zn = self.obj_ref(id).nargs;
                 for gi in 0..zn {
-                    unsafe zam[gi as usize] = unsafe (*op).am[gi as usize];
-                    unsafe zat[gi as usize] = unsafe (*op).at[gi as usize];
+                    zam[gi as usize] = self.obj_ref(id).am[gi as usize];
+                    zat[gi as usize] = self.obj_ref(id).at[gi as usize];
                 }
-                let (zdm, zdn) = (unsafe (*op).dm, unsafe (*op).dn);
+                let (zdm, zdn) = (self.obj_ref(id).dm, self.obj_ref(id).dn);
                 let z = self.zero_field(zdm, zdn, zn, &zam[0], &zat[0], base_slot as u32);
                 self.failed = false;
                 if z.kind == IV_NONE {
                     return self.fail();
                 }
-                op = self.obj_ptr(id);
-                unsafe (*op).slots.set(base_slot as usize, z);
-                unsafe (*op).slots.set((unsafe (*op).uactive) as usize, none());
-                unsafe (*op).uactive = base_slot as i32;
+                let op = self.obj_mut(id);
+                op.slots.set(base_slot as usize, z);
+                let prev_u = op.uactive as usize;
+                op.slots.set(prev_u, none());
+                op.uactive = base_slot as i32;
             }
-            if is_union && unsafe (*op).uactive >= 0 && unsafe (*op).uactive != base_slot as i32 {
-                let av = unsafe (*op).slots[(unsafe (*op).uactive) as usize];
+            let uact1 = self.obj_ref(id).uactive;
+            if is_union && uact1 >= 0 && uact1 != base_slot as i32 {
+                let av = self.obj_ref(id).slots[uact1 as usize];
                 if !self.pun_ok || i + 1 != pl.proj_len || av.kind != IV_INT && av.kind != IV_FLOAT {
                     return self.fail();
                 }
                 self.pun_slot = base_slot;
-                base_slot = unsafe (*op).uactive;
+                base_slot = uact1;
             }
             *obj = id;
             *slot = base_slot as u32;
-            cur = unsafe (*op).slots[base_slot as usize];
+            cur = self.obj_ref(id).slots[base_slot as usize];
         }
         return true;
     }
@@ -7083,7 +7131,7 @@ extend Interp {
     fn read_place(self: &mut Self, b: &ir::CoreBody, env: u32, pid: ir::PlaceId) IVal {
         let pl = b.place(pid);
         if pl.proj_len == 0 && b.local(pl.base).storage != ir::LS_STATIC_REF {
-            return unsafe (*self.obj_ptr(env)).slots[pl.base as usize];
+            return self.obj_ref(env).slots[pl.base as usize];
         }
         let mut obj: u32 = 0;
         let mut slot: u32 = 0;
@@ -7094,7 +7142,7 @@ extend Interp {
         if !ok {
             return none();
         }
-        let v = unsafe (*self.obj_ptr(obj)).slots[slot as usize];
+        let v = self.obj_ref(obj).slots[slot as usize];
         if self.pun_slot < 0 {
             return v;
         }
@@ -7151,7 +7199,7 @@ extend Interp {
         let pl = b.place(pid);
         if pl.proj_len == 0 && b.local(pl.base).storage != ir::LS_STATIC_REF && v0.kind != IV_OBJ && v0.kind != IV_STR && v0.kind != IV_PTR && v0.kind != IV_NONE {
             let v = self.place_typed(b, pid, v0);
-            unsafe (*self.obj_ptr(env)).slots.set(pl.base as usize, v);
+            self.obj_mut(env).slots.set(pl.base as usize, v);
             return;
         }
         let v = self.place_typed(b, pid, self.maybe_slice_wrap(b.module, pl.ty, v0));
@@ -7174,7 +7222,7 @@ extend Interp {
         // A reference-typed local binds an aggregate handle without a copy, as a reference-typed
         // parameter does (`run`): the handle is the reference.
         if v.kind == IV_OBJ && obj == env && pl.proj_len == 0 && self.ref_like(b.module, pl.ty) {
-            unsafe (*self.obj_ptr(env)).slots.set(slot as usize, v);
+            self.obj_mut(env).slots.set(slot as usize, v);
             return;
         }
         let cv = self.obj_clone(v, 0);
@@ -7185,29 +7233,30 @@ extend Interp {
         if target != 0 && cv.kind == IV_OBJ && cv.i as u32 != target {
             // `*r = v` through an aggregate handle: the referent takes v's contents in place, so
             // the caller's binding the handle aliases sees them.
-            let dst = self.obj_ptr(target);
-            let src = self.obj_ptr(cv.i as u32);
-            if dst == null || src == null || unsafe (*dst).slots.len() != unsafe (*src).slots.len() {
+            let sid = cv.i as u32;
+            if !self.obj_valid(target) || !self.obj_valid(sid) || self.obj_ref(target).slots.len() != self.obj_ref(sid).slots.len() {
                 self.failed = true;
                 return;
             }
-            for k in 0..unsafe (*src).slots.len() {
-                self.store(target, k, unsafe (*self.obj_ptr(cv.i as u32)).slots[k]);
+            let nslots = self.obj_ref(sid).slots.len();
+            for k in 0..nslots {
+                let sv = self.obj_ref(sid).slots[k];
+                self.store(target, k, sv);
             }
-            unsafe (*self.obj_ptr(target)).uactive = unsafe (*self.obj_ptr(cv.i as u32)).uactive;
+            let su = self.obj_ref(sid).uactive;
+            self.obj_mut(target).uactive = su;
             return;
         }
-        let op = self.obj_ptr(obj);
-        if op == null {
+        if !self.obj_valid(obj) {
             self.failed = true;
             return;
         }
         // a union member write marks the active member
-        if unsafe (*op).uactive >= 0 || unsafe (*op).dn != NODE_NONE && obj != env && self.is_union_decl(
-            unsafe (*op).dm,
-            unsafe (*op).dn,
-        ) {
-            unsafe (*op).uactive = slot as i32;
+        let ou = self.obj_ref(obj).uactive;
+        let odn = self.obj_ref(obj).dn;
+        let odm = self.obj_ref(obj).dm;
+        if ou >= 0 || odn != NODE_NONE && obj != env && self.is_union_decl(odm, odn) {
+            self.obj_mut(obj).uactive = slot as i32;
         }
         self.store(obj, slot as usize, cv);
     }
@@ -7220,13 +7269,13 @@ extend Interp {
         if ty == TYPE_NONE || !self.rty(m, ty, &mut rm, &mut rt) {
             return false;
         }
-        let yk = (unsafe &*self.p().module_ast_const(rm)).type_at(rt).kind;
+        let yk = self.p().module_ast_const(rm).type_at(rt).kind;
         return yk == TypeKind::TYPE_REFERENCE || yk == TypeKind::TYPE_POINTER;
     }
 
     const fn is_union_decl(self: &Self, dm: ModuleId, dn: NodeId) bool {
-        let a = unsafe &*self.p().module_ast_const(dm);
-        return a.at_const(dn).kind == NodeKind::NODE_STRUCT && unsafe a.ext(dn).aggregate.is_union;
+        let a = self.p().module_ast_const(dm);
+        return a.at_const(dn).kind == NodeKind::NODE_STRUCT && a.ext_agg(dn).is_union;
     }
 
     // ---- operands and rvalues ---------------------------------------------------------------------
@@ -7312,7 +7361,7 @@ extend Interp {
                 f: c.val as f64,
             };
             // A literal's pointer (`"text".ptr()`): the address of its bytes.
-            let pa = unsafe &*self.p().module_ast_const(b.module);
+            let pa = self.p().module_ast_const(b.module);
             if c.ty != TYPE_NONE && pa.type_at(c.ty).kind == TypeKind::TYPE_POINTER {
                 return self.str_materialize(b.module, v);
             }
@@ -7367,7 +7416,7 @@ extend Interp {
             let mut rt = TYPE_NONE;
             if v.kind == IV_INT && self.rty(b.module, rv.target, &mut rm, &mut rt) {
                 // A mask's `!`: its N lane bits flipped, the bits above them kept 0.
-                let ty = *(unsafe &*self.p().module_ast_const(rm)).type_at(rt);
+                let ty = *self.p().module_ast_const(rm).type_at(rt);
                 if ty.kind == TypeKind::TYPE_MASK {
                     let n = self.arr_count(rm, &ty, 0, NODE_NONE, 0, null, null) as u64;
                     return iv_int(b.module, rv.target, (~(v.i as u64) & ~0u64 >> 64 - n) as i64);
@@ -7378,7 +7427,7 @@ extend Interp {
         if rv.kind == ir::RV_SIMD {
             let mut x: [IVal; 4] = [none(); 4];
             for k in 0..rv.b {
-                unsafe x[k as usize] = self.operand(b, env, b.oper_arg((rv.a + k) as usize));
+                x[k as usize] = self.operand(b, env, b.oper_arg((rv.a + k) as usize));
             }
             if self.failed {
                 return none();
@@ -7415,7 +7464,7 @@ extend Interp {
                 if v.kind != IV_INT || !self.rty(b.module, rv.target, &mut rm, &mut rt) {
                     return self.bail();
                 }
-                let ty = *(unsafe &*self.p().module_ast_const(rm)).type_at(rt);
+                let ty = *self.p().module_ast_const(rm).type_at(rt);
                 let n = pick(ty.kind == TypeKind::TYPE_MASK, self.arr_count(rm, &ty, 0, NODE_NONE, 0, null, null), 64);
                 let mut bits = v.i as u64;
                 if n <= 32 {
@@ -7457,9 +7506,9 @@ extend Interp {
         if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
             let pl = b.place(rv.a);
             let it = b.local(pl.base).item;
-            if pl.proj_len == 0 && b.local(pl.base).storage == ir::LS_STATIC_REF && (unsafe &*self.p().module_ast_const(
-                it.module,
-            )).at_const(it.node).kind == NodeKind::NODE_CONST {
+            if pl.proj_len == 0 && b.local(pl.base).storage == ir::LS_STATIC_REF && self.p().module_ast_const(it.module).at_const(
+                it.node,
+            ).kind == NodeKind::NODE_CONST {
                 // a constant's or static's address is its cell, a `static mut`'s too
                 let cell = self.item_cell(it);
                 if cell == 0 {
@@ -7486,13 +7535,13 @@ extend Interp {
                 let mut em: ModuleId = b.module;
                 let mut et = rv.target;
                 if self.rty(b.module, rv.target, &mut em, &mut et) {
-                    let ey = *(unsafe &*self.p().module_ast_const(em)).type_at(et);
+                    let ey = *self.p().module_ast_const(em).type_at(et);
                     let mut aem: ModuleId = 0;
                     let mut aet = TYPE_NONE;
                     if ey.kind == TypeKind::TYPE_ARRAY && self.rty(em, ey.as_data.arr.elem, &mut aem, &mut aet) {
-                        let ay = *(unsafe &*self.p().module_ast_const(aem)).type_at(aet);
+                        let ay = *self.p().module_ast_const(aem).type_at(aet);
                         if ay.kind == TypeKind::TYPE_BUILTIN {
-                            let ab = unsafe ay.as_data.builtin;
+                            let ab = ay.builtin();
                             let is_fp = ab == BuiltinType::BT_F32 || ab == BuiltinType::BT_F64;
                             if ev.kind == IV_FLOAT && is_fp || ev.kind == IV_INT && !is_fp && ab != BuiltinType::BT_BOOL && ab != BuiltinType::BT_VOID {
                                 ev.tm = aem;
@@ -7524,9 +7573,9 @@ extend Interp {
             if id == 0 {
                 return none();
             }
-            unsafe (*self.obj_ptr(id)).clos = 1;
-            unsafe (*self.obj_ptr(id)).dm = rv.item.module;
-            unsafe (*self.obj_ptr(id)).dn = rv.item.node;
+            self.obj_mut(id).clos = 1;
+            self.obj_mut(id).dm = rv.item.module;
+            self.obj_mut(id).dn = rv.item.node;
             for i in 0..rv.b {
                 let opid = b.oper_arg((rv.a + i) as usize);
                 if opid == ir::IR_NONE {
@@ -7540,7 +7589,7 @@ extend Interp {
                 if v.kind != IV_NONE && cv.kind == IV_NONE {
                     return none();
                 }
-                unsafe (*self.obj_ptr(id)).slots.set(i as usize, cv);
+                self.obj_mut(id).slots.set(i as usize, cv);
             }
             return IVal { kind: IV_OBJ, tm: b.module, ty: self.vty(b, rv.target), i: id, f: 0.0 };
         }
@@ -7603,21 +7652,22 @@ extend Interp {
                 return self.bail();
             }
             let cid = cv2.i as u32;
-            let cp2 = self.obj_ptr(cid);
-            if cp2 == null {
+            if !self.obj_valid(cid) {
                 return self.bail();
             }
             // storage + total length: a view struct redirects to its ptr block
             let mut sobj = cid;
             let mut soff: u32 = 0;
-            let mut total = (unsafe (*cp2).slots.len()) as i64;
-            if unsafe (*cp2).dn != NODE_NONE {
-                let dv = self.decl_view(unsafe (*cp2).dm, unsafe (*cp2).dn);
+            let mut total = self.obj_ref(cid).slots.len() as i64;
+            let cp2_dm = self.obj_ref(cid).dm;
+            let cp2_dn = self.obj_ref(cid).dn;
+            if cp2_dn != NODE_NONE {
+                let dv = self.decl_view(cp2_dm, cp2_dn);
                 let pi2 = dv.fp;
                 let li2 = dv.fl;
                 if pi2 >= 0 && li2 >= 0 {
-                    let pv2 = unsafe (*cp2).slots[pi2 as usize];
-                    let lv3 = unsafe (*cp2).slots[li2 as usize];
+                    let pv2 = self.obj_ref(cid).slots[pi2 as usize];
+                    let lv3 = self.obj_ref(cid).slots[li2 as usize];
                     if pv2.kind != IV_PTR || lv3.kind != IV_INT {
                         return self.bail();
                     }
@@ -7772,9 +7822,10 @@ extend Interp {
                         let mut l = cur;
                         l.tm = em;
                         l.ty = et;
-                        unsafe (*self.obj_ptr(id)).slots.set(i as usize, l);
+                        self.obj_mut(id).slots.set(i as usize, l);
                     } else {
-                        unsafe (*self.obj_ptr(obj)).slots.set(slot as usize, self.vlane(v0, i, em, et));
+                        let vl = self.vlane(v0, i, em, et);
+                        self.obj_mut(obj).slots.set(slot as usize, vl);
                     }
                 }
                 if !load {
@@ -7900,7 +7951,7 @@ extend Interp {
                 if rv.target == TYPE_NONE {
                     return self.bail();
                 }
-                let yt = *(unsafe &*self.p().module_ast_const(b.module)).type_at(rv.target);
+                let yt = *self.p().module_ast_const(b.module).type_at(rv.target);
                 if yt.kind != TypeKind::TYPE_STRUCT {
                     return self.bail();
                 }
@@ -7928,7 +7979,7 @@ extend Interp {
             }
             let mut vpos0: i32 = 0;
             let en0 = self.variant_enum(rv.item.module, rv.item.node, &mut vpos0);
-            if !unsafe (*self.p().module_ast_const(rv.item.module)).enum_has_payload(en0) {
+            if !self.p().module_ast_const(rv.item.module).enum_has_payload(en0) {
                 // a bare enum's variant IS its integer value (a C enum constant)
                 return iv_int(b.module, rv.target, tagv);
             }
@@ -7947,7 +7998,7 @@ extend Interp {
                 am0 = b.module;
                 at0 = rv.target;
             }
-            let a = unsafe &*self.p().module_ast_const(am0);
+            let a = self.p().module_ast_const(am0);
             if at0 != TYPE_NONE {
                 let y = *a.type_at(at0);
                 if y.kind == TypeKind::TYPE_STRUCT {
@@ -7963,12 +8014,12 @@ extend Interp {
                         // spells its instance with the frame's own parameters
                         let mut gm2: ModuleId = 0;
                         let mut gt2 = TYPE_NONE;
-                        if self.rty_arg(am0, unsafe it2.args[gi as usize], &mut gm2, &mut gt2) {
-                            unsafe am[gi as usize] = gm2;
-                            unsafe at[gi as usize] = gt2;
+                        if self.rty_arg(am0, it2.args[gi as usize], &mut gm2, &mut gt2) {
+                            am[gi as usize] = gm2;
+                            at[gi as usize] = gt2;
                         } else {
-                            unsafe am[gi as usize] = am0;
-                            unsafe at[gi as usize] = unsafe it2.args[gi as usize];
+                            am[gi as usize] = am0;
+                            at[gi as usize] = it2.args[gi as usize];
                         }
                     }
                 }
@@ -7998,16 +8049,16 @@ extend Interp {
         if id == 0 {
             return none();
         }
-        unsafe (*self.obj_ptr(id)).nargs = nargs;
+        self.obj_mut(id).nargs = nargs;
         for gi in 0..nargs {
-            unsafe (*self.obj_ptr(id)).am[gi as usize] = unsafe am[gi as usize];
-            unsafe (*self.obj_ptr(id)).at[gi as usize] = unsafe at[gi as usize];
+            self.obj_mut(id).am[gi as usize] = am[gi as usize];
+            self.obj_mut(id).at[gi as usize] = at[gi as usize];
         }
         let is_union2 = dn != NODE_NONE && self.is_union_decl(dm, dn);
         let mut si: usize = 0;
         if is_enum {
-            unsafe (*self.obj_ptr(id)).is_enum = 1;
-            unsafe (*self.obj_ptr(id)).slots.set(0, iv_int(0, TYPE_NONE, tagv));
+            self.obj_mut(id).is_enum = 1;
+            self.obj_mut(id).slots.set(0, iv_int(0, TYPE_NONE, tagv));
             si = 1;
         }
         let base2 = si;
@@ -8017,7 +8068,7 @@ extend Interp {
             let mut em: ModuleId = b.module;
             let mut et = rv.target;
             if self.rty(b.module, rv.target, &mut em, &mut et) {
-                let ey = *(unsafe &*self.p().module_ast_const(em)).type_at(et);
+                let ey = *self.p().module_ast_const(em).type_at(et);
                 if ey.kind == TypeKind::TYPE_ARRAY {
                     let _ = self.rty(em, ey.as_data.arr.elem, &mut aem, &mut aet);
                 }
@@ -8037,7 +8088,7 @@ extend Interp {
                 }
                 self.failed = false;
                 if z.kind != IV_NONE {
-                    unsafe (*self.obj_ptr(id)).slots.set(si, z);
+                    self.obj_mut(id).slots.set(si, z);
                 }
                 si += 1;
                 continue;
@@ -8051,9 +8102,9 @@ extend Interp {
                 return none();
             }
             if aet != TYPE_NONE && (cv.kind == IV_INT || cv.kind == IV_FLOAT) {
-                let ay = *(unsafe &*self.p().module_ast_const(aem)).type_at(aet);
+                let ay = *self.p().module_ast_const(aem).type_at(aet);
                 if ay.kind == TypeKind::TYPE_BUILTIN {
-                    let ab = unsafe ay.as_data.builtin;
+                    let ab = ay.builtin();
                     let is_fp = ab == BuiltinType::BT_F32 || ab == BuiltinType::BT_F64;
                     if cv.kind == IV_FLOAT && is_fp || cv.kind == IV_INT && !is_fp && ab != BuiltinType::BT_BOOL && ab != BuiltinType::BT_VOID {
                         cv.tm = aem;
@@ -8070,9 +8121,9 @@ extend Interp {
                 }
                 self.failed = false;
             }
-            unsafe (*self.obj_ptr(id)).slots.set(si, cv);
+            self.obj_mut(id).slots.set(si, cv);
             if is_union2 {
-                unsafe (*self.obj_ptr(id)).uactive = (si - base2) as i32;
+                self.obj_mut(id).uactive = (si - base2) as i32;
             }
             si += 1;
         }
@@ -8083,7 +8134,7 @@ extend Interp {
     // the frame's parameters (`[T; 2]`, `[T::Output; 2]`), so a captured static spells a concrete type.
     fn vty(self: &Self, b: &ir::CoreBody, t: TypeId) TypeId {
         let mut g = t;
-        if t != TYPE_NONE && !(unsafe &*self.p().module_ast_const(b.module)).type_concrete(t) && !self.ground_i(
+        if t != TYPE_NONE && !self.p().module_ast_const(b.module).type_concrete(t) && !self.ground_i(
             b.module,
             t,
             b.module,
@@ -8111,12 +8162,12 @@ extend Interp {
         if !self.agg_field_type(dm, dn, nargs, am, at, ord, &mut fm, &mut ft) {
             return none();
         }
-        let da = unsafe &*self.p().module_ast_const(fm);
+        let da = self.p().module_ast_const(fm);
         if da.type_valid(ft) {
             let y = *da.type_at(ft);
             if y.arr_sym() || y.kind == TypeKind::TYPE_ARRAY && da.type_at(y.as_data.arr.elem).kind == TypeKind::TYPE_GENERIC {
                 // a symbolic length or a generic element folds through the decl's own parameter bindings
-                let a0 = unsafe &*self.p().module_ast_const(dm);
+                let a0 = self.p().module_ast_const(dm);
                 let nlen = self.arr_count(fm, &y, dm, dn, nargs, am, at);
                 if nlen <= 0 {
                     return none();
@@ -8163,7 +8214,7 @@ extend Interp {
         fm: &mut ModuleId,
         ft: &mut TypeId,
     ) bool {
-        let da = unsafe &*self.p().module_ast_const(dm);
+        let da = self.p().module_ast_const(dm);
         if da.at_const(dn).kind != NodeKind::NODE_STRUCT {
             return false;
         }
@@ -8201,13 +8252,13 @@ extend Interp {
         if nid == NODE_NONE {
             return false;
         }
-        let a = unsafe &*self.p().module_ast_const(vd.module);
+        let a = self.p().module_ast_const(vd.module);
         let ms = a.ext(nid).aggregate.members;
         // the C tag is the running discriminant; the ones after `vd` stay unevaluated,
         // so a discriminant may name an earlier variant of its own enum
         let mut cur: i64 = 0 - 1;
         for k in 0..ms.len {
-            let mid = unsafe a.list(ms)[k as usize];
+            let mid = a.list(ms)[k as usize];
             if !self.discr(vd.module, mid, cur, &mut cur) {
                 return false;
             }
@@ -8222,11 +8273,11 @@ extend Interp {
     // The declaration ordinal of the variant of enum `dn` of module `m` whose discriminant is
     // `tag`; -1 when none has it.
     fn variant_ordinal(self: &mut Self, m: ModuleId, dn: NodeId, tag: i64) i64 {
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         let ms = a.ext(dn).aggregate.members;
         let mut cur: i64 = 0 - 1;
         for k in 0..ms.len {
-            if !self.discr(m, unsafe a.list(ms)[k as usize], cur, &mut cur) {
+            if !self.discr(m, a.list(ms)[k as usize], cur, &mut cur) {
                 return -1;
             }
             if cur == tag {
@@ -8240,7 +8291,7 @@ extend Interp {
     /// explicit value, folded, else `prev + 1`. False when the explicit value does not fold to an
     /// integer (the trap, if any, stays set).
     pub(package) fn discr(self: &mut Self, m: ModuleId, vid: NodeId, prev: i64, out: &mut i64) bool {
-        let vv = (unsafe &*self.p().module_ast_const(m)).at_const(vid).as_data.variant.value;
+        let vv = self.p().module_ast_const(m).at_const(vid).as_data.variant.value;
         if vv == NODE_NONE {
             *out = prev + 1;
             return true;
@@ -8268,7 +8319,7 @@ extend Interp {
         if t == TYPE_NONE || !self.rty(m, t, &mut rm, &mut rt) {
             return false;
         }
-        let y = *(unsafe &*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         if !y.is_vec() {
             return false;
         }
@@ -8291,11 +8342,11 @@ extend Interp {
 
     // Lane `i` of vector value `v`, typed `(em, et)`; none when `v` holds no such lane.
     const fn vlane(self: &Self, v: IVal, i: u64, em: ModuleId, et: TypeId) IVal {
-        let o = self.obj_ptr(v.i as u32);
-        if v.kind != IV_OBJ || o == null || i >= (unsafe (*o).slots.len()) as u64 {
+        let oid = v.i as u32;
+        if v.kind != IV_OBJ || !self.obj_valid(oid) || i >= self.obj_ref(oid).slots.len() as u64 {
             return none();
         }
-        let mut x = unsafe (*o).slots[i as usize];
+        let mut x = self.obj_ref(oid).slots[i as usize];
         x.tm = em;
         x.ty = et;
         return x;
@@ -8552,15 +8603,17 @@ extend Interp {
             let mut p = x0;
             let mut at: i64 = 0;
             if c == ir::SIMD_LOAD || c == ir::SIMD_STORE {
-                let so = self.obj_ptr(x0.i as u32);
-                if x0.kind != IV_OBJ || so == null || x1.kind != IV_INT {
+                let sid = x0.i as u32;
+                if x0.kind != IV_OBJ || !self.obj_valid(sid) || x1.kind != IV_INT {
                     return self.bail();
                 }
-                let dv = self.decl_view(unsafe (*so).dm, unsafe (*so).dn);
+                let sdm = self.obj_ref(sid).dm;
+                let sdn = self.obj_ref(sid).dn;
+                let dv = self.decl_view(sdm, sdn);
                 if dv.fp < 0 {
                     return self.bail();
                 }
-                p = unsafe (*self.obj_ptr(x0.i as u32)).slots[dv.fp as usize];
+                p = self.obj_ref(sid).slots[dv.fp as usize];
                 at = x1.i;
             }
             let mut id: u32 = 0;
@@ -8578,12 +8631,13 @@ extend Interp {
                     return none();
                 }
                 if id == 0 {
-                    unsafe (*self.obj_ptr(obj)).slots.set(slot as usize, self.vlane(v0, i, em, et));
+                    let vl = self.vlane(v0, i, em, et);
+                    self.obj_mut(obj).slots.set(slot as usize, vl);
                 } else {
                     let mut l = cur;
                     l.tm = em;
                     l.ty = et;
-                    unsafe (*self.obj_ptr(id)).slots.set(i as usize, l);
+                    self.obj_mut(id).slots.set(i as usize, l);
                 }
             }
             if id == 0 {
@@ -8625,7 +8679,7 @@ extend Interp {
                     acc = acc | (lb >> k * 8 & 0xFF) << have;
                     have += 8;
                     if have == rw {
-                        unsafe (*self.obj_ptr(id)).slots.set(j as usize, Interp::bits_lane(acc, rbt, rem, ret, pw));
+                        self.obj_mut(id).slots.set(j as usize, Interp::bits_lane(acc, rbt, rem, ret, pw));
                         j += 1;
                         acc = 0;
                         have = 0;
@@ -8680,7 +8734,7 @@ extend Interp {
             } else if c == ir::SIMD_IOTA {
                 r = pick(fl, iv_float(rem, ret, i as f64), iv_int(rem, ret, i as i64));
             } else if c >= ir::SIMD_CMP_EQ && c <= ir::SIMD_CMP_GE {
-                r = self.binary(a, cv, (unsafe CMP_TOKS[(c - ir::SIMD_CMP_EQ) as usize]) as u8, tm, TYPE_NONE);
+                r = self.binary(a, cv, CMP_TOKS[(c - ir::SIMD_CMP_EQ) as usize] as u8, tm, TYPE_NONE);
             } else if c == ir::SIMD_CHOOSE {
                 r = pick((x0.i as u64 >> i & 1) != 0, a, self.vlane(x2, i, em, et));
             } else if c == ir::SIMD_LOW_HALF || c == ir::SIMD_HIGH_HALF || c == ir::SIMD_CONCAT {
@@ -8721,7 +8775,7 @@ extend Interp {
             } else {
                 r.tm = rem;
                 r.ty = ret;
-                unsafe (*self.obj_ptr(id)).slots.set(i as usize, r);
+                self.obj_mut(id).slots.set(i as usize, r);
             }
         }
         if mask {
@@ -8804,7 +8858,7 @@ extend Interp {
                 } else {
                     pick(fl, iv_float(em, et, 0.0), iv_int(em, et, 0))
                 };
-                unsafe (*self.obj_ptr(id)).slots.set(i as usize, l);
+                self.obj_mut(id).slots.set(i as usize, l);
             }
             if c == ir::SIMD_SWIZZLE_OOB {
                 return iv_int(tm, tt, bits as i64);
@@ -8814,17 +8868,19 @@ extend Interp {
             // packed lane. The rest come from `fill`.
             let mut k: u64 = 0;
             for i in 0..n {
-                unsafe (*self.obj_ptr(id)).slots.set(i as usize, self.vlane(x[2], i, em, et));
+                let vl = self.vlane(x[2], i, em, et);
+                self.obj_mut(id).slots.set(i as usize, vl);
             }
             for i in 0..n {
                 if (x[0].i as u64 >> i & 1) != 0 {
                     let (to, from) = pick(c == ir::SIMD_COMPRESS, (k, i), (i, k));
-                    unsafe (*self.obj_ptr(id)).slots.set(to as usize, self.vlane(x[1], from, em, et));
+                    let vl = self.vlane(x[1], from, em, et);
+                    self.obj_mut(id).slots.set(to as usize, vl);
                     k += 1;
                 }
             }
         } else {
-            return self.vec_mem(b, rv, x, n, em, et, (unsafe x[(op.arity - 2) as usize].i) as u64, id);
+            return self.vec_mem(b, rv, x, n, em, et, x[(op.arity - 2) as usize].i as u64, id);
         }
         self.vec_tag(id, tm, rv.target);
         return IVal { kind: IV_OBJ, tm: tm, ty: tt, i: id, f: 0.0 };
@@ -8848,7 +8904,7 @@ extend Interp {
         let tt = self.vty(b, rv.target);
         let op = ir::simd_op(c);
         let store = op.rule == ir::SR_MSTORE;
-        let v = unsafe x[(op.arity - 1) as usize];
+        let v = x[(op.arity - 1) as usize];
         let ptrs = c == ir::SIMD_GATHER_PTR || c == ir::SIMD_SCATTER_PTR;
         // The unchecked gather keeps the index check here: an active index past the slice is the
         // caller's broken guarantee, and evaluation traps on it.
@@ -8857,16 +8913,18 @@ extend Interp {
         let mut p = x[0];
         let mut len: u64 = 0;
         if c < ir::SIMD_GATHER_PTR {
-            let so = self.obj_ptr(x[0].i as u32);
-            if x[0].kind != IV_OBJ || so == null {
+            let sid = x[0].i as u32;
+            if x[0].kind != IV_OBJ || !self.obj_valid(sid) {
                 return self.bail();
             }
-            let dv = self.decl_view(unsafe (*so).dm, unsafe (*so).dn);
+            let sdm = self.obj_ref(sid).dm;
+            let sdn = self.obj_ref(sid).dn;
+            let dv = self.decl_view(sdm, sdn);
             if dv.fp < 0 || dv.fl < 0 {
                 return self.bail();
             }
-            p = unsafe (*so).slots[dv.fp as usize];
-            len = (unsafe (*so).slots[dv.fl as usize].i) as u64;
+            p = self.obj_ref(sid).slots[dv.fp as usize];
+            len = self.obj_ref(sid).slots[dv.fl as usize].i as u64;
         }
         let start = x[1].i as u64;
         let mut act = m;
@@ -8917,7 +8975,8 @@ extend Interp {
         for i in 0..n {
             if (act >> i & 1) == 0 {
                 if !store {
-                    unsafe (*self.obj_ptr(id)).slots.set(i as usize, self.vlane(v, i, em, et));
+                    let vl = self.vlane(v, i, em, et);
+                    self.obj_mut(id).slots.set(i as usize, vl);
                 }
                 continue;
             }
@@ -8945,12 +9004,13 @@ extend Interp {
                 return none();
             }
             if store {
-                unsafe (*self.obj_ptr(obj)).slots.set(slot as usize, self.vlane(v, i, em, et));
+                let vl = self.vlane(v, i, em, et);
+                self.obj_mut(obj).slots.set(slot as usize, vl);
             } else {
                 let mut l = cur;
                 l.tm = em;
                 l.ty = et;
-                unsafe (*self.obj_ptr(id)).slots.set(i as usize, l);
+                self.obj_mut(id).slots.set(i as usize, l);
             }
         }
         if c == ir::SIMD_COMPRESS_STORE {
@@ -9662,7 +9722,7 @@ extend Interp {
         if !self.rty(m, target, &mut rm, &mut rt) {
             return self.bail();
         }
-        let a = unsafe &*self.p().module_ast_const(rm);
+        let a = self.p().module_ast_const(rm);
         let y = *a.type_at(rt);
         if y.kind != TypeKind::TYPE_POINTER && y.kind != TypeKind::TYPE_REFERENCE {
             return self.bail();
@@ -9672,12 +9732,12 @@ extend Interp {
         if !self.rty(rm, y.as_data.elem, &mut em, &mut et) {
             return self.bail();
         }
-        let ey = *(unsafe &*self.p().module_ast_const(em)).type_at(et);
-        if ey.kind == TypeKind::TYPE_BUILTIN && unsafe ey.as_data.builtin == BuiltinType::BT_VOID {
+        let ey = *self.p().module_ast_const(em).type_at(et);
+        if ey.kind == TypeKind::TYPE_BUILTIN && ey.builtin() == BuiltinType::BT_VOID {
             return out;
         }
-        let blk = self.obj_ptr(pv_obj(v));
-        if blk == null {
+        let bid = pv_obj(v);
+        if !self.obj_valid(bid) {
             return out;
         }
         // A pointer to an array or a vector cast to a pointer to its element type addresses the
@@ -9687,7 +9747,7 @@ extend Interp {
         let mut sm: ModuleId = 0;
         let mut st = TYPE_NONE;
         if v.ty != TYPE_NONE && self.rty(v.tm, v.ty, &mut sm, &mut st) {
-            let sy = *(unsafe &*self.p().module_ast_const(sm)).type_at(st);
+            let sy = *self.p().module_ast_const(sm).type_at(st);
             let mut am: ModuleId = 0;
             let mut at = TYPE_NONE;
             if (sy.kind == TypeKind::TYPE_POINTER || sy.kind == TypeKind::TYPE_REFERENCE) && self.rty(
@@ -9699,14 +9759,14 @@ extend Interp {
                 if self.teq(am, at, em, et) {
                     return out;
                 }
-                let ay = *(unsafe &*self.p().module_ast_const(am)).type_at(at);
+                let ay = *self.p().module_ast_const(am).type_at(at);
                 let seq = ay.kind == TypeKind::TYPE_ARRAY || ay.kind == TypeKind::TYPE_SIMD;
                 if seq && self.teq(am, ay.as_data.arr.elem, em, et) {
                     let off = pv_off(v) as usize;
-                    if off >= unsafe (*blk).slots.len() {
+                    if off >= self.obj_ref(bid).slots.len() {
                         return self.bail();
                     }
-                    let av = unsafe (*blk).slots[off];
+                    let av = self.obj_ref(bid).slots[off];
                     if av.kind != IV_OBJ {
                         return self.bail();
                     }
@@ -9718,31 +9778,30 @@ extend Interp {
                 }
             }
         }
-        if unsafe (*blk).heap == 0 && !self.scalar_view(v, blk, em, et) {
+        if self.obj_ref(bid).heap == 0 && !self.scalar_view(v, self.obj_ref(bid), em, et) {
             return self.bail();
         }
-        if unsafe (*blk).heap != 0 && unsafe (*blk).et == TYPE_NONE && pv_off(v) == 0 {
+        if self.obj_ref(bid).heap != 0 && self.obj_ref(bid).et == TYPE_NONE && pv_off(v) == 0 {
             let l = self.lsvc.layout(em, et);
             if !l.ok || l.size == 0 {
                 return self.bail();
             }
-            let bytes = unsafe (*blk).bytes;
+            let bytes = self.obj_ref(bid).bytes;
             if bytes % l.size != 0 {
                 return self.bail();
             }
-            if !self.obj_resize(pv_obj(v), bytes / l.size) {
+            if !self.obj_resize(bid, bytes / l.size) {
                 return none();
             }
-            let b2 = self.obj_ptr(pv_obj(v));
-            unsafe (*b2).em = em;
-            unsafe (*b2).et = et;
-            unsafe (*b2).esz = l.size;
+            let b2 = self.obj_mut(bid);
+            b2.em = em;
+            b2.et = et;
+            b2.esz = l.size;
             return out;
         }
-        if unsafe (*blk).et != TYPE_NONE && !self.teq(unsafe (*blk).em, unsafe (*blk).et, em, et) && !(self.is_ubyte(
-            unsafe (*blk).em,
-            unsafe (*blk).et,
-        ) && self.is_ubyte(em, et)) {
+        let bet = self.obj_ref(bid).et;
+        let bem = self.obj_ref(bid).em;
+        if bet != TYPE_NONE && !self.teq(bem, bet, em, et) && !(self.is_ubyte(bem, bet) && self.is_ubyte(em, et)) {
             return self.bail();
         }
         return out;
@@ -9753,12 +9812,12 @@ extend Interp {
     // through `*const u8`) has no compile-time value, and stepping such a pointer would walk into
     // the next slot. The slot's type is its value's, or for an unwritten slot the pointee type of
     // `v`; an aggregate or an unknown type decides nothing here.
-    fn scalar_view(self: &Self, v: IVal, blk: *const IObj, em: ModuleId, et: TypeId) bool {
+    fn scalar_view(self: &Self, v: IVal, blk: &IObj, em: ModuleId, et: TypeId) bool {
         let off = pv_off(v) as usize;
         let mut sm: ModuleId = 0;
         let mut st = TYPE_NONE;
-        if off < unsafe (*blk).slots.len() {
-            let sv = unsafe (*blk).slots[off];
+        if off < blk.slots.len() {
+            let sv = blk.slots[off];
             if sv.kind == IV_INT || sv.kind == IV_FLOAT || sv.kind == IV_BOOL {
                 sm = sv.tm;
                 st = sv.ty;
@@ -9772,7 +9831,7 @@ extend Interp {
             if !self.rty(v.tm, v.ty, &mut pm, &mut pt) {
                 return true;
             }
-            let py = *(unsafe &*self.p().module_ast_const(pm)).type_at(pt);
+            let py = *self.p().module_ast_const(pm).type_at(pt);
             if py.kind != TypeKind::TYPE_POINTER && py.kind != TypeKind::TYPE_REFERENCE || !self.rty(
                 pm,
                 py.as_data.elem,
@@ -9785,8 +9844,8 @@ extend Interp {
         if st == TYPE_NONE {
             return true;
         }
-        let sy = *(unsafe &*self.p().module_ast_const(sm)).type_at(st);
-        if sy.kind != TypeKind::TYPE_BUILTIN || unsafe sy.as_data.builtin == BuiltinType::BT_VOID {
+        let sy = *self.p().module_ast_const(sm).type_at(st);
+        if sy.kind != TypeKind::TYPE_BUILTIN || sy.builtin() == BuiltinType::BT_VOID {
             return true;
         }
         return self.teq(sm, st, em, et) || self.is_ubyte(sm, st) && self.is_ubyte(em, et);
@@ -9795,8 +9854,8 @@ extend Interp {
     // `u8` or `char`: the two unsigned byte types (C's `char` is unsigned here), which view each
     // other's storage with the same values.
     const fn is_ubyte(self: &Self, m: ModuleId, t: TypeId) bool {
-        let y = *(unsafe &*self.p().module_ast_const(m)).type_at(t);
-        return y.kind == TypeKind::TYPE_BUILTIN && (unsafe y.as_data.builtin == BuiltinType::BT_U8 || unsafe y.as_data.builtin == BuiltinType::BT_CHAR);
+        let y = *self.p().module_ast_const(m).type_at(t);
+        return y.kind == TypeKind::TYPE_BUILTIN && (y.builtin() == BuiltinType::BT_U8 || y.builtin() == BuiltinType::BT_CHAR);
     }
 
     // Structural type equality across module pools.
@@ -9804,15 +9863,15 @@ extend Interp {
         if ta == TYPE_NONE || tb == TYPE_NONE {
             return false;
         }
-        let aa = unsafe &*self.p().module_ast_const(ma);
-        let ab = unsafe &*self.p().module_ast_const(mb);
+        let aa = self.p().module_ast_const(ma);
+        let ab = self.p().module_ast_const(mb);
         let a = *aa.type_at(ta);
         let b = *ab.type_at(tb);
         if a.kind != b.kind {
             return false;
         }
         if a.kind == TypeKind::TYPE_BUILTIN {
-            return unsafe a.as_data.builtin == unsafe b.as_data.builtin;
+            return a.builtin() == b.builtin();
         }
         if a.kind == TypeKind::TYPE_CONST {
             return a.as_data.value == b.as_data.value && a.qualifier == b.qualifier;
@@ -9838,7 +9897,7 @@ extend Interp {
                 return false;
             }
             for i in 0..ia.n {
-                if !self.teq(ma, unsafe ia.args[i as usize], mb, unsafe ib.args[i as usize]) {
+                if !self.teq(ma, ia.args[i as usize], mb, ib.args[i as usize]) {
                     return false;
                 }
             }
@@ -9852,7 +9911,7 @@ extend Interp {
         let mut rm: ModuleId = 0;
         let mut rt = TYPE_NONE;
         if self.rty(m, target, &mut rm, &mut rt) {
-            let yk = (unsafe &*self.p().module_ast_const(rm)).type_at(rt).kind;
+            let yk = self.p().module_ast_const(rm).type_at(rt).kind;
             if yk == TypeKind::TYPE_POINTER || yk == TypeKind::TYPE_REFERENCE {
                 return self.cast_pointer(v, m, target);
             }
@@ -9962,8 +10021,8 @@ extend Interp {
         for ci0 in 0..cands.len() {
             let xm = cands.at(ci0).module;
             let iid = cands.at(ci0).node;
-            let xa = unsafe &*self.p().module_syntax(xm);
-            let ed = unsafe xa.ext(iid).extend_def;
+            let xa = self.p().module_syntax(xm);
+            let ed = xa.ext_extend(iid);
             let tg = xa.resolution_def(ed.target_type);
             if tg.module != rdm || tg.node != rdn {
                 continue;
@@ -10022,16 +10081,16 @@ extend Interp {
     // `out`. False for another kind of type, or a member type that does not ground.
     fn rt_members(self: &Self, m: ModuleId, t: TypeId, out: &mut Vector<TypeId>) bool {
         out.clear();
-        let y = *(unsafe &*self.p().module_ast_const(m)).type_at(t);
+        let y = *self.p().module_ast_const(m).type_at(t);
         let mut it = TyInstance { module: y.module, decl: NODE_NONE, n: 0 };
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
             it.decl = y.as_data.decl;
         } else if y.kind != TypeKind::TYPE_INSTANCE {
             return false;
         } else {
-            it = *(unsafe &*self.p().module_ast_const(m)).instance(y.as_data.inst);
+            it = *self.p().module_ast_const(m).instance(y.as_data.inst);
         }
-        let da = unsafe &*self.p().module_ast_const(it.module);
+        let da = self.p().module_ast_const(it.module);
         let dn = da.at_const(it.decl);
         if dn.kind != NodeKind::NODE_STRUCT && dn.kind != NodeKind::NODE_ENUM {
             return false;
@@ -10040,20 +10099,20 @@ extend Interp {
         let mut gp: [DefId; 8] = [[0] = DefId { module: 0, node: NODE_NONE }];
         let mut gn: u32 = 0;
         while gn < gens.len && gn < it.n as u32 && gn < 8 {
-            unsafe gp[gn as usize] = DefId { module: it.module, node: unsafe da.list(gens)[gn as usize] };
+            gp[gn as usize] = DefId { module: it.module, node: da.list(gens)[gn as usize] };
             gn += 1;
         }
-        let is_tuple = unsafe da.ext(it.decl).aggregate.is_tuple;
+        let is_tuple = da.ext_agg(it.decl).is_tuple;
         let ms = da.ext(it.decl).aggregate.members;
         let mut tns = Vector::<NodeId>::new();
         for i in 0..ms.len {
-            let mid = unsafe da.list(ms)[i as usize];
+            let mid = da.list(ms)[i as usize];
             let mn = da.at_const(mid);
             if dn.kind == NodeKind::NODE_STRUCT && (mn.kind == NodeKind::NODE_FIELD || is_tuple) {
                 tns.push(da.member_type_node(mid, is_tuple));
             } else if mn.kind == NodeKind::NODE_VARIANT {
                 for k in 0..mn.as_data.variant.payload.len {
-                    let pid = unsafe da.list(mn.as_data.variant.payload)[k as usize];
+                    let pid = da.list(mn.as_data.variant.payload)[k as usize];
                     tns.push(
                         pick(da.at_const(pid).kind == NodeKind::NODE_FIELD, da.at_const(pid).as_data.field.ty, pid),
                     );
@@ -10081,7 +10140,7 @@ extend Interp {
         if depth > 8 || t == TYPE_NONE {
             return false;
         }
-        let ma = unsafe &*self.p().module_ast_const(m);
+        let ma = self.p().module_ast_const(m);
         let y = *ma.type_at(t);
         if self.rt_iface_is(iface, "Free") {
             return own.owns(DefId { module: 0, node: NODE_NONE }, m, t);
@@ -10114,7 +10173,7 @@ extend Interp {
             }
             if y.kind == TypeKind::TYPE_FUNCTION {
                 // A function pointer captures nothing; a closure is never reflected as a value.
-                return (unsafe &*self.p().module_ast_const(y.module)).at_const(y.as_data.decl).kind != NodeKind::NODE_CLOSURE;
+                return self.p().module_ast_const(y.module).at_const(y.as_data.decl).kind != NodeKind::NODE_CLOSURE;
             }
             if copy && own.owns(DefId { module: 0, node: NODE_NONE }, m, t) {
                 return false;
@@ -10129,9 +10188,7 @@ extend Interp {
                 }
                 if sync && self.span_is(
                     rdm,
-                    (unsafe &*self.p().module_ast_const(rdm)).at_const(
-                        (unsafe &*self.p().module_ast_const(rdm)).ext_name(rdn),
-                    ).as_data.name.text,
+                    self.p().module_ast_const(rdm).at_const(self.p().module_ast_const(rdm).ext_name(rdn)).as_data.name.text,
                     "UnsafeCell",
                 ) && self.p().modules.at(rdm as usize).prelude {
                     return false;
@@ -10159,7 +10216,7 @@ extend Interp {
         let mut ram: [ModuleId; OBJ_ARGS] = [[0] = 0];
         let mut rat: [TypeId; OBJ_ARGS] = [[0] = TYPE_NONE];
         if y.kind == TypeKind::TYPE_BUILTIN {
-            rb = unsafe y.as_data.builtin;
+            rb = y.builtin();
         } else if !self.recv_of(m, t, &mut rdm, &mut rdn, &mut rn, &mut ram[0], &mut rat[0]) {
             rdn = NODE_NONE;
         }
@@ -10181,10 +10238,10 @@ extend Interp {
 
     // The prelude marker interface `name` (`Sync`), found beside marker `peer`.
     fn rt_marker(self: &Self, peer: DefId, name: str) DefId {
-        let ia = unsafe &*self.p().module_ast_const(peer.module);
+        let ia = self.p().module_ast_const(peer.module);
         let items = ia.at_const(ia.root).as_data.program.items;
         for i in 0..items.len {
-            let iid = unsafe ia.list(items)[i as usize];
+            let iid = ia.list(items)[i as usize];
             if ia.at_const(iid).kind == NodeKind::NODE_INTERFACE && self.span_is(
                 peer.module,
                 ia.at_const(ia.ext_name(iid)).as_data.name.text,
@@ -10198,14 +10255,14 @@ extend Interp {
 
     // The declaration behind concrete struct, enum or instance type `(m, t)`.
     const fn rt_decl_of(self: &Self, m: ModuleId, t: TypeId, dm: &mut ModuleId, dn: &mut NodeId) bool {
-        let y = *(unsafe &*self.p().module_ast_const(m)).type_at(t);
+        let y = *self.p().module_ast_const(m).type_at(t);
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
             *dm = y.module;
             *dn = y.as_data.decl;
             return true;
         }
         let mut it = TyInstance {};
-        if (unsafe &*self.p().module_ast_const(m)).targs_of(t, &mut it) {
+        if self.p().module_ast_const(m).targs_of(t, &mut it) {
             *dm = it.module;
             *dn = it.decl;
             return true;
@@ -10216,10 +10273,10 @@ extend Interp {
     // Whether every bound of extend `ext`'s parameters holds for its bindings `list` (`rt_satisfies`);
     // a parameter `list` leaves unbound (one only the interface's arguments name) is not checked.
     fn rt_bounds_hold(self: &mut Self, own: &mut bcf::Owner, ext: DefId, list: &Vector<ISub>, depth: u32) bool {
-        let xa = unsafe &*self.p().module_ast_const(ext.module);
+        let xa = self.p().module_ast_const(ext.module);
         let gens = xa.ext(ext.node).extend_def.generics;
         for g in 0..gens.len {
-            let gid = unsafe xa.list(gens)[g as usize];
+            let gid = xa.list(gens)[g as usize];
             let mut bm: ModuleId = 0;
             let mut bt = TYPE_NONE;
             for q in 0..list.len() {
@@ -10233,8 +10290,8 @@ extend Interp {
             }
             let bs = xa.ext(gid).generic_param.bounds;
             for b in 0..bs.len {
-                let bi = xa.resolution_def(unsafe xa.list(bs)[b as usize]);
-                if bi.node != NODE_NONE && (unsafe &*self.p().module_ast_const(bi.module)).at_const(bi.node).kind == NodeKind::NODE_INTERFACE && !self.rt_satisfies(
+                let bi = xa.resolution_def(xa.list(bs)[b as usize]);
+                if bi.node != NODE_NONE && self.p().module_ast_const(bi.module).at_const(bi.node).kind == NodeKind::NODE_INTERFACE && !self.rt_satisfies(
                     own,
                     bm,
                     bt,
@@ -10271,17 +10328,17 @@ extend Interp {
         out: &mut Vector<DefId>,
     ) {
         for xm in 0..self.p().modules.len() {
-            let xa = unsafe &*self.p().module_syntax(xm as ModuleId);
+            let xa = self.p().module_syntax(xm as ModuleId);
             if xa.nodes.len() == 0 {
                 continue;
             }
             let items = xa.at_const(xa.root).as_data.program.items;
             for i in 0..items.len {
-                let iid = unsafe xa.list(items)[i as usize];
+                let iid = xa.list(items)[i as usize];
                 if xa.at_const(iid).kind != NodeKind::NODE_EXTEND {
                     continue;
                 }
-                let ed = unsafe xa.ext(iid).extend_def;
+                let ed = xa.ext_extend(iid);
                 if ed.interface_type == NODE_NONE || ed.target_type == NODE_NONE {
                     continue;
                 }
@@ -10295,7 +10352,7 @@ extend Interp {
                     return;
                 }
                 let mut list = Vector::<ISub>::new();
-                list.push(ISub { pmod: xm as ModuleId, pnode: unsafe xa.list(ed.generics)[bp as usize], am: m, at: t });
+                list.push(ISub { pmod: xm as ModuleId, pnode: xa.list(ed.generics)[bp as usize], am: m, at: t });
                 if self.rt_bounds_hold(own, DefId { module: xm as ModuleId, node: iid }, &list, depth) {
                     out.push(DefId { module: xm as ModuleId, node: iid });
                 }
@@ -10387,15 +10444,15 @@ extend Interp {
         self.iface_exts(iface, &mut cands);
         for i in 0..cands.len() {
             let c = *cands.at(i);
-            let a = unsafe &*self.p().module_syntax(c.module);
-            let ed = unsafe a.ext(c.node).extend_def;
+            let a = self.p().module_syntax(c.module);
+            let ed = a.ext_extend(c.node);
             let mut hit = false;
             if rdn != NODE_NONE {
                 let tg = a.resolution_def(ed.target_type);
                 hit = tg.module == rdm && tg.node == rdn;
             } else {
                 let tt = self.tof(c.module, a, ed.target_type);
-                hit = tt != TYPE_NONE && a.type_at(tt).kind == TypeKind::TYPE_BUILTIN && unsafe a.type_at(tt).as_data.builtin == rb;
+                hit = tt != TYPE_NONE && a.type_at(tt).kind == TypeKind::TYPE_BUILTIN && a.type_at(tt).builtin() == rb;
             }
             if hit {
                 out.push(c);
@@ -10419,7 +10476,7 @@ extend Interp {
             let mut keyed = Vector::<u128>::with_capacity(all.len());
             for i in 0..all.len() {
                 let c = *all.at(i);
-                let a = unsafe &*self.p().module_syntax(c.module);
+                let a = self.p().module_syntax(c.module);
                 let r = a.resolution_def(a.ext(c.node).extend_def.interface_type);
                 keyed.push((r.module as u64 << 32 | r.node as u64) as u128 << 32 | i as u64);
             }
@@ -10449,17 +10506,17 @@ extend Interp {
     fn ext_scan(self: &Self, key: u64, out: &mut Vector<DefId>) {
         for mi in 0..self.p().modules.len() {
             let mm = mi as ModuleId;
-            let a = unsafe &*self.p().module_syntax(mm);
+            let a = self.p().module_syntax(mm);
             if a.nodes.len() == 0 {
                 continue;
             }
             let items = a.at_const(a.root).as_data.program.items;
             for i in 0..items.len {
-                let iid = unsafe a.list(items)[i as usize];
+                let iid = a.list(items)[i as usize];
                 if a.at_const(iid).kind != NodeKind::NODE_EXTEND {
                     continue;
                 }
-                let ed = unsafe a.ext(iid).extend_def;
+                let ed = a.ext_extend(iid);
                 if ed.interface_type == NODE_NONE || ed.target_type == NODE_NONE {
                     continue;
                 }
@@ -10492,14 +10549,14 @@ extend Interp {
             return false;
         }
         let ty = a.type_at(tt);
-        return ty.kind == TypeKind::TYPE_BUILTIN && unsafe ty.as_data.builtin == rb;
+        return ty.kind == TypeKind::TYPE_BUILTIN && ty.builtin() == rb;
     }
 
     fn ext_own_method(self: &Self, ext: DefId, nm: ModuleId, name: tok::Span) DefId {
-        let xa = unsafe &*self.p().module_ast_const(ext.module);
+        let xa = self.p().module_ast_const(ext.module);
         let ms = xa.ext(ext.node).extend_def.items;
         for j in 0..ms.len {
-            let mid = unsafe xa.list(ms)[j as usize];
+            let mid = xa.list(ms)[j as usize];
             if xa.at_const(mid).kind != NodeKind::NODE_FUNCTION {
                 continue;
             }
@@ -10524,7 +10581,7 @@ extend Interp {
             },
             None => {},
         }
-        let a = unsafe &*self.p().module_ast_const(fm);
+        let a = self.p().module_ast_const(fm);
         let iid = a.container_of(fnode);
         let mut kd: u64 = 0;
         if iid != NODE_NONE {
@@ -10598,13 +10655,13 @@ extend Interp {
             if s2 == 1 && mm == first {
                 continue;
             }
-            let a = unsafe &*self.p().module_ast_const(mm);
+            let a = self.p().module_ast_const(mm);
             if a.nodes.len() == 0 {
                 continue;
             }
             let items = a.at_const(a.root).as_data.program.items;
             for i in 0..items.len {
-                let iid = unsafe a.list(items)[i as usize];
+                let iid = a.list(items)[i as usize];
                 if a.at_const(iid).kind != NodeKind::NODE_EXTEND {
                     continue;
                 }
@@ -10613,7 +10670,7 @@ extend Interp {
                 }
                 let ms = a.ext(iid).extend_def.items;
                 for k in 0..ms.len {
-                    let mid = unsafe a.list(ms)[k as usize];
+                    let mid = a.list(ms)[k as usize];
                     if a.at_const(mid).kind != NodeKind::NODE_FUNCTION {
                         continue;
                     }
@@ -10631,14 +10688,14 @@ extend Interp {
         return none2;
     }
 
-    /// Unchecked index into the captured static groups.
-    pub(package) const fn static_at(self: &Self, i: u32) *const StaticObj {
-        return unsafe (self.statics.as_ptr() + i as usize);
+    /// Index into the captured static groups.
+    pub(package) const fn static_at(self: &Self, i: u32) &StaticObj {
+        return self.statics.at(i as usize);
     }
 
     /// Whether `v` is the zero of a C object (an opaque type with a layout, `zero_of`).
     pub(package) const fn c_zero(self: &Self, v: IVal) bool {
-        return v.kind == IV_UNIT && v.ty != TYPE_NONE && (unsafe &*self.p().module_ast_const(v.tm)).type_at(v.ty).kind == TypeKind::TYPE_OPAQUE;
+        return v.kind == IV_UNIT && v.ty != TYPE_NONE && self.p().module_ast_const(v.tm).type_at(v.ty).kind == TypeKind::TYPE_OPAQUE;
     }
 
     @cold
@@ -10658,7 +10715,7 @@ extend Interp {
         if c == 0 {
             return none();
         }
-        unsafe (*self.obj_ptr(c)).slots.set(0, v);
+        self.obj_mut(c).slots.set(0, v);
         return IVal { kind: IV_OBJ, tm: tm, ty: ty, i: c, f: 0.0 };
     }
 
@@ -10686,7 +10743,7 @@ extend Interp {
         }
         let cell = self.obj_new(1);
         if cell != 0 {
-            unsafe (*self.obj_ptr(cell)).slots.set(0, t);
+            self.obj_mut(cell).slots.set(0, t);
             promo.insert(key, cell);
         }
         return cell;
@@ -10713,7 +10770,7 @@ extend Interp {
             // each object is embedded at most once, so every one enters `walk` at most once
             let mut walk = Vector::<u32>::new();
             for cell in 1..nobj + 1 {
-                if unsafe (*self.obj_ptr(cell as u32)).item == 0 {
+                if self.obj_ref(cell as u32).item == 0 {
                     continue;
                 }
                 ents[cell].alias = cell as u32;
@@ -10721,8 +10778,8 @@ extend Interp {
                 while walk.len() != 0 {
                     let o = walk[walk.len() - 1];
                     walk.truncate(walk.len() - 1);
-                    for k in 0..unsafe (*self.obj_ptr(o)).slots.len() {
-                        let sv = unsafe (*self.obj_ptr(o)).slots[k];
+                    for k in 0..self.obj_ref(o).slots.len() {
+                        let sv = self.obj_ref(o).slots[k];
                         if sv.kind == IV_OBJ && sv.i > 0 && sv.i as usize <= nobj && ents[sv.i as usize].alias == 0 {
                             ents[sv.i as usize].alias = cell as u32;
                             walk.push(sv.i as u32);
@@ -10743,14 +10800,13 @@ extend Interp {
             if ents[oid as usize].map != 0 {
                 continue;
             }
-            let op = self.obj_ptr(oid);
-            if op == null {
+            if !self.obj_valid(oid) {
                 return self.cap_unsup(base);
             }
-            if unsafe (*op).dead != 0 {
+            if self.obj_ref(oid).dead != 0 {
                 return self.cap_fail(base, IT_TRAP_UB_USE_AFTER_FREE, "constant points at freed compile-time memory");
             }
-            let sl = (unsafe (*op).slots.len()) as u32;
+            let sl = self.obj_ref(oid).slots.len() as u32;
             let anchor = ents[oid as usize].alias != 0;
             if !anchor {
                 total += sl;
@@ -10763,7 +10819,7 @@ extend Interp {
             let mut k = sl;
             while k > 0 {
                 k -= 1;
-                let mut sv = unsafe (*self.obj_ptr(oid)).slots[k as usize];
+                let mut sv = self.obj_ref(oid).slots[k as usize];
                 if anchor {
                     // an anchor's embedded aggregates name its paths; nothing else is emitted
                     if sv.kind == IV_OBJ {
@@ -10779,7 +10835,7 @@ extend Interp {
                     if self.failed || sv.kind != IV_OBJ {
                         return self.cap_unsup(base);
                     }
-                    unsafe (*self.obj_ptr(oid)).slots.set(k as usize, sv);
+                    self.obj_mut(oid).slots.set(k as usize, sv);
                 }
                 cap_grow(&mut ents, self.objs_live);
                 if sv.kind == IV_OBJ {
@@ -10797,12 +10853,12 @@ extend Interp {
                 } else if sv.kind == IV_PTR && pv_obj(sv) != 0 {
                     let mut toff: u32 = 0;
                     let c = self.cap_target(sv, &mut toff, &mut promo);
-                    if c == 0 || c as usize > self.objs_live || unsafe (*self.obj_ptr(c)).frame != 0 {
+                    if c == 0 || c as usize > self.objs_live || self.obj_ref(c).frame != 0 {
                         return self.cap_unsup(base);
                     }
                     cap_grow(&mut ents, self.objs_live);
                     if sv.ty != TYPE_NONE && ents[c as usize].hintt == TYPE_NONE {
-                        let a = unsafe &*self.p().module_ast_const(sv.tm);
+                        let a = self.p().module_ast_const(sv.tm);
                         let y = *a.type_at(sv.ty);
                         if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE {
                             ents[c as usize].hintm = sv.tm;
@@ -10810,13 +10866,12 @@ extend Interp {
                         }
                     } else if sv.ty == TYPE_NONE && ents[c as usize].hintt == TYPE_NONE {
                         // A view's untyped `ptr` points at elements of the view's type argument.
-                        let vo = self.obj_ptr(oid);
-                        if unsafe (*vo).dn != NODE_NONE && unsafe (*vo).nargs != 0 && self.decl_view(
-                            unsafe (*vo).dm,
-                            unsafe (*vo).dn,
-                        ).p == k as i32 {
-                            ents[c as usize].hintm = unsafe (*vo).am[0];
-                            ents[c as usize].hintt = unsafe (*vo).at[0];
+                        let vo_dn = self.obj_ref(oid).dn;
+                        let vo_nargs = self.obj_ref(oid).nargs;
+                        let vo_dm = self.obj_ref(oid).dm;
+                        if vo_dn != NODE_NONE && vo_nargs != 0 && self.decl_view(vo_dm, vo_dn).p == k as i32 {
+                            ents[c as usize].hintm = self.obj_ref(oid).am[0];
+                            ents[c as usize].hintt = self.obj_ref(oid).at[0];
                         }
                     }
                     stack.push(pick(ents[c as usize].alias != 0, ents[c as usize].alias, c));
@@ -10827,7 +10882,7 @@ extend Interp {
         let count = order.len();
         for idx in 0..count {
             let oid = order[idx];
-            let sl = (unsafe (*self.obj_ptr(oid)).slots.len()) as u32;
+            let sl = self.obj_ref(oid).slots.len() as u32;
             let e = ents[oid as usize];
             let standalone = e.embp == 0;
             let mut g = StaticObj { uactive: -1, shape: SS_CELL, parent: S_NO_PARENT, dn: NODE_NONE };
@@ -10835,22 +10890,22 @@ extend Interp {
                 g.parent = ents[e.embp as usize].map - 1;
                 g.pslot = e.embs;
             }
-            let op = self.obj_ptr(oid);
+            let op = self.obj_ref(oid);
             if e.alias != 0 {
-                if unsafe (*op).item != 0 {
-                    g.im = unsafe (*op).dm;
-                    g.inode = unsafe (*op).dn;
-                } else if unsafe (*op).is_enum != 0 || unsafe (*op).dn != NODE_NONE && unsafe (*op).clos == 0 {
-                    g.shape = pick(unsafe (*op).is_enum != 0, SS_ENUM, SS_STRUCT);
-                    g.dm = unsafe (*op).dm;
-                    g.dn = unsafe (*op).dn;
+                if op.item != 0 {
+                    g.im = op.dm;
+                    g.inode = op.dn;
+                } else if op.is_enum != 0 || op.dn != NODE_NONE && op.clos == 0 {
+                    g.shape = pick(op.is_enum != 0, SS_ENUM, SS_STRUCT);
+                    g.dm = op.dm;
+                    g.dn = op.dn;
                     g.etm = e.hintm;
                     g.ety = e.hintt;
                 } else {
                     g.shape = SS_ARRAY;
                     g.n = sl;
                     if e.hintt != TYPE_NONE {
-                        let y = *(unsafe &*self.p().module_ast_const(e.hintm)).type_at(e.hintt);
+                        let y = *self.p().module_ast_const(e.hintm).type_at(e.hintt);
                         if y.kind == TypeKind::TYPE_ARRAY {
                             g.etm = e.hintm;
                             g.ety = y.as_data.arr.elem;
@@ -10858,10 +10913,10 @@ extend Interp {
                     }
                     self.st_vec(&mut g, op);
                 }
-            } else if unsafe (*op).heap != 0 {
+            } else if op.heap != 0 {
                 g.shape = SS_HEAP;
-                g.etm = unsafe (*op).em;
-                g.ety = unsafe (*op).et;
+                g.etm = op.em;
+                g.ety = op.et;
                 g.n = sl;
                 if g.ety == TYPE_NONE {
                     return self.cap_fail(
@@ -10870,29 +10925,29 @@ extend Interp {
                         "constant points at an untyped compile-time heap block",
                     );
                 }
-            } else if unsafe (*op).dn != NODE_NONE && unsafe (*op).clos == 0 && unsafe (*op).item == 0 {
-                g.shape = pick(unsafe (*op).is_enum != 0, SS_ENUM, SS_STRUCT);
-                g.uactive = unsafe (*op).uactive; // a union serializes the one member it holds
-                g.dm = unsafe (*op).dm;
-                g.dn = unsafe (*op).dn;
+            } else if op.dn != NODE_NONE && op.clos == 0 && op.item == 0 {
+                g.shape = pick(op.is_enum != 0, SS_ENUM, SS_STRUCT);
+                g.uactive = op.uactive; // a union serializes the one member it holds
+                g.dm = op.dm;
+                g.dn = op.dn;
                 // the aggregate's own type when a reference names it: a zero-sized one has no C object
                 g.etm = e.hintm;
                 g.ety = e.hintt;
-                g.nargs = unsafe (*op).nargs;
-                g.am = unsafe (*op).am;
-                g.at = unsafe (*op).at;
-                let ga = unsafe &*self.p().module_ast_const(g.dm);
+                g.nargs = op.nargs;
+                g.am = op.am;
+                g.at = op.at;
+                let ga = self.p().module_ast_const(g.dm);
                 let gens = ga.ext(g.dn).aggregate.generics.len;
                 // A standalone object spells its instance's name: every argument must be known.
                 if standalone && gens != 0 && g.nargs == 0 {
                     return self.cap_unsup(base);
                 }
-            } else if unsafe (*op).heap == 0 && unsafe (*op).et != TYPE_NONE {
+            } else if op.heap == 0 && op.et != TYPE_NONE {
                 self.st_vec(&mut g, op);
-            } else if unsafe (*op).clos == 0 {
+            } else if op.clos == 0 {
                 let mut isarr = false;
                 if e.hintt != TYPE_NONE {
-                    let ha = unsafe &*self.p().module_ast_const(e.hintm);
+                    let ha = self.p().module_ast_const(e.hintm);
                     let y = *ha.type_at(e.hintt);
                     if y.kind == TypeKind::TYPE_ARRAY {
                         isarr = true;
@@ -10946,7 +11001,7 @@ extend Interp {
             let oid = order[idx];
             let gi = base as usize + idx;
             let shape = self.statics[gi].shape;
-            let sl = (unsafe (*self.obj_ptr(oid)).slots.len()) as u32;
+            let sl = self.obj_ref(oid).slots.len() as u32;
             let mut sslots = Vector::<SSlot>::new();
             let mut srels = Vector::<SRel>::new();
             let uact = self.statics[gi].uactive;
@@ -10956,14 +11011,14 @@ extend Interp {
                     sslots.push(SSlot { kind: SK_ZERO, tm: 0, ty: TYPE_NONE, i: 0 });
                 }
                 if shape == SS_ENUM {
-                    let tag = unsafe (*self.obj_ptr(oid)).slots[0].i;
+                    let tag = self.obj_ref(oid).slots[0].i;
                     sslots[0].i = self.variant_ordinal(self.statics[gi].dm, self.statics[gi].dn, tag);
                 }
                 self.statics[gi].slots = sslots;
                 continue;
             }
             for k in 0..sl {
-                let sv = unsafe (*self.obj_ptr(oid)).slots[k as usize];
+                let sv = self.obj_ref(oid).slots[k as usize];
                 let mut sk = SSlot { kind: SK_ZERO, tm: 0, ty: TYPE_NONE, i: 0 };
                 if uact >= 0 && k as i32 != uact {
                     sslots.push(sk); // an inactive union member holds nothing; never emitted
@@ -11007,7 +11062,7 @@ extend Interp {
                         }
                         let ti = tgt - 1;
                         let tshape = self.statics[ti as usize].shape;
-                        let tlen = (unsafe (*self.obj_ptr(order[(ti - base) as usize])).slots.len()) as u32;
+                        let tlen = self.obj_ref(order[(ti - base) as usize]).slots.len() as u32;
                         let past_end = toff == tlen && (tshape == SS_HEAP || tshape == SS_ARRAY);
                         if toff > tlen || toff == tlen && !past_end || toff != 0 && (tshape == SS_ENUM || tshape == SS_CELL) {
                             return self.cap_unsup(base);
@@ -11019,7 +11074,7 @@ extend Interp {
                 } else if sv.kind == IV_FN {
                     let fm2 = (sv.i >> 32) as ModuleId;
                     let fnid = (sv.i & 0xFFFFFFFF) as NodeId;
-                    let fa = unsafe &*self.p().module_ast_const(fm2);
+                    let fa = self.p().module_ast_const(fm2);
                     let mut fn_ok = fa.at_const(fnid).kind == NodeKind::NODE_FUNCTION;
                     if fn_ok {
                         let fd = fa.ext(fnid).function;
@@ -11059,7 +11114,7 @@ extend Interp {
         if self.in_run != 0 || self.ev_depth != 0 || self.nframes != 0 {
             return zero;
         }
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         if a.nodes.len() == 0 || a.at_const(fn_id).kind != NodeKind::NODE_FUNCTION {
             return zero;
         }
@@ -11118,7 +11173,7 @@ extend Interp {
             return true;
         }
         let y = ast.type_at(ld.ty);
-        return y.kind == TypeKind::TYPE_BUILTIN && (unsafe y.as_data.builtin == BuiltinType::BT_INT || unsafe y.as_data.builtin == BuiltinType::BT_NAT);
+        return y.kind == TypeKind::TYPE_BUILTIN && (y.builtin() == BuiltinType::BT_INT || y.builtin() == BuiltinType::BT_NAT);
     }
 
     const fn op_is_ghost(ast: &Ast, b: &ir::CoreBody, oid: ir::OperandId) bool {
@@ -11135,7 +11190,7 @@ extend Interp {
         if s.chain >= s.cont || s.cont as usize > b.blocks_len() {
             return false;
         }
-        let ast = unsafe &*self.p().module_ast_const(b.module);
+        let ast = self.p().module_ast_const(b.module);
         for bi in s.chain..s.cont {
             let bb = b.block(bi);
             for si in bb.stmt_start..bb.stmt_start + bb.stmt_len {
@@ -11168,7 +11223,7 @@ extend Interp {
             let t = bb.term;
             if t.kind == ir::TM_CALL {
                 if t.callee.node != NODE_NONE {
-                    let ca = unsafe &*self.p().module_ast_const(t.callee.module);
+                    let ca = self.p().module_ast_const(t.callee.module);
                     if ca.at_const(t.callee.node).kind == NodeKind::NODE_FUNCTION && ca.ext(t.callee.node).function.is_ghost() {
                         return true;
                     }
@@ -11503,7 +11558,7 @@ extend Interp {
             // a re-scan's own first site replaces the one an earlier scan recorded
             let _ = self.fx_no.remove(&(m as u64 << 32 | fn_id as u64));
         }
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         if a.nodes.len() == 0 || a.at_const(fn_id).kind != NodeKind::NODE_FUNCTION {
             return FX_MAYBE;
         }
@@ -11521,14 +11576,14 @@ extend Interp {
     }
 
     fn fx_scan_stmts(self: &mut Self, m: ModuleId, owner: NodeId, block: NodeId, depth: u32, deep: bool) u8 {
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         if depth > 64 || a.at_const(block).kind != NodeKind::NODE_BLOCK {
             return FX_MAYBE;
         }
         let stmts = a.at_const(block).as_data.block.statements;
         let mut acc = FX_YES;
         for i in 0..stmts.len {
-            let sid = unsafe a.list(stmts)[i as usize];
+            let sid = a.list(stmts)[i as usize];
             let k = a.at_const(sid).kind;
             let mut st = FX_YES;
             if k == NodeKind::NODE_EXPRESSION_STATEMENT {
@@ -11544,7 +11599,7 @@ extend Interp {
                     return fx_meet(acc, FX_MAYBE); // multi-returns cap at 8
                 }
                 for j in 0..values.len {
-                    st = fx_meet(st, self.fx_scan_expr(m, owner, unsafe a.list(values)[j as usize], depth + 1, deep));
+                    st = fx_meet(st, self.fx_scan_expr(m, owner, a.list(values)[j as usize], depth + 1, deep));
                 }
                 return fx_meet(acc, st); // nothing executes after a spine return
             } else if k == NodeKind::NODE_BLOCK {
@@ -11577,7 +11632,7 @@ extend Interp {
         if id == NODE_NONE {
             return FX_YES;
         }
-        if (unsafe &*self.p().module_ast_const(m)).at_const(id).kind == NodeKind::NODE_BLOCK {
+        if self.p().module_ast_const(m).at_const(id).kind == NodeKind::NODE_BLOCK {
             return self.fx_scan_stmts(m, owner, id, depth, true);
         }
         return self.fx_scan_expr(m, owner, id, depth, true);
@@ -11586,7 +11641,7 @@ extend Interp {
     // Deep: the condition or iterable, the body, and the `next` call of a `for` over the iterator
     // protocol. A loop that never ends is no disqualifier: the step budget bounds it.
     fn fx_scan_loop(self: &mut Self, m: ModuleId, owner: NodeId, id: NodeId, depth: u32) u8 {
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         let n = a.at_const(id);
         if n.kind == NodeKind::NODE_WHILE {
             let c = self.fx_scan_expr(m, owner, n.as_data.while_stmt.condition, depth + 1, true);
@@ -11595,7 +11650,7 @@ extend Interp {
             }
             return fx_meet(c, self.fx_scan_body(m, owner, n.as_data.while_stmt.body, depth + 1));
         }
-        let d = unsafe a.ext(id).for_stmt;
+        let d = a.ext_for(id);
         let mut acc = self.fx_scan_expr(m, owner, d.iterable, depth + 1, true);
         if acc == FX_NO {
             return FX_NO;
@@ -11622,14 +11677,14 @@ extend Interp {
     }
 
     fn fx_scan_match(self: &mut Self, m: ModuleId, owner: NodeId, id: NodeId, depth: u32) u8 {
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         let mut acc = self.fx_scan_expr(m, owner, a.at_const(id).as_data.match_expr.value, depth + 1, true);
         let arms = a.at_const(id).as_data.match_expr.arms;
         for i in 0..arms.len {
             if acc != FX_YES {
                 return acc;
             }
-            let arm = a.at_const(unsafe a.list(arms)[i as usize]).as_data.match_arm;
+            let arm = a.at_const(a.list(arms)[i as usize]).as_data.match_arm;
             acc = fx_meet(acc, self.fx_scan_pat(m, arm.pattern, depth + 1));
             if arm.guard != NODE_NONE {
                 acc = fx_meet(acc, self.fx_scan_expr(m, owner, arm.guard, depth + 1, true));
@@ -11641,7 +11696,7 @@ extend Interp {
 
     // Would pat_match handle this pattern? Literals/range endpoints must be integer-classed.
     fn fx_pat_lit_ok(self: &Self, m: ModuleId, vn: NodeId) bool {
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         let mut b = BuiltinType::BT_COUNT;
         let _ = self.bt_of(m, self.tof(m, a, vn), &mut b);
         return b != BuiltinType::BT_COUNT && (bt_signed(b) || bt_unsigned(b) || b == BuiltinType::BT_BOOL);
@@ -11651,7 +11706,7 @@ extend Interp {
         if depth > 64 {
             return FX_MAYBE;
         }
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         let n = a.at_const(pid);
         switch n.kind {
             NODE_PATTERN_WILDCARD => {
@@ -11681,7 +11736,7 @@ extend Interp {
                 if n.as_data.pattern.name == NODE_NONE || children.len != 1 {
                     return FX_MAYBE;
                 }
-                let child = unsafe a.list(children)[0];
+                let child = a.list(children)[0];
                 if a.at_const(child).kind == NodeKind::NODE_IDENTIFIER {
                     return FX_YES; // a bare binding, not a sub-pattern
                 }
@@ -11701,19 +11756,19 @@ extend Interp {
                         }
                     } else {
                         let d = a.resolution_def(pname);
-                        if d.node == NODE_NONE || (unsafe &*self.p().module_ast_const(d.module)).at_const(d.node).kind != NodeKind::NODE_VARIANT {
+                        if d.node == NODE_NONE || self.p().module_ast_const(d.module).at_const(d.node).kind != NodeKind::NODE_VARIANT {
                             return FX_MAYBE;
                         }
-                        if n.kind == NodeKind::NODE_PATTERN_STRUCT && !unsafe (unsafe &*self.p().module_ast_const(
-                            d.module,
-                        )).at_const(d.node).as_data.variant.struct_payload {
+                        if n.kind == NodeKind::NODE_PATTERN_STRUCT && !unsafe self.p().module_ast_const(d.module).at_const(
+                            d.node,
+                        ).as_data.variant.struct_payload {
                             return FX_MAYBE;
                         }
                     }
                 }
                 let children = n.as_data.pattern.children;
                 for i in 0..children.len {
-                    if self.fx_scan_pat(m, unsafe a.list(children)[i as usize], depth + 1) != FX_YES {
+                    if self.fx_scan_pat(m, a.list(children)[i as usize], depth + 1) != FX_YES {
                         return FX_MAYBE;
                     }
                 }
@@ -11731,7 +11786,7 @@ extend Interp {
         if depth > 64 {
             return FX_MAYBE;
         }
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         if self.ty_no_const(m, self.tof(m, a, id), 0) {
             return self.fx_disq(m, owner, id, "uses a '@no_const' type", deep);
         }
@@ -11742,19 +11797,19 @@ extend Interp {
             },
             NODE_IDENTIFIER => {
                 let d = a.resolution_def(id);
-                if d.node != NODE_NONE && (unsafe &*self.p().module_ast_const(d.module)).at_const(d.node).kind == NodeKind::NODE_CONST && unsafe (unsafe &*self.p().module_ast_const(
+                if d.node != NODE_NONE && self.p().module_ast_const(d.module).at_const(d.node).kind == NodeKind::NODE_CONST && unsafe self.p().module_ast_const(
                     d.module,
-                )).at_const(d.node).as_data.const_def.is_static_mut {
+                ).at_const(d.node).as_data.const_def.is_static_mut {
                     return self.fx_disq(m, owner, id, "accesses a 'static mut'", deep);
                 }
                 return FX_YES;
             },
             NODE_MEMBER => {
-                if unsafe n.as_data.member.path {
+                if n.as_member().path {
                     let d = a.resolution_def(id);
-                    if d.node != NODE_NONE && (unsafe &*self.p().module_ast_const(d.module)).at_const(d.node).kind == NodeKind::NODE_CONST && unsafe (unsafe &*self.p().module_ast_const(
+                    if d.node != NODE_NONE && self.p().module_ast_const(d.module).at_const(d.node).kind == NodeKind::NODE_CONST && unsafe self.p().module_ast_const(
                         d.module,
-                    )).at_const(d.node).as_data.const_def.is_static_mut {
+                    ).at_const(d.node).as_data.const_def.is_static_mut {
                         return self.fx_disq(m, owner, id, "accesses a 'static mut'", deep);
                     }
                     return FX_YES;
@@ -11799,7 +11854,7 @@ extend Interp {
                 let fields = n.as_data.struct_initializer.fields;
                 let mut acc = FX_YES;
                 for i in 0..fields.len {
-                    let fid = unsafe a.list(fields)[i as usize];
+                    let fid = a.list(fields)[i as usize];
                     if a.at_const(fid).kind == NodeKind::NODE_FIELD_INITIALIZER {
                         acc = fx_meet(
                             acc,
@@ -11825,10 +11880,7 @@ extend Interp {
                 let elements = n.as_data.array_literal.elements;
                 let mut acc = FX_YES;
                 for i in 0..elements.len {
-                    acc = fx_meet(
-                        acc,
-                        self.fx_scan_expr(m, owner, unsafe a.list(elements)[i as usize], depth + 1, deep),
-                    );
+                    acc = fx_meet(acc, self.fx_scan_expr(m, owner, a.list(elements)[i as usize], depth + 1, deep));
                     if acc == FX_NO {
                         return FX_NO;
                     }
@@ -11946,7 +11998,7 @@ extend Interp {
     }
 
     fn fx_scan_call(self: &mut Self, m: ModuleId, owner: NodeId, id: NodeId, depth: u32, deep: bool) u8 {
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         let mut callee = a.at_const(id).as_data.call.callee;
         if a.at_const(callee).kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
             callee = a.at_const(callee).as_data.specialization.expression;
@@ -11955,7 +12007,7 @@ extend Interp {
         let call_args = a.at_const(id).as_data.call.args;
         let mut acc = FX_YES;
         for i in 0..call_args.len {
-            acc = fx_meet(acc, self.fx_scan_expr(m, owner, unsafe a.list(call_args)[i as usize], depth + 1, deep));
+            acc = fx_meet(acc, self.fx_scan_expr(m, owner, a.list(call_args)[i as usize], depth + 1, deep));
             if acc == FX_NO {
                 return FX_NO;
             }
@@ -11964,7 +12016,7 @@ extend Interp {
             acc = FX_MAYBE; // calls cap at 8 slots (receiver + args)
         }
         let mut is_path = ck == NodeKind::NODE_IDENTIFIER;
-        if ck == NodeKind::NODE_MEMBER && unsafe a.at_const(callee).as_data.member.path {
+        if ck == NodeKind::NODE_MEMBER && a.at_const(callee).as_member().path {
             is_path = true;
         }
         if !is_path {
@@ -11995,17 +12047,14 @@ extend Interp {
 
     // The verdict of a call at `id` to `fd`, whose arguments and receiver scanned to `acc`.
     fn fx_scan_callee(self: &mut Self, m: ModuleId, owner: NodeId, id: NodeId, fd: DefId, acc: u8, deep: bool) u8 {
-        let fa = unsafe &*self.p().module_ast_const(fd.module);
+        let fa = self.p().module_ast_const(fd.module);
         let dk = fa.at_const(fd.node).kind;
         if dk == NodeKind::NODE_VARIANT {
             if deep {
                 // mirror the payload-constructor gates (untagged/user-Free enums bail)
                 let mut vp: i32 = 0;
                 let ed = self.variant_enum(fd.module, fd.node, &mut vp);
-                if vp < 0 || !unsafe (*self.p().module_ast_const(fd.module)).enum_has_payload(ed) || self.user_free(
-                    fd.module,
-                    ed,
-                ) {
+                if vp < 0 || !self.p().module_ast_const(fd.module).enum_has_payload(ed) || self.user_free(fd.module, ed) {
                     return fx_meet(acc, FX_MAYBE);
                 }
             }
@@ -12103,8 +12152,8 @@ extend Interp {
             if i != nf - show {
                 out.push_str(" -> ");
             }
-            let fv = unsafe self.trap_stack[i as usize];
-            let a = unsafe &*self.p().module_ast_const(fv.module);
+            let fv = self.trap_stack[i as usize];
+            let a = self.p().module_ast_const(fv.module);
             // A body-arena frame is a closure, whose syntax may already be released.
             if !Ast::in_body(fv.node) && a.at_const(fv.node).kind == NodeKind::NODE_FUNCTION {
                 let nm = a.at_const(a.ext_name(fv.node)).as_data.name.text;
@@ -12126,7 +12175,7 @@ extend Interp {
         let detail = self.trap_detail();
         let mut d = String::new();
         d.push_str(detail);
-        let sp = (unsafe &*self.p().module_ast_const(m)).at_const(id).span;
+        let sp = self.p().module_ast_const(m).at_const(id).span;
         self.fold_errs.push(IFoldErr { m: m, id: id, span: sp, kind: self.trap_kind, detail: d });
     }
 
@@ -12209,9 +12258,9 @@ extend Interp {
             self.elock_depth += 1;
             return;
         }
-        let pm = self.pkg;
-        let own = if unsafe (*pm).wl_on {
-            unsafe (*pm).wl_eng_begin()
+        let pm = unsafe &*self.pkg;
+        let own = if pm.wl_on {
+            pm.wl_eng_begin()
         } else {
             -1
         };
@@ -12221,8 +12270,8 @@ extend Interp {
         unsafe atomic::store_usize(&mut self.elock_owner, tok, 0);
         self.elock_depth = 1;
         self.wl_own = own;
-        if unsafe (*pm).wl_on {
-            unsafe (*pm).wl_eng_hold();
+        if pm.wl_on {
+            pm.wl_eng_hold();
         }
     }
 
@@ -12232,17 +12281,17 @@ extend Interp {
         }
         self.elock_depth -= 1;
         if self.elock_depth == 0 {
-            let pm = self.pkg;
+            let pm = unsafe &*self.pkg;
             let own = self.wl_own;
-            if unsafe (*pm).wl_on {
-                unsafe (*pm).wl_eng_end();
+            if pm.wl_on {
+                pm.wl_eng_end();
             }
             unsafe atomic::store_usize(&mut self.elock_owner, 0, 0);
             if !unsafe atomic::cas_u64(self.elock_state.get(), 1, 0, false, 2, 0) {
                 self.elock_leave_slow();
             }
             if own >= 0 {
-                unsafe (*(*pm).modules[own as usize].ast.get()).wl_enter();
+                unsafe (*pm.modules[own as usize].ast.get()).wl_enter();
             }
         }
     }
@@ -12342,7 +12391,7 @@ extend Interp {
         if self.item_unseen || self.used_has_probe || self.fold_memo.contains_key(&key) {
             return;
         }
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         if !a.valid(id) || a.at_const(id).kind != NodeKind::NODE_CALL || !self.visible_node(m, id) {
             return;
         }
@@ -12420,7 +12469,7 @@ extend Interp {
     fn run_root(self: &mut Self, m: ModuleId, id: NodeId) IVal {
         let mut lw = self.lowerer(m, id);
         lw.f.unchecked_view = !self.visible_node(m, id); // an item the reader cannot see is unchecked to it
-        let ok = if (unsafe &*self.p().module_ast_const(m)).at_const(id).kind == NodeKind::NODE_CONST {
+        let ok = if self.p().module_ast_const(m).at_const(id).kind == NodeKind::NODE_CONST {
             lw.lower_const(id)
         } else {
             lw.lower_expr_root(id)
@@ -12709,8 +12758,8 @@ extend Interp {
             let mut am = e.am;
             let mut at = e.at;
             let mut hops = 0;
-            while hops < 16 && (unsafe &*self.p().module_ast_const(am)).type_at(at).kind == TypeKind::TYPE_GENERIC {
-                let y = *(unsafe &*self.p().module_ast_const(am)).type_at(at);
+            while hops < 16 && self.p().module_ast_const(am).type_at(at).kind == TypeKind::TYPE_GENERIC {
+                let y = *self.p().module_ast_const(am).type_at(at);
                 let mut j = env.len();
                 while j > 0 && !(env.at(j - 1).pm == y.module && env.at(j - 1).pnode == y.as_data.decl) {
                     j -= 1;
@@ -12738,11 +12787,12 @@ extend Interp {
             let args = Vector::<IVal>::new();
             let v = self.run(&lw.body, &args);
 
-            let o = self.obj_ptr(v.i as u32);
-            if v.kind == IV_OBJ && o != null {
+            let oid = v.i as u32;
+            if v.kind == IV_OBJ && self.obj_valid(oid) {
                 st = 0;
-                for k in 0..unsafe (*o).slots.len() {
-                    let x = unsafe (*o).slots[k];
+                let olen = self.obj_ref(oid).slots.len();
+                for k in 0..olen {
+                    let x = self.obj_ref(oid).slots[k];
                     if x.kind != IV_INT {
                         st = 1;
                     }
@@ -12826,11 +12876,11 @@ extend Interp {
 
     /// Variant count of enum decl `(dm, dn)` -- `type_info::<T>().variants.len`.
     pub(package) const fn variant_count_of(self: &Self, dm: ModuleId, dn: NodeId) u32 {
-        let a = unsafe &*self.p().module_ast_const(dm);
+        let a = self.p().module_ast_const(dm);
         let ms = a.ext(dn).aggregate.members;
         let mut n: u32 = 0;
         for i in 0..ms.len {
-            if a.at_const(unsafe a.list(ms)[i as usize]).kind == NodeKind::NODE_VARIANT {
+            if a.at_const(a.list(ms)[i as usize]).kind == NodeKind::NODE_VARIANT {
                 n += 1;
             }
         }
@@ -12847,10 +12897,10 @@ extend Interp {
         slm: ModuleId,
         sln: NodeId,
     ) i64 {
-        let a0 = unsafe &*self.p().module_ast_const(tm);
+        let a0 = self.p().module_ast_const(tm);
         let y = *a0.type_at(tt);
         if y.kind == TypeKind::TYPE_BUILTIN {
-            switch unsafe y.as_data.builtin {
+            switch y.builtin() {
                 BT_VOID => {
                     return 0;
                 },
@@ -12908,7 +12958,7 @@ extend Interp {
                 if dm == slm && dn == sln {
                     return 10;
                 }
-                let da = unsafe &*self.p().module_ast_const(dm);
+                let da = self.p().module_ast_const(dm);
                 // SliceMut lives beside Slice; matching the decl's own name keeps the compare exact.
                 let tnm = da.at_const(da.ext_name(dn)).as_data.name.text;
                 if dm == slm && self.span_is(dm, tnm, "SliceMut") {
@@ -12926,17 +12976,17 @@ extend Interp {
             if dm == strm && dn == strn {
                 return 11;
             }
-            let d = (unsafe &*self.p().module_ast_const(dm)).at_const(dn);
+            let d = self.p().module_ast_const(dm).at_const(dn);
             if d.kind == NodeKind::NODE_ENUM {
                 return 15;
             }
             if d.kind != NodeKind::NODE_STRUCT {
                 return 0 - 1;
             }
-            if unsafe (unsafe &*self.p().module_ast_const(dm)).ext(dn).aggregate.is_union {
+            if self.p().module_ast_const(dm).ext_agg(dn).is_union {
                 return 14;
             }
-            if unsafe (unsafe &*self.p().module_ast_const(dm)).ext(dn).aggregate.is_tuple {
+            if self.p().module_ast_const(dm).ext_agg(dn).is_tuple {
                 return 12;
             }
             return 13;
@@ -13020,7 +13070,7 @@ extend Interp {
             let pk = self.pending_consts[i];
             let m = (pk >> 32) as ModuleId;
             let decl = (pk & 0xFFFFFFFFu64) as NodeId;
-            let value = (unsafe &*self.p().module_ast_const(m)).at_const(decl).as_data.const_def.value;
+            let value = self.p().module_ast_const(m).at_const(decl).as_data.const_def.value;
             let v = self.eval(m, value);
             if v.kind != IV_NONE {
                 continue;
@@ -13157,11 +13207,11 @@ extend Interp {
 
     // Field ordinal of the field NAMED `name` in aggregate decl (dm, dn); -1 = absent.
     const fn ti_findf(self: &Self, dm: ModuleId, dn: NodeId, name: str) i32 {
-        let da = unsafe &*self.p().module_ast_const(dm);
+        let da = self.p().module_ast_const(dm);
         let ms = da.ext(dn).aggregate.members;
         let mut idx: i32 = 0;
         for i in 0..ms.len {
-            let fid = unsafe da.list(ms)[i as usize];
+            let fid = da.list(ms)[i as usize];
             if da.at_const(fid).kind == NodeKind::NODE_FIELD {
                 if self.span_is(dm, da.at_const(da.at_const(fid).as_data.field.name).as_data.name.text, name) {
                     return idx;
@@ -13188,14 +13238,14 @@ extend Interp {
         if blk == 0 {
             return 0;
         }
-        let bo = self.obj_ptr(blk);
-        unsafe (*bo).heap = 1;
-        unsafe (*bo).bytes = n as u64 * esz;
-        unsafe (*bo).em = tim;
-        unsafe (*bo).et = ety;
-        unsafe (*bo).esz = esz;
+        let bo = self.obj_mut(blk);
+        bo.heap = 1;
+        bo.bytes = n as u64 * esz;
+        bo.em = tim;
+        bo.et = ety;
+        bo.esz = esz;
         for k in 0..n {
-            unsafe (*self.obj_ptr(blk)).slots.set(k as usize, *objs.at(k as usize));
+            bo.slots.set(k as usize, *objs.at(k as usize));
         }
         return blk;
     }
@@ -13216,7 +13266,7 @@ extend Interp {
             if t == TYPE_NONE {
                 return false;
             }
-            let y = (unsafe &*self.p().module_ast_const(m)).type_at(t);
+            let y = self.p().module_ast_const(m).type_at(t);
             if y.kind != TypeKind::TYPE_GENERIC {
                 *om = m;
                 *ot = t;
@@ -13227,15 +13277,16 @@ extend Interp {
             let mut e = env;
             let mut found = false;
             while e != null && !found {
-                for i in 0..unsafe (*e).n {
-                    if unsafe (*e).pmod == ymod && unsafe (*e).params[i as usize] == ydecl {
-                        m = unsafe (*e).argm;
-                        t = unsafe (*e).args[i as usize];
+                let er = unsafe &*e;
+                for i in 0..er.n {
+                    if er.pmod == ymod && unsafe er.params[i as usize] == ydecl {
+                        m = er.argm;
+                        t = unsafe er.args[i as usize];
                         found = true;
                         break;
                     }
                 }
-                e = unsafe (*e).parent;
+                e = er.parent;
             }
             if !found {
                 return false;
@@ -13247,7 +13298,7 @@ extend Interp {
     // A FieldInfo (`ety` has no `tag` member: name/offset/size/kind, `aux` = the field type's
     // TypeTag index) or VariantInfo (name/tag/payload, `aux` = the payload value count) object.
     fn ti_member(self: &mut Self, cx: &TiCx, ety: TypeId, name: str, off: u64, size: u64, tag: i64, aux: u64) IVal {
-        let ye = *(unsafe &*self.p().module_ast_const(cx.tim)).type_at(ety);
+        let ye = *self.p().module_ast_const(cx.tim).type_at(ety);
         if ye.kind != TypeKind::TYPE_STRUCT {
             return none();
         }
@@ -13265,18 +13316,15 @@ extend Interp {
         if i_name < 0 {
             return none();
         }
-        unsafe (*self.obj_ptr(o)).slots.set(i_name as usize, nmv);
+        self.obj_mut(o).slots.set(i_name as usize, nmv);
         let i_tag = self.ti_findf(em, en, "tag");
         if i_tag >= 0 {
             let i_pl = self.ti_findf(em, en, "payload");
             if i_pl < 0 {
                 return none();
             }
-            unsafe (*self.obj_ptr(o)).slots.set(i_tag as usize, iv_int(0, Ast::builtin(BuiltinType::BT_I32), tag));
-            unsafe (*self.obj_ptr(o)).slots.set(
-                i_pl as usize,
-                iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), aux as i64),
-            );
+            self.obj_mut(o).slots.set(i_tag as usize, iv_int(0, Ast::builtin(BuiltinType::BT_I32), tag));
+            self.obj_mut(o).slots.set(i_pl as usize, iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), aux as i64));
         } else {
             let i_off = self.ti_findf(em, en, "offset");
             let i_size = self.ti_findf(em, en, "size");
@@ -13284,28 +13332,22 @@ extend Interp {
             if i_off < 0 || i_size < 0 || i_kind < 0 {
                 return none();
             }
-            unsafe (*self.obj_ptr(o)).slots.set(
-                i_off as usize,
-                iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), off as i64),
-            );
-            unsafe (*self.obj_ptr(o)).slots.set(
-                i_size as usize,
-                iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), size as i64),
-            );
-            unsafe (*self.obj_ptr(o)).slots.set(i_kind as usize, iv_int(cx.tim, cx.kty, aux as i64));
+            self.obj_mut(o).slots.set(i_off as usize, iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), off as i64));
+            self.obj_mut(o).slots.set(i_size as usize, iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), size as i64));
+            self.obj_mut(o).slots.set(i_kind as usize, iv_int(cx.tim, cx.kty, aux as i64));
         }
         return IVal { kind: IV_OBJ, tm: cx.tim, ty: ety, i: o, f: 0.0 };
     }
 
     // A MethodInfo object for the extend function (mm, mid): name/arity/is_pub/ret by field name.
     fn ti_method(self: &mut Self, cx: &TiCx, mm: ModuleId, mid: NodeId, hty: TypeId) IVal {
-        let yh = *(unsafe &*self.p().module_ast_const(cx.tim)).type_at(hty);
+        let yh = *self.p().module_ast_const(cx.tim).type_at(hty);
         if yh.kind != TypeKind::TYPE_STRUCT {
             return none();
         }
         let em = yh.module;
         let en = yh.as_data.decl;
-        let fa2 = unsafe &*self.p().module_ast_const(mm);
+        let fa2 = self.p().module_ast_const(mm);
         let fd = fa2.ext(mid).function;
         let sp = fa2.at_const(fd.name).as_data.name.text;
         let src2 = self.src_of(mm);
@@ -13315,14 +13357,14 @@ extend Interp {
         }
         let mut ar = fd.params.len as i64;
         if fd.params.len > 0 {
-            let p0 = fa2.at_const(unsafe fa2.list(fd.params)[0]).as_data.parameter.name;
+            let p0 = fa2.at_const(fa2.list(fd.params)[0]).as_data.parameter.name;
             if self.span_is(mm, fa2.at_const(p0).as_data.name.text, "self") {
                 ar -= 1;
             }
         }
         let mut rtag: i64 = 0;
         if fd.returns.len == 1 {
-            let r0 = self.tof(mm, fa2, unsafe fa2.list(fd.returns)[0]);
+            let r0 = self.tof(mm, fa2, fa2.list(fd.returns)[0]);
             if r0 != TYPE_NONE {
                 let t2 = self.ti_tag(mm, r0, cx.strm, cx.strn, cx.slm, cx.sln);
                 if t2 > 0 {
@@ -13341,20 +13383,17 @@ extend Interp {
         if i_name < 0 || i_ar < 0 || i_pub < 0 || i_ret < 0 {
             return none();
         }
-        unsafe (*self.obj_ptr(o)).slots.set(i_name as usize, nmv);
-        unsafe (*self.obj_ptr(o)).slots.set(i_ar as usize, iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), ar));
-        unsafe (*self.obj_ptr(o)).slots.set(
-            i_pub as usize,
-            iv_bool(0, Ast::builtin(BuiltinType::BT_BOOL), fd.vis == VIS_PUB),
-        );
-        unsafe (*self.obj_ptr(o)).slots.set(i_ret as usize, iv_int(cx.tim, cx.kty, rtag));
+        self.obj_mut(o).slots.set(i_name as usize, nmv);
+        self.obj_mut(o).slots.set(i_ar as usize, iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), ar));
+        self.obj_mut(o).slots.set(i_pub as usize, iv_bool(0, Ast::builtin(BuiltinType::BT_BOOL), fd.vis == VIS_PUB));
+        self.obj_mut(o).slots.set(i_ret as usize, iv_int(cx.tim, cx.kty, rtag));
         return IVal { kind: IV_OBJ, tm: cx.tim, ty: hty, i: o, f: 0.0 };
     }
 
     // The `@reflect` entries attached to decl `own` in module `dm`, as a MetaInfo slice value;
     // the empty slice when there are none.
     fn ti_meta_slice(self: &mut Self, cx: &TiCx, dm: ModuleId, own: NodeId) IVal {
-        let ym = *(unsafe &*self.p().module_ast_const(cx.tim)).type_at(cx.mety);
+        let ym = *self.p().module_ast_const(cx.tim).type_at(cx.mety);
         let mem = ym.module;
         let men = ym.as_data.decl;
         let i_name = self.ti_findf(mem, men, "name");
@@ -13367,7 +13406,7 @@ extend Interp {
         }
         let mut objs = Vector::<IVal>::new();
         let src = self.src_of(dm);
-        let da = unsafe &*self.p().module_ast_const(dm);
+        let da = self.p().module_ast_const(dm);
         let nmetas = if own != NODE_NONE {
             da.metas.len()
         } else {
@@ -13398,8 +13437,8 @@ extend Interp {
             if nmv.kind != IV_OBJ || sv.kind != IV_OBJ {
                 return none();
             }
-            unsafe (*self.obj_ptr(o)).slots.set(i_name as usize, nmv);
-            unsafe (*self.obj_ptr(o)).slots.set(i_kind as usize, iv_int(cx.tim, cx.mkty, ma.vkind));
+            self.obj_mut(o).slots.set(i_name as usize, nmv);
+            self.obj_mut(o).slots.set(i_kind as usize, iv_int(cx.tim, cx.mkty, ma.vkind));
             let mut bv: i64 = 0;
             if ma.vkind == 0 {
                 bv = ma.ival;
@@ -13408,9 +13447,9 @@ extend Interp {
             if ma.vkind == 1 {
                 iv2 = ma.ival;
             }
-            unsafe (*self.obj_ptr(o)).slots.set(i_b as usize, iv_bool(0, Ast::builtin(BuiltinType::BT_BOOL), bv != 0));
-            unsafe (*self.obj_ptr(o)).slots.set(i_i as usize, iv_int(0, Ast::builtin(BuiltinType::BT_I64), iv2));
-            unsafe (*self.obj_ptr(o)).slots.set(i_s as usize, sv);
+            self.obj_mut(o).slots.set(i_b as usize, iv_bool(0, Ast::builtin(BuiltinType::BT_BOOL), bv != 0));
+            self.obj_mut(o).slots.set(i_i as usize, iv_int(0, Ast::builtin(BuiltinType::BT_I64), iv2));
+            self.obj_mut(o).slots.set(i_s as usize, sv);
             objs.push(IVal { kind: IV_OBJ, tm: cx.tim, ty: cx.mety, i: o, f: 0.0 });
         }
         let n2 = objs.len() as u32;
@@ -13436,13 +13475,13 @@ extend Interp {
         if i_m < 0 {
             return false;
         }
-        unsafe (*self.obj_ptr(o)).slots.set(i_m as usize, ms);
+        self.obj_mut(o).slots.set(i_m as usize, ms);
         return true;
     }
 
     // The declaration of struct, enum or instance type `t` of module `m`; NONE for any other type.
     const fn nominal(self: &Self, m: ModuleId, t: TypeId) DefId {
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         let y = *a.type_at(t);
         let mut it = TyInstance {};
         if a.targs_of(t, &mut it) {
@@ -13459,7 +13498,7 @@ extend Interp {
     /// uses (str, TypeTag, Slice, FieldInfo, VariantInfo, MetaInfo, MethodInfo) is derived from
     /// the TypeInfo declaration's own field types.
     fn type_info_decl(self: &mut Self, m: ModuleId, tim: ModuleId, tin: NodeId, rty: TypeId, tm: ModuleId, tt: TypeId) IVal {
-        let da = unsafe &*self.p().module_ast_const(tim);
+        let da = self.p().module_ast_const(tim);
         let mut sty = TYPE_NONE; // str
         let mut kty = TYPE_NONE; // TypeTag
         let mut flty = TYPE_NONE; // Slice<FieldInfo>
@@ -13468,7 +13507,7 @@ extend Interp {
         let mut mmty = TYPE_NONE; // Slice<MethodInfo>
         let tims = da.ext(tin).aggregate.members;
         for i in 0..tims.len {
-            let fid = unsafe da.list(tims)[i as usize];
+            let fid = da.list(tims)[i as usize];
             if da.at_const(fid).kind != NodeKind::NODE_FIELD {
                 continue;
             }
@@ -13521,10 +13560,10 @@ extend Interp {
                 if ymm.kind == TypeKind::TYPE_STRUCT {
                     let mem0 = ymm.module;
                     let men0 = ymm.as_data.decl;
-                    let mma = unsafe &*self.p().module_ast_const(mem0);
+                    let mma = self.p().module_ast_const(mem0);
                     let mms = mma.ext(men0).aggregate.members;
                     for q in 0..mms.len {
-                        let mfid = unsafe mma.list(mms)[q as usize];
+                        let mfid = mma.list(mms)[q as usize];
                         if mma.at_const(mfid).kind != NodeKind::NODE_FIELD {
                             continue;
                         }
@@ -13594,13 +13633,13 @@ extend Interp {
             align = lay0.align;
         }
         // Name: builtin spelling, or the decl's declared name; anonymous kinds stay "".
-        let y = *(unsafe &*self.p().module_ast_const(tm)).type_at(tt);
+        let y = *self.p().module_ast_const(tm).type_at(tt);
         let yd = self.nominal(tm, tt);
         let mut nm = "";
         if y.kind == TypeKind::TYPE_BUILTIN {
-            nm = bt_name(unsafe y.as_data.builtin);
+            nm = bt_name(y.builtin());
         } else if yd.node != NODE_NONE {
-            let na = unsafe &*self.p().module_ast_const(yd.module);
+            let na = self.p().module_ast_const(yd.module);
             let sp = na.at_const(na.ext_name(yd.node)).as_data.name.text;
             nm = self.src_of(yd.module).slice(sp.start as usize, sp.end as usize);
         }
@@ -13615,16 +13654,16 @@ extend Interp {
             let mut envp: *const lay::LayoutEnv = null;
             let mut frame = lay::LayoutEnv { parent: null, pmod: 0, params: null, argm: tm, n: 0 };
             if y.kind == TypeKind::TYPE_INSTANCE {
-                let it = *(unsafe &*self.p().module_ast_const(tm)).instance(y.as_data.inst);
-                frame = lay::inst_frame(unsafe &*self.p().module_ast_const(dm2), &it, tm, null);
+                let it = *self.p().module_ast_const(tm).instance(y.as_data.inst);
+                frame = lay::inst_frame(self.p().module_ast_const(dm2), &it, tm, null);
                 envp = &frame;
             }
             let fesz = self.lsvc.layout_of(tim, fity, null, 0);
             if !fesz.ok {
                 return none();
             }
-            let da2 = unsafe &*self.p().module_ast_const(dm2);
-            let agg = unsafe da2.ext(dn2).aggregate;
+            let da2 = self.p().module_ast_const(dm2);
+            let agg = da2.ext_agg(dn2);
             let is_tuple = agg.is_tuple;
             let fs = agg.members;
             let mut fobjs = Vector::<IVal>::new();
@@ -13634,7 +13673,7 @@ extend Interp {
                 return none();
             }
             for i in 0..fs.len {
-                let fid = unsafe da2.list(fs)[i as usize];
+                let fid = da2.list(fs)[i as usize];
                 if !is_tuple && da2.at_const(fid).kind != NodeKind::NODE_FIELD {
                     continue;
                 }
@@ -13685,12 +13724,12 @@ extend Interp {
             if !vesz.ok {
                 return none();
             }
-            let da2 = unsafe &*self.p().module_ast_const(dm2);
+            let da2 = self.p().module_ast_const(dm2);
             let vs = da2.ext(dn2).aggregate.members;
             let mut vobjs = Vector::<IVal>::new();
             let mut vtag: i64 = 0 - 1;
             for i in 0..vs.len {
-                let vid = unsafe da2.list(vs)[i as usize];
+                let vid = da2.list(vs)[i as usize];
                 if !self.discr(dm2, vid, vtag, &mut vtag) {
                     return none();
                 }
@@ -13721,7 +13760,7 @@ extend Interp {
             let dm3 = yd.module;
             let dn3 = yd.node;
             let bb2 = if y.kind == TypeKind::TYPE_BUILTIN {
-                unsafe y.as_data.builtin
+                y.builtin()
             } else {
                 BuiltinType::BT_COUNT
             };
@@ -13730,13 +13769,13 @@ extend Interp {
                 let nmods = self.p().modules.len();
                 for q in 0..nmods {
                     let qm = q as ModuleId;
-                    let qa = unsafe &*self.p().module_ast_const(qm);
+                    let qa = self.p().module_ast_const(qm);
                     if qa.nodes.len() == 0 {
                         continue;
                     }
                     let items = qa.at_const(qa.root).as_data.program.items;
                     for i3 in 0..items.len {
-                        let iid = unsafe qa.list(items)[i3 as usize];
+                        let iid = qa.list(items)[i3 as usize];
                         if qa.at_const(iid).kind == NodeKind::NODE_EXTEND && self.extend_matches_recv(
                             qm,
                             qa,
@@ -13773,7 +13812,7 @@ extend Interp {
             ety2 = y.as_data.arr.elem;
             alen = self.arr_count(tm, &y, 0, NODE_NONE, 0, null, null).max(0) as u64;
         } else if tag == 10 && y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *(unsafe &*self.p().module_ast_const(tm)).instance(y.as_data.inst);
+            let it = *self.p().module_ast_const(tm).instance(y.as_data.inst);
             if it.n > 0 {
                 ety2 = it.args[0];
             }
@@ -13806,12 +13845,9 @@ extend Interp {
         if i_name < 0 || i_kind < 0 || i_size < 0 || i_align < 0 || i_elem < 0 || i_len < 0 || i_fields < 0 || i_vars < 0 {
             return none();
         }
-        unsafe (*self.obj_ptr(to)).slots.set(i_elem as usize, iv_int(tim, kty, etag));
-        unsafe (*self.obj_ptr(to)).slots.set(
-            i_len as usize,
-            iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), alen as i64),
-        );
-        unsafe (*self.obj_ptr(to)).slots.set(i_name as usize, nmv);
+        self.obj_mut(to).slots.set(i_elem as usize, iv_int(tim, kty, etag));
+        self.obj_mut(to).slots.set(i_len as usize, iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), alen as i64));
+        self.obj_mut(to).slots.set(i_name as usize, nmv);
         let i_qual = self.ti_findf(tim, tin, "qualified_name");
         if i_qual >= 0 {
             let mut qn = String::new();
@@ -13820,19 +13856,13 @@ extend Interp {
             if qv.kind != IV_OBJ {
                 return none();
             }
-            unsafe (*self.obj_ptr(to)).slots.set(i_qual as usize, qv);
+            self.obj_mut(to).slots.set(i_qual as usize, qv);
         }
-        unsafe (*self.obj_ptr(to)).slots.set(i_kind as usize, iv_int(tim, kty, tag));
-        unsafe (*self.obj_ptr(to)).slots.set(
-            i_size as usize,
-            iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), size as i64),
-        );
-        unsafe (*self.obj_ptr(to)).slots.set(
-            i_align as usize,
-            iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), align as i64),
-        );
-        unsafe (*self.obj_ptr(to)).slots.set(i_fields as usize, fsl);
-        unsafe (*self.obj_ptr(to)).slots.set(i_vars as usize, vsl);
+        self.obj_mut(to).slots.set(i_kind as usize, iv_int(tim, kty, tag));
+        self.obj_mut(to).slots.set(i_size as usize, iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), size as i64));
+        self.obj_mut(to).slots.set(i_align as usize, iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), align as i64));
+        self.obj_mut(to).slots.set(i_fields as usize, fsl);
+        self.obj_mut(to).slots.set(i_vars as usize, vsl);
         if mety != TYPE_NONE {
             // the TYPE declaration's own `@reflect` entries (a non-decl kind matches nothing)
             let tms = self.ti_meta_slice(&cx, yd.module, yd.node);
@@ -13840,7 +13870,7 @@ extend Interp {
             if tms.kind != IV_OBJ || i_meta < 0 {
                 return none();
             }
-            unsafe (*self.obj_ptr(to)).slots.set(i_meta as usize, tms);
+            self.obj_mut(to).slots.set(i_meta as usize, tms);
         }
         if mhty != TYPE_NONE {
             let hsl = self.slice_view(tim, mmty, hblock, 0, nmeths);
@@ -13848,7 +13878,7 @@ extend Interp {
             if hsl.kind != IV_OBJ || i_meth < 0 {
                 return none();
             }
-            unsafe (*self.obj_ptr(to)).slots.set(i_meth as usize, hsl);
+            self.obj_mut(to).slots.set(i_meth as usize, hsl);
         }
         return IVal { kind: IV_OBJ, tm: m, ty: rty, i: to, f: 0.0 };
     }
@@ -13884,10 +13914,10 @@ extend Interp {
         mhty: TypeId,
         out: &mut Vector<IVal>,
     ) bool {
-        let qa = unsafe &*self.p().module_ast_const(qm);
+        let qa = self.p().module_ast_const(qm);
         let ms = qa.ext(ext).extend_def.items;
         for k in 0..ms.len {
-            let mid = unsafe qa.list(ms)[k as usize];
+            let mid = qa.list(ms)[k as usize];
             if qa.at_const(mid).kind != NodeKind::NODE_FUNCTION {
                 continue;
             }
@@ -14291,7 +14321,7 @@ fn vm_call_direct_fallback(vm: *mut vm::VmState, regs: *mut u64, ci: usize) u32 
     let sb0 = interp.subst.len();
     let prev_base = interp.sub_base;
     interp.sub_base = sb0;
-    unsafe interp.fstack[interp.nframes as usize] = DefId { module: site.fm, node: site.fnode };
+    interp.fstack[interp.nframes as usize] = DefId { module: site.fm, node: site.fnode };
     interp.nframes += 1;
     let l0 = interp.lvl;
     let a0 = interp.alog.len();
@@ -14416,7 +14446,7 @@ fn vm_exec_call_direct(vm: *mut vm::VmState, regs: *mut u64, tab: *const vm::OpT
     let sb0 = interp.subst.len();
     let prev_base = interp.sub_base;
     interp.sub_base = sb0;
-    unsafe interp.fstack[interp.nframes as usize] = DefId { module: site.fm, node: site.fnode };
+    interp.fstack[interp.nframes as usize] = DefId { module: site.fm, node: site.fnode };
     interp.nframes += 1;
     interp.ndepth += 1;
     interp.in_run += 1;
@@ -15248,21 +15278,21 @@ extend Interp {
         if lty == TYPE_NONE || !self.rty(b.module, lty, &mut rm, &mut rt) {
             return -1;
         }
-        let y = *(unsafe &*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         let mut dm: ModuleId = 0;
         let mut dn = NODE_NONE;
         if y.kind == TypeKind::TYPE_STRUCT {
             dm = y.module;
             dn = y.as_data.decl;
         } else if y.kind == TypeKind::TYPE_INSTANCE {
-            let it2 = *(unsafe &*self.p().module_ast_const(rm)).instance(y.as_data.inst);
+            let it2 = *self.p().module_ast_const(rm).instance(y.as_data.inst);
             dm = it2.module;
             dn = it2.decl;
         } else {
             return -1;
         }
-        let da = unsafe &*self.p().module_ast_const(dm);
-        if da.at_const(dn).kind != NodeKind::NODE_STRUCT || unsafe da.ext(dn).aggregate.is_union {
+        let da = self.p().module_ast_const(dm);
+        if da.at_const(dn).kind != NodeKind::NODE_STRUCT || da.ext_agg(dn).is_union {
             return -1;
         }
         let ord = if pj.sub != NODE_NONE {
@@ -15367,7 +15397,7 @@ extend Interp {
         }
         let fm = t.callee.module;
         let fnode = t.callee.node;
-        let da = unsafe &*self.p().module_ast_const(fm);
+        let da = self.p().module_ast_const(fm);
         if da.at_const(fnode).kind != NodeKind::NODE_FUNCTION {
             return false;
         }
@@ -15670,7 +15700,7 @@ extend Interp {
         if fnode == probe.node && fm == probe.module {
             return false;
         }
-        let da = unsafe &*self.p().module_ast_const(fm);
+        let da = self.p().module_ast_const(fm);
         if da.at_const(fnode).kind != NodeKind::NODE_FUNCTION {
             return false;
         }
@@ -15691,7 +15721,7 @@ extend Interp {
         }
         // Reject if any callee parameter expects a reference/pointer (autoref_args).
         for i in 0..t.args_len as usize {
-            let pn = da.at_const(unsafe da.list(fd.params)[i]);
+            let pn = da.at_const(da.list(fd.params)[i]);
             if pn.kind == NodeKind::NODE_PARAMETER && pn.as_data.parameter.ty != NODE_NONE {
                 let pty = self.tof(fm, da, pn.as_data.parameter.ty);
                 if pty != TYPE_NONE && self.ref_like(fm, pty) {
@@ -16880,11 +16910,11 @@ extend Interp {
                     }
                     let mut maybe_ref = !direct_fn;
                     if direct_fn {
-                        let da = unsafe &*self.p().module_ast_const(t.callee.module);
+                        let da = self.p().module_ast_const(t.callee.module);
                         if da.at_const(t.callee.node).kind == NodeKind::NODE_FUNCTION {
                             let ps = da.ext(t.callee.node).function.params;
                             if ai < ps.len as usize {
-                                let pn = da.at_const(unsafe da.list(ps)[ai]);
+                                let pn = da.at_const(da.list(ps)[ai]);
                                 if pn.kind == NodeKind::NODE_PARAMETER && pn.as_data.parameter.ty != NODE_NONE {
                                     let pty = self.tof(t.callee.module, da, pn.as_data.parameter.ty);
                                     if pty != TYPE_NONE && self.ref_like(t.callee.module, pty) {
@@ -16936,7 +16966,7 @@ extend Interp {
                 if !self.rty(b.module, lc.ty, &mut rm, &mut rt) {
                     continue;
                 }
-                let y = *(unsafe &*self.p().module_ast_const(rm)).type_at(rt);
+                let y = *self.p().module_ast_const(rm).type_at(rt);
                 if y.kind == TypeKind::TYPE_ARRAY && !y.arr_sym() {
                     let alen = y.as_data.arr.len;
                     if alen >= 1 && alen <= 65536 && !self.ref_like(rm, y.as_data.arr.elem) {
@@ -16965,16 +16995,16 @@ extend Interp {
                 } else if y.kind == TypeKind::TYPE_STRUCT {
                     let dm = y.module;
                     let dn = y.as_data.decl;
-                    let da = unsafe &*self.p().module_ast_const(dm);
-                    if da.at_const(dn).kind == NodeKind::NODE_STRUCT && !unsafe da.ext(dn).aggregate.is_union && !self.user_free(
+                    let da = self.p().module_ast_const(dm);
+                    if da.at_const(dn).kind == NodeKind::NODE_STRUCT && !da.ext_agg(dn).is_union && !self.user_free(
                         dm,
                         dn,
                     ) {
-                        let agg = unsafe da.ext(dn).aggregate;
+                        let agg = da.ext_agg(dn);
                         let mut nf: u32 = 0;
                         let mut all_scalar = true;
                         for mi in 0..agg.members.len {
-                            let fid = unsafe da.list(agg.members)[mi as usize];
+                            let fid = da.list(agg.members)[mi as usize];
                             if !agg.is_tuple && da.at_const(fid).kind != NodeKind::NODE_FIELD {
                                 continue;
                             }
@@ -17146,10 +17176,10 @@ extend Interp {
                 }
                 let dm = cand_dm[li];
                 let dn = cand_dn[li];
-                let da = unsafe &*self.p().module_ast_const(dm);
-                let agg = unsafe da.ext(dn).aggregate;
+                let da = self.p().module_ast_const(dm);
+                let agg = da.ext_agg(dn);
                 for mi in 0..agg.members.len {
-                    let fid = unsafe da.list(agg.members)[mi as usize];
+                    let fid = da.list(agg.members)[mi as usize];
                     if !agg.is_tuple && da.at_const(fid).kind != NodeKind::NODE_FIELD {
                         continue;
                     }
@@ -17581,8 +17611,8 @@ extend Interp {
             if env == 0 {
                 return none();
             }
-            unsafe (*self.obj_ptr(env)).frame = 1;
-            env_slots = unsafe (*self.obj_ptr(env)).slots.as_mut_ptr();
+            self.obj_mut(env).frame = 1;
+            env_slots = self.obj_mut(env).slots.as_mut_ptr();
         }
         self.in_run += 1;
         let mut regs: [u64; 256] = [0u64; 256];
@@ -17613,8 +17643,8 @@ extend Interp {
                 if av.kind == IV_OBJ || av.kind == IV_PTR {
                     av = self.maybe_slice_wrap(b.module, lty, av);
                 }
-                unsafe (*self.obj_ptr(env)).slots.set(li, av);
-                env_slots = unsafe (*self.obj_ptr(env)).slots.as_mut_ptr();
+                self.obj_mut(env).slots.set(li, av);
+                env_slots = self.obj_mut(env).slots.as_mut_ptr();
             }
         }
         if self.failed {

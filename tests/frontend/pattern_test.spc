@@ -92,14 +92,14 @@ fn t_resolve(p: &mut loader::Package, i: usize) bool {
 // and answer one probe: `probe_arm` < 0 asks whether a wildcard is still useful (NOT exhaustive);
 // otherwise whether that arm is still reachable behind its predecessors.
 fn probe_switch(p: &loader::Package, u: usize, nth: usize, probe_arm: i64) bool {
-    let a = unsafe &*p.module_ast_const(u as ModuleId);
+    let a = p.module_ast_const(u as ModuleId);
     let mid = h::nth_kind(a, NodeKind::NODE_MATCH, nth);
     assert(mid != NODE_NONE, "switch found");
     let src2 = p.modules.at(u).source.as_str();
     let mut cx = pat::PatCx::new(p, a, src2);
     let arms = a.at_const(mid).as_data.match_expr.arms;
     for i in 0..arms.len {
-        let arm = a.at_const(unsafe a.list(arms)[i as usize]).as_data.match_arm;
+        let arm = a.at_const(a.list(arms)[i as usize]).as_data.match_arm;
         if probe_arm >= 0 && i as i64 >= probe_arm {
             continue;
         }
@@ -110,7 +110,7 @@ fn probe_switch(p: &loader::Package, u: usize, nth: usize, probe_arm: i64) bool 
     if probe_arm < 0 {
         return cx.wildcard_useful();
     }
-    let ap = a.at_const(unsafe a.list(arms)[probe_arm as usize]).as_data.match_arm.pattern;
+    let ap = a.at_const(a.list(arms)[probe_arm as usize]).as_data.match_arm.pattern;
     return cx.arm_reachable(ap, probe_arm as u32);
 }
 

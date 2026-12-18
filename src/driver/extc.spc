@@ -33,18 +33,18 @@ pub(package) fn ext_c_collect(p: &mut loader::Package, err: &mut bool, target: i
         // Live top-level items, after `platform_filter` compacted `program.items`: a `@platform`-gated-out
         // `@link` leaves its attr in the table, so skip attrs whose owning item is gone (else every OS
         // would take every other OS's `-l` flags).
-        let rootn = unsafe (*ap).root;
-        let live = unsafe (*ap).at_const(rootn).as_data.program.items;
-        let live_ids = unsafe (*ap).list(live);
-        for ai in 0..unsafe (*ap).attrs.len() {
-            let at = unsafe (*ap).attrs[ai];
+        let rootn = ap.root;
+        let live = ap.at_const(rootn).as_data.program.items;
+        let live_ids = ap.list(live);
+        for ai in 0..ap.attrs.len() {
+            let at = ap.attrs[ai];
             if at.kind != AttrKind::ATTR_C_LINK as u8 || at.str_span.end <= at.str_span.start {
                 continue;
             }
             if at.owner != rootn {
                 let mut owner_live = false;
                 for li in 0..live.len {
-                    if unsafe live_ids[li as usize] == at.owner {
+                    if live_ids[li as usize] == at.owner {
                         owner_live = true;
                         break;
                     }

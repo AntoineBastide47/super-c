@@ -516,7 +516,7 @@ extend<'t> Node<'t> {
     }
 
     const fn list(self: &Self, l: NodeList) NodeIter<'t> {
-        return NodeIter { t: self.t, ids: self.t.ast.list(l), at: 0, len: l.len };
+        return NodeIter { t: self.t, ids: self.t.ast.list(l), at: 0 };
     }
 }
 
@@ -614,7 +614,7 @@ extend<'t> ImportSyntax<'t> {
     }
 
     pub fn is_glob(self: &Self) bool {
-        return unsafe self.n.ast_node().as_data.import_decl.glob;
+        return self.n.ast_node().as_import().glob;
     }
 }
 
@@ -661,7 +661,7 @@ extend<'t> LetSyntax<'t> {
     }
 
     pub fn is_mutable(self: &Self) bool {
-        return unsafe self.n.ast_node().as_data.let_stmt.is_mutable;
+        return self.n.ast_node().as_let().is_mutable;
     }
 }
 
@@ -669,15 +669,14 @@ extend<'t> LetSyntax<'t> {
 /// parser left empty is skipped.
 pub struct NodeIter<'t> {
     t: &'t SyntaxTree,
-    ids: *const NodeId,
+    ids: []'t NodeId,
     at: u32,
-    len: u32,
 }
 
 extend<'t> NodeIter<'t> as Iterator<Node<'t>> {
     pub fn next(self: &mut Self) Option<Node<'t>> {
-        while self.at < self.len {
-            let id = unsafe self.ids[self.at as usize];
+        while self.at as usize < self.ids.len() {
+            let id = self.ids[self.at as usize];
             self.at += 1;
             if id != NODE_NONE {
                 return self.t.view(id);
@@ -687,7 +686,7 @@ extend<'t> NodeIter<'t> as Iterator<Node<'t>> {
     }
 
     pub fn size_hint(self: &Self) (usize, Option<usize>) {
-        return (0, Option::<usize>::Some((self.len - self.at) as usize));
+        return (0, Option::<usize>::Some(self.ids.len() - self.at as usize));
     }
 }
 

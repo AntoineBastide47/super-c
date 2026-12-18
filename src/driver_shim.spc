@@ -367,7 +367,7 @@ pub(package) unsafe fn sc_jobserver_init(capacity: i32) i32 {
     }
     let n = js_extra_slots(capacity);
     let dir = stdlib::getenv("TMPDIR");
-    let mut path = if dir != null && unsafe dir[0] != 0 as char {
+    let mut path = if dir != null && dir[0] != 0 as char {
         unsafe String::from_cstr(dir)
     } else {
         String::from_str("/tmp")
@@ -446,7 +446,7 @@ unsafe fn jobserver_try_acquire() bool {
         return false;
     }
     for i in 0..unsafe JS_SLOTS {
-        if unsafe JS_OWN[i as usize] {
+        if JS_OWN[i as usize] {
             continue;
         }
         let r = unsafe jobserver_lock(i, true);
@@ -454,7 +454,7 @@ unsafe fn jobserver_try_acquire() bool {
             stdlib::abort();
         }
         if r == 1 {
-            unsafe JS_OWN[i as usize] = true;
+            JS_OWN[i as usize] = true;
             return true;
         }
     }
@@ -467,11 +467,11 @@ unsafe fn jobserver_release() bool {
         return false;
     }
     for i in 0..unsafe JS_SLOTS {
-        if unsafe JS_OWN[i as usize] {
+        if JS_OWN[i as usize] {
             if unsafe jobserver_lock(i, false) != 1 {
                 stdlib::abort();
             }
-            unsafe JS_OWN[i as usize] = false;
+            JS_OWN[i as usize] = false;
             return true;
         }
     }
@@ -534,7 +534,7 @@ fn trace_abort(_sig: i32) {
     let base = unsafe GetModuleHandleA(null);
     unsafe stdio::fprintf(stdio::stderr(), "trace: base %p\n".ptr() as *const char, base);
     for i in 0..n as usize {
-        let off = ((unsafe bt[i]) as usize).wrapping_sub(base as usize) as u64;
+        let off = (bt[i] as usize).wrapping_sub(base as usize) as u64;
         unsafe stdio::fprintf(stdio::stderr(), "trace: +0x%llx\n".ptr() as *const char, off);
     }
     unsafe stdio::fflush(stdio::stderr());

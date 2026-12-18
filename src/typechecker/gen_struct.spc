@@ -56,7 +56,7 @@ fn commit_vec(ast: &mut Ast, ids: &Vector<NodeId>) NodeList {
 
 fn def_name_str(p: &loader::Package, dm: ModuleId, dn: NodeId) String {
     let da = p.module_ast_const(dm);
-    let nsp = unsafe (*da).at_const((*da).ext_name(dn)).as_data.name.text;
+    let nsp = da.at_const(da.ext_name(dn)).as_data.name.text;
     return String::from(p.modules[dm as usize].source.as_str().slice(nsp.start as usize, nsp.end as usize));
 }
 
@@ -178,7 +178,7 @@ fn build_type_ast(p: &mut loader::Package, dst_mod: ModuleId, t0: TypeId, depth:
     let no_def = DefId { module: 0, node: NODE_NONE };
     switch y.kind {
         TYPE_BUILTIN => {
-            return mk_type_path(p, dst_mod, bt_name(unsafe y.as_data.builtin), &empty, no_def);
+            return mk_type_path(p, dst_mod, bt_name(y.builtin()), &empty, no_def);
         },
         TYPE_CONST => {
             return mk_int_lit(p, dst_mod, y.as_data.value);
@@ -192,7 +192,7 @@ fn build_type_ast(p: &mut loader::Package, dst_mod: ModuleId, t0: TypeId, depth:
             let nm = def_name_str(p, it.module, it.decl);
             let mut cargs = Vector::<NodeId>::with_capacity(it.n as usize);
             for k in 0..it.n {
-                cargs.push(build_type_ast(p, dst_mod, unsafe it.args[k as usize], depth + 1));
+                cargs.push(build_type_ast(p, dst_mod, it.args[k as usize], depth + 1));
             }
             let tp = mk_type_path(p, dst_mod, &nm, &cargs, DefId { module: it.module, node: it.decl });
             if y.kind == TypeKind::TYPE_INSTANCE {
@@ -264,7 +264,7 @@ fn build_type_ast(p: &mut loader::Package, dst_mod: ModuleId, t0: TypeId, depth:
             let mut ps = Vector::<NodeId>::new();
             let mut rs = Vector::<NodeId>::new();
             for k in 0..it.n as usize {
-                let tn = build_type_ast(p, dst_mod, unsafe it.args[k], depth + 1);
+                let tn = build_type_ast(p, dst_mod, it.args[k], depth + 1);
                 if k < np {
                     ps.push(tn);
                 } else {
@@ -486,7 +486,7 @@ extend GenCloner {
         let mut out = Vector::<NodeId>::with_capacity(list.len as usize);
         let sa = self.src_ast();
         for i in 0..list.len {
-            out.push(unsafe sa.list(list)[i as usize]);
+            out.push(sa.list(list)[i as usize]);
         }
         return out;
     }
@@ -627,7 +627,7 @@ extend GenCloner {
         let sa = self.src_ast();
         let nd = *sa.at_const(expr);
         if nd.kind == NodeKind::NODE_UNARY {
-            let u = unsafe nd.as_data.unary;
+            let u = nd.as_unary();
             if u.op == tt::TokenType::Ampersand || u.op == tt::TokenType::Star {
                 return self.eval_subject_ty(u.operand);
             }
@@ -643,11 +643,11 @@ extend GenCloner {
             }
             if d.node != NODE_NONE {
                 let da = p.module_ast_const(d.module);
-                let dt = unsafe (*da).type_of(d.node);
+                let dt = da.type_of(d.node);
                 if dt != TYPE_NONE {
                     return subst_pub_ty(p, dt, &self.gp[0], &self.ga[0], self.gn);
                 }
-                let dn = *unsafe (*da).at_const(d.node);
+                let dn = *da.at_const(d.node);
                 if dn.kind == NodeKind::NODE_PARAMETER {
                     return self.eval_type_node(dn.as_data.parameter.ty);
                 }
@@ -679,18 +679,18 @@ extend GenCloner {
         if sa.at_const(c).kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
             let spx = sa.at_const(c).as_data.specialization;
             if spx.types.len == 1 {
-                *out_targ = unsafe sa.list(spx.types)[0];
+                *out_targ = sa.list(spx.types)[0];
             }
             c = spx.expression;
         }
         let cn = *sa.at_const(c);
         let mut msp = tok::Span::empty();
-        if cn.kind == NodeKind::NODE_MEMBER && unsafe cn.as_data.member.path {
+        if cn.kind == NodeKind::NODE_MEMBER && cn.as_member().path {
             if *out_targ == NODE_NONE && cn.as_data.member.targs.len == 1 {
-                *out_targ = unsafe sa.list(cn.as_data.member.targs)[0];
+                *out_targ = sa.list(cn.as_data.member.targs)[0];
             }
             let od = sa.resolution_def(cn.as_data.member.object);
-            if od.node != NODE_NONE && unsafe (*p.module_ast_const(od.module)).at_const(od.node).kind == NodeKind::NODE_STRUCT {
+            if od.node != NODE_NONE && p.module_ast_const(od.module).at_const(od.node).kind == NodeKind::NODE_STRUCT {
                 if def_name_str(p, od.module, od.node).as_str() == "Reflect" {
                     msp = sa.at_const(cn.as_data.member.member).as_data.name.text;
                 }
@@ -731,9 +731,9 @@ extend GenCloner {
             src_ty = self.eval_type_node(targ);
         } else if rk == 3 && args.len >= 1 {
             let sa = self.src_ast();
-            *sub0 = unsafe sa.list(args)[0];
+            *sub0 = sa.list(args)[0];
             if args.len >= 2 {
-                *sub1 = unsafe sa.list(args)[1];
+                *sub1 = sa.list(args)[1];
                 *has1 = true;
             }
             src_ty = self.eval_subject_ty(*sub0);
@@ -743,7 +743,7 @@ extend GenCloner {
 
     fn build_subject_member(self: &mut Self, sub_node: NodeId, field_name: str) NodeId {
         let sn = *self.src_ast().at_const(sub_node);
-        let base_src = if sn.kind == NodeKind::NODE_UNARY && unsafe sn.as_data.unary.op == tt::TokenType::Ampersand {
+        let base_src = if sn.kind == NodeKind::NODE_UNARY && sn.as_unary().op == tt::TokenType::Ampersand {
             sn.as_data.unary.operand
         } else {
             sub_node
@@ -788,7 +788,7 @@ extend GenCloner {
             if sk == NodeKind::NODE_FIELD_INITIALIZER {
                 out.push(self.clone_node(sid));
             } else if sk == NodeKind::NODE_FIELD_FOR {
-                let fd = unsafe self.src_ast().ext(sid).for_stmt;
+                let fd = self.src_ast().ext_for(sid);
                 let mut sfields = Vector::<tc::GenBinder>::new();
                 let mut sub0 = NODE_NONE;
                 let mut sub1 = NODE_NONE;
@@ -829,7 +829,7 @@ extend GenCloner {
             let sid = src_ids[i];
             let sk = self.src_ast().at_const(sid).kind;
             if sk == NodeKind::NODE_INLINE_FOR {
-                let fd = unsafe self.src_ast().ext(sid).for_stmt;
+                let fd = self.src_ast().ext_for(sid);
                 let mut sfields = Vector::<tc::GenBinder>::new();
                 let mut sub0 = NODE_NONE;
                 let mut sub1 = NODE_NONE;
@@ -904,9 +904,9 @@ extend GenCloner {
                     sp,
                     NodeAs {
                         literal: LiteralData {
-                            token_type: unsafe nd.as_data.literal.token_type,
+                            token_type: nd.as_literal().token_type,
                             raw: raw,
-                            seg: unsafe nd.as_data.literal.seg,
+                            seg: nd.as_literal().seg,
                         },
                     },
                 );
@@ -947,7 +947,7 @@ extend GenCloner {
                         let sa = self.src_ast();
                         let mut k: i32 = 0;
                         for ai in 0..tp.args.len {
-                            let an = unsafe sa.list(tp.args)[ai as usize];
+                            let an = sa.list(tp.args)[ai as usize];
                             if sa.at_const(an).kind == NodeKind::NODE_LIFETIME {
                                 continue;
                             }
@@ -985,7 +985,7 @@ extend GenCloner {
                 return nid;
             },
             NODE_POINTER_TYPE | NODE_REFERENCE_TYPE | NODE_SLICE_TYPE | NODE_DYN_TYPE => {
-                let it = unsafe nd.as_data.indirect_type;
+                let it = nd.as_indirect_type();
                 let ty = self.clone_node(it.ty);
                 let lt = self.clone_node(it.lifetime);
                 return self.add(
@@ -1005,7 +1005,7 @@ extend GenCloner {
                 );
             },
             NODE_TUPLE_TYPE | NODE_TUPLE | NODE_ARRAY_LITERAL => {
-                let al = unsafe nd.as_data.array_literal;
+                let al = nd.as_array_literal();
                 let elems = self.clone_list(al.elements);
                 return self.add(
                     nd.kind,
@@ -1014,7 +1014,7 @@ extend GenCloner {
                 );
             },
             NODE_FUNCTION_TYPE => {
-                let ft = unsafe nd.as_data.function_type;
+                let ft = nd.as_fn_type();
                 let ps = self.clone_list(ft.params);
                 let rs = self.clone_list(ft.returns);
                 return self.add(
@@ -1044,17 +1044,11 @@ extend GenCloner {
                 return self.add(
                     nd.kind,
                     sp,
-                    NodeAs {
-                        single: SingleData {
-                            value: v,
-                            semi: unsafe nd.as_data.single.semi,
-                            mode: nd.as_data.single.mode,
-                        },
-                    },
+                    NodeAs { single: SingleData { value: v, semi: nd.as_single().semi, mode: nd.as_data.single.mode } },
                 );
             },
             NODE_LET => {
-                let ld = unsafe nd.as_data.let_stmt;
+                let ld = nd.as_let();
                 let val = self.clone_node(ld.value);
                 let ty = self.clone_node(ld.ty);
                 let name = self.clone_node(ld.name);
@@ -1104,7 +1098,7 @@ extend GenCloner {
                 );
             },
             NODE_WHILE => {
-                let w = unsafe nd.as_data.while_stmt;
+                let w = nd.as_while();
                 let cond = self.clone_node(w.condition);
                 let body = self.clone_node(w.body);
                 let lbl = self.copy_span(w.label);
@@ -1117,7 +1111,7 @@ extend GenCloner {
                 return nid;
             },
             NODE_FOR | NODE_INLINE_FOR => {
-                let fd = unsafe self.src_ast().ext(id).for_stmt;
+                let fd = self.src_ast().ext_for(id);
                 let iter = self.clone_node(fd.iterable);
                 let binding = self.clone_node(fd.binding);
                 let lbl = self.copy_span(fd.label);
@@ -1148,7 +1142,7 @@ extend GenCloner {
                 return nid;
             },
             NODE_UNARY => {
-                let u = unsafe nd.as_data.unary;
+                let u = nd.as_unary();
                 let opd = self.clone_node(u.operand);
                 return self.add(
                     NodeKind::NODE_UNARY,
@@ -1156,14 +1150,14 @@ extend GenCloner {
                     NodeAs { unary: UnaryData { op: u.op, operand: opd, qualifier: u.qualifier } },
                 );
             },
-            NODE_BINARY | NODE_RANGE | NODE_ASSIGNMENT => {
-                let b = unsafe nd.as_data.binary;
+            NODE_BINARY | NODE_ASSIGNMENT => {
+                let b = nd.as_binary();
                 let l = self.clone_node(b.left);
                 let r = self.clone_node(b.right);
                 return self.add(nd.kind, sp, NodeAs { binary: BinaryData { op: b.op, left: l, right: r } });
             },
             NODE_CAST => {
-                let c = unsafe nd.as_data.cast;
+                let c = nd.as_cast();
                 let e = self.clone_node(c.expression);
                 let ty = self.clone_node(c.ty);
                 return self.add(
@@ -1189,7 +1183,7 @@ extend GenCloner {
                 );
             },
             NODE_MEMBER => {
-                let md = unsafe nd.as_data.member;
+                let md = nd.as_member();
                 if !md.path && self.binders.len() != 0 {
                     let bi = self.binder_idx(md.object);
                     if bi >= 0 {
@@ -1259,7 +1253,7 @@ extend GenCloner {
                 let cd = nd.as_data.call;
                 if self.binders.len() != 0 && cd.args.len == 1 {
                     let cn = *self.src_ast().at_const(cd.callee);
-                    if cn.kind == NodeKind::NODE_MEMBER && !unsafe cn.as_data.member.path && self.binder_idx(
+                    if cn.kind == NodeKind::NODE_MEMBER && !cn.as_member().path && self.binder_idx(
                         cn.as_data.member.object,
                     ) >= 0 {
                         let gv = self.eval_binder_val(id);
@@ -1334,18 +1328,18 @@ extend GenCloner {
                 self.copy_res(id, nid);
                 return nid;
             },
-            NODE_PATTERN_RANGE => {
-                let pr = unsafe nd.as_data.pattern_range;
+            NODE_PATTERN_RANGE | NODE_RANGE => {
+                let pr = nd.as_pattern_range();
                 let lo = self.clone_node(pr.start);
                 let hi = self.clone_node(pr.end);
                 return self.add(
-                    NodeKind::NODE_PATTERN_RANGE,
+                    nd.kind,
                     sp,
                     NodeAs { pattern_range: PatternRangeData { start: lo, end: hi, inclusive: pr.inclusive } },
                 );
             },
             NODE_PARAMETER => {
-                let pr = unsafe nd.as_data.parameter;
+                let pr = nd.as_parameter();
                 let nm = self.clone_node(pr.name);
                 let ty = self.clone_node(pr.ty);
                 let nid = self.add(
@@ -1361,7 +1355,7 @@ extend GenCloner {
                 return nid;
             },
             NODE_GENERIC_PARAM => {
-                let gp = unsafe self.src_ast().ext(id).generic_param;
+                let gp = self.src_ast().ext_gparam(id);
                 let nm = self.clone_node(gp.name);
                 let bnds = self.clone_list(gp.bounds);
                 let dty = self.clone_node(gp.default_type);
@@ -1394,7 +1388,7 @@ extend GenCloner {
                 );
             },
             NODE_CLOSURE => {
-                let cl = unsafe self.src_ast().ext(id).closure;
+                let cl = self.src_ast().ext_closure(id);
                 let ps = self.clone_list(cl.params);
                 let rs = self.clone_list(cl.returns);
                 let caps = self.clone_list(cl.captures);
@@ -1418,7 +1412,7 @@ extend GenCloner {
                 );
             },
             NODE_CONST => {
-                let cd = unsafe nd.as_data.const_def;
+                let cd = nd.as_const_def();
                 let nm = self.clone_node(cd.name);
                 let ty = self.clone_node(cd.ty);
                 let val = self.clone_node(cd.value);
@@ -1545,7 +1539,7 @@ fn subst_pub_ty(p: &mut loader::Package, t: TypeId, gp: *const DefId, ga: *const
         let mut na = [TYPE_NONE; 8];
         let mut chg = false;
         for k in 0..it.n {
-            let a0 = unsafe it.args[k as usize];
+            let a0 = it.args[k as usize];
             let a1 = subst_pub_ty(p, a0, gp, ga, gn);
             na[k as usize] = a1;
             chg = chg || a1 != a0;
@@ -1566,9 +1560,9 @@ fn subst_pub_ty(p: &mut loader::Package, t: TypeId, gp: *const DefId, ga: *const
         let mut nit = tt_inst(p, y.as_data.inst);
         let mut chg = false;
         for k in 0..nit.n {
-            let a0 = unsafe nit.args[k as usize];
+            let a0 = nit.args[k as usize];
             let a1 = subst_pub_ty(p, a0, gp, ga, gn);
-            unsafe nit.args[k as usize] = a1;
+            nit.args[k as usize] = a1;
             chg = chg || a1 != a0;
         }
         if !chg {
@@ -1628,7 +1622,7 @@ fn deep_remap_ty(p: &mut loader::Package, t: TypeId, memo: &mut Vector<TypeId>) 
         let mut na = [TYPE_NONE; 8];
         let mut chg = false;
         for k in 0..it.n {
-            let a0 = unsafe it.args[k as usize];
+            let a0 = it.args[k as usize];
             let a1 = deep_remap_ty(p, a0, memo);
             na[k as usize] = a1;
             chg = chg || a1 != a0;
@@ -1651,9 +1645,9 @@ fn deep_remap_ty(p: &mut loader::Package, t: TypeId, memo: &mut Vector<TypeId>) 
         let mut nit = tt_inst(p, y.as_data.inst);
         let mut chg = false;
         for k in 0..nit.n {
-            let a0 = unsafe nit.args[k as usize];
+            let a0 = nit.args[k as usize];
             let a1 = deep_remap_ty(p, a0, memo);
-            unsafe nit.args[k as usize] = a1;
+            nit.args[k as usize] = a1;
             chg = chg || a1 != a0;
         }
         if chg {
@@ -1713,21 +1707,21 @@ fn type_ast_has_lifetime(a: &Ast, id: NodeId) bool {
                 nd.as_data.array_literal.elements,
             );
             for i in 0..ls.len {
-                if type_ast_has_lifetime(a, unsafe a.list(ls)[i as usize]) {
+                if type_ast_has_lifetime(a, a.list(ls)[i as usize]) {
                     return true;
                 }
             }
             return false;
         },
         NODE_FUNCTION_TYPE => {
-            let ft = unsafe nd.as_data.function_type;
+            let ft = nd.as_fn_type();
             for i in 0..ft.params.len {
-                if type_ast_has_lifetime(a, unsafe a.list(ft.params)[i as usize]) {
+                if type_ast_has_lifetime(a, a.list(ft.params)[i as usize]) {
                     return true;
                 }
             }
             for i in 0..ft.returns.len {
-                if type_ast_has_lifetime(a, unsafe a.list(ft.returns)[i as usize]) {
+                if type_ast_has_lifetime(a, a.list(ft.returns)[i as usize]) {
                     return true;
                 }
             }
@@ -1759,7 +1753,7 @@ fn append_top_item(p: &mut loader::Package, m: ModuleId, item: NodeId) {
     ast.sink_body = false;
     let mk = ast.mark();
     for i in 0..old.len {
-        ast.push(unsafe ast.list(old)[i as usize]);
+        ast.push(ast.list(old)[i as usize]);
     }
     ast.push(item);
     ast.at(root).as_data.program.items = ast.commit(mk);
@@ -1775,7 +1769,7 @@ fn collect_gen_tmpl_exts(p: &mut loader::Package) Vector<DefId> {
         let a = p.modules[m].ast.get_ref();
         let items = a.at_const(a.root).as_data.program.items;
         for i in 0..items.len {
-            let id = unsafe a.list(items)[i as usize];
+            let id = a.list(items)[i as usize];
             if a.at_const(id).kind != NodeKind::NODE_EXTEND {
                 continue;
             }
@@ -1784,7 +1778,7 @@ fn collect_gen_tmpl_exts(p: &mut loader::Package) Vector<DefId> {
                 continue;
             }
             let ta = p.module_ast_const(td.module);
-            if unsafe (*ta).at_const(td.node).kind == NodeKind::NODE_STRUCT && unsafe (*ta).ext(td.node).aggregate.is_generative {
+            if ta.at_const(td.node).kind == NodeKind::NODE_STRUCT && ta.ext_agg(td.node).is_generative {
                 p.gen_tmpl_exts.insert(m as u64 << 32 | id as u64);
                 exts.push(DefId { module: m as ModuleId, node: id });
             }
@@ -1850,7 +1844,7 @@ fn call_info_mono_use(
     let mut u = MonoUse { node: call_node, args: [TYPE_NONE; 8], n: 0 };
     for k in 0..it.n {
         if u.n < 8 {
-            unsafe u.args[u.n as usize] = unsafe it.args[k as usize];
+            u.args[u.n as usize] = it.args[k as usize];
             u.n += 1;
         }
     }
@@ -1862,7 +1856,7 @@ fn call_info_mono_use(
         if u.n as u32 + own.n as u32 == ng_tot {
             for k in 0..own.n {
                 if u.n < 8 {
-                    unsafe u.args[u.n as usize] = unsafe own.args[k as usize];
+                    u.args[u.n as usize] = own.args[k as usize];
                     u.n += 1;
                 }
             }
@@ -1927,13 +1921,13 @@ fn decl_mentions_gen(
     if da.at_const(dn).kind != NodeKind::NODE_STRUCT {
         return false;
     }
-    let agg = unsafe da.ext(dn).aggregate;
+    let agg = da.ext_agg(dn);
     if agg.is_generative {
         decl_cache.insert(key, 2);
         return true;
     }
     for fi in 0..agg.members.len {
-        let fid = unsafe da.list(agg.members)[fi as usize];
+        let fid = da.list(agg.members)[fi as usize];
         if da.at_const(fid).kind == NodeKind::NODE_FIELD {
             let ft = da.type_of(fid);
             if ty_mentions_gen(p, ft, ty_cache, decl_cache) {
@@ -1971,7 +1965,7 @@ fn ty_mentions_gen(p: &loader::Package, t: TypeId, ty_cache: &mut Vector<u8>, de
             res = true;
         } else {
             for k in 0..it.n {
-                if ty_mentions_gen(p, unsafe it.args[k as usize], ty_cache, decl_cache) {
+                if ty_mentions_gen(p, it.args[k as usize], ty_cache, decl_cache) {
                     res = true;
                     break;
                 }
@@ -1984,7 +1978,7 @@ fn ty_mentions_gen(p: &loader::Package, t: TypeId, ty_cache: &mut Vector<u8>, de
     } else if y.kind == TypeKind::TYPE_FUNCTION && y.fn_sig() {
         let it = tt_inst(p, y.as_data.inst);
         for k in 0..it.n {
-            if ty_mentions_gen(p, unsafe it.args[k as usize], ty_cache, decl_cache) {
+            if ty_mentions_gen(p, it.args[k as usize], ty_cache, decl_cache) {
                 res = true;
                 break;
             }
@@ -2045,11 +2039,11 @@ fn ensure_mod_free_fns(p: &loader::Package, dm: ModuleId, mc: &mut ModDiscCache)
     let items = da.at_const(da.root).as_data.program.items;
     let src = p.modules[dm as usize].source.as_str();
     for item_i in 0..items.len {
-        let eid = unsafe da.list(items)[item_i as usize];
+        let eid = da.list(items)[item_i as usize];
         if da.at_const(eid).kind != NodeKind::NODE_EXTEND {
             continue;
         }
-        let ed = unsafe da.ext(eid).extend_def;
+        let ed = da.ext_extend(eid);
         if ed.interface_type == NODE_NONE {
             continue;
         }
@@ -2058,7 +2052,7 @@ fn ensure_mod_free_fns(p: &loader::Package, dm: ModuleId, mc: &mut ModDiscCache)
             continue;
         }
         for mi in 0..ed.items.len {
-            let mid = unsafe da.list(ed.items)[mi as usize];
+            let mid = da.list(ed.items)[mi as usize];
             if da.at_const(mid).kind != NodeKind::NODE_FUNCTION {
                 continue;
             }
@@ -2119,7 +2113,7 @@ fn ensure_mod_calls(p: &loader::Package, m: ModuleId, mc: &mut ModDiscCache) {
     let items = ca.at_const(ca.root).as_data.program.items;
     let mut spans = Vector::<FnSpanEntry>::new();
     for item_i in 0..items.len {
-        let id = unsafe ca.list(items)[item_i as usize];
+        let id = ca.list(items)[item_i as usize];
         let k = ca.at_const(id).kind;
         if k == NodeKind::NODE_FUNCTION {
             let e = disc_fn_span(ca, id);
@@ -2127,9 +2121,9 @@ fn ensure_mod_calls(p: &loader::Package, m: ModuleId, mc: &mut ModDiscCache) {
                 spans.push(e);
             }
         } else if k == NodeKind::NODE_EXTEND {
-            let ed = unsafe ca.ext(id).extend_def;
+            let ed = ca.ext_extend(id);
             for mi in 0..ed.items.len {
-                let mid = unsafe ca.list(ed.items)[mi as usize];
+                let mid = ca.list(ed.items)[mi as usize];
                 if ca.at_const(mid).kind == NodeKind::NODE_FUNCTION {
                     let e = disc_fn_span(ca, mid);
                     if e.end > e.start {
@@ -2140,7 +2134,7 @@ fn ensure_mod_calls(p: &loader::Package, m: ModuleId, mc: &mut ModDiscCache) {
         } else if k == NodeKind::NODE_INTERFACE {
             let idf = ca.ext(id).interface_def;
             for mi in 0..idf.items.len {
-                let mid = unsafe ca.list(idf.items)[mi as usize];
+                let mid = ca.list(idf.items)[mi as usize];
                 if ca.at_const(mid).kind == NodeKind::NODE_FUNCTION {
                     let e = disc_fn_span(ca, mid);
                     if e.end > e.start {
@@ -2247,7 +2241,7 @@ fn discover_transitive(
             let mut concrete = true;
             let mut h: u64 = (tgt.module as u64).wrapping_mul(1099511628211u64) ^ tgt.node as u64;
             for k in 0..u.n {
-                let arg = unsafe u.args[k as usize];
+                let arg = u.args[k as usize];
                 if arg == TYPE_NONE || !tt_get(p, arg).concrete {
                     concrete = false;
                     break;
@@ -2271,7 +2265,7 @@ fn discover_transitive(
                 let mut concrete = true;
                 let mut h: u64 = (tgt.module as u64).wrapping_mul(1099511628211u64) ^ tgt.node as u64;
                 for k in 0..u.n {
-                    let arg = unsafe u.args[k as usize];
+                    let arg = u.args[k as usize];
                     if arg == TYPE_NONE || !tt_get(p, arg).concrete {
                         concrete = false;
                         break;
@@ -2328,17 +2322,17 @@ fn discover_transitive(
         let mut ftys = Vector::<TypeId>::new();
         {
             let da = p.modules[dm as usize].ast.get_ref();
-            if da.at_const(dn).kind != NodeKind::NODE_STRUCT || unsafe da.ext(dn).aggregate.is_generative {
+            if da.at_const(dn).kind != NodeKind::NODE_STRUCT || da.ext_agg(dn).is_generative {
                 continue;
             }
-            let agg = unsafe da.ext(dn).aggregate;
+            let agg = da.ext_agg(dn);
             while gn < agg.generics.len as i32 && gn < it.n as i32 && gn < 8 {
-                gp[gn as usize] = DefId { module: dm, node: unsafe da.list(agg.generics)[gn as usize] };
-                ga[gn as usize] = unsafe it.args[gn as usize];
+                gp[gn as usize] = DefId { module: dm, node: da.list(agg.generics)[gn as usize] };
+                ga[gn as usize] = it.args[gn as usize];
                 gn += 1;
             }
             for fi in 0..agg.members.len {
-                let fid = unsafe da.list(agg.members)[fi as usize];
+                let fid = da.list(agg.members)[fi as usize];
                 if da.at_const(fid).kind == NodeKind::NODE_FIELD {
                     let ft = da.type_of(fid);
                     if ft != TYPE_NONE && !tt_get(p, ft).concrete && ty_mentions_gen(
@@ -2363,8 +2357,8 @@ fn discover_transitive(
                 let mut hf: u64 = (tgt_f.module as u64).wrapping_mul(1099511628211u64) ^ tgt_f.node as u64;
                 let mut u_f = MonoUse { node: mid, args: [TYPE_NONE; 8], n: it.n };
                 for k in 0..it.n {
-                    let a_k = unsafe it.args[k as usize];
-                    unsafe u_f.args[k as usize] = a_k;
+                    let a_k = it.args[k as usize];
+                    u_f.args[k as usize] = a_k;
                     hf = (hf ^ a_k as u64).wrapping_mul(1099511628211u64);
                 }
                 if !visited_mono.contains(&hf) {
@@ -2393,7 +2387,7 @@ fn discover_transitive(
         let mut gn: i32 = 0;
         while gn < ng as i32 && gn < u.n as i32 && gn < 8 {
             gp[gn as usize] = DefId { module: tgt.module, node: gp_nodes[gn as usize] };
-            ga[gn as usize] = unsafe u.args[gn as usize];
+            ga[gn as usize] = u.args[gn as usize];
             gn += 1;
         }
         let tm = tgt.module as usize;
@@ -2414,7 +2408,7 @@ fn discover_transitive(
                 let mut concrete = true;
                 let mut h2: u64 = (tgt2.module as u64).wrapping_mul(1099511628211u64) ^ tgt2.node as u64;
                 for k in 0..u2.n {
-                    let raw_a = unsafe u2.args[k as usize];
+                    let raw_a = u2.args[k as usize];
                     let sa = if raw_a != TYPE_NONE {
                         subst_pub_ty(p, raw_a, &gp[0], &ga[0], gn)
                     } else {
@@ -2424,7 +2418,7 @@ fn discover_transitive(
                         concrete = false;
                         break;
                     }
-                    unsafe su.args[k as usize] = sa;
+                    su.args[k as usize] = sa;
                     h2 = (h2 ^ sa as u64).wrapping_mul(1099511628211u64);
                 }
                 if concrete && !visited_mono.contains(&h2) {
@@ -2449,12 +2443,12 @@ fn discover_new_gen_tys(p: &loader::Package) Vector<TypeId> {
         if y.kind == TypeKind::TYPE_INSTANCE && y.concrete {
             let it = *g.instance(y.as_data.inst as usize);
             let da = p.module_ast_const(it.module);
-            if unsafe (*da).at_const(it.decl).kind == NodeKind::NODE_STRUCT && unsafe (*da).ext(it.decl).aggregate.is_generative {
+            if da.at_const(it.decl).kind == NodeKind::NODE_STRUCT && da.ext_agg(it.decl).is_generative {
                 found.push(t);
             }
         } else if y.kind == TypeKind::TYPE_STRUCT {
             let da = p.module_ast_const(y.module);
-            if unsafe (*da).at_const(y.as_data.decl).kind == NodeKind::NODE_STRUCT && unsafe (*da).ext(y.as_data.decl).aggregate.is_generative && unsafe (*da).ext(
+            if da.at_const(y.as_data.decl).kind == NodeKind::NODE_STRUCT && da.ext_agg(y.as_data.decl).is_generative && da.ext(
                 y.as_data.decl,
             ).aggregate.generics.len == 0 {
                 found.push(t);
@@ -2512,7 +2506,7 @@ fn unroll_user_struct_lits(
                 }
                 let fs = a.at_const(nid).as_data.struct_initializer.fields;
                 for j in 0..fs.len {
-                    let fk = a.at_const(unsafe a.list(fs)[j as usize]).kind;
+                    let fk = a.at_const(a.list(fs)[j as usize]).kind;
                     if fk == NodeKind::NODE_FIELD_FOR || fk == NodeKind::NODE_FIELD_IF {
                         mod_inits.push(nid);
                         break;
@@ -2524,7 +2518,7 @@ fn unroll_user_struct_lits(
             }
             let top = a.at_const(a.root).as_data.program.items;
             for i in 0..top.len {
-                let id = unsafe a.list(top)[i as usize];
+                let id = a.list(top)[i as usize];
                 let k = a.at_const(id).kind;
                 if k == NodeKind::NODE_FUNCTION && a.ext(id).function.generics.len == 0 && a.ext(id).function.body != NODE_NONE {
                     items.push(id);
@@ -2533,7 +2527,7 @@ fn unroll_user_struct_lits(
                 } else if k == NodeKind::NODE_EXTEND && !p.is_gen_tmpl_ext(m as ModuleId, id) && a.ext(id).extend_def.generics.len == 0 {
                     let eits = a.ext(id).extend_def.items;
                     for j in 0..eits.len {
-                        let mid = unsafe a.list(eits)[j as usize];
+                        let mid = a.list(eits)[j as usize];
                         if a.at_const(mid).kind == NodeKind::NODE_FUNCTION && a.ext(mid).function.generics.len == 0 && a.ext(
                             mid,
                         ).function.body != NODE_NONE {
@@ -2618,7 +2612,7 @@ fn orig_ty_from_mu(p: &mut loader::Package, td: DefId, mu_p: *const MonoUse) Typ
         return TYPE_NONE;
     }
     let mu = unsafe *mu_p;
-    let ng = unsafe (*p.module_ast_const(td.module)).ext(td.node).aggregate.generics.len;
+    let ng = p.module_ast_const(td.module).ext(td.node).aggregate.generics.len;
     if ng == 0 {
         return p.tt.deref_mut().get_mut().intern_g(
             Ty { kind: TYPE_STRUCT, qualifier: 0, concrete: true, module: td.module, as_data: TyAs { decl: td.node } },
@@ -2627,7 +2621,7 @@ fn orig_ty_from_mu(p: &mut loader::Package, td: DefId, mu_p: *const MonoUse) Typ
     if mu.n >= ng as u8 {
         let mut ta = [TYPE_NONE; 8];
         for ai in 0..ng {
-            let arg = unsafe mu.args[ai as usize];
+            let arg = mu.args[ai as usize];
             if arg == TYPE_NONE || !tt_get(p, arg).concrete {
                 return TYPE_NONE;
             }
@@ -2664,7 +2658,7 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
                 if let Some(ov) = ast_r.op_method.get(ok_k) {
                     let fmod = (*ov >> 32) as ModuleId;
                     let fdecl = (*ov & 0xFFFFFFFFu64) as NodeId;
-                    let ext = unsafe (*p.module_ast_const(fmod)).container_of(fdecl);
+                    let ext = p.module_ast_const(fmod).container_of(fdecl);
                     if ext != NODE_NONE && p.is_gen_tmpl_ext(fmod, ext) {
                         let nk = ast_r.at_const(nid).kind;
                         let sub = if nk == NodeKind::NODE_BINARY {
@@ -2701,7 +2695,7 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
                     let fdecl = (*ci_v >> 8 & 0xFFFFFFFFu64) as NodeId;
                     let skip = (*ci_v & 0xFFu64) as u8;
                     let fa = p.module_ast_const(fmod);
-                    let ext = unsafe (*fa).container_of(fdecl);
+                    let ext = fa.container_of(fdecl);
                     if ext != NODE_NONE && p.is_gen_tmpl_ext(fmod, ext) {
                         cand_calls.push((nid, fmod, fdecl, skip, ext));
                     }
@@ -2710,9 +2704,7 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
         }
         for cci in 0..cand_calls.len() {
             let (nid, fmod, fdecl, skip, ext) = *cand_calls.at(cci);
-            let td = unsafe (*p.module_ast_const(fmod)).resolution_def(
-                (*p.module_ast_const(fmod)).ext(ext).extend_def.target_type,
-            );
+            let td = p.module_ast_const(fmod).resolution_def(p.module_ast_const(fmod).ext(ext).extend_def.target_type);
             let (callee, cn) = {
                 let ast_r = p.modules[m].ast.get_ref();
                 let c = ast_r.at_const(nid).as_data.call.callee;
@@ -2728,7 +2720,7 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
             }
             if orig_ty == TYPE_NONE && cn.kind == NodeKind::NODE_MEMBER {
                 let ob = cn.as_data.member.object;
-                if unsafe cn.as_data.member.path {
+                if cn.as_member().path {
                     let mu = p.modules[m].ast.get_ref().type_args(ob);
                     orig_ty = orig_ty_from_mu(p, td, mu);
                     if orig_ty == TYPE_NONE {
@@ -2757,7 +2749,7 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
                     }
                 }
             }
-            if orig_ty == TYPE_NONE && td.node != NODE_NONE && unsafe (*p.module_ast_const(td.module)).ext(td.node).aggregate.generics.len == 0 {
+            if orig_ty == TYPE_NONE && td.node != NODE_NONE && p.module_ast_const(td.module).ext(td.node).aggregate.generics.len == 0 {
                 orig_ty = p.tt.deref_mut().get_mut().intern_g(
                     Ty {
                         kind: TYPE_STRUCT,
@@ -2774,13 +2766,13 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
                     call_fixes.push((nid, sfn, skip));
                     redir_mono.insert(nid, sfn);
                     redir_mono.insert(callee, sfn);
-                    if cn.kind == NodeKind::NODE_MEMBER && unsafe cn.as_data.member.path {
+                    if cn.kind == NodeKind::NODE_MEMBER && cn.as_member().path {
                         redir_mono.insert(cn.as_data.member.object, sfn);
                     } else if cn.kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
                         let inner = cn.as_data.specialization.expression;
                         redir_mono.insert(inner, sfn);
                         let ast_r = p.modules[m].ast.get_ref();
-                        if ast_r.at_const(inner).kind == NodeKind::NODE_MEMBER && unsafe ast_r.at_const(inner).as_data.member.path {
+                        if ast_r.at_const(inner).kind == NodeKind::NODE_MEMBER && ast_r.at_const(inner).as_member().path {
                             redir_mono.insert(ast_r.at_const(inner).as_data.member.object, sfn);
                         }
                     }
@@ -2800,7 +2792,7 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
                 let mut sp1 = sp0;
                 let mut changed = false;
                 if sp0.len_md.node != NODE_NONE {
-                    let ext = unsafe (*p.module_ast_const(sp0.len_md.module)).container_of(sp0.len_md.node);
+                    let ext = p.module_ast_const(sp0.len_md.module).container_of(sp0.len_md.node);
                     if ext != NODE_NONE && p.is_gen_tmpl_ext(sp0.len_md.module, ext) {
                         let sfn = p.gen_fn_of(sp0.len_md.module, sp0.len_md.node, oty);
                         if sfn.node != NODE_NONE {
@@ -2810,7 +2802,7 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
                     }
                 }
                 if sp0.index_md.node != NODE_NONE {
-                    let ext = unsafe (*p.module_ast_const(sp0.index_md.module)).container_of(sp0.index_md.node);
+                    let ext = p.module_ast_const(sp0.index_md.module).container_of(sp0.index_md.node);
                     if ext != NODE_NONE && p.is_gen_tmpl_ext(sp0.index_md.module, ext) {
                         let sfn = p.gen_fn_of(sp0.index_md.module, sp0.index_md.node, oty);
                         if sfn.node != NODE_NONE {
@@ -2820,7 +2812,7 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
                     }
                 }
                 if sp0.range_md.node != NODE_NONE {
-                    let ext = unsafe (*p.module_ast_const(sp0.range_md.module)).container_of(sp0.range_md.node);
+                    let ext = p.module_ast_const(sp0.range_md.module).container_of(sp0.range_md.node);
                     if ext != NODE_NONE && p.is_gen_tmpl_ext(sp0.range_md.module, ext) {
                         let sfn = p.gen_fn_of(sp0.range_md.module, sp0.range_md.node, oty);
                         if sfn.node != NODE_NONE {
@@ -2839,7 +2831,7 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
             let mv0 = *p.modules[m].ast.get_ref().match_views.at(mi);
             let oty = strip_ref_ptr(p, mv0.recv_ty);
             if oty != TYPE_NONE && mv0.view_md.node != NODE_NONE {
-                let ext = unsafe (*p.module_ast_const(mv0.view_md.module)).container_of(mv0.view_md.node);
+                let ext = p.module_ast_const(mv0.view_md.module).container_of(mv0.view_md.node);
                 if ext != NODE_NONE && p.is_gen_tmpl_ext(mv0.view_md.module, ext) {
                     let sfn = p.gen_fn_of(mv0.view_md.module, mv0.view_md.node, oty);
                     if sfn.node != NODE_NONE {
@@ -2855,7 +2847,7 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
             let callee = ast.at_const(nid).as_data.call.callee;
             let cn = *ast.at_const(callee);
             if cn.kind == NodeKind::NODE_MEMBER {
-                if unsafe cn.as_data.member.path {
+                if cn.as_member().path {
                     ast.set_resolution_def(callee, sfn);
                 }
                 ast.set_resolution_def(cn.as_data.member.member, sfn);
@@ -2932,7 +2924,7 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
                     continue;
                 }
                 let ca = p.module_ast_const(cur.module);
-                if unsafe (*ca).at_const(cur.node).kind == NodeKind::NODE_STRUCT && unsafe (*ca).ext(cur.node).aggregate.is_generative {
+                if ca.at_const(cur.node).kind == NodeKind::NODE_STRUCT && ca.ext_agg(cur.node).is_generative {
                     let sty = ast_r.type_of(nid);
                     if sty != TYPE_NONE {
                         let y = tt_get(p, sty);
@@ -2962,10 +2954,10 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
             };
             if tgt.node != NODE_NONE && tgt.module as usize < p.modules.len() && p.modules[tgt.module as usize].has_ast {
                 let fa = p.module_ast_const(tgt.module);
-                let ext = unsafe (*fa).container_of(tgt.node);
+                let ext = fa.container_of(tgt.node);
                 if ext != NODE_NONE && p.is_gen_synth(tgt.module, ext) {
-                    let fg = if unsafe (*fa).at_const(tgt.node).kind == NodeKind::NODE_FUNCTION {
-                        (unsafe (*fa).ext(tgt.node).function.generics.len) as u8
+                    let fg = if fa.at_const(tgt.node).kind == NodeKind::NODE_FUNCTION {
+                        fa.ext(tgt.node).function.generics.len as u8
                     } else {
                         0u8
                     };
@@ -2978,14 +2970,14 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
                     if u.n > fg {
                         let drop_n = u.n - fg;
                         for ai in 0..fg {
-                            unsafe u.args[ai as usize] = unsafe u.args[(ai + drop_n) as usize];
+                            u.args[ai as usize] = u.args[(ai + drop_n) as usize];
                         }
                         u.n = fg;
                     }
                 }
             }
             for k in 0..u.n {
-                unsafe u.args[k as usize] = deep_remap_ty(p, unsafe u.args[k as usize], &mut ty_memo);
+                u.args[k as usize] = deep_remap_ty(p, u.args[k as usize], &mut ty_memo);
             }
             p.modules[m].ast.get_mut().mono.set(i, u);
         }
@@ -2994,7 +2986,7 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
             let r1 = deep_remap_ty(p, r0.recv, &mut ty_memo);
             p.modules[m].ast.get_mut().method_refs.index_mut(i).recv = r1;
             if r0.callee.node != NODE_NONE {
-                let ext = unsafe (*p.module_ast_const(r0.callee.module)).container_of(r0.callee.node);
+                let ext = p.module_ast_const(r0.callee.module).container_of(r0.callee.node);
                 if ext != NODE_NONE && p.is_gen_tmpl_ext(r0.callee.module, ext) {
                     let sfn = p.gen_fn_of(r0.callee.module, r0.callee.node, r0.recv);
                     if sfn.node != NODE_NONE {
@@ -3015,7 +3007,7 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
             let mut po = *p.modules[m].ast.get_ref().proj_obs.at(i);
             po.owner = deep_remap_ty(p, po.owner, &mut ty_memo);
             for k in 0..po.n {
-                unsafe po.args[k as usize] = deep_remap_ty(p, unsafe po.args[k as usize], &mut ty_memo);
+                po.args[k as usize] = deep_remap_ty(p, po.args[k as usize], &mut ty_memo);
             }
             p.modules[m].ast.get_mut().proj_obs.set(i, po);
         }
@@ -3023,15 +3015,15 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
             let mut du = *p.modules[m].ast.get_ref().dmd_uses.at(i);
             du.owner = deep_remap_ty(p, du.owner, &mut ty_memo);
             for k in 0..du.n {
-                unsafe du.args[k as usize] = deep_remap_ty(p, unsafe du.args[k as usize], &mut ty_memo);
+                du.args[k as usize] = deep_remap_ty(p, du.args[k as usize], &mut ty_memo);
             }
             p.modules[m].ast.get_mut().dmd_uses.set(i, du);
         }
         for i in 0..p.modules[m].ast.get_ref().frame_uses.len() {
             let f0 = *p.modules[m].ast.get_ref().frame_uses.at(i);
             for k in 0..f0.n {
-                let a1 = deep_remap_ty(p, unsafe f0.args[k], &mut ty_memo);
-                unsafe p.modules[m].ast.get_mut().frame_uses.index_mut(i).args[k] = a1;
+                let a1 = deep_remap_ty(p, f0.args[k], &mut ty_memo);
+                p.modules[m].ast.get_mut().frame_uses.index_mut(i).args[k] = a1;
             }
         }
         for i in 0..p.modules[m].ast.get_ref().bound_calls.len() {
@@ -3074,8 +3066,8 @@ fn rewrite_package(p: &mut loader::Package, synth_fields: &Map<TypeId, Vector<De
             let d0 = *p.modules[m].ast.get_ref().deref_uses.at(i);
             p.modules[m].ast.get_mut().deref_uses.index_mut(i).target = deep_remap_ty(p, d0.target, &mut ty_memo);
             for k in 0..d0.n {
-                let r1 = deep_remap_ty(p, unsafe d0.recv[k as usize], &mut ty_memo);
-                unsafe p.modules[m].ast.get_mut().deref_uses.index_mut(i).recv[k as usize] = r1;
+                let r1 = deep_remap_ty(p, d0.recv[k as usize], &mut ty_memo);
+                p.modules[m].ast.get_mut().deref_uses.index_mut(i).recv[k as usize] = r1;
             }
         }
         let mut used_changed = false;
@@ -3191,7 +3183,7 @@ pub(package) fn materialize_caller_locations(p: &mut loader::Package) {
             let orig_args = p.modules[mi].ast.get_ref().at_const(cl.call_id).as_data.call.args;
             let mut new_args = Vector::<NodeId>::with_capacity(orig_args.len as usize + 1);
             for ai in 0..orig_args.len {
-                new_args.push(unsafe p.modules[mi].ast.get_ref().list(orig_args)[ai as usize]);
+                new_args.push(p.modules[mi].ast.get_ref().list(orig_args)[ai as usize]);
             }
             let saved_sink = p.modules[mi].ast.get_ref().sink_body;
             p.modules[mi].ast.get_mut().sink_body = Ast::in_body(cl.call_id);
@@ -3204,7 +3196,7 @@ pub(package) fn materialize_caller_locations(p: &mut loader::Package) {
             ) != null {
                 let ep = p.modules[mi].ast.get_ref().ext(cl.enclosing_fn).function.params;
                 if ep.len != 0 {
-                    forwarded_param = unsafe p.modules[mi].ast.get_ref().list(ep)[(ep.len - 1) as usize];
+                    forwarded_param = p.modules[mi].ast.get_ref().list(ep)[(ep.len - 1) as usize];
                 }
             }
 
@@ -3225,7 +3217,7 @@ pub(package) fn materialize_caller_locations(p: &mut loader::Package) {
                 let cy = tt_get(p, cl.caller_ty);
                 let cdef = DefId { module: cy.module, node: cy.as_data.decl };
                 let cmembers = p.modules[cdef.module as usize].ast.get_ref().ext(cdef.node).aggregate.members;
-                let file_field = unsafe p.modules[cdef.module as usize].ast.get_ref().list(cmembers)[0];
+                let file_field = p.modules[cdef.module as usize].ast.get_ref().list(cmembers)[0];
                 let mut file_ty = p.modules[cdef.module as usize].ast.get_ref().type_of(file_field);
                 if file_ty == TYPE_NONE {
                     let ft_node = p.modules[cdef.module as usize].ast.get_ref().at_const(file_field).as_data.field.ty;
@@ -3375,10 +3367,10 @@ pub(package) fn desugar_package(p: &mut loader::Package, first_err: *mut String)
                 tmpl_mod = it.module;
                 tmpl_decl = it.decl;
                 let ta = p.module_ast_const(tmpl_mod);
-                let gens = unsafe (*ta).ext(tmpl_decl).aggregate.generics;
+                let gens = ta.ext(tmpl_decl).aggregate.generics;
                 while gn < gens.len as i32 && gn < it.n as i32 && gn < 8 {
-                    gp[gn as usize] = DefId { module: tmpl_mod, node: unsafe (*ta).list(gens)[gn as usize] };
-                    ga[gn as usize] = unsafe it.args[gn as usize];
+                    gp[gn as usize] = DefId { module: tmpl_mod, node: ta.list(gens)[gn as usize] };
+                    ga[gn as usize] = it.args[gn as usize];
                     gn += 1;
                 }
             }
@@ -3546,7 +3538,7 @@ pub(package) fn desugar_package(p: &mut loader::Package, first_err: *mut String)
                     omod = it.module;
                     odecl = it.decl;
                     for k in 0..it.n {
-                        oga[k as usize] = unsafe it.args[k as usize];
+                        oga[k as usize] = it.args[k as usize];
                     }
                     ogn = it.n;
                 }
@@ -3581,7 +3573,7 @@ pub(package) fn desugar_package(p: &mut loader::Package, first_err: *mut String)
                 while k < ext_gens.len as i32 && k < ogn && k < 8 {
                     cloner.gp[k as usize] = DefId {
                         module: ed.module,
-                        node: unsafe p.modules[ed.module as usize].ast.get_ref().list(ext_gens)[k as usize],
+                        node: p.modules[ed.module as usize].ast.get_ref().list(ext_gens)[k as usize],
                     };
                     cloner.ga[k as usize] = oga[k as usize];
                     k += 1;
@@ -3612,7 +3604,7 @@ pub(package) fn desugar_package(p: &mut loader::Package, first_err: *mut String)
                     }
                 }
                 let esp = cloner.copy_span(p.modules[ed.module as usize].ast.get_ref().at_const(ed.node).span);
-                let is_un = unsafe p.modules[ed.module as usize].ast.get_ref().ext(ed.node).extend_def.is_unsafe;
+                let is_un = p.modules[ed.module as usize].ast.get_ref().ext_extend(ed.node).is_unsafe;
                 let sext = {
                     let da = p.modules[home_mod as usize].ast.get_mut();
                     let il = commit_vec(da, &dst_items);
@@ -3741,11 +3733,11 @@ fn soa_is_pure_place(ast: &Ast, id0: NodeId) bool {
         if nd.kind == NodeKind::NODE_IDENTIFIER {
             return true;
         }
-        if nd.kind == NodeKind::NODE_MEMBER && !unsafe nd.as_data.member.path {
+        if nd.kind == NodeKind::NODE_MEMBER && !nd.as_member().path {
             id = ast.peel(nd.as_data.member.object, false);
             continue;
         }
-        if nd.kind == NodeKind::NODE_UNARY && unsafe nd.as_data.unary.op == tt::TokenType::Star {
+        if nd.kind == NodeKind::NODE_UNARY && nd.as_unary().op == tt::TokenType::Star {
             id = ast.peel(nd.as_data.unary.operand, false);
             continue;
         }
@@ -3772,14 +3764,14 @@ fn soa_is_tuple_struct(p: &loader::Package, elem_ty: TypeId) bool {
         return false;
     }
     let a = p.module_ast_const(dm);
-    return unsafe (*a).at_const(dn).kind == NodeKind::NODE_STRUCT && unsafe (*a).ext(dn).aggregate.is_tuple;
+    return a.at_const(dn).kind == NodeKind::NODE_STRUCT && a.ext_agg(dn).is_tuple;
 }
 
 fn soa_is_fn_def(p: &loader::Package, d: DefId) bool {
     if d.node == NODE_NONE || d.module as usize >= p.modules.len() || !p.modules[d.module as usize].has_ast {
         return false;
     }
-    return unsafe (*p.module_ast_const(d.module)).at_const(d.node).kind == NodeKind::NODE_FUNCTION;
+    return p.module_ast_const(d.module).at_const(d.node).kind == NodeKind::NODE_FUNCTION;
 }
 
 fn soa_field_name(p: &loader::Package, m: ModuleId, mname: NodeId, is_tup: bool) String {
@@ -4104,7 +4096,7 @@ fn soa_scan_for_node(
             }
         },
         NODE_MEMBER => {
-            let md = unsafe nd.as_data.member;
+            let md = nd.as_member();
             if !md.path && md.targs.len == 0 {
                 let obj = ast.peel(md.object, false);
                 let od = ast.resolution_def(obj);
@@ -4147,7 +4139,7 @@ fn soa_scan_for_node(
         NODE_BLOCK => {
             let st = nd.as_data.block.statements;
             for i in 0..st.len {
-                soa_scan_for_node(p, m, unsafe ast.list(st)[i as usize], for_node, for_label, is_tup, loop_depth, out);
+                soa_scan_for_node(p, m, ast.list(st)[i as usize], for_node, for_label, is_tup, loop_depth, out);
             }
         },
         NODE_LET => {
@@ -4167,7 +4159,7 @@ fn soa_scan_for_node(
             soa_scan_for_node(p, m, nd.as_data.call.callee, for_node, for_label, is_tup, loop_depth, out);
             let al = nd.as_data.call.args;
             for i in 0..al.len {
-                soa_scan_for_node(p, m, unsafe ast.list(al)[i as usize], for_node, for_label, is_tup, loop_depth, out);
+                soa_scan_for_node(p, m, ast.list(al)[i as usize], for_node, for_label, is_tup, loop_depth, out);
             }
         },
         NODE_INDEX => {
@@ -4187,7 +4179,7 @@ fn soa_scan_for_node(
             soa_scan_for_node(p, m, nd.as_data.while_stmt.body, for_node, for_label, is_tup, loop_depth + 1, out);
         },
         NODE_FOR | NODE_INLINE_FOR | NODE_PARALLEL_FOR => {
-            let fd = unsafe ast.ext(nid).for_stmt;
+            let fd = ast.ext_for(nid);
             soa_scan_for_node(p, m, fd.iterable, for_node, for_label, is_tup, loop_depth, out);
             soa_scan_for_node(p, m, fd.body, for_node, for_label, is_tup, loop_depth + 1, out);
         },
@@ -4195,7 +4187,7 @@ fn soa_scan_for_node(
             soa_scan_for_node(p, m, nd.as_data.match_expr.value, for_node, for_label, is_tup, loop_depth, out);
             let arms = nd.as_data.match_expr.arms;
             for i in 0..arms.len {
-                let arm = unsafe ast.list(arms)[i as usize];
+                let arm = ast.list(arms)[i as usize];
                 let ad = ast.at_const(arm).as_data.match_arm;
                 soa_scan_for_node(p, m, ad.guard, for_node, for_label, is_tup, loop_depth, out);
                 soa_scan_for_node(p, m, ad.body, for_node, for_label, is_tup, loop_depth, out);
@@ -4204,13 +4196,13 @@ fn soa_scan_for_node(
         NODE_ARRAY_LITERAL | NODE_TUPLE | NODE_INTERP => {
             let el = nd.as_data.array_literal.elements;
             for i in 0..el.len {
-                soa_scan_for_node(p, m, unsafe ast.list(el)[i as usize], for_node, for_label, is_tup, loop_depth, out);
+                soa_scan_for_node(p, m, ast.list(el)[i as usize], for_node, for_label, is_tup, loop_depth, out);
             }
         },
         NODE_STRUCT_INITIALIZER => {
             let fs = nd.as_data.struct_initializer.fields;
             for i in 0..fs.len {
-                let fi = unsafe ast.list(fs)[i as usize];
+                let fi = ast.list(fs)[i as usize];
                 let fk = ast.at_const(fi).kind;
                 if fk == NodeKind::NODE_FIELD_INITIALIZER {
                     soa_scan_for_node(
@@ -4280,7 +4272,7 @@ fn soa_rewrite_body(p: &mut loader::Package, rw: &SoaBodyRewriter, nid: NodeId, 
     let sp = nd.span;
     switch nd.kind {
         NODE_ASSIGNMENT => {
-            let bd = unsafe nd.as_data.binary;
+            let bd = nd.as_binary();
             if rw.mode == 2 && bd.op == tt::TokenType::Equal {
                 let lhs = p.modules[m as usize].ast.get_ref().peel(bd.left, false);
                 let ld = p.modules[m as usize].ast.get_ref().resolution_def(lhs);
@@ -4306,7 +4298,7 @@ fn soa_rewrite_body(p: &mut loader::Package, rw: &SoaBodyRewriter, nid: NodeId, 
             soa_rewrite_body(p, rw, bd.right, loop_depth);
         },
         NODE_MEMBER => {
-            let md = unsafe nd.as_data.member;
+            let md = nd.as_member();
             if !md.path && md.targs.len == 0 {
                 let obj = p.modules[m as usize].ast.get_ref().peel(md.object, false);
                 let od = p.modules[m as usize].ast.get_ref().resolution_def(obj);
@@ -4464,7 +4456,7 @@ fn soa_rewrite_body(p: &mut loader::Package, rw: &SoaBodyRewriter, nid: NodeId, 
             let st = nd.as_data.block.statements;
             let mut ids = Vector::<NodeId>::with_capacity(st.len as usize);
             for i in 0..st.len {
-                ids.push(unsafe p.modules[m as usize].ast.get_ref().list(st)[i as usize]);
+                ids.push(p.modules[m as usize].ast.get_ref().list(st)[i as usize]);
             }
             for i in 0..ids.len() {
                 soa_rewrite_body(p, rw, ids[i], loop_depth);
@@ -4488,7 +4480,7 @@ fn soa_rewrite_body(p: &mut loader::Package, rw: &SoaBodyRewriter, nid: NodeId, 
             let al = nd.as_data.call.args;
             let mut ids = Vector::<NodeId>::with_capacity(al.len as usize);
             for i in 0..al.len {
-                ids.push(unsafe p.modules[m as usize].ast.get_ref().list(al)[i as usize]);
+                ids.push(p.modules[m as usize].ast.get_ref().list(al)[i as usize]);
             }
             for i in 0..ids.len() {
                 soa_rewrite_body(p, rw, ids[i], loop_depth);
@@ -4511,7 +4503,7 @@ fn soa_rewrite_body(p: &mut loader::Package, rw: &SoaBodyRewriter, nid: NodeId, 
             soa_rewrite_body(p, rw, nd.as_data.while_stmt.body, loop_depth + 1);
         },
         NODE_FOR | NODE_INLINE_FOR | NODE_PARALLEL_FOR => {
-            let fd = unsafe p.modules[m as usize].ast.get_ref().ext(nid).for_stmt;
+            let fd = p.modules[m as usize].ast.get_ref().ext_for(nid);
             soa_rewrite_body(p, rw, fd.iterable, loop_depth);
             soa_rewrite_body(p, rw, fd.body, loop_depth + 1);
         },
@@ -4520,7 +4512,7 @@ fn soa_rewrite_body(p: &mut loader::Package, rw: &SoaBodyRewriter, nid: NodeId, 
             let arms = nd.as_data.match_expr.arms;
             let mut ids = Vector::<NodeId>::with_capacity(arms.len as usize);
             for i in 0..arms.len {
-                ids.push(unsafe p.modules[m as usize].ast.get_ref().list(arms)[i as usize]);
+                ids.push(p.modules[m as usize].ast.get_ref().list(arms)[i as usize]);
             }
             for i in 0..ids.len() {
                 let ad = p.modules[m as usize].ast.get_ref().at_const(ids[i]).as_data.match_arm;
@@ -4532,7 +4524,7 @@ fn soa_rewrite_body(p: &mut loader::Package, rw: &SoaBodyRewriter, nid: NodeId, 
             let el = nd.as_data.array_literal.elements;
             let mut ids = Vector::<NodeId>::with_capacity(el.len as usize);
             for i in 0..el.len {
-                ids.push(unsafe p.modules[m as usize].ast.get_ref().list(el)[i as usize]);
+                ids.push(p.modules[m as usize].ast.get_ref().list(el)[i as usize]);
             }
             for i in 0..ids.len() {
                 soa_rewrite_body(p, rw, ids[i], loop_depth);
@@ -4542,7 +4534,7 @@ fn soa_rewrite_body(p: &mut loader::Package, rw: &SoaBodyRewriter, nid: NodeId, 
             let fs = nd.as_data.struct_initializer.fields;
             let mut ids = Vector::<NodeId>::with_capacity(fs.len as usize);
             for i in 0..fs.len {
-                ids.push(unsafe p.modules[m as usize].ast.get_ref().list(fs)[i as usize]);
+                ids.push(p.modules[m as usize].ast.get_ref().list(fs)[i as usize]);
             }
             for i in 0..ids.len() {
                 let fk = p.modules[m as usize].ast.get_ref().at_const(ids[i]).kind;
@@ -4583,7 +4575,7 @@ fn soa_span_len(ast: &Ast, nid: NodeId) u32 {
 
 fn soa_desugar_for_one(p: &mut loader::Package, m: ModuleId, sf: SoaForLoop, label_seq: &mut u32) {
     let for_node = sf.node;
-    let fd = unsafe p.modules[m as usize].ast.get_ref().ext(for_node).for_stmt;
+    let fd = p.modules[m as usize].ast.get_ref().ext_for(for_node);
     let sp = p.modules[m as usize].ast.get_ref().at_const(for_node).span;
     let saved_sink = p.modules[m as usize].ast.get_ref().sink_body;
     p.modules[m as usize].ast.get_mut().sink_body = Ast::in_body(for_node);
@@ -4876,7 +4868,7 @@ fn soa_desugar_for_one(p: &mut loader::Package, m: ModuleId, sf: SoaForLoop, lab
             let mut nst = Vector::<NodeId>::with_capacity(old_st.len as usize + 1);
             nst.push(bind_let);
             for i in 0..old_st.len {
-                nst.push(unsafe p.modules[m as usize].ast.get_ref().list(old_st)[i as usize]);
+                nst.push(p.modules[m as usize].ast.get_ref().list(old_st)[i as usize]);
             }
             let nl = commit_vec(p.modules[m as usize].ast.get_mut(), &nst);
             p.modules[m as usize].ast.get_mut().at(fd.body).as_data.block.statements = nl;
@@ -4963,17 +4955,17 @@ fn desugar_soa_syntax(
             for k in 0..nn {
                 let nid = Ast::nth_id_n(nb, k);
                 let nd = *a.at_const(nid);
-                if nd.kind == NodeKind::NODE_UNARY && unsafe nd.as_data.unary.op == tt::TokenType::Ampersand {
+                if nd.kind == NodeKind::NODE_UNARY && nd.as_unary().op == tt::TokenType::Ampersand {
                     let opw = a.peel(nd.as_data.unary.operand, false);
                     if a.soa_col_proj_idx(opw) >= 0 {
                         unary_of_col.insert(opw, nid);
                     }
-                } else if nd.kind == NodeKind::NODE_MEMBER && !unsafe nd.as_data.member.path && nd.as_data.member.targs.len == 0 {
+                } else if nd.kind == NodeKind::NODE_MEMBER && !nd.as_member().path && nd.as_data.member.targs.len == 0 {
                     let objw = a.peel(nd.as_data.member.object, false);
                     if a.soa_elem_idx(objw) >= 0 && !soa_is_fn_def(p, a.resolution_def(nd.as_data.member.member)) {
                         member_of_elem.insert(objw, nid);
                     }
-                } else if nd.kind == NodeKind::NODE_ASSIGNMENT && unsafe nd.as_data.binary.op == tt::TokenType::Equal {
+                } else if nd.kind == NodeKind::NODE_ASSIGNMENT && nd.as_binary().op == tt::TokenType::Equal {
                     let lw = a.peel(nd.as_data.binary.left, false);
                     if a.soa_elem_idx(lw) >= 0 {
                         assign_of_elem.insert(lw, nid);
@@ -4984,7 +4976,7 @@ fn desugar_soa_syntax(
             let top = a.at_const(a.root).as_data.program.items;
             let mut seen_top = Set::<NodeId>::new();
             for i in 0..top.len {
-                let it = unsafe a.list(top)[i as usize];
+                let it = a.list(top)[i as usize];
                 let ik = a.at_const(it).kind;
                 if ik != NodeKind::NODE_FUNCTION && ik != NodeKind::NODE_EXTEND && ik != NodeKind::NODE_CONST {
                     continue;
@@ -5056,7 +5048,7 @@ fn desugar_soa_syntax(
         for ci in 0..cols.len() {
             let cp = cols[ci];
             let nid = cp.node;
-            let md = unsafe p.modules[mi].ast.get_ref().at_const(nid).as_data.member;
+            let md = p.modules[mi].ast.get_ref().at_const(nid).as_member();
             let sp = p.modules[mi].ast.get_ref().at_const(nid).span;
             let target = switch unary_of_col.get(&nid) {
                 Some(u) => *u,
@@ -5081,7 +5073,7 @@ fn desugar_soa_syntax(
             let sp = p.modules[mi].ast.get_ref().at_const(nid).span;
             if let Some(mem_p) = member_of_elem.get(&nid) {
                 let mem_node = *mem_p;
-                let md = unsafe p.modules[mi].ast.get_ref().at_const(mem_node).as_data.member;
+                let md = p.modules[mi].ast.get_ref().at_const(mem_node).as_member();
                 let msp = p.modules[mi].ast.get_ref().at_const(mem_node).span;
                 let is_tup = soa_is_tuple_struct(p, eu.elem_ty);
                 let fname = soa_field_name(p, m, md.member, is_tup);

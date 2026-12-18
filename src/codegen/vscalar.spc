@@ -249,8 +249,8 @@ extend Lowerer {
     fn vec_slots(self: &Self, o: &mut Body, ops: &[Value; 4], tys: &[u8; 4]) [Value; 3] {
         let mut ssa: [Value; 3] = [VNONE, VNONE, VNONE];
         for q in 0..3 {
-            if unsafe ops[q] != VNONE && is_vec(unsafe tys[q]) {
-                unsafe ssa[q] = self.vec_slot(o, ops[q], tys[q]);
+            if ops[q] != VNONE && is_vec(tys[q]) {
+                ssa[q] = self.vec_slot(o, ops[q], tys[q]);
             }
         }
         return ssa;
@@ -406,8 +406,8 @@ extend Lowerer {
         let mut tys: [u8; 4] = [T_NONE, T_NONE, T_NONE, T_NONE];
         for k in 0..ast::pick(t.b < 4, t.b, 4u32) {
             let ov = b.pool[(t.a + k) as usize];
-            unsafe ops[k as usize] = self.map_v(ov);
-            unsafe tys[k as usize] = b.type_of(ov);
+            ops[k as usize] = self.map_v(ov);
+            tys[k as usize] = b.type_of(ov);
         }
         if code == core::OP_CAST {
             let fl = lane_type(tys[0]);
@@ -1040,8 +1040,8 @@ extend Lowerer {
         let op = core::simd_op(c);
         let ar = op.arity as usize;
         let store = op.rule == core::SR_MSTORE;
-        let vt = unsafe tys[ar - 1];
-        let vv = unsafe ops[ar - 1];
+        let vt = tys[ar - 1];
+        let vv = ops[ar - 1];
         let lt = lane_type(vt);
         let eb = type_bytes(lt, self.ptr);
         let n = lanes(vt);
@@ -1078,7 +1078,7 @@ extend Lowerer {
             );
             self.sel(o, T_I64, self.icmp(o, C_UGE, len64, st64), m1, self.iconst(o, T_I64, 0))
         } else {
-            let m0 = self.int_to(o, unsafe ops[ar - 2], unsafe tys[ar - 2], T_I64, false);
+            let m0 = self.int_to(o, ops[ar - 2], tys[ar - 2], T_I64, false);
             if n < 64 {
                 self.bin(o, O_AND, T_I64, 0, m0, self.iconst(o, T_I64, all))
             } else {
@@ -1480,7 +1480,7 @@ extend Lowerer {
                 let v = if j < n {
                     self.ld_lane(o, ssa[0], j, lt)
                 } else if c == core::SIMD_SHUFFLE {
-                    self.ld_lane(o, unsafe ssa[(j / n) as usize], j % n, lt)
+                    self.ld_lane(o, ssa[(j / n) as usize], j % n, lt)
                 } else {
                     zero
                 };

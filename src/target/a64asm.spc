@@ -1337,7 +1337,7 @@ const fn sysreg_of(w: str) i64 {
         if j == st {
             return -1;
         }
-        unsafe parts[p] = n; // p < 5: the loop's bound
+        parts[p] = n; // p < 5: the loop's bound
         p += 1;
         if j < w.len() {
             if w.byte_at(j) != b'_' {

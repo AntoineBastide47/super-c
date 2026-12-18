@@ -64,11 +64,11 @@ fn typed_package(src: str) loader::Package {
 // The type of probe function `name`'s single parameter (the snippet is the last module).
 fn probe_ty(p: &loader::Package, name: str, m_out: &mut ModuleId) TypeId {
     let u = p.modules.len() - 1;
-    let a = unsafe &*p.module_ast_const(u as ModuleId);
+    let a = p.module_ast_const(u as ModuleId);
     let src = p.modules.at(u).source.as_str();
     let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
-        let nid = unsafe a.list(items)[i as usize];
+        let nid = a.list(items)[i as usize];
         if a.at_const(nid).kind != NodeKind::NODE_FUNCTION {
             continue;
         }
@@ -79,7 +79,7 @@ fn probe_ty(p: &loader::Package, name: str, m_out: &mut ModuleId) TypeId {
         let ps = a.ext(nid).function.params;
         assert(ps.len == 1, "one probe parameter");
         *m_out = u as ModuleId;
-        return a.type_of(unsafe a.list(ps)[0]);
+        return a.type_of(a.list(ps)[0]);
     }
     assert(false, "probe found");
     return TYPE_NONE;
@@ -87,7 +87,7 @@ fn probe_ty(p: &loader::Package, name: str, m_out: &mut ModuleId) TypeId {
 
 // The field decl named `fname` on the struct behind `(m, t)`.
 fn field_decl(p: &loader::Package, m: ModuleId, t: TypeId, fname: str) NodeId {
-    let a = unsafe &*p.module_ast_const(m);
+    let a = p.module_ast_const(m);
     let y = *a.type_at(t);
     let mut dm = y.module;
     let mut dn = y.as_data.decl;
@@ -96,11 +96,11 @@ fn field_decl(p: &loader::Package, m: ModuleId, t: TypeId, fname: str) NodeId {
         dm = it.module;
         dn = it.decl;
     }
-    let da = unsafe &*p.module_ast_const(dm);
+    let da = p.module_ast_const(dm);
     let src = p.modules.at(dm as usize).source.as_str();
     let ms = da.ext(dn).aggregate.members;
     for i in 0..ms.len {
-        let fid = unsafe da.list(ms)[i as usize];
+        let fid = da.list(ms)[i as usize];
         if da.at_const(fid).kind != NodeKind::NODE_FIELD {
             continue;
         }

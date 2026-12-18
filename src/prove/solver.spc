@@ -4190,7 +4190,7 @@ extend Solver {
                         break;
                     }
                     if r == SAT_REFUTED {
-                        out = self.kn.covered_inc(self.sat.proof_ptr(), self.sat.proof_len());
+                        out = self.kn.covered_inc(self.sat.proof_slice());
                         break;
                     }
                     if r == SAT_ABORT && self.sat.inc_proof_over() && !retried_proof {
@@ -5769,11 +5769,11 @@ extend Solver {
         taken.clear_copy();
         lspan.reserve(n);
         taken.reserve(n);
-        let lp_ptr = lits.as_ptr();
+        let lp_ptr = lits.as_slice();
         let mut cur_bloom = u64x2::splat(0u64);
         let mut ldata = replace(&mut self.leaf_data, Vector::<u32>::new());
         for j in 0..n {
-            let lit = unsafe lp_ptr[j];
+            let lit = lp_ptr[j];
             let t = (lit >> 3) as u32;
             let (ci, added) = self.leaf_ix.get_or_insert(t, self.leaf_span.len() as u32);
             let mut sp: u64 = 0;
@@ -5828,20 +5828,20 @@ extend Solver {
         };
         for depth in 0..2u32 {
             add.clear_copy();
-            let ls_p = lspan.as_ptr();
+            let ls_p = lspan.as_slice();
             let pp = ldata.as_ptr();
             let rnp = self.ring_stamp.as_mut_ptr();
-            let tkp = taken.as_mut_ptr();
+            let tkp = taken.as_mut_slice();
             let mut next_bloom = cur_bloom;
             for j in 0..n {
-                if unsafe tkp[j] {
+                if tkp[j] {
                     continue;
                 }
                 let bm = unsafe bp[j];
                 if simd::reduce_or(bm & cur_bloom) == 0 {
                     continue;
                 }
-                let sp = unsafe ls_p[j];
+                let sp = ls_p[j];
                 let s0 = (sp >> 32) as usize;
                 let s1 = (sp & 0xFFFFFFFFu64) as usize;
                 let mut hit = false;
@@ -5852,7 +5852,7 @@ extend Solver {
                     }
                 }
                 if hit {
-                    unsafe tkp[j] = true;
+                    tkp[j] = true;
                     if depth == 0 {
                         next_bloom = next_bloom | bm;
                         for q in s0..s1 {
@@ -5863,15 +5863,15 @@ extend Solver {
             }
             if depth == 0 {
                 cur_bloom = next_bloom;
-                let ap = add.as_ptr();
+                let ap = add.as_slice();
                 for q in 0..add.len() {
-                    unsafe rnp[(unsafe ap[q]) as usize] = rnow;
+                    unsafe rnp[ap[q] as usize] = rnow;
                 }
             }
             sub.clear_copy();
             for j in 0..n {
-                if unsafe tkp[j] {
-                    sub.push(unsafe lp_ptr[j]);
+                if tkp[j] {
+                    sub.push(lp_ptr[j]);
                 }
             }
             if sub.len() != prev && sub.len() < n {
@@ -5921,11 +5921,11 @@ extend Solver {
             return;
         }
         let now = self.bv_reset(tm.ts.len());
-        let bvp = self.bv_stamp.as_mut_ptr();
-        unsafe bvp[t as usize] = now;
+        let bvp = self.bv_stamp.as_mut_slice();
+        bvp[t as usize] = now;
         self.queue.clear_copy();
         self.queue.push(t);
-        let ap = tm.args.as_ptr();
+        let ap = tm.args.as_slice();
         for _s in 0..LIN_MAX * 16 {
             if self.queue.len() == 0 {
                 break;
@@ -5947,46 +5947,46 @@ extend Solver {
                     self.queue.reserve(x.b as usize);
                     let mut j = start;
                     while j + 4 <= end {
-                        let c0 = unsafe ap[j];
-                        let c1 = unsafe ap[j + 1];
-                        let c2 = unsafe ap[j + 2];
-                        let c3 = unsafe ap[j + 3];
-                        if unsafe bvp[c0 as usize] != now {
-                            unsafe bvp[c0 as usize] = now;
+                        let c0 = ap[j];
+                        let c1 = ap[j + 1];
+                        let c2 = ap[j + 2];
+                        let c3 = ap[j + 3];
+                        if bvp[c0 as usize] != now {
+                            bvp[c0 as usize] = now;
                             self.queue.push(c0);
                         }
-                        if unsafe bvp[c1 as usize] != now {
-                            unsafe bvp[c1 as usize] = now;
+                        if bvp[c1 as usize] != now {
+                            bvp[c1 as usize] = now;
                             self.queue.push(c1);
                         }
-                        if unsafe bvp[c2 as usize] != now {
-                            unsafe bvp[c2 as usize] = now;
+                        if bvp[c2 as usize] != now {
+                            bvp[c2 as usize] = now;
                             self.queue.push(c2);
                         }
-                        if unsafe bvp[c3 as usize] != now {
-                            unsafe bvp[c3 as usize] = now;
+                        if bvp[c3 as usize] != now {
+                            bvp[c3 as usize] = now;
                             self.queue.push(c3);
                         }
                         j += 4;
                     }
                     while j < end {
-                        let c = unsafe ap[j];
-                        if unsafe bvp[c as usize] != now {
-                            unsafe bvp[c as usize] = now;
+                        let c = ap[j];
+                        if bvp[c as usize] != now {
+                            bvp[c as usize] = now;
                             self.queue.push(c);
                         }
                         j += 1;
                     }
                 } else if (NO_OPND_MASK >> op as u64 & 1u64) == 0 {
                     let ca = x.a;
-                    if unsafe bvp[ca as usize] != now {
-                        unsafe bvp[ca as usize] = now;
+                    if bvp[ca as usize] != now {
+                        bvp[ca as usize] = now;
                         self.queue.push(ca);
                     }
                     if !unary_op(op) {
                         let cb = x.b;
-                        if unsafe bvp[cb as usize] != now {
-                            unsafe bvp[cb as usize] = now;
+                        if bvp[cb as usize] != now {
+                            bvp[cb as usize] = now;
                             self.queue.push(cb);
                         }
                     }
@@ -6091,7 +6091,7 @@ extend Solver {
     // remainders.
     fn names_exact(self: &mut Self, tm: &Terms, t: u32, strict: bool) bool {
         let now = self.bv_reset(tm.ts.len());
-        let bvp = self.bv_stamp.as_mut_ptr();
+        let bvp = self.bv_stamp.as_mut_slice();
         self.queue.clear_copy();
         self.queue.push(t);
         for _s in 0..LIN_MAX * 16 {
@@ -6099,10 +6099,10 @@ extend Solver {
                 return false;
             }
             let u = self.queue.pop().unwrap();
-            if unsafe bvp[u as usize] == now {
+            if bvp[u as usize] == now {
                 continue;
             }
-            unsafe bvp[u as usize] = now;
+            bvp[u as usize] = now;
             let x = tm.ref_at(u);
             let op = x.op;
             if tm.is_int(u) && exact_w(x.w) && (strict || (EXACT_KEEP_MASK >> op as u64 & 1u64) == 0) {
@@ -6112,18 +6112,18 @@ extend Solver {
                 continue;
             }
             if pooled(op) {
-                let ap = tm.args.as_ptr();
+                let ap = tm.args.as_slice();
                 for j in x.a..x.a + x.b {
-                    let c = unsafe ap[j as usize];
-                    if unsafe bvp[c as usize] != now {
+                    let c = ap[j as usize];
+                    if bvp[c as usize] != now {
                         self.queue.push(c);
                     }
                 }
             } else if (NO_OPND_MASK >> op as u64 & 1u64) == 0 {
-                if unsafe bvp[x.a as usize] != now {
+                if bvp[x.a as usize] != now {
                     self.queue.push(x.a);
                 }
-                if !unary_op(op) && unsafe bvp[x.b as usize] != now {
+                if !unary_op(op) && bvp[x.b as usize] != now {
                     self.queue.push(x.b);
                 }
             }
@@ -6230,25 +6230,24 @@ extend Solver {
         if n_rows != 0 {
             let neqs_in = st.eqs.len();
             let use_eq_map = neqs_in > 4;
+            let eqp = st.eqs.as_slice();
             if use_eq_map {
                 self.stated_eqs.clear();
-                let eqp = st.eqs.as_ptr();
                 for j in 0..neqs_in {
-                    let e = unsafe eqp[j];
+                    let e = eqp[j];
                     let u = (e >> 32) as u32;
                     let v = e as u32;
                     self.stated_eqs.insert(pair(u.min(v), u.max(v)), 1);
                 }
             }
-            let rap = self.ratom_stamp.as_mut_ptr();
-            let rowp = st.rows.as_ptr();
-            let poolp = st.pool.as_ptr();
-            let eqp = st.eqs.as_ptr();
+            let rap = self.ratom_stamp.as_mut_slice();
+            let rowp = st.rows.as_slice();
+            let poolp = st.pool.as_slice();
             for r in 0..n_rows {
-                let x = unsafe rowp[r];
+                let x = rowp[r];
                 if neqs_in != 0 && x.len == 2 && x.k.is_zero() {
-                    let p0 = unsafe poolp[x.start as usize];
-                    let p1 = unsafe poolp[x.start as usize + 1];
+                    let p0 = poolp[x.start as usize];
+                    let p1 = poolp[x.start as usize + 1];
                     let is_opp = if likely((p0.c.raw & 1) == 0 && (p1.c.raw & 1) == 0) {
                         p0.c.raw.wrapping_add(p1.c.raw) == 0 && p0.c.raw != 0x8000000000000000u64
                     } else {
@@ -6262,7 +6261,7 @@ extend Solver {
                         } else {
                             let mut hit = false;
                             for ej in 0..neqs_in {
-                                let e = unsafe eqp[ej];
+                                let e = eqp[ej];
                                 let eu = (e >> 32) as u32;
                                 let ev = e as u32;
                                 if pair(eu.min(ev), eu.max(ev)) == pk {
@@ -6278,17 +6277,16 @@ extend Solver {
                     }
                 }
                 for j in x.start..x.start + x.len {
-                    unsafe rap[(unsafe poolp[j as usize].atom) as usize] = ranow;
+                    rap[poolp[j as usize].atom as usize] = ranow;
                 }
             }
             // The atoms of a product's operands too: an equality that fixes one (`a == 0`) reaches the
             // simplex, which then fixes the product (`fix`).
             if st.has_mul {
                 let n_pool = st.pool.len();
-                let tsp = tm.ts.as_ptr();
                 for j in 0..n_pool {
-                    let x = unsafe &tsp[(unsafe poolp[j].atom) as usize];
-                    if x.op != T_MUL || unsafe tsp[x.a as usize].op == T_INT || unsafe tsp[x.b as usize].op == T_INT {
+                    let x = tm.ref_at(poolp[j].atom);
+                    if x.op != T_MUL || tm.ref_at(x.a).op == T_INT || tm.ref_at(x.b).op == T_INT {
                         continue;
                     }
                     let (xa, xb) = (x.a, x.b);
@@ -6296,11 +6294,10 @@ extend Solver {
                         self.lin.clear_copy();
                         let mut k = Num::zero();
                         if lin_form(tm, pick(side == 0, xa, xb), Num::one(), &mut k, &mut self.lin, &mut self.stack) {
-                            let rap2 = self.ratom_stamp.as_mut_ptr();
-                            let linp = self.lin.as_ptr();
+                            let rap2 = self.ratom_stamp.as_mut_slice();
                             let ln = self.lin.len();
                             for q in 0..ln {
-                                unsafe rap2[(unsafe linp[q].atom) as usize] = ranow;
+                                rap2[self.lin[q].atom as usize] = ranow;
                             }
                         }
                     }
@@ -7492,8 +7489,8 @@ extend Solver {
         if n > ELIM_ROWS_MAX || n < 2 {
             return;
         }
-        let lrp = self.lrows.as_ptr();
-        let lpp = self.lpool.as_ptr();
+        let lrp = self.lrows.as_slice();
+        let lpp = self.lpool.as_slice();
         if unlikely(self.elim_rtag.len() < 128) {
             self.elim_rtag.resize_default(128);
         }
@@ -7501,9 +7498,9 @@ extend Solver {
         let mut pos_bloom: u64 = 0;
         let mut neg_bloom: u64 = 0;
         for i in 0..n {
-            let x = unsafe lrp[i];
+            let x = lrp[i];
             if x.len != 0 {
-                let t0 = unsafe lpp[x.start as usize];
+                let t0 = lpp[x.start as usize];
                 let a0 = t0.atom;
                 let neg = t0.c.is_negative();
                 let base = x.len << 16 | (a0 ^ a0 >> 16) & 0x7FFF;
@@ -7536,17 +7533,17 @@ extend Solver {
                 continue;
             }
             let opp_ti = ti ^ 0x8000u32;
-            let x = unsafe lrp[i];
-            let x0 = (unsafe lpp[x.start as usize]).atom;
+            let x = lrp[i];
+            let x0 = lpp[x.start as usize].atom;
             // Fast path: opposite rows from `state_lit`/`eqf` are almost always adjacent (`i + 1`).
             let mut matched_j: usize = n;
             if i + 1 < n && unsafe rtag[i + 1] == opp_ti {
-                let y = unsafe lrp[i + 1];
-                if y.len == x.len && (unsafe lpp[y.start as usize]).atom == x0 && opposite(x.k, y.k) {
+                let y = lrp[i + 1];
+                if y.len == x.len && lpp[y.start as usize].atom == x0 && opposite(x.k, y.k) {
                     let mut opp = true;
                     for q in 0..x.len {
-                        let a = unsafe lpp[(x.start + q) as usize];
-                        let b = unsafe lpp[(y.start + q) as usize];
+                        let a = lpp[(x.start + q) as usize];
+                        let b = lpp[(y.start + q) as usize];
                         if a.atom != b.atom || !opposite(a.c, b.c) {
                             opp = false;
                             break;
@@ -7572,15 +7569,15 @@ extend Solver {
                         j += 1;
                         continue;
                     }
-                    let y = unsafe lrp[j];
-                    if y.len != x.len || (unsafe lpp[y.start as usize]).atom != x0 || !opposite(x.k, y.k) {
+                    let y = lrp[j];
+                    if y.len != x.len || lpp[y.start as usize].atom != x0 || !opposite(x.k, y.k) {
                         j += 1;
                         continue;
                     }
                     let mut opp = true;
                     for q in 0..x.len {
-                        let a = unsafe lpp[(x.start + q) as usize];
-                        let b = unsafe lpp[(y.start + q) as usize];
+                        let a = lpp[(x.start + q) as usize];
+                        let b = lpp[(y.start + q) as usize];
                         if a.atom != b.atom || !opposite(a.c, b.c) {
                             opp = false;
                             break;
@@ -7594,10 +7591,10 @@ extend Solver {
                 }
             }
             if matched_j < n {
-                let y = unsafe lrp[matched_j];
+                let y = lrp[matched_j];
                 let start = self.epool.len() as u32;
                 for q in x.start..x.start + x.len {
-                    self.epool.push(unsafe lpp[q as usize]);
+                    self.epool.push(lpp[q as usize]);
                 }
                 self.erows.push(ERow { k: x.k, start: start, len: x.len, pos: x.r, neg: y.r });
                 unsafe rtag[matched_j] = 0xFFFFFFFFu32;
@@ -7758,9 +7755,9 @@ extend Solver {
                 let start = self.epool.len() as u32;
                 let mut nm0: u64 = 0;
                 let mut nm1: u64 = 0;
-                let linp = self.lin.as_ptr();
+                let linp = self.lin.as_slice();
                 for q in 0..len {
-                    let h = ((unsafe linp[q]).atom as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
+                    let h = (linp[q].atom as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
                     let bit = 1u64 << (h >> 58);
                     let hi = h >> 57 & 1;
                     nm0 |= bit & hi.wrapping_sub(1);
@@ -8860,49 +8857,49 @@ extend Solver {
         let max_q = st.eqs.len() * 2 + st.neqs.len() * 2 + st.lits.len() + st.pool.len();
         vec_prep_u32(&mut self.queue, max_q);
         vec_prep_u32(&mut self.cc_lend, nlit_blk);
-        let qdst = self.queue.as_mut_ptr();
-        let ldst = self.cc_lend.as_mut_ptr();
+        let qdst = self.queue.as_mut_slice();
+        let ldst = self.cc_lend.as_mut_slice();
         let mut qlen: usize = 0;
-        let endp = st.ends.as_ptr();
-        let eqp = st.eqs.as_ptr();
-        let neqp = st.neqs.as_ptr();
-        let litp = st.lits.as_ptr();
-        let rowp = st.rows.as_ptr();
-        let poolp = st.pool.as_ptr();
+        let endp = st.ends.as_slice();
+        let eqp = st.eqs.as_slice();
+        let neqp = st.neqs.as_slice();
+        let litp = st.lits.as_slice();
+        let rowp = st.rows.as_slice();
+        let poolp = st.pool.as_slice();
         let (mut r0, mut e0, mut d0, mut l0) = (0usize, 0usize, 0usize, 0usize);
         for k in 0..nlit_blk {
             let kb = k << 2;
             let (r1, e1, d1, l1) = (
-                (unsafe endp[kb]) as usize,
-                (unsafe endp[kb + 1]) as usize,
-                (unsafe endp[kb + 2]) as usize,
-                (unsafe endp[kb + 3]) as usize
+                endp[kb] as usize,
+                endp[kb + 1] as usize,
+                endp[kb + 2] as usize,
+                endp[kb + 3] as usize
             );
             for j in e0..e1 {
-                let eqv = unsafe eqp[j];
-                unsafe qdst[qlen] = (eqv >> 32) as u32;
-                unsafe qdst[qlen + 1] = eqv as u32;
+                let eqv = eqp[j];
+                qdst[qlen] = (eqv >> 32) as u32;
+                qdst[qlen + 1] = eqv as u32;
                 qlen += 2;
             }
             for j in d0..d1 {
-                let nqv = unsafe neqp[j];
-                unsafe qdst[qlen] = (nqv >> 32) as u32;
-                unsafe qdst[qlen + 1] = nqv as u32;
+                let nqv = neqp[j];
+                qdst[qlen] = (nqv >> 32) as u32;
+                qdst[qlen + 1] = nqv as u32;
                 qlen += 2;
             }
             for j in l0..l1 {
-                unsafe qdst[qlen] = (unsafe litp[j] >> 1) as u32;
+                qdst[qlen] = (litp[j] >> 1) as u32;
                 qlen += 1;
             }
             for r in r0..r1 {
-                let x = unsafe rowp[r];
+                let x = rowp[r];
                 let end = (x.start + x.len) as usize;
                 for j in x.start as usize..end {
-                    unsafe qdst[qlen] = unsafe poolp[j].atom;
+                    qdst[qlen] = poolp[j].atom;
                     qlen += 1;
                 }
             }
-            unsafe ldst[k] = qlen as u32;
+            ldst[k] = qlen as u32;
             r0 = r1;
             e0 = e1;
             d0 = d1;
@@ -9507,19 +9504,19 @@ extend Solver {
         let su = self.ostart[u as usize] as usize;
         let sv = self.ostart[v as usize] as usize;
         let nu = self.ostart[u as usize + 1] as usize - su;
-        let olp = self.olist.as_ptr();
+        let olp = self.olist.as_slice();
         if !swap && self.jroot.len() == 0 {
-            let rp = self.rep.as_ptr();
+            let rp = self.rep.as_slice();
             for j in 0..nu {
-                if unsafe rp[(unsafe olp[su + j]) as usize] != unsafe rp[(unsafe olp[sv + j]) as usize] {
+                if rp[olp[su + j] as usize] != rp[olp[sv + j] as usize] {
                     return false;
                 }
             }
             return true;
         }
         for j in 0..nu {
-            let a = unsafe olp[su + j];
-            let b = unsafe olp[sv + pick(swap, nu - 1 - j, j)];
+            let a = olp[su + j];
+            let b = olp[sv + pick(swap, nu - 1 - j, j)];
             if self.cls(a) != self.cls(b) {
                 return false;
             }
@@ -9577,16 +9574,16 @@ extend Solver {
     // Whether closure term `u` is an operand of an application outside linear/product arithmetic
     // (where congruence closure needs `a == b` that simplex already has from `a <= b && b <= a`).
     const fn has_cc_user(self: &Self, tm: &Terms, u: u32) bool {
-        let unp = self.unext.as_ptr();
-        let uvp = self.uval.as_ptr();
-        let ctp = self.cc_term.as_ptr();
+        let unp = self.unext.as_slice();
+        let uvp = self.uval.as_slice();
+        let ctp = self.cc_term.as_slice();
         let mut ue = self.uhead[u as usize];
         while ue != NONE {
-            let op = tm.ref_at(unsafe ctp[(unsafe uvp[ue as usize]) as usize]).op;
+            let op = tm.ref_at(ctp[uvp[ue as usize] as usize]).op;
             if (CC_USER_MASK >> op as u64 & 1u64) != 0 {
                 return true;
             }
-            ue = unsafe unp[ue as usize];
+            ue = unp[ue as usize];
         }
         return false;
     }
@@ -10372,23 +10369,23 @@ extend Solver {
         }
         let n = self.cc_term.len();
         vec_prep_u32(&mut self.cc_tmp, n);
-        let kp = self.cc_tmp.as_mut_ptr();
-        let rp = self.rep.as_ptr();
-        let ctp = self.cc_term.as_ptr();
-        let ccp = self.cc_consts.as_ptr();
+        let kp = self.cc_tmp.as_mut_slice();
+        let rp = self.rep.as_slice();
+        let ctp = self.cc_term.as_slice();
+        let ccp = self.cc_consts.as_slice();
         for j in 0..nc {
-            let i = (unsafe ccp[j]) as usize;
-            unsafe kp[(unsafe rp[i]) as usize] = NONE;
+            let i = ccp[j] as usize;
+            kp[rp[i] as usize] = NONE;
         }
         for j in 0..nc {
-            let i = (unsafe ccp[j]) as usize;
-            let r = (unsafe rp[i]) as usize;
-            let c = unsafe kp[r];
+            let i = ccp[j] as usize;
+            let r = rp[i] as usize;
+            let c = kp[r];
             if c == NONE {
-                unsafe kp[r] = i as u32;
+                kp[r] = i as u32;
             } else {
-                let x = tm.ref_at(unsafe ctp[i]);
-                let cx = tm.ref_at(unsafe ctp[c as usize]);
+                let x = tm.ref_at(ctp[i]);
+                let cx = tm.ref_at(ctp[c as usize]);
                 if cx.k_ix != x.k_ix && *tm.num_ref(cx) != *tm.num_ref(x) {
                     return self.end_with(X_CONST, c, i as u32, NONE);
                 }
@@ -11019,37 +11016,37 @@ extend Solver {
             return true;
         }
         if !pairs_sorted {
-            sort_u64_scratch(self.s_pairs.as_mut_ptr(), npairs, &mut self.sort_buf);
+            sort_u64_scratch(&mut self.s_pairs, &mut self.sort_buf);
         }
         // The classes with users, and the classes a disequality or a literal of the branch names
         // (computed only when at least one candidate pair exists).
         vec_simd_fill_bool(&mut self.s_used, nc, false);
         vec_simd_fill_bool(&mut self.s_named, nc, false);
         let uhp = self.uhead.as_ptr();
-        let sup = self.s_used.as_mut_ptr();
+        let sup = self.s_used.as_mut_slice();
         let none4 = Simd::<u32, 4>::splat(NONE);
         let mut ui: usize = 0;
         while ui + 4 <= nc {
             let v0 = unsafe simd::load_unaligned::<u32, 4>(uhp + ui);
             if simd::reduce_or((v0 ^ none4).bitcast::<u64, 2>()) != 0 {
                 if unsafe uhp[ui] != NONE {
-                    unsafe sup[(unsafe rp[ui]) as usize] = true;
+                    sup[(unsafe rp[ui]) as usize] = true;
                 }
                 if unsafe uhp[ui + 1] != NONE {
-                    unsafe sup[(unsafe rp[ui + 1]) as usize] = true;
+                    sup[(unsafe rp[ui + 1]) as usize] = true;
                 }
                 if unsafe uhp[ui + 2] != NONE {
-                    unsafe sup[(unsafe rp[ui + 2]) as usize] = true;
+                    sup[(unsafe rp[ui + 2]) as usize] = true;
                 }
                 if unsafe uhp[ui + 3] != NONE {
-                    unsafe sup[(unsafe rp[ui + 3]) as usize] = true;
+                    sup[(unsafe rp[ui + 3]) as usize] = true;
                 }
             }
             ui += 4;
         }
         while ui < nc {
             if unsafe uhp[ui] != NONE {
-                unsafe sup[(unsafe rp[ui]) as usize] = true;
+                sup[(unsafe rp[ui]) as usize] = true;
             }
             ui += 1;
         }

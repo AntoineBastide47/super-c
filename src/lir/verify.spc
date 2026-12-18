@@ -1108,15 +1108,10 @@ const fn operand_bits() [u8; 256] {
     let b: [u8; 8] = [F_BIN, F_CMP, F_OVF, F_TRI, F_PTRADD, F_STORE, F_PANIC, F_SYS];
     for f in a {
         // A form stays below the 256 entries.
-        unsafe {
-            t[f as usize] |= 1;
-        }
+        t[f as usize] |= 1;
     }
     for f in b {
-        // A form stays below the 256 entries.
-        unsafe {
-            t[f as usize] |= 2;
-        }
+        t[f as usize] |= 2;
     }
     return t;
 }
@@ -1127,7 +1122,7 @@ const fn op_use_table() [u8; 256] {
     let mut t = [0u8; 256];
     for op in 0..ops.len() {
         let f = ops[op].form;
-        let mut m = unsafe forms[f as usize];
+        let mut m = forms[f as usize];
         if operand_c(f) {
             m |= U_C;
         }
@@ -1137,9 +1132,7 @@ const fn op_use_table() [u8; 256] {
         if op as u8 == O_JMP || op as u8 == O_BR || op as u8 == O_SWITCH {
             m |= U_EDGE;
         }
-        unsafe {
-            t[op] = m;
-        }
+        t[op] = m;
     }
     return t;
 }
@@ -1147,19 +1140,19 @@ const fn op_use_table() [u8; 256] {
 /// Packed operand-use flags (`U_*`) for opcode `op`: one unchecked table byte.
 @always_inline
 pub(package) const fn op_use_mask(op: u8) u8 {
-    return unsafe OP_USES[op as usize];
+    return OP_USES[op as usize];
 }
 
 /// Whether operand `a` of form `f` is a value.
 @always_inline
 pub(package) const fn operand_a(f: u8) bool {
-    return (unsafe FORM_OPS[f as usize] & 1) != 0;
+    return (FORM_OPS[f as usize] & 1) != 0;
 }
 
 /// Whether operand `b` of form `f` is a value (VNONE allowed where optional).
 @always_inline
 pub(package) const fn operand_b(f: u8) bool {
-    return (unsafe FORM_OPS[f as usize] & 2) != 0;
+    return (FORM_OPS[f as usize] & 2) != 0;
 }
 
 /// The values instruction `t` of `b` uses into `out`: its operands, a call's arguments, a vector operation's

@@ -974,7 +974,7 @@ const fn os_words(variant: bool) [str<'static>; 6] {
     let t: []Os = OSES;
     let mut r: [str<'static>; 6] = [""; 6];
     for i in 0..t.len() {
-        unsafe r[i] = if variant {
+        r[i] = if variant {
             t[i].variant
         } else {
             t[i].name
@@ -987,7 +987,7 @@ const fn isa_words(variant: bool) [str<'static>; 3] {
     let t: []Isa = ISAS;
     let mut r: [str<'static>; 3] = [""; 3];
     for i in 0..t.len() {
-        unsafe r[i] = if variant {
+        r[i] = if variant {
             t[i].variant
         } else {
             t[i].name

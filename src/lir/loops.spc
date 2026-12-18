@@ -6468,7 +6468,7 @@ extend LoopOpt {
         let mut op: u8 = 0;
         let mut nt = T_NONE;
         for k in 0..2usize {
-            let v = unsafe ops[k];
+            let v = ops[k];
             if is_const(b, v) {
                 continue;
             }
@@ -6485,9 +6485,7 @@ extend LoopOpt {
             }
             op = e.op;
             nt = b.type_of(x);
-            unsafe {
-                nar[k] = x;
-            }
+            nar[k] = x;
         }
         let n = type_bytes(nt, 8);
         // A product the target computes only as part of a dot product is one when a sum takes it (`widening`,
@@ -6517,7 +6515,7 @@ extend LoopOpt {
         let mut parts = Vector::<Value>::with_capacity(2);
         let uses = ast::pick(t.a == t.b, 2u32, 1u32);
         for k in 0..2usize {
-            let v = unsafe ops[k];
+            let v = ops[k];
             if !parts.contains(&v) && self.in_body(b, u, v) && self.reads(b, u, v) == uses {
                 parts.push(v);
             }
@@ -6542,7 +6540,7 @@ extend LoopOpt {
         let ops = [self.vida[x as usize], self.vidb[x as usize]];
         let mut lane = false;
         for k in 0..2usize {
-            let v = unsafe ops[k];
+            let v = ops[k];
             let kv = self.kind(b, u, v);
             if v != VNONE && kv != VK_LANE && kv != VK_INV && self.defined_in(v) {
                 return 0;
@@ -6827,15 +6825,13 @@ extend LoopOpt {
         let mut ops = [VNONE, VNONE];
         let vs = [self.vida[x as usize], self.vidb[x as usize]];
         for k in 0..2usize {
-            let v = unsafe vs[k];
+            let v = vs[k];
             let o = if v == VNONE {
                 self.vsplat_const(b, vt, self.vidk[x as usize], l)
             } else {
                 self.vval(b, u, c, v)
             };
-            unsafe {
-                ops[k] = o;
-            }
+            ops[k] = o;
         }
         if id == ID_MULW || id == ID_MULWS {
             // The products at twice the narrow width, extended to the root's.
@@ -7509,7 +7505,7 @@ extend LoopOpt {
             }
             let ops = [t.a, t.b];
             for k in 0..2usize {
-                let v = unsafe ops[k];
+                let v = ops[k];
                 if self.defined_in(v) || inv.contains(&v) {
                     continue;
                 }
@@ -7871,7 +7867,7 @@ extend LoopOpt {
             for j in 0..nl {
                 if r < rows && (r >> j & 1) != 0 {
                     for q in 0..e {
-                        unsafe row[(at + q) as usize] = (j * e + q) as u8;
+                        row[(at + q) as usize] = (j * e + q) as u8;
                     }
                     at += e;
                 }
@@ -7887,7 +7883,7 @@ extend LoopOpt {
                 let from = j + c;
                 if r >= ta && r < tb_ == from < nl {
                     for q in 0..e {
-                        unsafe row[(j * e + q) as usize] = (from % nl * e + q) as u8;
+                        row[(j * e + q) as usize] = (from % nl * e + q) as u8;
                     }
                 }
             }
@@ -7895,7 +7891,7 @@ extend LoopOpt {
             for h2 in 0..2usize {
                 let mut word: u64 = 0;
                 for q in 0..8usize {
-                    word |= (unsafe row[h2 * 8 + q]) as u64 << (8 * q) as u64;
+                    word |= row[h2 * 8 + q] as u64 << (8 * q) as u64;
                 }
                 b.words.push(word);
             }
@@ -7923,7 +7919,7 @@ extend LoopOpt {
             }
             let ops = [t.a, t.b];
             for q in 0..2usize {
-                let v = unsafe ops[q];
+                let v = ops[q];
                 if v == VNONE || self.defined_in(v) || inv.contains(&v) {
                     continue;
                 }
@@ -7961,11 +7957,11 @@ extend LoopOpt {
             let k = (i - bbk.start) as usize;
             let mut ops = [t.a, t.b];
             for q in 0..2usize {
-                let v = unsafe ops[q];
+                let v = ops[q];
                 if self.in_body(b, bb, v) {
-                    unsafe ops[q] = vmap[(v - bbk.start) as usize];
+                    ops[q] = vmap[(v - bbk.start) as usize];
                 } else if v != VNONE && !self.defined_in(v) && kind[k] != SK_ADDR && t.op != O_LOAD {
-                    unsafe ops[q] = self.vmapped(b, bb, &vmap, &inv, &spl, v);
+                    ops[q] = self.vmapped(b, bb, &vmap, &inv, &spl, v);
                 }
             }
             let x = if kind[k] == SK_ADDR {
@@ -8228,7 +8224,7 @@ extend LoopOpt {
                 let ops = [t.a, t.b];
                 let mut vs = [VNONE, VNONE];
                 for k in 0..2usize {
-                    let o = unsafe ops[k];
+                    let o = ops[k];
                     let mut m = VNONE;
                     if self.in_body(b, ls.h, o) {
                         m = self.vmap[(o - hb.start) as usize];
@@ -8238,9 +8234,7 @@ extend LoopOpt {
                             m = spl[k2];
                         }
                     }
-                    unsafe {
-                        vs[k] = m;
-                    }
+                    vs[k] = m;
                 }
                 v = if t.op == O_ICMP {
                     self.vi(b, Inst { op: O_VCMP, ty: ls.mt, aux: t.aux, a: vs[0], b: vs[1], c: 0 }, l)
@@ -12649,7 +12643,7 @@ extend LoopOpt {
             ([e, ax, ay, u, NONE], [0u8, 1, 2, 3, 3])
         };
         for k in 0..5usize {
-            let blk = unsafe order[k];
+            let blk = order[k];
             if blk == NONE {
                 continue;
             }
@@ -12664,7 +12658,7 @@ extend LoopOpt {
                     let _ = self.no("an instruction it does not widen", t.op);
                     return NONE;
                 }
-                let kind = unsafe kinds[k];
+                let kind = kinds[k];
                 let side = kind == 1 || kind == 2 || kind == 4;
                 let store = t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0;
                 if side && store && self.split_addr(b, t.a) != VNONE {
@@ -12704,11 +12698,11 @@ extend LoopOpt {
         ) == b.type_of(b.insts[sy as usize].b) && ((b.insts[sx as usize].aux | b.insts[sy as usize].aux) & MEM_VOLATILE) == 0;
         let start = b.insts.len() as u32;
         for k in 0..5usize {
-            let blk = unsafe order[k];
+            let blk = order[k];
             if blk == NONE {
                 continue;
             }
-            let kind = unsafe kinds[k];
+            let kind = kinds[k];
             if kind == 3 && !one {
                 // `u`'s parameters: the sides' values, a select where they differ.
                 let c = self.um(b, h, te.a);
@@ -12772,7 +12766,7 @@ extend LoopOpt {
                     if !self.side_counted(b, h, p, t0) {
                         // Each side's lanes alone: the loop keeps its branch for the rest.
                         for z in 0usize..2 {
-                            self.lcl.push(unsafe lv2[z]);
+                            self.lcl.push(lv2[z]);
                             self.lclc.push(c);
                             self.lclw.push(z == 0);
                         }
@@ -12863,7 +12857,7 @@ extend LoopOpt {
         }
         let order: [u32; 3] = [e, ax, u];
         for k in 0..3usize {
-            let blk = unsafe order[k];
+            let blk = order[k];
             if blk == NONE {
                 continue;
             }
@@ -12900,7 +12894,7 @@ extend LoopOpt {
         let ub = b.blocks[u as usize];
         let start = b.insts.len() as u32;
         for k in 0..3usize {
-            let blk = unsafe order[k];
+            let blk = order[k];
             if blk == NONE {
                 continue;
             }
@@ -13666,7 +13660,7 @@ extend LoopOpt {
             let (x, a) = self.lin_side(b, b.switch_edge(te, k as u32), e, u);
             let mut seen = false;
             for j in 0..k {
-                seen = seen || unsafe ax[j] == a;
+                seen = seen || ax[j] == a;
             }
             if x == NONE || a == NONE || seen {
                 let _ = self.no("its branch's sides do not meet again at once", 0);
@@ -13684,9 +13678,9 @@ extend LoopOpt {
                 let _ = self.no("a switch's cases do not store one place", O_SWITCH);
                 return NONE;
             }
-            unsafe ex[k] = x;
-            unsafe ax[k] = a;
-            unsafe sx[k] = st;
+            ex[k] = x;
+            ax[k] = a;
+            sx[k] = st;
         }
         // The instructions: forms the vectorizer reads; in a case, what may run in every iteration.
         for k in 0..n + 2 {
@@ -13695,7 +13689,7 @@ extend LoopOpt {
             } else if k == n + 1 {
                 u
             } else {
-                unsafe ax[k - 1]
+                ax[k - 1]
             };
             let bk = b.blocks[blk as usize];
             for i in bk.start..bk.start + bk.len - 1 {
@@ -13708,7 +13702,7 @@ extend LoopOpt {
                     let _ = self.no("an instruction it does not widen", t.op);
                     return NONE;
                 }
-                if k == 0 || k == n + 1 || i == unsafe sx[k - 1] {
+                if k == 0 || k == n + 1 || i == sx[k - 1] {
                     continue;
                 }
                 if !(t.op == O_LOAD && (t.aux & MEM_VOLATILE) == 0 && (self.every_iteration(b, e, u, t) || self.side_counted(
@@ -13733,11 +13727,11 @@ extend LoopOpt {
             let blk = if k == 0 {
                 e
             } else {
-                unsafe ax[k - 1]
+                ax[k - 1]
             };
             let bk = b.blocks[blk as usize];
             for i in bk.start..bk.start + bk.len - 1 {
-                if k != 0 && i == unsafe sx[k - 1] {
+                if k != 0 && i == sx[k - 1] {
                     continue;
                 }
                 let t = self.unrolled(b, b.insts[i as usize], h);
@@ -13752,7 +13746,7 @@ extend LoopOpt {
         for k in 0..n - 1 {
             let c = self.vi(b, iconst_of(vt, b.words[(te.b + k as u32) as usize]), l);
             self.lorig.push(NONE);
-            unsafe eq[k] = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_EQ, a: v, b: c, c: 0 }, l);
+            eq[k] = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_EQ, a: v, b: c, c: 0 }, l);
             self.lorig.push(NONE);
         }
         // The stored value, then `u`'s arguments: the default's, under each case's from the last.
@@ -13766,14 +13760,14 @@ extend LoopOpt {
             for z in 0..n {
                 let k = n - 1 - z;
                 let y = if q == 0 {
-                    self.um(b, h, b.insts[(unsafe sx[k]) as usize].b)
+                    self.um(b, h, b.insts[sx[k] as usize].b)
                 } else {
-                    self.um(b, h, b.edge_arg(unsafe ex[k], q - 1))
+                    self.um(b, h, b.edge_arg(ex[k], q - 1))
                 };
                 x = if x == VNONE || x == y {
                     y
                 } else {
-                    let w = self.vi(b, Inst { op: O_SELECT, ty: ty, aux: 0, a: unsafe eq[k], b: y, c: x }, l);
+                    let w = self.vi(b, Inst { op: O_SELECT, ty: ty, aux: 0, a: eq[k], b: y, c: x }, l);
                     self.lorig.push(NONE);
                     w
                 };
@@ -15175,7 +15169,7 @@ extend LoopOpt {
         // v - (v >> 1 & 0x55..); (v & 0x33..) + (v >> 2 & 0x33..); (v + (v >> 4)) & 0x0F..
         let steps: [(u64, u64); 3] = [(1, 0x5555555555555555), (2, 0x3333333333333333), (4, 0x0F0F0F0F0F0F0F0F)];
         for q in 0..3 {
-            let (s, m) = unsafe steps[q];
+            let (s, m) = steps[q];
             let ks = self.vsplat_const(b, wt, s, l);
             let km = self.vsplat_const(b, wt, m, l);
             let sh = self.vi(b, Inst { op: O_LSHR, ty: wt, aux: 0, a: v, b: ks, c: 0 }, l);
@@ -15310,7 +15304,7 @@ extend LoopOpt {
         }
         let ins = [(xa, ya), (xb, yb)];
         for k in 0..2usize {
-            let (x, y) = unsafe ins[k];
+            let (x, y) = ins[k];
             let e = self.vi(b, Inst { op: t0.op, ty: t0.ty, aux: t0.aux, a: x, b: y, c: t0.c }, l);
             if t0.op == t1.op {
                 parts[k] = e;

@@ -1292,30 +1292,30 @@ fn proof_cands(q: &loader::Package, m: usize, out: &mut Vector<u64>, claims: &mu
     let src = q.modules[m].source.as_str();
     // The spans of the lemmas and of the asserts: an assert inside one is a proof step.
     let mut steps_in = Vector::<u64>::new();
-    for k in 1..unsafe (*a).nnodes() {
-        let id = unsafe (*a).nth_id(k);
-        let n = unsafe (*a).at_const(id);
-        if n.kind == NodeKind::NODE_FUNCTION && unsafe (*a).ext(id).function.is_lemma() {
+    for k in 1..a.nnodes() {
+        let id = a.nth_id(k);
+        let n = a.at_const(id);
+        if n.kind == NodeKind::NODE_FUNCTION && a.ext(id).function.is_lemma() {
             steps_in.push(n.span.start as u64 << 32 | n.span.end as u64);
         } else if n.kind == NodeKind::NODE_BLOCK {
-            let (cs, ce) = unsafe (*a).contracts_of(id);
+            let (cs, ce) = a.contracts_of(id);
             if ce > cs {
-                let ck = unsafe (*a).contracts.at(cs as usize).kind;
+                let ck = a.contracts.at(cs as usize).kind;
                 if ck == CT_ASSERT || ck == CT_CALC {
-                    steps_in.push((unsafe (*a).contracts.at(cs as usize).at) as u64 << 32 | n.span.end as u64);
+                    steps_in.push(a.contracts.at(cs as usize).at as u64 << 32 | n.span.end as u64);
                 }
             }
         }
     }
-    for k in 1..unsafe (*a).nnodes() {
-        let id = unsafe (*a).nth_id(k);
-        let n = unsafe (*a).at_const(id);
+    for k in 1..a.nnodes() {
+        let id = a.nth_id(k);
+        let n = a.at_const(id);
         let mut start = u32::MAX;
         let mut claim = false;
         if n.kind == NodeKind::NODE_BLOCK {
-            let (cs, ce) = unsafe (*a).contracts_of(id);
-            if ce > cs && unsafe (*a).contracts.at(cs as usize).kind == CT_ASSERT {
-                start = unsafe (*a).contracts.at(cs as usize).at;
+            let (cs, ce) = a.contracts_of(id);
+            if ce > cs && a.contracts.at(cs as usize).kind == CT_ASSERT {
+                start = a.contracts.at(cs as usize).at;
                 claim = true;
                 for j in 0..steps_in.len() {
                     let (s1, e1) = ((steps_in[j] >> 32) as u32, steps_in[j] as u32);
@@ -1326,15 +1326,13 @@ fn proof_cands(q: &loader::Package, m: usize, out: &mut Vector<u64>, claims: &mu
             }
         } else if n.kind == NodeKind::NODE_EXPRESSION_STATEMENT {
             let v = n.as_data.single.value;
-            if v != NODE_NONE && unsafe (*a).at_const(v).kind == NodeKind::NODE_CALL {
-                if let Some(ci) = unsafe (*a).call_info_of(v) {
+            if v != NODE_NONE && a.at_const(v).kind == NodeKind::NODE_CALL {
+                if let Some(ci) = a.call_info_of(v) {
                     let dm = (ci >> 40) as usize;
                     let dn = (ci >> 8 & 0xFFFFFFFFu64) as NodeId;
                     if dm < q.modules.len() && q.modules[dm].has_ast && !Ast::in_body(dn) {
                         let da = q.module_ast_const(dm as ModuleId);
-                        if unsafe (*da).valid(dn) && unsafe (*da).at_const(dn).kind == NodeKind::NODE_FUNCTION && unsafe (*da).ext(
-                            dn,
-                        ).function.is_lemma() {
+                        if da.valid(dn) && da.at_const(dn).kind == NodeKind::NODE_FUNCTION && da.ext(dn).function.is_lemma() {
                             start = n.span.start;
                         }
                     }
@@ -1436,7 +1434,7 @@ fn simp_lit_typed(a: &Ast, src: str, ty: NodeId, v: NodeId) bool {
     if ast_numeric_suffix(src, raw.start, raw.end, &mut sfx) != BuiltinType::BT_COUNT {
         return false;
     }
-    let tk = unsafe n.as_data.literal.token_type;
+    let tk = n.as_literal().token_type;
     let ts = a.at_const(ty).span;
     let t = src.slice(ts.start as usize, ts.end as usize);
     return tk == IntegerLiteral && t != "i32" || tk == FloatLiteral && t != "f64";
@@ -1616,13 +1614,13 @@ fn simp_records(
 ) {
     let a = p.module_ast_const(m as ModuleId);
     let src = p.modules[m].source.as_str();
-    let spans = simp_fn_spans(unsafe &*a);
+    let spans = simp_fn_spans(a);
     let mut hashes = Map::<u32, u64>::new();
-    let nb = unsafe (*a).nodes.len();
-    for k in 1..unsafe (*a).nnodes() {
+    let nb = a.nodes.len();
+    for k in 1..a.nnodes() {
         let id = Ast::nth_id_n(nb, k);
-        let n = unsafe (*a).at_const(id);
-        let t = unsafe (*a).type_of(id);
+        let n = a.at_const(id);
+        let t = a.type_of(id);
         if t == TYPE_NONE || n.kind == NODE_GENERIC_SPECIALIZATION || n.kind == NODE_GENERIC_PARAM {
             continue;
         }
@@ -1659,7 +1657,7 @@ fn simp_type_name(p: &loader::Package, a: *const Ast, id: NodeId) bool {
     if d.node == NODE_NONE {
         return false;
     }
-    let k = unsafe (*p.module_ast_const(d.module)).at_const(d.node).kind;
+    let k = p.module_ast_const(d.module).at_const(d.node).kind;
     return k == NODE_STRUCT || k == NODE_ENUM || k == NODE_INTERFACE || k == NODE_TYPE_ALIAS;
 }
 
@@ -1814,7 +1812,7 @@ fn simplify_batch(
         let mut nerr: usize = 0;
         for m in 0..q.modules.len() {
             if q.modules[m].has_ast {
-                nerr += unsafe (*q.module_ast_const(m as ModuleId)).simp_errs.len();
+                nerr += q.module_ast_const(m as ModuleId).simp_errs.len();
             }
         }
         let all = !ok && nerr == 0;
@@ -1829,8 +1827,8 @@ fn simplify_batch(
                 if q.modules[m].has_ast && q.modules[m].file.as_str() == mods[i].file.as_str() {
                     simp_records(&q, m, &mods[i].cands, true, &mods[i].fns, &mut now);
                     let ea = q.module_ast_const(m as ModuleId);
-                    for k in 0..unsafe (*ea).simp_errs.len() {
-                        errs.push(simp_orig(&mods[i].cands, unsafe (*ea).simp_errs[k], true));
+                    for k in 0..ea.simp_errs.len() {
+                        errs.push(simp_orig(&mods[i].cands, ea.simp_errs[k], true));
                     }
                 }
             }

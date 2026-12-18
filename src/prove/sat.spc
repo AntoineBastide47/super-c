@@ -115,18 +115,14 @@ pub(package) struct Sat {
     pool_len: usize,
     pool_hi: usize,
     pool_cap: usize,
-    p_pool: *mut u32,
     // Pool offsets (`cref`) of live learned long clauses eligible for `reduce_db` (`lbd > REDUCE_KEEP_LBD`).
     learnt_crefs: Vector<u32>,
     // Packed `(l0 << 32) | l1` pairs for original binary clauses, scanned sequentially by `probe`.
     orig_bins: Vector<u64>,
     // Two watched literals per clause (`2 * c` and `2 * c + 1`), linked by literal from `whead`.
     whead: Vector<u32>,
-    p_whead: *mut u32,
     wlink: Vector<WLink>,
-    p_wlink: *mut WLink,
     cref_of: Vector<u32>,
-    p_cref_of: *mut u32,
     cl_cap: usize,
     cl_hi: usize,
     free_clauses: Vector<u32>,
@@ -136,15 +132,11 @@ pub(package) struct Sat {
     conflict_cid: u32,
     nl: usize,
     val: Vector<u8>,
-    p_val: *mut u8,
     vdata: Vector<VarData>,
-    p_vdata: *mut VarData,
     dec: Vector<DecVar>,
-    p_dec: *mut DecVar,
     phase_epoch: u16,
     phase_dirty: bool,
     bumped: Vector<u32>,
-    p_bumped: *mut u32,
     bumped_len: usize,
     bumped_cap: usize,
     inc: u64,
@@ -152,53 +144,41 @@ pub(package) struct Sat {
     // `(act << 20) | (HVAR_MASK ^ v)` (`DecVar.hpos`: a variable's place, NONE outside), the others
     // by index from `cursor` on; every unassigned variable is in one.
     hact: Vector<u64>,
-    p_hact: *mut u64,
     heap_len: usize,
     heap_cap: usize,
     cursor: u32,
     // Literal `l` is in the clause `load` reads when `lmark[l] == lstamp`.
     lmark: Vector<u16>,
-    p_lmark: *mut u16,
     lstamp: u16,
     trail: Vector<u32>,
-    p_trail: *mut u32,
     trail_len: usize,
     lims: Vector<u32>,
-    p_lims: *mut u32,
     lims_len: usize,
     lims_cap: usize,
     qhead: usize,
     learnt: Vector<u32>,
-    p_learnt: *mut u32,
     learnt_len: usize,
     learnt_cap: usize,
     hints: Vector<u64>, // trail position << 32 | clause id
-    p_hints: *mut u64,
     hints_len: usize,
     hints_cap: usize,
     units: Vector<u32>,
-    p_units: *mut u32,
     units_len: usize,
     units_cap: usize,
     touched: Vector<u32>,
-    p_touched: *mut u32,
     touched_len: usize,
     touched_cap: usize,
     // Bitset of trail positions marked `SEEN_1` at the current conflict level (`analyze` backward scan).
     trail_seen: Vector<u64>,
-    p_trail_seen: *mut u64,
     trail_seen_cap: usize,
     mstack: Vector<u32>,
-    p_mstack: *mut u32,
     mstack_cap: usize,
     lv_mark: Vector<u16>,
-    p_lv_mark: *mut u16,
     lv_stamp: u16,
     reduce_cands: Vector<u64>,
     sort_buf: Vector<u64>,
     probe_deg: Vector<u32>,
     probe_skip: Vector<u16>,
-    p_probe_skip: *mut u16,
     probe_stamp: u16,
     conflicts: u32,
     next_reduce: u32,
@@ -208,7 +188,6 @@ pub(package) struct Sat {
     pub(package) proof: Vector<u32>,
     proof_len: usize,
     proof_cap: usize,
-    p_proof: *mut u32,
     proof_words: usize,
     lr: *mut Lrat,
     lr_spill: *mut Lrat,
@@ -262,7 +241,6 @@ extend Sat {
         if pool_used > keep || self.pool.capacity() * sizeof(u32) > va_pool {
             vec_decommit_used(&mut self.pool, pool_used, keep, va_pool);
             self.pool_cap = 0;
-            self.p_pool = null;
         }
         self.pool_len = 0;
         self.pool_hi = 0;
@@ -270,7 +248,6 @@ extend Sat {
         if proof_used > keep || self.proof.capacity() * sizeof(u32) > va_pool {
             vec_decommit_used(&mut self.proof, proof_used, keep, va_pool);
             self.proof_cap = 0;
-            self.p_proof = null;
         }
         self.proof_len = 0;
         self.nclauses = 0;
@@ -280,55 +257,45 @@ extend Sat {
         vec_decommit_keep(&mut self.sort_buf, keep, va_aux);
         if self.lims_cap * sizeof(u32) > keep {
             vec_decommit_used(&mut self.lims, self.lims_cap * sizeof(u32), keep, va_aux);
-            self.p_lims = null;
             self.lims_cap = 0;
         }
         self.lims_len = 0;
         if self.learnt_cap * sizeof(u32) > keep {
             vec_decommit_used(&mut self.learnt, self.learnt_cap * sizeof(u32), keep, va_aux);
-            self.p_learnt = null;
             self.learnt_cap = 0;
         }
         self.learnt_len = 0;
         if self.hints_cap * sizeof(u64) > keep {
             vec_decommit_used(&mut self.hints, self.hints_cap * sizeof(u64), keep, va_aux);
-            self.p_hints = null;
             self.hints_cap = 0;
         }
         self.hints_len = 0;
         if self.units_cap * sizeof(u32) > keep {
             vec_decommit_used(&mut self.units, self.units_cap * sizeof(u32), keep, va_aux);
-            self.p_units = null;
             self.units_cap = 0;
         }
         self.units_len = 0;
         if self.touched_cap * sizeof(u32) > keep {
             vec_decommit_used(&mut self.touched, self.touched_cap * sizeof(u32), keep, va_aux);
-            self.p_touched = null;
             self.touched_cap = 0;
         }
         self.touched_len = 0;
         vec_decommit_keep(&mut self.trail_seen, keep, va_aux);
-        self.p_trail_seen = null;
         self.trail_seen_cap = 0;
         if self.mstack_cap * sizeof(u32) > keep {
             vec_decommit_used(&mut self.mstack, self.mstack_cap * sizeof(u32), keep, va_aux);
-            self.p_mstack = null;
             self.mstack_cap = 0;
         }
         if self.lv_mark.len() * sizeof(u16) > keep {
             vec_decommit_keep(&mut self.lv_mark, keep, va_aux);
-            self.p_lv_mark = null;
             self.lv_stamp = 0;
         }
         if self.lmark.len() * sizeof(u16) > keep {
             vec_decommit_keep(&mut self.lmark, keep, va_aux);
-            self.p_lmark = null;
             self.lstamp = 0;
         }
         if self.probe_skip.len() * sizeof(u16) > keep {
             vec_decommit_keep(&mut self.probe_skip, keep, va_aux);
-            self.p_probe_skip = null;
             self.probe_stamp = 0;
         }
         vec_decommit_keep(&mut self.probe_deg, keep, va_aux);
@@ -339,40 +306,29 @@ extend Sat {
             vec_decommit_used(&mut self.wlink, wl_used, keep, va_cl);
             vec_decommit_used(&mut self.cref_of, cr_used, keep, va_cl);
             self.cl_cap = 0;
-            self.p_wlink = null;
-            self.p_cref_of = null;
         } else if cr_used > keep || self.cref_of.capacity() * sizeof(u32) > va_cl {
             vec_decommit_used(&mut self.cref_of, cr_used, keep, va_cl);
             self.cl_cap = 0;
-            self.p_cref_of = null;
         }
         self.cl_hi = 0;
         vec_decommit_keep(&mut self.free_clauses, keep, va_aux);
         vec_decommit_keep(&mut self.whead, keep, va_cl);
-        self.nl = 0;
-        self.p_whead = null;
         vec_decommit_keep(&mut self.val, keep, va_aux);
-        self.p_val = null;
         vec_decommit_keep(&mut self.vdata, keep, va_cl);
-        self.p_vdata = null;
         vec_decommit_keep(&mut self.dec, keep, va_cl);
-        self.p_dec = null;
         if self.bumped_cap * sizeof(u32) > keep {
             vec_decommit_used(&mut self.bumped, self.bumped_cap * sizeof(u32), keep, va_aux);
-            self.p_bumped = null;
             self.bumped_cap = 0;
         }
         self.bumped_len = 0;
         if self.heap_cap * sizeof(u64) > keep {
             vec_decommit_used(&mut self.hact, self.heap_cap * sizeof(u64), keep, va_aux);
-            self.p_hact = null;
             self.heap_cap = 0;
         }
         self.heap_len = 0;
         let tr_used = (self.nl >> 1) * sizeof(u32);
         if tr_used > keep || self.trail.capacity() * sizeof(u32) > va_aux {
             vec_decommit_used(&mut self.trail, tr_used, keep, va_aux);
-            self.p_trail = null;
         }
         self.trail_len = 0;
         self.phase_epoch = 1;
@@ -381,7 +337,7 @@ extend Sat {
     }
 
     @cold
-    fn grow_units(self: &mut Self, need: usize) *mut u32 {
+    fn grow_units(self: &mut Self, need: usize) {
         let cap = self.units.capacity();
         let mut nc = self.units_cap * 2;
         if nc < 64 {
@@ -393,13 +349,12 @@ extend Sat {
         if need > cap {
             self.units.reserve_exact(nc - self.units.len());
         }
-        self.units_cap = self.units.capacity();
-        self.p_units = self.units.as_mut_ptr();
-        return self.p_units;
+        vec_grow_zero_u32(&mut self.units, nc);
+        self.units_cap = self.units.len();
     }
 
     @cold
-    fn grow_lims(self: &mut Self, need: usize) *mut u32 {
+    fn grow_lims(self: &mut Self, need: usize) {
         let cap = self.lims.capacity();
         let mut nc = self.lims_cap * 2;
         if nc < 256 {
@@ -411,13 +366,12 @@ extend Sat {
         if need > cap {
             self.lims.reserve_exact(nc - self.lims.len());
         }
-        self.lims_cap = self.lims.capacity();
-        self.p_lims = self.lims.as_mut_ptr();
-        return self.p_lims;
+        vec_grow_zero_u32(&mut self.lims, nc);
+        self.lims_cap = self.lims.len();
     }
 
     @cold
-    fn grow_touched(self: &mut Self, need: usize) *mut u32 {
+    fn grow_touched(self: &mut Self, need: usize) {
         let cap = self.touched.capacity();
         let mut nc = self.touched_cap * 2;
         if nc < 256 {
@@ -429,13 +383,12 @@ extend Sat {
         if need > cap {
             self.touched.reserve_exact(nc - self.touched.len());
         }
-        self.touched_cap = self.touched.capacity();
-        self.p_touched = self.touched.as_mut_ptr();
-        return self.p_touched;
+        vec_grow_zero_u32(&mut self.touched, nc);
+        self.touched_cap = self.touched.len();
     }
 
     @cold
-    fn grow_learnt(self: &mut Self, need: usize) *mut u32 {
+    fn grow_learnt(self: &mut Self, need: usize) {
         let cap = self.learnt.capacity();
         let mut nc = self.learnt_cap * 2;
         if nc < 256 {
@@ -447,13 +400,12 @@ extend Sat {
         if need > cap {
             self.learnt.reserve_exact(nc - self.learnt.len());
         }
-        self.learnt_cap = self.learnt.capacity();
-        self.p_learnt = self.learnt.as_mut_ptr();
-        return self.p_learnt;
+        vec_grow_zero_u32(&mut self.learnt, nc);
+        self.learnt_cap = self.learnt.len();
     }
 
     @cold
-    fn grow_hints(self: &mut Self, need: usize) *mut u64 {
+    fn grow_hints(self: &mut Self, need: usize) {
         let cap = self.hints.capacity();
         let mut nc = self.hints_cap * 2;
         if nc < 256 {
@@ -465,13 +417,12 @@ extend Sat {
         if need > cap {
             self.hints.reserve_exact(nc - self.hints.len());
         }
-        self.hints_cap = self.hints.capacity();
-        self.p_hints = self.hints.as_mut_ptr();
-        return self.p_hints;
+        self.hints.resize_default(nc);
+        self.hints_cap = self.hints.len();
     }
 
     @cold
-    fn grow_mstack(self: &mut Self, need: usize) *mut u32 {
+    fn grow_mstack(self: &mut Self, need: usize) {
         let cap = self.mstack.capacity();
         let mut nc = self.mstack_cap * 2;
         if nc < 256 {
@@ -483,9 +434,8 @@ extend Sat {
         if need > cap {
             self.mstack.reserve_exact(nc - self.mstack.len());
         }
-        self.mstack_cap = self.mstack.capacity();
-        self.p_mstack = self.mstack.as_mut_ptr();
-        return self.p_mstack;
+        vec_grow_zero_u32(&mut self.mstack, nc);
+        self.mstack_cap = self.mstack.len();
     }
 
     // Allocate decision/heap buffers once on entry to the search loop (skipped by root-only calls).
@@ -493,21 +443,15 @@ extend Sat {
     fn ensure_search_bufs(self: &mut Self, nv: usize) {
         let need = (nv + 1).max(64);
         if self.lims_cap == 0 {
-            let _ = self.grow_lims(256);
+            self.grow_lims(256);
         }
         if self.heap_cap < need {
-            if self.hact.capacity() < need {
-                self.hact.reserve_exact(need - self.hact.len());
-            }
-            self.heap_cap = self.hact.capacity();
-            self.p_hact = self.hact.as_mut_ptr();
+            self.hact.resize_default(need);
+            self.heap_cap = self.hact.len();
         }
         if self.bumped_cap < need {
-            if self.bumped.capacity() < need {
-                self.bumped.reserve_exact(need - self.bumped.len());
-            }
-            self.bumped_cap = self.bumped.capacity();
-            self.p_bumped = self.bumped.as_mut_ptr();
+            vec_grow_zero_u32(&mut self.bumped, need);
+            self.bumped_cap = self.bumped.len();
         }
     }
 
@@ -517,33 +461,27 @@ extend Sat {
     fn ensure_analyze_bufs(self: &mut Self, nv: usize) {
         let need = (nv + 1).max(64);
         if self.touched_cap == 0 {
-            let _ = self.grow_touched(256);
+            self.grow_touched(256);
         }
         if self.learnt_cap == 0 {
-            let _ = self.grow_learnt(256);
+            self.grow_learnt(256);
         }
         if self.hints_cap == 0 {
-            let _ = self.grow_hints(256);
+            self.grow_hints(256);
         }
         if self.units_cap == 0 {
-            let _ = self.grow_units(256);
+            self.grow_units(256);
         }
         if self.mstack_cap == 0 {
-            let _ = self.grow_mstack(256);
+            self.grow_mstack(256);
         }
         if self.bumped_cap < need {
-            if self.bumped.capacity() < need {
-                self.bumped.reserve_exact(need - self.bumped.len());
-            }
-            self.bumped_cap = self.bumped.capacity();
-            self.p_bumped = self.bumped.as_mut_ptr();
+            vec_grow_zero_u32(&mut self.bumped, need);
+            self.bumped_cap = self.bumped.len();
         }
         if self.heap_cap < need {
-            if self.hact.capacity() < need {
-                self.hact.reserve_exact(need - self.hact.len());
-            }
-            self.heap_cap = self.hact.capacity();
-            self.p_hact = self.hact.as_mut_ptr();
+            self.hact.resize_default(need);
+            self.heap_cap = self.hact.len();
         }
         let need_ts = (nv + 63 >> 6) + 2;
         if self.trail_seen_cap < need_ts {
@@ -553,19 +491,25 @@ extend Sat {
             }
             self.trail_seen.resize_default(need_ts);
             self.trail_seen_cap = self.trail_seen.len();
-            self.p_trail_seen = self.trail_seen.as_mut_ptr();
         }
     }
 
     @cold
     fn grow_pool(self: &mut Self, need: usize) {
         let cap = self.pool.capacity();
-        if need > cap {
-            let alloc = (cap * 2).max(1024).max(need);
+        let mut nc = self.pool_cap * 2;
+        if nc < 1024 {
+            nc = 1024;
+        }
+        if nc < need {
+            nc = need;
+        }
+        if nc > cap {
+            let alloc = (cap * 2).max(1024).max(nc);
             self.pool.reserve_exact(alloc - self.pool.len());
         }
-        self.pool_cap = self.pool.capacity();
-        self.p_pool = self.pool.as_mut_ptr();
+        vec_grow_zero_u32(&mut self.pool, nc);
+        self.pool_cap = self.pool.len();
     }
 
     @cold
@@ -594,36 +538,33 @@ extend Sat {
         } else if nc > cap {
             nc = cap;
         }
-        if self.lr_spill == null {
-            vec_grow_zero_u32(&mut self.proof, nc);
-            self.proof_cap = nc;
-        } else {
-            self.proof_cap = self.proof.capacity();
-        }
-        self.p_proof = self.proof.as_mut_ptr();
+        vec_grow_zero_u32(&mut self.proof, nc);
+        self.proof_cap = self.proof.len();
     }
 
     @cold
     @noinline
     fn grow_clauses(self: &mut Self, need_c: usize) {
         let cap = self.cref_of.capacity();
-        if need_c > cap {
-            let alloc = (cap * 2).max(512).max(need_c);
-            self.cref_of.reserve_exact(alloc - self.cref_of.len());
-            let need_w = 2 * alloc;
-            if need_w > self.wlink.capacity() {
-                self.wlink.reserve_exact(need_w - self.wlink.len());
-            }
-        } else {
-            let need_w = 2 * need_c;
-            if need_w > self.wlink.capacity() {
-                let alloc_w = (self.wlink.capacity() * 2).max(1024).max(need_w);
-                self.wlink.reserve_exact(alloc_w - self.wlink.len());
-            }
+        let mut nc = self.cl_cap * 2;
+        if nc < 512 {
+            nc = 512;
         }
-        self.cl_cap = self.cref_of.capacity().min(self.wlink.capacity() >> 1);
-        self.p_wlink = self.wlink.as_mut_ptr();
-        self.p_cref_of = self.cref_of.as_mut_ptr();
+        if nc < need_c {
+            nc = need_c;
+        }
+        if nc > cap {
+            let alloc = (cap * 2).max(512).max(nc);
+            self.cref_of.reserve_exact(alloc - self.cref_of.len());
+        }
+        let need_w = 2 * nc;
+        if need_w > self.wlink.capacity() {
+            let alloc_w = (self.wlink.capacity() * 2).max(1024).max(need_w);
+            self.wlink.reserve_exact(alloc_w - self.wlink.len());
+        }
+        self.wlink.resize_default(need_w);
+        vec_grow_zero_u32(&mut self.cref_of, nc);
+        self.cl_cap = nc;
     }
 
     @always_inline
@@ -642,29 +583,28 @@ extend Sat {
     @always_inline
     const fn add_watch(self: &mut Self, node: u32, l: u32, blk: u32) {
         let li = l as usize;
-        let wh = self.p_whead;
-        unsafe self.p_wlink[node as usize] = WLink { next: unsafe wh[li], blk: blk };
-        unsafe wh[li] = node;
+        self.wlink[node as usize] = WLink { next: self.whead[li], blk: blk };
+        self.whead[li] = node;
     }
 
     // Whether variable `v` is true in the model `solve` found.
     pub(package) const fn holds(self: &Self, v: u32) bool {
-        return unsafe self.p_val[(v << 1) as usize] == V_TRUE;
+        return self.val[(v << 1) as usize] == V_TRUE;
     }
 
     // The decision level at which `solve` assigned variable `v`.
     pub(package) const fn level_of(self: &Self, v: u32) u32 {
-        return unsafe self.p_vdata[v as usize].level;
+        return self.vdata[v as usize].level;
     }
 
     // Whether variable `v` was forced at decision level 0.
     pub(package) const fn root_fixed(self: &Self, v: u32) bool {
-        return unsafe self.p_val[(v << 1) as usize] != V_UNSET && unsafe self.p_vdata[v as usize].level == 0;
+        return self.val[(v << 1) as usize] != V_UNSET && self.vdata[v as usize].level == 0;
     }
 
     // Current VSIDS activity of variable `v`.
     pub(package) const fn activity(self: &Self, v: u32) u64 {
-        return unsafe self.p_dec[v as usize].act;
+        return self.dec[v as usize].act;
     }
 
     // Decide `cnf` within `budget` steps: SAT_MODEL (a model, `holds`), SAT_REFUTED (`proof` derives the
@@ -672,7 +612,7 @@ extend Sat {
     @cold
     fn spill_proof(self: &mut Self) {
         let lr = unsafe &mut *self.lr_spill;
-        let _ = lr.replay_buf(self.p_proof, self.proof_len);
+        let _ = lr.replay_buf(self.proof[0..self.proof_len]);
         self.proof_len = 0;
         self.lr = self.lr_spill;
     }
@@ -722,7 +662,7 @@ extend Sat {
         self.lr_spill = lr;
         let res = self.solve_core(cnf, budget, do_probe, prior);
         if res == SAT_REFUTED && self.lr == null {
-            let _ = lr.check_buf(self.p_proof, self.proof_len);
+            let _ = lr.check_buf(self.proof[0..self.proof_len]);
         }
         self.lr = null;
         self.lr_spill = null;
@@ -747,10 +687,10 @@ extend Sat {
         self.steps = 0;
         let mut s: u32 = 0;
         self.next_id = nc as u32 + 1;
-        let ep = cnf.p_ends;
-        let clits = cnf.p_lits;
+        let ep = cnf.ends_slice();
+        let clits = cnf.lits_slice();
         for j in 0..nc {
-            let e = unsafe ep[j];
+            let e = ep[j];
             if !self.load(clits, s, e, j as u32 + 1, want_bins) {
                 return SAT_REFUTED;
             }
@@ -780,28 +720,27 @@ extend Sat {
         }
         if prior.len() != 0 {
             let np = prior.len();
-            let prp = prior.as_ptr();
-            let dp = self.p_dec;
+            let prp = prior.as_slice();
             for j in 0..np {
-                let v = unsafe prp[j];
+                let v = prp[j];
                 if v == 0 || v >= cnf.nv {
                     continue;
                 }
                 let vi = v as usize;
                 let w = (np - j) as u64 << 2;
-                let cur_a = unsafe dp[vi].act;
+                let cur_a = self.dec[vi].act;
                 if cur_a == 0 {
-                    unsafe self.p_bumped[self.bumped_len] = v;
+                    self.bumped[self.bumped_len] = v;
                     self.bumped_len += 1;
                 }
                 let na = if w > cur_a {
-                    unsafe dp[vi].act = w;
+                    self.dec[vi].act = w;
                     w
                 } else {
                     cur_a
                 };
-                if unsafe self.p_val[(v << 1) as usize] == V_UNSET {
-                    let hp = unsafe dp[vi].hpos;
+                if self.val[(v << 1) as usize] == V_UNSET {
+                    let hp = self.dec[vi].hpos;
                     let kv = na << HVAR_SHIFT | HVAR_MASK ^ v as u64;
                     if hp == NONE {
                         self.heap_push_key(kv);
@@ -856,13 +795,12 @@ extend Sat {
                 return SAT_MODEL;
             }
             if unlikely(self.lims_len == self.lims_cap) {
-                let _ = self.grow_lims(self.lims_len + 1);
+                self.grow_lims(self.lims_len + 1);
             }
-            unsafe self.p_lims[self.lims_len] = self.trail_len as u32;
+            self.lims[self.lims_len] = self.trail_len as u32;
             self.lims_len += 1;
-            let dp = self.p_dec;
             let vi = v as usize;
-            let sign: u32 = pick(unsafe dp[vi].phase_epoch == self.phase_epoch, unsafe dp[vi].phase, 1u32);
+            let sign: u32 = pick(self.dec[vi].phase_epoch == self.phase_epoch, self.dec[vi].phase, 1u32);
             self.assign_no_reason(v << 1 | sign);
         }
         return SAT_ABORT;
@@ -881,31 +819,28 @@ extend Sat {
         let nl = 2 * nv as usize;
         vec_simd_fill_u32(&mut self.whead, nl, NONE);
         self.nl = nl;
-        self.p_whead = self.whead.as_mut_ptr();
         if self.cl_cap == 0 {
-            self.p_wlink = self.wlink.as_mut_ptr();
-            self.p_cref_of = self.cref_of.as_mut_ptr();
-            self.cl_cap = self.cref_of.capacity().min(self.wlink.capacity() >> 1);
+            self.cl_cap = self.cref_of.len().min(self.wlink.len() >> 1);
         }
         vec_simd_fill_u8(&mut self.val, nl, V_UNSET);
         let n = nv as usize;
         if self.vdata.len() < n {
             self.vdata.resize_default(n);
         }
-        if self.trail.capacity() < n {
-            self.trail.reserve_exact(n - self.trail.len());
+        if self.trail.len() < n {
+            vec_grow_zero_u32(&mut self.trail, n);
         }
-        let hpp = self.hact.as_ptr();
-        let dp = self.dec.as_mut_ptr();
+        let hpp = self.hact.as_slice();
+        let dp = self.dec.as_mut_slice();
         let hlen = self.heap_len;
         for hj in 0..hlen {
-            unsafe dp[(unsafe hpp[hj] ^ HVAR_MASK) as usize & HVAR_MASK as usize].hpos = NONE;
+            dp[(hpp[hj] ^ HVAR_MASK) as usize & HVAR_MASK as usize].hpos = NONE;
         }
         self.heap_len = 0;
-        let bmp = self.bumped.as_ptr();
+        let bmp = self.bumped.as_slice();
         let blen = self.bumped_len;
         for bj in 0..blen {
-            unsafe dp[(unsafe bmp[bj]) as usize].act = 0;
+            dp[bmp[bj] as usize].act = 0;
         }
         self.bumped_len = 0;
         if self.dec.len() < n {
@@ -915,24 +850,15 @@ extend Sat {
             self.phase_epoch = self.phase_epoch.wrapping_add(1);
             if unlikely(self.phase_epoch == 0) {
                 let dn = self.dec.len();
-                let dp2 = self.dec.as_mut_ptr();
+                let dp2 = self.dec.as_mut_slice();
                 for j in 0..dn {
-                    unsafe dp2[j].phase_epoch = 0;
+                    dp2[j].phase_epoch = 0;
                 }
                 self.phase_epoch = 1;
             }
             self.phase_dirty = false;
         }
-        self.p_val = self.val.as_mut_ptr();
-        self.p_vdata = self.vdata.as_mut_ptr();
-        self.p_dec = self.dec.as_mut_ptr();
-        self.p_trail = self.trail.as_mut_ptr();
-        self.p_proof = self.proof.as_mut_ptr();
-        self.proof_cap = if self.lr_spill == null {
-            self.proof.len()
-        } else {
-            self.proof.capacity()
-        };
+        self.proof_cap = self.proof.len();
         self.proof_len = 0;
         self.proof_words = 0;
         self.cursor = 0;
@@ -974,13 +900,9 @@ extend Sat {
         return self.inc_assump_lv;
     }
 
-    // Pointer and word length of the current proof buffer (used by `Kernel::covered_inc`).
-    pub(package) const fn proof_ptr(self: &Self) *const u32 {
-        return self.p_proof;
-    }
-
-    pub(package) const fn proof_len(self: &Self) usize {
-        return self.proof_len;
+    // Slice of the current proof buffer (used by `Kernel::covered_inc`).
+    pub(package) const fn proof_slice(self: &Self) []u32 {
+        return self.proof[0..self.proof_len];
     }
 
     pub(package) const fn inc_proof_over(self: &Self) bool {
@@ -993,11 +915,11 @@ extend Sat {
         if unlikely(need > self.proof_cap) {
             self.grow_proof(need);
         }
-        let pf = self.p_proof;
+        let pf = self.proof.as_mut_slice();
         let pw = self.proof_len;
-        unsafe pf[pw] = cid;
-        unsafe pf[pw + 1] = LRAT_ORIG_TAG;
-        unsafe pf[pw + 2] = cnf_idx;
+        pf[pw] = cid;
+        pf[pw + 1] = LRAT_ORIG_TAG;
+        pf[pw + 2] = cnf_idx;
         self.proof_len = pw + 3;
         self.proof_words = self.proof_len;
     }
@@ -1015,16 +937,13 @@ extend Sat {
                 self.whead.push(NONE);
             }
         }
-        let wp = self.whead.as_mut_ptr();
+        let wp = self.whead.as_mut_slice();
         for i in old_nl..new_nl {
-            unsafe wp[i] = NONE;
+            wp[i] = NONE;
         }
-        self.p_whead = wp;
         self.nl = new_nl;
         if self.cl_cap == 0 {
-            self.p_wlink = self.wlink.as_mut_ptr();
-            self.p_cref_of = self.cref_of.as_mut_ptr();
-            self.cl_cap = self.cref_of.capacity().min(self.wlink.capacity() >> 1);
+            self.cl_cap = self.cref_of.len().min(self.wlink.len() >> 1);
         }
         if self.val.len() < new_nl {
             self.val.reserve(new_nl - self.val.len());
@@ -1032,39 +951,34 @@ extend Sat {
                 self.val.push(V_UNSET);
             }
         }
-        let vp = self.val.as_mut_ptr();
+        let vp = self.val.as_mut_slice();
         for i in old_nl..new_nl {
-            unsafe vp[i] = V_UNSET;
+            vp[i] = V_UNSET;
         }
-        self.p_val = vp;
         if self.vdata.len() < new_n {
             self.vdata.resize_default(new_n);
         }
-        let vdp = self.vdata.as_mut_ptr();
+        let vdp = self.vdata.as_mut_slice();
         for i in old_nv..new_n {
-            unsafe vdp[i] = VarData::default();
+            vdp[i] = VarData::default();
         }
-        self.p_vdata = vdp;
         if self.dec.len() < new_n {
             self.dec.resize_default(new_n);
         }
-        let dp = self.dec.as_mut_ptr();
+        let dp = self.dec.as_mut_slice();
         for i in old_nv..new_n {
-            unsafe dp[i] = DecVar::default();
+            dp[i] = DecVar::default();
         }
-        self.p_dec = dp;
-        if self.trail.capacity() < new_n {
-            self.trail.reserve_exact(new_n - self.trail.len());
-            self.p_trail = self.trail.as_mut_ptr();
+        if self.trail.len() < new_n {
+            vec_grow_zero_u32(&mut self.trail, new_n);
         }
         if self.lmark.len() < new_nl {
             vec_grow_zero_u16(&mut self.lmark, new_nl);
         }
-        let lmp = self.lmark.as_mut_ptr();
+        let lmp = self.lmark.as_mut_slice();
         for i in old_nl..new_nl {
-            unsafe lmp[i] = 0;
+            lmp[i] = 0;
         }
-        self.p_lmark = lmp;
         self.nl = new_nl;
         self.inc_nv = new_nv;
         if self.cursor as usize > old_nv {
@@ -1077,14 +991,14 @@ extend Sat {
 
     // Load one delta clause `[s, e)` with proof id `id` at level 0 in incremental mode, preserving
     // the 2-watched-literal invariant when some literals are already assigned at level 0.
-    fn inc_load_clause(self: &mut Self, clits: *const u32, s: u32, e: u32, id: u32) bool {
+    fn inc_load_clause(self: &mut Self, clits: []u32, s: u32, e: u32, id: u32) bool {
         let raw = e - s;
         if raw == 0 {
             self.step0(id);
             return false;
         }
         if raw == 1 {
-            return self.load_unit(unsafe clits[s as usize], id);
+            return self.load_unit(clits[s as usize], id);
         }
         let vp = self.p_val;
         if raw == 2 {
@@ -1179,7 +1093,6 @@ extend Sat {
         }
         if unlikely(self.lmark.len() < self.nl) {
             vec_grow_zero_u16(&mut self.lmark, self.nl);
-            self.p_lmark = self.lmark.as_mut_ptr();
         }
         self.lstamp = self.lstamp.wrapping_add(1);
         if unlikely(self.lstamp == 0) {
@@ -1187,35 +1100,38 @@ extend Sat {
             self.lstamp = 1;
         }
         let st = self.lstamp;
-        let lmp = self.p_lmark;
         let start = self.pool_len;
         let lbase = start + HDR_WORDS;
-        let pp = self.p_pool;
         let mut p = lbase;
         let mut n_unset: usize = 0;
         let mut u0_pos: usize = 0;
         let mut u1_pos: usize = 0;
-        for j in s..e {
-            let l = unsafe clits[j as usize];
-            if unsafe lmp[(l ^ 1) as usize] == st {
-                return true;
-            }
-            if unsafe lmp[l as usize] != st {
-                unsafe lmp[l as usize] = st;
-                let lv = unsafe vp[l as usize];
-                if lv == V_TRUE {
+        {
+            let lmp = self.lmark.as_mut_slice();
+            let pp = self.pool.as_mut_slice();
+            let vp = self.val.as_slice();
+            for j in s..e {
+                let l = clits[j as usize];
+                if lmp[(l ^ 1) as usize] == st {
                     return true;
                 }
-                if lv == V_UNSET {
-                    if n_unset == 0 {
-                        u0_pos = p - lbase;
-                    } else if n_unset == 1 {
-                        u1_pos = p - lbase;
+                if lmp[l as usize] != st {
+                    lmp[l as usize] = st;
+                    let lv = vp[l as usize];
+                    if lv == V_TRUE {
+                        return true;
                     }
-                    n_unset += 1;
+                    if lv == V_UNSET {
+                        if n_unset == 0 {
+                            u0_pos = p - lbase;
+                        } else if n_unset == 1 {
+                            u1_pos = p - lbase;
+                        }
+                        n_unset += 1;
+                    }
+                    pp[p] = l;
+                    p += 1;
                 }
-                unsafe pp[p] = l;
-                p += 1;
             }
         }
         let n = p - lbase;
@@ -1224,63 +1140,70 @@ extend Sat {
             return false;
         }
         if n == 1 {
-            return self.load_unit(unsafe pp[lbase], id);
+            return self.load_unit(self.pool[lbase], id);
         }
-        let vd = self.p_vdata;
         if n_unset == 0 {
             if unlikely(self.units_cap <= n) {
-                let _ = self.grow_units(n + 1);
+                self.grow_units(n + 1);
             }
-            let uout = self.p_units;
-            for j in 0..n {
-                unsafe uout[j] = unsafe vd[(unsafe pp[lbase + j] >> 1) as usize].aux;
+            {
+                let uout = self.units.as_mut_slice();
+                let pp = self.pool.as_slice();
+                let vd = self.vdata.as_slice();
+                for j in 0..n {
+                    uout[j] = vd[(pp[lbase + j] >> 1) as usize].aux;
+                }
+                uout[n] = id;
             }
-            unsafe uout[n] = id;
             self.units_len = n + 1;
             self.empty_step();
             return false;
         }
         if n_unset == 1 {
-            let u0 = unsafe pp[lbase + u0_pos];
+            let u0 = self.pool[lbase + u0_pos];
             let uid = self.next_id;
             self.next_id += 1;
             let need = self.proof_len + 4 + n;
             if unlikely(need > self.proof_cap) {
                 self.grow_proof(need);
             }
-            let pf = self.p_proof;
-            let mut pw = self.proof_len;
-            unsafe pf[pw] = uid;
-            unsafe pf[pw + 1] = 1;
-            unsafe pf[pw + 2] = u0;
-            unsafe pf[pw + 3] = n as u32;
-            pw += 4;
-            for j in 0..n {
-                if j != u0_pos {
-                    unsafe pf[pw] = unsafe vd[(unsafe pp[lbase + j] >> 1) as usize].aux;
-                    pw += 1;
+            {
+                let pf = self.proof.as_mut_slice();
+                let pp = self.pool.as_slice();
+                let vd = self.vdata.as_slice();
+                let mut pw = self.proof_len;
+                pf[pw] = uid;
+                pf[pw + 1] = 1;
+                pf[pw + 2] = u0;
+                pf[pw + 3] = n as u32;
+                pw += 4;
+                for j in 0..n {
+                    if j != u0_pos {
+                        pf[pw] = vd[(pp[lbase + j] >> 1) as usize].aux;
+                        pw += 1;
+                    }
                 }
+                pf[pw] = id;
+                self.proof_len = pw + 1;
+                self.proof_words = self.proof_len;
             }
-            unsafe pf[pw] = id;
-            self.proof_len = pw + 1;
-            self.proof_words = self.proof_len;
             self.assign_no_reason(u0);
-            unsafe vd[(u0 >> 1) as usize].aux = uid;
+            self.vdata[(u0 >> 1) as usize].aux = uid;
             return true;
         }
         // Place two `V_UNSET` literals at watched positions 0 and 1 (`u0_pos < u1_pos` always).
         if u0_pos != 0 {
-            let tmp = unsafe pp[lbase];
-            unsafe pp[lbase] = unsafe pp[lbase + u0_pos];
-            unsafe pp[lbase + u0_pos] = tmp;
+            let tmp = self.pool[lbase];
+            self.pool[lbase] = self.pool[lbase + u0_pos];
+            self.pool[lbase + u0_pos] = tmp;
         }
         if u1_pos != 1 {
-            let tmp = unsafe pp[lbase + 1];
-            unsafe pp[lbase + 1] = unsafe pp[lbase + u1_pos];
-            unsafe pp[lbase + u1_pos] = tmp;
+            let tmp = self.pool[lbase + 1];
+            self.pool[lbase + 1] = self.pool[lbase + u1_pos];
+            self.pool[lbase + u1_pos] = tmp;
         }
         if n == 2 {
-            let _ = self.add_binary(unsafe pp[lbase], unsafe pp[lbase + 1], id);
+            let _ = self.add_binary(self.pool[lbase], self.pool[lbase + 1], id);
             return true;
         }
         self.pool_len = p;
@@ -1308,33 +1231,33 @@ extend Sat {
             self.inc_last_assump = assump;
         } else {
             if self.lims_len > 0 {
-                let keep = (unsafe self.p_lims[0]) as usize;
+                let keep = self.lims[0] as usize;
                 self.unwind_trail(keep, 0, false);
             }
             if self.phase_dirty {
                 self.phase_epoch = self.phase_epoch.wrapping_add(1);
                 if unlikely(self.phase_epoch == 0) {
                     let dn = self.dec.len();
-                    let dp2 = self.dec.as_mut_ptr();
+                    let dp2 = self.dec.as_mut_slice();
                     for j in 0..dn {
-                        unsafe dp2[j].phase_epoch = 0;
+                        dp2[j].phase_epoch = 0;
                     }
                     self.phase_epoch = 1;
                 }
                 self.phase_dirty = false;
             }
             if self.heap_len != 0 || self.bumped_len != 0 {
-                let hpp = self.hact.as_ptr();
-                let dp = self.dec.as_mut_ptr();
+                let hpp = self.hact.as_slice();
+                let dp = self.dec.as_mut_slice();
                 let hlen = self.heap_len;
                 for hj in 0..hlen {
-                    unsafe dp[(unsafe hpp[hj] ^ HVAR_MASK) as usize & HVAR_MASK as usize].hpos = NONE;
+                    dp[(hpp[hj] ^ HVAR_MASK) as usize & HVAR_MASK as usize].hpos = NONE;
                 }
                 self.heap_len = 0;
-                let bmp = self.bumped.as_ptr();
+                let bmp = self.bumped.as_slice();
                 let blen = self.bumped_len;
                 for bj in 0..blen {
-                    unsafe dp[(unsafe bmp[bj]) as usize].act = 0;
+                    dp[bmp[bj] as usize].act = 0;
                 }
                 self.bumped_len = 0;
                 self.inc = 1;
@@ -1350,10 +1273,11 @@ extend Sat {
         }
         let nc = cnf.ends_len;
         if nc > self.inc_nc {
+            let ep = cnf.ends_slice();
             let prev_lits = if self.inc_nc == 0 {
                 0usize
             } else {
-                (unsafe cnf.p_ends[self.inc_nc - 1]) as usize
+                ep[self.inc_nc - 1] as usize
             };
             let delta_lits = cnf.lits_len - prev_lits;
             let delta_cls = nc - self.inc_nc;
@@ -1361,15 +1285,17 @@ extend Sat {
             if unlikely(need_pool > self.pool_cap) {
                 self.grow_pool(need_pool);
             }
-            let ep = cnf.p_ends;
-            let clits = cnf.p_lits;
+            if unlikely(self.nclauses + delta_cls > self.cl_cap) {
+                self.grow_clauses(self.nclauses + delta_cls);
+            }
+            let clits = cnf.lits_slice();
             let mut s: u32 = if self.inc_nc == 0 {
                 0u32
             } else {
-                unsafe ep[self.inc_nc - 1]
+                ep[self.inc_nc - 1]
             };
             for j in self.inc_nc..nc {
-                let e = unsafe ep[j];
+                let e = ep[j];
                 let cid = self.next_id;
                 self.next_id += 1;
                 self.emit_orig(cid, j as u32);
@@ -1398,7 +1324,7 @@ extend Sat {
             self.inc_root_unsat = true;
             return SAT_REFUTED;
         }
-        if assump != NONE && unsafe self.p_val[assump as usize] == V_FALSE {
+        if assump != NONE && self.val[assump as usize] == V_FALSE {
             return SAT_REFUTED;
         }
         let nv = cnf.nv as usize;
@@ -1413,11 +1339,11 @@ extend Sat {
         let mut luby_v: u32 = 1;
         let mut left = RESTART_UNIT;
         self.inc_assump_lv = 0;
-        if assump != NONE && unsafe self.p_val[assump as usize] == V_UNSET {
+        if assump != NONE && self.val[assump as usize] == V_UNSET {
             if unlikely(self.lims_len == self.lims_cap) {
-                let _ = self.grow_lims(self.lims_len + 1);
+                self.grow_lims(self.lims_len + 1);
             }
-            unsafe self.p_lims[self.lims_len] = self.trail_len as u32;
+            self.lims[self.lims_len] = self.trail_len as u32;
             self.lims_len += 1;
             self.assign_no_reason(assump);
             self.inc_assump_lv = 1;
@@ -1437,21 +1363,21 @@ extend Sat {
                 self.conflicts += 1;
                 let _ = self.analyze(c);
                 left = left.saturating_sub(1);
-                if self.lims_len == 0 && assump != NONE && unsafe self.p_val[assump as usize] == V_FALSE {
+                if self.lims_len == 0 && assump != NONE && self.val[assump as usize] == V_FALSE {
                     return SAT_REFUTED;
                 }
                 continue;
             }
             if self.lims_len == 0 && assump != NONE {
-                let av = unsafe self.p_val[assump as usize];
+                let av = self.val[assump as usize];
                 if av == V_FALSE {
                     return SAT_REFUTED;
                 }
                 if av == V_UNSET {
                     if unlikely(self.lims_len == self.lims_cap) {
-                        let _ = self.grow_lims(self.lims_len + 1);
+                        self.grow_lims(self.lims_len + 1);
                     }
-                    unsafe self.p_lims[self.lims_len] = self.trail_len as u32;
+                    self.lims[self.lims_len] = self.trail_len as u32;
                     self.lims_len += 1;
                     self.assign_no_reason(assump);
                     self.inc_assump_lv = 1;
@@ -1481,46 +1407,45 @@ extend Sat {
                 return SAT_MODEL;
             }
             if unlikely(self.lims_len == self.lims_cap) {
-                let _ = self.grow_lims(self.lims_len + 1);
+                self.grow_lims(self.lims_len + 1);
             }
-            unsafe self.p_lims[self.lims_len] = self.trail_len as u32;
+            self.lims[self.lims_len] = self.trail_len as u32;
             self.lims_len += 1;
-            let dp = self.p_dec;
             let vi = v as usize;
-            let sign: u32 = pick(unsafe dp[vi].phase_epoch == self.phase_epoch, unsafe dp[vi].phase, 1u32);
+            let sign: u32 = pick(self.dec[vi].phase_epoch == self.phase_epoch, self.dec[vi].phase, 1u32);
             self.assign_no_reason(v << 1 | sign);
         }
         return SAT_ABORT;
     }
 
     fn load_unit(self: &mut Self, l: u32, id: u32) bool {
-        let lv = unsafe self.p_val[l as usize];
+        let lv = self.val[l as usize];
         if lv == V_TRUE {
             return true;
         }
         if lv == V_FALSE {
             if unlikely(self.units_cap < 2) {
-                let _ = self.grow_units(2);
+                self.grow_units(2);
             }
-            unsafe self.p_units[0] = unsafe self.p_vdata[(l >> 1) as usize].aux;
-            unsafe self.p_units[1] = id;
+            self.units[0] = self.vdata[(l >> 1) as usize].aux;
+            self.units[1] = id;
             self.units_len = 2;
             self.empty_step();
             return false;
         }
         self.assign_no_reason(l);
-        unsafe self.p_vdata[(l >> 1) as usize].aux = id;
+        self.vdata[(l >> 1) as usize].aux = id;
         return true;
     }
 
     // Clause [s, e) of `clits` with proof id `id`: dropped when it holds both a literal and its negation,
     // assigned at level 0 when it is a unit. False when it refutes the clauses loaded before (the
     // proof then ends with the empty clause).
-    fn load(self: &mut Self, clits: *const u32, s: u32, e: u32, id: u32, want_bins: bool) bool {
+    fn load(self: &mut Self, clits: []u32, s: u32, e: u32, id: u32, want_bins: bool) bool {
         let raw = e - s;
         if raw == 2 {
-            let l0 = unsafe clits[s as usize];
-            let l1 = unsafe clits[(s + 1) as usize];
+            let l0 = clits[s as usize];
+            let l1 = clits[(s + 1) as usize];
             if l0 == (l1 ^ 1) {
                 return true;
             }
@@ -1534,30 +1459,28 @@ extend Sat {
             return self.load_unit(l0, id);
         }
         let start = self.pool_len;
-        let pp = self.p_pool;
         if raw == 3 {
-            let l0 = unsafe clits[s as usize];
-            let l1 = unsafe clits[(s + 1) as usize];
-            let l2 = unsafe clits[(s + 2) as usize];
+            let l0 = clits[s as usize];
+            let l1 = clits[(s + 1) as usize];
+            let l2 = clits[(s + 2) as usize];
             if l0 == (l1 ^ 1) || l0 == (l2 ^ 1) || l1 == (l2 ^ 1) {
                 return true;
             }
             if l0 != l1 && l0 != l2 && l1 != l2 {
                 let lbase = start + HDR_WORDS;
-                unsafe pp[lbase] = l0;
-                unsafe pp[lbase + 1] = l1;
-                unsafe pp[lbase + 2] = l2;
+                self.pool[lbase] = l0;
+                self.pool[lbase + 1] = l1;
+                self.pool[lbase + 2] = l2;
                 self.pool_len = lbase + 3;
                 let _ = self.add_long_clause(start as u32, 3, id, 0);
                 return true;
             }
         }
         if raw == 1 {
-            return self.load_unit(unsafe clits[s as usize], id);
+            return self.load_unit(clits[s as usize], id);
         }
         if unlikely(self.lmark.len() < self.nl) {
             vec_grow_zero_u16(&mut self.lmark, self.nl);
-            self.p_lmark = self.lmark.as_mut_ptr();
         }
         self.lstamp = self.lstamp.wrapping_add(1);
         if unlikely(self.lstamp == 0) {
@@ -1565,18 +1488,21 @@ extend Sat {
             self.lstamp = 1;
         }
         let st = self.lstamp;
-        let lmp = self.p_lmark;
         let lbase = start + HDR_WORDS;
         let mut p = lbase;
-        for j in s..e {
-            let l = unsafe clits[j as usize];
-            if unsafe lmp[(l ^ 1) as usize] == st {
-                return true;
-            }
-            if unsafe lmp[l as usize] != st {
-                unsafe lmp[l as usize] = st;
-                unsafe pp[p] = l;
-                p += 1;
+        {
+            let lmp = self.lmark.as_mut_slice();
+            let pp = self.pool.as_mut_slice();
+            for j in s..e {
+                let l = clits[j as usize];
+                if lmp[(l ^ 1) as usize] == st {
+                    return true;
+                }
+                if lmp[l as usize] != st {
+                    lmp[l as usize] = st;
+                    pp[p] = l;
+                    p += 1;
+                }
             }
         }
         let n = (p - lbase) as u32;
@@ -1585,11 +1511,11 @@ extend Sat {
             return false;
         }
         if n == 1 {
-            return self.load_unit(unsafe pp[lbase], id);
+            return self.load_unit(self.pool[lbase], id);
         }
         if n == 2 {
-            let l0 = unsafe pp[lbase];
-            let l1 = unsafe pp[lbase + 1];
+            let l0 = self.pool[lbase];
+            let l1 = self.pool[lbase + 1];
             let _ = self.add_binary(l0, l1, id);
             if want_bins {
                 self.orig_bins.push(l0 as u64 << 32 | l1 as u64);
@@ -1604,9 +1530,9 @@ extend Sat {
     // The proof step that derives the empty clause from the hint `id`, itself empty.
     fn step0(self: &mut Self, id: u32) {
         if unlikely(self.units_cap < 1) {
-            let _ = self.grow_units(1);
+            self.grow_units(1);
         }
-        unsafe self.p_units[0] = id;
+        self.units[0] = id;
         self.units_len = 1;
         self.empty_step();
     }
@@ -1614,7 +1540,6 @@ extend Sat {
     // The empty clause, from the hints in `units`.
     fn empty_step(self: &mut Self) {
         let nu = self.units_len;
-        let up = self.p_units;
         let need = self.proof_len + 3 + nu;
         if self.lr == null && self.lr_spill != null && unlikely(need > PROOF_SPILL) {
             self.spill_proof();
@@ -1623,11 +1548,13 @@ extend Sat {
             let id = self.next_id;
             self.next_id += 1;
             let lr = unsafe &mut *self.lr;
-            if lr.step_begin(id, null, 0) {
+            let empty: [u32; 0] = [];
+            if lr.step_begin(id, empty) {
+                let up = self.units.as_slice();
                 for j in 0..nu {
-                    lr.step_hint(unsafe up[j], id);
+                    lr.step_hint(up[j], id);
                 }
-                let _ = lr.step_end(null, 0);
+                let _ = lr.step_end(empty);
             }
             self.proof_words += 3 + nu;
             return;
@@ -1635,15 +1562,16 @@ extend Sat {
         if unlikely(need > self.proof_cap) {
             self.grow_proof(need);
         }
-        let pf = self.p_proof;
         let mut p = self.proof_len;
-        unsafe pf[p] = self.next_id;
+        let pf = self.proof.as_mut_slice();
+        let up = self.units.as_slice();
+        pf[p] = self.next_id;
         self.next_id += 1;
-        unsafe pf[p + 1] = 0;
-        unsafe pf[p + 2] = nu as u32;
+        pf[p + 1] = 0;
+        pf[p + 2] = nu as u32;
         p += 3;
         for j in 0..nu {
-            unsafe pf[p + j] = unsafe up[j];
+            pf[p + j] = up[j];
         }
         self.proof_len = p + nu;
         self.proof_words = self.proof_len;
@@ -1656,7 +1584,7 @@ extend Sat {
     @always_inline
     fn add_binary(self: &mut Self, l0: u32, l1: u32, id: u32) u32 {
         let c = self.alloc_clause();
-        unsafe self.p_cref_of[c] = id;
+        self.cref_of[c] = id;
         let base = (c << 1) as u32;
         self.add_watch(base, l0, BIN_WATCH_BIT | l1);
         self.add_watch(base | 1, l1, BIN_WATCH_BIT | l0);
@@ -1666,14 +1594,13 @@ extend Sat {
     @always_inline
     fn add_long_clause(self: &mut Self, start: u32, n: u32, id: u32, clause_lbd: u16) u32 {
         let c = self.alloc_clause();
-        unsafe self.p_cref_of[c] = start;
-        let pp = self.p_pool;
+        self.cref_of[c] = start;
         let base = start as usize;
-        unsafe pp[base + HDR_CID] = id;
-        unsafe pp[base + HDR_META] = clause_lbd; // CF_LIVE == 0 in upper 16 bits
-        unsafe pp[base + HDR_LEN] = n;
-        let l0 = unsafe pp[base + HDR_WORDS];
-        let l1 = unsafe pp[base + HDR_WORDS + 1];
+        self.pool[base + HDR_CID] = id;
+        self.pool[base + HDR_META] = clause_lbd; // CF_LIVE == 0 in upper 16 bits
+        self.pool[base + HDR_LEN] = n;
+        let l0 = self.pool[base + HDR_WORDS];
+        let l1 = self.pool[base + HDR_WORDS + 1];
         let wn = (c << 1) as u32;
         self.add_watch(wn, l0, l1);
         self.add_watch(wn | 1, l1, l0);
@@ -1683,16 +1610,14 @@ extend Sat {
     @always_inline
     fn assign(self: &mut Self, l: u32, r: u32) {
         let v = (l >> 1) as usize;
-        let vp = self.p_val;
-        unsafe vp[l as usize] = V_TRUE;
-        unsafe vp[(l ^ 1) as usize] = V_FALSE;
+        self.val[l as usize] = V_TRUE;
+        self.val[(l ^ 1) as usize] = V_FALSE;
         let lv = self.lims_len as u32;
         let tn = self.trail_len;
-        let vd = self.p_vdata;
-        unsafe vd[v].level = lv;
-        unsafe vd[v].reason = r;
-        unsafe vd[v].tpos_seen = tn as u32;
-        unsafe self.p_trail[tn] = l;
+        self.vdata[v].level = lv;
+        self.vdata[v].reason = r;
+        self.vdata[v].tpos_seen = tn as u32;
+        self.trail[tn] = l;
         self.trail_len = tn.wrapping_add(1);
         if unlikely(lv == 0 && r != NONE) {
             self.unit_step(l, r);
@@ -1702,33 +1627,29 @@ extend Sat {
     @always_inline
     const fn assign_no_reason(self: &mut Self, l: u32) {
         let v = (l >> 1) as usize;
-        let vp = self.p_val;
-        unsafe vp[l as usize] = V_TRUE;
-        unsafe vp[(l ^ 1) as usize] = V_FALSE;
+        self.val[l as usize] = V_TRUE;
+        self.val[(l ^ 1) as usize] = V_FALSE;
         let lv = self.lims_len as u32;
         let tn = self.trail_len;
-        let vd = self.p_vdata;
-        unsafe vd[v].level = lv;
-        unsafe vd[v].reason = NONE;
-        unsafe vd[v].tpos_seen = tn as u32;
-        unsafe self.p_trail[tn] = l;
+        self.vdata[v].level = lv;
+        self.vdata[v].reason = NONE;
+        self.vdata[v].tpos_seen = tn as u32;
+        self.trail[tn] = l;
         self.trail_len = tn.wrapping_add(1);
     }
 
     @always_inline
     fn assign_bin(self: &mut Self, l: u32, other: u32, cid: u32) {
         let v = (l >> 1) as usize;
-        let vp = self.p_val;
-        unsafe vp[l as usize] = V_TRUE;
-        unsafe vp[(l ^ 1) as usize] = V_FALSE;
+        self.val[l as usize] = V_TRUE;
+        self.val[(l ^ 1) as usize] = V_FALSE;
         let lv = self.lims_len as u32;
         let tn = self.trail_len;
-        let vd = self.p_vdata;
-        unsafe vd[v].level = lv;
-        unsafe vd[v].reason = BIN_REASON_BIT | other;
-        unsafe vd[v].tpos_seen = tn as u32;
-        unsafe vd[v].aux = cid;
-        unsafe self.p_trail[tn] = l;
+        self.vdata[v].level = lv;
+        self.vdata[v].reason = BIN_REASON_BIT | other;
+        self.vdata[v].tpos_seen = tn as u32;
+        self.vdata[v].aux = cid;
+        self.trail[tn] = l;
         self.trail_len = tn.wrapping_add(1);
         if unlikely(lv == 0) {
             self.unit_step_bin(l, other, cid);
@@ -1742,53 +1663,55 @@ extend Sat {
     fn unit_step(self: &mut Self, l: u32, r: u32) {
         let id = self.next_id;
         self.next_id += 1;
-        let pp = self.p_pool;
         let s = r as usize + HDR_WORDS;
-        let n = (unsafe pp[r as usize + HDR_LEN]) as usize;
-        let vd = self.p_vdata;
+        let n = self.pool[r as usize + HDR_LEN] as usize;
         let need = self.proof_len + 4 + n;
         if self.lr == null && self.lr_spill != null && unlikely(need > PROOF_SPILL) {
             self.spill_proof();
         }
         if self.lr != null {
             let lr = unsafe &mut *self.lr;
-            let lit = l;
-            if lr.step_begin(id, &lit, 1) {
+            let lit = [l];
+            if lr.step_begin(id, lit) {
+                let pp = self.pool.as_slice();
+                let vd = self.vdata.as_slice();
                 for j in s..s + n {
-                    let m = unsafe pp[j];
+                    let m = pp[j];
                     if m != l {
-                        lr.step_hint(unsafe vd[(m >> 1) as usize].aux, id);
+                        lr.step_hint(vd[(m >> 1) as usize].aux, id);
                     }
                 }
-                lr.step_hint(unsafe pp[r as usize + HDR_CID], id);
-                let _ = lr.step_end(&lit, 1);
+                lr.step_hint(pp[r as usize + HDR_CID], id);
+                let _ = lr.step_end(lit);
             }
             self.proof_words += 4 + n;
         } else {
             if unlikely(need > self.proof_cap) {
                 self.grow_proof(need);
             }
-            let pf = self.p_proof;
+            let pf = self.proof.as_mut_slice();
+            let pp = self.pool.as_slice();
+            let vd = self.vdata.as_slice();
             let mut p = self.proof_len;
-            unsafe pf[p] = id;
-            unsafe pf[p + 1] = 1;
-            unsafe pf[p + 2] = l;
-            unsafe pf[p + 3] = n as u32;
+            pf[p] = id;
+            pf[p + 1] = 1;
+            pf[p + 2] = l;
+            pf[p + 3] = n as u32;
             p += 4;
             for j in s..s + n {
-                let m = unsafe pp[j];
+                let m = pp[j];
                 if m != l {
-                    unsafe pf[p] = unsafe vd[(m >> 1) as usize].aux;
+                    pf[p] = vd[(m >> 1) as usize].aux;
                     p += 1;
                 }
             }
-            unsafe pf[p] = unsafe pp[r as usize + HDR_CID];
+            pf[p] = pp[r as usize + HDR_CID];
             self.proof_len = p + 1;
             self.proof_words = self.proof_len;
         }
         let vi = (l >> 1) as usize;
-        unsafe vd[vi].aux = id;
-        unsafe vd[vi].reason = NONE;
+        self.vdata[vi].aux = id;
+        self.vdata[vi].reason = NONE;
     }
 
     // The unit clause of `l`, propagated at level 0 by binary clause `(l, other)` of proof id `cid`.
@@ -1797,61 +1720,60 @@ extend Sat {
     fn unit_step_bin(self: &mut Self, l: u32, other: u32, cid: u32) {
         let id = self.next_id;
         self.next_id += 1;
-        let vd = self.p_vdata;
         let need = self.proof_len + 6;
         if self.lr == null && self.lr_spill != null && unlikely(need > PROOF_SPILL) {
             self.spill_proof();
         }
         if self.lr != null {
             let lr = unsafe &mut *self.lr;
-            let lit = l;
-            if lr.step_begin(id, &lit, 1) {
-                lr.step_hint(unsafe vd[(other >> 1) as usize].aux, id);
+            let lit = [l];
+            if lr.step_begin(id, lit) {
+                lr.step_hint(self.vdata[(other >> 1) as usize].aux, id);
                 lr.step_hint(cid, id);
-                let _ = lr.step_end(&lit, 1);
+                let _ = lr.step_end(lit);
             }
             self.proof_words += 6;
         } else {
             if unlikely(need > self.proof_cap) {
                 self.grow_proof(need);
             }
-            let pf = self.p_proof;
+            let pf = self.proof.as_mut_slice();
             let p = self.proof_len;
-            unsafe pf[p] = id;
-            unsafe pf[p + 1] = 1;
-            unsafe pf[p + 2] = l;
-            unsafe pf[p + 3] = 2;
-            unsafe pf[p + 4] = unsafe vd[(other >> 1) as usize].aux;
-            unsafe pf[p + 5] = cid;
+            pf[p] = id;
+            pf[p + 1] = 1;
+            pf[p + 2] = l;
+            pf[p + 3] = 2;
+            pf[p + 4] = self.vdata[(other >> 1) as usize].aux;
+            pf[p + 5] = cid;
             self.proof_len = p + 6;
             self.proof_words = self.proof_len;
         }
         let vi = (l >> 1) as usize;
-        unsafe vd[vi].aux = id;
-        unsafe vd[vi].reason = NONE;
+        self.vdata[vi].aux = id;
+        self.vdata[vi].reason = NONE;
     }
 
-    // Scan `pp[start..end]` for a non-false literal (kept out-of-line so `propagate` keeps hot pointers in registers).
+    // Scan `pool[start..end]` for a non-false literal (kept out-of-line so `propagate` keeps hot state in registers).
     @noinline
-    const fn scan_clause_rest(vp: *const u8, pp: *const u32, start: usize, end: usize) usize {
+    const fn scan_clause_rest(vp: []u8, pp: []u32, start: usize, end: usize) usize {
         let mut j = start;
         while j + 4 <= end {
-            if unsafe vp[(unsafe pp[j]) as usize] != V_FALSE {
+            if vp[pp[j] as usize] != V_FALSE {
                 return j;
             }
-            if unsafe vp[(unsafe pp[j + 1]) as usize] != V_FALSE {
+            if vp[pp[j + 1] as usize] != V_FALSE {
                 return j + 1;
             }
-            if unsafe vp[(unsafe pp[j + 2]) as usize] != V_FALSE {
+            if vp[pp[j + 2] as usize] != V_FALSE {
                 return j + 2;
             }
-            if unsafe vp[(unsafe pp[j + 3]) as usize] != V_FALSE {
+            if vp[pp[j + 3] as usize] != V_FALSE {
                 return j + 3;
             }
             j += 4;
         }
         while j < end {
-            if unsafe vp[(unsafe pp[j]) as usize] != V_FALSE {
+            if vp[pp[j] as usize] != V_FALSE {
                 return j;
             }
             j += 1;
@@ -1866,31 +1788,32 @@ extend Sat {
         let mut steps = self.steps;
         let mut qh = self.qhead;
         let mut tlen = self.trail_len;
-        let vp = self.p_val;
-        let vd = self.p_vdata;
-        let wh = self.p_whead;
-        let wl = self.p_wlink;
-        let cref_p = self.p_cref_of;
-        let pp = self.p_pool;
-        let tp = self.p_trail;
-        while qh < tlen {
-            let f = unsafe tp[qh] ^ 1;
+        let max_q = tlen.wrapping_add(self.nl);
+        let max_w = self.nclauses.wrapping_mul(2).wrapping_add(1);
+        for _q in 0..max_q {
+            if qh >= tlen {
+                break;
+            }
+            let f = self.trail[qh] ^ 1;
             qh = qh.wrapping_add(1);
-            let mut prev_next = unsafe (wh + f as usize);
-            let mut node = unsafe *prev_next;
-            while node != NONE {
+            let mut prev_node: u32 = NONE;
+            let mut node = self.whead[f as usize];
+            for _w in 0..max_w {
+                if node == NONE {
+                    break;
+                }
                 steps = steps.wrapping_add(1);
-                let wp = unsafe (wl + node as usize);
-                let next = unsafe (*wp).next;
-                let raw = unsafe (*wp).blk;
+                let entry = self.wlink[node as usize];
+                let next = entry.next;
+                let raw = entry.blk;
                 let other = raw & LIT_MASK;
-                let ov = unsafe vp[other as usize];
+                let ov = self.val[other as usize];
                 if ov == V_TRUE {
-                    prev_next = unsafe &mut (*wp).next;
+                    prev_node = node;
                     node = next;
                     continue;
                 }
-                let ref_id = unsafe cref_p[(node >> 1) as usize];
+                let ref_id = self.cref_of[(node >> 1) as usize];
                 if (raw & BIN_WATCH_BIT) != 0 {
                     if unlikely(ov == V_FALSE) {
                         self.trail_len = tlen;
@@ -1902,41 +1825,45 @@ extend Sat {
                         return BIN_CONFLICT;
                     }
                     let v = (other >> 1) as usize;
-                    unsafe vp[other as usize] = V_TRUE;
-                    unsafe vp[(other ^ 1) as usize] = V_FALSE;
-                    unsafe vd[v].level = 0;
-                    unsafe vd[v].reason = BIN_REASON_BIT | f;
-                    unsafe vd[v].tpos_seen = tlen as u32;
-                    unsafe vd[v].aux = ref_id;
-                    unsafe tp[tlen] = other;
+                    self.val[other as usize] = V_TRUE;
+                    self.val[(other ^ 1) as usize] = V_FALSE;
+                    self.vdata[v].level = 0;
+                    self.vdata[v].reason = BIN_REASON_BIT | f;
+                    self.vdata[v].tpos_seen = tlen as u32;
+                    self.vdata[v].aux = ref_id;
+                    self.trail[tlen] = other;
                     tlen = tlen.wrapping_add(1);
                     self.unit_step_bin(other, f, ref_id);
-                    prev_next = unsafe &mut (*wp).next;
+                    prev_node = node;
                     node = next;
                     continue;
                 }
                 let s = ref_id as usize + HDR_WORDS;
                 let mut found: usize = 0;
-                if unsafe vp[(unsafe pp[s + 2]) as usize] != V_FALSE {
+                if self.val[self.pool[s + 2] as usize] != V_FALSE {
                     found = s + 2;
                 } else {
-                    let n = (unsafe pp[ref_id as usize + HDR_LEN]) as usize;
+                    let n = self.pool[ref_id as usize + HDR_LEN] as usize;
                     if n > 3 {
-                        if unsafe vp[(unsafe pp[s + 3]) as usize] != V_FALSE {
+                        if self.val[self.pool[s + 3] as usize] != V_FALSE {
                             found = s + 3;
                         } else if n > 4 {
-                            found = Sat::scan_clause_rest(vp, pp, s + 4, s + n);
+                            found = Sat::scan_clause_rest(&self.val, &self.pool, s + 4, s + n);
                         }
                     }
                 }
                 if found != 0 {
-                    let m = unsafe pp[found];
-                    unsafe pp[found] = f;
-                    unsafe pp[s + (node & 1) as usize] = m;
-                    unsafe *prev_next = next;
-                    unsafe (*wp).next = unsafe wh[m as usize];
-                    unsafe wh[m as usize] = node;
-                    unsafe wl[(node ^ 1) as usize].blk = m;
+                    let m = self.pool[found];
+                    self.pool[found] = f;
+                    self.pool[s + (node & 1) as usize] = m;
+                    if prev_node == NONE {
+                        self.whead[f as usize] = next;
+                    } else {
+                        self.wlink[prev_node as usize].next = next;
+                    }
+                    self.wlink[node as usize].next = self.whead[m as usize];
+                    self.whead[m as usize] = node;
+                    self.wlink[(node ^ 1) as usize].blk = m;
                     node = next;
                     continue;
                 }
@@ -1947,17 +1874,17 @@ extend Sat {
                     return ref_id;
                 }
                 let v = (other >> 1) as usize;
-                unsafe vp[other as usize] = V_TRUE;
-                unsafe vp[(other ^ 1) as usize] = V_FALSE;
-                unsafe vd[v].level = 0;
-                unsafe vd[v].reason = ref_id;
-                unsafe vd[v].tpos_seen = tlen as u32;
-                unsafe tp[tlen] = other;
+                self.val[other as usize] = V_TRUE;
+                self.val[(other ^ 1) as usize] = V_FALSE;
+                self.vdata[v].level = 0;
+                self.vdata[v].reason = ref_id;
+                self.vdata[v].tpos_seen = tlen as u32;
+                self.trail[tlen] = other;
                 tlen = tlen.wrapping_add(1);
                 if ref_id != NONE {
                     self.unit_step(other, ref_id);
                 }
-                prev_next = unsafe &mut (*wp).next;
+                prev_node = node;
                 node = next;
             }
         }
@@ -1976,42 +1903,50 @@ extend Sat {
         let mut qh = self.qhead;
         let mut tlen = self.trail_len;
         let lv = self.lims_len as u32;
-        let vp = self.p_val;
-        let vd = self.p_vdata;
-        let wh = self.p_whead;
-        let wl = self.p_wlink;
-        let cref_p = self.p_cref_of;
-        let pp = self.p_pool;
-        let tp = self.p_trail;
-        while qh < tlen {
-            let f = unsafe tp[qh] ^ 1;
+        let max_q = tlen.wrapping_add(self.nl);
+        let max_w = self.nclauses.wrapping_mul(2).wrapping_add(1);
+        let vp = self.val.as_mut_slice();
+        let vd = self.vdata.as_mut_slice();
+        let wh = self.whead.as_mut_slice();
+        let wl = self.wlink.as_mut_slice();
+        let cref_p = self.cref_of.as_slice();
+        let pp = self.pool.as_mut_slice();
+        let tp = self.trail.as_mut_slice();
+        for _q in 0..max_q {
+            if qh >= tlen {
+                break;
+            }
+            let f = tp[qh] ^ 1;
             qh = qh.wrapping_add(1);
-            let mut prev_next = unsafe (wh + f as usize);
-            let mut node = unsafe *prev_next;
-            while node != NONE {
-                let mut wp = unsafe (wl + node as usize);
-                let mut next = unsafe (*wp).next;
-                let mut raw = unsafe (*wp).blk;
+            let mut prev_node: u32 = NONE;
+            let mut node = wh[f as usize];
+            for _w in 0..max_w {
+                if node == NONE {
+                    break;
+                }
+                let mut entry = wl[node as usize];
+                let mut next = entry.next;
+                let mut raw = entry.blk;
                 let mut other = raw & LIT_MASK;
-                let mut ov = unsafe vp[other as usize];
+                let mut ov = vp[other as usize];
                 while ov == V_TRUE {
                     steps = steps.wrapping_add(1);
-                    prev_next = unsafe &mut (*wp).next;
+                    prev_node = node;
                     node = next;
                     if node == NONE {
                         break;
                     }
-                    wp = unsafe (wl + node as usize);
-                    next = unsafe (*wp).next;
-                    raw = unsafe (*wp).blk;
+                    entry = wl[node as usize];
+                    next = entry.next;
+                    raw = entry.blk;
                     other = raw & LIT_MASK;
-                    ov = unsafe vp[other as usize];
+                    ov = vp[other as usize];
                 }
                 if node == NONE {
                     break;
                 }
                 steps = steps.wrapping_add(1);
-                let ref_id = unsafe cref_p[(node >> 1) as usize];
+                let ref_id = cref_p[(node >> 1) as usize];
                 if (raw & BIN_WATCH_BIT) != 0 {
                     if unlikely(ov == V_FALSE) {
                         self.trail_len = tlen;
@@ -2023,26 +1958,26 @@ extend Sat {
                         return BIN_CONFLICT;
                     }
                     let v = (other >> 1) as usize;
-                    unsafe vp[other as usize] = V_TRUE;
-                    unsafe vp[(other ^ 1) as usize] = V_FALSE;
-                    unsafe vd[v].level = lv;
-                    unsafe vd[v].reason = BIN_REASON_BIT | f;
-                    unsafe vd[v].tpos_seen = tlen as u32;
-                    unsafe vd[v].aux = ref_id;
-                    unsafe tp[tlen] = other;
+                    vp[other as usize] = V_TRUE;
+                    vp[(other ^ 1) as usize] = V_FALSE;
+                    vd[v].level = lv;
+                    vd[v].reason = BIN_REASON_BIT | f;
+                    vd[v].tpos_seen = tlen as u32;
+                    vd[v].aux = ref_id;
+                    tp[tlen] = other;
                     tlen = tlen.wrapping_add(1);
-                    prev_next = unsafe &mut (*wp).next;
+                    prev_node = node;
                     node = next;
                     continue;
                 }
                 let s = ref_id as usize + HDR_WORDS;
                 let mut found: usize = 0;
-                if unsafe vp[(unsafe pp[s + 2]) as usize] != V_FALSE {
+                if vp[pp[s + 2] as usize] != V_FALSE {
                     found = s + 2;
                 } else {
-                    let n = (unsafe pp[ref_id as usize + HDR_LEN]) as usize;
+                    let n = pp[ref_id as usize + HDR_LEN] as usize;
                     if n > 3 {
-                        if unsafe vp[(unsafe pp[s + 3]) as usize] != V_FALSE {
+                        if vp[pp[s + 3] as usize] != V_FALSE {
                             found = s + 3;
                         } else if n > 4 {
                             found = Sat::scan_clause_rest(vp, pp, s + 4, s + n);
@@ -2050,13 +1985,17 @@ extend Sat {
                     }
                 }
                 if found != 0 {
-                    let m = unsafe pp[found];
-                    unsafe pp[found] = f;
-                    unsafe pp[s + (node & 1) as usize] = m;
-                    unsafe *prev_next = next;
-                    unsafe (*wp).next = unsafe wh[m as usize];
-                    unsafe wh[m as usize] = node;
-                    unsafe wl[(node ^ 1) as usize].blk = m;
+                    let m = pp[found];
+                    pp[found] = f;
+                    pp[s + (node & 1) as usize] = m;
+                    if prev_node == NONE {
+                        wh[f as usize] = next;
+                    } else {
+                        wl[prev_node as usize].next = next;
+                    }
+                    wl[node as usize].next = wh[m as usize];
+                    wh[m as usize] = node;
+                    wl[(node ^ 1) as usize].blk = m;
                     node = next;
                     continue;
                 }
@@ -2067,14 +2006,14 @@ extend Sat {
                     return ref_id;
                 }
                 let v = (other >> 1) as usize;
-                unsafe vp[other as usize] = V_TRUE;
-                unsafe vp[(other ^ 1) as usize] = V_FALSE;
-                unsafe vd[v].level = lv;
-                unsafe vd[v].reason = ref_id;
-                unsafe vd[v].tpos_seen = tlen as u32;
-                unsafe tp[tlen] = other;
+                vp[other as usize] = V_TRUE;
+                vp[(other ^ 1) as usize] = V_FALSE;
+                vd[v].level = lv;
+                vd[v].reason = ref_id;
+                vd[v].tpos_seen = tlen as u32;
+                tp[tlen] = other;
                 tlen = tlen.wrapping_add(1);
-                prev_next = unsafe &mut (*wp).next;
+                prev_node = node;
                 node = next;
             }
         }
@@ -2086,30 +2025,31 @@ extend Sat {
 
     // The empty clause from conflict `c` at level 0: the units of its literals, then `c`.
     fn refute_at_root(self: &mut Self, c: u32) {
-        let vd = self.p_vdata;
         if c == BIN_CONFLICT {
             if unlikely(self.units_cap < 3) {
-                let _ = self.grow_units(3);
+                self.grow_units(3);
             }
-            let uout = self.p_units;
-            unsafe uout[0] = unsafe vd[(self.conflict_l0 >> 1) as usize].aux;
-            unsafe uout[1] = unsafe vd[(self.conflict_l1 >> 1) as usize].aux;
-            unsafe uout[2] = self.conflict_cid;
+            self.units[0] = self.vdata[(self.conflict_l0 >> 1) as usize].aux;
+            self.units[1] = self.vdata[(self.conflict_l1 >> 1) as usize].aux;
+            self.units[2] = self.conflict_cid;
             self.units_len = 3;
             self.empty_step();
             return;
         }
-        let pp = self.p_pool;
         let s = c as usize + HDR_WORDS;
-        let n = (unsafe pp[c as usize + HDR_LEN]) as usize;
+        let n = self.pool[c as usize + HDR_LEN] as usize;
         if unlikely(self.units_cap <= n) {
-            let _ = self.grow_units(n + 1);
+            self.grow_units(n + 1);
         }
-        let uout = self.p_units;
-        for j in 0..n {
-            unsafe uout[j] = unsafe vd[(unsafe pp[s + j] >> 1) as usize].aux;
+        {
+            let uout = self.units.as_mut_slice();
+            let pp = self.pool.as_slice();
+            let vd = self.vdata.as_slice();
+            for j in 0..n {
+                uout[j] = vd[(pp[s + j] >> 1) as usize].aux;
+            }
+            uout[n] = pp[c as usize + HDR_CID];
         }
-        unsafe uout[n] = unsafe pp[c as usize + HDR_CID];
         self.units_len = n + 1;
         self.empty_step();
     }
@@ -2124,12 +2064,7 @@ extend Sat {
         ) {
             self.ensure_analyze_bufs(nv);
         }
-        let mut lp = self.p_learnt;
-        let mut hp = self.p_hints;
-        let mut uout = self.p_units;
-        let mut tchm = self.p_touched;
-        let tsp = self.p_trail_seen;
-        unsafe lp[0] = NONE;
+        self.learnt[0] = NONE;
         let mut learnt_len: usize = 1;
         let mut hints_len: usize = 0;
         let mut units_len: usize = 0;
@@ -2139,43 +2074,40 @@ extend Sat {
         let mut abs_lv: u64 = 0;
         let mut p = NONE;
         let mut idx = self.trail_len;
-        let pp = self.p_pool;
-        let vd = self.p_vdata;
-        let tp = self.p_trail;
         static_assert(sizeof(VarData) == 16, "VarData layout");
         let c0_cid = if c0 == BIN_CONFLICT {
             let bin_lits: [u32; 2] = [self.conflict_l0, self.conflict_l1];
             for j in 0..2 {
                 let q = bin_lits[j];
                 let v = (q >> 1) as usize;
-                let ts = unsafe vd[v].tpos_seen;
+                let ts = self.vdata[v].tpos_seen;
                 if (ts & SEEN_1) != 0 {
                     continue;
                 }
-                unsafe vd[v].tpos_seen = ts | SEEN_1;
+                self.vdata[v].tpos_seen = ts | SEEN_1;
                 if unlikely(touched_len == self.touched_cap) {
-                    tchm = self.grow_touched(touched_len + 1);
+                    self.grow_touched(touched_len + 1);
                 }
-                unsafe tchm[touched_len] = v as u32;
+                self.touched[touched_len] = v as u32;
                 touched_len += 1;
-                let lv = unsafe vd[v].level;
+                let lv = self.vdata[v].level;
                 if unlikely(lv == 0) {
                     if unlikely(units_len == self.units_cap) {
-                        uout = self.grow_units(units_len + 1);
+                        self.grow_units(units_len + 1);
                     }
-                    unsafe uout[units_len] = unsafe vd[v].aux;
+                    self.units[units_len] = self.vdata[v].aux;
                     units_len += 1;
                 } else {
                     let is_top = lv == top;
                     if is_top {
                         let tpos = (ts & TPOS_MASK) as usize;
-                        unsafe tsp[tpos >> 6] |= 1u64 << (tpos & 63) as u64;
+                        self.trail_seen[tpos >> 6] |= 1u64 << (tpos & 63) as u64;
                         count += 1;
                     } else {
                         if unlikely(learnt_len == self.learnt_cap) {
-                            lp = self.grow_learnt(learnt_len + 1);
+                            self.grow_learnt(learnt_len + 1);
                         }
-                        unsafe lp[learnt_len] = q;
+                        self.learnt[learnt_len] = q;
                         learnt_len += 1;
                         abs_lv |= 1u64 << (lv & 63) as u64;
                     }
@@ -2184,146 +2116,146 @@ extend Sat {
             self.conflict_cid
         } else {
             let s = c0 as usize + HDR_WORDS;
-            let end = s + (unsafe pp[c0 as usize + HDR_LEN]) as usize;
+            let end = s + self.pool[c0 as usize + HDR_LEN] as usize;
             let mut j = s;
             while j < end {
-                let q = unsafe pp[j];
+                let q = self.pool[j];
                 j += 1;
                 let v = (q >> 1) as usize;
-                let ts = unsafe vd[v].tpos_seen;
+                let ts = self.vdata[v].tpos_seen;
                 if (ts & SEEN_1) != 0 {
                     continue;
                 }
-                unsafe vd[v].tpos_seen = ts | SEEN_1;
+                self.vdata[v].tpos_seen = ts | SEEN_1;
                 if unlikely(touched_len == self.touched_cap) {
-                    tchm = self.grow_touched(touched_len + 1);
+                    self.grow_touched(touched_len + 1);
                 }
-                unsafe tchm[touched_len] = v as u32;
+                self.touched[touched_len] = v as u32;
                 touched_len += 1;
-                let lv = unsafe vd[v].level;
+                let lv = self.vdata[v].level;
                 if unlikely(lv == 0) {
                     if unlikely(units_len == self.units_cap) {
-                        uout = self.grow_units(units_len + 1);
+                        self.grow_units(units_len + 1);
                     }
-                    unsafe uout[units_len] = unsafe vd[v].aux;
+                    self.units[units_len] = self.vdata[v].aux;
                     units_len += 1;
                 } else {
                     let is_top = lv == top;
                     if is_top {
                         let tpos = (ts & TPOS_MASK) as usize;
-                        unsafe tsp[tpos >> 6] |= 1u64 << (tpos & 63) as u64;
+                        self.trail_seen[tpos >> 6] |= 1u64 << (tpos & 63) as u64;
                         count += 1;
                     } else {
                         if unlikely(learnt_len == self.learnt_cap) {
-                            lp = self.grow_learnt(learnt_len + 1);
+                            self.grow_learnt(learnt_len + 1);
                         }
-                        unsafe lp[learnt_len] = q;
+                        self.learnt[learnt_len] = q;
                         learnt_len += 1;
                         abs_lv |= 1u64 << (lv & 63) as u64;
                     }
                 }
             }
-            unsafe pp[c0 as usize + HDR_CID]
+            self.pool[c0 as usize + HDR_CID]
         };
         for _r in 0..self.trail_len + 1 {
             // Find the highest seen trail position `< idx`.
             let mut wi = idx - 1 >> 6;
             let rem = idx - 1 & 63;
-            let mut w = unsafe tsp[wi] & u64::MAX >> (63 - rem) as u64;
+            let mut w = self.trail_seen[wi] & u64::MAX >> (63 - rem) as u64;
             while w == 0 && wi > 0 {
                 wi -= 1;
-                w = unsafe tsp[wi];
+                w = self.trail_seen[wi];
             }
             idx = (wi << 6) + (63 - w.leading_zeros());
-            p = unsafe tp[idx];
+            p = self.trail[idx];
             count -= 1;
             if count == 0 {
                 break;
             }
             let pv = (p >> 1) as usize;
-            let c = unsafe vd[pv].reason;
+            let c = self.vdata[pv].reason;
             if (c & BIN_REASON_BIT) != 0 {
-                let rcid = unsafe vd[pv].aux;
+                let rcid = self.vdata[pv].aux;
                 if unlikely(hints_len == self.hints_cap) {
-                    hp = self.grow_hints(hints_len + 1);
+                    self.grow_hints(hints_len + 1);
                 }
-                unsafe hp[hints_len] = idx as u64 << 32 | rcid as u64;
+                self.hints[hints_len] = idx as u64 << 32 | rcid as u64;
                 hints_len += 1;
                 let q = c & LIT_MASK;
                 let v = (q >> 1) as usize;
-                let ts = unsafe vd[v].tpos_seen;
+                let ts = self.vdata[v].tpos_seen;
                 if (ts & SEEN_1) == 0 {
-                    unsafe vd[v].tpos_seen = ts | SEEN_1;
+                    self.vdata[v].tpos_seen = ts | SEEN_1;
                     if unlikely(touched_len == self.touched_cap) {
-                        tchm = self.grow_touched(touched_len + 1);
+                        self.grow_touched(touched_len + 1);
                     }
-                    unsafe tchm[touched_len] = v as u32;
+                    self.touched[touched_len] = v as u32;
                     touched_len += 1;
-                    let lv = unsafe vd[v].level;
+                    let lv = self.vdata[v].level;
                     if unlikely(lv == 0) {
                         if unlikely(units_len == self.units_cap) {
-                            uout = self.grow_units(units_len + 1);
+                            self.grow_units(units_len + 1);
                         }
-                        unsafe uout[units_len] = unsafe vd[v].aux;
+                        self.units[units_len] = self.vdata[v].aux;
                         units_len += 1;
                     } else {
                         let is_top = lv == top;
                         if is_top {
                             let tpos = (ts & TPOS_MASK) as usize;
-                            unsafe tsp[tpos >> 6] |= 1u64 << (tpos & 63) as u64;
+                            self.trail_seen[tpos >> 6] |= 1u64 << (tpos & 63) as u64;
                             count += 1;
                         } else {
                             if unlikely(learnt_len == self.learnt_cap) {
-                                lp = self.grow_learnt(learnt_len + 1);
+                                self.grow_learnt(learnt_len + 1);
                             }
-                            unsafe lp[learnt_len] = q;
+                            self.learnt[learnt_len] = q;
                             learnt_len += 1;
                             abs_lv |= 1u64 << (lv & 63) as u64;
                         }
                     }
                 }
             } else {
-                let rcid = unsafe pp[c as usize + HDR_CID];
+                let rcid = self.pool[c as usize + HDR_CID];
                 if unlikely(hints_len == self.hints_cap) {
-                    hp = self.grow_hints(hints_len + 1);
+                    self.grow_hints(hints_len + 1);
                 }
-                unsafe hp[hints_len] = idx as u64 << 32 | rcid as u64;
+                self.hints[hints_len] = idx as u64 << 32 | rcid as u64;
                 hints_len += 1;
                 let s = c as usize + HDR_WORDS;
-                let end = s + (unsafe pp[c as usize + HDR_LEN]) as usize;
+                let end = s + self.pool[c as usize + HDR_LEN] as usize;
                 let mut j = s;
                 while j < end {
-                    let q = unsafe pp[j];
+                    let q = self.pool[j];
                     j += 1;
                     let v = (q >> 1) as usize;
-                    let ts = unsafe vd[v].tpos_seen;
+                    let ts = self.vdata[v].tpos_seen;
                     if (ts & SEEN_1) != 0 {
                         continue;
                     }
-                    unsafe vd[v].tpos_seen = ts | SEEN_1;
+                    self.vdata[v].tpos_seen = ts | SEEN_1;
                     if unlikely(touched_len == self.touched_cap) {
-                        tchm = self.grow_touched(touched_len + 1);
+                        self.grow_touched(touched_len + 1);
                     }
-                    unsafe tchm[touched_len] = v as u32;
+                    self.touched[touched_len] = v as u32;
                     touched_len += 1;
-                    let lv = unsafe vd[v].level;
+                    let lv = self.vdata[v].level;
                     if unlikely(lv == 0) {
                         if unlikely(units_len == self.units_cap) {
-                            uout = self.grow_units(units_len + 1);
+                            self.grow_units(units_len + 1);
                         }
-                        unsafe uout[units_len] = unsafe vd[v].aux;
+                        self.units[units_len] = self.vdata[v].aux;
                         units_len += 1;
                     } else {
                         let is_top = lv == top;
                         if is_top {
                             let tpos = (ts & TPOS_MASK) as usize;
-                            unsafe tsp[tpos >> 6] |= 1u64 << (tpos & 63) as u64;
+                            self.trail_seen[tpos >> 6] |= 1u64 << (tpos & 63) as u64;
                             count += 1;
                         } else {
                             if unlikely(learnt_len == self.learnt_cap) {
-                                lp = self.grow_learnt(learnt_len + 1);
+                                self.grow_learnt(learnt_len + 1);
                             }
-                            unsafe lp[learnt_len] = q;
+                            self.learnt[learnt_len] = q;
                             learnt_len += 1;
                             abs_lv |= 1u64 << (lv & 63) as u64;
                         }
@@ -2331,7 +2263,7 @@ extend Sat {
                 }
             }
         }
-        unsafe lp[0] = p ^ 1;
+        self.learnt[0] = p ^ 1;
         self.learnt_len = learnt_len;
         self.hints_len = hints_len;
         self.units_len = units_len;
@@ -2342,42 +2274,45 @@ extend Sat {
         // same way: their reasons join the hints.
         let mut o: usize = 1;
         for j in 1..self.learnt_len {
-            let q = unsafe lp[j];
-            if unsafe vd[(q >> 1) as usize].reason == NONE || !self.redundant(q >> 1, abs_lv) {
-                unsafe lp[o] = q;
+            let q = self.learnt[j];
+            if self.vdata[(q >> 1) as usize].reason == NONE || !self.redundant(q >> 1, abs_lv) {
+                self.learnt[o] = q;
                 o += 1;
             }
         }
         self.learnt_len = o;
         let clause_lbd = self.learnt_lbd();
-        hp = self.p_hints;
-        uout = self.p_units;
-        tchm = self.p_touched;
         let total = self.hints_len;
         let tail = total - n_uip;
-        // `hp[0..n_uip]` is strictly descending in trail position; sort only `hp[n_uip..total]`
+        // `hints[0..n_uip]` is strictly descending in trail position; sort only `hints[n_uip..total]`
         // and stream-merge the two runs directly into `self.proof`.
         if tail > 1 {
             if tail <= 48 {
+                let hp = self.hints.as_mut_slice();
                 for j in n_uip + 1..total {
-                    let key = unsafe hp[j];
+                    let key = hp[j];
                     let mut p2 = j;
-                    while p2 > n_uip && unsafe hp[p2 - 1] > key {
-                        unsafe hp[p2] = unsafe hp[p2 - 1];
+                    while p2 > n_uip && hp[p2 - 1] > key {
+                        hp[p2] = hp[p2 - 1];
                         p2 -= 1;
                     }
-                    unsafe hp[p2] = key;
+                    hp[p2] = key;
                 }
             } else {
-                sort_u64_hi32_scratch(unsafe (hp + n_uip), tail, &mut self.sort_buf);
+                sort_u64_hi32_scratch(self.hints.as_mut_slice()[n_uip..n_uip + tail], &mut self.sort_buf);
             }
         }
-        let tn_touched = self.touched_len;
-        for tj in 0..tn_touched {
-            let vi = (unsafe tchm[tj]) as usize;
-            let tpos = unsafe vd[vi].tpos_seen & TPOS_MASK;
-            unsafe vd[vi].tpos_seen = tpos;
-            unsafe tsp[tpos as usize >> 6] = 0;
+        {
+            let tn_touched = self.touched_len;
+            let tchm = self.touched.as_slice();
+            let vd = self.vdata.as_mut_slice();
+            let tsp = self.trail_seen.as_mut_slice();
+            for tj in 0..tn_touched {
+                let vi = tchm[tj] as usize;
+                let tpos = vd[vi].tpos_seen & TPOS_MASK;
+                vd[vi].tpos_seen = tpos;
+                tsp[tpos as usize >> 6] = 0;
+            }
         }
         self.inc += self.inc / 19 + 1;
         if unlikely(self.inc > ACT_MAX) {
@@ -2390,26 +2325,26 @@ extend Sat {
     @cold
     @noinline
     fn emit_proof_stream(self: &mut Self, id: u32, n_uip: usize, total: usize, tail: usize, c0_cid: u32) {
-        let lp = self.p_learnt;
-        let hp = self.p_hints;
-        let uout = self.p_units;
         let ll = self.learnt_len;
         let nu = self.units_len;
+        let lslice = self.learnt[0..ll];
+        let hp = self.hints.as_slice();
+        let uout = self.units.as_slice();
         let lr = unsafe &mut *self.lr;
-        if lr.step_begin(id, lp, ll) {
+        if lr.step_begin(id, lslice) {
             for j in 0..nu {
-                lr.step_hint(unsafe uout[j], id);
+                lr.step_hint(uout[j], id);
             }
             if tail == 0 {
                 for j in 0..n_uip {
-                    lr.step_hint((unsafe hp[n_uip - 1 - j]) as u32, id);
+                    lr.step_hint(hp[n_uip - 1 - j] as u32, id);
                 }
             } else {
                 let mut a = n_uip;
                 let mut b = n_uip;
                 while a > 0 && b < total {
-                    let va = unsafe hp[a - 1];
-                    let vb = unsafe hp[b];
+                    let va = hp[a - 1];
+                    let vb = hp[b];
                     let take_a = va <= vb;
                     lr.step_hint(pick(take_a, va, vb) as u32, id);
                     a -= take_a as usize;
@@ -2417,15 +2352,15 @@ extend Sat {
                 }
                 while a > 0 {
                     a -= 1;
-                    lr.step_hint((unsafe hp[a]) as u32, id);
+                    lr.step_hint(hp[a] as u32, id);
                 }
                 while b < total {
-                    lr.step_hint((unsafe hp[b]) as u32, id);
+                    lr.step_hint(hp[b] as u32, id);
                     b += 1;
                 }
             }
             lr.step_hint(c0_cid, id);
-            let _ = lr.step_end(lp, ll);
+            let _ = lr.step_end(lslice);
         }
         self.proof_words += ll + nu + total + 4;
     }
@@ -2434,10 +2369,6 @@ extend Sat {
     fn emit_proof_and_learn(self: &mut Self, n_uip: usize, total: usize, tail: usize, c0_cid: u32, clause_lbd: u16) u16 {
         let id = self.next_id;
         self.next_id += 1;
-        let lp = self.p_learnt;
-        let hp = self.p_hints;
-        let uout = self.p_units;
-        let vd = self.p_vdata;
         let ll = self.learnt_len;
         let nu = self.units_len;
         let need = self.proof_len + ll + nu + total + 4;
@@ -2450,80 +2381,81 @@ extend Sat {
             if unlikely(need > self.proof_cap) {
                 self.grow_proof(need);
             }
-            let pf = self.p_proof;
+            let pf = self.proof.as_mut_slice();
+            let lp = self.learnt.as_slice();
+            let uout = self.units.as_slice();
+            let hp = self.hints.as_slice();
             let mut pw = self.proof_len;
-            unsafe pf[pw] = id;
-            unsafe pf[pw + 1] = ll as u32;
+            pf[pw] = id;
+            pf[pw + 1] = ll as u32;
             pw += 2;
-            simd_copy_u32(unsafe (pf + pw), lp, ll);
+            for ci in 0..ll {
+                pf[pw + ci] = lp[ci];
+            }
             pw += ll;
-            unsafe pf[pw] = (nu + total + 1) as u32;
+            pf[pw] = (nu + total + 1) as u32;
             pw += 1;
-            simd_copy_u32(unsafe (pf + pw), uout, nu);
+            for ci in 0..nu {
+                pf[pw + ci] = uout[ci];
+            }
             pw += nu;
             if tail == 0 {
-                let mut hj: usize = 0;
-                while hj + 4 <= n_uip {
-                    let base = n_uip - hj - 4;
-                    let a = (unsafe simd::load_unaligned::<u64, 2>(hp + base)).bitcast::<u32, 4>();
-                    let b = (unsafe simd::load_unaligned::<u64, 2>(hp + base + 2)).bitcast::<u32, 4>();
-                    let lo = simd::deinterleave_even(a, b);
-                    unsafe simd::store_unaligned::<u32, 4>(pf + pw + hj, simd::reverse(lo));
-                    hj += 4;
-                }
-                while hj < n_uip {
-                    unsafe pf[pw + hj] = (unsafe hp[n_uip - 1 - hj]) as u32;
-                    hj += 1;
+                for hj in 0..n_uip {
+                    pf[pw + hj] = hp[n_uip - 1 - hj] as u32;
                 }
             } else {
                 let mut a = n_uip;
                 let mut b = n_uip;
                 let mut dst = pw;
                 while a > 0 && b < total {
-                    let va = unsafe hp[a - 1];
-                    let vb = unsafe hp[b];
+                    let va = hp[a - 1];
+                    let vb = hp[b];
                     let take_a = va <= vb;
-                    unsafe pf[dst] = pick(take_a, va, vb) as u32;
+                    pf[dst] = pick(take_a, va, vb) as u32;
                     a -= take_a as usize;
                     b += (!take_a) as usize;
                     dst += 1;
                 }
                 while a > 0 {
                     a -= 1;
-                    unsafe pf[dst] = (unsafe hp[a]) as u32;
+                    pf[dst] = hp[a] as u32;
                     dst += 1;
                 }
                 while b < total {
-                    unsafe pf[dst] = (unsafe hp[b]) as u32;
+                    pf[dst] = hp[b] as u32;
                     b += 1;
                     dst += 1;
                 }
             }
             pw += total;
-            unsafe pf[pw] = c0_cid;
+            pf[pw] = c0_cid;
             self.proof_len = pw + 1;
             self.proof_words = self.proof_len;
         }
         // Backjump to the highest level among the other literals, which goes second (watched).
         let mut back: u32 = 0;
-        for bj in 1..ll {
-            let lv = unsafe vd[(unsafe lp[bj] >> 1) as usize].level;
-            if lv > back {
-                back = lv;
-                let x = unsafe lp[1];
-                unsafe lp[1] = unsafe lp[bj];
-                unsafe lp[bj] = x;
+        {
+            let lp = self.learnt.as_mut_slice();
+            let vd = self.vdata.as_slice();
+            for bj in 1..ll {
+                let lv = vd[(lp[bj] >> 1) as usize].level;
+                if lv > back {
+                    back = lv;
+                    let x = lp[1];
+                    lp[1] = lp[bj];
+                    lp[bj] = x;
+                }
             }
         }
         self.backtrack(back);
-        let l = unsafe lp[0];
+        let l = self.learnt[0];
         if ll == 1 {
             self.assign_no_reason(l);
-            unsafe vd[(l >> 1) as usize].aux = id;
+            self.vdata[(l >> 1) as usize].aux = id;
             return clause_lbd;
         }
         if ll == 2 {
-            let l1 = unsafe lp[1];
+            let l1 = self.learnt[1];
             let c = self.add_binary(l, l1, id);
             self.assign_bin(l, l1, c);
             return clause_lbd;
@@ -2533,9 +2465,14 @@ extend Sat {
         if unlikely(start + words > self.pool_cap) {
             self.grow_pool(start + words);
         }
-        let pp2 = self.p_pool;
-        let lbase = start + HDR_WORDS;
-        simd_copy_u32(unsafe (pp2 + lbase), lp, ll);
+        {
+            let pp2 = self.pool.as_mut_slice();
+            let lp = self.learnt.as_slice();
+            let lbase = start + HDR_WORDS;
+            for ci in 0..ll {
+                pp2[lbase + ci] = lp[ci];
+            }
+        }
         self.pool_len = start + words;
         let r = self.add_long_clause(start as u32, ll as u32, id, clause_lbd);
         if clause_lbd > REDUCE_KEEP_LBD {
@@ -2553,21 +2490,20 @@ extend Sat {
             let need = self.lims_len + 1;
             if unlikely(self.lv_mark.len() < need) {
                 vec_grow_zero_u16(&mut self.lv_mark, need);
-                self.p_lv_mark = self.lv_mark.as_mut_ptr();
             }
             self.lv_stamp = self.lv_stamp.wrapping_add(1);
             if unlikely(self.lv_stamp == 0) {
                 zero_vec(&mut self.lv_mark);
                 self.lv_stamp = 1;
             }
-            let vd = self.p_vdata;
-            let mp = self.p_lv_mark;
-            let lp = self.p_learnt;
+            let vd = self.vdata.as_slice();
+            let mp = self.lv_mark.as_mut_slice();
+            let lp = self.learnt.as_slice();
             let st = self.lv_stamp;
             for j in 1..ll {
-                let lv = (unsafe vd[(unsafe lp[j] >> 1) as usize].level) as usize;
-                if unsafe mp[lv] != st {
-                    unsafe mp[lv] = st;
+                let lv = vd[(lp[j] >> 1) as usize].level as usize;
+                if mp[lv] != st {
+                    mp[lv] = st;
                     count += 1;
                 }
             }
@@ -2581,59 +2517,71 @@ extend Sat {
     fn reduce_db(self: &mut Self) {
         self.next_reduce = self.conflicts.saturating_add(self.reduce_inc);
         self.reduce_inc = self.reduce_inc.saturating_add(REDUCE_STEP);
-        let tp = self.p_trail;
-        let vd = self.p_vdata;
-        let pp = self.p_pool;
         let orig_end = self.orig_pool_end;
         let tlen = self.trail_len;
-        for tj in 0..tlen {
-            let r = unsafe vd[(unsafe tp[tj] >> 1) as usize].reason;
-            if r < BIN_REASON_BIT && r >= orig_end {
-                let mp = r as usize + HDR_META;
-                unsafe pp[mp] = unsafe pp[mp] & 0xFFFF | CF_LOCKED as u32 << 16;
+        {
+            let tp = self.trail.as_slice();
+            let vd = self.vdata.as_slice();
+            let pp = self.pool.as_mut_slice();
+            for tj in 0..tlen {
+                let r = vd[(tp[tj] >> 1) as usize].reason;
+                if r < BIN_REASON_BIT && r >= orig_end {
+                    let mp = r as usize + HDR_META;
+                    pp[mp] = pp[mp] & 0xFFFF | CF_LOCKED as u32 << 16;
+                }
             }
         }
         self.reduce_cands.clear_copy();
         let lc_n = self.learnt_crefs.len();
-        let lcp = self.learnt_crefs.as_ptr();
         for cj in 0..lc_n {
-            let cref = unsafe lcp[cj];
-            let meta = unsafe pp[cref as usize + HDR_META];
+            let cref = self.learnt_crefs[cj];
+            let meta = self.pool[cref as usize + HDR_META];
             if meta >> 16 == CF_LIVE as u32 && (meta & 0xFFFF) as u16 > REDUCE_KEEP_LBD {
                 let lb = (meta & 0xFFFF) as u64;
-                let cl = unsafe pp[cref as usize + HDR_LEN];
+                let cl = self.pool[cref as usize + HDR_LEN];
                 let cl16: u64 = pick(cl > 0xFFFF, 0xFFFFu64, cl);
                 self.reduce_cands.push(lb << 48 | cl16 << 32 | cref as u64);
             }
         }
         let m = self.reduce_cands.len();
         if m >= 2 {
-            sort_u64_scratch(self.reduce_cands.as_mut_ptr(), m, &mut self.sort_buf);
+            sort_u64_scratch(self.reduce_cands.as_mut_slice()[0..m], &mut self.sort_buf);
             let keep = m / 2;
-            let rcp = self.reduce_cands.as_ptr();
-            for j in keep..m {
-                let cref = (unsafe rcp[j] & 0xFFFFFFFFu64) as usize;
-                let mp = cref + HDR_META;
-                unsafe pp[mp] = unsafe pp[mp] & 0xFFFF | CF_DELETED as u32 << 16;
+            {
+                let rcp = self.reduce_cands.as_slice();
+                let pp = self.pool.as_mut_slice();
+                for j in keep..m {
+                    let cref = (rcp[j] & 0xFFFFFFFFu64) as usize;
+                    let mp = cref + HDR_META;
+                    pp[mp] = pp[mp] & 0xFFFF | CF_DELETED as u32 << 16;
+                }
             }
             self.sweep_deleted_watches();
-            let lc_mp = self.learnt_crefs.as_mut_ptr();
             let mut o: usize = 0;
-            for j in 0..lc_n {
-                let cref = unsafe lc_mp[j];
-                if unsafe pp[cref as usize + HDR_META] >> 16 != CF_DELETED as u32 {
-                    unsafe lc_mp[o] = cref;
-                    o += 1;
+            {
+                let lc_mp = self.learnt_crefs.as_mut_slice();
+                let pp = self.pool.as_slice();
+                for j in 0..lc_n {
+                    let cref = lc_mp[j];
+                    if pp[cref as usize + HDR_META] >> 16 != CF_DELETED as u32 {
+                        lc_mp[o] = cref;
+                        o += 1;
+                    }
                 }
             }
             self.learnt_crefs.truncate_copy(o);
         }
-        for uj in 0..tlen {
-            let r = unsafe vd[(unsafe tp[uj] >> 1) as usize].reason;
-            if r < BIN_REASON_BIT && r >= orig_end {
-                let mp = r as usize + HDR_META;
-                if unsafe pp[mp] >> 16 == CF_LOCKED as u32 {
-                    unsafe pp[mp] = unsafe pp[mp] & 0xFFFF;
+        {
+            let tp = self.trail.as_slice();
+            let vd = self.vdata.as_slice();
+            let pp = self.pool.as_mut_slice();
+            for uj in 0..tlen {
+                let r = vd[(tp[uj] >> 1) as usize].reason;
+                if r < BIN_REASON_BIT && r >= orig_end {
+                    let mp = r as usize + HDR_META;
+                    if pp[mp] >> 16 == CF_LOCKED as u32 {
+                        pp[mp] = pp[mp] & 0xFFFF;
+                    }
                 }
             }
         }
@@ -2652,15 +2600,14 @@ extend Sat {
             return;
         }
         self.reduce_cands.clear_copy();
-        let pp = self.p_pool;
         let mut src = orig_end;
         let mut dst = orig_end;
         for _ in 0..plen {
             if src >= plen {
                 break;
             }
-            let meta = unsafe pp[src + HDR_META];
-            let clen = (unsafe pp[src + HDR_LEN]) as usize;
+            let meta = self.pool[src + HDR_META];
+            let clen = self.pool[src + HDR_LEN] as usize;
             let words = HDR_WORDS + clen;
             if meta >> 16 == CF_DELETED as u32 {
                 src += words;
@@ -2668,7 +2615,10 @@ extend Sat {
             }
             self.reduce_cands.push(src as u64 << 32 | dst as u64);
             if dst != src {
-                simd_copy_u32(unsafe (pp + dst), unsafe (pp + src), words);
+                let pp = self.pool.as_mut_slice();
+                for wi in 0..words {
+                    pp[dst + wi] = pp[src + wi];
+                }
             }
             dst += words;
             src += words;
@@ -2678,13 +2628,13 @@ extend Sat {
         }
         self.pool_len = dst;
         let map_n = self.reduce_cands.len();
-        let mp = self.reduce_cands.as_ptr();
-        let crp = self.p_cref_of;
-        let wlp = self.p_wlink;
+        let mp = self.reduce_cands.as_slice();
+        let crp = self.cref_of.as_mut_slice();
+        let wlp = self.wlink.as_slice();
         let nc = self.nclauses;
         for c in 0..nc {
-            let old = unsafe crp[c];
-            if old == NONE || old < self.orig_pool_end || (unsafe wlp[c << 1].blk & BIN_WATCH_BIT) != 0 {
+            let old = crp[c];
+            if old == NONE || old < self.orig_pool_end || (wlp[c << 1].blk & BIN_WATCH_BIT) != 0 {
                 continue;
             }
             let mut lo: usize = 0;
@@ -2694,30 +2644,30 @@ extend Sat {
                     break;
                 }
                 let mid = lo + (hi - lo >> 1);
-                if (unsafe mp[mid] >> 32) as u32 < old {
+                if (mp[mid] >> 32) as u32 < old {
                     lo = mid + 1;
                 } else {
                     hi = mid;
                 }
             }
-            unsafe crp[c] = (unsafe mp[lo] & 0xFFFFFFFFu64) as u32;
+            crp[c] = (mp[lo] & 0xFFFFFFFFu64) as u32;
         }
         let lc_n = self.learnt_crefs.len();
-        let lcp = self.learnt_crefs.as_mut_ptr();
+        let lcp = self.learnt_crefs.as_mut_slice();
         let mut li: usize = 0;
         for j in 0..lc_n {
-            let old = unsafe lcp[j];
+            let old = lcp[j];
             let old64 = old as u64;
-            while li < map_n && unsafe mp[li] >> 32 < old64 {
+            while li < map_n && mp[li] >> 32 < old64 {
                 li += 1;
             }
-            unsafe lcp[j] = (unsafe mp[li] & 0xFFFFFFFFu64) as u32;
+            lcp[j] = (mp[li] & 0xFFFFFFFFu64) as u32;
         }
-        let tp = self.p_trail;
-        let vd = self.p_vdata;
+        let tp = self.trail.as_slice();
+        let vd = self.vdata.as_mut_slice();
         for j in 0..self.trail_len {
-            let vi = (unsafe tp[j] >> 1) as usize;
-            let r = unsafe vd[vi].reason;
+            let vi = (tp[j] >> 1) as usize;
+            let r = vd[vi].reason;
             if r < BIN_REASON_BIT && r >= self.orig_pool_end {
                 let mut lo: usize = 0;
                 let mut hi: usize = map_n;
@@ -2726,51 +2676,61 @@ extend Sat {
                         break;
                     }
                     let mid = lo + (hi - lo >> 1);
-                    let k = (unsafe mp[mid] >> 32) as u32;
+                    let k = (mp[mid] >> 32) as u32;
                     if k < r {
                         lo = mid + 1;
                     } else {
                         hi = mid;
                     }
                 }
-                unsafe vd[vi].reason = (unsafe mp[lo] & 0xFFFFFFFFu64) as u32;
+                vd[vi].reason = (mp[lo] & 0xFFFFFFFFu64) as u32;
             }
         }
     }
 
     // Unlink all watch entries belonging to `CF_DELETED` learned long clauses and recycle clause slots.
     fn sweep_deleted_watches(self: &mut Self) {
-        let pp = self.p_pool;
         let orig_end = self.orig_pool_end;
-        let wh = self.p_whead;
-        let wl = self.p_wlink;
-        let crp = self.p_cref_of;
         let nl = self.nl;
-        for l in 0..nl {
-            let mut prev_next = unsafe (wh + l);
-            let mut node = unsafe *prev_next;
-            while node != NONE {
-                let wp = unsafe (wl + node as usize);
-                let next = unsafe (*wp).next;
-                let raw = unsafe (*wp).blk;
+        let max_w = 2 * self.nclauses + 1;
+        let mut l: usize = 0;
+        while l < nl {
+            if l + 4 <= nl && (self.whead[l] & self.whead[l + 1] & self.whead[l + 2] & self.whead[l + 3]) == NONE {
+                l += 4;
+                continue;
+            }
+            let mut prev_node: u32 = NONE;
+            let mut node = self.whead[l];
+            for _w in 0..max_w {
+                if node == NONE {
+                    break;
+                }
+                let entry = self.wlink[node as usize];
+                let next = entry.next;
                 let c = (node >> 1) as usize;
-                let cref = unsafe crp[c];
-                if (raw & BIN_WATCH_BIT) == 0 && cref >= orig_end && unsafe pp[cref as usize + HDR_META] >> 16 == CF_DELETED as u32 {
-                    unsafe *prev_next = next;
+                let cref = self.cref_of[c];
+                if (entry.blk & BIN_WATCH_BIT) == 0 && cref >= orig_end && self.pool[cref as usize + HDR_META] >> 16 == CF_DELETED as u32 {
+                    if prev_node == NONE {
+                        self.whead[l] = next;
+                    } else {
+                        self.wlink[prev_node as usize].next = next;
+                    }
                     if (node & 1) == 0 {
                         self.free_clauses.push(c as u32);
                     }
                 } else {
-                    prev_next = unsafe &mut (*wp).next;
+                    prev_node = node;
                 }
                 node = next;
             }
+            l += 1;
         }
         // Mark freed clause slots `NONE` after both watch nodes are unlinked so `compact_pool` skips them.
         let fn_len = self.free_clauses.len();
-        let fnp = self.free_clauses.as_ptr();
+        let fnp = self.free_clauses.as_slice();
+        let crp = self.cref_of.as_mut_slice();
         for fi in 0..fn_len {
-            unsafe crp[(unsafe fnp[fi]) as usize] = NONE;
+            crp[fnp[fi] as usize] = NONE;
         }
     }
 
@@ -2801,57 +2761,59 @@ extend Sat {
         let nl = self.nl;
         vec_simd_fill_u32(&mut self.probe_deg, nl, 0);
         let mut has_bin = false;
-        let vpp = self.p_val;
-        let pdp = self.probe_deg.as_mut_ptr();
-        let obp = self.orig_bins.as_ptr();
-        for j in 0..nb {
-            let pair = unsafe obp[j];
-            let l0 = (pair >> 32) as usize;
-            let l1 = (pair & 0xFFFFFFFFu64) as usize;
-            if unsafe vpp[l0] != V_UNSET || unsafe vpp[l1] != V_UNSET {
-                continue;
+        {
+            let vpp = self.val.as_slice();
+            let pdp = self.probe_deg.as_mut_slice();
+            let obp = self.orig_bins.as_slice();
+            for j in 0..nb {
+                let pair = obp[j];
+                let l0 = (pair >> 32) as usize;
+                let l1 = (pair & 0xFFFFFFFFu64) as usize;
+                if vpp[l0] != V_UNSET || vpp[l1] != V_UNSET {
+                    continue;
+                }
+                let f0 = l0 ^ 1;
+                let f1 = l1 ^ 1;
+                let d0 = pdp[f0];
+                if d0 < 0xFFFF {
+                    pdp[f0] = d0 + 1;
+                }
+                let d1 = pdp[f1];
+                if d1 < 0xFFFF {
+                    pdp[f1] = d1 + 1;
+                }
+                has_bin = true;
             }
-            let f0 = l0 ^ 1;
-            let f1 = l1 ^ 1;
-            let d0 = unsafe pdp[f0];
-            if d0 < 0xFFFF {
-                unsafe pdp[f0] = d0 + 1;
+            if !has_bin {
+                return PROBE_CONT;
             }
-            let d1 = unsafe pdp[f1];
-            if d1 < 0xFFFF {
-                unsafe pdp[f1] = d1 + 1;
+            // Pack 1-hop binary out-degree in the low 16 bits and 2-hop chain score in the high 16 bits.
+            for j in 0..nb {
+                let pair = obp[j];
+                let l0 = (pair >> 32) as usize;
+                let l1 = (pair & 0xFFFFFFFFu64) as usize;
+                if vpp[l0] != V_UNSET || vpp[l1] != V_UNSET {
+                    continue;
+                }
+                let f0 = l0 ^ 1;
+                let f1 = l1 ^ 1;
+                let d_l1 = pdp[l1] & 0xFFFF;
+                let c0 = pdp[f0];
+                let h0 = (c0 >> 16).saturating_add(d_l1);
+                pdp[f0] = pick(h0 > 0xFFFF, 0xFFFFu32, h0) << 16 | c0 & 0xFFFF;
+                let d_l0 = pdp[l0] & 0xFFFF;
+                let c1 = pdp[f1];
+                let h1 = (c1 >> 16).saturating_add(d_l0);
+                pdp[f1] = pick(h1 > 0xFFFF, 0xFFFFu32, h1) << 16 | c1 & 0xFFFF;
             }
-            has_bin = true;
-        }
-        if !has_bin {
-            return PROBE_CONT;
-        }
-        // Pack 1-hop binary out-degree in the low 16 bits and 2-hop chain score in the high 16 bits.
-        for j in 0..nb {
-            let pair = unsafe obp[j];
-            let l0 = (pair >> 32) as usize;
-            let l1 = (pair & 0xFFFFFFFFu64) as usize;
-            if unsafe vpp[l0] != V_UNSET || unsafe vpp[l1] != V_UNSET {
-                continue;
-            }
-            let f0 = l0 ^ 1;
-            let f1 = l1 ^ 1;
-            let d_l1 = unsafe pdp[l1] & 0xFFFF;
-            let c0 = unsafe pdp[f0];
-            let h0 = (c0 >> 16).saturating_add(d_l1);
-            unsafe pdp[f0] = pick(h0 > 0xFFFF, 0xFFFFu32, h0) << 16 | c0 & 0xFFFF;
-            let d_l0 = unsafe pdp[l0] & 0xFFFF;
-            let c1 = unsafe pdp[f1];
-            let h1 = (c1 >> 16).saturating_add(d_l0);
-            unsafe pdp[f1] = pick(h1 > 0xFFFF, 0xFFFFu32, h1) << 16 | c1 & 0xFFFF;
         }
         self.reduce_cands.clear_copy();
         for l in 0..nl {
-            let deg = unsafe pdp[l];
-            if deg >> 16 == 0 || unsafe vpp[l] != V_UNSET {
+            let deg = self.probe_deg[l];
+            if deg >> 16 == 0 || self.val[l] != V_UNSET {
                 continue;
             }
-            let is_root: u64 = pick((unsafe pdp[l ^ 1] & 0xFFFF) == 0, 1u64, 0u64);
+            let is_root: u64 = pick((self.probe_deg[l ^ 1] & 0xFFFF) == 0, 1u64, 0u64);
             let score: u64 = ((deg >> 16) + (deg & 0xFFFF)) as u64 & 0x7FFFFFFFu64;
             let tie: u64 = 0xFFFFFFFFu32 - l as u32;
             self.reduce_cands.push(is_root << 63 | score << 32 | tie);
@@ -2860,24 +2822,20 @@ extend Sat {
         if m == 0 {
             return PROBE_CONT;
         }
-        sort_u64_scratch(self.reduce_cands.as_mut_ptr(), m, &mut self.sort_buf);
+        sort_u64_scratch(self.reduce_cands.as_mut_slice()[0..m], &mut self.sort_buf);
         if unlikely(self.probe_skip.len() < nl) {
             self.probe_skip.resize_default(nl);
-            self.p_probe_skip = self.probe_skip.as_mut_ptr();
         }
-        let rcp = self.reduce_cands.as_ptr();
         let mut skip_stamp = self.next_probe_stamp();
         let mut dry: u32 = 0;
         let mut dry_steps: u32 = 0;
-        let psp = self.p_probe_skip;
-        let tp = self.p_trail;
         for k in 0..m {
             if self.steps >= probe_limit || self.proof_words > PROOF_MAX || dry >= PROBE_MAX_DRY || dry_steps >= PROBE_DRY_STEPS {
                 break;
             }
-            let key = unsafe rcp[m - 1 - k];
+            let key = self.reduce_cands[m - 1 - k];
             let l = 0xFFFFFFFFu32 - (key & 0xFFFFFFFFu64) as u32;
-            if unsafe vpp[l as usize] != V_UNSET || unsafe psp[l as usize] == skip_stamp {
+            if self.val[l as usize] != V_UNSET || self.probe_skip[l as usize] == skip_stamp {
                 continue;
             }
             let s0 = self.steps;
@@ -2886,9 +2844,9 @@ extend Sat {
                 self.ensure_search_bufs(self.nl >> 1);
             }
             if unlikely(self.lims_len == self.lims_cap) {
-                let _ = self.grow_lims(self.lims_len + 1);
+                self.grow_lims(self.lims_len + 1);
             }
-            unsafe self.p_lims[self.lims_len] = base as u32;
+            self.lims[self.lims_len] = base as u32;
             self.lims_len += 1;
             self.assign_no_reason(l);
             let c = self.propagate();
@@ -2911,7 +2869,7 @@ extend Sat {
                 dry_steps = 0;
             } else {
                 for j in base..self.trail_len {
-                    unsafe psp[(unsafe tp[j]) as usize] = skip_stamp;
+                    self.probe_skip[self.trail[j] as usize] = skip_stamp;
                 }
                 self.unwind_trail(base, 0, false);
                 dry += 1;
@@ -2926,48 +2884,42 @@ extend Sat {
     // per-conflict failed-variable marking (`seen == 2`) to prune unreachable levels in O(1).
     @noinline
     fn redundant(self: &mut Self, v0: u32, abs_lv: u64) bool {
-        let vd = self.p_vdata;
-        let pp = self.p_pool;
         let top = self.touched_len;
         let mut touched_len = top;
         let mut hints_len = self.hints_len;
         let mut units_len = self.units_len;
-        let mut tchm = self.p_touched;
-        let mut hp = self.p_hints;
-        let mut uout = self.p_units;
         // Fast depth-1 check for `v0`'s own reason before initializing `mstack`.
-        let r0 = unsafe vd[v0 as usize].reason;
+        let r0 = self.vdata[v0 as usize].reason;
         if (r0 & BIN_REASON_BIT) != 0 {
             let u = (r0 & LIT_MASK) >> 1;
             let ui = u as usize;
-            let ts = unsafe vd[ui].tpos_seen;
+            let ts = self.vdata[ui].tpos_seen;
             let st = ts >> 24;
             if st == 1 {
-                let cid = unsafe vd[v0 as usize].aux;
+                let cid = self.vdata[v0 as usize].aux;
                 if unlikely(hints_len == self.hints_cap) {
-                    hp = self.grow_hints(hints_len + 1);
+                    self.grow_hints(hints_len + 1);
                 }
-                unsafe hp[hints_len] = (unsafe vd[v0 as usize].tpos_seen & TPOS_MASK) as u64 << 32 | cid as u64;
+                self.hints[hints_len] = (self.vdata[v0 as usize].tpos_seen & TPOS_MASK) as u64 << 32 | cid as u64;
                 self.hints_len = hints_len + 1;
                 return true;
             }
             if st == 2 {
                 return false;
             }
-            let lv = unsafe vd[ui].level;
-            let ru = unsafe vd[ui].reason;
+            let lv = self.vdata[ui].level;
+            let ru = self.vdata[ui].reason;
             if lv != 0 && (ru == NONE || (abs_lv & 1u64 << (lv & 63) as u64) == 0) {
-                unsafe vd[ui].tpos_seen = ts | SEEN_2;
+                self.vdata[ui].tpos_seen = ts | SEEN_2;
                 if unlikely(top == self.touched_cap) {
-                    tchm = self.grow_touched(top + 1);
+                    self.grow_touched(top + 1);
                 }
-                unsafe tchm[top] = u;
+                self.touched[top] = u;
                 self.touched_len = top + 1;
                 return false;
             }
         }
-        let mut msp = self.p_mstack;
-        unsafe msp[0] = v0;
+        self.mstack[0] = v0;
         let mut msn: usize = 1;
         let mut bad_u = NONE;
         let mut bad_v = NONE;
@@ -2979,65 +2931,65 @@ extend Sat {
                 return true;
             }
             msn -= 1;
-            let v = unsafe msp[msn];
+            let v = self.mstack[msn];
             let vi = v as usize;
-            let r = unsafe vd[vi].reason;
+            let r = self.vdata[vi].reason;
             let mut ok = true;
             if (r & BIN_REASON_BIT) != 0 {
                 let u = (r & LIT_MASK) >> 1;
                 let ui = u as usize;
-                let ts = unsafe vd[ui].tpos_seen;
+                let ts = self.vdata[ui].tpos_seen;
                 let st = ts >> 24;
                 if st != 0 {
                     if unlikely(st == 2) {
                         ok = false;
                     }
                 } else {
-                    let lv = unsafe vd[ui].level;
-                    let ru = unsafe vd[ui].reason;
+                    let lv = self.vdata[ui].level;
+                    let ru = self.vdata[ui].reason;
                     if lv != 0 && (ru == NONE || (abs_lv & 1u64 << (lv & 63) as u64) == 0) {
                         bad_u = u;
                         ok = false;
                     } else {
-                        unsafe vd[ui].tpos_seen = ts | SEEN_1;
+                        self.vdata[ui].tpos_seen = ts | SEEN_1;
                         if unlikely(touched_len == self.touched_cap) {
-                            tchm = self.grow_touched(touched_len + 1);
+                            self.grow_touched(touched_len + 1);
                         }
-                        unsafe tchm[touched_len] = u;
+                        self.touched[touched_len] = u;
                         touched_len += 1;
                         if unlikely(lv == 0) {
                             if unlikely(units_len == self.units_cap) {
-                                uout = self.grow_units(units_len + 1);
+                                self.grow_units(units_len + 1);
                             }
-                            unsafe uout[units_len] = unsafe vd[ui].aux;
+                            self.units[units_len] = self.vdata[ui].aux;
                             units_len += 1;
                         } else {
                             if unlikely(msn == self.mstack_cap) {
-                                msp = self.grow_mstack(msn + 1);
+                                self.grow_mstack(msn + 1);
                             }
-                            unsafe msp[msn] = u;
+                            self.mstack[msn] = u;
                             msn += 1;
                         }
                     }
                 }
                 if ok {
-                    let cid = unsafe vd[vi].aux;
+                    let cid = self.vdata[vi].aux;
                     if unlikely(hints_len == self.hints_cap) {
-                        hp = self.grow_hints(hints_len + 1);
+                        self.grow_hints(hints_len + 1);
                     }
-                    unsafe hp[hints_len] = (unsafe vd[vi].tpos_seen & TPOS_MASK) as u64 << 32 | cid as u64;
+                    self.hints[hints_len] = (self.vdata[vi].tpos_seen & TPOS_MASK) as u64 << 32 | cid as u64;
                     hints_len += 1;
                 }
             } else {
                 let s = r as usize + HDR_WORDS;
-                let end = s + (unsafe pp[r as usize + HDR_LEN]) as usize;
+                let end = s + self.pool[r as usize + HDR_LEN] as usize;
                 for j in s..end {
-                    let u = unsafe pp[j] >> 1;
+                    let u = self.pool[j] >> 1;
                     if u == v {
                         continue;
                     }
                     let ui = u as usize;
-                    let ts = unsafe vd[ui].tpos_seen;
+                    let ts = self.vdata[ui].tpos_seen;
                     let st = ts >> 24;
                     if st != 0 {
                         if unlikely(st == 2) {
@@ -3046,39 +2998,39 @@ extend Sat {
                         }
                         continue;
                     }
-                    let lv = unsafe vd[ui].level;
-                    let ru = unsafe vd[ui].reason;
+                    let lv = self.vdata[ui].level;
+                    let ru = self.vdata[ui].reason;
                     if lv != 0 && (ru == NONE || (abs_lv & 1u64 << (lv & 63) as u64) == 0) {
                         bad_u = u;
                         ok = false;
                         break;
                     }
-                    unsafe vd[ui].tpos_seen = ts | SEEN_1;
+                    self.vdata[ui].tpos_seen = ts | SEEN_1;
                     if unlikely(touched_len == self.touched_cap) {
-                        tchm = self.grow_touched(touched_len + 1);
+                        self.grow_touched(touched_len + 1);
                     }
-                    unsafe tchm[touched_len] = u;
+                    self.touched[touched_len] = u;
                     touched_len += 1;
                     if unlikely(lv == 0) {
                         if unlikely(units_len == self.units_cap) {
-                            uout = self.grow_units(units_len + 1);
+                            self.grow_units(units_len + 1);
                         }
-                        unsafe uout[units_len] = unsafe vd[ui].aux;
+                        self.units[units_len] = self.vdata[ui].aux;
                         units_len += 1;
                     } else {
                         if unlikely(msn == self.mstack_cap) {
-                            msp = self.grow_mstack(msn + 1);
+                            self.grow_mstack(msn + 1);
                         }
-                        unsafe msp[msn] = u;
+                        self.mstack[msn] = u;
                         msn += 1;
                     }
                 }
                 if ok {
-                    let cid = unsafe pp[r as usize + HDR_CID];
+                    let cid = self.pool[r as usize + HDR_CID];
                     if unlikely(hints_len == self.hints_cap) {
-                        hp = self.grow_hints(hints_len + 1);
+                        self.grow_hints(hints_len + 1);
                     }
-                    unsafe hp[hints_len] = (unsafe vd[vi].tpos_seen & TPOS_MASK) as u64 << 32 | cid as u64;
+                    self.hints[hints_len] = (self.vdata[vi].tpos_seen & TPOS_MASK) as u64 << 32 | cid as u64;
                     hints_len += 1;
                 }
             }
@@ -3090,25 +3042,25 @@ extend Sat {
             }
         }
         for j in top..touched_len {
-            unsafe vd[(unsafe tchm[j]) as usize].tpos_seen &= TPOS_MASK;
+            self.vdata[self.touched[j] as usize].tpos_seen &= TPOS_MASK;
         }
         let mut nt = top;
         if bad_u != NONE {
             let bi = bad_u as usize;
-            unsafe vd[bi].tpos_seen = unsafe vd[bi].tpos_seen & TPOS_MASK | SEEN_2;
+            self.vdata[bi].tpos_seen = self.vdata[bi].tpos_seen & TPOS_MASK | SEEN_2;
             if unlikely(nt == self.touched_cap) {
-                tchm = self.grow_touched(nt + 1);
+                self.grow_touched(nt + 1);
             }
-            unsafe tchm[nt] = bad_u;
+            self.touched[nt] = bad_u;
             nt += 1;
         }
         if bad_v != NONE {
             let bi = bad_v as usize;
-            unsafe vd[bi].tpos_seen = unsafe vd[bi].tpos_seen & TPOS_MASK | SEEN_2;
+            self.vdata[bi].tpos_seen = self.vdata[bi].tpos_seen & TPOS_MASK | SEEN_2;
             if unlikely(nt == self.touched_cap) {
-                tchm = self.grow_touched(nt + 1);
+                self.grow_touched(nt + 1);
             }
-            unsafe tchm[nt] = bad_v;
+            self.touched[nt] = bad_v;
             nt += 1;
         }
         self.touched_len = nt;
@@ -3123,25 +3075,22 @@ extend Sat {
             if save_phase {
                 self.phase_dirty = true;
             }
-            let tp = self.p_trail;
-            let vp16 = self.p_val as *mut u16;
-            let dp = self.p_dec;
             let pe = self.phase_epoch;
             let mut cur = self.cursor;
             let mut j = tn;
             while j > keep {
                 j -= 1;
-                let l = unsafe tp[j];
+                let l = self.trail[j];
                 let v = l >> 1;
                 let vi = v as usize;
-                unsafe vp16[vi] = 0;
-                let d = unsafe (dp + vi);
+                self.val[vi << 1] = V_UNSET;
+                self.val[vi << 1 | 1] = V_UNSET;
                 if save_phase {
-                    unsafe (*d).phase = (l & 1) as u8;
-                    unsafe (*d).phase_epoch = pe;
+                    self.dec[vi].phase = (l & 1) as u8;
+                    self.dec[vi].phase_epoch = pe;
                 }
-                if unsafe (*d).hpos == NONE {
-                    let act = unsafe (*d).act;
+                if self.dec[vi].hpos == NONE {
+                    let act = self.dec[vi].act;
                     if act != 0 {
                         self.heap_push_key(act << HVAR_SHIFT | HVAR_MASK ^ v as u64);
                     } else if v < cur {
@@ -3160,7 +3109,7 @@ extend Sat {
         if self.lims_len as u32 <= lv {
             return;
         }
-        let keep = (unsafe self.p_lims[lv as usize]) as usize;
+        let keep = self.lims[lv as usize] as usize;
         self.unwind_trail(keep, lv as usize, true);
     }
 
@@ -3171,25 +3120,29 @@ extend Sat {
     @cold
     const fn rescale(self: &mut Self) {
         let mut o: usize = 0;
-        let bmp = self.p_bumped;
-        let dp = self.p_dec;
         let blen = self.bumped_len;
-        for j in 0..blen {
-            let v = unsafe bmp[j];
-            let nv_a = unsafe dp[v as usize].act >> 18;
-            unsafe dp[v as usize].act = nv_a;
-            if nv_a != 0 {
-                unsafe bmp[o] = v;
-                o += 1;
+        {
+            let bmp = self.bumped.as_mut_slice();
+            let dp = self.dec.as_mut_slice();
+            for j in 0..blen {
+                let v = bmp[j];
+                let nv_a = dp[v as usize].act >> 18;
+                dp[v as usize].act = nv_a;
+                if nv_a != 0 {
+                    bmp[o] = v;
+                    o += 1;
+                }
             }
         }
         self.bumped_len = o;
         self.inc = (self.inc >> 18) + 1;
         let n = self.heap_len;
-        let ha = self.p_hact;
-        for i in 0..n {
-            let k = unsafe ha[i];
-            unsafe ha[i] = k >> 38 << HVAR_SHIFT | k & HVAR_MASK;
+        {
+            let ha = self.hact.as_mut_slice();
+            for i in 0..n {
+                let k = ha[i];
+                ha[i] = k >> 38 << HVAR_SHIFT | k & HVAR_MASK;
+            }
         }
         if n > 1 {
             let mut p = (n - 2 >> 2) + 1;
@@ -3200,35 +3153,32 @@ extend Sat {
         }
     }
 
-    // Batch-bump all `n` distinct variables in `p_touched[0..n]`. Preserves exact sequential
+    // Batch-bump all `n` distinct variables in `touched[0..n]`. Preserves exact sequential
     // `bump` semantics (including `rescale` point and `heap_up` order).
     @noinline
     const fn bump_touched_simd(self: &mut Self, n: usize) {
-        let tchm = self.p_touched;
-        let dp = self.p_dec;
-        let bmp = self.p_bumped;
         let inc = self.inc;
         let mut bl = self.bumped_len;
         let mut j: usize = 0;
         while j < n {
-            let v = unsafe tchm[j];
-            let d = unsafe (dp + v as usize);
-            let old = unsafe (*d).act;
+            let v = self.touched[j];
+            let vi = v as usize;
+            let old = self.dec[vi].act;
             let na = old + inc;
             if unlikely(na > ACT_MAX) {
                 self.bumped_len = bl;
                 while j < n {
-                    self.bump(unsafe tchm[j]);
+                    self.bump(self.touched[j]);
                     j += 1;
                 }
                 return;
             }
-            unsafe (*d).act = na;
+            self.dec[vi].act = na;
             if unlikely(old == 0) {
-                unsafe bmp[bl] = v;
+                self.bumped[bl] = v;
                 bl += 1;
             }
-            let hp = unsafe (*d).hpos;
+            let hp = self.dec[vi].hpos;
             if hp != NONE {
                 self.heap_up_key(hp, na << HVAR_SHIFT | HVAR_MASK ^ v as u64);
             }
@@ -3239,16 +3189,15 @@ extend Sat {
 
     const fn bump(self: &mut Self, v: u32) {
         let vi = v as usize;
-        let dp = self.p_dec;
-        let old = unsafe dp[vi].act;
-        unsafe self.p_bumped[self.bumped_len] = v;
+        let old = self.dec[vi].act;
+        self.bumped[self.bumped_len] = v;
         self.bumped_len += (old == 0) as usize;
         let na = old + self.inc;
-        unsafe dp[vi].act = na;
-        let p = unsafe dp[vi].hpos;
+        self.dec[vi].act = na;
+        let p = self.dec[vi].hpos;
         let kv = na << HVAR_SHIFT | HVAR_MASK ^ v as u64;
         if p != NONE {
-            unsafe self.p_hact[p as usize] = kv;
+            self.hact[p as usize] = kv;
         }
         if unlikely(na > ACT_MAX) {
             self.rescale();
@@ -3263,36 +3212,36 @@ extend Sat {
     // value: the heap's first unassigned one, or the first unassigned one of activity 0 from `cursor`.
     const fn pick_var(self: &mut Self) u32 {
         let nv = (self.nl >> 1) as u32;
-        let vp = self.p_val;
-        let dp = self.p_dec;
-        let hap = self.p_hact;
         // Fast path: when heap top has positive activity it strictly beats any zero-activity `cursor` var.
         for _k in 0..nv + 1 {
             if self.heap_len == 0 {
                 break;
             }
-            let top = unsafe hap[0];
+            let top = self.hact[0];
             if unlikely(top < 1u64 << HVAR_SHIFT) {
                 break;
             }
             let v = (top ^ HVAR_MASK) as u32 & HVAR_MASK as u32;
             self.heap_len -= 1;
-            let last_k = unsafe hap[self.heap_len];
-            unsafe dp[v as usize].hpos = NONE;
+            let last_k = self.hact[self.heap_len];
+            self.dec[v as usize].hpos = NONE;
             if self.heap_len != 0 {
                 self.heap_down_key(0, last_k);
             }
-            if unsafe vp[(v << 1) as usize] == V_UNSET {
+            if self.val[(v << 1) as usize] == V_UNSET {
                 return v;
             }
         }
         let mut c = self.cursor;
-        while c + 8 <= nv {
-            let v16 = unsafe simd::load_unaligned::<u8, 16>(vp + (c as usize << 1));
-            if simd::reduce_min(v16) != 0 {
-                c += 8;
-            } else {
-                break;
+        {
+            let vp = self.val.as_slice();
+            while c + 8 <= nv {
+                let v16 = unsafe simd::load_unaligned::<u8, 16>(vp.as_ptr() + (c as usize << 1));
+                if simd::reduce_min(v16) != 0 {
+                    c += 8;
+                } else {
+                    break;
+                }
             }
         }
         self.cursor = c;
@@ -3301,7 +3250,7 @@ extend Sat {
                 break;
             }
             let ci = self.cursor as usize;
-            if unsafe vp[ci << 1] == V_UNSET && unsafe dp[ci].hpos == NONE && unsafe dp[ci].act == 0 {
+            if self.val[ci << 1] == V_UNSET && self.dec[ci].hpos == NONE && self.dec[ci].act == 0 {
                 break;
             }
             self.cursor += 1;
@@ -3310,18 +3259,18 @@ extend Sat {
             if self.heap_len == 0 {
                 break;
             }
-            let top = unsafe hap[0];
+            let top = self.hact[0];
             let v = (top ^ HVAR_MASK) as u32 & HVAR_MASK as u32;
-            if unsafe vp[(v << 1) as usize] == V_UNSET && self.cursor < nv && self.before(self.cursor, v) {
+            if self.val[(v << 1) as usize] == V_UNSET && self.cursor < nv && self.before(self.cursor, v) {
                 return self.cursor;
             }
             self.heap_len -= 1;
-            let last_k = unsafe hap[self.heap_len];
-            unsafe dp[v as usize].hpos = NONE;
+            let last_k = self.hact[self.heap_len];
+            self.dec[v as usize].hpos = NONE;
             if self.heap_len != 0 {
                 self.heap_down_key(0, last_k);
             }
-            if unsafe vp[(v << 1) as usize] == V_UNSET {
+            if self.val[(v << 1) as usize] == V_UNSET {
                 return v;
             }
         }
@@ -3338,53 +3287,52 @@ extend Sat {
     // Whether variable `a` goes before `b`: higher activity, then lower index.
     @always_inline
     const fn before(self: &Self, a: u32, b: u32) bool {
-        let dp = self.p_dec;
-        let x = unsafe dp[a as usize].act;
-        let y = unsafe dp[b as usize].act;
+        let x = self.dec[a as usize].act;
+        let y = self.dec[b as usize].act;
         return x > y || x == y && a < b;
     }
 
     const fn heap_up_key(self: &mut Self, p0: u32, kv: u64) {
         let mut p = p0;
-        let ha = self.p_hact;
-        let dp = self.p_dec;
+        let ha = self.hact.as_mut_slice();
+        let dp = self.dec.as_mut_slice();
         for _k in 0..16 {
             if p == 0 {
                 break;
             }
             let up = p - 1 >> 2;
-            let ku = unsafe ha[up as usize];
+            let ku = ha[up as usize];
             if kv <= ku {
                 break;
             }
-            unsafe ha[p as usize] = ku;
-            unsafe dp[(ku ^ HVAR_MASK) as usize & HVAR_MASK as usize].hpos = p;
+            ha[p as usize] = ku;
+            dp[(ku ^ HVAR_MASK) as usize & HVAR_MASK as usize].hpos = p;
             p = up;
         }
-        unsafe ha[p as usize] = kv;
-        unsafe dp[(kv ^ HVAR_MASK) as usize & HVAR_MASK as usize].hpos = p;
+        ha[p as usize] = kv;
+        dp[(kv ^ HVAR_MASK) as usize & HVAR_MASK as usize].hpos = p;
     }
 
     const fn heap_down(self: &mut Self, p0: u32) {
-        let kv = unsafe self.p_hact[p0 as usize];
+        let kv = self.hact[p0 as usize];
         self.heap_down_key(p0, kv);
     }
 
     const fn heap_down_key(self: &mut Self, p0: u32, kv: u64) {
         let mut p = p0 as usize;
         let n = self.heap_len;
-        let ha = self.p_hact;
-        let dp = self.p_dec;
+        let ha = self.hact.as_mut_slice();
+        let dp = self.dec.as_mut_slice();
         for _k in 0..16 {
             let mut ch = (p << 2).wrapping_add(1);
             if ch >= n {
                 break;
             }
             let ku = if ch.wrapping_add(3) < n {
-                let k0 = unsafe ha[ch];
-                let k1 = unsafe ha[ch.wrapping_add(1)];
-                let k2 = unsafe ha[ch.wrapping_add(2)];
-                let k3 = unsafe ha[ch.wrapping_add(3)];
+                let k0 = ha[ch];
+                let k1 = ha[ch.wrapping_add(1)];
+                let k2 = ha[ch.wrapping_add(2)];
+                let k3 = ha[ch.wrapping_add(3)];
                 let m01 = pick(k1 > k0, k1, k0);
                 let i01: usize = pick(k1 > k0, 1, 0);
                 let m23 = pick(k3 > k2, k3, k2);
@@ -3393,17 +3341,17 @@ extend Sat {
                 ch = ch.wrapping_add(pick(m23 > m01, i23, i01));
                 best
             } else {
-                let mut best = unsafe ha[ch];
+                let mut best = ha[ch];
                 let mut best_ch = ch;
                 if ch.wrapping_add(1) < n {
-                    let kr = unsafe ha[ch.wrapping_add(1)];
+                    let kr = ha[ch.wrapping_add(1)];
                     if kr > best {
                         best = kr;
                         best_ch = ch.wrapping_add(1);
                     }
                 }
                 if ch.wrapping_add(2) < n {
-                    let kr = unsafe ha[ch.wrapping_add(2)];
+                    let kr = ha[ch.wrapping_add(2)];
                     if kr > best {
                         best = kr;
                         best_ch = ch.wrapping_add(2);
@@ -3415,11 +3363,11 @@ extend Sat {
             if ku <= kv {
                 break;
             }
-            unsafe ha[p] = ku;
-            unsafe dp[(ku ^ HVAR_MASK) as usize & HVAR_MASK as usize].hpos = p as u32;
+            ha[p] = ku;
+            dp[(ku ^ HVAR_MASK) as usize & HVAR_MASK as usize].hpos = p as u32;
             p = ch;
         }
-        unsafe ha[p] = kv;
-        unsafe dp[(kv ^ HVAR_MASK) as usize & HVAR_MASK as usize].hpos = p as u32;
+        ha[p] = kv;
+        dp[(kv ^ HVAR_MASK) as usize & HVAR_MASK as usize].hpos = p as u32;
     }
 }

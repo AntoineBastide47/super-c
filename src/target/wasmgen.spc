@@ -7140,7 +7140,7 @@ extend Gen {
                 } else {
                     ast::pick(s2 < 2 * n, nr + s2 - n, 0)
                 };
-                unsafe idx[j as usize] = (src * eb + j % eb) as u8;
+                idx[j as usize] = (src * eb + j % eb) as u8;
             }
             self.vget(t.a);
             self.vget(t.b);
@@ -7253,7 +7253,7 @@ extend Gen {
             self.vget(t.b);
             self.sop(V_EXTMUL[k] + u + 1);
             for j in 0..16u32 {
-                unsafe idx[j as usize] = (j / eb * 2 * eb + eb + j % eb) as u8;
+                idx[j as usize] = (j / eb * 2 * eb + eb + j % eb) as u8;
             }
             self.shuffle(&idx);
         } else if op >= O_FADD && op <= O_FNEG || op == O_FSQRT {
@@ -7287,7 +7287,7 @@ extend Gen {
             self.vget(t.b);
             self.sop(V_EXTMUL[0] + 3);
             for j in 0..16u32 {
-                unsafe idx[j as usize] = (2 * j) as u8;
+                idx[j as usize] = (2 * j) as u8;
             }
             self.shuffle(&idx);
         } else {
@@ -7430,7 +7430,7 @@ extend Gen {
             }
             let x = self.vlocal(t.a);
             for j in 0..16u32 {
-                unsafe idx[j as usize] = (8 + j % 8) as u8;
+                idx[j as usize] = (8 + j % 8) as u8;
             }
             for half in 0..2u32 {
                 self.c.local(w::LOCAL_GET, self.fp);
@@ -7470,7 +7470,7 @@ extend Gen {
                 }
             }
             for j in 0..16u32 {
-                unsafe idx[j as usize] = if op == O_TRUNC {
+                idx[j as usize] = if op == O_TRUNC {
                     (j / te * fe + j % te) as u8
                 } else {
                     (j + ast::pick(j >= 8, 8u32, 0)) as u8
@@ -7483,7 +7483,7 @@ extend Gen {
             // Each lane's low bytes.
             self.vget_one(t.a);
             for j in 0..16u32 {
-                unsafe idx[j as usize] = (j / te % (16 / fe) * fe + j % te) as u8;
+                idx[j as usize] = (j / te % (16 / fe) * fe + j % te) as u8;
             }
             self.shuffle(&idx);
         } else if op == O_FPEXT {
@@ -7665,8 +7665,8 @@ extend Gen {
                     0
                 };
                 let y = ast::pick(x < 2 * n, x, 0);
-                unsafe idx[j as usize] = (ast::pick(y < n, y, 16 / eb + y - n) * eb + j % eb) as u8;
-                unsafe idx3[j as usize] = if x < 2 * n {
+                idx[j as usize] = (ast::pick(y < n, y, 16 / eb + y - n) * eb + j % eb) as u8;
+                idx3[j as usize] = if x < 2 * n {
                     j as u8
                 } else {
                     (16 + (x - 2 * n) * eb + j % eb) as u8
@@ -7690,7 +7690,7 @@ extend Gen {
             let eb = type_bytes(lt, 4);
             let mut idx: [u8; 16] = [0; 16];
             for j in 0..16u32 {
-                unsafe idx[j as usize] = (j / eb * eb + eb - 1 - j % eb) as u8;
+                idx[j as usize] = (j / eb * eb + eb - 1 - j % eb) as u8;
             }
             self.vget_one(a);
             self.shuffle(&idx);
@@ -7949,7 +7949,7 @@ extend Gen {
         let mut h = lanes(self.vt(a)) / 2;
         while h != 0 {
             for j in 0..16u32 {
-                unsafe idx[j as usize] = (j + h * eb & 15) as u8;
+                idx[j as usize] = (j + h * eb & 15) as u8;
             }
             if src == acc {
                 self.c.local(ast::pick(pair, w::LOCAL_SET, w::LOCAL_TEE), acc);

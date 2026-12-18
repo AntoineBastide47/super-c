@@ -227,12 +227,6 @@ extend Liveness {
         // Monotone bound: rows only gain bits, so a block's visit changes its rows at most 2 * 64 * w
         // times, and each change queues at most the block's predecessors.
         let bound = c.nblocks as u64 + 128 * c.succ.len() as u64 * w as u64;
-        // Rows are sized once above; every `base/succ*w + k` is `< nblocks*w = row.len()`, so the
-        // per-word inner loop indexes unchecked (super-c has no BCE pass, so this drops it by hand).
-        let pin = lv.live_in.as_mut_ptr();
-        let pout = lv.live_out.as_mut_ptr();
-        let puse = f.luse.as_ptr();
-        let pdef = f.ldef.as_ptr();
         while lv.s_queue.len() != 0 {
             let bi = lv.s_queue[lv.s_queue.len() - 1];
             let _ = lv.s_queue.pop();
@@ -242,19 +236,17 @@ extend Liveness {
             for k in 0..w {
                 let mut o: u64 = 0;
                 for s in c.succ_start[bi as usize]..c.succ_start[bi as usize + 1] {
-                    o = o | unsafe *(pin + (c.succ[s as usize] * w + k) as usize);
+                    o = o | lv.live_in[(c.succ[s as usize] * w + k) as usize];
                 }
-                unsafe {
-                    let bk = base + k as usize;
-                    if o != *(pout + bk) {
-                        *(pout + bk) = o;
-                        changed = true;
-                    }
-                    let inw = *(puse + bk) | o & ~*(pdef + bk);
-                    if inw != *(pin + bk) {
-                        *(pin + bk) = inw;
-                        changed = true;
-                    }
+                let bk = base + k as usize;
+                if o != lv.live_out[bk] {
+                    lv.live_out[bk] = o;
+                    changed = true;
+                }
+                let inw = f.luse[bk] | o & ~f.ldef[bk];
+                if inw != lv.live_in[bk] {
+                    lv.live_in[bk] = inw;
+                    changed = true;
                 }
             }
             if changed {
@@ -295,35 +287,19 @@ struct FlowCtx {
     pub(package) mm: Vector<u64>,
 }
 
-// Unchecked bit ops on a dataflow row. Precondition (held everywhere they are called): `i` is a
-// move-path id < npaths and `v` holds ceil(npaths/64) words, so `w = i/64 < v.len()`. The
-// id<npaths<->word-count invariant is not one bounds-check elimination proves, so this hot inner
-// loop drops the guard by hand.
 const fn bit_get(v: &Vector<u64>, i: u32) bool {
     let w = (i / 64) as usize;
-    return (unsafe *(v.as_ptr() + w) >> (i & 63) as u64 & 1u64) != 0;
+    return (v[w] >> (i & 63) as u64 & 1u64) != 0;
 }
 
 const fn bit_set(v: &mut Vector<u64>, i: u32) {
     let w = (i / 64) as usize;
-    unsafe {
-        let p = v.as_mut_ptr() + w;
-        *p = *p | 1u64 << (i & 63) as u64;
-    }
+    v[w] |= 1u64 << (i & 63) as u64;
 }
 
 const fn bit_clear(v: &mut Vector<u64>, i: u32) {
     let w = (i / 64) as usize;
-    unsafe {
-        let p = v.as_mut_ptr() + w;
-        *p = *p & ~(1u64 << (i & 63) as u64);
-    }
-}
-
-// Copy the `w` words at `src` to `dst`. Unsafe: the caller promises `w` valid words at each, in rows
-// that do not overlap. As views, a `[]mut` and a `[]` are apart, so the copy needs no overlap check.
-unsafe const fn copy_row(dst: *mut u64, src: *const u64, w: usize) {
-    copy_words(unsafe SliceMut::<u64> { ptr: dst, len: w }, unsafe Slice::<u64> { ptr: src, len: w });
+    v[w] &= ~(1u64 << (i & 63) as u64);
 }
 
 const fn copy_words(dst: []mut u64, src: []u64) {
@@ -587,15 +563,7 @@ extend MoveFlow {
         // Monotone bound: a block's entry row changes once on first reach, then only when one of
         // its 3 * npaths bits flips one way; each change queues the block at most once.
         let bound = 2 * c.nblocks as u64 + 3 * c.succ.len() as u64 * npaths as u64;
-        // Raw row pointers: mf.mi/di/mm and ctx.mi/di/mm are sized once above and never grow inside
-        // the fixpoint (errors only accumulate under `fused`/reporting replays), so these stay
-        // valid. Every `base/tb + k` is `< nblocks*w = row.len()`, so the per-word loops index unchecked.
-        let pmi = mf.mi.as_mut_ptr();
-        let pdi = mf.di.as_mut_ptr();
-        let pmm = mf.mm.as_mut_ptr();
-        let qmi = mf.s_ctx.mi.as_mut_ptr();
-        let qdi = mf.s_ctx.di.as_mut_ptr();
-        let qmm = mf.s_ctx.mm.as_mut_ptr();
+        let wu = w as usize;
         loop {
             let mut bi: u32 = 0;
             let mut sweep = false;
@@ -617,10 +585,7 @@ extend MoveFlow {
             let base = (bi * w) as usize;
             // A block with no move events has an identity transfer, so its exit state IS its entry
             // row: skip the copy-to-ctx and the event pass, and propagate straight from mf's row.
-            let mut smi = pmi;
-            let mut sdi = pdi;
-            let mut smm = pmm;
-            let mut soff = base;
+            let mut from_ctx = false;
             // The fused single pass replays the full stream (reads feed its reporting); the silent
             // queue replays stream only the state-changing events, so read-only blocks keep the
             // identity fast path.
@@ -631,11 +596,9 @@ extend MoveFlow {
                 ee = f.mev_start[bi as usize + 1];
             }
             if es != ee {
-                unsafe {
-                    copy_row(qmi, pmi + base, w as usize);
-                    copy_row(qdi, pdi + base, w as usize);
-                    copy_row(qmm, pmm + base, w as usize);
-                }
+                copy_words(mf.s_ctx.mi[0..wu], mf.mi[base..base + wu]);
+                copy_words(mf.s_ctx.di[0..wu], mf.di[base..base + wu]);
+                copy_words(mf.s_ctx.mm[0..wu], mf.mm[base..base + wu]);
                 for e in es..ee {
                     let ev = if fused {
                         *f.events.at(e as usize)
@@ -644,10 +607,7 @@ extend MoveFlow {
                     };
                     mf.s_ctx.step(forest, &ev, &mut mf.s_scratch, &mut mf.s_sub, fused, &mut mf.errs);
                 }
-                smi = qmi;
-                sdi = qdi;
-                smm = qmm;
-                soff = 0;
+                from_ctx = true;
             }
             for s in c.succ_start[bi as usize]..c.succ_start[bi as usize + 1] {
                 let t = c.succ[s as usize];
@@ -655,26 +615,43 @@ extend MoveFlow {
                 let mut changed = false;
                 if !mf.s_reached[t as usize] {
                     mf.s_reached.set(t as usize, true);
-                    // `bi` was reached before its visit (an earlier predecessor in the sweep, or the queue),
-                    // so `t`, not reached yet, is another block: its row is apart from the source row.
-                    unsafe {
-                        copy_row(pmi + tb, smi + soff, w as usize);
-                        copy_row(pdi + tb, sdi + soff, w as usize);
-                        copy_row(pmm + tb, smm + soff, w as usize);
+                    if from_ctx {
+                        copy_words(mf.mi[tb..tb + wu], mf.s_ctx.mi[0..wu]);
+                        copy_words(mf.di[tb..tb + wu], mf.s_ctx.di[0..wu]);
+                        copy_words(mf.mm[tb..tb + wu], mf.s_ctx.mm[0..wu]);
+                    } else {
+                        for k in 0..wu {
+                            mf.mi[tb + k] = mf.mi[base + k];
+                            mf.di[tb + k] = mf.di[base + k];
+                            mf.mm[tb + k] = mf.mm[base + k];
+                        }
                     }
                     changed = true;
                 } else {
-                    for k in 0..w as usize {
-                        unsafe {
-                            let mi2 = *(pmi + tb + k) | *(smi + soff + k);
-                            let di2 = *(pdi + tb + k) & *(sdi + soff + k);
-                            let mm2 = *(pmm + tb + k) | *(smm + soff + k);
-                            if mi2 != *(pmi + tb + k) || mm2 != *(pmm + tb + k) || di2 != *(pdi + tb + k) {
-                                *(pmi + tb + k) = mi2;
-                                *(pdi + tb + k) = di2;
-                                *(pmm + tb + k) = mm2;
-                                changed = true;
-                            }
+                    for k in 0..wu {
+                        let smi_k = if from_ctx {
+                            mf.s_ctx.mi[k]
+                        } else {
+                            mf.mi[base + k]
+                        };
+                        let sdi_k = if from_ctx {
+                            mf.s_ctx.di[k]
+                        } else {
+                            mf.di[base + k]
+                        };
+                        let smm_k = if from_ctx {
+                            mf.s_ctx.mm[k]
+                        } else {
+                            mf.mm[base + k]
+                        };
+                        let mi2 = mf.mi[tb + k] | smi_k;
+                        let di2 = mf.di[tb + k] & sdi_k;
+                        let mm2 = mf.mm[tb + k] | smm_k;
+                        if mi2 != mf.mi[tb + k] || mm2 != mf.mm[tb + k] || di2 != mf.di[tb + k] {
+                            mf.mi[tb + k] = mi2;
+                            mf.di[tb + k] = di2;
+                            mf.mm[tb + k] = mm2;
+                            changed = true;
                         }
                     }
                 }
@@ -716,11 +693,9 @@ extend MoveFlow {
                     continue;
                 }
             }
-            unsafe {
-                copy_row(qmi, pmi + base, w as usize);
-                copy_row(qdi, pdi + base, w as usize);
-                copy_row(qmm, pmm + base, w as usize);
-            }
+            copy_words(mf.s_ctx.mi[0..wu], mf.mi[base..base + wu]);
+            copy_words(mf.s_ctx.di[0..wu], mf.di[base..base + wu]);
+            copy_words(mf.s_ctx.mm[0..wu], mf.mm[base..base + wu]);
             for e in f.ev_start[bi as usize]..f.ev_start[bi as usize + 1] {
                 let ev = *f.events.at(e as usize);
                 mf.s_ctx.step(forest, &ev, &mut mf.s_scratch, &mut mf.s_sub, true, &mut mf.errs);

@@ -134,7 +134,7 @@ const fn is_decl(h: loader::LookupHit, m: ModuleId, n: NodeId) bool {
 pub(package) fn niche_kind_of(p: &loader::Package, a: &Ast, d: NicheDecls, t: TypeId) u8 {
     let y = *a.type_at(t);
     if y.kind == TypeKind::TYPE_BUILTIN && y.has_pat() && !a.type_concrete(y.pat()) {
-        return if bt_is_unsigned(unsafe y.as_data.builtin) {
+        return if bt_is_unsigned(y.builtin()) {
             NK_RANGE
         } else {
             NK_IRANGE
@@ -165,7 +165,7 @@ pub(package) fn niche_kind(p: &loader::Package, a: &Ast, d: NicheDecls, t: TypeI
         return NK_REF;
     }
     if y.kind == TypeKind::TYPE_BUILTIN {
-        let bt = unsafe y.as_data.builtin;
+        let bt = y.builtin();
         let mut v = i128::zero();
         if y.has_pat() && pat_free(a, y.pat(), bt, target_for(p.arch).ptr == 4, &mut v) {
             return if bt_is_unsigned(bt) {
@@ -181,7 +181,7 @@ pub(package) fn niche_kind(p: &loader::Package, a: &Ast, d: NicheDecls, t: TypeI
         };
     }
     if y.kind == TypeKind::TYPE_ENUM {
-        let ea = unsafe &*p.module_ast_const(y.module);
+        let ea = p.module_ast_const(y.module);
         let dn = y.as_data.decl;
         let n = ea.ext(dn).aggregate.members.len as u64;
         if ea.enum_has_payload(dn) || ea.enum_explicit(dn) || c_enum(p, y.module, dn) {
@@ -244,7 +244,7 @@ pub(package) fn niche_of(p: &loader::Package, a: &Ast, k: u8, t: TypeId) Niche {
     }
     if k == NK_ENUM {
         let y = *a.type_at(t);
-        let ea = unsafe &*p.module_ast_const(y.module);
+        let ea = p.module_ast_const(y.module);
         let dn = y.as_data.decl;
         return Niche {
             kind: k,
@@ -260,7 +260,7 @@ pub(package) fn niche_of(p: &loader::Package, a: &Ast, k: u8, t: TypeId) Niche {
         let y = *a.type_at(t);
         let (mut lo, mut hi, mut has_lo, mut has_hi) = (i128::zero(), i128::zero(), false, false);
         let _ = pat_range(a, y.pat(), &mut lo, &mut hi, &mut has_lo, &mut has_hi);
-        return range_niche(p, unsafe y.as_data.builtin, lo, hi, has_lo, has_hi);
+        return range_niche(p, y.builtin(), lo, hi, has_lo, has_hi);
     }
     return Niche { kind: k, off: 0, bytes: ptr, none: 0 };
 }
@@ -270,13 +270,13 @@ pub(package) fn niche_of(p: &loader::Package, a: &Ast, k: u8, t: TypeId) Niche {
 /// the enum's tags is negative, so that a discriminant reads as i32, else u32. False when an explicit
 /// value does not fold.
 pub(package) fn variant_tag(p: &loader::Package, dm: ModuleId, dn: NodeId, idx: i64, tag: &mut i64, neg: &mut bool) bool {
-    let da = unsafe &*p.module_ast_const(dm);
+    let da = p.module_ast_const(dm);
     let ms = da.ext(dn).aggregate.members;
     let cev = p.cir as *mut iri::Interp;
     let mut cur: i64 = 0 - 1;
     *neg = false;
     for i in 0..ms.len {
-        let vid = unsafe da.list(ms)[i as usize];
+        let vid = da.list(ms)[i as usize];
         if da.at_const(vid).as_data.variant.value == NODE_NONE {
             cur += 1;
         } else {
@@ -298,7 +298,7 @@ pub(package) fn variant_tag(p: &loader::Package, dm: ModuleId, dn: NodeId, idx: 
 /// of the first other variant, else `v`'s plus one where the width holds it, as the bits the tag's
 /// store writes (sign-extended to 64). False when no value is free or a discriminant does not fold.
 pub(package) fn variant_none(p: &loader::Package, dm: ModuleId, dn: NodeId, v: i64, bytes: u32, out: &mut u64) bool {
-    let n = (unsafe &*p.module_ast_const(dm)).ext(dn).aggregate.members.len as i64;
+    let n = p.module_ast_const(dm).ext(dn).aggregate.members.len as i64;
     let mut tag: i64 = 0;
     let mut neg = false;
     if n > 1 {
@@ -331,14 +331,12 @@ pub(package) fn bare_int(p: &loader::Package, dm: ModuleId, dn: NodeId) u8 {
     if c_enum(p, dm, dn) {
         return 4 | ENUM_INT_SIGNED;
     }
-    return (unsafe &*p.module_ast_const(dm)).enum_int(dn);
+    return p.module_ast_const(dm).enum_int(dn);
 }
 
 // Whether enum `dn` of module `dm` keeps the C shape: it is `extern`, or C code reads it.
 fn c_enum(p: &loader::Package, dm: ModuleId, dn: NodeId) bool {
-    return unsafe (unsafe &*p.module_ast_const(dm)).ext(dn).aggregate.is_extern || p.c_shaped.contains(
-        &(dm as u64 << 32 | dn as u64),
-    );
+    return p.module_ast_const(dm).ext_agg(dn).is_extern || p.c_shaped.contains(&(dm as u64 << 32 | dn as u64));
 }
 
 const NONE: u32 = 0xFFFFFFFF;
@@ -438,7 +436,7 @@ pub(package) fn place_members(ms: &mut Vector<MemberAt>, from: usize, is_union: 
 const fn field_prefix(ast: &Ast, list: NodeList) u32 {
     let mut n: u32 = 0;
     for i in 0..list.len {
-        let mid = unsafe ast.list(list)[i as usize];
+        let mid = ast.list(list)[i as usize];
         if ast.at_const(mid).kind != NodeKind::NODE_FIELD {
             continue;
         }
@@ -492,10 +490,17 @@ lemma pow2_divides(i: u32, j: u32)
 /// parameters of its declaration in `da`, below `parent`.
 pub(package) fn inst_frame(da: &Ast, it: &TyInstance, argm: ModuleId, parent: *const LayoutEnv) LayoutEnv {
     let gens = da.ext(it.decl).aggregate.generics;
-    let mut frame = LayoutEnv { parent: parent, penv: parent, pmod: it.module, params: da.list(gens), argm: argm, n: 0 };
+    let mut frame = LayoutEnv {
+        parent: parent,
+        penv: parent,
+        pmod: it.module,
+        params: da.list(gens).as_ptr(),
+        argm: argm,
+        n: 0,
+    };
     let mut i: u32 = 0;
     while i < gens.len && i as u8 < it.n && frame.n < 8 {
-        unsafe frame.args[frame.n as usize] = unsafe it.args[i as usize];
+        frame.args[frame.n as usize] = it.args[i as usize];
         frame.n = frame.n + 1;
         i = i + 1;
     }
@@ -507,7 +512,7 @@ fn closure_inst_frame(da: &Ast, it: &TyInstance, argm: ModuleId, parent: *const 
     let mut frame = LayoutEnv { parent: parent, penv: parent, pmod: it.module, params: pbuf, argm: argm, n: 0 };
     let mut i: u32 = 0;
     while i < np && i as u8 < it.n && frame.n < 8 {
-        unsafe frame.args[frame.n as usize] = unsafe it.args[i as usize];
+        frame.args[frame.n as usize] = it.args[i as usize];
         frame.n = frame.n + 1;
         i = i + 1;
     }
@@ -852,7 +857,7 @@ extend Svc {
             if has_hi && (py.qualifier & PK_HI_EXCL) != 0 {
                 hi = hi - i128::one();
             }
-            return range_niche(self.p(), unsafe ry.as_data.builtin, lo, hi, has_lo, has_hi).kind != NK_NONE;
+            return range_niche(self.p(), ry.builtin(), lo, hi, has_lo, has_hi).kind != NK_NONE;
         }
         let k = niche_kind(self.p(), self.a(rm), self.nd, rt);
         if k != NK_BOX {
@@ -898,7 +903,7 @@ extend Svc {
         self.cache.clear();
     }
 
-    const fn p(self: &Self) &loader::Package {
+    const fn p<'a>(self: &Self) &'a loader::Package {
         return unsafe &*self.pkg;
     }
 
@@ -911,7 +916,7 @@ extend Svc {
     }
 
     const fn a(self: &Self, m: ModuleId) &Ast {
-        return unsafe &*self.p().module_ast_const(m);
+        return self.p().module_ast_const(m);
     }
 
     fn attr(self: &Self, m: ModuleId, decl: NodeId, kind: AttrKind) *const Attr {
@@ -969,7 +974,7 @@ extend Svc {
         let l = *self.a(m).const_lin_at(ly.as_data.inst);
         let mut sum = l.k;
         for i in 0..l.n {
-            let pd = unsafe l.p[i as usize];
+            let pd = l.p[i as usize];
             let mut v = i128::zero();
             if self.a(pd.module).at_const(pd.node).kind != NodeKind::NODE_GENERIC_PARAM || !self.param_val(
                 pd.module,
@@ -977,7 +982,7 @@ extend Svc {
                 env,
                 depth,
                 &mut v,
-            ) || !lin_acc(&mut sum, unsafe l.c[i as usize], v) {
+            ) || !lin_acc(&mut sum, l.c[i as usize], v) {
                 return false;
             }
         }
@@ -996,11 +1001,11 @@ extend Svc {
             let mut sum = s.lin.k;
             let mut bound = true;
             for t in 0..s.lin.n {
-                let c = unsafe s.lin.c[t as usize];
+                let c = s.lin.c[t as usize];
                 if c.is_zero() {
                     continue;
                 }
-                let pd = unsafe s.lin.p[t as usize];
+                let pd = s.lin.p[t as usize];
                 let mut v = i128::zero();
                 if !self.param_val(pd.module, pd.node, env, 0, &mut v) || !lin_acc(&mut sum, c, v) {
                     bound = false;
@@ -1095,7 +1100,7 @@ extend Svc {
     fn layout_raw(self: &mut Self, m: ModuleId, t: TypeId, env: *const LayoutEnv, depth: i32) Layout {
         let y = *self.a(m).type_at(t);
         if y.kind == TypeKind::TYPE_BUILTIN {
-            let b = unsafe y.as_data.builtin;
+            let b = y.builtin();
             if b == BuiltinType::BT_BOOL || b == BuiltinType::BT_CHAR || b == BuiltinType::BT_I8 || b == BuiltinType::BT_U8 {
                 return Layout { ok: true, size: 1, align: 1 };
             }
@@ -1294,7 +1299,7 @@ extend Svc {
     /// else its leading `@ordered` fields. The others follow by alignment, largest first.
     pub(package) fn ordered_prefix(self: &Self, dm: ModuleId, dn: NodeId) u32 {
         let ast = self.a(dm);
-        let agg = unsafe ast.ext(dn).aggregate;
+        let agg = ast.ext_agg(dn);
         if agg.is_union || agg.is_extern || self.attr(dm, dn, AttrKind::ATTR_PACKED) != null || self.attr(
             dm,
             dn,
@@ -1331,7 +1336,7 @@ extend Svc {
     ) u32 {
         let base = self.ms.len();
         for i in 0..list.len {
-            let mid = unsafe self.a(dm).list(list)[i as usize];
+            let mid = self.a(dm).list(list)[i as usize];
             if !all && self.a(dm).at_const(mid).kind != NodeKind::NODE_FIELD {
                 continue;
             }
@@ -1392,7 +1397,7 @@ extend Svc {
 
     fn aggregate_layout_raw(self: &mut Self, dm: ModuleId, dn: NodeId, env: *const LayoutEnv, depth: i32) Layout {
         let ap = self.p().module_ast_const(dm);
-        let ast = unsafe &*ap;
+        let ast = ap;
         let dkind = ast.at_const(dn).kind;
         if env != null && !self.steps_hold(dm, dn, env) {
             return Layout { ok: false };
@@ -1404,12 +1409,12 @@ extend Svc {
         if dkind != NodeKind::NODE_STRUCT {
             return Layout { ok: false };
         }
-        if unsafe ast.ext(dn).aggregate.is_generative {
+        if ast.ext_agg(dn).is_generative {
             self.pending += 1;
             return Layout { ok: false };
         }
-        let is_union = unsafe ast.ext(dn).aggregate.is_union;
-        let is_tuple = unsafe ast.ext(dn).aggregate.is_tuple;
+        let is_union = ast.ext_agg(dn).is_union;
+        let is_tuple = ast.ext_agg(dn).is_tuple;
         let mut acc = LayoutAcc { is_union: is_union };
         acc.packed = self.attr(dm, dn, AttrKind::ATTR_PACKED) != null;
         let fs = ast.ext(dn).aggregate.members;
@@ -1447,7 +1452,7 @@ extend Svc {
     // A payload enum's shape under `env` (a payload-less enum is its integer, `bare_int`).
     fn enum_shape(self: &mut Self, dm: ModuleId, dn: NodeId, env: *const LayoutEnv, depth: i32) EnumLayout {
         let ap = self.p().module_ast_const(dm);
-        let ast = unsafe &*ap;
+        let ast = ap;
         let ms = ast.ext(dn).aggregate.members;
         if !ast.enum_has_payload(dn) {
             // An explicit discriminant's integer is known once the enum's check recorded it.
@@ -1468,7 +1473,7 @@ extend Svc {
         let mut sv = NODE_NONE;
         let mut nv = NODE_NONE;
         if ast.niche_shape(dn, &mut sv, &mut nv) {
-            let pid = unsafe ast.list(ast.at_const(sv).as_data.variant.payload)[0];
+            let pid = ast.list(ast.at_const(sv).as_data.variant.payload)[0];
             if self.niche_on(dm, ast.member_ty(pid), env, depth) {
                 let pl = self.member_layout(dm, pid, env, depth);
                 if !pl.ok {
@@ -1479,7 +1484,7 @@ extend Svc {
         }
         let mut un = LayoutAcc { is_union: true };
         for i in 0..ms.len {
-            let mid = unsafe ast.list(ms)[i as usize];
+            let mid = ast.list(ms)[i as usize];
             let pl = ast.at_const(mid).as_data.variant.payload;
             if pl.len == 0 {
                 continue;
@@ -1553,7 +1558,7 @@ extend Svc {
 
     // The byte offset of field `fdecl` of declaration `(dm, dn)` under `env`, or -1.
     fn offset_in(self: &mut Self, dm: ModuleId, dn: NodeId, env: *const LayoutEnv, fdecl: NodeId) i64 {
-        let ast = unsafe &*self.p().module_ast_const(dm);
+        let ast = self.p().module_ast_const(dm);
         if ast.at_const(dn).kind != NodeKind::NODE_STRUCT {
             return -1;
         }
@@ -1562,7 +1567,7 @@ extend Svc {
         let base = self.members(dm, dn, env);
         if base != NONE {
             for k in base as usize..self.ms.len() {
-                if unsafe ast.list(fs)[self.ms[k].pos as usize] == fdecl {
+                if ast.list(fs)[self.ms[k].pos as usize] == fdecl {
                     r = self.ms[k].off as i64;
                 }
             }
@@ -1575,7 +1580,7 @@ extend Svc {
     // `ms` from the returned base (NONE without a layout); the caller truncates.
     fn members(self: &mut Self, dm: ModuleId, dn: NodeId, env: *const LayoutEnv) u32 {
         self.offsets.insert(dm as u64 << 32 | dn as u64);
-        let agg = unsafe self.a(dm).ext(dn).aggregate;
+        let agg = self.a(dm).ext_agg(dn);
         let mut acc = LayoutAcc { is_union: agg.is_union };
         acc.packed = self.attr(dm, dn, AttrKind::ATTR_PACKED) != null;
         let base = self.ordered(
@@ -1685,7 +1690,7 @@ extend Svc {
         if !el.ok {
             return -1;
         }
-        let ast = unsafe &*self.p().module_ast_const(dm);
+        let ast = self.p().module_ast_const(dm);
         if el.niche || !ast.enum_has_payload(dn) {
             return el.size as i64;
         }

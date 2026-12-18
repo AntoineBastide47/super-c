@@ -345,7 +345,7 @@ extend Lower {
     }
 
     const fn ast(c: &cbe::CEmit, m: ModuleId) &'static Ast {
-        return unsafe &*(*c.pkg).module_syntax(m);
+        return unsafe (*c.pkg).module_syntax(m);
     }
 
     // The file id of module `m`'s source, added once.
@@ -499,7 +499,7 @@ extend Lower {
         let pb = self.pkg.ptr_bytes;
         let ptr = TyI { cls: VC_SCALAR, mty: T_PTR, size: pb, align: pb };
         if y.kind == TypeKind::TYPE_BUILTIN {
-            let bt = unsafe y.as_data.builtin;
+            let bt = y.builtin();
             *out = if bt == BuiltinType::BT_VOID {
                 TyI { cls: VC_ZST, mty: T_NONE, size: 0, align: 1 }
             } else if bt == BuiltinType::BT_C32 {
@@ -705,7 +705,7 @@ extend Lower {
         if y.kind != TypeKind::TYPE_BUILTIN {
             return false;
         }
-        let bt = unsafe y.as_data.builtin;
+        let bt = y.builtin();
         return bt == BuiltinType::BT_I8 || bt == BuiltinType::BT_I16 || bt == BuiltinType::BT_I32 || bt == BuiltinType::BT_I64 || bt == BuiltinType::BT_ISIZE;
     }
 
@@ -738,7 +738,7 @@ extend Lower {
         if y.kind != TypeKind::TYPE_BUILTIN {
             return BT_VOID;
         }
-        return unsafe y.as_data.builtin;
+        return y.builtin();
     }
 
     // The name of the aggregate declaration of resolved `(rm, rt)` (an instance's generic one), "" else.
@@ -834,11 +834,11 @@ extend Lower {
         let mut roffs = replace(&mut self.rs_offs, Vector::<u32>::new());
         pts.truncate(0);
         for i in 0..fd.params.len {
-            pts.push(a.type_of(unsafe a.list(fd.params)[i as usize]));
+            pts.push(a.type_of(a.list(fd.params)[i as usize]));
         }
         rts.truncate(0);
         for i in 0..fd.returns.len {
-            let rn = unsafe a.list(fd.returns)[i as usize];
+            let rn = a.list(fd.returns)[i as usize];
             let n = a.at_const(rn);
             rts.push(a.type_of(ast::pick(n.kind == NodeKind::NODE_PARAMETER, n.as_data.parameter.ty, rn)));
         }
@@ -1031,7 +1031,7 @@ extend Lower {
         }
         if y.kind == TypeKind::TYPE_BUILTIN {
             // c32, c64: two floats; va_list: pointers.
-            let bt = unsafe y.as_data.builtin;
+            let bt = y.builtin();
             let ft = ast::pick(bt == BuiltinType::BT_C32, T_F32, T_F64);
             if bt == BuiltinType::BT_C32 || bt == BuiltinType::BT_C64 {
                 Lower::push_leaf(out, off, ft);
@@ -1267,7 +1267,7 @@ extend Lower {
                 );
             }
             for i in 0..ms.len {
-                let vid = unsafe a.list(ms)[i as usize];
+                let vid = a.list(ms)[i as usize];
                 let pl = a.at_const(vid).as_data.variant.payload;
                 let base = if bases.len() != 0 {
                     bases[i as usize]
@@ -1281,7 +1281,7 @@ extend Lower {
                     return false;
                 }
                 for k in 0..pl.len {
-                    let pid = unsafe a.list(pl)[k as usize];
+                    let pid = a.list(pl)[k as usize];
                     let (gm, gt) = self.grounded(c, dm, a.member_ty(pid));
                     let off = el.payload_off + self.placed_off(base, k);
                     out.push(FieldAt { m: gm, t: gt, off: off, idx: k, node: pid, variant: vid });
@@ -1294,8 +1294,8 @@ extend Lower {
             self.fenum = el;
             return true;
         }
-        let is_union = unsafe a.ext(dn).aggregate.is_union;
-        let is_tuple = unsafe a.ext(dn).aggregate.is_tuple;
+        let is_union = a.ext_agg(dn).is_union;
+        let is_tuple = a.ext_agg(dn).is_tuple;
         let packed = a.attr_of(dn, AttrKind::ATTR_PACKED) != null;
         let mut size: u64 = 0;
         let mut al: u64 = 1;
@@ -1315,7 +1315,7 @@ extend Lower {
         }
         let mut idx: u32 = 0;
         for i in 0..ms.len {
-            let fid = unsafe a.list(ms)[i as usize];
+            let fid = a.list(ms)[i as usize];
             if !is_tuple && a.at_const(fid).kind != NodeKind::NODE_FIELD {
                 continue;
             }
@@ -1357,7 +1357,7 @@ extend Lower {
         let base = self.lms.len();
         let a = Lower::ast(c, dm);
         for i in 0..list.len {
-            let mid = unsafe a.list(list)[i as usize];
+            let mid = a.list(list)[i as usize];
             if !all && a.at_const(mid).kind != NodeKind::NODE_FIELD {
                 continue;
             }
@@ -1414,7 +1414,7 @@ extend Lower {
         let mut nn = NODE_NONE;
         let nk = c.mg.niche(dm, dn, &mut ns, &mut nn);
         if nk.kind != lay::NK_NONE {
-            let mt = a.member_ty(unsafe a.list(a.at_const(ns).as_data.variant.payload)[0]);
+            let mt = a.member_ty(a.list(a.at_const(ns).as_data.variant.payload)[0]);
             let mut ti = TyI { cls: 0 };
             if !self.ty(c, dm, mt, &mut ti) {
                 return self.fail("payload-type");
@@ -1435,7 +1435,7 @@ extend Lower {
         let mut usize9: u32 = 0;
         let mut ualign: u32 = 1;
         for i in 0..ms.len {
-            let pl = a.at_const(unsafe a.list(ms)[i as usize]).as_data.variant.payload;
+            let pl = a.at_const(a.list(ms)[i as usize]).as_data.variant.payload;
             let mut size: u64 = 0;
             let mut al: u64 = 1;
             let base = self.placed(
@@ -1884,7 +1884,7 @@ extend Lower {
         }
         let it = *Lower::ast(c, rm).instance(y.as_data.inst);
         let a = Lower::ast(c, it.module);
-        return a.at_const(it.decl).kind == NodeKind::NODE_ENUM && !unsafe a.ext(it.decl).aggregate.is_extern;
+        return a.at_const(it.decl).kind == NodeKind::NODE_ENUM && !a.ext_agg(it.decl).is_extern;
     }
 
     // The type tag (`MEM_TBAA`) of an access of type `ty` to a typed place, none in a union member or
@@ -3204,7 +3204,7 @@ extend Lower {
         let a = Lower::ast(c, dm);
         let n = a.at_const(e);
         if n.kind == NodeKind::NODE_BINARY {
-            let b = unsafe n.as_data.binary;
+            let b = n.as_binary();
             if b.op == tt::TokenType::AmpersandAmpersand {
                 return Lower::is_self_field_null(c, dm, b.left, fname, depth - 1) || Lower::is_self_field_null(
                     c,
@@ -3218,8 +3218,8 @@ extend Lower {
                 let src = Lower::p(c).modules.at(dm as usize).source.as_str();
                 let ln = a.at_const(b.left);
                 let rn = a.at_const(b.right);
-                let l_null = ln.kind == NodeKind::NODE_LITERAL && unsafe ln.as_data.literal.token_type == tt::TokenType::Null;
-                let r_null = rn.kind == NodeKind::NODE_LITERAL && unsafe rn.as_data.literal.token_type == tt::TokenType::Null;
+                let l_null = ln.kind == NodeKind::NODE_LITERAL && ln.as_literal().token_type == tt::TokenType::Null;
+                let r_null = rn.kind == NodeKind::NODE_LITERAL && rn.as_literal().token_type == tt::TokenType::Null;
                 let fld = if r_null {
                     b.left
                 } else if l_null {
@@ -3228,7 +3228,7 @@ extend Lower {
                     NODE_NONE
                 };
                 if fld != NODE_NONE && (fld & ast::NODE_BODY) == 0 && a.at_const(fld).kind == NodeKind::NODE_MEMBER {
-                    let md = unsafe a.at_const(fld).as_data.member;
+                    let md = a.at_const(fld).as_member();
                     if !md.path && md.object != NODE_NONE && md.member != NODE_NONE && a.at_const(md.object).kind == NodeKind::NODE_IDENTIFIER && a.at_const(
                         md.member,
                     ).kind == NodeKind::NODE_IDENTIFIER {
@@ -3256,7 +3256,7 @@ extend Lower {
         let a = Lower::ast(c, dm);
         let n = a.at_const(e);
         if n.kind == NodeKind::NODE_BINARY {
-            let b = unsafe n.as_data.binary;
+            let b = n.as_binary();
             if b.op == tt::TokenType::AmpersandAmpersand {
                 return Lower::inv_owns_field(c, dm, b.left, fname, depth - 1) || Lower::inv_owns_field(
                     c,
@@ -3315,7 +3315,7 @@ extend Lower {
             }
         };
         if !ok_fn && a.at_const(cal).kind == NodeKind::NODE_MEMBER {
-            let cmd = unsafe a.at_const(cal).as_data.member;
+            let cmd = a.at_const(cal).as_member();
             if cmd.path && cmd.member != NODE_NONE && a.at_const(cmd.member).kind == NodeKind::NODE_IDENTIFIER {
                 let csp = a.at_const(cmd.member).as_data.name.text;
                 if src.slice(csp.start as usize, csp.end as usize) == "owns" {
@@ -3329,14 +3329,14 @@ extend Lower {
         if !ok_fn {
             return false;
         }
-        let mut arg0 = unsafe a.list(cd.args)[0];
+        let mut arg0 = a.list(cd.args)[0];
         if arg0 != NODE_NONE && (arg0 & ast::NODE_BODY) == 0 && a.at_const(arg0).kind == NodeKind::NODE_CAST {
             arg0 = a.at_const(arg0).as_data.cast.expression;
         }
         if arg0 == NODE_NONE || (arg0 & ast::NODE_BODY) != 0 || a.at_const(arg0).kind != NodeKind::NODE_MEMBER {
             return false;
         }
-        let md = unsafe a.at_const(arg0).as_data.member;
+        let md = a.at_const(arg0).as_member();
         if md.path || md.object == NODE_NONE || (md.object & ast::NODE_BODY) != 0 || md.member == NODE_NONE || (md.member & ast::NODE_BODY) != 0 {
             return false;
         }
@@ -3459,7 +3459,7 @@ extend Lower {
             y = Lower::resolved(c, em, y.as_data.arr.elem, &mut rm, &mut rt);
         }
         if y.kind == TypeKind::TYPE_BUILTIN {
-            return unsafe y.as_data.builtin != BuiltinType::BT_VOID && unsafe y.as_data.builtin != BuiltinType::BT_VALIST;
+            return y.builtin() != BuiltinType::BT_VOID && y.builtin() != BuiltinType::BT_VALIST;
         }
         if y.kind == TypeKind::TYPE_ENUM && !Lower::ast(c, y.module).enum_has_payload(y.as_data.decl) {
             return true;
@@ -3577,7 +3577,7 @@ extend Lower {
             }
             return;
         }
-        let bt = unsafe y.as_data.builtin;
+        let bt = y.builtin();
         let w = bt_int_width(bt, self.pkg.ptr_bytes == 4);
         if w == 0 || w > 64 {
             return;
@@ -4694,7 +4694,7 @@ extend Lower {
         let mut fm = b.module;
         let mut ft = last.ty;
         let fy = Lower::resolved(c, b.module, last.ty, &mut fm, &mut ft);
-        if fy.kind == TypeKind::TYPE_BUILTIN && unsafe fy.as_data.builtin == BuiltinType::BT_VOID {
+        if fy.kind == TypeKind::TYPE_BUILTIN && fy.builtin() == BuiltinType::BT_VOID {
             return false;
         }
         let ownt = if pl.proj_len > 1 {
@@ -4824,7 +4824,7 @@ extend Lower {
         ) || !hh {
             return VNONE;
         }
-        let unsigned = bt_is_unsigned(unsafe y.as_data.builtin);
+        let unsigned = bt_is_unsigned(y.builtin());
         if !unsigned && (!hl || lo.is_negative()) || hi.is_negative() || hi.limb(1) != 0 || hi.limb(0) >= VNONE as u64 {
             return VNONE;
         }
@@ -4841,11 +4841,11 @@ extend Lower {
         let ms = a.ext(dn).aggregate.members;
         let pk = Lower::p(c);
         let mut hi: i64 = -1;
-        if !unsafe a.ext(dn).aggregate.is_extern && pk.cir != null {
+        if !a.ext_agg(dn).is_extern && pk.cir != null {
             let it = pk.cir as *mut iri::Interp;
             let mut cur: i64 = -1;
             for k in 0..ms.len {
-                if !unsafe (*it).discr(dm, unsafe a.list(ms)[k as usize], cur, &mut cur) || cur < 0 {
+                if !unsafe (*it).discr(dm, a.list(ms)[k as usize], cur, &mut cur) || cur < 0 {
                     hi = -1;
                     break;
                 }
@@ -4902,7 +4902,7 @@ extend Lower {
             return self.fail("static-sym");
         }
         let ia = Lower::ast(c, item.module).at_const(item.node);
-        if ia.kind == NodeKind::NODE_CONST && unsafe ia.as_data.const_def.is_extern && !unsafe ia.as_data.const_def.is_static_mut {
+        if ia.kind == NodeKind::NODE_CONST && ia.as_const_def().is_extern && !ia.as_const_def().is_static_mut {
             // A C header's constant: its value as the header defines it, the object it names, else only the C
             // compiler knows it.
             let key = item.module as u64 << 32 | item.node as u64;
@@ -4939,7 +4939,7 @@ extend Lower {
             return true;
         }
         *addr = self.symaddr(&sym, SK_DATA);
-        if ia.kind == NodeKind::NODE_CONST && unsafe ia.as_data.const_def.is_extern {
+        if ia.kind == NodeKind::NODE_CONST && ia.as_const_def().is_extern {
             self.mark_ext(&sym);
         }
         return true;
@@ -5429,7 +5429,7 @@ extend Lower {
             let w = *Lower::ast(c, b.module).wide_lits.at(k.val as usize);
             for i in 0..ti.size / 8 {
                 let lw = if i < 16 {
-                    unsafe w.limbs[i as usize]
+                    w.limbs[i as usize]
                 } else {
                     0u64
                 };
@@ -5563,7 +5563,7 @@ extend Lower {
         let mut cur: i64 = -1;
         let it = pk.cir as *mut iri::Interp;
         for k in 0..ms.len {
-            let mid = unsafe a.list(ms)[k as usize];
+            let mid = a.list(ms)[k as usize];
             if !unsafe (*it).discr(vm, mid, cur, &mut cur) {
                 return self.fail("discriminant");
             }
@@ -6634,8 +6634,8 @@ extend Lower {
             if v == VNONE {
                 return self.fail_v("agg-op-operand");
             }
-            unsafe args[k] = v;
-            unsafe tys[k] = self.vty(v);
+            args[k] = v;
+            tys[k] = self.vty(v);
         }
         if eq {
             let r = self.call_sym(&s, args, tys, T_I8 as u32 | SIG_BOOL);
@@ -7048,7 +7048,7 @@ extend Lower {
             if x == VNONE {
                 return self.fail_v("intrinsic-operand");
             }
-            unsafe v[i as usize] = if k == irc::IN_LIKELY || k == irc::IN_UNLIKELY {
+            v[i as usize] = if k == irc::IN_LIKELY || k == irc::IN_UNLIKELY {
                 x
             } else {
                 self.int_to(x, self.ptr_int(), sg)
@@ -7507,7 +7507,7 @@ extend Lower {
                 let _ = Lower::resolved(c, b.module, rv.b, &mut rm, &mut rt);
             }
             let mut nm = String::new();
-            rnd::render_qualified_name(c.pkg, Lower::p(c).module_ast_const(rm), rt, &mut nm);
+            rnd::render_qualified_name(Lower::p(c), Lower::p(c).module_ast_const(rm), rt, &mut nm);
             let n = self.iconst(self.ptr_int(), nm.len() as u64);
             let s = self.cstr(&nm);
             self.store(s, dst, 0, false);
@@ -8135,7 +8135,7 @@ extend Lower {
                     if fnn.kind != NodeKind::NODE_FUNCTION || i >= da.ext(iy.as_data.decl).function.params.len {
                         return AM_VAL;
                     }
-                    let pn = da.at_const(unsafe da.list(da.ext(iy.as_data.decl).function.params)[i as usize]);
+                    let pn = da.at_const(da.list(da.ext(iy.as_data.decl).function.params)[i as usize]);
                     if pn.kind != NodeKind::NODE_PARAMETER || pn.as_data.parameter.ty == NODE_NONE {
                         return AM_VAL;
                     }
@@ -8155,7 +8155,7 @@ extend Lower {
             if i >= ps.len {
                 return ast::pick(fa.ext(callee.node).function.is_variadic(), AM_VARARG, AM_VAL);
             }
-            let pn = fa.at_const(unsafe fa.list(ps)[i as usize]);
+            let pn = fa.at_const(fa.list(ps)[i as usize]);
             if pn.kind != NodeKind::NODE_PARAMETER || pn.as_data.parameter.ty == NODE_NONE {
                 return AM_VAL;
             }
@@ -8202,11 +8202,7 @@ extend Lower {
         if clos_n != 0 {
             c.mg.pop_subs(clos_n);
         }
-        if py.kind == TypeKind::TYPE_BUILTIN && unsafe py.as_data.builtin == BuiltinType::BT_F64 && Lower::builtin(
-            c,
-            b.module,
-            aty,
-        ) == BuiltinType::BT_F32 {
+        if py.kind == TypeKind::TYPE_BUILTIN && py.builtin() == BuiltinType::BT_F64 && Lower::builtin(c, b.module, aty) == BuiltinType::BT_F32 {
             return AM_F64;
         }
         if callee.node == NODE_NONE {
@@ -9347,8 +9343,8 @@ extend Lower {
                 } else {
                     v = self.iconst(T_I64, 0);
                 }
-                unsafe w[(2 * k) as usize] = v;
-                unsafe w[(2 * k + 1) as usize] = n;
+                w[(2 * k) as usize] = v;
+                w[(2 * k + 1) as usize] = n;
             }
             let kv = self.iconst(T_I32, kind);
             let vargs: []Value = [hv, kv, w[0], w[1], w[2], w[3], tv];
@@ -10225,7 +10221,7 @@ extend Lower {
         );
         let mut ops: [Value; 3] = [VNONE, VNONE, VNONE];
         for k in 0..a.len() {
-            unsafe ops[k] = a[k];
+            ops[k] = a[k];
         }
         let v = self.inst(O_SYS, ty, code, ops[0], ops[1], ops[2]);
         if ty != T_NONE {
@@ -11610,7 +11606,7 @@ extend Lower {
                 let fd = fa.ext(t.callee.node).function;
                 let rs = fd.returns;
                 for k in 0..rs.len {
-                    tys.push(fa.type_of(unsafe fa.list(rs)[k as usize]));
+                    tys.push(fa.type_of(fa.list(rs)[k as usize]));
                 }
                 tm = t.callee.module;
                 // A generic callee's own arguments are the call's trailing ones.
@@ -11618,7 +11614,7 @@ extend Lower {
                 let tn = ast::pick(own < t.targs_len, own, t.targs_len);
                 for k in 0..tn {
                     let at = b.targ_pool[(t.targs_start + t.targs_len - tn + k) as usize];
-                    c.mg.push_sub(tm, unsafe fa.list(fd.generics)[(own - tn + k) as usize], b.module, at);
+                    c.mg.push_sub(tm, fa.list(fd.generics)[(own - tn + k) as usize], b.module, at);
                 }
                 nb = tn as usize;
             } else {
@@ -11665,7 +11661,7 @@ extend Lower {
                     // A function item: its declaration's results.
                     let rs = da.ext(y.as_data.decl).function.returns;
                     for k in 0..rs.len {
-                        tys.push(da.type_of(unsafe da.list(rs)[k as usize]));
+                        tys.push(da.type_of(da.list(rs)[k as usize]));
                     }
                     tm = y.module;
                 } else {
@@ -11833,19 +11829,19 @@ extend Lower {
     fn extern_enum_members(a: &Ast, vd: NodeId) NodeList {
         let its = a.at_const(a.root).as_data.program.items;
         for i in 0..its.len {
-            let n = a.at_const(unsafe a.list(its)[i as usize]);
+            let n = a.at_const(a.list(its)[i as usize]);
             if n.kind != NodeKind::NODE_EXTERN_BLOCK {
                 continue;
             }
             let inner = n.as_data.extern_block.items;
             for j in 0..inner.len {
-                let e = a.at_const(unsafe a.list(inner)[j as usize]);
+                let e = a.at_const(a.list(inner)[j as usize]);
                 if e.kind != NodeKind::NODE_ENUM {
                     continue;
                 }
-                let ms = a.ext(unsafe a.list(inner)[j as usize]).aggregate.members;
+                let ms = a.ext(a.list(inner)[j as usize]).aggregate.members;
                 for k in 0..ms.len {
-                    if unsafe a.list(ms)[k as usize] == vd {
+                    if a.list(ms)[k as usize] == vd {
                         return ms;
                     }
                 }
@@ -12198,10 +12194,10 @@ extend Lower {
         align: u64,
     ) {
         self.err = "";
-        let groupn = unsafe (*cev.static_at(root)).groupn;
+        let groupn = cev.static_at(root).groupn;
         for gi in root..root + groupn {
             let g = cev.static_at(gi);
-            if gi != root && (unsafe (*g).parent != iri::S_NO_PARENT || unsafe (*g).inode != NODE_NONE) {
+            if gi != root && (g.parent != iri::S_NO_PARENT || g.inode != NODE_NONE) {
                 continue;
             }
             let mut ti = TyI { cls: 0 };
@@ -12220,7 +12216,7 @@ extend Lower {
             }
             let mut sn = String::from_str(name);
             if gi != root {
-                sn.format_into("__ct{}", unsafe (*g).ord - 1);
+                sn.format_into("__ct{}", g.ord - 1);
             }
             self.data_define(&sn, ti, gi != root || ro, gi == root && tls, ast::pick(gi == root, align, 1u64), &d);
         }
@@ -12257,22 +12253,22 @@ extend Lower {
     // The class of standalone or embedded static object `gi`.
     fn obj_ty(self: &mut Self, c: &mut cbe::CEmit, cev: &iri::Interp, gi: u32, out: &mut TyI) bool {
         let g = cev.static_at(gi);
-        let shape = unsafe (*g).shape;
-        if unsafe (*g).vt != TYPE_NONE {
-            return self.ty(c, unsafe (*g).vm, unsafe (*g).vt, out);
+        let shape = g.shape;
+        if g.vt != TYPE_NONE {
+            return self.ty(c, g.vm, g.vt, out);
         }
         if shape == iri::SS_HEAP || shape == iri::SS_ARRAY || shape == iri::SS_CELL {
             if !self.elem_ty(c, cev, gi, out) {
                 return false;
             }
             if shape != iri::SS_CELL {
-                let n = ast::pick(unsafe (*g).n == 0, 1u32, unsafe (*g).n);
+                let n = ast::pick(g.n == 0, 1u32, g.n);
                 *out = TyI { cls: VC_MEM, mty: T_NONE, size: out.size * n, align: out.align };
             }
             return true;
         }
         let nb = self.push_obj_args(c, g);
-        let ok = self.decl_ty(c, unsafe (*g).dm, unsafe (*g).dn, out);
+        let ok = self.decl_ty(c, g.dm, g.dn, out);
         c.mg.pop_subs(nb);
         return ok;
     }
@@ -12282,37 +12278,37 @@ extend Lower {
     // of its first typed slot; a refusal when none is known (offsets need the element's size).
     fn elem_ty(self: &mut Self, c: &mut cbe::CEmit, cev: &iri::Interp, gi: u32, out: &mut TyI) bool {
         let g = cev.static_at(gi);
-        if unsafe (*g).ety != TYPE_NONE {
-            return self.ty(c, unsafe (*g).etm, unsafe (*g).ety, out);
+        if g.ety != TYPE_NONE {
+            return self.ty(c, g.etm, g.ety, out);
         }
-        let n = (unsafe (*g).slots.len()) as u32;
-        if unsafe (*g).inode != NODE_NONE {
-            let a = Lower::ast(c, unsafe (*g).im);
-            let tn = a.at_const(unsafe (*g).inode).as_data.const_def.ty;
+        let n = g.slots.len() as u32;
+        if g.inode != NODE_NONE {
+            let a = Lower::ast(c, g.im);
+            let tn = a.at_const(g.inode).as_data.const_def.ty;
             if tn != NODE_NONE {
-                let mut rm = unsafe (*g).im;
+                let mut rm = g.im;
                 let mut rt = TYPE_NONE;
-                let y = Lower::resolved(c, unsafe (*g).im, a.type_of(tn), &mut rm, &mut rt);
+                let y = Lower::resolved(c, g.im, a.type_of(tn), &mut rm, &mut rt);
                 // A cell holds the item's value whole.
-                if y.kind == TypeKind::TYPE_ARRAY && unsafe (*g).shape != iri::SS_CELL {
+                if y.kind == TypeKind::TYPE_ARRAY && g.shape != iri::SS_CELL {
                     return self.ty(c, rm, y.as_data.arr.elem, out);
                 }
                 return self.ty(c, rm, rt, out);
             }
         }
-        if unsafe (*g).parent != iri::S_NO_PARENT && n != 0 {
+        if g.parent != iri::S_NO_PARENT && n != 0 {
             // The parent's place holds the whole array: each element its share.
             let mut pt = TyI { cls: 0 };
             let mut po: u32 = 0;
             let mut zal: u64 = 0;
-            if !self.slot_ty(c, cev, unsafe (*g).parent, unsafe (*g).pslot, &mut po, &mut zal, &mut pt) {
+            if !self.slot_ty(c, cev, g.parent, g.pslot, &mut po, &mut zal, &mut pt) {
                 return false;
             }
             *out = TyI { cls: VC_MEM, mty: T_NONE, size: pt.size / n, align: pt.align };
             return true;
         }
         for k in 0..n {
-            let sl = *unsafe (*g).slots.at(k as usize);
+            let sl = *g.slots.at(k as usize);
             if sl.ty != TYPE_NONE {
                 return self.ty(c, sl.tm, sl.ty, out);
             }
@@ -12325,16 +12321,16 @@ extend Lower {
     }
 
     // Bind the generic parameters of static object `g`'s aggregate to its recorded arguments.
-    fn push_obj_args(self: &mut Self, c: &mut cbe::CEmit, g: *const iri::StaticObj) usize {
-        let dm = unsafe (*g).dm;
+    fn push_obj_args(self: &mut Self, c: &mut cbe::CEmit, g: &iri::StaticObj) usize {
+        let dm = g.dm;
         let a = Lower::ast(c, dm);
-        let gens = a.ext(unsafe (*g).dn).aggregate.generics;
+        let gens = a.ext(g.dn).aggregate.generics;
         let mut nb: usize = 0;
         for i in 0..gens.len {
-            if i as u8 >= unsafe (*g).nargs {
+            if i as u8 >= g.nargs {
                 break;
             }
-            c.mg.push_sub(dm, unsafe a.list(gens)[i as usize], unsafe (*g).am[i as usize], unsafe (*g).at[i as usize]);
+            c.mg.push_sub(dm, a.list(gens)[i as usize], g.am[i as usize], g.at[i as usize]);
             nb += 1;
         }
         return nb;
@@ -12396,10 +12392,10 @@ extend Lower {
     // Write static object `gi` at offset `off` of `d`.
     fn write_obj(self: &mut Self, c: &mut cbe::CEmit, cev: &iri::Interp, name: str, gi: u32, off: u32, d: &mut DataBuf) bool {
         let g = cev.static_at(gi);
-        let shape = unsafe (*g).shape;
-        let nslots = (unsafe (*g).slots.len()) as u32;
+        let shape = g.shape;
+        let nslots = g.slots.len() as u32;
         if shape == iri::SS_CELL {
-            return nslots == 0 || self.write_slot(c, cev, name, gi, 0, off, unsafe (*g).etm, unsafe (*g).ety, d);
+            return nslots == 0 || self.write_slot(c, cev, name, gi, 0, off, g.etm, g.ety, d);
         }
         if shape == iri::SS_ARRAY || shape == iri::SS_HEAP {
             let mut ei = TyI { cls: 0 };
@@ -12407,7 +12403,7 @@ extend Lower {
                 return false;
             }
             for k in 0..nslots {
-                if !self.write_slot(c, cev, name, gi, k, off + k * ei.size, unsafe (*g).etm, unsafe (*g).ety, d) {
+                if !self.write_slot(c, cev, name, gi, k, off + k * ei.size, g.etm, g.ety, d) {
                     return false;
                 }
             }
@@ -12422,17 +12418,17 @@ extend Lower {
     // `write_obj` for a struct, union or enum object, its arguments bound.
     fn write_agg(self: &mut Self, c: &mut cbe::CEmit, cev: &iri::Interp, name: str, gi: u32, off: u32, d: &mut DataBuf) bool {
         let g = cev.static_at(gi);
-        let dm = unsafe (*g).dm;
-        let dn = unsafe (*g).dn;
+        let dm = g.dm;
+        let dn = g.dn;
         let a = Lower::ast(c, dm);
-        let nslots = (unsafe (*g).slots.len()) as u32;
-        if unsafe (*g).shape == iri::SS_ENUM {
+        let nslots = g.slots.len() as u32;
+        if g.shape == iri::SS_ENUM {
             let ms = a.ext(dn).aggregate.members;
-            let ord = unsafe (*g).slots.at(0).i;
+            let ord = g.slots.at(0).i;
             if ord < 0 || ord as u32 >= ms.len {
                 return true; // C writes `{0}`
             }
-            let vid = unsafe a.list(ms)[ord as usize];
+            let vid = a.list(ms)[ord as usize];
             let mut dv: i64 = 0;
             if !self.variant_value(c, dm, vid, &mut dv) {
                 return false;
@@ -12469,7 +12465,7 @@ extend Lower {
         if !self.decl_fields(c, dm, dn, &mut fl) {
             return false;
         }
-        let uact = unsafe (*g).uactive;
+        let uact = g.uactive;
         for i in 0..fl.len() {
             let f = fl[i];
             if f.idx >= nslots || uact >= 0 && f.idx != uact as u32 {
@@ -12496,7 +12492,7 @@ extend Lower {
         d: &mut DataBuf,
     ) bool {
         let g = cev.static_at(gi);
-        let sl = *unsafe (*g).slots.at(k as usize);
+        let sl = *g.slots.at(k as usize);
         if sl.kind == iri::SK_ZERO || sl.kind == iri::SK_NULL {
             return true;
         }
@@ -12504,8 +12500,8 @@ extend Lower {
             return self.write_obj(c, cev, name, sl.child(), off, d);
         }
         if sl.kind == iri::SK_REL {
-            for ri in 0..unsafe (*g).rels.len() {
-                let r = *unsafe (*g).rels.at(ri);
+            for ri in 0..g.rels.len() {
+                let r = *g.rels.at(ri);
                 if r.slot == k {
                     return self.data_reloc(c, cev, name, r, off, d);
                 }
@@ -12551,8 +12547,8 @@ extend Lower {
         if !self.obj_ty(c, cev, r.target, &mut ti) {
             return false;
         }
-        if unsafe (*t).ety != TYPE_NONE && ti.size == 0 && unsafe (*t).inode == NODE_NONE {
-            let lo = c.mg.layout_sub(unsafe (*t).etm, unsafe (*t).ety);
+        if t.ety != TYPE_NONE && ti.size == 0 && t.inode == NODE_NONE {
+            let lo = c.mg.layout_sub(t.etm, t.ety);
             let al: u64 = ast::pick(lo.ok && lo.align > 1, lo.align, 1u64);
             d.relocs.push(Reloc { offset: off, sym: self.sentinel_sym(c, al), addend: 0 });
             return true;
@@ -12571,25 +12567,25 @@ extend Lower {
         let mut o = r.target;
         for _ in 0..1024 {
             let og = cev.static_at(o);
-            if unsafe (*og).parent == iri::S_NO_PARENT || unsafe (*og).inode != NODE_NONE {
+            if og.parent == iri::S_NO_PARENT || og.inode != NODE_NONE {
                 break;
             }
             let mut so: u32 = 0;
-            if !self.slot_off(c, cev, unsafe (*og).parent, unsafe (*og).pslot, &mut so, &mut zal) {
+            if !self.slot_off(c, cev, og.parent, og.pslot, &mut so, &mut zal) {
                 return false;
             }
             add += so;
-            o = unsafe (*og).parent;
+            o = og.parent;
         }
         let og = cev.static_at(o);
-        if unsafe (*og).inode != NODE_NONE {
-            if !c.mg.const_sym(unsafe (*og).im, unsafe (*og).inode, &mut sn) {
+        if og.inode != NODE_NONE {
+            if !c.mg.const_sym(og.im, og.inode, &mut sn) {
                 return self.fail("static-item");
             }
         } else {
             sn.push_str(name);
-            if unsafe (*og).ord != 0 {
-                sn.format_into("__ct{}", unsafe (*og).ord - 1);
+            if og.ord != 0 {
+                sn.format_into("__ct{}", og.ord - 1);
             }
         }
         d.relocs.push(Reloc { offset: off, sym: self.pkg.symbol(&sn, SK_DATA), addend: add });
@@ -12615,7 +12611,7 @@ extend Lower {
         st: &mut TyI,
     ) bool {
         let g = cev.static_at(gi);
-        let shape = unsafe (*g).shape;
+        let shape = g.shape;
         *zal = 0;
         if shape == iri::SS_CELL || shape == iri::SS_ARRAY || shape == iri::SS_HEAP {
             if !self.elem_ty(c, cev, gi, st) {
@@ -12637,17 +12633,17 @@ extend Lower {
     }
 
     // The offset and the type of field slot `k` of struct or enum object `g`, its arguments bound.
-    fn field_slot(self: &mut Self, c: &mut cbe::CEmit, g: *const iri::StaticObj, k: u32, out: &mut u32, st: &mut TyI) bool {
+    fn field_slot(self: &mut Self, c: &mut cbe::CEmit, g: &iri::StaticObj, k: u32, out: &mut u32, st: &mut TyI) bool {
         let mut fl = Vector::<FieldAt>::new();
-        if !self.decl_fields(c, unsafe (*g).dm, unsafe (*g).dn, &mut fl) {
+        if !self.decl_fields(c, g.dm, g.dn, &mut fl) {
             return false;
         }
         let mut variant = NODE_NONE;
         let mut idx = k;
-        if unsafe (*g).shape == iri::SS_ENUM {
-            let a = Lower::ast(c, unsafe (*g).dm);
-            let ms = a.ext(unsafe (*g).dn).aggregate.members;
-            variant = unsafe a.list(ms)[(unsafe (*g).slots.at(0).i) as usize];
+        if g.shape == iri::SS_ENUM {
+            let a = Lower::ast(c, g.dm);
+            let ms = a.ext(g.dn).aggregate.members;
+            variant = a.list(ms)[g.slots.at(0).i as usize];
             idx = k - 1;
         }
         for i in 0..fl.len() {
@@ -12729,7 +12725,7 @@ extend Lower {
         let mut d = DataBuf { bytes: Vector::<u8>::new(), relocs: Vector::<Reloc>::new() };
         d.bytes.resize_default((ei.size * els.len) as usize);
         for k in 0..els.len {
-            if !self.write_elem(c, cev, cm, unsafe a.list(els)[k as usize], k * ei.size, erm, ert, &mut d) {
+            if !self.write_elem(c, cev, cm, a.list(els)[k as usize], k * ei.size, erm, ert, &mut d) {
                 self.data_fail(name);
                 return;
             }
@@ -12793,7 +12789,7 @@ extend Lower {
             }
             let fls = n.as_data.struct_initializer.fields;
             for i in 0..fls.len {
-                let fi = unsafe a.list(fls)[i as usize];
+                let fi = a.list(fls)[i as usize];
                 let fd = a.resolution_def(a.at_const(fi).as_data.field_initializer.name);
                 let mut hit = false;
                 for k in 0..fl.len() {
@@ -12823,7 +12819,7 @@ extend Lower {
         if n.kind != NodeKind::NODE_LITERAL {
             return self.fail("static-element");
         }
-        let tk = unsafe n.as_data.literal.token_type;
+        let tk = n.as_literal().token_type;
         if tk == tt::TokenType::StringLiteral || tk == tt::TokenType::ByteStringLiteral || tk == tt::TokenType::MatchertextLiteral {
             if ti.size != 2 * self.pkg.ptr_bytes {
                 return self.fail("static-string");
@@ -13919,7 +13915,7 @@ extend Lower {
         let mut al: u32 = 1;
         let mut ok = true;
         for k in 0..f.params.len {
-            let pid = unsafe a.list(f.params)[k as usize];
+            let pid = a.list(f.params)[k as usize];
             let pt = a.type_of(a.at_const(pid).as_data.parameter.ty);
             let mut ti = TyI { cls: 0 };
             if Lower::is_array(c, m, pt) {
@@ -13942,7 +13938,7 @@ extend Lower {
         let mut rt = TYPE_NONE;
         let mut ri = TyI { cls: VC_ZST, mty: T_NONE, size: 0, align: 1 };
         if ok && f.returns.len == 1 {
-            rt = a.type_of(unsafe a.list(f.returns)[0]);
+            rt = a.type_of(a.list(f.returns)[0]);
             ok = self.ty(c, m, rt, &mut ri);
         }
         if !ok {

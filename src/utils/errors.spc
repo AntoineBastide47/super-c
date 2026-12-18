@@ -427,7 +427,7 @@ extend Errors {
                 }
             }
             if buf.len() != 0 {
-                let p = unsafe str::from_raw(&unsafe JSON_PATH_BUF[0], JSON_PATH_LEN);
+                let p = unsafe str::from_raw(&JSON_PATH_BUF[0], JSON_PATH_LEN);
                 let opts = pfs::OpenOptions {
                     read: false,
                     write: true,

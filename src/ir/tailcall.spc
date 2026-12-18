@@ -125,7 +125,7 @@ const fn reaches_return_cleanup(b: &ir::CoreBody, start: u32) bool {
 /// Returns the number of returning tail-call sites found (valid or missed).
 pub(package) fn check_tail_calls(b: &ir::CoreBody, ow: &mut bfx::Owner, misses: &mut Vector<TailMiss>) u32 {
     let p = unsafe &*ow.pkg;
-    let a = unsafe &*p.module_ast_const(b.owner.module);
+    let a = p.module_ast_const(b.owner.module);
     let n = a.at_const(b.owner.node);
     if n.kind != NodeKind::NODE_FUNCTION {
         return 0;
@@ -187,7 +187,7 @@ pub(package) fn check_tail_calls(b: &ir::CoreBody, ow: &mut bfx::Owner, misses: 
             let mut by_ref = false;
             if k < cps.len && o.kind != ir::OP_CONST {
                 let ca = ow.ast_of(t.callee.module);
-                let pt = ca.type_of(unsafe ca.list(cps)[k as usize]);
+                let pt = ca.type_of(ca.list(cps)[k as usize]);
                 if pt != TYPE_NONE && ca.type_at(pt).kind == TypeKind::TYPE_REFERENCE && ow.ast_of(b.module).type_at(
                     o.ty,
                 ).kind != TypeKind::TYPE_REFERENCE {
@@ -225,7 +225,7 @@ pub(package) fn check_tail_calls(b: &ir::CoreBody, ow: &mut bfx::Owner, misses: 
 // A body whose calls to itself can become jumps: a function of its own (not a closure, a constant
 // or an interface default, whose calls dispatch per implementor) without variadic parameters.
 fn candidate(p: &loader::Package, b: &ir::CoreBody) bool {
-    let a = unsafe &*p.module_ast_const(b.owner.module);
+    let a = p.module_ast_const(b.owner.module);
     let n = a.at_const(b.owner.node);
     if n.kind != NodeKind::NODE_FUNCTION || a.ext(b.owner.node).function.is_variadic() {
         return false;
@@ -297,7 +297,7 @@ fn same_instance(p: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator) bool
     if t.iface != TYPE_NONE || t.recv != TYPE_NONE {
         return false;
     }
-    let a = unsafe &*p.module_ast_const(b.owner.module);
+    let a = p.module_ast_const(b.owner.module);
     let own = a.ext(b.owner.node).function.generics;
     let ext = a.container_of(b.owner.node);
     let eg = if ext != NODE_NONE {
@@ -322,7 +322,7 @@ fn same_instance(p: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator) bool
 fn own_params(a: &Ast, b: &ir::CoreBody, start: u32, list: NodeList) bool {
     for k in 0..list.len {
         let y = *a.type_at(b.targ_pool[(start + k) as usize]);
-        if y.kind != TypeKind::TYPE_GENERIC || y.module != b.owner.module || y.as_data.decl != unsafe a.list(list)[k as usize] {
+        if y.kind != TypeKind::TYPE_GENERIC || y.module != b.owner.module || y.as_data.decl != a.list(list)[k as usize] {
             return false;
         }
     }
@@ -364,7 +364,7 @@ fn arg_kind(ow: &bfx::Owner, b: &ir::CoreBody, o: &ir::Operand, pt: TypeId) u8 {
     let y = *a.type_at(pt);
     let z = *a.type_at(o.ty);
     if y.kind == TypeKind::TYPE_BUILTIN && z.kind == TypeKind::TYPE_BUILTIN {
-        return pick(numeric(unsafe y.as_data.builtin) && numeric(unsafe z.as_data.builtin), AK_CAST, AK_NONE);
+        return pick(numeric(y.builtin()) && numeric(z.builtin()), AK_CAST, AK_NONE);
     }
     if y.fn_sig() && z.kind == TypeKind::TYPE_FUNCTION && !z.fn_sig() {
         return AK_SAME;
@@ -389,19 +389,19 @@ const fn numeric(t: BuiltinType) bool {
 // The field declarations of the tuple type `ty` (of `b`'s module), in order; empty for any other type.
 fn result_fields(p: &loader::Package, b: &ir::CoreBody, ty: TypeId) Vector<NodeId> {
     let mut out = Vector::<NodeId>::new();
-    let a = unsafe &*p.module_ast_const(b.module);
+    let a = p.module_ast_const(b.module);
     let y = *a.type_at(ty);
     if y.kind != TypeKind::TYPE_INSTANCE {
         return out;
     }
     let it = *a.instance(y.as_data.inst);
-    let da = unsafe &*p.module_ast_const(it.module);
+    let da = p.module_ast_const(it.module);
     if !p.modules[it.module as usize].prelude || da.at_const(it.decl).kind != NodeKind::NODE_STRUCT {
         return out;
     }
     let ms = da.ext(it.decl).aggregate.members;
     for i in 0..ms.len {
-        out.push(unsafe da.list(ms)[i as usize]);
+        out.push(da.list(ms)[i as usize]);
     }
     return out;
 }
@@ -989,7 +989,7 @@ fn call_taint(b: &ir::CoreBody, ow: &mut bfx::Owner, tn: &mut Taint, t: &ir::Ter
         let mut pk = TypeKind::TYPE_ERROR;
         if k < ps.len {
             let ca = ow.ast_of(t.callee.module);
-            let pn = ca.at_const(unsafe ca.list(ps)[k as usize]).as_data.parameter.ty;
+            let pn = ca.at_const(ca.list(ps)[k as usize]).as_data.parameter.ty;
             if pn != NODE_NONE {
                 let pty = ca.type_of(pn);
                 if pty != TYPE_NONE {
@@ -1051,7 +1051,7 @@ fn autoref_returned(ow: &mut bfx::Owner, t: &ir::Terminator, k: u32) bool {
     let rel = ow.callee_rel(t.callee);
     let cm = t.callee.module;
     let ca = ow.ast_of(cm);
-    let pn = ca.at_const(ca.at_const(unsafe ca.list(ps)[k as usize]).as_data.parameter.ty);
+    let pn = ca.at_const(ca.at_const(ca.list(ps)[k as usize]).as_data.parameter.ty);
     if !pn.is_ref_type() {
         return true;
     }
@@ -1060,7 +1060,7 @@ fn autoref_returned(ow: &mut bfx::Owner, t: &ir::Terminator, k: u32) bool {
         return true;
     }
     // An elided result lifetime is the `self` reference's when there is one.
-    let p0 = ca.at_const(unsafe ca.list(ps)[0]);
+    let p0 = ca.at_const(ca.list(ps)[0]);
     let self_ref = ca.at_const(p0.as_data.parameter.ty).is_ref_type() && ow.span_text_is(
         cm,
         ca.at_const(p0.as_data.parameter.name).as_data.name.text,
@@ -1068,7 +1068,7 @@ fn autoref_returned(ow: &mut bfx::Owner, t: &ir::Terminator, k: u32) bool {
     );
     let rets = ca.ext(t.callee.node).function.returns;
     for r in 0..rets.len {
-        let rn = ca.slot_type_node(unsafe ca.list(rets)[r as usize]);
+        let rn = ca.slot_type_node(ca.list(rets)[r as usize]);
         if (tk != 0 || k == 0 || !self_ref) && node_has_lt(ow, cm, rn, tk, 0) {
             return true;
         }
@@ -1105,14 +1105,14 @@ fn node_has_lt(ow: &bfx::Owner, m: ModuleId, tn: NodeId, tk: u64, depth: i32) bo
     };
     if n.kind == NodeKind::NODE_TYPE_PATH && a.at_const(tn).as_data.type_path.parts.len == 1 && ow.span_text_is(
         m,
-        a.at_const(unsafe a.list(a.at_const(tn).as_data.type_path.parts)[0]).as_data.name.text,
+        a.at_const(a.list(a.at_const(tn).as_data.type_path.parts)[0]).as_data.name.text,
         "Self",
     ) {
         return true;
     }
     let mut named: u32 = 0;
     for i in 0..args.len {
-        let aid = unsafe a.list(args)[i as usize];
+        let aid = a.list(args)[i as usize];
         if a.at_const(aid).kind == NodeKind::NODE_LIFETIME {
             if ow.lt_tok(m, aid) == tk {
                 return true;

@@ -294,6 +294,10 @@ const POOL_MAX: usize = 64;
 extend InstGraph {
     /// An empty graph over `pkg`; `keep` (null = lower on demand) supplies kept lowerings and `live`
     /// (per module) selects the roots. Both must outlive the graph.
+    const fn p<'a>(self: &Self) &'a loader::Package {
+        return unsafe &*self.pkg;
+    }
+
     pub(package) fn new(pkg: *const loader::Package, keep: *mut irl::Keep, live: *const bool) InstGraph {
         return InstGraph {
             keep: keep,
@@ -392,19 +396,19 @@ extend InstGraph {
         nix.assign_fill(cap, IG_NONE);
         let mut nctrl = Vector::<u8>::with_capacity(cap + 16);
         nctrl.resize_default(cap + 16);
-        let ncp = nctrl.as_mut_ptr();
-        let nip = nix.as_mut_ptr();
+        let ncp = nctrl.as_mut_slice();
+        let nip = nix.as_mut_slice();
         for r in 0..self.recs.len() {
             let rh = self.recs.at(r).hash;
             let rtag = (rh >> 57) as u8 | 0x80u8;
             let mut i2 = rh as usize & mask;
             for _ in 0..cap {
-                if unsafe ncp[i2] == 0 {
-                    unsafe ncp[i2] = rtag;
+                if ncp[i2] == 0 {
+                    ncp[i2] = rtag;
                     if i2 < 16 {
-                        unsafe ncp[cap + i2] = rtag;
+                        ncp[cap + i2] = rtag;
                     }
-                    unsafe nip[i2] = r as u32;
+                    nip[i2] = r as u32;
                     break;
                 }
                 i2 = i2 + 1 & mask;
@@ -448,7 +452,7 @@ extend InstGraph {
         let vtag = u8x16::splat(tag);
         let vzero = u8x16::splat(0u8);
         let cp = self.index_ctrl.as_ptr();
-        let ip = self.index.as_ptr();
+        let ip = self.index.as_slice();
         let mut pos = h as usize & mask;
         let max_groups = (cap >> 4) + 1;
         for _g in 0..max_groups {
@@ -461,7 +465,7 @@ extend InstGraph {
                 let bit = mm.trailing_zeros();
                 mm &= mm - 1;
                 let slot = pos + bit & mask;
-                let cur = unsafe ip[slot];
+                let cur = ip[slot];
                 let r = self.recs.at(cur as usize);
                 if r.hash == h && r.kind == kind && r.def.module == def.module && r.def.node == def.node && r.args_len as usize == self.argbuf.len() {
                     let mut eq = true;
@@ -501,7 +505,7 @@ extend InstGraph {
                     self.keys.push(*self.argbuf.at(k));
                 }
                 let mut deep = false;
-                let a = unsafe &*(&*self.pkg).module_ast_const(def.module);
+                let a = self.p().module_ast_const(def.module);
                 for k in 0..self.argbuf.len() {
                     deep = deep || self.nest_depth(a, self.argbuf.at(k).ty) > ARG_NEST_MAX;
                 }
@@ -566,7 +570,7 @@ extend InstGraph {
         } else if y.kind == TypeKind::TYPE_INSTANCE || y.fn_sig() || y.fn_inst() {
             let it = *a.instance(y.rec());
             for i in 0..it.n {
-                d = d.max(self.nest_depth(a, unsafe it.args[i]));
+                d = d.max(self.nest_depth(a, it.args[i]));
             }
         }
         if d <= ARG_NEST_MAX {
@@ -663,7 +667,7 @@ extend InstGraph {
             TYPE_ASSOC => {
                 let mut it = *a.instance(y.as_data.inst);
                 for i in 0..it.n {
-                    unsafe it.args[i as usize] = self.subst_intern(a, unsafe it.args[i as usize], frame, depth + 1);
+                    it.args[i as usize] = self.subst_intern(a, it.args[i as usize], frame, depth + 1);
                 }
                 let r9 = if a.type_concrete(it.args[0]) {
                     self.assoc_norm_g(&it, depth + 1)
@@ -676,14 +680,14 @@ extend InstGraph {
                 let it = *a.instance(y.as_data.inst);
                 let mut na: [TypeId; 8] = [[0] = TYPE_NONE];
                 for i in 0..it.n {
-                    unsafe na[i as usize] = self.subst_intern(a, unsafe it.args[i as usize], frame, depth + 1);
+                    na[i as usize] = self.subst_intern(a, it.args[i as usize], frame, depth + 1);
                 }
                 let r9 = if y.kind == TypeKind::TYPE_DYN {
                     g.intern_dyn_g(it.module, it.decl, &na[0], it.n, y.qualifier)
                 } else {
                     let inst_t = g.intern_instance_g(it.module, it.decl, &na[0], it.n);
-                    if unsafe (&*self.pkg).has_gen_syntax {
-                        let gm = unsafe (&*self.pkg).gen_ty_of(inst_t);
+                    if self.p().has_gen_syntax {
+                        let gm = self.p().gen_ty_of(inst_t);
                         pick(gm != TYPE_NONE, gm, inst_t)
                     } else {
                         inst_t
@@ -695,14 +699,14 @@ extend InstGraph {
                 let r9 = if y.fn_sig() {
                     let mut it = *a.instance(y.as_data.fnp.sig);
                     for i in 0..it.n {
-                        unsafe it.args[i as usize] = self.subst_intern(a, unsafe it.args[i as usize], frame, depth + 1);
+                        it.args[i as usize] = self.subst_intern(a, it.args[i as usize], frame, depth + 1);
                     }
                     g.intern_sig_g(&it, y.qualifier)
                 } else if y.fn_inst() {
                     let it = *a.instance(y.as_data.fnp.sig);
                     let mut na: [TypeId; 8] = [[0] = TYPE_NONE];
                     for i in 0..it.n {
-                        unsafe na[i as usize] = self.subst_intern(a, unsafe it.args[i as usize], frame, depth + 1);
+                        na[i as usize] = self.subst_intern(a, it.args[i as usize], frame, depth + 1);
                     }
                     g.intern_closure_inst_g(y.module, y.as_data.fnp.decl, it.decl, &na[0], it.n)
                 } else if t != TYPE_NONE && (t & TYPE_PROV) == 0 {
@@ -728,8 +732,8 @@ extend InstGraph {
     // arguments are `ai`'s, under the parameters its target solves, a final id (`Mangler::assoc_norm`
     // is emission's). TYPE_NONE when no conformance applies.
     fn assoc_norm_g(self: &Self, ai: &TyInstance, depth: i32) TypeId {
-        let p = unsafe &*self.pkg;
-        let ia = unsafe &*p.module_ast_const(ai.module);
+        let p = self.p();
+        let ia = p.module_ast_const(ai.module);
         let y = *ia.type_at(ai.args[0]);
         let mut d = DefId { module: y.module, node: NODE_NONE };
         let mut keys = Vector::<ArgKey>::new();
@@ -739,7 +743,7 @@ extend InstGraph {
         } else if ia.targs_of(ai.args[0], &mut it) {
             d = DefId { module: it.module, node: it.decl };
             for i in 0..it.n {
-                let at = unsafe it.args[i as usize];
+                let at = it.args[i as usize];
                 let ay = *ia.type_at(at);
                 let cv = ay.kind == TypeKind::TYPE_CONST;
                 keys.push(
@@ -752,7 +756,7 @@ extend InstGraph {
                 );
             }
         } else if y.kind == TypeKind::TYPE_BUILTIN {
-            d = DefId { module: p.core_module, node: p.builtin_decl(unsafe y.as_data.builtin) };
+            d = DefId { module: p.core_module, node: p.builtin_decl(y.builtin()) };
         }
         let iface = iface_of_member(ia, ai.decl);
         if iface == NODE_NONE {
@@ -784,8 +788,8 @@ extend InstGraph {
                 break;
             }
             let row = *self.exts.at(ri as usize);
-            let ea = unsafe &*p.module_ast_const(row.emod);
-            let ed = unsafe ea.ext(row.enode).extend_def;
+            let ea = p.module_ast_const(row.emod);
+            let ed = ea.ext_extend(row.enode);
             if ed.interface_type == NODE_NONE {
                 continue;
             }
@@ -802,7 +806,7 @@ extend InstGraph {
                 continue;
             }
             for j in 0..ed.items.len {
-                let hid = unsafe ea.list(ed.items)[j as usize];
+                let hid = ea.list(ed.items)[j as usize];
                 let hn = ea.at_const(hid);
                 if hn.kind != NodeKind::NODE_TYPE_ALIAS || hn.as_data.type_alias.ty == NODE_NONE {
                     continue;
@@ -884,7 +888,11 @@ extend InstGraph {
             return String::new();
         }
         let e = *self.g().at(self.subst_intern(a, y.as_data.arr.elem, frame, 0) as usize);
-        let bt = pick(e.kind == TypeKind::TYPE_BUILTIN, unsafe e.as_data.builtin, BuiltinType::BT_COUNT);
+        let bt = if e.kind == TypeKind::TYPE_BUILTIN {
+            e.builtin()
+        } else {
+            BuiltinType::BT_COUNT
+        };
         let tn = pick(bt == BuiltinType::BT_COUNT, "this type", bt_name(bt));
         return vec_err(y.kind == TypeKind::TYPE_MASK, bt, tn, cval_bits(v) as u64);
     }
@@ -917,9 +925,9 @@ extend InstGraph {
                     TyInstance { module: 0, decl: NODE_NONE, n: 0 }
                 };
                 for i in 0..it.n {
-                    bad = bad || self.cexpr_ovf(a, unsafe it.args[i as usize], frame) || self.ty_bad(
+                    bad = bad || self.cexpr_ovf(a, it.args[i as usize], frame) || self.ty_bad(
                         a,
-                        unsafe it.args[i as usize],
+                        it.args[i as usize],
                         frame,
                         depth + 1,
                     );
@@ -971,15 +979,15 @@ extend InstGraph {
 
     // `lin_text` of form value `l`.
     fn lin_text_of(self: &Self, l: &ConstLin, frame: &Vector<Subst>, form: &mut String, binds: &mut String) i32 {
-        let p = unsafe &*self.pkg;
+        let p = self.p();
         let mut terms = 0;
         for i in 0..l.n {
-            let c = unsafe l.c[i as usize];
+            let c = l.c[i as usize];
             if c.is_zero() {
                 continue;
             }
-            let pd = unsafe l.p[i as usize];
-            let pa = unsafe &*p.module_ast_const(pd.module);
+            let pd = l.p[i as usize];
+            let pa = p.module_ast_const(pd.module);
             let ns = pa.at_const(pa.ext_name(pd.node)).as_data.name.text;
             let name = p.modules.at(pd.module as usize).source.as_str().slice(ns.start as usize, ns.end as usize);
             if terms != 0 {
@@ -1053,7 +1061,7 @@ extend InstGraph {
         if g == IG_NONE {
             return;
         }
-        let a = unsafe &*(&*self.pkg).module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         let base = self.step_base[m as usize];
         while g != IG_NONE {
             let s = a.csteps.at((g - base) as usize);
@@ -1074,7 +1082,7 @@ extend InstGraph {
         let mut binds = String::new();
         let _ = self.lin_text_of(&s.lin, frame, &mut form, &mut binds);
         if !s.canon {
-            let src = (unsafe &*self.pkg).modules.at(s.module as usize).source.as_str();
+            let src = self.p().modules.at(s.module as usize).source.as_str();
             form = String::from_str(src.slice(s.span.start as usize, s.span.end as usize));
         }
         if s.idx {
@@ -1117,12 +1125,12 @@ extend InstGraph {
         }
         let l = a.const_lin_at(y.as_data.inst);
         for i in 0..l.n {
-            let pd = unsafe l.p[i as usize];
+            let pd = l.p[i as usize];
             let mut bound = false;
             for f in 0..frame.len() {
                 bound = bound || frame.at(f).pmod == pd.module && frame.at(f).pdecl == pd.node && frame.at(f).key.has_val;
             }
-            if !unsafe l.c[i as usize].is_zero() && !bound {
+            if !l.c[i as usize].is_zero() && !bound {
                 return false;
             }
         }
@@ -1185,7 +1193,7 @@ extend InstGraph {
                 f.site = self.demand_site(b, &r);
             } else if (org & ORG_MEMBER) != 0 {
                 f.site_module = ((org & ~ORG_MEMBER) >> 32) as ModuleId;
-                let ma = unsafe &*(&*self.pkg).module_ast_const(f.site_module);
+                let ma = self.p().module_ast_const(f.site_module);
                 f.site = ma.at_const((org & 0xFFFFFFFFu64) as NodeId).span;
             }
         }
@@ -1231,11 +1239,11 @@ extend InstGraph {
         }
         let it = *a.instance(y.as_data.inst);
         for i in 0..it.n {
-            if self.check_ty(a, unsafe it.args[i as usize], frame, depth + 1) {
+            if self.check_ty(a, it.args[i as usize], frame, depth + 1) {
                 return true;
             }
         }
-        let da = unsafe &*(&*self.pkg).module_ast_const(it.module);
+        let da = self.p().module_ast_const(it.module);
         let dn = da.at_const(it.decl);
         if dn.kind != NodeKind::NODE_STRUCT && dn.kind != NodeKind::NODE_ENUM {
             return false;
@@ -1245,12 +1253,12 @@ extend InstGraph {
         let gs = da.ext(it.decl).aggregate.generics;
         let mut ai: u32 = 0;
         for g in 0..gs.len {
-            let gp = unsafe da.list(gs)[g as usize];
-            if unsafe da.ext(gp).generic_param.is_lifetime || ai >= it.n as u32 {
+            let gp = da.list(gs)[g as usize];
+            if da.ext_gparam(gp).is_lifetime || ai >= it.n as u32 {
                 continue;
             }
             let mut key = ArgKey { ty: TYPE_NONE, val: 0, has_val: false, bt: BT_COUNT };
-            key.has_val = self.cval_key(a, unsafe it.args[ai as usize], frame, &mut key);
+            key.has_val = self.cval_key(a, it.args[ai as usize], frame, &mut key);
             inner.push(Subst { pmod: it.module, pdecl: gp, key: key });
             ai += 1;
         }
@@ -1263,10 +1271,10 @@ extend InstGraph {
     // `check_ty` over the member types (fields and variant payloads) of aggregate `decl` in `a`;
     // `span` receives the member that holds the length.
     fn check_decl(self: &mut Self, a: &Ast, decl: NodeId, frame: &Vector<Subst>, depth: i32, span: &mut tok::Span) bool {
-        let is_tuple = unsafe a.ext(decl).aggregate.is_tuple;
+        let is_tuple = a.ext_agg(decl).is_tuple;
         let ms = a.ext(decl).aggregate.members;
         for i in 0..ms.len {
-            let mid = unsafe a.list(ms)[i as usize];
+            let mid = a.list(ms)[i as usize];
             let mk = a.at_const(mid).kind;
             if mk == NodeKind::NODE_FIELD || is_tuple {
                 let tnode = a.member_type_node(mid, is_tuple);
@@ -1282,7 +1290,7 @@ extend InstGraph {
             } else if mk == NodeKind::NODE_VARIANT {
                 let pl = a.at_const(mid).as_data.variant.payload;
                 for j in 0..pl.len {
-                    let pn = unsafe a.list(pl)[j as usize];
+                    let pn = a.list(pl)[j as usize];
                     let mut t = a.type_of(pn);
                     if t == TYPE_NONE && a.at_const(pn).kind == NodeKind::NODE_PARAMETER {
                         t = a.type_of(a.at_const(pn).as_data.parameter.ty);
@@ -1353,14 +1361,14 @@ extend InstGraph {
         }
         let s = self.subst_intern(a, s0, frame, 0);
         let d = self.subst_intern(a, rv.target, frame, 0);
-        if cast_ok(unsafe &*self.pkg, a, s, d, self.fn_ptr_param(a, rv.target, b.owner.node)) {
+        if cast_ok(self.p(), a, s, d, self.fn_ptr_param(a, rv.target, b.owner.node)) {
             return;
         }
-        let src = unsafe (&*self.pkg).modules.at(a.module as usize).source.as_str();
+        let src = self.p().modules.at(a.module as usize).source.as_str();
         self.fault_msg = format(
             "invalid cast from '{}' to '{}'",
-            tc::type_str_of(self.pkg, a, src, s),
-            tc::type_str_of(self.pkg, a, src, d),
+            tc::type_str_of(self.p(), a, src, s),
+            tc::type_str_of(self.p(), a, src, d),
         );
         self.take_fault(a.module, st.span);
     }
@@ -1373,12 +1381,12 @@ extend InstGraph {
         if y.kind != TypeKind::TYPE_GENERIC {
             return false;
         }
-        let p = unsafe &*self.pkg;
+        let p = self.p();
         let h = p.prelude_lookup("FnPtr", true);
         if h.node == NODE_NONE {
             return false;
         }
-        let ga = unsafe &*p.module_ast_const(y.module);
+        let ga = p.module_ast_const(y.module);
         if fn_ptr_bound(p, ga, ga.ext(y.as_data.decl).generic_param.bounds, h, 0) {
             return true;
         }
@@ -1410,7 +1418,7 @@ extend InstGraph {
     // Where body `b` demands record `r`: the call of a function record, the first binding (then
     // statement) whose type names an aggregate record; an empty span when none does.
     fn demand_site(self: &Self, b: &ir::CoreBody, r: &InstRec) tok::Span {
-        let a = unsafe &*(&*self.pkg).module_ast_const(b.module);
+        let a = self.p().module_ast_const(b.module);
         if r.kind != IG_AGG {
             // The call with the record's arguments, else the first call of its declaration.
             let mut first = tok::Span { start: 0, end: 0 };
@@ -1460,8 +1468,8 @@ extend InstGraph {
     // The site in body `b` that demands conformance method `r` through its interface: the first
     // interface call of the method's name, else the first `dyn` erasure. None when there is neither.
     fn iface_demand_site(self: &Self, b: &ir::CoreBody, r: &InstRec) tok::Span {
-        let p = unsafe &*self.pkg;
-        let ra = unsafe &*p.module_ast_const(r.def.module);
+        let p = self.p();
+        let ra = p.module_ast_const(r.def.module);
         let rd = ra.at_const(r.def.node);
         if rd.kind != NodeKind::NODE_FUNCTION {
             return tok::Span { start: 0, end: 0 };
@@ -1475,7 +1483,7 @@ extend InstGraph {
             ) {
                 continue;
             }
-            let ca = unsafe &*p.module_ast_const(t.callee.module);
+            let ca = p.module_ast_const(t.callee.module);
             let cs = ca.at_const(ca.ext_name(t.callee.node)).as_data.name.text;
             if p.modules.at(t.callee.module as usize).source.as_str().slice(cs.start as usize, cs.end as usize) == rname {
                 return t.span;
@@ -1492,12 +1500,12 @@ extend InstGraph {
 
     // The package type table (the graph is the serial stage that may append to it).
     const fn g(self: &Self) &mut TypePool {
-        return unsafe &mut *(&*self.pkg).tt.deref().get();
+        return unsafe &mut *self.p().tt.deref().get();
     }
 
     // Whether usize and isize are 32-bit on the target.
     const fn ptr32(self: &Self) bool {
-        return lay::target_for(unsafe (&*self.pkg).arch).ptr == 4;
+        return lay::target_for(self.p().arch).ptr == 4;
     }
 
     // The key a const-expr resolves to under `frame`: identity forms (`{N}` in N's own type) inherit
@@ -1509,7 +1517,7 @@ extend InstGraph {
         let l = a.const_lin_at(y.as_data.inst);
         let hit = lin_identity(l);
         if hit >= 0 {
-            let pd = unsafe l.p[hit as usize];
+            let pd = l.p[hit as usize];
             for i in 0..frame.len() {
                 if frame.at(i).pmod == pd.module && frame.at(i).pdecl == pd.node {
                     return frame.at(i).key;
@@ -1530,11 +1538,11 @@ extend InstGraph {
     fn lin_sum(self: &Self, l: &ConstLin, frame: &Vector<Subst>, sum: &mut i128) bool {
         let mut v = l.k;
         for i in 0..l.n {
-            let c = unsafe l.c[i as usize];
+            let c = l.c[i as usize];
             if c.is_zero() {
                 continue;
             }
-            let pd = unsafe l.p[i as usize];
+            let pd = l.p[i as usize];
             let mut bound = false;
             for f in 0..frame.len() {
                 let k = frame.at(f).key;
@@ -1613,7 +1621,7 @@ extend InstGraph {
                 if r != NO_REC {
                     let it = a.instance(r);
                     for i in 0..it.n {
-                        if !self.concrete_subst(a, unsafe it.args[i], frame, depth + 1) {
+                        if !self.concrete_subst(a, it.args[i], frame, depth + 1) {
                             ok = false;
                         }
                     }
@@ -1664,7 +1672,7 @@ extend InstGraph {
             self.note_type(a, y.as_data.elem, frame, depth + 1);
             // `[]T` is the surface spelling of prelude Slice<T> (SliceMut for `[]mut T`); the old
             // propagation records that instance, so the graph must too.
-            let p2 = unsafe &*self.pkg;
+            let p2 = self.p();
             let hit = if y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
                 p2.prelude_lookup("SliceMut", true)
             } else {
@@ -1708,7 +1716,7 @@ extend InstGraph {
         if y.fn_sig() || y.fn_inst() {
             let it = *a.instance(y.as_data.fnp.sig);
             for i in 0..it.n {
-                self.note_type(a, unsafe it.args[i], frame, depth + 1);
+                self.note_type(a, it.args[i], frame, depth + 1);
             }
             return;
         }
@@ -1731,13 +1739,13 @@ extend InstGraph {
         }
         let it = *a.instance(y.as_data.inst);
         // The declaration must be a real aggregate (a `dyn fn` carries its signature only).
-        let da = unsafe &*(&*self.pkg).module_ast_const(it.module);
+        let da = self.p().module_ast_const(it.module);
         let dk = da.at_const(it.decl).kind;
         for i in 0..it.n {
-            if !self.fault_hit && self.cexpr_overflows(a, unsafe it.args[i], frame) {
+            if !self.fault_hit && self.cexpr_overflows(a, it.args[i], frame) {
                 self.fault_hit = true;
             }
-            self.note_type(a, unsafe it.args[i], frame, depth + 1);
+            self.note_type(a, it.args[i], frame, depth + 1);
         }
         if dk != NodeKind::NODE_STRUCT && dk != NodeKind::NODE_ENUM {
             return;
@@ -1746,16 +1754,16 @@ extend InstGraph {
         // propagate its own signatures and fold the next width (`Vec<T, {N + 1}>` from `append`), a
         // chain only the walk budget ends. A demanded body that names the width still creates it.
         for i in 0..it.n {
-            if self.in_spec && folds_const(a, unsafe it.args[i], 0) {
+            if self.in_spec && folds_const(a, it.args[i], 0) {
                 return;
             }
         }
         self.argbuf.truncate(0);
         for i in 0..it.n {
-            if !self.concrete_subst(a, unsafe it.args[i], frame, depth + 1) {
+            if !self.concrete_subst(a, it.args[i], frame, depth + 1) {
                 return;
             }
-            let k0 = self.argkey_subst(a, unsafe it.args[i], frame);
+            let k0 = self.argkey_subst(a, it.args[i], frame);
             self.argbuf.push(k0);
         }
         let mut fresh = false;
@@ -1800,9 +1808,9 @@ extend InstGraph {
             }
             // Calls inside generic functions targeting a generative struct's template extend
             // redirect to the concrete synthesized method for the grounded receiver/type args.
-            if unsafe (&*self.pkg).has_gen_syntax {
-                let cext = unsafe (*(&*self.pkg).module_ast_const(t.callee.module)).container_of(t.callee.node);
-                if cext != NODE_NONE && unsafe (&*self.pkg).is_gen_tmpl_ext(t.callee.module, cext) {
+            if self.p().has_gen_syntax {
+                let cext = self.p().module_ast_const(t.callee.module).container_of(t.callee.node);
+                if cext != NODE_NONE && self.p().is_gen_tmpl_ext(t.callee.module, cext) {
                     let mut gty = TYPE_NONE;
                     if t.args_len != 0 {
                         let mut r0 = b.operand(b.oper_arg(t.args_start as usize)).ty;
@@ -1828,9 +1836,9 @@ extend InstGraph {
                         }
                     }
                     if gty != TYPE_NONE {
-                        let sfn = unsafe (&*self.pkg).gen_fn_of(t.callee.module, t.callee.node, gty);
+                        let sfn = self.p().gen_fn_of(t.callee.module, t.callee.node, gty);
                         if sfn.node != NODE_NONE {
-                            let eg = unsafe (*(&*self.pkg).module_ast_const(t.callee.module)).ext(cext).extend_def.generics.len;
+                            let eg = self.p().module_ast_const(t.callee.module).ext(cext).extend_def.generics.len;
                             let drop_n = pick(eg < t.targs_len, eg, t.targs_len);
                             let rem = t.targs_len - drop_n;
                             if rem != 0 {
@@ -1862,7 +1870,7 @@ extend InstGraph {
     // source's keyed conformance to the erased interface (`ext_keyed`), which no target instance
     // pairs (`cross_demand`), walk under the conformance's arguments, as its vtable calls them.
     fn note_dyn(self: &mut Self, a: &Ast, rv: &ir::Rvalue, b: &ir::CoreBody, frame: &Vector<Subst>) {
-        let p = unsafe &*self.pkg;
+        let p = self.p();
         let mut st = b.operand(rv.a).ty;
         let mut dt = rv.target;
         for _ in 0..4 {
@@ -1899,7 +1907,7 @@ extend InstGraph {
                 break;
             }
             let row = *self.exts.at(ri as usize);
-            let ea = unsafe &*p.module_ast_const(row.emod);
+            let ea = p.module_ast_const(row.emod);
             let ir = self.ext_interface(ea, row.enode);
             if ir.module != di.module || ir.node != di.decl {
                 continue;
@@ -1915,15 +1923,15 @@ extend InstGraph {
             if !self.conf_bind(ri, sk, &keys, want, &mut ef) {
                 continue;
             }
-            let ed = unsafe ea.ext(row.enode).extend_def;
+            let ed = ea.ext_extend(row.enode);
             for j in 0..ed.items.len {
-                let hid = unsafe ea.list(ed.items)[j as usize];
+                let hid = ea.list(ed.items)[j as usize];
                 if ea.at_const(hid).kind != NodeKind::NODE_FUNCTION || ea.ext(hid).function.generics.len != 0 {
                     continue;
                 }
                 self.argbuf.truncate(0);
                 for g in 0..ed.generics.len {
-                    let gid = unsafe ea.list(ed.generics)[g as usize];
+                    let gid = ea.list(ed.generics)[g as usize];
                     for f in 0..ef.len() {
                         if ef.at(f).pmod == row.emod && ef.at(f).pdecl == gid {
                             self.argbuf.push(ef.at(f).key);
@@ -1952,7 +1960,7 @@ extend InstGraph {
     }
 
     fn target_def_keys(self: &mut Self, a: &Ast, ty: TypeId, frame: &Vector<Subst>, keys: &mut Vector<ArgKey>) DefId {
-        let p = unsafe &*self.pkg;
+        let p = self.p();
         let y = *a.type_at(ty);
         let mut d = DefId { module: y.module, node: NODE_NONE };
         let mut it = TyInstance {};
@@ -1961,10 +1969,10 @@ extend InstGraph {
         } else if a.targs_of(ty, &mut it) {
             d = DefId { module: it.module, node: it.decl };
             for i in 0..it.n {
-                keys.push(self.argkey_subst(a, unsafe it.args[i as usize], frame));
+                keys.push(self.argkey_subst(a, it.args[i as usize], frame));
             }
         } else if y.kind == TypeKind::TYPE_BUILTIN {
-            d = DefId { module: p.core_module, node: p.builtin_decl(unsafe y.as_data.builtin) };
+            d = DefId { module: p.core_module, node: p.builtin_decl(y.builtin()) };
         }
         return d;
     }
@@ -1991,7 +1999,7 @@ extend InstGraph {
         // Peel the receiver to its instance: an associated function's is the qualifying instance
         // (`Terminator.recv`), a method's its first argument.
         let mut rt = t.recv;
-        if rt == TYPE_NONE || unsafe (&*self.pkg).self_first(t.callee) {
+        if rt == TYPE_NONE || self.p().self_first(t.callee) {
             if t.args_len == 0 {
                 return;
             }
@@ -2014,10 +2022,10 @@ extend InstGraph {
         // Method key: receiver-instance args, then the method's own bound args (bail on symbolic).
         self.argbuf.truncate(0);
         for i in 0..it.n {
-            if !self.concrete_subst(a, unsafe it.args[i], frame, 0) {
+            if !self.concrete_subst(a, it.args[i], frame, 0) {
                 return;
             }
-            let k0 = self.argkey_subst(a, unsafe it.args[i], frame);
+            let k0 = self.argkey_subst(a, it.args[i], frame);
             self.argbuf.push(k0);
         }
         for i in 0..t.targs_len {
@@ -2038,8 +2046,8 @@ extend InstGraph {
     // that method's record, or the default body's (`bind_default`), once the receiver and the
     // arguments are concrete. False when the callee is no interface method.
     fn note_iface_call(self: &mut Self, a: &Ast, t: &ir::Terminator, b: &ir::CoreBody, frame: &Vector<Subst>) bool {
-        let p = unsafe &*self.pkg;
-        let ca = unsafe &*p.module_ast_const(t.callee.module);
+        let p = self.p();
+        let ca = p.module_ast_const(t.callee.module);
         let fg = ca.ext(t.callee.node).function.generics;
         if t.targs_len < fg.len {
             return false;
@@ -2091,8 +2099,8 @@ extend InstGraph {
                 break;
             }
             let row = *self.exts.at(ri as usize);
-            let ea = unsafe &*p.module_ast_const(row.emod);
-            let ed = unsafe ea.ext(row.enode).extend_def;
+            let ea = p.module_ast_const(row.emod);
+            let ed = ea.ext_extend(row.enode);
             let ir = self.ext_interface(ea, row.enode);
             if ir.module != t.callee.module || ir.node != inode {
                 continue;
@@ -2116,7 +2124,7 @@ extend InstGraph {
             }
             let esrc = p.modules.at(row.emod as usize).source.as_str();
             for j in 0..ed.items.len {
-                let hid = unsafe ea.list(ed.items)[j as usize];
+                let hid = ea.list(ed.items)[j as usize];
                 let hn = ea.at_const(hid);
                 if hn.kind != NodeKind::NODE_FUNCTION {
                     continue;
@@ -2131,7 +2139,7 @@ extend InstGraph {
                 let generic = ed.generics.len != 0;
                 if self.shapes.at(ri as usize).keyed {
                     for g in 0..ed.generics.len {
-                        let gid = unsafe ea.list(ed.generics)[g as usize];
+                        let gid = ea.list(ed.generics)[g as usize];
                         for f in 0..ef.len() {
                             if ef.at(f).pmod == row.emod && ef.at(f).pdecl == gid {
                                 self.argbuf.push(ef.at(f).key);
@@ -2162,12 +2170,12 @@ extend InstGraph {
                 let igens = ca.ext(inode).interface_def.generics;
                 let mut g: u32 = 0;
                 while g < igens.len && g < di.n as u32 {
-                    let at = unsafe di.args[g as usize];
+                    let at = di.args[g as usize];
                     if !self.concrete_subst(ea, at, &ef, 0) {
                         return true;
                     }
                     let k0 = self.argkey_subst(ea, at, &ef);
-                    ef.push(Subst { pmod: t.callee.module, pdecl: unsafe ca.list(igens)[g as usize], key: k0 });
+                    ef.push(Subst { pmod: t.callee.module, pdecl: ca.list(igens)[g as usize], key: k0 });
                     g += 1;
                 }
             }
@@ -2210,7 +2218,7 @@ extend InstGraph {
             let k0 = self.argkey_subst(a, t, frame);
             self.argbuf.push(k0);
         }
-        if (unsafe &*(&*self.pkg).module_ast_const(callee.module)).at_const(callee.node).kind == NodeKind::NODE_CONST {
+        if self.p().module_ast_const(callee.module).at_const(callee.node).kind == NodeKind::NODE_CONST {
             // A generic extend's constant is static data evaluated at compile time: no body emits,
             // but its written const-generic expressions compute under the instance its arguments
             // (the target's, in order) name.
@@ -2299,7 +2307,7 @@ extend InstGraph {
             if x == IG_NONE {
                 continue;
             }
-            let a = unsafe &*(&*self.pkg).module_ast_const(md.module);
+            let a = self.p().module_ast_const(md.module);
             // A demanded method with own generics pairs only through explicit (instance, targs).
             if a.ext(md.node).function.generics.len != 0 {
                 continue;
@@ -2317,7 +2325,7 @@ extend InstGraph {
     fn static_demand(self: &mut Self) {
         let mut dseen = Set::<u64>::new();
         let mut dm = Vector::<DefId>::new();
-        let p = unsafe &*self.pkg;
+        let p = self.p();
         for m in 0..p.method_used.len() {
             let row = p.method_used.at(m);
             for n in 0..row.len() {
@@ -2332,15 +2340,15 @@ extend InstGraph {
         }
         for x in 0..self.exts.len() {
             let row = *self.exts.at(x);
-            let a = unsafe &*p.module_ast_const(row.emod);
+            let a = p.module_ast_const(row.emod);
             let src = p.modules.at(row.emod as usize).source.as_str();
-            let ed = unsafe a.ext(row.enode).extend_def;
+            let ed = a.ext_extend(row.enode);
             // An interface-conforming extend emits EVERY bodied method per instance (so a demanded
             // interface method's override is always demanded); the method_used gate applies only
             // to plain extends.
             let conforming = ed.interface_type != NODE_NONE;
             for j in 0..ed.items.len {
-                let iid = unsafe a.list(ed.items)[j as usize];
+                let iid = a.list(ed.items)[j as usize];
                 let it = a.at_const(iid);
                 if it.kind != NodeKind::NODE_FUNCTION || a.ext(iid).function.body == NODE_NONE {
                     continue;
@@ -2357,7 +2365,7 @@ extend InstGraph {
         }
         for i in 0..dm.len() {
             let d = *dm.at(i);
-            if self.enclosing_row(d) != IG_NONE && (unsafe &*p.module_ast_const(d.module)).ext(d.node).function.generics.len == 0 {
+            if self.enclosing_row(d) != IG_NONE && p.module_ast_const(d.module).ext(d.node).function.generics.len == 0 {
                 self.dm_static.push(d);
             }
         }
@@ -2385,8 +2393,8 @@ extend InstGraph {
             Some(v) => (*v) as usize,
             None => 0,
         };
-        let a = unsafe &*(&*self.pkg).module_ast_const(def.module);
-        let src = unsafe (&*self.pkg).modules.at(def.module as usize).source.as_str();
+        let a = self.p().module_ast_const(def.module);
+        let src = self.p().modules.at(def.module as usize).source.as_str();
         let nsp = a.at_const(a.ext_name(def.node)).as_data.name.text;
         let is_free = src.slice(nsp.start as usize, nsp.end as usize) == "free";
         let glen = groups[gi as usize].len();
@@ -2429,22 +2437,22 @@ extend InstGraph {
     fn cross_defaults(self: &mut Self, gk: &Map<u64, u64>, groups: &Vector<Vector<u32>>) {
         for x in 0..self.exts.len() {
             let row = *self.exts.at(x);
-            let a = unsafe &*(&*self.pkg).module_ast_const(row.emod);
-            let ed = unsafe a.ext(row.enode).extend_def;
+            let a = self.p().module_ast_const(row.emod);
+            let ed = a.ext_extend(row.enode);
             let iface = self.ext_interface(a, row.enode);
             if iface.node == NODE_NONE {
                 continue;
             }
-            let ia = unsafe &*(&*self.pkg).module_ast_const(iface.module);
+            let ia = self.p().module_ast_const(iface.module);
             if ia.at_const(iface.node).kind != NodeKind::NODE_INTERFACE {
                 continue;
             }
             // Default-bodied interface methods the extend does NOT override.
-            let src = unsafe (&*self.pkg).modules.at(row.emod as usize).source.as_str();
-            let isrc = unsafe (&*self.pkg).modules.at(iface.module as usize).source.as_str();
+            let src = self.p().modules.at(row.emod as usize).source.as_str();
+            let isrc = self.p().modules.at(iface.module as usize).source.as_str();
             let ims = ia.ext(iface.node).interface_def.items;
             for j in 0..ims.len {
-                let imid = unsafe ia.list(ims)[j as usize];
+                let imid = ia.list(ims)[j as usize];
                 let imf = ia.at_const(imid);
                 if imf.kind != NodeKind::NODE_FUNCTION || ia.ext(imid).function.body == NODE_NONE {
                     continue;
@@ -2453,7 +2461,7 @@ extend InstGraph {
                 let iname = isrc.slice(insp.start as usize, insp.end as usize);
                 let mut overridden = false;
                 for k in 0..ed.items.len {
-                    let oid = unsafe a.list(ed.items)[k as usize];
+                    let oid = a.list(ed.items)[k as usize];
                     let on = a.at_const(oid);
                     if on.kind != NodeKind::NODE_FUNCTION {
                         continue;
@@ -2485,7 +2493,7 @@ extend InstGraph {
         ck: u64,
     ) {
         let row = *self.exts.at(x as usize);
-        let da = unsafe &*(&*self.pkg).module_ast_const(row.dmod);
+        let da = self.p().module_ast_const(row.dmod);
         let dn = da.at_const(row.ddecl);
         let generic = (dn.kind == NodeKind::NODE_STRUCT || dn.kind == NodeKind::NODE_ENUM) && da.ext(row.ddecl).aggregate.generics.len != 0;
         if !generic {
@@ -2550,14 +2558,14 @@ extend InstGraph {
         iargs: &mut Vector<Subst>,
     ) {
         let row = *self.exts.at(x as usize);
-        let a = unsafe &*(&*self.pkg).module_ast_const(row.emod);
-        let ia = unsafe &*(&*self.pkg).module_ast_const(iface.module);
-        let ed = unsafe a.ext(row.enode).extend_def;
+        let a = self.p().module_ast_const(row.emod);
+        let ia = self.p().module_ast_const(iface.module);
+        let ed = a.ext_extend(row.enode);
         let _ = self.bind_ext_keys(x, &self.keys, start, n, frame);
         let mut pat = a.type_of(ed.target_type);
         if pat == TYPE_NONE && rec == IG_NONE {
             // A plain path is typed on its declaration.
-            pat = (unsafe &*(&*self.pkg).module_ast_const(row.dmod)).type_of(row.ddecl);
+            pat = self.p().module_ast_const(row.dmod).type_of(row.ddecl);
         }
         if pat == TYPE_NONE || !self.concrete_subst(a, pat, frame, 0) {
             return;
@@ -2567,7 +2575,7 @@ extend InstGraph {
         if a.at_const(ed.interface_type).kind == NodeKind::NODE_TYPE_PATH {
             let targs = a.at_const(ed.interface_type).as_data.type_path.args;
             for g in 0..targs.len {
-                let an = unsafe a.list(targs)[g as usize];
+                let an = a.list(targs)[g as usize];
                 let t = a.type_of(an);
                 if iargs.len() as u32 >= igens.len || a.at_const(an).kind == NodeKind::NODE_LIFETIME {
                     continue;
@@ -2587,7 +2595,7 @@ extend InstGraph {
                     break;
                 }
                 let k0 = self.argkey_subst(a, t, frame);
-                iargs.push(Subst { pmod: iface.module, pdecl: unsafe ia.list(igens)[iargs.len()], key: k0 });
+                iargs.push(Subst { pmod: iface.module, pdecl: ia.list(igens)[iargs.len()], key: k0 });
             }
         }
         frame.push(Subst { pmod: iface.module, pdecl: iface.node, key: sk });
@@ -2659,7 +2667,7 @@ extend InstGraph {
             let mut frame = self.take_frame();
             self.bind_default(&r, inode, &mut frame);
             self.check_steps(r.def.module, r.def.node, &frame);
-            self.seed_body(r.def.module, r.def.node, unsafe &*(&*self.pkg).module_ast_const(r.def.module), &frame);
+            self.seed_body(r.def.module, r.def.node, self.p().module_ast_const(r.def.module), &frame);
             self.give_frame(frame);
             return;
         }
@@ -2672,7 +2680,7 @@ extend InstGraph {
         if r.kind != IG_FN {
             return;
         }
-        let da = unsafe &*(&*self.pkg).module_ast_const(r.def.module);
+        let da = self.p().module_ast_const(r.def.module);
         if da.at_const(r.def.node).kind != NodeKind::NODE_FUNCTION {
             return;
         }
@@ -2699,14 +2707,14 @@ extend InstGraph {
     // the nested `RawParts<String>` the old propagation records through reintern_nested_type. Field
     // types are written over the declaration's params, so the record's keys bind them positionally.
     fn expand_fields(self: &mut Self, r: &InstRec) {
-        let a = unsafe &*(&*self.pkg).module_ast_const(r.def.module);
+        let a = self.p().module_ast_const(r.def.module);
         let mut frame = self.take_frame();
         self.bind_generics(a, a.ext(r.def.node).aggregate.generics, r, 0, &mut frame);
         self.check_steps(r.def.module, r.def.node, &frame);
-        let is_tuple = unsafe a.ext(r.def.node).aggregate.is_tuple;
+        let is_tuple = a.ext_agg(r.def.node).is_tuple;
         let ms = a.ext(r.def.node).aggregate.members;
         for i in 0..ms.len {
-            let mid = unsafe a.list(ms)[i as usize];
+            let mid = a.list(ms)[i as usize];
             let mk = a.at_const(mid).kind;
             if mk == NodeKind::NODE_FIELD || is_tuple {
                 let tnode = a.member_type_node(mid, is_tuple);
@@ -2724,7 +2732,7 @@ extend InstGraph {
             } else if mk == NodeKind::NODE_VARIANT {
                 let pl = a.at_const(mid).as_data.variant.payload;
                 for j in 0..pl.len {
-                    let pn = unsafe a.list(pl)[j as usize];
+                    let pn = a.list(pl)[j as usize];
                     let mut t = a.type_of(pn);
                     if t == TYPE_NONE && a.at_const(pn).kind == NodeKind::NODE_PARAMETER {
                         t = a.type_of(a.at_const(pn).as_data.parameter.ty);
@@ -2776,7 +2784,7 @@ extend InstGraph {
             let xi = x;
             let row = *self.exts.at(x as usize);
             x = self.ext_next[x as usize];
-            let a = unsafe &*(&*self.pkg).module_ast_const(row.emod);
+            let a = self.p().module_ast_const(row.emod);
             let sh = *self.shapes.at(xi as usize);
             if sh.sn == 0 || !self.ext_applies(xi, &self.keys, r.args_start, r.args_len) {
                 continue;
@@ -2786,7 +2794,7 @@ extend InstGraph {
             for j in sh.ss..sh.ss + sh.sn {
                 let es = *self.esigs.at(j as usize);
                 for si in 0..es.n {
-                    self.note_type(a, (unsafe &*self.pkg).sig_type(es.start + si), &frame, 0);
+                    self.note_type(a, self.p().sig_type(es.start + si), &frame, 0);
                 }
                 if self.fault_hit {
                     self.take_fault(row.emod, a.at_const(es.iid).span);
@@ -2818,8 +2826,8 @@ extend InstGraph {
         // substitute per explicit (instance, targs) pair.
         let items = a.ext(ext).extend_def.items;
         for j in 0..items.len {
-            let iid = unsafe a.list(items)[j as usize];
-            let sg = (unsafe &*self.pkg).item_sig(a.module, iid);
+            let iid = a.list(items)[j as usize];
+            let sg = self.p().item_sig(a.module, iid);
             if sg != null && !unsafe (*sg).generic {
                 let n = (unsafe (*sg).np) as u32 + (unsafe (*sg).nr) as u32;
                 self.esigs.push(ESig { iid: iid, start: unsafe (*sg).start, n: n });
@@ -2830,14 +2838,14 @@ extend InstGraph {
             sh.pn = pi.n;
             sh.np = ext_arity(a, ext, pi.n);
             for j in 0..sh.np {
-                let ty = unsafe pi.args[j as usize];
+                let ty = pi.args[j as usize];
                 let x = xarg_of(a, ty, a, a.module, gens);
                 let mut sl = XSlot { x: x, ty: ty, gid: NODE_NONE, bt: BT_COUNT };
                 if x.kind == XA_PARAM || x.kind == XA_FORM {
-                    sl.gid = unsafe a.list(gens)[x.par as usize];
+                    sl.gid = a.list(gens)[x.par as usize];
                 }
                 if x.kind == XA_FORM {
-                    sl.bt = (unsafe &*self.pkg).const_param_bt(a.module, sl.gid);
+                    sl.bt = self.p().const_param_bt(a.module, sl.gid);
                 }
                 self.xslots.push(sl);
             }
@@ -2858,16 +2866,12 @@ extend InstGraph {
         if sh.keyed {
             // The keys are the extend's arguments, in order, then the member's own.
             let row = *self.exts.at(x as usize);
-            let ea = unsafe &*(&*self.pkg).module_ast_const(row.emod);
+            let ea = self.p().module_ast_const(row.emod);
             let gens = ea.ext(row.enode).extend_def.generics;
             for j in 0..gens.len {
                 if j < n {
                     frame.push(
-                        Subst {
-                            pmod: row.emod,
-                            pdecl: unsafe ea.list(gens)[j as usize],
-                            key: *keys.at((start + j) as usize),
-                        },
+                        Subst { pmod: row.emod, pdecl: ea.list(gens)[j as usize], key: *keys.at((start + j) as usize) },
                     );
                 }
             }
@@ -2918,8 +2922,8 @@ extend InstGraph {
     fn conf_bind(self: &Self, x: u32, rk: ArgKey, keys: &Vector<ArgKey>, want: TypeId, frame: &mut Vector<Subst>) bool {
         let sh = *self.shapes.at(x as usize);
         let row = *self.exts.at(x as usize);
-        let ea = unsafe &*(&*self.pkg).module_ast_const(row.emod);
-        let ed = unsafe ea.ext(row.enode).extend_def;
+        let ea = self.p().module_ast_const(row.emod);
+        let ed = ea.ext_extend(row.enode);
         if !sh.keyed {
             if !self.ext_applies(x, keys, 0, keys.len() as u32) {
                 return false;
@@ -2929,7 +2933,7 @@ extend InstGraph {
         }
         let bp = ext_blanket(ea, ea.type_of(ed.target_type), ea, row.emod, row.enode);
         if bp >= 0 {
-            frame.push(Subst { pmod: row.emod, pdecl: unsafe ea.list(ed.generics)[bp as usize], key: rk });
+            frame.push(Subst { pmod: row.emod, pdecl: ea.list(ed.generics)[bp as usize], key: rk });
         } else {
             let _ = self.bind_target_keys(x, keys, 0, keys.len() as u32, frame);
         }
@@ -2938,7 +2942,7 @@ extend InstGraph {
             return false;
         }
         for g in 0..ed.generics.len {
-            let gid = unsafe ea.list(ed.generics)[g as usize];
+            let gid = ea.list(ed.generics)[g as usize];
             let mut hit = false;
             for i in 0..frame.len() {
                 hit = hit || frame.at(i).pmod == row.emod && frame.at(i).pdecl == gid;
@@ -2955,7 +2959,7 @@ extend InstGraph {
     // is the instance's, as the checker and the emitter decide.
     fn frame_bounds_hold(self: &Self, x: u32, frame: &Vector<Subst>) bool {
         let row = *self.exts.at(x as usize);
-        let ea = unsafe &*(&*self.pkg).module_ast_const(row.emod);
+        let ea = self.p().module_ast_const(row.emod);
         let gens = ea.ext(row.enode).extend_def.generics;
         if gens.len > 8 {
             return true;
@@ -2963,15 +2967,15 @@ extend InstGraph {
         let mut lp: [DefId; 8] = [[0] = DefId { module: 0, node: NODE_NONE }];
         let mut la: [TypeId; 8] = [[0] = TYPE_NONE];
         for g in 0..gens.len {
-            let gid = unsafe ea.list(gens)[g as usize];
-            unsafe lp[g as usize] = DefId { module: row.emod, node: gid };
+            let gid = ea.list(gens)[g as usize];
+            lp[g as usize] = DefId { module: row.emod, node: gid };
             for i in 0..frame.len() {
                 if frame.at(i).pmod == row.emod && frame.at(i).pdecl == gid && !frame.at(i).key.has_val {
-                    unsafe la[g as usize] = frame.at(i).key.ty;
+                    la[g as usize] = frame.at(i).key.ty;
                 }
             }
         }
-        return (unsafe &*self.pkg).ext_bounds_concrete(row.emod, row.enode, &lp[0], &la[0], gens.len, row.emod, 0);
+        return self.p().ext_bounds_concrete(row.emod, row.enode, &lp[0], &la[0], gens.len, row.emod, 0);
     }
 
     // Bind the parameters `gens` (module `em`) that pattern type `pt` (of `ea`) names so that it is
@@ -2996,7 +3000,7 @@ extend InstGraph {
         let wy = *ea.type_at(wt);
         if py.kind == TypeKind::TYPE_GENERIC && py.module == em {
             for i in 0..gens.len {
-                if unsafe ea.list(gens)[i as usize] != py.as_data.decl {
+                if ea.list(gens)[i as usize] != py.as_data.decl {
                     continue;
                 }
                 for f in 0..frame.len() {
@@ -3033,7 +3037,7 @@ extend InstGraph {
                 return false;
             }
             for k in 0..pi.n {
-                if !self.gunify(ea, em, unsafe pi.args[k as usize], unsafe wi.args[k as usize], gens, frame, depth + 1) {
+                if !self.gunify(ea, em, pi.args[k as usize], wi.args[k as usize], gens, frame, depth + 1) {
                     return false;
                 }
             }
@@ -3059,7 +3063,7 @@ extend InstGraph {
                 if ly.kind != TypeKind::TYPE_GENERIC {
                     return true;
                 }
-                let bt = (unsafe &*self.pkg).const_param_bt(ly.module, ly.as_data.decl);
+                let bt = self.p().const_param_bt(ly.module, ly.as_data.decl);
                 let ct = self.g().const_value_g(wy.as_data.arr.len, bt);
                 return self.gunify(ea, em, py.as_data.arr.len, ct, gens, frame, depth + 1);
             }
@@ -3106,11 +3110,11 @@ extend InstGraph {
             } else if sl.x.kind != XA_PARAM {
                 return false;
             }
-            let prev = unsafe bound[sl.x.par as usize];
+            let prev = bound[sl.x.par as usize];
             if prev != TYPE_NONE && prev != v {
                 return false;
             }
-            unsafe bound[sl.x.par as usize] = v;
+            bound[sl.x.par as usize] = v;
         }
         return true;
     }
@@ -3120,8 +3124,8 @@ extend InstGraph {
     fn bind_generics(self: &Self, a: &Ast, gs: NodeList, r: &InstRec, pos: u32, frame: &mut Vector<Subst>) {
         let mut ai = pos;
         for g in 0..gs.len {
-            let gp = unsafe a.list(gs)[g as usize];
-            if unsafe a.ext(gp).generic_param.is_lifetime {
+            let gp = a.list(gs)[g as usize];
+            if a.ext_gparam(gp).is_lifetime {
                 continue;
             }
             if ai < r.args_len {
@@ -3145,7 +3149,7 @@ extend InstGraph {
     // Bind default method record `r` of interface `inode` into `frame`: its keys are `Self`, the
     // conformance's interface arguments, then the method's own parameters.
     fn bind_default(self: &Self, r: &InstRec, inode: NodeId, frame: &mut Vector<Subst>) {
-        let a = unsafe &*(&*self.pkg).module_ast_const(r.def.module);
+        let a = self.p().module_ast_const(r.def.module);
         let fg = a.ext(r.def.node).function.generics;
         assert(r.args_len > fg.len, "a default method record keys Self and the method's parameters");
         let ni = r.args_len - 1 - fg.len;
@@ -3155,7 +3159,7 @@ extend InstGraph {
             frame.push(
                 Subst {
                     pmod: r.def.module,
-                    pdecl: unsafe a.list(igens)[g as usize],
+                    pdecl: a.list(igens)[g as usize],
                     key: *self.keys.at((r.args_start + 1 + g) as usize),
                 },
             );
@@ -3164,7 +3168,7 @@ extend InstGraph {
             frame.push(
                 Subst {
                     pmod: r.def.module,
-                    pdecl: unsafe a.list(fg)[k as usize],
+                    pdecl: a.list(fg)[k as usize],
                     key: *self.keys.at((r.args_start + 1 + ni + k) as usize),
                 },
             );
@@ -3189,7 +3193,7 @@ extend InstGraph {
         if x == IG_NONE {
             return IG_NONE;
         }
-        let a = unsafe &*(&*self.pkg).module_ast_const(d.module);
+        let a = self.p().module_ast_const(d.module);
         if a.ext(self.exts.at(x as usize).enode).extend_def.generics.len == 0 {
             return IG_NONE;
         }
@@ -3199,7 +3203,7 @@ extend InstGraph {
     // Walk a demanded method's body: the receiver-instance keys bind the extend's params (through
     // the target's argument positions), the trailing keys bind the method's own params.
     fn expand_method(self: &mut Self, r: &InstRec) {
-        let a = unsafe &*(&*self.pkg).module_ast_const(r.def.module);
+        let a = self.p().module_ast_const(r.def.module);
         let x = self.enclosing_row(r.def);
         if x == IG_NONE {
             return;
@@ -3452,7 +3456,7 @@ extend InstGraph {
 
     // Walk the closures kept body `bi` holds under `frame`.
     fn expand_closures(self: &mut Self, bi: i64, m: ModuleId, frame: &Vector<Subst>) {
-        let a = unsafe &*(&*self.pkg).module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         // A worklist to any depth: every closure a kept body holds is walked, and the closures IT
         // holds join the list, so a closure nested three deep is demanded here like its parents
         // (the emitter lowers what the graph never demanded from scratch, after the body arena is
@@ -3485,7 +3489,7 @@ extend InstGraph {
         if r.kind != IG_FN && r.kind != IG_METHOD || (self.flags[id as usize] & RF_SPEC) != 0 {
             return false;
         }
-        let a = unsafe &*(&*self.pkg).module_ast_const(r.def.module);
+        let a = self.p().module_ast_const(r.def.module);
         if !a.assert_fns.contains(&r.def.node) {
             return false;
         }
@@ -3514,15 +3518,15 @@ extend InstGraph {
     // Reference every method of the concrete conformance of `exts` row `x` to interface `iface`: its
     // own functions and the default bodies it inherits, the entries of its vtable.
     fn edge_vtable(self: &mut Self, x: u32, iface: DefId) {
-        let p = unsafe &*self.pkg;
-        let ia = unsafe &*p.module_ast_const(iface.module);
+        let p = self.p();
+        let ia = p.module_ast_const(iface.module);
         if ia.at_const(iface.node).kind != NodeKind::NODE_INTERFACE {
             return;
         }
         let isrc = p.modules.at(iface.module as usize).source.as_str();
         let ims = ia.ext(iface.node).interface_def.items;
         for j in 0..ims.len {
-            let imid = unsafe ia.list(ims)[j as usize];
+            let imid = ia.list(ims)[j as usize];
             let imf = ia.at_const(imid);
             if imf.kind != NodeKind::NODE_FUNCTION {
                 continue;
@@ -3536,7 +3540,7 @@ extend InstGraph {
     // `!=` through `eq`, the ordering through `cmp`, the others through their operator method): the
     // first non-generic extend's function of that name, else the default body a conformance inherits.
     fn edge_named(self: &mut Self, d: DefId, name: str) {
-        let p = unsafe &*self.pkg;
+        let p = self.p();
         let md = self.method_named(d, name);
         if md.node != NODE_NONE {
             self.edge_fn(md);
@@ -3547,7 +3551,7 @@ extend InstGraph {
             let x = r;
             r = *self.ext_next.at(x as usize);
             let row = *self.exts.at(x as usize);
-            let ea = unsafe &*p.module_ast_const(row.emod);
+            let ea = p.module_ast_const(row.emod);
             if ea.ext(row.enode).extend_def.generics.len != 0 {
                 continue;
             }
@@ -3555,14 +3559,14 @@ extend InstGraph {
             if iface.node == NODE_NONE {
                 continue;
             }
-            let ia = unsafe &*p.module_ast_const(iface.module);
+            let ia = p.module_ast_const(iface.module);
             if ia.at_const(iface.node).kind != NodeKind::NODE_INTERFACE {
                 continue;
             }
             let isrc = p.modules.at(iface.module as usize).source.as_str();
             let ims = ia.ext(iface.node).interface_def.items;
             for j in 0..ims.len {
-                let imid = unsafe ia.list(ims)[j as usize];
+                let imid = ia.list(ims)[j as usize];
                 let imf = ia.at_const(imid);
                 if imf.kind != NodeKind::NODE_FUNCTION || ia.ext(imid).function.body == NODE_NONE {
                     continue;
@@ -3615,12 +3619,12 @@ extend InstGraph {
     // default body of interface method `imid` that it inherits.
     fn edge_conf(self: &mut Self, x: u32, mname: str, imid: NodeId) {
         let row = *self.exts.at(x as usize);
-        let p = unsafe &*self.pkg;
-        let ea = unsafe &*p.module_ast_const(row.emod);
+        let p = self.p();
+        let ea = p.module_ast_const(row.emod);
         let esrc = p.modules.at(row.emod as usize).source.as_str();
         let items = ea.ext(row.enode).extend_def.items;
         for j in 0..items.len {
-            let hid = unsafe ea.list(items)[j as usize];
+            let hid = ea.list(items)[j as usize];
             let hn = ea.at_const(hid);
             if hn.kind != NodeKind::NODE_FUNCTION {
                 continue;
@@ -3638,23 +3642,23 @@ extend InstGraph {
     // `free`, and the destruction of its members (`member_ty`). The members' instances join through the
     // records the walks create; a function only the emitter names is its own late demand.
     fn ty_targets(self: &Self, d: DefId, out: &mut Vector<u64>) {
-        let p = unsafe &*self.pkg;
+        let p = self.p();
         let fr = self.method_named(d, "free");
         if fr.node != NODE_NONE {
             out.push(U_FN | fr.module as u64 << 32 | fr.node as u64);
         }
         // The members a destruction frees: concrete aggregates by value, through arrays.
-        let da = unsafe &*p.module_ast_const(d.module);
+        let da = p.module_ast_const(d.module);
         let dn = da.at_const(d.node);
         if dn.kind != NodeKind::NODE_STRUCT && dn.kind != NodeKind::NODE_ENUM {
             return;
         }
         let ms = da.ext(d.node).aggregate.members;
         for i in 0..ms.len {
-            let mid = unsafe da.list(ms)[i as usize];
+            let mid = da.list(ms)[i as usize];
             let mk = da.at_const(mid).kind;
-            if mk == NodeKind::NODE_FIELD || unsafe da.ext(d.node).aggregate.is_tuple {
-                let tn = da.member_type_node(mid, unsafe da.ext(d.node).aggregate.is_tuple);
+            if mk == NodeKind::NODE_FIELD || da.ext_agg(d.node).is_tuple {
+                let tn = da.member_type_node(mid, da.ext_agg(d.node).is_tuple);
                 let mut t = da.type_of(mid);
                 if t == TYPE_NONE && tn != NODE_NONE {
                     t = da.type_of(tn);
@@ -3663,7 +3667,7 @@ extend InstGraph {
             } else if mk == NodeKind::NODE_VARIANT {
                 let pl = da.at_const(mid).as_data.variant.payload;
                 for j in 0..pl.len {
-                    let pn = unsafe da.list(pl)[j as usize];
+                    let pn = da.list(pl)[j as usize];
                     let mut t = da.type_of(pn);
                     if t == TYPE_NONE && da.at_const(pn).kind == NodeKind::NODE_PARAMETER {
                         t = da.type_of(da.at_const(pn).as_data.parameter.ty);
@@ -3915,19 +3919,19 @@ extend InstGraph {
 
     /// The method named `name` that a non-generic extend of declaration `d` defines, or NODE_NONE.
     pub(package) fn method_named(self: &Self, d: DefId, name: str) DefId {
-        let p = unsafe &*self.pkg;
+        let p = self.p();
         let mut r = self.ext_first(d);
         while r != IG_NONE {
             let row = *self.exts.at(r as usize);
             r = *self.ext_next.at(r as usize);
-            let ea = unsafe &*p.module_ast_const(row.emod);
+            let ea = p.module_ast_const(row.emod);
             if ea.ext(row.enode).extend_def.generics.len != 0 {
                 continue;
             }
             let esrc = p.modules.at(row.emod as usize).source.as_str();
             let items = ea.ext(row.enode).extend_def.items;
             for j in 0..items.len {
-                let hid = unsafe ea.list(items)[j as usize];
+                let hid = ea.list(items)[j as usize];
                 let hn = ea.at_const(hid);
                 if hn.kind != NodeKind::NODE_FUNCTION {
                     continue;
@@ -3942,7 +3946,7 @@ extend InstGraph {
     }
 
     pub(package) fn collect(self: &mut Self) {
-        let p = unsafe &*self.pkg;
+        let p = self.p();
         let empty = Vector::<Subst>::new();
         if self.keep != null {
             // Every kept body moves in here: size the vectors once instead of doubling them
@@ -3955,14 +3959,14 @@ extend InstGraph {
             if !p.modules.at(m).has_ast {
                 continue;
             }
-            let a = unsafe &*p.module_ast_const(m as ModuleId);
+            let a = p.module_ast_const(m as ModuleId);
             let items = a.at_const(a.root).as_data.program.items;
             for i in 0..items.len {
-                let nid = unsafe a.list(items)[i as usize];
+                let nid = a.list(items)[i as usize];
                 if a.at_const(nid).kind == NodeKind::NODE_INTERFACE {
                     let ms = a.ext(nid).interface_def.items;
                     for j in 0..ms.len {
-                        let mid = unsafe a.list(ms)[j as usize];
+                        let mid = a.list(ms)[j as usize];
                         let key = skey_mix(0, m as u64 << 32 | mid as u64);
                         // The first interface listing a member owns it, as `iface_of_member` finds.
                         self.iface_of.entry(key).or_insert(nid);
@@ -3979,7 +3983,7 @@ extend InstGraph {
                     self.push_shape(a, nid);
                     let ms = a.ext(nid).extend_def.items;
                     for j in 0..ms.len {
-                        let mid = unsafe a.list(ms)[j as usize];
+                        let mid = a.list(ms)[j as usize];
                         self.ext_of.insert(skey_mix(0, m as u64 << 32 | mid as u64), x);
                     }
                 }
@@ -3990,7 +3994,7 @@ extend InstGraph {
         for m in 0..p.modules.len() {
             self.step_base.push(nsteps as u32);
             if p.modules.at(m).has_ast {
-                nsteps += (unsafe &*p.module_ast_const(m as ModuleId)).csteps.len();
+                nsteps += p.module_ast_const(m as ModuleId).csteps.len();
             }
         }
         self.step_next.resize_default(nsteps);
@@ -3998,7 +4002,7 @@ extend InstGraph {
             if !p.modules.at(m).has_ast {
                 continue;
             }
-            let a = unsafe &*p.module_ast_const(m as ModuleId);
+            let a = p.module_ast_const(m as ModuleId);
             let base = self.step_base[m];
             let mut i = a.csteps.len();
             while i > 0 {
@@ -4042,10 +4046,10 @@ extend InstGraph {
             if !p.modules.at(m).has_ast || self.module_elided(m) {
                 continue;
             }
-            let a = unsafe &*p.module_ast_const(m as ModuleId);
+            let a = p.module_ast_const(m as ModuleId);
             let items = a.at_const(a.root).as_data.program.items;
             for i in 0..items.len {
-                let nid = unsafe a.list(items)[i as usize];
+                let nid = a.list(items)[i as usize];
                 let n = a.at_const(nid);
                 if n.kind == NodeKind::NODE_FUNCTION {
                     if a.ext(nid).function.generics.len == 0 && !a.ext(nid).function.is_extern() && !a.ext(nid).function.is_ghost() && a.ext(
@@ -4062,7 +4066,7 @@ extend InstGraph {
                     }
                     let inner = a.ext(nid).extend_def.items;
                     for j in 0..inner.len {
-                        let iid = unsafe a.list(inner)[j as usize];
+                        let iid = a.list(inner)[j as usize];
                         let it = a.at_const(iid);
                         if it.kind == NodeKind::NODE_FUNCTION && a.ext(iid).function.body != NODE_NONE && a.ext(iid).function.generics.len == 0 && !a.ext(
                             iid,
@@ -4079,7 +4083,7 @@ extend InstGraph {
                     // the instances its members hold.
                     self.check_members(a, nid);
                 } else if n.kind == NodeKind::NODE_CONST {
-                    if !unsafe n.as_data.const_def.is_extern && n.as_data.const_def.value != NODE_NONE {
+                    if !n.as_const_def().is_extern && n.as_data.const_def.value != NODE_NONE {
                         self.clow.retarget(m as ModuleId);
                         if self.clow.relower_const(nid) {
                             // Raw borrow: the walk never lowers through `clow`. The constant is its own
@@ -4105,7 +4109,7 @@ extend InstGraph {
         }
         self.run();
         let nk_tot = self.wcache.len();
-        let kt = unsafe &mut *self.kept_taken.get();
+        let kt = self.kept_taken.get_mut();
         kt.clear();
         kt.reserve(nk_tot);
         for _ in 0..nk_tot {
@@ -4117,7 +4121,7 @@ extend InstGraph {
     // (`Package::bc_lazy`) the borrow pass did not keep, which no kept body calls. A reference the walks
     // record reaches one, and its body lowers then (`body_idx`).
     const fn seeds(self: &Self, m: usize, node: NodeId) bool {
-        if self.keep == null || !(unsafe &*self.pkg).bc_lazy(m) {
+        if self.keep == null || !self.p().bc_lazy(m) {
             return true;
         }
         return (unsafe &*self.keep).ix.contains_key(&skey_mix(0, m as u64 << 32 | node as u64));
@@ -4128,7 +4132,7 @@ extend InstGraph {
         if self.live == null {
             return false;
         }
-        let p = unsafe &*self.pkg;
+        let p = self.p();
         return p.modules.at(m).prelude && !unsafe self.live[m];
     }
 
@@ -4196,7 +4200,7 @@ fn ty_names(a: &Ast, t: TypeId, d: DefId, depth: i32) bool {
             let it = *a.instance(y.as_data.inst);
             let mut hit = it.module == d.module && it.decl == d.node;
             for i in 0..it.n {
-                hit = hit || ty_names(a, unsafe it.args[i as usize], d, depth + 1);
+                hit = hit || ty_names(a, it.args[i as usize], d, depth + 1);
             }
             hit
         },
@@ -4210,12 +4214,12 @@ const fn lin_identity(l: &ConstLin) i64 {
     let mut nact: u32 = 0;
     let mut hit: i64 = -1;
     for i in 0..l.n {
-        if !unsafe l.c[i as usize].is_zero() {
+        if !l.c[i as usize].is_zero() {
             nact += 1;
             hit = i;
         }
     }
-    if l.k.is_zero() && l.div_of() == i128::one() && nact == 1 && unsafe l.c[hit as usize] == i128::one() && l.ty == l.to {
+    if l.k.is_zero() && l.div_of() == i128::one() && nact == 1 && l.c[hit as usize] == i128::one() && l.ty == l.to {
         return hit;
     }
     return -1;
@@ -4241,7 +4245,7 @@ fn folds_const(a: &Ast, t: TypeId, depth: i32) bool {
             if r != NO_REC {
                 let it = a.instance(r);
                 for i in 0..it.n {
-                    hit = hit || folds_const(a, unsafe it.args[i], depth + 1);
+                    hit = hit || folds_const(a, it.args[i], depth + 1);
                 }
             }
             hit
@@ -4281,18 +4285,16 @@ fn cast_ok(p: &loader::Package, a: &Ast, s: TypeId, d: TypeId, to_fn: bool) bool
         return p.fn_value_type(a, s) && d == usz || to_fn && p.fn_value_type(a, d) && s == usz;
     }
     for y in [sy, dy] {
-        let num = y.kind == TypeKind::TYPE_BUILTIN && unsafe y.as_data.builtin != BuiltinType::BT_VOID;
+        let num = y.kind == TypeKind::TYPE_BUILTIN && y.builtin() != BuiltinType::BT_VOID;
         let ptr = y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE;
-        let plain = y.kind == TypeKind::TYPE_ENUM && !(unsafe &*p.module_ast_const(y.module)).enum_has_payload(
-            y.as_data.decl,
-        );
+        let plain = y.kind == TypeKind::TYPE_ENUM && !p.module_ast_const(y.module).enum_has_payload(y.as_data.decl);
         if !num && !ptr && !plain {
             return false;
         }
     }
     // A complex number casts only to a complex number.
-    return !(sy.kind == TypeKind::TYPE_BUILTIN && tc::bt_is_complex(unsafe sy.as_data.builtin) && !(dy.kind == TypeKind::TYPE_BUILTIN && tc::bt_is_complex(
-        unsafe dy.as_data.builtin,
+    return !(sy.kind == TypeKind::TYPE_BUILTIN && tc::bt_is_complex(sy.builtin()) && !(dy.kind == TypeKind::TYPE_BUILTIN && tc::bt_is_complex(
+        dy.builtin(),
     )));
 }
 
@@ -4303,14 +4305,14 @@ fn fn_ptr_bound(p: &loader::Package, a: &Ast, bs: NodeList, h: loader::LookupHit
         return false;
     }
     for i in 0..bs.len {
-        let r = a.resolution_def(unsafe a.list(bs)[i as usize]);
+        let r = a.resolution_def(a.list(bs)[i as usize]);
         if r.module == h.mid && r.node == h.node {
             return true;
         }
         if r.node == NODE_NONE {
             continue;
         }
-        let ia = unsafe &*p.module_ast_const(r.module);
+        let ia = p.module_ast_const(r.module);
         let n = ia.at_const(r.node);
         if n.kind == NodeKind::NODE_INTERFACE && fn_ptr_bound(p, ia, ia.ext(r.node).interface_def.bounds, h, depth + 1) {
             return true;

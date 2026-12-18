@@ -16811,7 +16811,7 @@ extend Gen {
                 // in its opcode and size fields), no general register between.
                 let sz: [u32; 4] = [0x0000, 0x4000, 0x8000, 0x8400];
                 self.emit(
-                    0x0D000000 | a::on(!store, 1u32 << 22) | unsafe sz[eb.trailing_zeros()] | p as u32 << 5 | (rd - V0) as u32,
+                    0x0D000000 | a::on(!store, 1u32 << 22) | sz[eb.trailing_zeros()] | p as u32 << 5 | (rd - V0) as u32,
                 );
             } else if store {
                 // UMOV x, rd.T[k]; its bytes at p + k * eb.

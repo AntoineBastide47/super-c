@@ -50,10 +50,10 @@ fn scratch_lists() {
     a.push(id3);
     let li = a.commit(inner);
     assert_eq(li.len, 2);
-    assert(unsafe a.list(li)[0] == id2 && unsafe a.list(li)[1] == id3, "inner list contents");
+    assert(a.list(li)[0] == id2 && a.list(li)[1] == id3, "inner list contents");
     let lo = a.commit(outer);
     assert_eq(lo.len, 2);
-    assert(unsafe a.list(lo)[0] == id0 && unsafe a.list(lo)[1] == id1, "outer list contents");
+    assert(a.list(lo)[0] == id0 && a.list(lo)[1] == id1, "outer list contents");
     // Scratch fully drained after commits.
     assert_eq(a.scratch.len(), 0);
 }

@@ -72,11 +72,11 @@ fn typed_package(src: str) loader::Package {
 
 fn find_fn(p: &loader::Package, name: str) NodeId {
     let u = p.modules.len() - 1;
-    let a = unsafe &*p.module_ast_const(u as ModuleId);
+    let a = p.module_ast_const(u as ModuleId);
     let src = p.modules.at(u).source.as_str();
     let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
-        let nid = unsafe a.list(items)[i as usize];
+        let nid = a.list(items)[i as usize];
         if a.at_const(nid).kind != NodeKind::NODE_FUNCTION {
             continue;
         }
@@ -127,7 +127,7 @@ fn schedule(p: &loader::Package, name: str) DropCounts {
         }
     }
     ird::insert_drops(&mut lw.body, &mut ecx, &forest);
-    let tp = unsafe (&*p.module_ast_const(u)).type_bound();
+    let tp = p.module_ast_const(u).type_bound();
     assert(irv::verify(&lw.body, tp, p).len() == 0, "rewritten body verifies");
     // Explicit drop terminators exist for every whole-value entry.
     let mut drops_in_ir: u32 = 0;

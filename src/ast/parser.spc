@@ -7,7 +7,6 @@
 // and consults no semantic state. Errors emit and recover locally (skip to a sync token, yield
 // NODE_NONE), so parsing always completes and build_ast always produces a NODE_PROGRAM root.
 // PARSE_MAX_DEPTH bounds recursion on types, statements, and expressions.
-import string as cstring;
 import lexer::token as *;
 import lexer::token_type as *;
 import ast::ast as *;
@@ -179,11 +178,8 @@ extend Parser {
 
     pub(package) const fn text_is(self: &Self, t: Token, s: str) bool {
         let sl = s.len();
-        return t.len() as usize == sl && unsafe cstring::memcmp(
-            unsafe (self.source.ptr() + t.start() as usize),
-            s.ptr(),
-            sl,
-        ) == 0;
+        let st = t.start() as usize;
+        return t.len() as usize == sl && self.source.slice(st, st + sl) == s;
     }
 
     pub(package) const fn match(self: &mut Self, kind: TokenType) bool {
@@ -475,7 +471,7 @@ extend Parser {
                 arg,
             ).as_data.type_path.args.len == 0 && self.check(TokenType::Equal) {
                 self.advance();
-                let name = unsafe self.ast.list(self.ast.at_const(arg).as_data.type_path.parts)[0];
+                let name = self.ast.list(self.ast.at_const(arg).as_data.type_path.parts)[0];
                 let ty = self.parse_type();
                 let b = self.fin(
                     NodeKind::NODE_TYPE_ALIAS,
@@ -1541,7 +1537,7 @@ extend Parser {
             self.expect(TokenType::Colon, "':'");
             let ty = self.parse_type();
             for i in 0..names.len {
-                let name = unsafe self.ast.list(names)[i as usize];
+                let name = self.ast.list(names)[i as usize];
                 let span_start = self.node_span(name).start;
                 let span_end = self.node_span(ty).end;
                 let is_mutable = unsafe self.ast.at_const(name).as_data.name.is_mutable;
@@ -1601,7 +1597,7 @@ extend Parser {
         self.expect(TokenType::RightParen, "')'");
         let mut nnamed: u32 = 0;
         for i in 0..returns.len {
-            nnamed += (self.ast.at_const(unsafe self.ast.list(returns)[i as usize]).kind == NodeKind::NODE_PARAMETER) as u32;
+            nnamed += (self.ast.at_const(self.ast.list(returns)[i as usize]).kind == NodeKind::NODE_PARAMETER) as u32;
         }
         if returns.len == 1 && nnamed == 0 {
             self.error_here("a single unnamed return type must not be parenthesized");
@@ -1614,7 +1610,7 @@ extend Parser {
         }
         let tm = self.ast.mark();
         for i in 0..returns.len {
-            self.ast.push(self.ast.slot_type_node(unsafe self.ast.list(returns)[i as usize]));
+            self.ast.push(self.ast.slot_type_node(self.ast.list(returns)[i as usize]));
         }
         let types = self.ast.commit(tm);
         if types.len < 2 {
@@ -1655,7 +1651,7 @@ extend Parser {
         // and a bare `return;` returns the named bindings.
         let outer_nrets = replace(&mut self.nrets, Vector::<NodeId>::new());
         for i in 0..named.len {
-            self.nrets.push(unsafe self.ast.list(named)[i as usize]);
+            self.nrets.push(self.ast.list(named)[i as usize]);
         }
         let mut body = NODE_NONE;
         let mut defer_tok = u32::MAX;
@@ -1750,9 +1746,7 @@ extend Parser {
             self.ast.set_contracts(__decl, &contracts);
         }
         for w in 0..where_clause.len {
-            self.ast.where_bounds.push(
-                WhereBound { func: __decl, pred: unsafe self.ast.list(where_clause)[w as usize] },
-            );
+            self.ast.where_bounds.push(WhereBound { func: __decl, pred: self.ast.list(where_clause)[w as usize] });
         }
         return __decl;
     }
@@ -1793,7 +1787,7 @@ extend Parser {
             self.ast.push(lets[i]);
         }
         for i in 0..stmts.len {
-            self.ast.push(unsafe self.ast.list(stmts)[i as usize]);
+            self.ast.push(self.ast.list(stmts)[i as usize]);
         }
         let ns = self.ast.commit(mark);
         self.ast.at(body).as_data.block.statements = ns;
@@ -2831,7 +2825,7 @@ extend Parser {
         if cs == ce || !self.expand_derive || self.errors.has_errors() {
             return;
         }
-        let cd = unsafe self.ast.at_const(decl).as_data.const_def;
+        let cd = self.ast.at_const(decl).as_const_def();
         let at = self.ast.contracts.at(cs as usize).at;
         let last = self.ast.contracts.at((ce - 1) as usize).expr;
         let end = self.node_span(last).end;
@@ -2921,12 +2915,12 @@ extend Parser {
     ) {
         let lts = self.ast.lifetimes_of(decl);
         for l in 0..lts.len {
-            let lid = unsafe self.ast.list(lts)[l as usize];
+            let lid = self.ast.list(lts)[l as usize];
             lid_copy.push(lid);
             lsp_copy.push(self.ast.at_const(self.ast.ext_name(lid)).as_data.name.text);
         }
         for g in 0..agg.generics.len {
-            let gid = unsafe self.ast.list(agg.generics)[g as usize];
+            let gid = self.ast.list(agg.generics)[g as usize];
             gid_copy.push(gid);
             gsp_copy.push(self.ast.at_const(self.ast.ext_name(gid)).as_data.name.text);
         }
@@ -2995,7 +2989,7 @@ extend Parser {
         if cs == ce {
             return;
         }
-        let agg = unsafe self.ast.ext(decl).aggregate;
+        let agg = self.ast.ext_agg(decl);
         let at = self.ast.contracts.at(cs as usize).at;
         if agg.is_union {
             self.errors.emit_span(dc::UNION_INVARIANT, Span::new(at, at), format("a union has no invariant"));
@@ -3111,7 +3105,7 @@ extend Parser {
             self.reject_derive_here();
             return;
         }
-        let agg = unsafe self.ast.ext(decl).aggregate;
+        let agg = self.ast.ext_agg(decl);
         let nsp = self.ast.at_const(agg.name).as_data.name.text;
         // Copied out first: node building below grows the arenas a `list` pointer indexes into.
         let mut gid_copy = Vector::<NodeId>::new();
@@ -3285,12 +3279,12 @@ extend Parser {
             return bc_is_bool(self.bc_const(id));
         }
         if n.kind == NodeKind::NODE_UNARY {
-            return unsafe n.as_data.unary.op == TokenType::Bang && self.bc_cond(n.as_data.unary.operand, report);
+            return n.as_unary().op == TokenType::Bang && self.bc_cond(n.as_data.unary.operand, report);
         }
         if n.kind != NodeKind::NODE_BINARY {
             return false;
         }
-        let b = unsafe n.as_data.binary;
+        let b = n.as_binary();
         if b.op == TokenType::AmpersandAmpersand || b.op == TokenType::PipePipe {
             return self.bc_cond(b.left, report) && self.bc_cond(b.right, report);
         }
@@ -3308,13 +3302,13 @@ extend Parser {
             if vn.kind != NodeKind::NODE_LITERAL {
                 return false;
             }
-            let t = unsafe vn.as_data.literal.token_type;
+            let t = vn.as_literal().token_type;
             if bc_is_bool(k) {
                 return t == TokenType::True || t == TokenType::False;
             }
             return t == TokenType::IntegerLiteral && bc_decimal(self.source, vn.as_data.literal.raw) >= 0;
         }
-        if bc_enum(k).len() == 0 || vn.kind != NodeKind::NODE_MEMBER || !unsafe vn.as_data.member.path {
+        if bc_enum(k).len() == 0 || vn.kind != NodeKind::NODE_MEMBER || !vn.as_member().path {
             return false;
         }
         let o = self.ast.at_const(vn.as_data.member.object);
@@ -3336,14 +3330,14 @@ extend Parser {
     // capitalized name that is no variant (a lower-case name is a binding: not decided).
     fn bc_arms(self: &mut Self, k: i32, arms: NodeList, report: bool) bool {
         for i in 0..arms.len {
-            let arm = self.ast.at_const(unsafe self.ast.list(arms)[i as usize]).as_data.match_arm;
+            let arm = self.ast.at_const(self.ast.list(arms)[i as usize]).as_data.match_arm;
             if arm.guard != NODE_NONE {
                 return false;
             }
             let pn = *self.ast.at_const(arm.pattern);
             if pn.kind == NodeKind::NODE_PATTERN_OR {
                 for j in 0..pn.as_data.pattern.children.len {
-                    if !self.bc_arm_pattern(k, unsafe self.ast.list(pn.as_data.pattern.children)[j as usize], report) {
+                    if !self.bc_arm_pattern(k, self.ast.list(pn.as_data.pattern.children)[j as usize], report) {
                         return false;
                     }
                 }
@@ -3653,7 +3647,7 @@ extend Parser {
         if self.match(TokenType::Equal) {
             let elements = self.ast.at_const(group).as_data.array_literal.elements;
             let mut index = if elements.len == 1 {
-                unsafe self.ast.list(elements)[0]
+                self.ast.list(elements)[0]
             } else {
                 NODE_NONE
             };
@@ -3912,7 +3906,7 @@ extend Parser {
         let mut args = NodeList { start: 0, len: 0 };
         let mut cur = chain;
         loop {
-            let mb = unsafe self.ast.at_const(cur).as_data.member;
+            let mb = self.ast.at_const(cur).as_member();
             self.ast.push(mb.member);
             let mut obj = mb.object;
             // `Q::<i16>::V { .. }`: the type arguments of an inner segment become the path's.
@@ -3998,7 +3992,7 @@ extend Parser {
                     // A method's turbofish (`x.m::<T>`) stays on its member, so the call keeps the
                     // member callee a method call has.
                     let im = *self.ast.at_const(inner);
-                    if im.kind == NodeKind::NODE_MEMBER && !unsafe im.as_data.member.path && im.as_data.member.targs.len == 0 {
+                    if im.kind == NodeKind::NODE_MEMBER && !im.as_member().path && im.as_data.member.targs.len == 0 {
                         self.ast.at(inner).as_data.member.targs = types;
                         self.ast.at(inner).span.end = self.previous_end();
                         continue;
@@ -4657,8 +4651,8 @@ extend Parser {
                     let tuple = self.mk(
                         NodeKind::NODE_TUPLE,
                         Span::new(
-                            self.node_span(unsafe self.ast.list(values)[0]).start,
-                            self.node_span(unsafe self.ast.list(values)[(values.len - 1) as usize]).end,
+                            self.node_span(self.ast.list(values)[0]).start,
+                            self.node_span(self.ast.list(values)[(values.len - 1) as usize]).end,
                         ),
                         NodeAs { array_literal: ArrayLiteralData { elements: values } },
                     );
@@ -4774,7 +4768,7 @@ extend Parser {
                         }
                         c = e;
                     } else if k == NodeKind::NODE_MATCH {
-                        let arm = unsafe self.ast.list(self.ast.at_const(c).as_data.match_expr.arms)[1];
+                        let arm = self.ast.list(self.ast.at_const(c).as_data.match_expr.arms)[1];
                         let b = self.ast.at_const(arm).as_data.match_arm.body;
                         if self.ast.at_const(b).kind == NodeKind::NODE_IF {
                             self.ast.at(arm).as_data.match_arm.body = self.one_block(b, self.node_span(b));
@@ -4867,7 +4861,7 @@ extend Parser {
             let before = self.current;
             let arm = self.parse_select_arm();
             if arm != NODE_NONE {
-                let k = unsafe self.ast.at_const(arm).as_data.select_arm.kind;
+                let k = self.ast.at_const(arm).as_select_arm().kind;
                 if k == SelectArmKind::SELECT_TIMEOUT {
                     timeouts = timeouts + 1;
                 } else if k == SelectArmKind::SELECT_DEFAULT {
@@ -4954,10 +4948,10 @@ extend Parser {
                     self.error_here("'timeout' takes one duration");
                     bad = true;
                 } else {
-                    op = unsafe self.ast.list(cd.args)[0];
+                    op = self.ast.list(cd.args)[0];
                 }
             } else if ck == NodeKind::NODE_MEMBER {
-                let md = unsafe self.ast.at_const(cd.callee).as_data.member;
+                let md = self.ast.at_const(cd.callee).as_member();
                 let mname = self.ast.at_const(md.member).as_data.name.text;
                 if self.span_text_is(mname, "recv") && cd.args.len == 0 {
                     kind = SELECT_RECV;
@@ -4965,7 +4959,7 @@ extend Parser {
                 } else if self.span_text_is(mname, "send") && cd.args.len == 1 {
                     kind = SELECT_SEND;
                     op = md.object;
-                    value = unsafe self.ast.list(cd.args)[0];
+                    value = self.ast.list(cd.args)[0];
                 } else {
                     self.error_here("a 'select' arm operation is 'ch.recv()', 'ch.send(v)', 'timeout(d)' or 'default'");
                     bad = true;
@@ -6067,8 +6061,8 @@ extend Parser {
         let fnk = okind == NodeKind::NODE_FUNCTION;
         let in_extern = fnk && self.ast.ext(owner).function.is_extern();
         let has_body = fnk && self.ast.ext(owner).function.body != NODE_NONE;
-        let is_stat = okind == NodeKind::NODE_CONST && unsafe self.ast.at_const(owner).as_data.const_def.is_static_mut;
-        let is_nonext_stat = is_stat && !unsafe self.ast.at_const(owner).as_data.const_def.is_extern;
+        let is_stat = okind == NodeKind::NODE_CONST && self.ast.at_const(owner).as_const_def().is_static_mut;
+        let is_nonext_stat = is_stat && !self.ast.at_const(owner).as_const_def().is_extern;
         let is_opaque = self.in_extern && okind == NodeKind::NODE_TYPE_ALIAS && self.ast.at_const(owner).as_data.type_alias.ty == NODE_NONE;
         let err_sp = if has_owner {
             self.node_span(owner)
@@ -6185,7 +6179,7 @@ extend Parser {
             let g = self.ast.attr_of(owner, AttrKind::ATTR_ARCH);
             let its = self.ast.ext(owner).extend_def.items;
             for i in 0..pick(g != null, its.len, 0) {
-                let f = unsafe self.ast.list(its)[i as usize];
+                let f = self.ast.list(its)[i as usize];
                 if self.ast.at_const(f).kind == NodeKind::NODE_FUNCTION {
                     self.check_feature_gate(f, unsafe (*g).arg);
                 }
@@ -6217,7 +6211,7 @@ extend Parser {
             if k == AttrKind::ATTR_SIMD_IMPL {
                 let es = self.ast.at_const(list).as_data.array_literal.elements;
                 list = if self.ast.at_const(list).kind == NodeKind::NODE_TUPLE && es.len == 2 {
-                    unsafe self.ast.list(es)[1]
+                    self.ast.list(es)[1]
                 } else {
                     NODE_NONE
                 };
@@ -6227,8 +6221,8 @@ extend Parser {
             }
             let es = self.ast.at_const(list).as_data.array_literal.elements;
             for i in 0..es.len {
-                let e = *self.ast.at_const(unsafe self.ast.list(es)[i as usize]);
-                if e.kind != NodeKind::NODE_MEMBER || !unsafe e.as_data.member.path {
+                let e = *self.ast.at_const(self.ast.list(es)[i as usize]);
+                if e.kind != NodeKind::NODE_MEMBER || !e.as_member().path {
                     continue;
                 }
                 let nsp = self.ast.at_const(e.as_data.member.member).span;
@@ -6475,7 +6469,7 @@ extend Parser {
             self.pin_scope = d.pin;
             let named = self.ast.ext(d.func).function.named_returns;
             for i in 0..named.len {
-                self.nrets.push(unsafe self.ast.list(named)[i as usize]);
+                self.nrets.push(self.ast.list(named)[i as usize]);
             }
             lets.clear();
             self.named_lets(&mut lets);

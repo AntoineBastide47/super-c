@@ -25,7 +25,7 @@ import fmt::doc as d;
 /// Per-file formatter state: the doc pool, the AST being printed, and the source bytes trivia is read from.
 pub(package) struct Builder<'a> {
     pub(package) p: d::DocPool<'a>,
-    pub(package) ast: *const Ast,
+    pub(package) ast: &'a Ast,
     pub(package) src: str<'a>,
     pub(package) emitted_trivia: usize, // comment segments emitted (attrs are separate and not counted)
     pub(package) skipped: Vector<NodeId>, // owners of @fmt.skip, sorted
@@ -47,14 +47,14 @@ struct TriviaSeg {
 
 /// Build and render the whole program. Returns the number of comment segments emitted (the caller
 /// checks it against the lexer's comment-token count and refuses to write on a mismatch).
-pub(package) fn format_program(ast: *const Ast, source: str, width: i32, out: &mut String) usize {
-    let root = unsafe (*ast).root;
+pub(package) fn format_program(ast: &Ast, source: str, width: i32, out: &mut String) usize {
+    let root = ast.root;
     // The @fmt.skip owners, collected once: one attribute scan per file, a binary search per item.
     let mut skipped = Vector::<NodeId>::new();
     let mut attr_args = Vector::<u64>::new();
-    let na = unsafe (*ast).attrs.len();
+    let na = ast.attrs.len();
     for i in 0..na {
-        let a = *unsafe (*ast).attrs.at(i);
+        let a = *ast.attrs.at(i);
         if a.kind == AttrKind::ATTR_FMT_SKIP as u8 {
             skipped.push(a.owner);
         }
@@ -104,16 +104,36 @@ pub(package) const PREC_PRIMARY: i32 = 20;
 
 extend Builder {
     const fn nd(self: &Self, id: NodeId) Node {
-        return *unsafe (*self.ast).at_const(id);
+        return *self.ast.at_const(id);
     }
 
     // The payload node `id` keeps outside itself (`Ast::ext`).
     const fn ext(self: &Self, id: NodeId) NodeExt {
-        return *unsafe (*self.ast).ext(id);
+        return *self.ast.ext(id);
+    }
+
+    const fn ext_agg(self: &Self, id: NodeId) ast::AggregateData {
+        return self.ast.ext_agg(id);
+    }
+
+    const fn ext_extend(self: &Self, id: NodeId) ast::ExtendData {
+        return self.ast.ext_extend(id);
+    }
+
+    const fn ext_for(self: &Self, id: NodeId) ast::ForData {
+        return self.ast.ext_for(id);
+    }
+
+    const fn ext_gparam(self: &Self, id: NodeId) ast::GenericParamData {
+        return self.ast.ext_gparam(id);
+    }
+
+    const fn ext_closure(self: &Self, id: NodeId) ast::ClosureData {
+        return self.ast.ext_closure(id);
     }
 
     const fn list_at(self: &Self, l: NodeList, i: u32) NodeId {
-        return unsafe (*self.ast).list(l)[i as usize];
+        return self.ast.list(l)[i as usize];
     }
 
     // Concatenate the scratch entries above `mark` into one doc and pop them.
@@ -127,14 +147,14 @@ extend Builder {
     // indented by one level after the signature or the header, then a break before the `{` when a
     // `body` follows. Whether it has any.
     fn b_contracts(self: &mut Self, owner: NodeId, body: bool) bool {
-        let (cs, ce) = unsafe (*self.ast).contracts_of(owner);
+        let (cs, ce) = self.ast.contracts_of(owner);
         let m = self.st.len();
         let mut any = false;
         // The end of the clause before: the comments between two clauses keep their lines.
         let mut prev: u32 = 0;
         let mut segs = Vector::<TriviaSeg>::new();
         for i in cs..ce {
-            let c = *unsafe (*self.ast).contracts.at(i as usize);
+            let c = *self.ast.contracts.at(i as usize);
             if c.kind == CT_OLD || c.kind == CT_OLD_RUN {
                 continue;
             }
@@ -308,7 +328,7 @@ extend Builder {
             Err(x) => x,
         };
         while k < self.attr_args.len() && self.attr_args[k] >> 32 < sg.end as u64 {
-            let at = *unsafe (*self.ast).attrs.at((self.attr_args[k] & 0xFFFFFFFFu64) as usize);
+            let at = *self.ast.attrs.at((self.attr_args[k] & 0xFFFFFFFFu64) as usize);
             k += 1;
             if self.fmt_skipped(at.owner) {
                 continue;
@@ -316,12 +336,12 @@ extend Builder {
             self.st.push(self.p.span(cur, at.str_span.start));
             if attr_arity(attr_expr_args(at.kind)) > 1 {
                 // Several arguments: the parser's tuple of them, printed without its parentheses.
-                let es = unsafe (*self.ast).at_const(at.arg).as_data.array_literal.elements;
+                let es = self.ast.at_const(at.arg).as_data.array_literal.elements;
                 for i in 0..es.len {
                     if i != 0 {
                         self.st.push(self.p.txt(", "));
                     }
-                    self.st.push(self.b_expr(unsafe (*self.ast).list(es)[i as usize]));
+                    self.st.push(self.b_expr(self.ast.list(es)[i as usize]));
                 }
             } else {
                 self.st.push(self.b_expr(at.arg));
@@ -384,7 +404,7 @@ extend Builder {
         let n = self.nd(id);
         switch n.kind {
             NODE_BINARY => {
-                return par::Parser::precedence(unsafe n.as_data.binary.op);
+                return par::Parser::precedence(n.as_binary().op);
             },
             NODE_ASSIGNMENT => {
                 return PREC_ASSIGN;
@@ -393,7 +413,7 @@ extend Builder {
                 return PREC_RANGE;
             },
             NODE_UNARY => {
-                if unsafe n.as_data.unary.op == tt::TokenType::Question {
+                if n.as_unary().op == tt::TokenType::Question {
                     return PREC_POSTFIX;
                 }
                 return PREC_UNARY;
@@ -476,7 +496,7 @@ extend Builder {
                 NODE_GENERIC_SPECIALIZATION => n.as_data.specialization.expression,
                 NODE_CAST => n.as_data.cast.expression,
                 NODE_RANGE => n.as_data.pattern_range.start,
-                NODE_UNARY => if unsafe n.as_data.unary.op == tt::TokenType::Question {
+                NODE_UNARY => if n.as_unary().op == tt::TokenType::Question {
                     n.as_data.unary.operand
                 } else {
                     NODE_NONE
@@ -747,7 +767,7 @@ extend Builder {
                 if k > i {
                     self.st.push(self.p.txt(", "));
                 }
-                if unsafe p.as_data.parameter.is_mutable {
+                if p.as_parameter().is_mutable {
                     self.st.push(self.p.txt("mut "));
                 }
                 self.st.push(self.node_text(p.as_data.parameter.name));
@@ -779,7 +799,7 @@ extend Builder {
         let v = self.st.len();
         switch n.kind {
             NODE_TYPE_PATH => {
-                self.b_type_path(self.nd(id).as_data.type_path, unsafe (*self.ast).type_bindings(id), false);
+                self.b_type_path(self.nd(id).as_data.type_path, self.ast.type_bindings(id), false);
             },
             NODE_FIELD_TYPE => {
                 self.st.push(self.node_text(n.as_data.single.value));
@@ -787,13 +807,7 @@ extend Builder {
             },
             NODE_POINTER_TYPE => {
                 self.st.push(
-                    self.p.txt(
-                        pick(
-                            unsafe n.as_data.indirect_type.qualifier == TypeQualifier::TYPE_QUAL_MUT,
-                            "*mut ",
-                            "*const ",
-                        ),
-                    ),
+                    self.p.txt(pick(n.as_indirect_type().qualifier == TypeQualifier::TYPE_QUAL_MUT, "*mut ", "*const ")),
                 );
                 self.st.push(self.b_type(n.as_data.indirect_type.ty));
             },
@@ -801,7 +815,7 @@ extend Builder {
                 self.b_borrow_prefix(
                     pick(n.kind == NodeKind::NODE_SLICE_TYPE, "[]", "&"),
                     n.as_data.indirect_type.lifetime,
-                    unsafe n.as_data.indirect_type.qualifier,
+                    n.as_indirect_type().qualifier,
                 );
                 self.st.push(self.b_type(n.as_data.indirect_type.ty));
             },
@@ -834,7 +848,7 @@ extend Builder {
             },
             NODE_FUNCTION_TYPE => {
                 self.b_hrtb(id);
-                self.st.push(self.p.txt(pick(unsafe n.as_data.function_type.is_move, "fn move", "fn")));
+                self.st.push(self.p.txt(pick(n.as_fn_type().is_move, "fn move", "fn")));
                 let ps = self.st.len();
                 self.b_each(n.as_data.function_type.params, 1);
                 self.st.push(self.b_comma_list("(", ps, ")", false));
@@ -847,7 +861,7 @@ extend Builder {
             NODE_DYN_TYPE => {
                 // `&dyn T` / `&mut dyn T` fold the borrow into the dyn node as its qualifier; bare `dyn T`
                 // (as in `Box<dyn T>`) carries TYPE_QUAL_NONE.
-                let qual = unsafe n.as_data.indirect_type.qualifier;
+                let qual = n.as_indirect_type().qualifier;
                 if qual != TypeQualifier::TYPE_QUAL_NONE {
                     self.b_borrow_prefix("&", n.as_data.indirect_type.lifetime, qual);
                 }
@@ -885,7 +899,7 @@ extend Builder {
             // Function-type params may be bare types.
             return self.b_type(id);
         }
-        if unsafe n.as_data.parameter.is_mutable {
+        if n.as_parameter().is_mutable {
             self.st.push(self.p.txt("mut "));
         }
         if n.as_data.parameter.name != NODE_NONE {
@@ -901,7 +915,7 @@ extend Builder {
     }
 
     fn b_generic_param(self: &mut Self, id: NodeId) d::DocId {
-        let g = unsafe self.ext(id).generic_param;
+        let g = self.ext_gparam(id);
         let v = self.st.len();
         if g.is_const {
             self.st.push(self.p.txt("const "));
@@ -931,7 +945,7 @@ extend Builder {
 
     // `for<'a, 'b> `: the higher-ranked prefix of a bound, held in the lifetime side table.
     fn b_hrtb(self: &mut Self, id: NodeId) {
-        let lts = unsafe (*self.ast).lifetimes_of(id);
+        let lts = self.ast.lifetimes_of(id);
         if lts.len == 0 {
             return;
         }
@@ -1095,7 +1109,7 @@ extend Builder {
         let v = self.st.len();
         switch n.kind {
             NODE_UNARY => {
-                let u = unsafe n.as_data.unary;
+                let u = n.as_unary();
                 if u.op == tt::TokenType::Question {
                     self.st.push(self.b_expr_prec(u.operand, PREC_POSTFIX));
                     self.st.push(self.p.txt("?"));
@@ -1130,7 +1144,7 @@ extend Builder {
                 let mut l = id;
                 while self.nd(l).kind == NodeKind::NODE_BINARY {
                     self.bin_spine.push(l);
-                    let bo = unsafe self.nd(l).as_data.binary.op;
+                    let bo = self.nd(l).as_binary().op;
                     l = self.nd(l).as_data.binary.left;
                     if bo == tt::TokenType::Implies {
                         break;
@@ -1139,7 +1153,7 @@ extend Builder {
                 self.st.push(self.b_expr(l));
                 while self.bin_spine.len() > base {
                     let b = self.bin_spine.pop().unwrap();
-                    let bi = unsafe self.nd(b).as_data.binary;
+                    let bi = self.nd(b).as_binary();
                     let pr = par::Parser::precedence(bi.op);
                     let imp = bi.op == tt::TokenType::Implies;
                     if self.expr_prec(l) < pr || imp && self.expr_prec(l) == pr {
@@ -1156,7 +1170,7 @@ extend Builder {
                 }
             },
             NODE_ASSIGNMENT => {
-                let bi = unsafe n.as_data.binary;
+                let bi = n.as_binary();
                 self.st.push(self.b_expr_prec(bi.left, PREC_RANGE));
                 self.st.push(self.p.txt(" "));
                 self.st.push(self.op_text(bi.op));
@@ -1164,7 +1178,7 @@ extend Builder {
                 self.st.push(self.b_expr_prec(bi.right, PREC_RANGE));
             },
             NODE_RANGE => {
-                let r = unsafe n.as_data.pattern_range;
+                let r = n.as_pattern_range();
                 if r.start != NODE_NONE {
                     self.st.push(self.b_range_bound(r.start));
                 }
@@ -1201,7 +1215,7 @@ extend Builder {
             },
             NODE_MEMBER => {
                 self.st.push(self.b_expr_prec(n.as_data.member.object, PREC_POSTFIX));
-                if unsafe n.as_data.member.path {
+                if n.as_member().path {
                     self.st.push(self.p.txt("::"));
                 } else {
                     self.st.push(self.p.txt("."));
@@ -1219,7 +1233,7 @@ extend Builder {
                 self.st.push(self.b_expr_prec(n.as_data.cast.expression, PREC_POSTFIX));
                 self.st.push(
                     self.p.txt(
-                        if unsafe n.as_data.cast.checked {
+                        if n.as_cast().checked {
                             " as? "
                         } else {
                             " as "
@@ -1233,7 +1247,7 @@ extend Builder {
                 self.b_turbofish(n.as_data.specialization.types);
             },
             NODE_CLOSURE => {
-                let c = unsafe self.ext(id).closure;
+                let c = self.ext_closure(id);
                 let ps = self.st.len();
                 self.b_each(c.params, 3);
                 // `|..|` has no return-type slot; only the `fn(..) T { .. }` spelling does. Both parse to this
@@ -1293,7 +1307,7 @@ extend Builder {
                 self.st.push(self.p.txt(")"));
             },
             NODE_FORALL | NODE_EXISTS => {
-                let f = unsafe self.ext(id).for_stmt;
+                let f = self.ext_for(id);
                 self.st.push(self.p.txt(pick(n.kind == NodeKind::NODE_FORALL, "forall ", "exists ")));
                 self.st.push(self.node_text(f.binding));
                 self.st.push(self.p.txt(" in "));
@@ -1339,7 +1353,7 @@ extend Builder {
             NODE_ARRAY_LITERAL => {
                 let az = self.st.len();
                 let elems = n.as_data.array_literal.elements;
-                if unsafe n.as_data.array_literal.repeat && elems.len == 2 {
+                if n.as_array_literal().repeat && elems.len == 2 {
                     self.st.push(self.p.txt("["));
                     self.st.push(self.b_expr(self.list_at(elems, 0)));
                     self.st.push(self.p.txt("; "));
@@ -1429,7 +1443,7 @@ extend Builder {
             return self.b_type(id);
         }
         let v = self.st.len();
-        self.b_type_path(self.nd(id).as_data.type_path, unsafe (*self.ast).type_bindings(id), true);
+        self.b_type_path(self.nd(id).as_data.type_path, self.ast.type_bindings(id), true);
         return self.cat(v);
     }
 
@@ -1490,7 +1504,7 @@ extend Builder {
     // A const-generic argument written as an expression. It reaches here as an ordinary expression node
     // (nothing a TYPE position can otherwise hold), and the braces have to come back or it will not re-parse.
     const fn fmt_const_arg(self: &Self, id: NodeId) bool {
-        return unsafe (*self.ast).is_const_expr_arg(id);
+        return self.ast.is_const_expr_arg(id);
     }
 
     // A qualified constant of a written instance spelled without braces (`F<W::<u8>::K>`): the
@@ -1501,7 +1515,7 @@ extend Builder {
         let mut spec = false;
         loop {
             let n = self.nd(cur);
-            if n.kind == NodeKind::NODE_MEMBER && unsafe n.as_data.member.path {
+            if n.kind == NodeKind::NODE_MEMBER && n.as_member().path {
                 cur = n.as_data.member.object;
             } else if n.kind == NodeKind::NODE_GENERIC_SPECIALIZATION && !spec {
                 spec = true;
@@ -1680,14 +1694,14 @@ extend Builder {
         let v = self.st.len();
         // `ghost let ..` and `ghost x = e;`: the statement owns a CT_GHOST record.
         if n.kind == NodeKind::NODE_LET || n.kind == NodeKind::NODE_EXPRESSION_STATEMENT {
-            let (cs, ce) = unsafe (*self.ast).contracts_of(id);
+            let (cs, ce) = self.ast.contracts_of(id);
             if ce > cs {
                 self.st.push(self.p.txt("ghost "));
             }
         }
         switch n.kind {
             NODE_LET => {
-                let l = unsafe n.as_data.let_stmt;
+                let l = n.as_let();
                 if l.is_mutable {
                     self.st.push(self.p.txt("let mut "));
                 } else {
@@ -1798,7 +1812,7 @@ extend Builder {
                 self.st.push(self.b_if(id));
             },
             NODE_WHILE => {
-                let w = unsafe n.as_data.while_stmt;
+                let w = n.as_while();
                 if w.label.end > w.label.start {
                     self.st.push(self.span_doc(w.label));
                     self.st.push(self.p.txt(": "));
@@ -1829,7 +1843,7 @@ extend Builder {
                 }
             },
             NODE_FOR | NODE_INLINE_FOR => {
-                let f = unsafe self.ext(id).for_stmt;
+                let f = self.ext_for(id);
                 if f.label.end > f.label.start {
                     self.st.push(self.span_doc(f.label));
                     self.st.push(self.p.txt(": "));
@@ -1848,7 +1862,7 @@ extend Builder {
             },
             NODE_PARALLEL_FOR => {
                 // The marker's body is the closure the parser wrapped the block in; print the block.
-                let f = unsafe self.ext(id).for_stmt;
+                let f = self.ext_for(id);
                 self.st.push(self.p.txt("parallel for "));
                 self.st.push(self.node_text(f.binding));
                 self.st.push(self.p.txt(" in "));
@@ -1858,15 +1872,15 @@ extend Builder {
             },
             NODE_EXPRESSION_STATEMENT => {
                 self.st.push(self.b_expr(n.as_data.single.value));
-                if unsafe n.as_data.single.semi {
+                if n.as_single().semi {
                     self.st.push(self.p.txt(";"));
                 }
             },
             NODE_BLOCK => {
                 // `assert P by { .. };` or `calc { .. }`: the block owns the clause.
-                let (cs, ce) = unsafe (*self.ast).contracts_of(id);
+                let (cs, ce) = self.ast.contracts_of(id);
                 if ce > cs {
-                    let c = *unsafe (*self.ast).contracts.at(cs as usize);
+                    let c = *self.ast.contracts.at(cs as usize);
                     if c.kind == CT_CALC {
                         self.st.push(self.b_calc(id, c.expr));
                     } else {
@@ -1984,7 +1998,7 @@ extend Builder {
 
     fn b_select_arm(self: &mut Self, id: NodeId) d::DocId {
         let n = self.nd(id);
-        let a = unsafe n.as_data.select_arm;
+        let a = n.as_select_arm();
         let v = self.st.len();
         if a.binding != NODE_NONE {
             self.st.push(self.b_expr(self.nd(a.binding).as_data.let_stmt.name));
@@ -2046,7 +2060,7 @@ extend Builder {
             let mut segs = Vector::<TriviaSeg>::new();
             self.scan_gap(n.span.start + 1, sn.span.start, &mut segs);
             self.scan_gap(sn.span.end, n.span.end - 1, &mut segs);
-            if sn.kind == NodeKind::NODE_EXPRESSION_STATEMENT && !unsafe sn.as_data.single.semi && segs.len() == 0 {
+            if sn.kind == NodeKind::NODE_EXPRESSION_STATEMENT && !sn.as_single().semi && segs.len() == 0 {
                 let v = self.st.len();
                 self.st.push(self.p.txt("{"));
                 let body = self.st.len();
@@ -2073,11 +2087,11 @@ extend Builder {
         self.st.push(self.b_expr_prec(e0, 10));
         for i in 0..stmts.len {
             let sid = self.list_at(stmts, i);
-            let (scs, sce) = unsafe (*self.ast).contracts_of(sid);
+            let (scs, sce) = self.ast.contracts_of(sid);
             if sce <= scs {
                 continue;
             }
-            let sc = *unsafe (*self.ast).contracts.at(scs as usize);
+            let sc = *self.ast.contracts.at(scs as usize);
             let op = calc_step_op(sc.kind);
             let hint = calc_step_hint(sc.kind);
             let op_s: str<'static> = switch op {
@@ -2218,7 +2232,7 @@ extend Builder {
                 }
                 self.st.push(self.p.txt(pick(f.is_lemma(), "lemma ", "fn ")));
                 self.st.push(self.node_text(f.name));
-                self.b_generics_lt(unsafe (*self.ast).lifetimes_of(id), f.generics);
+                self.b_generics_lt(self.ast.lifetimes_of(id), f.generics);
                 let ps = self.st.len();
                 self.b_each(f.params, 3);
                 if f.is_variadic() {
@@ -2279,8 +2293,8 @@ extend Builder {
                 }
             },
             NODE_STRUCT | NODE_ENUM => {
-                let a = unsafe self.ext(id).aggregate;
-                let (ics, ice) = unsafe (*self.ast).contracts_of(id);
+                let a = self.ext_agg(id);
+                let (ics, ice) = self.ast.contracts_of(id);
                 if a.vis != VIS_PRIVATE {
                     self.st.push(self.p.txt(vis_text(a.vis)));
                 }
@@ -2292,7 +2306,7 @@ extend Builder {
                     self.st.push(self.p.txt("struct "));
                 }
                 self.st.push(self.node_text(a.name));
-                self.b_generics_lt(unsafe (*self.ast).lifetimes_of(id), a.generics);
+                self.b_generics_lt(self.ast.lifetimes_of(id), a.generics);
                 if a.is_tuple {
                     // Tuple members are bare type nodes, not NODE_FIELD: render each directly.
                     let fz = self.st.len();
@@ -2301,7 +2315,7 @@ extend Builder {
                     }
                     self.st.push(self.b_comma_list("(", fz, ")", false));
                     self.st.push(self.p.txt(";"));
-                } else if a.members.len == 0 && unsafe (*self.ast).ghosts_of(id).len == 0 && ics == ice {
+                } else if a.members.len == 0 && self.ast.ghosts_of(id).len == 0 && ics == ice {
                     if n.span.end > n.span.start && self.src.byte_at((n.span.end - 1) as usize) == b';' {
                         self.st.push(self.p.txt(";"));
                     } else {
@@ -2313,7 +2327,7 @@ extend Builder {
                     }
                     self.st.push(self.p.txt("{"));
                     // The fields and the ghost fields (`Ast::ghosts_of`), in source order.
-                    let gs = unsafe (*self.ast).ghosts_of(id);
+                    let gs = self.ast.ghosts_of(id);
                     let what = if n.kind == NodeKind::NODE_ENUM {
                         2
                     } else {
@@ -2351,7 +2365,7 @@ extend Builder {
                 }
                 self.st.push(self.p.txt("interface "));
                 self.st.push(self.node_text(itf.name));
-                self.b_generics_lt(unsafe (*self.ast).lifetimes_of(id), itf.generics);
+                self.b_generics_lt(self.ast.lifetimes_of(id), itf.generics);
                 if itf.bounds.len > 0 {
                     self.st.push(self.p.txt(": "));
                     self.b_bounds(itf.bounds);
@@ -2360,12 +2374,12 @@ extend Builder {
                 self.st.push(self.b_item_body(itf.items, n.span));
             },
             NODE_EXTEND => {
-                let e = unsafe self.ext(id).extend_def;
+                let e = self.ext_extend(id);
                 if e.is_unsafe {
                     self.st.push(self.p.txt("unsafe "));
                 }
                 self.st.push(self.p.txt("extend"));
-                self.b_generics_lt(unsafe (*self.ast).lifetimes_of(id), e.generics);
+                self.b_generics_lt(self.ast.lifetimes_of(id), e.generics);
                 self.st.push(self.p.txt(" "));
                 self.st.push(self.b_type(e.target_type));
                 if e.interface_type != NODE_NONE {
@@ -2382,7 +2396,7 @@ extend Builder {
                 }
                 self.st.push(self.p.txt("type "));
                 self.st.push(self.node_text(t.name));
-                self.b_generics_lt(unsafe (*self.ast).lifetimes_of(id), t.generics);
+                self.b_generics_lt(self.ast.lifetimes_of(id), t.generics);
                 if t.ty != NODE_NONE {
                     self.st.push(self.p.txt(" = "));
                     self.st.push(self.b_type(t.ty));
@@ -2390,7 +2404,7 @@ extend Builder {
                 self.st.push(self.p.txt(";"));
             },
             NODE_CONST => {
-                let c = unsafe n.as_data.const_def;
+                let c = n.as_const_def();
                 if c.vis != VIS_PRIVATE {
                     self.st.push(self.p.txt(vis_text(c.vis)));
                 }
@@ -2434,7 +2448,7 @@ extend Builder {
                 self.st.push(self.b_item_body(e.items, n.span));
             },
             NODE_IMPORT => {
-                let im = unsafe n.as_data.import_decl;
+                let im = n.as_import();
                 self.st.push(self.p.txt("import "));
                 for i in 0..im.path.len {
                     if i > 0 {
@@ -2504,7 +2518,7 @@ extend Builder {
     }
 
     fn b_field_for(self: &mut Self, id: NodeId, is_init: bool) d::DocId {
-        let fd = unsafe self.ext(id).for_stmt;
+        let fd = self.ext_for(id);
         let v = self.st.len();
         self.st.push(self.p.txt("inline for "));
         self.st.push(self.node_text(fd.binding));
@@ -2546,7 +2560,7 @@ extend Builder {
         if f.vis != VIS_PRIVATE {
             self.st.push(self.p.txt(vis_text(f.vis)));
         }
-        if unsafe (*self.ast).is_ghost_field(id) {
+        if self.ast.is_ghost_field(id) {
             self.st.push(self.p.txt("ghost "));
         }
         if self.nd(f.name).kind == NodeKind::NODE_FIELD_NAME {
@@ -2561,7 +2575,7 @@ extend Builder {
     }
 
     fn b_variant(self: &mut Self, id: NodeId) d::DocId {
-        let va = unsafe self.nd(id).as_data.variant;
+        let va = self.nd(id).as_variant();
         let v = self.st.len();
         self.st.push(self.node_text(va.name));
         if va.payload.len > 0 {
@@ -2608,7 +2622,8 @@ extend Builder {
         if l.len == 0 {
             return;
         }
-        self.b_vertical_ids(unsafe Slice::<NodeId> { ptr: (*self.ast).list(l), len: l.len as usize }, outer, what);
+        let a = self.ast;
+        self.b_vertical_ids(a.list(l), outer, what);
     }
 
     // `b_vertical` over nodes `ids`, in source order.

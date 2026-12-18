@@ -68,11 +68,11 @@ fn typed_package(src: str) loader::Package {
 
 fn find_fn(p: &loader::Package, name: str) NodeId {
     let u = p.modules.len() - 1;
-    let a = unsafe &*p.module_ast_const(u as ModuleId);
+    let a = p.module_ast_const(u as ModuleId);
     let src = p.modules.at(u).source.as_str();
     let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
-        let nid = unsafe a.list(items)[i as usize];
+        let nid = a.list(items)[i as usize];
         if a.at_const(nid).kind != NodeKind::NODE_FUNCTION {
             continue;
         }
@@ -96,7 +96,7 @@ fn emit_tu(p: &loader::Package, names: *const str, n: usize, em: &mut cb::CEmit)
         assert(node != NODE_NONE, "function found");
         let mut lw = irl::Lowerer::new(p, u, node);
         assert(lw.lower_fn(node), "body lowers");
-        let tp = unsafe (&*p.module_ast_const(u)).type_bound();
+        let tp = p.module_ast_const(u).type_bound();
         assert(irv::verify(&lw.body, tp, p).len() == 0, "body verifies");
         bodies.push(lw);
     }

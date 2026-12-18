@@ -5,27 +5,27 @@ import ast::ast as *;
 import module::loader as loader;
 
 // Whether module `m` is the prelude tuple module: its instances are tuples.
-const fn rt_tuple(pkg: *const loader::Package, m: ModuleId) bool {
-    return pkg != null && unsafe (*pkg).modules[m as usize].path.as_str() == "__std::tuple";
+const fn rt_tuple(pkg: &loader::Package, m: ModuleId) bool {
+    return pkg.modules[m as usize].path.as_str() == "__std::tuple";
 }
 
 // The Ast to read for module `m`'s decls when rendering against the current ast `a` (mirrors
 // TypeChecker::mod_ast): foreign modules come from the package, the current one from `a` itself.
-const fn rt_ast(pkg: *const loader::Package, a: *const Ast, m: ModuleId) *const Ast {
-    if m != unsafe (*a).module {
-        return unsafe (*pkg).modules[m as usize].ast.get_ref();
+const fn rt_ast<'a>(pkg: &'a loader::Package, a: &'a Ast, m: ModuleId) &'a Ast {
+    if m != a.module {
+        return pkg.modules[m as usize].ast.get_ref();
     }
     return a;
 }
 // Whether closure node `n` returns its body's value without a written result list: an expression
 // body, or a block whose `return`s give one (`ClosureData.ret_infer`).
 pub(module) const fn closure_body_ret(a: &Ast, n: NodeId) bool {
-    return unsafe a.ext(n).closure.expr_body || unsafe a.ext(n).closure.ret_infer;
+    return a.ext_closure(n).expr_body || a.ext_closure(n).ret_infer;
 }
 
-const fn rt_src(pkg: *const loader::Package, a: *const Ast, cur_src: str, m: ModuleId) str {
-    if m != unsafe (*a).module {
-        return unsafe (*pkg).modules[m as usize].source.as_str();
+const fn rt_src<'a>(pkg: &'a loader::Package, a: &Ast, cur_src: str<'a>, m: ModuleId) str<'a> {
+    if m != a.module {
+        return pkg.modules[m as usize].source.as_str();
     }
     return cur_src;
 }
@@ -34,7 +34,7 @@ const fn rt_src(pkg: *const loader::Package, a: *const Ast, cur_src: str, m: Mod
 // rather than lowering (no checker here); an uncached slot renders `..`, so a signature never checked
 // still names itself. Without this every function type printed as a bare "fn" and a mismatch between
 // two of them read "expected 'fn', found 'fn'".
-fn render_fn_sig_str(pkg: *const loader::Package, a: *const Ast, cur_src: str, ty: &Ty, out: &mut String) {
+fn render_fn_sig_str(pkg: &loader::Package, a: &Ast, cur_src: str, ty: &Ty, out: &mut String) {
     if ty.fn_sig() {
         render_sig_str(pkg, a, cur_src, ty, out);
         return;
@@ -42,7 +42,7 @@ fn render_fn_sig_str(pkg: *const loader::Package, a: *const Ast, cur_src: str, t
     let ma = rt_ast(pkg, a, ty.module);
     let mut ps = NodeList { start: 0, len: 0 };
     let mut rs = NodeList { start: 0, len: 0 };
-    if !unsafe (*ma).sig_lists(ty.as_data.decl, &mut ps, &mut rs) {
+    if !ma.sig_lists(ty.as_data.decl, &mut ps, &mut rs) {
         out.push_str("fn");
         return;
     }
@@ -51,19 +51,19 @@ fn render_fn_sig_str(pkg: *const loader::Package, a: *const Ast, cur_src: str, t
         if i != 0 {
             out.push_str(", ");
         }
-        render_slot_str(pkg, a, cur_src, ma, unsafe (*ma).list(ps)[i as usize], out);
+        render_slot_str(pkg, a, cur_src, ma, ma.list(ps)[i as usize], out);
     }
     out.push_str(")");
-    let dn = unsafe (*ma).at_const(ty.as_data.decl);
+    let dn = ma.at_const(ty.as_data.decl);
     // A closure that lists no return and returns its body's value: the body's type is the return type.
-    let bt = if dn.kind == NodeKind::NODE_CLOSURE && closure_body_ret(unsafe &*ma, ty.as_data.decl) && rs.len == 0 {
-        unsafe (*ma).type_of(unsafe (*ma).ext(ty.as_data.decl).closure.body)
+    let bt = if dn.kind == NodeKind::NODE_CLOSURE && closure_body_ret(ma, ty.as_data.decl) && rs.len == 0 {
+        ma.type_of(ma.ext(ty.as_data.decl).closure.body)
     } else {
         TYPE_NONE
     };
     if rs.len == 1 {
         out.push_str(" ");
-        render_slot_str(pkg, a, cur_src, ma, unsafe (*ma).list(rs)[0], out);
+        render_slot_str(pkg, a, cur_src, ma, ma.list(rs)[0], out);
     } else if rs.len > 1 {
         // Several results in parentheses, as `render_sig_str` spells them.
         out.push_str(" (");
@@ -71,17 +71,17 @@ fn render_fn_sig_str(pkg: *const loader::Package, a: *const Ast, cur_src: str, t
             if i != 0 {
                 out.push_str(", ");
             }
-            render_slot_str(pkg, a, cur_src, ma, unsafe (*ma).list(rs)[i as usize], out);
+            render_slot_str(pkg, a, cur_src, ma, ma.list(rs)[i as usize], out);
         }
         out.push_str(")");
-    } else if bt != TYPE_NONE && !(unsafe (*ma).type_at(bt).kind == TypeKind::TYPE_BUILTIN && unsafe (*ma).type_at(bt).as_data.builtin == BuiltinType::BT_VOID) {
+    } else if bt != TYPE_NONE && !(ma.type_at(bt).kind == TypeKind::TYPE_BUILTIN && ma.type_at(bt).builtin() == BuiltinType::BT_VOID) {
         out.push_str(" ");
-        render_type_str(pkg, ma, rt_src(pkg, a, cur_src, unsafe (*ma).module), bt, out);
+        render_type_str(pkg, ma, rt_src(pkg, a, cur_src, ma.module), bt, out);
     }
 }
 
 // Function-pointer type `ty` (pool `a`): `fn(P, ..) R`, `move fn(..)`, several results in parentheses.
-fn render_sig_str(pkg: *const loader::Package, a: *const Ast, cur_src: str, ty: &Ty, out: &mut String) {
+fn render_sig_str(pkg: &loader::Package, a: &Ast, cur_src: str, ty: &Ty, out: &mut String) {
     let mut next: u8 = 0;
     let none = Vector::<String>::new();
     render_sig_lts(pkg, a, cur_src, ty, &none, &mut next, false, out);
@@ -91,8 +91,8 @@ fn render_sig_str(pkg: *const loader::Package, a: *const Ast, cur_src: str, ty: 
 // as `outer` names it (else `'1`, `'2`, ..), its own groups as letters from `*next` on, under a
 // `for<..>` when `binder`.
 fn render_sig_lts(
-    pkg: *const loader::Package,
-    a: *const Ast,
+    pkg: &loader::Package,
+    a: &Ast,
     cur_src: str,
     ty: &Ty,
     outer: &Vector<String>,
@@ -103,8 +103,8 @@ fn render_sig_lts(
     let mut cls = Vector::<u8>::new();
     let mut fl = Vector::<u8>::new();
     let mut nres: u32 = 0;
-    if pkg != null && unsafe (*a).instance(ty.as_data.fnp.sig).lts != 0 {
-        unsafe (*pkg).sig_classes(unsafe &*a, ty, &mut cls, &mut fl, &mut nres, &mut loader::Invariant {});
+    if a.instance(ty.as_data.fnp.sig).lts != 0 {
+        pkg.sig_classes(a, ty, &mut cls, &mut fl, &mut nres, &mut loader::Invariant {});
     }
     // The name at each position.
     let first = *next;
@@ -147,14 +147,14 @@ fn render_sig_lts(
         out.push_str("> ");
     }
     out.push_str("fn(");
-    let np = unsafe (*a).sig_len(ty, false);
-    let nr = unsafe (*a).sig_len(ty, true);
+    let np = a.sig_len(ty, false);
+    let nr = a.sig_len(ty, true);
     let mut pos = nres;
     for i in 0..np {
         if i != 0 {
             out.push_str(", ");
         }
-        render_lt_type(pkg, a, cur_src, unsafe (*a).sig_at(ty, false, i), &names, &mut pos, out, 0, next);
+        render_lt_type(pkg, a, cur_src, a.sig_at(ty, false, i), &names, &mut pos, out, 0, next);
     }
     out.push_str(")");
     pos = 0;
@@ -166,7 +166,7 @@ fn render_sig_lts(
         } else {
             out.push_str(" ");
         }
-        render_lt_type(pkg, a, cur_src, unsafe (*a).sig_at(ty, true, i), &names, &mut pos, out, 0, next);
+        render_lt_type(pkg, a, cur_src, a.sig_at(ty, true, i), &names, &mut pos, out, 0, next);
     }
     if nr > 1 {
         out.push_str(")");
@@ -183,19 +183,16 @@ fn lt_letter(out: &mut String, l: u8) {
 }
 
 // The lifetime positions of `t` (`Package::lt_count`), 0 without a package.
-fn rt_lt_count(pkg: *const loader::Package, a: *const Ast, t: TypeId) u32 {
-    if pkg == null {
-        return 0;
-    }
-    return unsafe (*pkg).lt_count(unsafe &*a, t);
+fn rt_lt_count(pkg: &loader::Package, a: &Ast, t: TypeId) u32 {
+    return pkg.lt_count(a, t);
 }
 
 // Append type `t` with the lifetime names `names` at its positions, from `*pos` on, and advance
 // `*pos` past them (`Package::lt_walk` order; `depth` its depth there). A function type in it names
 // its own lifetimes from `*next` on.
 fn render_lt_type(
-    pkg: *const loader::Package,
-    a: *const Ast,
+    pkg: &loader::Package,
+    a: &Ast,
     cur_src: str,
     t: TypeId,
     names: &Vector<String>,
@@ -213,10 +210,10 @@ fn render_lt_type(
     for k in *pos..(*pos + n).min(names.len() as u32) {
         named = named || names[k as usize].len() != 0;
     }
-    let y = *unsafe (*a).type_at(t);
+    let y = *a.type_at(t);
     let k = y.kind;
     let dsig = if k == TypeKind::TYPE_DYN {
-        unsafe (*a).dyn_fn_sig(&y)
+        a.dyn_fn_sig(&y)
     } else {
         TYPE_NONE
     };
@@ -271,16 +268,16 @@ fn render_lt_type(
             out.push_str(">");
         },
         TypeKind::TYPE_INSTANCE | TypeKind::TYPE_DYN => {
-            let mut it = *unsafe (*a).instance(y.as_data.inst);
+            let mut it = *a.instance(y.as_data.inst);
             if k == TypeKind::TYPE_INSTANCE {
-                let _ = unsafe (*a).targs_of(t, &mut it);
+                let _ = a.targs_of(t, &mut it);
                 if rt_tuple(pkg, it.module) {
                     out.push_str("(");
                     for i in 0..it.n {
                         if i != 0 {
                             out.push_str(", ");
                         }
-                        render_lt_type(pkg, a, cur_src, unsafe it.args[i as usize], names, pos, out, depth + 1, next);
+                        render_lt_type(pkg, a, cur_src, it.args[i as usize], names, pos, out, depth + 1, next);
                     }
                     out.push_str(")");
                     return;
@@ -299,16 +296,16 @@ fn render_lt_type(
                 }
                 out.push_str("dyn ");
                 if dsig != TYPE_NONE {
-                    render_lt_fn(pkg, a, cur_src, unsafe (*a).type_at(dsig), names, pos, out, next);
+                    render_lt_fn(pkg, a, cur_src, a.type_at(dsig), names, pos, out, next);
                     if y.qualifier == TypeQualifier::TYPE_QUAL_NONE as u8 {
                         out.push_str(">");
                     }
                     return;
                 }
             }
-            let nm = unsafe (*ma).at_const(unsafe (*ma).ext_name(it.decl)).as_data.name.text;
+            let nm = ma.at_const(ma.ext_name(it.decl)).as_data.name.text;
             out.push_str(rt_src(pkg, a, cur_src, it.module).slice(nm.start as usize, nm.end as usize));
-            let nlt = unsafe (*pkg).decl_nlt(unsafe &*a, it.module, it.decl);
+            let nlt = pkg.decl_nlt(a, it.module, it.decl);
             if nlt + it.n as u32 != 0 {
                 out.push_str("<");
                 for i in 0..nlt {
@@ -321,7 +318,7 @@ fn render_lt_type(
                     if nlt + i as u32 != 0 {
                         out.push_str(", ");
                     }
-                    render_lt_type(pkg, a, cur_src, unsafe it.args[i as usize], names, pos, out, depth + 1, next);
+                    render_lt_type(pkg, a, cur_src, it.args[i as usize], names, pos, out, depth + 1, next);
                 }
                 out.push_str(">");
             }
@@ -337,8 +334,8 @@ fn render_lt_type(
 // on) name the lifetimes it takes from outside it; one with no name is a lifetime of the enclosing
 // type's own, named from `*next` on.
 fn render_lt_fn(
-    pkg: *const loader::Package,
-    a: *const Ast,
+    pkg: &loader::Package,
+    a: &Ast,
     cur_src: str,
     y: &Ty,
     names: &Vector<String>,
@@ -348,9 +345,7 @@ fn render_lt_fn(
 ) {
     let mut outer = Vector::<String>::new();
     let mut vs = Vector::<u32>::new();
-    if pkg != null {
-        unsafe (*pkg).sig_outer(unsafe &*a, y, &mut vs, 0, &mut loader::Invariant {});
-    }
+    pkg.sig_outer(a, y, &mut vs, 0, &mut loader::Invariant {});
     for _ in 0..vs.len() {
         let mut nm = String::new();
         if (*pos) as usize < names.len() && names[(*pos) as usize].len() != 0 {
@@ -404,59 +399,52 @@ pub(module) fn one_line(w: str) String {
 // One parameter/return slot of a function type: the node is either a NODE_PARAMETER wrapping a type
 // node or the type node itself. A type that names a lifetime renders as written (a type does not keep
 // lifetime names).
-fn render_slot_str(
-    pkg: *const loader::Package,
-    a: *const Ast,
-    cur_src: str,
-    ma: *const Ast,
-    slot: NodeId,
-    out: &mut String,
-) {
-    let tn = unsafe (*ma).slot_type_node(slot);
+fn render_slot_str(pkg: &loader::Package, a: &Ast, cur_src: str, ma: &Ast, slot: NodeId, out: &mut String) {
+    let tn = ma.slot_type_node(slot);
     let mut t = TYPE_NONE;
     if tn != NODE_NONE {
-        t = unsafe (*ma).type_of(tn);
-        let sp = unsafe (*ma).at_const(tn).span;
-        let w = rt_src(pkg, a, cur_src, unsafe (*ma).module).slice(sp.start as usize, sp.end as usize);
+        t = ma.type_of(tn);
+        let sp = ma.at_const(tn).span;
+        let w = rt_src(pkg, a, cur_src, ma.module).slice(sp.start as usize, sp.end as usize);
         if t != TYPE_NONE && w.contains("'") {
             out.push_str(one_line(w).as_str());
             return;
         }
     }
     if t == TYPE_NONE {
-        t = unsafe (*ma).type_of(slot);
+        t = ma.type_of(slot);
     }
     if t == TYPE_NONE {
         out.push_str("..");
         return;
     }
-    render_type_str(pkg, ma, rt_src(pkg, a, cur_src, unsafe (*ma).module), t, out);
+    render_type_str(pkg, ma, rt_src(pkg, a, cur_src, ma.module), t, out);
 }
 
 // Append name span `s` of module `m`'s source.
-fn rt_put_name(pkg: *const loader::Package, a: *const Ast, cur_src: str, m: ModuleId, s: tok::Span, out: &mut String) {
+fn rt_put_name(pkg: &loader::Package, a: &Ast, cur_src: str, m: ModuleId, s: tok::Span, out: &mut String) {
     out.push_str(rt_src(pkg, a, cur_src, m).slice(s.start as usize, s.end as usize));
 }
 
 /// The interface instance a `dyn` type `t` erases to, as written in a bound or a conformance:
 /// `Mul<Simd<f32, 4>>`, `fn(i32) i32`, appended to `out`.
-pub(package) fn render_iface_str(pkg: *const loader::Package, a: *const Ast, cur_src: str, t: TypeId, out: &mut String) {
-    let ty = *unsafe (*a).type_at(t);
+pub(package) fn render_iface_str(pkg: &loader::Package, a: &Ast, cur_src: str, t: TypeId, out: &mut String) {
+    let ty = *a.type_at(t);
     rt_dyn_str(pkg, a, cur_src, &ty, out);
 }
 
 // Append the interface or function type `dyn` type `ty` erases to.
-fn rt_dyn_str(pkg: *const loader::Package, a: *const Ast, cur_src: str, ty: &Ty, out: &mut String) {
+fn rt_dyn_str(pkg: &loader::Package, a: &Ast, cur_src: str, ty: &Ty, out: &mut String) {
     let ma = rt_ast(pkg, a, ty.module);
-    let dsig = unsafe (*a).dyn_fn_sig(ty);
+    let dsig = a.dyn_fn_sig(ty);
     if dsig != TYPE_NONE {
         render_type_str(pkg, a, cur_src, dsig, out);
         return;
     }
-    let ddecl = unsafe (*a).dyn_decl_of(ty);
-    let s = unsafe (*ma).at_const(unsafe (*ma).ext_name(ddecl)).as_data.name.text;
+    let ddecl = a.dyn_decl_of(ty);
+    let s = ma.at_const(ma.ext_name(ddecl)).as_data.name.text;
     rt_put_name(pkg, a, cur_src, ty.module, s, out);
-    let di = *unsafe (*a).instance(ty.as_data.inst);
+    let di = *a.instance(ty.as_data.inst);
     if di.n == 0 {
         return;
     }
@@ -466,7 +454,7 @@ fn rt_dyn_str(pkg: *const loader::Package, a: *const Ast, cur_src: str, ty: &Ty,
         if i != 0 {
             out.push_str(", ");
         }
-        render_type_str(pkg, a, cur_src, unsafe di.args[i as usize], out);
+        render_type_str(pkg, a, cur_src, di.args[i as usize], out);
     }
     out.push_str(">");
 }
@@ -475,76 +463,67 @@ fn rt_dyn_str(pkg: *const loader::Package, a: *const Ast, cur_src: str, ty: &Ty,
 /// Ast owning the type pool (a checker's in-flight ast, or a module's held ast after the build),
 /// `cur_src` that module's source, `pkg` the package for cross-module decl names (null falls back to
 /// `a`/`cur_src` for everything). Also serves LSP hover, which renders from a fully built package.
-pub(package) fn type_str_of(pkg: *const loader::Package, a: *const Ast, cur_src: str, tid: TypeId) String {
+pub(package) fn type_str_of(pkg: &loader::Package, a: &Ast, cur_src: str, tid: TypeId) String {
     let mut out = String::new();
     render_type_str(pkg, a, cur_src, tid, &mut out);
     return out;
 }
 
 /// Append `tid` as Super-C surface syntax to `out` (`type_str_of`).
-pub(package) fn render_type_str(pkg: *const loader::Package, a: *const Ast, cur_src: str, tid: TypeId, out: &mut String) {
+pub(package) fn render_type_str(pkg: &loader::Package, a: &Ast, cur_src: str, tid: TypeId, out: &mut String) {
     render_ty(pkg, a, cur_src, false, tid, out);
 }
 
 /// Append `tid` (a type of module `a`) as `TypeInfo.qualified_name` spells it: `render_type_str`, with
 /// the trailing generic arguments that equal their parameter's default dropped (`Vector<i32>`,
 /// `Vector<i32, Arena>`).
-pub(package) fn render_qualified_name(pkg: *const loader::Package, a: *const Ast, tid: TypeId, out: &mut String) {
-    render_ty(pkg, a, unsafe (*pkg).modules[(*a).module as usize].source.as_str(), true, tid, out);
+pub(package) fn render_qualified_name(pkg: &loader::Package, a: &Ast, tid: TypeId, out: &mut String) {
+    render_ty(pkg, a, &pkg.modules[a.module as usize].source, true, tid, out);
 }
 
 // Does argument `arg` (a type of `a`) equal the default of generic parameter `i` of declaration
 // `decl` (of `ma`)? Only a default naming a non-generic struct or enum is compared; any other keeps
 // its argument.
-fn default_arg(ma: *const Ast, decl: NodeId, i: u32, a: *const Ast, arg: TypeId) bool {
-    let gens = unsafe (*ma).ext(decl).aggregate.generics;
+fn default_arg(ma: &Ast, decl: NodeId, i: u32, a: &Ast, arg: TypeId) bool {
+    let gens = ma.ext(decl).aggregate.generics;
     if i >= gens.len || arg == TYPE_NONE {
         return false;
     }
-    let dft = unsafe (*ma).ext(unsafe (*ma).list(gens)[i as usize]).generic_param.default_type;
+    let dft = ma.ext(ma.list(gens)[i as usize]).generic_param.default_type;
     if dft == NODE_NONE {
         return false;
     }
-    let d = unsafe (*ma).resolution_def(dft);
-    let y = *unsafe (*a).type_at(arg);
+    let d = ma.resolution_def(dft);
+    let y = *a.type_at(arg);
     return d.node != NODE_NONE && (y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM) && y.module == d.module && y.as_data.decl == d.node;
 }
 
 // Argument `arg` of enum-typed const parameter `i` of aggregate `decl` (module Ast `ma`) as its variant
 // (`FloatFamily::FF_IEEE`), where a variant has its discriminant: each written value an integer literal, an
 // unwritten one the previous plus one, as `tc_const_arg_i` computes them. False for another argument.
-fn enum_arg(
-    pkg: *const loader::Package,
-    ma: *const Ast,
-    pm: ModuleId,
-    decl: NodeId,
-    i: u32,
-    a: *const Ast,
-    arg: TypeId,
-    out: &mut String,
-) bool {
-    let y = *unsafe (*a).type_at(arg);
-    let gens = unsafe (*ma).ext(decl).aggregate.generics;
+fn enum_arg(pkg: &loader::Package, ma: &Ast, pm: ModuleId, decl: NodeId, i: u32, a: &Ast, arg: TypeId, out: &mut String) bool {
+    let y = *a.type_at(arg);
+    let gens = ma.ext(decl).aggregate.generics;
     if y.kind != TypeKind::TYPE_CONST || i >= gens.len {
         return false;
     }
-    let gp = unsafe (*ma).ext(unsafe (*ma).list(gens)[i as usize]).generic_param;
-    let ed = unsafe (*pkg).type_enum(pm, gp.const_type);
+    let gp = ma.ext_gparam(ma.list(gens)[i as usize]);
+    let ed = pkg.type_enum(pm, gp.const_type);
     if ed.node == NODE_NONE {
         return false;
     }
     let ea = rt_ast(pkg, a, ed.module);
-    let src = unsafe (*pkg).modules[ed.module as usize].source.as_str();
-    let ms = unsafe (*ea).ext(ed.node).aggregate.members;
+    let src = pkg.modules[ed.module as usize].source.as_str();
+    let ms = ea.ext(ed.node).aggregate.members;
     let mut next: i64 = 0;
     for j in 0..ms.len {
-        let vid = unsafe (*ea).list(ms)[j as usize];
-        let vv = unsafe (*ea).at_const(vid).as_data.variant.value;
+        let vid = ea.list(ms)[j as usize];
+        let vv = ea.at_const(vid).as_data.variant.value;
         if vv != NODE_NONE {
-            let mut n = unsafe (*ea).at_const(vv);
-            let neg = n.kind == NodeKind::NODE_UNARY && unsafe n.as_data.unary.op == tt::TokenType::Minus;
+            let mut n = ea.at_const(vv);
+            let neg = n.kind == NodeKind::NODE_UNARY && n.as_unary().op == tt::TokenType::Minus;
             if neg {
-                n = unsafe (*ea).at_const(n.as_data.unary.operand);
+                n = ea.at_const(n.as_data.unary.operand);
             }
             let mut mag: u64 = 0;
             if n.kind != NodeKind::NODE_LITERAL || !lit_int_value(src, n.as_data.literal.raw, &mut mag) || !neg && mag > i64::MAX as u64 {
@@ -557,8 +536,8 @@ fn enum_arg(
             };
         }
         if i128::from_i64(next) == y.cval() {
-            let en = unsafe (*ea).at_const(unsafe (*ea).ext_name(ed.node)).as_data.name.text;
-            let vn = unsafe (*ea).at_const(unsafe (*ea).at_const(vid).as_data.variant.name).as_data.name.text;
+            let en = ea.at_const(ea.ext_name(ed.node)).as_data.name.text;
+            let vn = ea.at_const(ea.at_const(vid).as_data.variant.name).as_data.name.text;
             out.push_str(src.slice(en.start as usize, en.end as usize));
             out.push_str("::");
             out.push_str(src.slice(vn.start as usize, vn.end as usize));
@@ -566,7 +545,7 @@ fn enum_arg(
         }
         if j + 1 < ms.len {
             if next == i64::MAX {
-                if unsafe (*ea).at_const(unsafe (*ea).list(ms)[(j + 1) as usize]).as_data.variant.value == NODE_NONE {
+                if ea.at_const(ea.list(ms)[(j + 1) as usize]).as_data.variant.value == NODE_NONE {
                     return false;
                 }
             } else {
@@ -577,29 +556,29 @@ fn enum_arg(
     return false;
 }
 
-fn render_ty(pkg: *const loader::Package, a: *const Ast, cur_src: str, elide: bool, tid: TypeId, out: &mut String) {
+fn render_ty(pkg: &loader::Package, a: &Ast, cur_src: str, elide: bool, tid: TypeId, out: &mut String) {
     render_ty_base(pkg, a, cur_src, elide, tid, out);
-    if tid == TYPE_NONE || !unsafe (*a).type_at(tid).has_pat() {
+    if tid == TYPE_NONE || !a.type_at(tid).has_pat() {
         return;
     }
     // A pattern type: its base, then ` is ` and the pattern.
-    let ty = *unsafe (*a).type_at(tid);
-    let p = *unsafe (*a).type_at(ty.pat());
+    let ty = *a.type_at(tid);
+    let p = *a.type_at(ty.pat());
     out.push_str(" is ");
     if (p.qualifier & PK_VARIANT) != 0 {
         let mut dm = ty.module;
         let mut dn = ty.as_data.decl;
         if ty.kind == TypeKind::TYPE_INSTANCE {
-            let it = *unsafe (*a).instance(ty.as_data.inst);
+            let it = *a.instance(ty.as_data.inst);
             dm = it.module;
             dn = it.decl;
         }
         let ma = rt_ast(pkg, a, dm);
-        let ms = unsafe (*ma).ext(dn).aggregate.members;
-        let k = (unsafe (*a).type_at(p.as_data.arr.elem).as_data.value) as u32;
+        let ms = ma.ext(dn).aggregate.members;
+        let k = a.type_at(p.as_data.arr.elem).as_data.value as u32;
         if k < ms.len {
-            let vd = unsafe (*ma).at_const(unsafe (*ma).list(ms)[k as usize]).as_data.variant;
-            rt_put_name(pkg, a, cur_src, dm, unsafe (*ma).at_const(vd.name).as_data.name.text, out);
+            let vd = ma.at_const(ma.list(ms)[k as usize]).as_variant();
+            rt_put_name(pkg, a, cur_src, dm, ma.at_const(vd.name).as_data.name.text, out);
             if vd.payload.len != 0 {
                 out.push_str(pick(vd.struct_payload, " { .. }", "(..)"));
             }
@@ -615,17 +594,17 @@ fn render_ty(pkg: *const loader::Package, a: *const Ast, cur_src: str, elide: bo
     }
 }
 
-fn render_ty_base(pkg: *const loader::Package, a: *const Ast, cur_src: str, elide: bool, tid: TypeId, out: &mut String) {
+fn render_ty_base(pkg: &loader::Package, a: &Ast, cur_src: str, elide: bool, tid: TypeId, out: &mut String) {
     if tid == TYPE_NONE {
         // No type was ever assigned: there is nothing IN the value to render. Instance arguments
         // recover the parameter's NAME from their declaration below; a bare hole has no declaration.
         out.push_str("_");
         return;
     }
-    let ty = *unsafe (*a).type_at(tid);
+    let ty = *a.type_at(tid);
     switch ty.kind {
         TypeKind::TYPE_ERROR => out.push_str("_"),
-        TypeKind::TYPE_BUILTIN => out.push_str(bt_name(unsafe ty.as_data.builtin)),
+        TypeKind::TYPE_BUILTIN => out.push_str(bt_name(ty.builtin())),
         TypeKind::TYPE_NEVER => out.push_str("never"),
         TypeKind::TYPE_POINTER | TypeKind::TYPE_REFERENCE => {
             out.push_str(pick(ty.kind == TypeKind::TYPE_POINTER, "*", "&"));
@@ -654,26 +633,26 @@ fn render_ty_base(pkg: *const loader::Package, a: *const Ast, cur_src: str, elid
         },
         TypeKind::TYPE_STRUCT | TypeKind::TYPE_ENUM | TypeKind::TYPE_GENERIC => {
             let ma = rt_ast(pkg, a, ty.module);
-            let nm = unsafe (*ma).ext_name(ty.as_data.decl);
-            rt_put_name(pkg, a, cur_src, ty.module, unsafe (*ma).at_const(nm).as_data.name.text, out);
+            let nm = ma.ext_name(ty.as_data.decl);
+            rt_put_name(pkg, a, cur_src, ty.module, ma.at_const(nm).as_data.name.text, out);
         },
         TypeKind::TYPE_OPAQUE => {
             let ma = rt_ast(pkg, a, ty.module);
-            let s = unsafe (*ma).at_const(unsafe (*ma).at_const(ty.as_data.decl).as_data.type_alias.name).as_data.name.text;
+            let s = ma.at_const(ma.at_const(ty.as_data.decl).as_data.type_alias.name).as_data.name.text;
             rt_put_name(pkg, a, cur_src, ty.module, s, out);
         },
         TypeKind::TYPE_ASSOC => {
             // `T::Output`: the projected type, then the associated type's name.
-            let it = *unsafe (*a).instance(ty.as_data.inst);
+            let it = *a.instance(ty.as_data.inst);
             render_ty(pkg, a, cur_src, elide, it.args[0], out);
             out.push_str("::");
             let ma = rt_ast(pkg, a, it.module);
-            let s = unsafe (*ma).at_const(unsafe (*ma).at_const(it.decl).as_data.type_alias.name).as_data.name.text;
+            let s = ma.at_const(ma.at_const(it.decl).as_data.type_alias.name).as_data.name.text;
             rt_put_name(pkg, a, cur_src, it.module, s, out);
         },
         TypeKind::TYPE_INSTANCE | TypeKind::TYPE_SIMD | TypeKind::TYPE_MASK => {
             let mut it = TyInstance {};
-            let _ = unsafe (*a).targs_of(tid, &mut it);
+            let _ = a.targs_of(tid, &mut it);
             if rt_tuple(pkg, it.module) {
                 // A tuple shows as it is written: `(A, B)`.
                 out.push_str("(");
@@ -681,17 +660,17 @@ fn render_ty_base(pkg: *const loader::Package, a: *const Ast, cur_src: str, elid
                     if i != 0 {
                         out.push_str(", ");
                     }
-                    render_ty(pkg, a, cur_src, elide, unsafe it.args[i as usize], out);
+                    render_ty(pkg, a, cur_src, elide, it.args[i as usize], out);
                 }
                 out.push_str(")");
                 return;
             }
             let ma = rt_ast(pkg, a, it.module);
-            let s = unsafe (*ma).at_const(unsafe (*ma).ext_name(it.decl)).as_data.name.text;
+            let s = ma.at_const(ma.ext_name(it.decl)).as_data.name.text;
             rt_put_name(pkg, a, cur_src, it.module, s, out);
             // A qualified name drops the trailing arguments that equal their parameter's default.
             let mut shown = it.n;
-            while elide && shown > 0 && default_arg(ma, it.decl, shown - 1, a, unsafe it.args[(shown - 1) as usize]) {
+            while elide && shown > 0 && default_arg(ma, it.decl, shown - 1, a, it.args[(shown - 1) as usize]) {
                 shown -= 1;
             }
             if shown == 0 {
@@ -702,14 +681,14 @@ fn render_ty_base(pkg: *const loader::Package, a: *const Ast, cur_src: str, elid
                 if i != 0 {
                     out.push_str(", ");
                 }
-                let ai = unsafe it.args[i as usize];
-                if ai == TYPE_NONE || unsafe (*a).type_at(ai).kind == TypeKind::TYPE_ERROR {
+                let ai = it.args[i as usize];
+                if ai == TYPE_NONE || a.type_at(ai).kind == TypeKind::TYPE_ERROR {
                     // An argument inference never filled: name the declaration's own parameter;
                     // `UInt<BITS>` says WHAT is undetermined, where `UInt<?>` said nothing.
-                    let gens = unsafe (*ma).ext(it.decl).aggregate.generics;
+                    let gens = ma.ext(it.decl).aggregate.generics;
                     if i as u32 < gens.len {
-                        let gid = unsafe (*ma).list(gens)[i as usize];
-                        let gn = unsafe (*ma).at_const(unsafe (*ma).ext_name(gid)).as_data.name.text;
+                        let gid = ma.list(gens)[i as usize];
+                        let gn = ma.at_const(ma.ext_name(gid)).as_data.name.text;
                         rt_put_name(pkg, a, cur_src, it.module, gn, out);
                     } else {
                         out.push_str("?");
@@ -738,12 +717,12 @@ fn render_ty_base(pkg: *const loader::Package, a: *const Ast, cur_src: str, elid
         TypeKind::TYPE_CONST_EXPR => {
             // Printed from the canonical form rather than as written: two of these failing to match is the
             // one diagnostic this type produces, and the forms are what differ.
-            let l = unsafe (*a).const_lin_at(ty.as_data.inst);
+            let l = a.const_lin_at(ty.as_data.inst);
             let mut t = String::from_str("{");
             // A divisor covers the whole sum: `{(N + 63) / 64}`.
             let mut parts: u32 = pick(l.k.is_zero(), 0u32, 1u32);
             for i in 0..l.n {
-                parts += pick(unsafe l.c[i as usize].is_zero(), 0u32, 1u32);
+                parts += pick(l.c[i as usize].is_zero(), 0u32, 1u32);
             }
             let paren = l.div_of() != i128::one() && parts > 1;
             if paren {
@@ -754,9 +733,9 @@ fn render_ty_base(pkg: *const loader::Package, a: *const Ast, cur_src: str, elid
                 if c.is_zero() {
                     continue;
                 }
-                let pd = unsafe l.p[i as usize];
+                let pd = l.p[i as usize];
                 let pa = rt_ast(pkg, a, pd.module);
-                let ns = unsafe (*pa).at_const(unsafe (*pa).ext_name(pd.node)).as_data.name.text;
+                let ns = pa.at_const(pa.ext_name(pd.node)).as_data.name.text;
                 if t.len() > pick(paren, 2usize, 1usize) {
                     t.push_str(" + ");
                 }
@@ -784,12 +763,12 @@ fn render_ty_base(pkg: *const loader::Package, a: *const Ast, cur_src: str, elid
             // The symbolic per-field type of a reflection loop: name it by what it projects, a field or
             // (a `variants` or `payloads` loop's) a payload.
             let pa = rt_ast(pkg, a, ty.module);
-            let it = unsafe (*pa).ext(ty.as_data.proj.binder).for_stmt.iterable;
-            let mut cl = unsafe (*pa).at_const(it).as_data.call.callee;
-            if unsafe (*pa).at_const(cl).kind == NodeKind::NODE_MEMBER {
-                cl = unsafe (*pa).at_const(cl).as_data.member.member;
+            let it = pa.ext(ty.as_data.proj.binder).for_stmt.iterable;
+            let mut cl = pa.at_const(it).as_data.call.callee;
+            if pa.at_const(cl).kind == NodeKind::NODE_MEMBER {
+                cl = pa.at_const(cl).as_data.member.member;
             }
-            let cs = unsafe (*pa).at_const(cl).as_data.name.text;
+            let cs = pa.at_const(cl).as_data.name.text;
             let cn = rt_src(pkg, a, cur_src, ty.module).slice(cs.start as usize, cs.end as usize);
             out.push_str(pick(cn == "variants" || cn == "payloads", "payload of ", "field of "));
             render_ty(pkg, a, cur_src, elide, ty.as_data.proj.owner, out);

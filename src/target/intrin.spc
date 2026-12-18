@@ -780,7 +780,7 @@ pub(package) const fn gp_addresses(text: str) u64 {
             }
             let mut r: usize = 16;
             for q in 0..16usize {
-                if nm == unsafe GP64_X64[q] {
+                if nm == GP64_X64[q] {
                     r = q;
                 }
             }
@@ -821,12 +821,16 @@ pub(package) fn grename(text: str, from: []u8, to: []u8, out: &mut String) {
         let nm = text.slice(i + 1, j);
         let mut r: u8 = 99;
         for q in 0..from.len() {
-            if nm == unsafe GP64_X64[from[q] as usize] {
+            if nm == GP64_X64[from[q] as usize] {
                 r = to[q];
             }
         }
         out.push_byte(b'%');
-        out.push_str(ast::pick(r == 99, nm, unsafe GP64_X64[r as usize]));
+        if r == 99 {
+            out.push_str(nm);
+        } else {
+            out.push_str(GP64_X64[r as usize]);
+        }
         i = j;
     }
 }

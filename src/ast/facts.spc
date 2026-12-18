@@ -35,7 +35,7 @@ extend TypedFacts {
         return TypedFacts { ast: a, unchecked_view: false };
     }
 
-    const fn a(self: &Self) &Ast {
+    pub(package) const fn a(self: &Self) &Ast {
         return unsafe &*self.ast;
     }
 
@@ -49,7 +49,15 @@ extend TypedFacts {
         return self.a().ext(n);
     }
 
-    pub(package) const fn list(self: &Self, l: NodeList) *const NodeId {
+    pub(package) const fn ext_for(self: &Self, n: NodeId) ast::ForData {
+        return self.a().ext_for(n);
+    }
+
+    pub(package) const fn ext_closure(self: &Self, n: NodeId) ast::ClosureData {
+        return self.a().ext_closure(n);
+    }
+
+    pub(package) const fn list(self: &Self, l: NodeList) []NodeId {
         return self.a().list(l);
     }
 
@@ -89,6 +97,15 @@ extend TypedFacts {
             return null;
         }
         return self.a().type_args(n);
+    }
+
+    /// The type args recorded for `n` (turbofish/inference), if any.
+    pub(package) const fn type_args_opt(self: &Self, n: NodeId) Option<MonoUse> {
+        let p = self.type_args(n);
+        if p == null {
+            return None;
+        }
+        return Some(*unsafe &*p);
     }
 
     /// The call target + ABI data the type checker selected at call node `n`
@@ -136,6 +153,15 @@ extend TypedFacts {
         return self.a().coerce_of(n);
     }
 
+    /// The conversion recorded at `n`, if any.
+    pub(package) const fn coercion_opt(self: &Self, n: NodeId) Option<CoerceUse> {
+        let p = self.coercion(n);
+        if p == null {
+            return None;
+        }
+        return Some(*unsafe &*p);
+    }
+
     /// The `dyn I<args>` naming the conformance bound call `n` dispatches to, or TYPE_NONE.
     pub(package) const fn bound_call(self: &Self, n: NodeId) TypeId {
         if self.unchecked_view {
@@ -166,6 +192,15 @@ extend TypedFacts {
             return null;
         }
         return self.a().deref_use_at(n);
+    }
+
+    /// The auto-dereference chain recorded at `n`, if any.
+    pub(package) const fn derefs_opt(self: &Self, n: NodeId) Option<DerefUse> {
+        let p = self.derefs(n);
+        if p == null {
+            return None;
+        }
+        return Some(*unsafe &*p);
     }
 
     /// The dynamic-interface erasure recorded at `n`, or null.
@@ -289,8 +324,8 @@ pub(package) fn watermark_check(a: &Ast, w: &FactsWatermark, mid: u32, after_che
         if !live_body && k >= WM_BODY && k < 2 * WM_BODY {
             continue;
         }
-        let was = unsafe w.n[k];
-        let cur = unsafe now.n[k];
+        let was = w.n[k];
+        let cur = now.n[k];
         let r = if k == WM_MONO {
             a.mono_rel
         } else if k == WM_METHOD_REFS {
@@ -324,7 +359,7 @@ fn wm_diff(mid: u32, k: usize, was: usize, cur: usize, when: str) u32 {
     if was == cur {
         return 0;
     }
-    let mut s = String::from_str(unsafe WM_NAMES[k]);
+    let mut s = String::from_str(WM_NAMES[k]);
     s.push_str(" ");
     s.push_u64(was as u64);
     s.push_str(" -> ");

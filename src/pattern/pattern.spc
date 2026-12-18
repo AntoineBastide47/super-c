@@ -59,7 +59,7 @@ struct Row {
 
 /// The pattern-compiler context for one match: pools + budget.
 pub(package) struct PatCx<'a> {
-    pub(package) pkg: *const loader::Package,
+    pub(package) pkg: &'a loader::Package,
     pub(package) f: facts::TypedFacts,
     pub(package) src: str<'a>,
     pub(package) pats: Vector<NPat>,
@@ -225,7 +225,7 @@ struct ChildAlts {
 
 extend<'a> PatCx<'a> {
     /// A pattern context over module `ast` of `pkg` (both must outlive it) with empty pools.
-    pub(package) fn new(pkg: *const loader::Package, ast: *const Ast, src: str<'a>) Self {
+    pub(package) fn new(pkg: &'a loader::Package, ast: &Ast, src: str<'a>) Self {
         return PatCx {
             pkg: pkg,
             f: facts::TypedFacts::of(ast),
@@ -238,7 +238,7 @@ extend<'a> PatCx<'a> {
             mrows: Vector::<u64>::new(),
             seen: Vector::<u32>::new(),
             cuts: Vector::<i64>::new(),
-            ptr32: lay::target_for(unsafe (&*pkg).arch).ptr == 4,
+            ptr32: lay::target_for(pkg.arch).ptr == 4,
             trows: Vector::<Row>::new(),
             tpats: Vector::<u32>::new(),
             toccs: Vector::<u32>::new(),
@@ -284,10 +284,10 @@ extend<'a> PatCx<'a> {
     /// The enum decl containing variant `vd`, its ordinal, and the member count; ord -1 = unknown.
     pub(package) fn variant_ordinal(self: &Self, vd: DefId, count: &mut u32) i64 {
         let mut ord: i64 = 0;
-        let en = unsafe (&*self.pkg).variant_enum(vd, &mut ord);
+        let en = self.pkg.variant_enum(vd, &mut ord);
         *count = 0;
         if en != NODE_NONE {
-            let a = unsafe &*(&*self.pkg).module_ast_const(vd.module);
+            let a = self.pkg.module_ast_const(vd.module);
             *count = a.ext(en).aggregate.members.len;
         }
         return ord;
@@ -295,16 +295,16 @@ extend<'a> PatCx<'a> {
 
     // The payload arity of variant `vd`.
     const fn variant_arity(self: &Self, vd: DefId) u32 {
-        let a = unsafe &*(&*self.pkg).module_ast_const(vd.module);
+        let a = self.pkg.module_ast_const(vd.module);
         return a.at_const(vd.node).as_data.variant.payload.len;
     }
 
     // The declared field ordinal of `fdecl` inside variant payload / struct member list `ms` of
     // module `m`; -1 when absent.
     fn field_ordinal(self: &Self, m: ModuleId, ms: NodeList, fdecl: NodeId) i64 {
-        let a = unsafe &*(&*self.pkg).module_ast_const(m);
+        let a = self.pkg.module_ast_const(m);
         for j in 0..ms.len {
-            if unsafe a.list(ms)[j as usize] == fdecl {
+            if a.list(ms)[j as usize] == fdecl {
                 return j;
             }
         }
@@ -325,7 +325,7 @@ extend<'a> PatCx<'a> {
         if k == NodeKind::NODE_PATTERN_OR {
             let ch = self.f.node(pid).as_data.pattern.children;
             for i in 0..ch.len {
-                self.normalize(unsafe self.f.list(ch)[i as usize], out);
+                self.normalize(self.f.list(ch)[i as usize], out);
             }
             return;
         }
@@ -343,7 +343,7 @@ extend<'a> PatCx<'a> {
             }
             if pd.children.len != 0 {
                 // `name @ sub`: the name binds; the subpattern decides matching.
-                self.normalize(unsafe self.f.list(pd.children)[0], out);
+                self.normalize(self.f.list(pd.children)[0], out);
                 return;
             }
             out.push(self.wild(pid));
@@ -370,7 +370,7 @@ extend<'a> PatCx<'a> {
             }
             if pd.children.len == 1 {
                 // Parenthesized pattern.
-                self.normalize(unsafe self.f.list(pd.children)[0], out);
+                self.normalize(self.f.list(pd.children)[0], out);
                 return;
             }
             self.norm_children(
@@ -417,7 +417,7 @@ extend<'a> PatCx<'a> {
         if d.node == NODE_NONE {
             return NODE_NONE_KIND;
         }
-        let a = unsafe &*(&*self.pkg).module_ast_const(d.module);
+        let a = self.pkg.module_ast_const(d.module);
         return a.at_const(d.node).kind;
     }
 
@@ -433,7 +433,7 @@ extend<'a> PatCx<'a> {
         if t == TYPE_NONE || self.f.ty(t).kind != TypeKind::TYPE_BUILTIN {
             return false;
         }
-        let bt = unsafe self.f.ty(t).as_data.builtin;
+        let bt = self.f.ty(t).builtin();
         if bt == BuiltinType::BT_CHAR {
             *uns = true;
             *bits = 8;
@@ -455,7 +455,7 @@ extend<'a> PatCx<'a> {
     // A range pattern: valued as the inclusive interval of its bounds (an open end at its type's
     // extreme; an exclusive one below its end, empty below the type's smallest), else opaque.
     fn norm_range(self: &mut Self, pid: NodeId) u32 {
-        let rd = unsafe self.f.node(pid).as_data.pattern_range;
+        let rd = self.f.node(pid).as_pattern_range();
         let mut uns = false;
         let mut bits: u8 = 0;
         let mut lo: i64 = 0;
@@ -501,7 +501,7 @@ extend<'a> PatCx<'a> {
     fn norm_literal(self: &mut Self, pid: NodeId, out: &mut Vector<u32>) {
         let v = self.f.node(pid).as_data.single.value;
         if self.f.node(v).kind == NodeKind::NODE_LITERAL {
-            let ld = unsafe self.f.node(v).as_data.literal;
+            let ld = self.f.node(v).as_literal();
             if ld.token_type == tt::TokenType::True || ld.token_type == tt::TokenType::False {
                 let bv: i64 = if ld.token_type == tt::TokenType::True {
                     1
@@ -529,7 +529,7 @@ extend<'a> PatCx<'a> {
         let mut count: u32 = 0;
         let ord = self.variant_ordinal(vd, &mut count);
         let arity = self.variant_arity(vd);
-        let a = unsafe &*(&*self.pkg).module_ast_const(vd.module);
+        let a = self.pkg.module_ast_const(vd.module);
         let payload = a.at_const(vd.node).as_data.variant.payload;
         self.norm_children(pid, vd, ch, by_name, payload, arity, PC_VARIANT, ord, out);
     }
@@ -540,7 +540,7 @@ extend<'a> PatCx<'a> {
             out.push(self.leaf(PC_OPAQUE, pid, pid));
             return;
         }
-        let a = unsafe &*(&*self.pkg).module_ast_const(sd.module);
+        let a = self.pkg.module_ast_const(sd.module);
         let ms = a.ext(sd.node).aggregate.members;
         let ch = self.f.node(pid).as_data.pattern.children;
         self.norm_children(pid, sd, ch, true, ms, ms.len, PC_STRUCT, 0, out);
@@ -569,7 +569,7 @@ extend<'a> PatCx<'a> {
         let mut alts = Vector::<u32>::new();
         let mut kids = Vector::<ChildAlts>::new();
         for i in 0..ch.len {
-            let cid = unsafe self.f.list(ch)[i as usize];
+            let cid = self.f.list(ch)[i as usize];
             let mut slot: i64 = i;
             let mut sub = cid;
             if by_name {
@@ -579,7 +579,7 @@ extend<'a> PatCx<'a> {
                 let fd = self.f.res(fpd.name);
                 slot = self.field_ordinal(decl.module, dlist, fd.node);
                 if fpd.children.len != 0 {
-                    sub = unsafe self.f.list(fpd.children)[0];
+                    sub = self.f.list(fpd.children)[0];
                 } else {
                     sub = NODE_NONE;
                 }
@@ -662,7 +662,7 @@ extend<'a> PatCx<'a> {
         let mut suf = Vector::<NodeId>::new();
         let mut has_rest = false;
         for i in 0..pd.children.len {
-            let cid = unsafe self.f.list(pd.children)[i as usize];
+            let cid = self.f.list(pd.children)[i as usize];
             if self.f.node(cid).kind == NodeKind::NODE_PATTERN_REST {
                 has_rest = true;
             } else if !has_rest {
@@ -915,7 +915,7 @@ extend<'a> PatCx<'a> {
         if r.end <= r.start {
             return false;
         }
-        let tk = unsafe self.f.node(self.f.node(pid).as_data.single.value).as_data.literal.token_type;
+        let tk = self.f.node(self.f.node(pid).as_data.single.value).as_literal().token_type;
         let text = self.src.slice(r.start as usize, r.end as usize);
         return tk == tt::TokenType::StringLiteral && text.byte_at(0) == b'"' && text.find_byte(b'\\') < 0;
     }
@@ -1804,17 +1804,17 @@ extend<'a> PatCx<'a> {
     // The declared field node a constructor's slot `f` reads (named payloads/structs), or NONE.
     const fn slot_field_decl(self: &Self, p: &NPat, f: u32) NodeId {
         if p.kind == PC_STRUCT && p.decl.node != NODE_NONE {
-            let a = unsafe &*(&*self.pkg).module_ast_const(p.decl.module);
+            let a = self.pkg.module_ast_const(p.decl.module);
             let ms = a.ext(p.decl.node).aggregate.members;
             if f < ms.len {
-                return unsafe a.list(ms)[f as usize];
+                return a.list(ms)[f as usize];
             }
         }
         if p.kind == PC_VARIANT && p.decl.node != NODE_NONE {
-            let a = unsafe &*(&*self.pkg).module_ast_const(p.decl.module);
+            let a = self.pkg.module_ast_const(p.decl.module);
             let ps = a.at_const(p.decl.node).as_data.variant.payload;
             if f < ps.len {
-                return unsafe a.list(ps)[f as usize];
+                return a.list(ps)[f as usize];
             }
         }
         return NODE_NONE;

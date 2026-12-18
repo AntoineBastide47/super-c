@@ -495,7 +495,7 @@ fn call_ends(p: &loader::Package, t: &ir::Terminator) bool {
     ).has_ast {
         return false;
     }
-    let a = unsafe &*p.module_ast_const(d.module);
+    let a = p.module_ast_const(d.module);
     if !a.valid(d.node) {
         return false;
     }

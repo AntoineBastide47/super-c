@@ -3,7 +3,6 @@
 // and codegen to consume. Scopes are a flat symbol stack (not per-scope maps) with a hash index plus
 // per-symbol chain links, so scope exit is a truncate + relink. Also collects closure captures onto the
 // closure node and, in lint mode, runs the unused-binding / dead-store / unused-label passes.
-import string as cstring;
 import lexer::token as tok;
 import ast::ast as *;
 import module::loader as loader;
@@ -143,7 +142,7 @@ const fn span_eq(src: str, a: tok::Span, b: tok::Span) bool {
     if la != b.end - b.start {
         return false;
     }
-    return unsafe cstring::memcmp(src.ptr() + a.start as usize, src.ptr() + b.start as usize, la as usize) == 0;
+    return src.slice(a.start as usize, a.end as usize) == src.slice(b.start as usize, b.end as usize);
 }
 
 const fn span_is(src: str, s: tok::Span, lit: str) bool {
@@ -151,7 +150,7 @@ const fn span_is(src: str, s: tok::Span, lit: str) bool {
     if (s.end - s.start) as usize != n {
         return false;
     }
-    return unsafe cstring::memcmp(src.ptr() + s.start as usize, lit.ptr(), n) == 0;
+    return src.slice(s.start as usize, s.end as usize) == lit;
 }
 
 // Order a (label, start) key against a labeled flow: by label text, then by span start.
@@ -194,7 +193,7 @@ extend Resolver {
     // The i-th element of `list`: refetched each call so a closure-capture commit that grows ast.children
     // never leaves a dangling base pointer mid-iteration.
     const fn child(self: &Self, list: NodeList, i: u32) NodeId {
-        return unsafe self.ast.list(list)[i as usize];
+        return self.ast.list(list)[i as usize];
     }
 
     const fn name_span(self: &Self, name_node: NodeId) tok::Span {
@@ -333,11 +332,11 @@ extend Resolver {
     // module-qualified resolution -----------------------------------------------------------------------.
 
     // Heap-join `count` name-span segments with "::". Caller frees.
-    fn join_segs(self: &Self, seg_ids: *const NodeId, count: u32) String {
+    fn join_segs(self: &Self, seg_ids: []NodeId, count: u32) String {
         let mut total: usize = 0;
         let mut i: u32 = 0;
         while i < count {
-            let s = self.name_span(unsafe seg_ids[i as usize]);
+            let s = self.name_span(seg_ids[i as usize]);
             total = total + (s.end - s.start) as usize;
             if i != 0 {
                 total = total + 2;
@@ -350,8 +349,8 @@ extend Resolver {
             if i != 0 {
                 out.push_str("::");
             }
-            let s = self.name_span(unsafe seg_ids[i as usize]);
-            out.push_str(unsafe str::from_raw(self.source.ptr() + s.start as usize, (s.end - s.start) as usize));
+            let s = self.name_span(seg_ids[i as usize]);
+            out.push_str(self.source[s.start as usize..s.end as usize]);
             i = i + 1;
         }
         return out;
@@ -385,7 +384,7 @@ extend Resolver {
             }
             let alias = self.ast.at_const(id).as_data.import_decl.alias;
             let parts = self.ast.at_const(id).as_data.import_decl.path;
-            let glob = unsafe self.ast.at_const(id).as_data.import_decl.glob;
+            let glob = self.ast.at_const(id).as_import().glob;
             let m = self.import_target(parts);
             if m < 0 {
                 continue;
@@ -462,13 +461,13 @@ extend Resolver {
         let ids = self.ast.list(parts);
         // `alias::Type`; this module's own binding wins over a package-wide path of the same one word.
         if parts.len == 2 {
-            let nm = self.name_is_module(self.name_span(unsafe ids[0]));
+            let nm = self.name_is_module(self.name_span(ids[0]));
             if nm.found {
-                return ModQual { mid: nm.mid, type_node: unsafe ids[1], head: 1 };
+                return ModQual { mid: nm.mid, type_node: ids[1], head: 1 };
             }
         }
         // A type in scope wins over a one-segment module path not imported under its name.
-        let head_in_scope = parts.len <= 3 && self.type_in_scope(self.name_span(unsafe ids[0]));
+        let head_in_scope = parts.len <= 3 && self.type_in_scope(self.name_span(ids[0]));
         let buf = self.join_segs(ids, parts.len - 1); // module = every segment but the last
         let m = if parts.len == 2 && head_in_scope {
             -1
@@ -476,13 +475,13 @@ extend Resolver {
             pkg.find_in(self.ast.module, &buf)
         };
         if m >= 0 {
-            return ModQual { mid: m, type_node: unsafe ids[(parts.len - 1) as usize], head: parts.len - 1 };
+            return ModQual { mid: m, type_node: ids[(parts.len - 1) as usize], head: parts.len - 1 };
         }
         // `module::Enum::Variant`: the type is the segment before the last.
         if parts.len >= 3 {
-            let at = unsafe ids[(parts.len - 2) as usize];
+            let at = ids[(parts.len - 2) as usize];
             if parts.len == 3 {
-                let nm = self.name_is_module(self.name_span(unsafe ids[0]));
+                let nm = self.name_is_module(self.name_span(ids[0]));
                 if nm.found {
                     return ModQual { mid: nm.mid, type_node: at, head: 1 };
                 }
@@ -648,18 +647,18 @@ extend Resolver {
         let mut go = true;
         while go {
             let cn = self.ast.at_const(curid);
-            if cn.kind != NodeKind::NODE_MEMBER || !unsafe cn.as_data.member.path || cc >= 32 {
+            if cn.kind != NodeKind::NODE_MEMBER || !cn.as_member().path || cc >= 32 {
                 bail = true;
                 go = false;
             } else {
-                unsafe chain[cc as usize] = curid;
+                chain[cc as usize] = curid;
                 cc = cc + 1;
                 let o = cn.as_data.member.object;
                 let on = self.ast.at_const(o);
                 if on.kind == NodeKind::NODE_IDENTIFIER {
                     base = o;
                     go = false;
-                } else if on.kind != NodeKind::NODE_MEMBER || !unsafe on.as_data.member.path {
+                } else if on.kind != NodeKind::NODE_MEMBER || !on.as_member().path {
                     bail = true;
                     go = false;
                 } else {
@@ -675,9 +674,9 @@ extend Resolver {
         seg[0] = base;
         let mut i: u32 = 1;
         while i < nn {
-            let link = unsafe chain[(nn - 1 - i) as usize];
+            let link = chain[(nn - 1 - i) as usize];
             let mem = self.ast.at_const(link).as_data.member.member;
-            unsafe seg[i as usize] = mem;
+            seg[i as usize] = mem;
             i = i + 1;
         }
         let pkg = unsafe &*self.package;
@@ -685,7 +684,7 @@ extend Resolver {
         // the probe loop shrinks the viewed length instead of re-joining (and re-allocating) per try. A
         // one-segment prefix is its own source span and needs no join.
         let buf = if nn > 2 {
-            self.join_segs(&seg[0], nn - 1)
+            self.join_segs(seg[0..(nn - 1) as usize], nn - 1)
         } else {
             String::new()
         };
@@ -698,9 +697,9 @@ extend Resolver {
         let mut plen: usize = 0;
         i = 0;
         while i < nn - 1 {
-            let s = self.name_span(unsafe seg[i as usize]);
-            unsafe lens[i as usize] = (s.end - s.start) as usize;
-            plen = plen + unsafe lens[i as usize];
+            let s = self.name_span(seg[i as usize]);
+            lens[i as usize] = (s.end - s.start) as usize;
+            plen = plen + lens[i as usize];
             if i != 0 {
                 plen = plen + 2;
             }
@@ -732,7 +731,7 @@ extend Resolver {
                 let mid = found as ModuleId;
                 if nn - m == 1 {
                     // module::decl; a function (preferred) or type.
-                    let dn = self.name_span(unsafe seg[m as usize]);
+                    let dn = self.name_span(seg[m as usize]);
                     let mut amb = false;
                     let mut hit = self.qual_hit(mid, dn, false, &mut amb);
                     if hit.node == NODE_NONE && !amb {
@@ -758,7 +757,7 @@ extend Resolver {
                 } else if nn - m == 2 {
                     // module::Type::method; record the Type.
                     let chain1 = chain[1];
-                    let tspan = self.name_span(unsafe seg[m as usize]);
+                    let tspan = self.name_span(seg[m as usize]);
                     self.resolve_module_decl(chain1, mid, tspan, true, "type");
                     handled = true;
                 }
@@ -768,7 +767,7 @@ extend Resolver {
             if !done {
                 m = m - 1;
                 if m >= 1 {
-                    plen = plen - unsafe lens[m as usize] - 2;
+                    plen = plen - lens[m as usize] - 2;
                 }
             }
         }
@@ -832,7 +831,7 @@ extend Resolver {
         ).has_ast {
             return false;
         }
-        let a = unsafe &*(&*self.package).module_ast_const(d.module);
+        let a = unsafe (*self.package).module_ast_const(d.module);
         return a.at_const(d.node).kind == NodeKind::NODE_FUNCTION && a.ext(d.node).function.is_lemma();
     }
 
@@ -1095,7 +1094,7 @@ extend Resolver {
         let mut i: u32 = 0;
         while i < generics.len {
             let gid = self.child(generics, i);
-            let gp = unsafe self.ast.ext(gid).generic_param;
+            let gp = self.ast.ext_gparam(gid);
             self.declare(gp.name, gid, Namespace::NS_TYPE);
             // A const-generic param is also a value, so it resolves in value position (e.g. `[T; N]`).
             if gp.is_const {
@@ -1107,7 +1106,7 @@ extend Resolver {
         i = 0;
         while i < generics.len {
             let gid = self.child(generics, i);
-            let gp = unsafe self.ast.ext(gid).generic_param;
+            let gp = self.ast.ext_gparam(gid);
             self.resolve_bounds(gp.bounds);
             if gp.default_type != NODE_NONE {
                 // A CONST parameter's default is a VALUE: a named constant spelled as a bare path, or
@@ -1238,7 +1237,7 @@ extend Resolver {
             return;
         }
         if kind == NodeKind::NODE_POINTER_TYPE || kind == NodeKind::NODE_REFERENCE_TYPE || kind == NodeKind::NODE_SLICE_TYPE || kind == NodeKind::NODE_DYN_TYPE {
-            let it = unsafe self.ast.at_const(id).as_data.indirect_type;
+            let it = self.ast.at_const(id).as_indirect_type();
             if kind == NodeKind::NODE_REFERENCE_TYPE || kind == NodeKind::NODE_SLICE_TYPE {
                 self.resolve_lifetime(it.lifetime);
             }
@@ -1264,7 +1263,7 @@ extend Resolver {
             let pt = self.ast.at_const(id).as_data.pattern_type;
             self.resolve_type(pt.base);
             if pt.pattern != NODE_NONE && self.ast.at_const(pt.pattern).kind == NodeKind::NODE_PATTERN_RANGE {
-                let pr = unsafe self.ast.at_const(pt.pattern).as_data.pattern_range;
+                let pr = self.ast.at_const(pt.pattern).as_pattern_range();
                 if pr.start != NODE_NONE {
                     self.resolve_expr(self.ast.at_const(pr.start).as_data.single.value);
                 }
@@ -1277,7 +1276,7 @@ extend Resolver {
         if kind == NodeKind::NODE_FUNCTION_TYPE {
             // A `for<'a>` function type binds its lifetimes over itself.
             let lt_mark = self.lt_open(id);
-            let ft = unsafe self.ast.at_const(id).as_data.function_type;
+            let ft = self.ast.at_const(id).as_fn_type();
             let mut i: u32 = 0;
             while i < ft.params.len {
                 let p = self.child(ft.params, i);
@@ -1336,7 +1335,7 @@ extend Resolver {
         let mut i: u32 = 0;
         while i < fd.params.len {
             let pid = self.child(fd.params, i);
-            let param = unsafe self.ast.at_const(pid).as_data.parameter;
+            let param = self.ast.at_const(pid).as_parameter();
             self.declare(param.name, pid, Namespace::NS_VALUE);
             self.resolve_type(param.ty);
             i = i + 1;
@@ -1378,7 +1377,7 @@ extend Resolver {
     }
 
     fn resolve_field_for_members(self: &mut Self, id: NodeId) {
-        let fd = unsafe self.ast.ext(id).for_stmt;
+        let fd = self.ast.ext_for(id);
         self.resolve_expr(fd.iterable);
         self.scope_enter();
         self.declare(fd.binding, id, Namespace::NS_VALUE);
@@ -1415,7 +1414,7 @@ extend Resolver {
                 }
                 self.resolve_expr(fi.value);
             } else if fk == NodeKind::NODE_FIELD_FOR {
-                let fd = unsafe self.ast.ext(fid).for_stmt;
+                let fd = self.ast.ext_for(fid);
                 self.resolve_expr(fd.iterable);
                 self.scope_enter();
                 self.declare(fd.binding, fid, Namespace::NS_VALUE);
@@ -1474,7 +1473,7 @@ extend Resolver {
                 self.resolve_field_if_members(mid);
             } else {
                 // NODE_VARIANT.
-                let vr = unsafe self.ast.at_const(mid).as_data.variant;
+                let vr = self.ast.at_const(mid).as_variant();
                 self.declare(vr.name, mid, Namespace::NS_VALUE);
                 // Explicit discriminant (NODE_NONE when absent).
                 self.resolve_expr(vr.value);
@@ -1522,7 +1521,7 @@ extend Resolver {
                     self.resolve_type_alias(iid);
                 },
                 NODE_CONST => {
-                    let cd = unsafe self.ast.at_const(iid).as_data.const_def;
+                    let cd = self.ast.at_const(iid).as_const_def();
                     self.resolve_type(cd.ty);
                     self.resolve_expr(cd.value);
                 },
@@ -1554,7 +1553,7 @@ extend Resolver {
                 self.resolve_function(id);
             },
             NODE_STRUCT | NODE_ENUM => {
-                let ag = unsafe self.ast.ext(id).aggregate;
+                let ag = self.ast.ext_agg(id);
                 self.scope_enter();
                 let lt_mark = self.declare_lifetimes(id);
                 self.declare_generics(ag.generics);
@@ -1592,7 +1591,7 @@ extend Resolver {
                 self.scope_exit();
             },
             NODE_EXTEND => {
-                let ex = unsafe self.ast.ext(id).extend_def;
+                let ex = self.ast.ext_extend(id);
                 self.scope_enter();
                 let lt_mark = self.declare_lifetimes(id);
                 self.declare_generics(ex.generics);
@@ -1640,7 +1639,7 @@ extend Resolver {
                 self.resolve_type_alias(id);
             },
             NODE_CONST => {
-                let cd = unsafe self.ast.at_const(id).as_data.const_def;
+                let cd = self.ast.at_const(id).as_const_def();
                 self.resolve_type(cd.ty);
                 self.resolve_expr(cd.value);
             },
@@ -1748,7 +1747,7 @@ extend Resolver {
                 }
             },
             NODE_LET => {
-                let ld = unsafe self.ast.at_const(id).as_data.let_stmt;
+                let ld = self.ast.at_const(id).as_let();
                 // `ghost let`: ghost code, and its bindings are ghost variables.
                 let (gs, ge) = self.ast.contracts_of(id);
                 let g = (ge > gs) as u32;
@@ -1778,7 +1777,7 @@ extend Resolver {
                 }
             },
             NODE_CONST => {
-                let cd = unsafe self.ast.at_const(id).as_data.const_def;
+                let cd = self.ast.at_const(id).as_const_def();
                 self.resolve_type(cd.ty);
                 self.resolve_expr(cd.value);
                 self.declare(cd.name, id, Namespace::NS_VALUE);
@@ -1821,7 +1820,7 @@ extend Resolver {
                 let arms = self.ast.at_const(id).as_data.block.statements;
                 for i in 0..arms.len {
                     let a = self.child(arms, i);
-                    let ad = unsafe self.ast.at_const(a).as_data.select_arm;
+                    let ad = self.ast.at_const(a).as_select_arm();
                     self.resolve_expr(ad.op);
                     self.resolve_expr(ad.value);
                     self.scope_enter();
@@ -1834,13 +1833,13 @@ extend Resolver {
                 self.resolve_if(id);
             },
             NODE_WHILE => {
-                let wd = unsafe self.ast.at_const(id).as_data.while_stmt;
+                let wd = self.ast.at_const(id).as_while();
                 self.resolve_expr(wd.condition);
                 self.resolve_contracts(id);
                 self.resolve_block(wd.body);
             },
             NODE_FOR | NODE_INLINE_FOR => {
-                let fr = unsafe self.ast.ext(id).for_stmt;
+                let fr = self.ast.ext_for(id);
                 // Evaluated before the binding is in scope.
                 self.resolve_expr(fr.iterable);
                 self.scope_enter();
@@ -1857,7 +1856,7 @@ extend Resolver {
                 // Sugar marker; `body` is the closure the parser built over the binding, so resolving
                 // it AS a closure is what fills its captures: desugar (which runs after this pass)
                 // could not. The binding is the closure's parameter, not a loop binding.
-                let fr = unsafe self.ast.ext(id).for_stmt;
+                let fr = self.ast.ext_for(id);
                 self.resolve_expr(fr.iterable);
                 self.resolve_expr(fr.body);
             },
@@ -1913,13 +1912,13 @@ extend Resolver {
                 }
             },
             NODE_ASSIGNMENT => {
-                let bd = unsafe self.ast.at_const(id).as_data.binary;
+                let bd = self.ast.at_const(id).as_binary();
                 self.resolve_expr(bd.left);
                 self.resolve_expr(bd.right);
             },
             NODE_FORALL | NODE_EXISTS => {
                 // The range is evaluated before the binding is in scope; the binding is its own decl.
-                let fr = unsafe self.ast.ext(id).for_stmt;
+                let fr = self.ast.ext_for(id);
                 self.resolve_expr(fr.iterable);
                 self.scope_enter();
                 self.declare(fr.binding, fr.binding, Namespace::NS_VALUE);
@@ -1997,7 +1996,7 @@ extend Resolver {
                 self.resolve_member(id);
             },
             NODE_CAST => {
-                let ct = unsafe self.ast.at_const(id).as_data.cast;
+                let ct = self.ast.at_const(id).as_cast();
                 self.resolve_expr(ct.expression);
                 self.resolve_type(ct.ty);
             },
@@ -2099,7 +2098,7 @@ extend Resolver {
                 self.resolve_if(id);
             },
             NODE_RANGE => {
-                let pr = unsafe self.ast.at_const(id).as_data.pattern_range;
+                let pr = self.ast.at_const(id).as_pattern_range();
                 self.resolve_expr(pr.start);
                 self.resolve_expr(pr.end);
             },
@@ -2108,7 +2107,7 @@ extend Resolver {
     }
 
     fn resolve_member(self: &mut Self, id: NodeId) {
-        let mb = unsafe self.ast.at_const(id).as_data.member;
+        let mb = self.ast.at_const(id).as_member();
         let ms = self.name_span(mb.member);
         if mb.path && self.variant_name(self.source.slice(ms.start as usize, ms.end as usize)) && self.name_resolves(
             ms,
@@ -2197,12 +2196,12 @@ extend Resolver {
             );
             return;
         }
-        let cl = unsafe self.ast.ext(id).closure;
+        let cl = self.ast.ext_closure(id);
         self.scope_enter();
         self.closures.push(ClosureScope { floor: self.symbols.len() as u32, caps: Vector::<NodeId>::new(), node: id });
         for i in 0..cl.params.len {
             let pid = self.child(cl.params, i);
-            let param = unsafe self.ast.at_const(pid).as_data.parameter;
+            let param = self.ast.at_const(pid).as_parameter();
             self.declare(param.name, pid, Namespace::NS_VALUE);
             self.closure_param = true;
             self.resolve_type(param.ty);
@@ -2502,7 +2501,7 @@ extend Resolver {
 
     fn leak_generics(self: &mut Self, gs: NodeList, v: u8) {
         for k in 0..gs.len {
-            let g = unsafe self.ast.ext(self.child(gs, k)).generic_param;
+            let g = self.ast.ext_gparam(self.child(gs, k));
             self.leak_list(g.bounds, v);
             self.leak_type(g.default_type, v);
             self.leak_type(g.const_type, v);
@@ -2527,10 +2526,10 @@ extend Resolver {
                 if d.node != NODE_NONE {
                     let pkg = unsafe &*self.package;
                     let da = pkg.module_ast_const(d.module);
-                    let k = unsafe (*da).at_const(d.node).kind;
+                    let k = da.at_const(d.node).kind;
                     let tv = pkg.decl_vis(d.module, d.node);
                     // An associated type has its interface's or its conformance's visibility.
-                    let named = (k == NodeKind::NODE_STRUCT || k == NodeKind::NODE_ENUM || k == NodeKind::NODE_TYPE_ALIAS || k == NodeKind::NODE_INTERFACE) && unsafe (*da).container_of(
+                    let named = (k == NodeKind::NODE_STRUCT || k == NodeKind::NODE_ENUM || k == NodeKind::NODE_TYPE_ALIAS || k == NodeKind::NODE_INTERFACE) && da.container_of(
                         d.node,
                     ) == NODE_NONE;
                     if named && !pkg.vis_covers(self.ast.module, v, d.module, tv) {
@@ -2644,7 +2643,7 @@ extend Resolver {
         // conformance impls are contract-fixed: exempt them all.
         let items = self.ast.at_const(self.ast.root).as_data.program.items;
         for k in 0..items.len {
-            let iid = unsafe self.ast.list(items)[k as usize];
+            let iid = self.ast.list(items)[k as usize];
             let ik = self.ast.at_const(iid).kind;
             let is_iface_ext = ik == NodeKind::NODE_EXTEND && self.ast.ext(iid).extend_def.interface_type != NODE_NONE;
             if ik != NodeKind::NODE_INTERFACE && !is_iface_ext {
@@ -2656,13 +2655,13 @@ extend Resolver {
                 self.ast.ext(iid).interface_def.items
             };
             for j in 0..ms.len {
-                let mid = unsafe self.ast.list(ms)[j as usize];
+                let mid = self.ast.list(ms)[j as usize];
                 if self.ast.at_const(mid).kind != NodeKind::NODE_FUNCTION {
                     continue;
                 }
                 let ps = self.ast.ext(mid).function.params;
                 for q in 0..ps.len {
-                    let pid = unsafe self.ast.list(ps)[q as usize];
+                    let pid = self.ast.list(ps)[q as usize];
                     if self.ast.valid(pid) {
                         fl.set(self.ast.dense(pid), L_USED);
                     }
@@ -2688,7 +2687,7 @@ extend Resolver {
             let nd = *self.ast.at_const(i);
             if nd.kind == NodeKind::NODE_BLOCK {
                 self.ds_block(i, &mut stores);
-            } else if nd.kind == NodeKind::NODE_UNARY && unsafe nd.as_data.unary.op == TokenType::Ampersand {
+            } else if nd.kind == NodeKind::NODE_UNARY && nd.as_unary().op == TokenType::Ampersand {
                 self.ds_exempt_borrow(&mut fl, nd.as_data.unary.operand);
             } else if nd.kind == NodeKind::NODE_CLOSURE {
                 self.ds_exempt_caps(&mut fl, self.ast.ext(i).closure.captures);
@@ -2721,7 +2720,7 @@ extend Resolver {
                     self.ast.ext(i).function.params
                 };
                 for k in 0..params.len {
-                    let pid = unsafe self.ast.list(params)[k as usize];
+                    let pid = self.ast.list(params)[k as usize];
                     let pk = self.ast.at_const(pid).kind;
                     let pd = self.ast.dense(pid);
                     if (fl[pd] & (L_SEEN | L_USED)) == L_SEEN && pk == NodeKind::NODE_PARAMETER {
@@ -2759,12 +2758,12 @@ extend Resolver {
             return NODE_NONE;
         }
         let mut v = self.ast.at_const(sid).as_data.single.value;
-        while self.ast.at_const(v).kind == NodeKind::NODE_UNARY && (unsafe self.ast.at_const(v).as_data.unary.op == TokenType::Move || unsafe self.ast.at_const(
+        while self.ast.at_const(v).kind == NodeKind::NODE_UNARY && (self.ast.at_const(v).as_unary().op == TokenType::Move || unsafe self.ast.at_const(
             v,
         ).as_data.unary.op == TokenType::Unsafe) {
             v = self.ast.at_const(v).as_data.unary.operand;
         }
-        if self.ast.at_const(v).kind == NodeKind::NODE_ASSIGNMENT && unsafe self.ast.at_const(v).as_data.binary.op == TokenType::Equal {
+        if self.ast.at_const(v).kind == NodeKind::NODE_ASSIGNMENT && self.ast.at_const(v).as_binary().op == TokenType::Equal {
             return v;
         }
         return NODE_NONE;
@@ -2786,7 +2785,7 @@ extend Resolver {
         let mut o = operand;
         loop {
             let ok = self.ast.at_const(o).kind;
-            if ok == NodeKind::NODE_MEMBER && !unsafe self.ast.at_const(o).as_data.member.path {
+            if ok == NodeKind::NODE_MEMBER && !self.ast.at_const(o).as_member().path {
                 o = self.ast.at_const(o).as_data.member.object;
             } else if ok == NodeKind::NODE_INDEX {
                 o = self.ast.at_const(o).as_data.index.object;
@@ -2805,7 +2804,7 @@ extend Resolver {
 
     fn ds_exempt_caps(self: &Self, fl: &mut Vector<u8>, caps: NodeList) {
         for c in 0..caps.len {
-            let e = unsafe self.ast.list(caps)[c as usize];
+            let e = self.ast.list(caps)[c as usize];
             if self.ast.valid(e) {
                 let k = self.ast.dense(e);
                 fl.set(k, fl[k] | L_EXEMPT);
@@ -2823,12 +2822,12 @@ extend Resolver {
         let stmts = self.ast.at_const(block).as_data.block.statements;
         // A block a desugar built after parsing lists statements younger than itself: generated
         // code, not the user's stores.
-        if stmts.len != 0 && unsafe self.ast.list(stmts)[0] > block {
+        if stmts.len != 0 && self.ast.list(stmts)[0] > block {
             return;
         }
         for j in 1..stmts.len {
-            let s1 = unsafe self.ast.list(stmts)[(j - 1) as usize];
-            let s2 = unsafe self.ast.list(stmts)[j as usize];
+            let s1 = self.ast.list(stmts)[(j - 1) as usize];
+            let s2 = self.ast.list(stmts)[j as usize];
             let a2 = self.ds_assign_of(s2);
             if a2 == NODE_NONE {
                 continue;

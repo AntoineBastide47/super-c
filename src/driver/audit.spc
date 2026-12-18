@@ -179,7 +179,7 @@ extend AuditWalker<'_> {
 
     fn walk_list(self: &mut Self, list: ast::NodeList, ctx: str, in_extern: bool) {
         for i in 0..list.len {
-            let cid = unsafe self.a.list(list)[i as usize];
+            let cid = self.a.list(list)[i as usize];
             self.walk(cid, ctx, in_extern);
         }
     }
@@ -233,7 +233,7 @@ extend AuditWalker<'_> {
                 self.walk(fd.body, next_ctx, false);
             },
             NODE_EXTEND => {
-                let ed = unsafe self.a.ext(id).extend_def;
+                let ed = self.a.ext_extend(id);
                 self.check_item_attrs(id, "");
                 if ed.is_unsafe {
                     self.record(n.span, "unsafe-extend", String::from_str("unsafe extend"));
@@ -241,7 +241,7 @@ extend AuditWalker<'_> {
                 self.walk_list(ed.items, ctx, false);
             },
             NODE_STRUCT | NODE_ENUM => {
-                let ag = unsafe self.a.ext(id).aggregate;
+                let ag = self.a.ext_agg(id);
                 let nm = node_name(self.a, self.src, ag.name);
                 self.check_item_attrs(id, nm);
                 if ag.is_extern || in_extern {
@@ -259,7 +259,7 @@ extend AuditWalker<'_> {
                 self.walk(fd.value, ctx, false);
             },
             NODE_VARIANT => {
-                let vd = unsafe n.as_data.variant;
+                let vd = n.as_variant();
                 self.walk(vd.value, ctx, false);
             },
             NODE_INTERFACE => {
@@ -269,7 +269,7 @@ extend AuditWalker<'_> {
                 self.walk_list(idata.items, nm, false);
             },
             NODE_CONST => {
-                let cd = unsafe n.as_data.const_def;
+                let cd = n.as_const_def();
                 let nm = node_name(self.a, self.src, cd.name);
                 self.check_item_attrs(id, nm);
                 if cd.is_extern || in_extern {
@@ -301,7 +301,7 @@ extend AuditWalker<'_> {
                 self.walk_list(ad.inputs, ctx, false);
             },
             NODE_UNARY => {
-                let ud = unsafe n.as_data.unary;
+                let ud = n.as_unary();
                 if ud.op == tt::TokenType::Unsafe {
                     let is_blk = ud.operand != ast::NODE_NONE && self.a.at_const(ud.operand).kind == ast::NodeKind::NODE_BLOCK;
                     let kind = if is_blk {
@@ -340,19 +340,24 @@ extend AuditWalker<'_> {
                 self.walk(idata.else_branch, ctx, false);
             },
             NODE_WHILE => {
-                let wd = unsafe n.as_data.while_stmt;
+                let wd = n.as_while();
                 self.walk(wd.condition, ctx, false);
                 self.walk(wd.body, ctx, false);
             },
             NODE_FOR | NODE_INLINE_FOR | NODE_PARALLEL_FOR | NODE_FORALL | NODE_EXISTS | NODE_FIELD_FOR => {
-                let fd = unsafe self.a.ext(id).for_stmt;
+                let fd = self.a.ext_for(id);
                 self.walk(fd.iterable, ctx, false);
                 self.walk(fd.body, ctx, false);
             },
-            NODE_BINARY | NODE_ASSIGNMENT | NODE_RANGE => {
-                let bd = unsafe n.as_data.binary;
+            NODE_BINARY | NODE_ASSIGNMENT => {
+                let bd = n.as_binary();
                 self.walk(bd.left, ctx, false);
                 self.walk(bd.right, ctx, false);
+            },
+            NODE_RANGE => {
+                let pr = n.as_pattern_range();
+                self.walk(pr.start, ctx, false);
+                self.walk(pr.end, ctx, false);
             },
             NODE_CALL => {
                 let cd = n.as_data.call;
@@ -360,7 +365,7 @@ extend AuditWalker<'_> {
                 self.walk_list(cd.args, ctx, false);
             },
             NODE_CLOSURE => {
-                let cl = unsafe self.a.ext(id).closure;
+                let cl = self.a.ext_closure(id);
                 self.walk(cl.body, ctx, false);
             },
             NODE_INDEX => {
@@ -388,7 +393,7 @@ extend AuditWalker<'_> {
                 self.walk(ma.body, ctx, false);
             },
             NODE_SELECT_ARM => {
-                let sa = unsafe n.as_data.select_arm;
+                let sa = n.as_select_arm();
                 self.walk(sa.op, ctx, false);
                 self.walk(sa.value, ctx, false);
                 self.walk(sa.body, ctx, false);
@@ -421,7 +426,7 @@ pub(package) fn collect_module(p: &loader::Package, mi: usize, out: &mut Vector<
     if !m.has_ast || m.file.len() == 0 {
         return;
     }
-    let a = unsafe &*m.ast.get();
+    let a = m.ast.get_ref();
     let src = m.orig_source();
     let (pkg_name, pkg_kind) = pkg_info(p, m.pkg);
     let mut w = AuditWalker {
@@ -786,9 +791,9 @@ const fn forbid_mask_for(rules: &Vector<String>, pkg_label: str, is_vendor: bool
 
 fn import_path_string(a: &ast::Ast, src: str, id: ast::NodeId) String {
     let mut out = String::new();
-    let imp = unsafe a.at_const(id).as_data.import_decl;
+    let imp = a.at_const(id).as_import();
     for i in 0..imp.path.len {
-        let seg = unsafe a.list(imp.path)[i as usize];
+        let seg = a.list(imp.path)[i as usize];
         let sp = a.at_const(seg).span;
         if sp.end <= sp.start || sp.end as usize > src.len() {
             continue;

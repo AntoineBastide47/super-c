@@ -97,11 +97,11 @@ fn typed_package(src: str) loader::Package {
 // The user module's top-level function named `name` (the snippet is always the last module).
 fn find_fn(p: &loader::Package, name: str) NodeId {
     let u = p.modules.len() - 1;
-    let a = unsafe &*p.module_ast_const(u as ModuleId);
+    let a = p.module_ast_const(u as ModuleId);
     let src = p.modules.at(u).source.as_str();
     let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
-        let nid = unsafe a.list(items)[i as usize];
+        let nid = a.list(items)[i as usize];
         if a.at_const(nid).kind != NodeKind::NODE_FUNCTION {
             continue;
         }
@@ -121,7 +121,7 @@ fn lowered(p: &loader::Package, name: str) String {
     let mut lw = irl::Lowerer::new(p, u, node);
     let ok = lw.lower_fn(node);
     assert(ok, "body lowers");
-    let tp = unsafe (&*p.module_ast_const(u)).type_bound();
+    let tp = p.module_ast_const(u).type_bound();
     assert(irv::verify(&lw.body, tp, p).len() == 0, "body verifies");
     return irp::print_body(&lw.body);
 }
@@ -171,7 +171,7 @@ fn typed_facts_boundary() {
     let p = typed_package(src);
     let u = (p.modules.len() - 1) as ModuleId;
     let f = facts::TypedFacts::of(p.module_ast_const(u));
-    let a = unsafe &*p.module_ast_const(u);
+    let a = p.module_ast_const(u);
     // Instance + node types: the Vector::<i32> value is an interned instance type.
     let mut saw_inst = false;
     let mut closure = NODE_NONE;
@@ -439,7 +439,7 @@ fn intrinsic_calls_are_tagged_and_verified() {
     let u = (p.modules.len() - 1) as ModuleId;
     let mut lw = irl::Lowerer::new(&p, u, node);
     assert(lw.lower_fn(node), "body lowers");
-    let tp = unsafe (&*p.module_ast_const(u)).type_bound();
+    let tp = p.module_ast_const(u).type_bound();
     assert_eq(irv::verify(&lw.body, tp, &p), "");
     let mut bi: usize = 0;
     while lw.body.block(bi as u32).term.intr != ir::CI_MEMCPY {
@@ -782,7 +782,7 @@ fn vector_memory_codes_effects_and_verifier() {
     }
     assert_eq(seen, 4);
 
-    let tp = unsafe (&*p.module_ast_const(u)).type_bound();
+    let tp = p.module_ast_const(u).type_bound();
     assert_eq(irv::verify(&lw.body, tp, &p), "");
     let mut cmp: usize = 0;
     let mut load: usize = 0;
@@ -864,11 +864,11 @@ fn find_in(p: &loader::Package, path: str, name: str) DefId {
         if !p.modules.at(u).path.as_str().ends_with(path) {
             continue;
         }
-        let a = unsafe &*p.module_ast_const(u as ModuleId);
+        let a = p.module_ast_const(u as ModuleId);
         let src = p.modules.at(u).source.as_str();
         let items = a.at_const(a.root).as_data.program.items;
         for i in 0..items.len {
-            let nid = unsafe a.list(items)[i as usize];
+            let nid = a.list(items)[i as usize];
             if a.at_const(nid).kind == NodeKind::NODE_FUNCTION {
                 let sp = a.at_const(a.ext(nid).function.name).as_data.name.text;
                 if src.slice(sp.start as usize, sp.end as usize) == name {
@@ -927,7 +927,7 @@ fn masked_memory_codes_effects_and_index_lists() {
     let u = (p.modules.len() - 1) as ModuleId;
     let mut lw = irl::Lowerer::new(&p, u, node);
     assert(lw.lower_fn(node), "body lowers");
-    let tp = unsafe (&*p.module_ast_const(u)).type_bound();
+    let tp = p.module_ast_const(u).type_bound();
     assert_eq(irv::verify(&lw.body, tp, &p), "");
     let ss = simd_stmts(&lw.body);
     for k in 0..ss.len() {
@@ -1014,7 +1014,7 @@ fn self_tail_calls_become_parameter_stores_and_a_jump() {
         "fn sw(a: i64, b: i64, n: i64) i64 {\n    if n == 0 {\n        return a;\n    }\n    return sw(b, a, n - 1);\n}\nfn add(n: i64) i64 {\n    if n == 0 {\n        return 0;\n    }\n    return 1 + add(n - 1);\n}\nfn main() i32 {\n    return (sw(1, 2, 3) + add(2)) as i32;\n}\n",
     );
     let u = (p.modules.len() - 1) as ModuleId;
-    let tp = unsafe (&*p.module_ast_const(u)).type_bound();
+    let tp = p.module_ast_const(u).type_bound();
     let mut ow = bfx::Owner::new(&p);
     let mut misses = Vector::<irt::TailMiss>::new();
     let node = find_fn(&p, "sw");

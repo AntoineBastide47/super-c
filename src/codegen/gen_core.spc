@@ -2550,7 +2550,7 @@ pub(package) fn store128<G: RegGen + NativeGen>(g: &mut G, i: u32, lo: u8, hi: u
 /// Spill any vector operand in `ops` (whose width <= `max_vbytes`) with a dirty register copy.
 pub(package) fn sync_ops<G: RegGen>(g: &mut G, ops: &[Value; 4], max_vbytes: u32) {
     for k in 0..4 {
-        let v = unsafe ops[k];
+        let v = ops[k];
         if v != VNONE {
             let t = g.cr_ref().vt(v);
             if is_vec(t) && (type_bytes(t, 8) == 8 || type_bytes(t, 8) <= max_vbytes && type_bytes(t, 8) >= 16) {
@@ -3261,8 +3261,8 @@ pub(package) const fn vop_unpack(cr: &Core, t: Inst, ops: &mut [Value; 4], tys: 
     let n = ast::pick(t.b < 4, t.b, 4u32);
     for k in 0..n {
         let v = cr.b().pool[(t.a + k) as usize];
-        unsafe ops[k as usize] = v;
-        unsafe tys[k as usize] = cr.vt(v);
+        ops[k as usize] = v;
+        tys[k as usize] = cr.vt(v);
     }
     return ((t.aux & VOP_CODE) as u32, (t.aux & VOP_SIGNED) != 0);
 }

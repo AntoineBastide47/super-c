@@ -1748,7 +1748,7 @@ extend<'a> Parser<'a> {
         self.body.pool[(r + 1) as usize] = tys.len() as u32;
         let names: [str; 2] = ["in", "clobber"];
         for w in 0..2usize {
-            if !self.expect_word(unsafe names[w], "expected 'in' or 'clobber'") || !self.expect(b'[', "expected '['") {
+            if !self.expect_word(names[w], "expected 'in' or 'clobber'") || !self.expect(b'[', "expected '['") {
                 return false;
             }
             let mut n: u32 = 0;

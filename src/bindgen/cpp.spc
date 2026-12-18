@@ -319,9 +319,7 @@ const fn classes() [u8; 256] {
             k |= B_CMT;
         }
         // `i` stays below the 256 entries.
-        unsafe {
-            t[i] = k;
-        }
+        t[i] = k;
     }
     return t;
 }
@@ -349,7 +347,7 @@ const fn run_end_not(p: *const u8, i: usize, n: usize, bits: u8) usize {
 
 // The CLS entry of `c`: a byte indexes the 256 entries in bounds.
 const fn cls(c: u8) u8 {
-    return unsafe CLS[c as usize];
+    return CLS[c as usize];
 }
 
 const fn is_id_start(c: u8) bool {

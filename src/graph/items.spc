@@ -184,13 +184,13 @@ pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>,
         let meta = *p.idx().items.at(it as usize);
         if meta.owner != loader::ITEM_NONE && !opened[(meta.owner - i0 as u32) as usize] {
             // The extend's header (generics, target, interface) precedes its first member.
-            let ed = unsafe a.ext(p.idx().items.at(meta.owner as usize).node).extend_def;
+            let ed = a.ext_extend(p.idx().items.at(meta.owner as usize).node);
             let mut he = ed.target_type;
             if ed.interface_type != NODE_NONE {
                 he = he.max(ed.interface_type);
             }
             for g in 0..ed.generics.len {
-                let gn = unsafe a.list(ed.generics)[g as usize];
+                let gn = a.list(ed.generics)[g as usize];
                 he = he.max(gn);
             }
             rs.push(Range { s: prev, e: he, o: meta.owner });
@@ -231,7 +231,7 @@ pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>,
     let mut imp_hi: u32 = 0;
     let prog = a.at_const(a.root).as_data.program.items;
     for k in 0..prog.len {
-        let iid = unsafe a.list(prog)[k as usize];
+        let iid = a.list(prog)[k as usize];
         if a.at_const(iid).kind != NodeKind::NODE_IMPORT {
             break;
         }
@@ -444,7 +444,7 @@ pub(package) fn open(p: &mut loader::Package) {
                 b = mix(b, fnv(src.slice(it.start as usize, (it.start + it.len) as usize)));
             } else if it.kind == loader::ItemKind::IK_EXTEND as u8 && p.modules.at(m).has_ast {
                 let a = p.modules.at(m).ast.get_ref();
-                let ed = unsafe a.ext(it.node).extend_def;
+                let ed = a.ext_extend(it.node);
                 for tn in [ed.target_type, ed.interface_type] {
                     if tn != NODE_NONE && a.at_const(tn).span.end as usize <= src.len() {
                         b = mix(b, fnv(src.slice(a.at_const(tn).span.start as usize, a.at_const(tn).span.end as usize)));
@@ -536,7 +536,7 @@ pub(package) fn open(p: &mut loader::Package) {
                     // An interface's members are no items: their default bodies are the interface's.
                     let ms = a.ext(meta.node).interface_def.items;
                     for j in 0..ms.len {
-                        pmax = pmax.max(pinned_body(a, unsafe a.list(ms)[j as usize]));
+                        pmax = pmax.max(pinned_body(a, a.list(ms)[j as usize]));
                     }
                 }
             }
@@ -720,12 +720,12 @@ fn builtin_names(p: &loader::Package, sch: &mut loader::ItemSched) {
         }
         let a = p.modules.at(m).ast.get_ref();
         let src = p.modules.at(m).source.as_str();
-        let ed = unsafe a.ext(it.node).extend_def;
+        let ed = a.ext_extend(it.node);
         if ed.target_type == NODE_NONE || a.at_const(ed.target_type).kind != NodeKind::NODE_TYPE_PATH {
             continue;
         }
         let tp = a.at_const(ed.target_type).as_data.type_path;
-        if tp.parts.len != 1 || bt_of_name(src, a.at_const(unsafe a.list(tp.parts)[0]).as_data.name.text) < 0 {
+        if tp.parts.len != 1 || bt_of_name(src, a.at_const(a.list(tp.parts)[0]).as_data.name.text) < 0 {
             continue;
         }
         for j in i + 1..n {
@@ -741,7 +741,7 @@ fn builtin_names(p: &loader::Package, sch: &mut loader::ItemSched) {
             continue;
         }
         let ip = a.at_const(ed.interface_type).as_data.type_path.parts;
-        let iname = a.at_const(unsafe a.list(ip)[(ip.len - 1) as usize]).as_data.name.text;
+        let iname = a.at_const(a.list(ip)[(ip.len - 1) as usize]).as_data.name.text;
         let sym = p.idx().syms.find(src.slice(iname.start as usize, iname.end as usize));
         if sym == loader::SYM_NONE {
             continue;
@@ -755,9 +755,9 @@ fn builtin_names(p: &loader::Package, sch: &mut loader::ItemSched) {
             let fsrc = p.modules.at(fi.module as usize).source.as_str();
             let its = fa.ext(fi.node).interface_def.items;
             for k in 0..its.len {
-                let fnode = fa.at_const(unsafe fa.list(its)[k as usize]);
+                let fnode = fa.at_const(fa.list(its)[k as usize]);
                 if fnode.kind == NodeKind::NODE_FUNCTION {
-                    let t = fa.at_const(fa.ext_name(unsafe fa.list(its)[k as usize])).as_data.name.text;
+                    let t = fa.at_const(fa.ext_name(fa.list(its)[k as usize])).as_data.name.text;
                     names.push(name_key(&mut sch.bmask, fsrc.slice(t.start as usize, t.end as usize)) << 32 | i as u64);
                 }
             }
@@ -817,7 +817,7 @@ pub(package) fn builtin_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>
             name = nd.as_data.member.member;
         } else if nd.kind == NodeKind::NODE_TYPE_PATH && a.at_const(id).as_data.type_path.parts.len > 1 {
             let parts = a.at_const(id).as_data.type_path.parts;
-            name = unsafe a.list(parts)[(parts.len - 1) as usize];
+            name = a.list(parts)[(parts.len - 1) as usize];
         }
         if name == NODE_NONE {
             continue;
@@ -1029,7 +1029,7 @@ fn range_start(p: &loader::Package, m: usize, k: usize, arena: u32) u32 {
     let prog = a.at_const(a.root).as_data.program.items;
     let mut lo: u32 = 1;
     for q in 0..prog.len {
-        let iid = unsafe a.list(prog)[q as usize];
+        let iid = a.list(prog)[q as usize];
         if a.at_const(iid).kind != NodeKind::NODE_IMPORT {
             break;
         }
@@ -1054,13 +1054,13 @@ fn ext_head(p: &loader::Package, it: loader::ItemId) NodeId {
         return NODE_NONE;
     }
     let a = p.modules.at(x.module as usize).ast.get_ref();
-    let ed = unsafe a.ext(x.node).extend_def;
+    let ed = a.ext_extend(x.node);
     let mut hi = ed.target_type;
     if ed.interface_type != NODE_NONE {
         hi = hi.max(ed.interface_type);
     }
     for g in 0..ed.generics.len {
-        hi = hi.max(unsafe a.list(ed.generics)[g as usize]);
+        hi = hi.max(a.list(ed.generics)[g as usize]);
     }
     return hi;
 }
@@ -1419,10 +1419,10 @@ fn sig_hash(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, i: usize, a
         );
         h = mix(h, fd.generics.len);
         for g in 0..fd.generics.len {
-            h = node_hash(p, sps, c, m, unsafe a.list(fd.generics)[g as usize], h, 0);
+            h = node_hash(p, sps, c, m, a.list(fd.generics)[g as usize], h, 0);
         }
         for w in 0..fd.where_clause.len {
-            h = node_hash(p, sps, c, m, unsafe a.list(fd.where_clause)[w as usize], h, 0);
+            h = node_hash(p, sps, c, m, a.list(fd.where_clause)[w as usize], h, 0);
         }
         let sig = p.item_sig(it.module, it.node);
         if sig != null {
@@ -1436,14 +1436,14 @@ fn sig_hash(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, i: usize, a
             h = mix(h, p.sched.key[it.owner as usize]);
         }
     } else if nd.kind == NodeKind::NODE_STRUCT || nd.kind == NodeKind::NODE_ENUM {
-        let ag = unsafe a.ext(it.node).aggregate;
+        let ag = a.ext_agg(it.node);
         h = mix(h, ag.members.len);
         for k in 0..ag.members.len {
-            let mem = unsafe a.list(ag.members)[k as usize];
+            let mem = a.list(ag.members)[k as usize];
             h = ty_hash(p, sps, c, it.module, a.type_of(mem), h, 0);
         }
     } else if nd.kind == NodeKind::NODE_EXTEND {
-        let ed = unsafe a.ext(it.node).extend_def;
+        let ed = a.ext_extend(it.node);
         h = node_hash(p, sps, c, m, ed.target_type, h, 0);
         h = node_hash(p, sps, c, m, ed.interface_type, h, 0);
     } else if nd.kind == NodeKind::NODE_INTERFACE {
@@ -1451,7 +1451,7 @@ fn sig_hash(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, i: usize, a
         let idf = a.ext(it.node).interface_def;
         h = mix(h, idf.items.len);
         for k in 0..idf.items.len {
-            let mem = unsafe a.list(idf.items)[k as usize];
+            let mem = a.list(idf.items)[k as usize];
             let mn = a.at_const(mem);
             if mn.kind != NodeKind::NODE_FUNCTION {
                 h = ty_hash(p, sps, c, it.module, a.type_of(mem), h, 0);
@@ -1459,10 +1459,10 @@ fn sig_hash(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, i: usize, a
             }
             let fd = a.ext(mem).function;
             for q in 0..fd.params.len {
-                h = ty_hash(p, sps, c, it.module, a.type_of(unsafe a.list(fd.params)[q as usize]), h, 0);
+                h = ty_hash(p, sps, c, it.module, a.type_of(a.list(fd.params)[q as usize]), h, 0);
             }
             for q in 0..fd.returns.len {
-                h = ty_hash(p, sps, c, it.module, a.type_of(unsafe a.list(fd.returns)[q as usize]), h, 0);
+                h = ty_hash(p, sps, c, it.module, a.type_of(a.list(fd.returns)[q as usize]), h, 0);
             }
         }
     } else {
@@ -1526,7 +1526,7 @@ fn ty_hash(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, m: ModuleId,
     if t == TYPE_NONE || depth > 32 {
         return mix(h, 0xFF);
     }
-    let a = unsafe &*p.module_ast_const(m);
+    let a = p.module_ast_const(m);
     let ty = *a.type_at(t);
     let k = ty.kind;
     h = mix(mix(h, k as u64), ty.qualifier);
@@ -1547,7 +1547,7 @@ fn ty_hash(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, m: ModuleId,
             h = mix(h, sig.lts);
         }
         for i in 0..sig.n {
-            h = ty_hash(p, sps, c, m, unsafe sig.args[i as usize], h, depth + 1);
+            h = ty_hash(p, sps, c, m, sig.args[i as usize], h, depth + 1);
         }
         return h;
     }
@@ -1555,12 +1555,12 @@ fn ty_hash(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, m: ModuleId,
         let inst = *a.instance(ty.as_data.inst);
         h = mix(h, decl_key(p, sps, c, inst.module as usize, inst.decl));
         for i in 0..inst.n {
-            h = ty_hash(p, sps, c, m, unsafe inst.args[i as usize], h, depth + 1);
+            h = ty_hash(p, sps, c, m, inst.args[i as usize], h, depth + 1);
         }
         return h;
     }
     if k == TypeKind::TYPE_BUILTIN {
-        return mix(h, (unsafe ty.as_data.builtin) as u64);
+        return mix(h, ty.builtin() as u64);
     }
     if k == TypeKind::TYPE_CONST {
         return mix(h, ty.as_data.value as u64);

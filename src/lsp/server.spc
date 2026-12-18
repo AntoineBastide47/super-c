@@ -3753,9 +3753,9 @@ extend Server {
         let pkg = &self.roots.at(r).pkg;
         let a = pkg.module_ast_const(d.module);
         let nm = feat::decl_name(a, d.node);
-        let full = unsafe (&*a).at_const(d.node).span;
+        let full = a.at_const(d.node).span;
         let nsp = if nm != astn::NODE_NONE {
-            unsafe (&*a).at_const(nm).span
+            a.at_const(nm).span
         } else {
             full
         };
@@ -3809,7 +3809,7 @@ extend Server {
         }
         let pkg = &self.roots.at(h.r).pkg;
         let mut d = feat::def_at(pkg, h.m, h.off);
-        let named_fn = d.node != astn::NODE_NONE && unsafe (&*pkg.module_ast_const(d.module)).at_const(d.node).kind == astn::NodeKind::NODE_FUNCTION;
+        let named_fn = d.node != astn::NODE_NONE && pkg.module_ast_const(d.module).at_const(d.node).kind == astn::NodeKind::NODE_FUNCTION;
         if !named_fn {
             // Not on a function name: the function whose body contains the cursor.
             let fnid = feat::enclosing_function(pkg, h.m, h.off);
@@ -3940,7 +3940,7 @@ extend Server {
         if !self.resolve_def(req, f, false, &mut h, &mut d) {
             return;
         }
-        let k = unsafe (&*self.roots.at(h.r).pkg.module_ast_const(d.module)).at_const(d.node).kind;
+        let k = self.roots.at(h.r).pkg.module_ast_const(d.module).at_const(d.node).kind;
         let kind = type_sym_kind(k);
         if kind == 0 {
             respond_null(f, req);
@@ -3969,7 +3969,7 @@ extend Server {
             if rd.node == astn::NODE_NONE {
                 continue;
             }
-            let k = unsafe (&*pkg.module_ast_const(rd.module)).at_const(rd.node).kind;
+            let k = pkg.module_ast_const(rd.module).at_const(rd.node).kind;
             let mut kind = type_sym_kind(k);
             if kind == 0 {
                 kind = 23;

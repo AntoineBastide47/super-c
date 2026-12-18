@@ -3,7 +3,6 @@
 // Types are interned: TypeIds number the type pool (`pool`, or the package table `gt`) in INSERTION
 // order, so interned identity (and every downstream emission) is independent of hashing. Analysis results for later passes hang off NodeIds
 // in side tables (resolutions, types, mono/dyn/deref uses, attrs, lifetime_decls, call_info).
-import string as cstring;
 import atomic;
 import sc_runtime;
 import std::mem::cell;
@@ -1044,7 +1043,7 @@ pub(package) const fn bt_of_name(src: str, s: tok::Span) i32 {
     let n = (s.end - s.start) as usize;
     for i in 0..BuiltinType::BT_COUNT as i32 {
         let lit = bt_name(i as BuiltinType);
-        if lit.len() == n && unsafe cstring::memcmp(src.ptr() + s.start as usize, lit.ptr(), n) == 0 {
+        if lit.len() == n && src.slice(s.start as usize, s.end as usize) == lit {
             return i;
         }
     }
@@ -1347,7 +1346,7 @@ pub(package) const fn intrinsic_value_name(name: str) bool {
 /// for any other.
 pub(package) const fn tail_value(n: &Node, id: NodeId) NodeId {
     if n.kind == NodeKind::NODE_EXPRESSION_STATEMENT {
-        return pick(unsafe n.as_data.single.semi, NODE_NONE, n.as_data.single.value);
+        return pick(n.as_single().semi, NODE_NONE, n.as_data.single.value);
     }
     if n.kind == NodeKind::NODE_BLOCK || n.kind == NodeKind::NODE_IF && n.as_data.if_stmt.else_branch != NODE_NONE {
         return id;
@@ -1377,7 +1376,7 @@ pub(package) const SIMP_TARGS: u8 = 3;
 /// Whether a node of kind `k` keeps its payload outside itself (`NodeExt`).
 @always_inline
 pub(package) const fn ext_kind(k: NodeKind) bool {
-    return unsafe EXT_KINDS[k as usize];
+    return EXT_KINDS[k as usize];
 }
 
 @derive(Copy)
@@ -1391,13 +1390,149 @@ extend Node {
     /// A reference type node or a borrowed `dyn` (`&'a dyn I`, whose object holds only borrows that
     /// outlive `'a`): its lifetime is `indirect_type.lifetime`, its pointee `indirect_type.ty`.
     pub(package) const fn is_ref_type(self: &Self) bool {
-        return self.kind == NodeKind::NODE_REFERENCE_TYPE || self.kind == NodeKind::NODE_DYN_TYPE && unsafe self.as_data.indirect_type.qualifier != TypeQualifier::TYPE_QUAL_NONE;
+        return self.kind == NodeKind::NODE_REFERENCE_TYPE || self.kind == NodeKind::NODE_DYN_TYPE && self.as_indirect_type().qualifier != TypeQualifier::TYPE_QUAL_NONE;
     }
 
     /// A type node with a lifetime position in `indirect_type.lifetime`: a reference, a borrowed
     /// `dyn` or a slice.
     pub(package) const fn has_lt_slot(self: &Self) bool {
         return self.is_ref_type() || self.kind == NodeKind::NODE_SLICE_TYPE;
+    }
+
+    @always_inline
+    pub(package) const fn as_member(self: &Self) MemberData {
+        if self.kind != NodeKind::NODE_MEMBER {
+            panic("Node::as_member: wrong node kind");
+        }
+        return unsafe self.as_data.member;
+    }
+
+    @always_inline
+    pub(package) const fn as_unary(self: &Self) UnaryData {
+        if self.kind != NodeKind::NODE_UNARY {
+            panic("Node::as_unary: wrong node kind");
+        }
+        return unsafe self.as_data.unary;
+    }
+
+    @always_inline
+    pub(package) const fn as_binary(self: &Self) BinaryData {
+        if self.kind != NodeKind::NODE_BINARY && self.kind != NodeKind::NODE_ASSIGNMENT && self.kind != NodeKind::NODE_STATIC_ASSERT {
+            panic("Node::as_binary: wrong node kind");
+        }
+        return unsafe self.as_data.binary;
+    }
+
+    @always_inline
+    pub(package) const fn as_literal(self: &Self) LiteralData {
+        if self.kind != NodeKind::NODE_LITERAL {
+            panic("Node::as_literal: wrong node kind");
+        }
+        return unsafe self.as_data.literal;
+    }
+
+    @always_inline
+    pub(package) const fn as_const_def(self: &Self) ConstData {
+        if self.kind != NodeKind::NODE_CONST {
+            panic("Node::as_const_def: wrong node kind");
+        }
+        return unsafe self.as_data.const_def;
+    }
+
+    @always_inline
+    pub(package) const fn as_indirect_type(self: &Self) IndirectTypeData {
+        if self.kind != NodeKind::NODE_POINTER_TYPE && self.kind != NodeKind::NODE_REFERENCE_TYPE && self.kind != NodeKind::NODE_SLICE_TYPE && self.kind != NodeKind::NODE_DYN_TYPE {
+            panic("Node::as_indirect_type: wrong node kind");
+        }
+        return unsafe self.as_data.indirect_type;
+    }
+
+    @always_inline
+    pub(package) const fn as_pattern_range(self: &Self) PatternRangeData {
+        if self.kind != NodeKind::NODE_RANGE && self.kind != NodeKind::NODE_PATTERN_RANGE {
+            panic("Node::as_pattern_range: wrong node kind");
+        }
+        return unsafe self.as_data.pattern_range;
+    }
+
+    @always_inline
+    pub(package) const fn as_fn_type(self: &Self) FunctionTypeData {
+        if self.kind != NodeKind::NODE_FUNCTION_TYPE {
+            panic("Node::as_fn_type: wrong node kind");
+        }
+        return unsafe self.as_data.function_type;
+    }
+
+    @always_inline
+    pub(package) const fn as_let(self: &Self) LetData {
+        if self.kind != NodeKind::NODE_LET {
+            panic("Node::as_let: wrong node kind");
+        }
+        return unsafe self.as_data.let_stmt;
+    }
+
+    @always_inline
+    pub(package) const fn as_variant(self: &Self) VariantData {
+        if self.kind != NodeKind::NODE_VARIANT {
+            panic("Node::as_variant: wrong node kind");
+        }
+        return unsafe self.as_data.variant;
+    }
+
+    @always_inline
+    pub(package) const fn as_while(self: &Self) WhileData {
+        if self.kind != NodeKind::NODE_WHILE {
+            panic("Node::as_while: wrong node kind");
+        }
+        return unsafe self.as_data.while_stmt;
+    }
+
+    @always_inline
+    pub(package) const fn as_array_literal(self: &Self) ArrayLiteralData {
+        if self.kind != NodeKind::NODE_ARRAY_LITERAL && self.kind != NodeKind::NODE_TUPLE && self.kind != NodeKind::NODE_TUPLE_TYPE {
+            panic("Node::as_array_literal: wrong node kind");
+        }
+        return unsafe self.as_data.array_literal;
+    }
+
+    @always_inline
+    pub(package) const fn as_parameter(self: &Self) ParameterData {
+        if self.kind != NodeKind::NODE_PARAMETER {
+            panic("Node::as_parameter: wrong node kind");
+        }
+        return unsafe self.as_data.parameter;
+    }
+
+    @always_inline
+    pub(package) const fn as_single(self: &Self) SingleData {
+        if self.kind != NodeKind::NODE_DEFER && self.kind != NodeKind::NODE_EXPRESSION_STATEMENT && self.kind != NodeKind::NODE_FIELD_NAME && self.kind != NodeKind::NODE_FIELD_TYPE && self.kind != NodeKind::NODE_LAUNCH && self.kind != NodeKind::NODE_OLD && self.kind != NodeKind::NODE_PATTERN_LITERAL {
+            panic("Node::as_single: wrong node kind");
+        }
+        return unsafe self.as_data.single;
+    }
+
+    @always_inline
+    pub(package) const fn as_import(self: &Self) ImportData {
+        if self.kind != NodeKind::NODE_IMPORT {
+            panic("Node::as_import: wrong node kind");
+        }
+        return unsafe self.as_data.import_decl;
+    }
+
+    @always_inline
+    pub(package) const fn as_cast(self: &Self) CastData {
+        if self.kind != NodeKind::NODE_CAST {
+            panic("Node::as_cast: wrong node kind");
+        }
+        return unsafe self.as_data.cast;
+    }
+
+    @always_inline
+    pub(package) const fn as_select_arm(self: &Self) SelectArmData {
+        if self.kind != NodeKind::NODE_SELECT_ARM {
+            panic("Node::as_select_arm: wrong node kind");
+        }
+        return unsafe self.as_data.select_arm;
     }
 }
 
@@ -1413,7 +1548,7 @@ pub(package) const TYPE_ERROR: TypeId = BuiltinType::BT_COUNT as TypeId + 1;
 /// rejected type is itself rejected).
 pub(package) const fn rec_has_error(it: &TyInstance) bool {
     for j in 0..it.n {
-        if unsafe it.args[j] == TYPE_ERROR {
+        if it.args[j] == TYPE_ERROR {
             return true;
         }
     }
@@ -1532,7 +1667,7 @@ extend ConstLin {
 
     pub(package) const fn is_concrete(self: &Self) bool {
         for i in 0..self.n {
-            if !unsafe self.c[i as usize].is_zero() {
+            if !self.c[i as usize].is_zero() {
                 return false;
             }
         }
@@ -1572,26 +1707,20 @@ extend ConstLin {
             return false; // a term added AFTER the floor divisor would be divided; it was not written so
         }
         for i in 0..self.n {
-            if unsafe self.p[i as usize].module == d.module && unsafe self.p[i as usize].node == d.node {
-                let mut sum = unsafe self.c[i as usize];
+            if self.p[i as usize].module == d.module && self.p[i as usize].node == d.node {
+                let mut sum = self.c[i as usize];
                 if !lin_acc(&mut sum, i128::one(), coeff) {
                     return false;
                 }
-                unsafe {
-                    self.c[i as usize] = sum;
-                }
+                self.c[i as usize] = sum;
                 return true;
             }
         }
         if self.n >= 4 {
             return false;
         }
-        unsafe {
-            self.p[self.n as usize] = d;
-        }
-        unsafe {
-            self.c[self.n as usize] = coeff;
-        }
+        self.p[self.n as usize] = d;
+        self.c[self.n as usize] = coeff;
         self.n = self.n + 1;
         return true;
     }
@@ -1606,7 +1735,7 @@ extend ConstLin {
         }
         for i in 0..self.n {
             let mut cf = i128::zero();
-            if !lin_acc(&mut cf, unsafe self.c[i as usize], f) || !out.add_term(unsafe self.p[i as usize], cf) {
+            if !lin_acc(&mut cf, self.c[i as usize], f) || !out.add_term(self.p[i as usize], cf) {
                 return false;
             }
         }
@@ -1936,7 +2065,7 @@ pub(package) fn xarg_of(a: &Ast, t: TypeId, ea: &Ast, m: ModuleId, gens: NodeLis
         }
         let mut hit: i32 = -1;
         for i in 0..l.n {
-            if !unsafe l.c[i as usize].is_zero() {
+            if !l.c[i as usize].is_zero() {
                 if hit >= 0 {
                     return x;
                 }
@@ -1946,14 +2075,14 @@ pub(package) fn xarg_of(a: &Ast, t: TypeId, ea: &Ast, m: ModuleId, gens: NodeLis
         if hit < 0 {
             return x;
         }
-        d = unsafe l.p[hit as usize];
-        x.c = unsafe l.c[hit as usize];
+        d = l.p[hit as usize];
+        x.c = l.c[hit as usize];
         x.k = l.k;
     } else if y.kind != TypeKind::TYPE_GENERIC {
         return x;
     }
     for i in 0..gens.len {
-        if d.module == m && unsafe ea.list(gens)[i as usize] == d.node {
+        if d.module == m && ea.list(gens)[i as usize] == d.node {
             x.par = i;
             x.kind = pick(y.kind == TypeKind::TYPE_GENERIC, XA_PARAM, XA_FORM);
             return x;
@@ -2134,8 +2263,8 @@ pub(package) fn xarg_solve_lin(x: &XArg, r: &ConstLin, bt: BuiltinType, out: &mu
         return false;
     }
     for i in 0..r.n {
-        let q = unsafe r.c[i as usize].divmod(&x.c, &mut rem);
-        if !rem.is_zero() || !out.add_term(unsafe r.p[i as usize], q) {
+        let q = r.c[i as usize].divmod(&x.c, &mut rem);
+        if !rem.is_zero() || !out.add_term(r.p[i as usize], q) {
             return false;
         }
     }
@@ -2146,13 +2275,13 @@ pub(package) fn xarg_solve_lin(x: &XArg, r: &ConstLin, bt: BuiltinType, out: &mu
 pub(package) fn iface_of_member(a: &Ast, member: NodeId) NodeId {
     let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
-        let iid = unsafe a.list(items)[i as usize];
+        let iid = a.list(items)[i as usize];
         if a.at_const(iid).kind != NodeKind::NODE_INTERFACE {
             continue;
         }
         let ms = a.ext(iid).interface_def.items;
         for j in 0..ms.len {
-            if unsafe a.list(ms)[j as usize] == member {
+            if a.list(ms)[j as usize] == member {
                 return iid;
             }
         }
@@ -2171,7 +2300,7 @@ pub(package) fn ext_arity(ea: &Ast, ext: NodeId, n: u32) u32 {
     let targs = ea.at_const(tt).as_data.type_path.args;
     let mut w: u32 = 0;
     for j in 0..targs.len {
-        if ea.at_const(unsafe ea.list(targs)[j as usize]).kind != NodeKind::NODE_LIFETIME {
+        if ea.at_const(ea.list(targs)[j as usize]).kind != NodeKind::NODE_LIFETIME {
             w += 1;
         }
     }
@@ -2198,8 +2327,8 @@ pub(package) fn ext_is_identity(a: &Ast, pat: TypeId, ea: &Ast, m: ModuleId, ext
         return false;
     }
     for j in 0..gens.len {
-        let y = *a.type_at(unsafe it.args[j as usize]);
-        if y.kind != TypeKind::TYPE_GENERIC || y.module != m || y.as_data.decl != unsafe ea.list(gens)[j as usize] {
+        let y = *a.type_at(it.args[j as usize]);
+        if y.kind != TypeKind::TYPE_GENERIC || y.module != m || y.as_data.decl != ea.list(gens)[j as usize] {
             return false;
         }
     }
@@ -2219,7 +2348,7 @@ pub(package) fn ext_blanket(a: &Ast, pat: TypeId, ea: &Ast, m: ModuleId, ext: No
     }
     let gens = ea.ext(ext).extend_def.generics;
     for i in 0..gens.len {
-        if unsafe ea.list(gens)[i as usize] == y.as_data.decl {
+        if ea.list(gens)[i as usize] == y.as_data.decl {
             return i as i32;
         }
     }
@@ -2230,13 +2359,13 @@ pub(package) fn ext_blanket(a: &Ast, pat: TypeId, ea: &Ast, m: ModuleId, ext: No
 /// `m`) names as its whole target, read through the resolution (resolve-final), so a reader may ask
 /// before the extend is checked. -1 for any other target.
 pub(package) const fn ext_blanket_syn(ea: &Ast, m: ModuleId, ext: NodeId) i32 {
-    let ed = unsafe ea.ext(ext).extend_def;
+    let ed = ea.ext_extend(ext);
     let r = ea.resolution_def(ed.target_type);
     if r.module != m || r.node == NODE_NONE {
         return -1;
     }
     for i in 0..ed.generics.len {
-        if unsafe ea.list(ed.generics)[i as usize] == r.node {
+        if ea.list(ed.generics)[i as usize] == r.node {
             return i as i32;
         }
     }
@@ -2263,7 +2392,7 @@ pub(package) fn ext_free_params(a: &Ast, pat: TypeId, ea: &Ast, m: ModuleId, ext
     }
     let mut named: u64 = 0;
     for j in 0..ext_arity(ea, ext, it.n) {
-        let x = xarg_of(a, unsafe it.args[j as usize], ea, m, gens);
+        let x = xarg_of(a, it.args[j as usize], ea, m, gens);
         if (x.kind == XA_PARAM || x.kind == XA_FORM) && x.par < 64 {
             named = named | 1u64 << x.par as u64;
         }
@@ -2348,11 +2477,11 @@ fn lin_subst_terms(
         return false;
     }
     for i in 0..form.n {
-        let coeff = unsafe form.c[i as usize];
+        let coeff = form.c[i as usize];
         if coeff.is_zero() {
             continue;
         }
-        let d = unsafe form.p[i as usize];
+        let d = form.p[i as usize];
         let mut bound = TYPE_NONE;
         for j in 0..n {
             if unsafe params[j as usize].module == d.module && unsafe params[j as usize].node == d.node {
@@ -2382,7 +2511,7 @@ fn lin_subst_terms(
             let mut fa: [TypeId; 4] = [[0] = TYPE_NONE];
             let mut nbind: i32 = 0;
             for t in 0..pf.n {
-                let q = unsafe pf.p[t as usize];
+                let q = pf.p[t as usize];
                 if q.module == d.module && q.node == d.node {
                     continue;
                 }
@@ -2393,8 +2522,8 @@ fn lin_subst_terms(
                     }
                 }
                 if qa != TYPE_NONE {
-                    unsafe fp[nbind as usize] = q;
-                    unsafe fa[nbind as usize] = qa;
+                    fp[nbind as usize] = q;
+                    fa[nbind as usize] = qa;
                     nbind = nbind + 1;
                 }
             }
@@ -2484,7 +2613,7 @@ pub(package) fn ts_init() {
 }
 
 pub(package) fn ts_add(i: usize, v: u64) {
-    let _ = unsafe atomic::add_u64(&mut unsafe TS[i], v, 0);
+    let _ = unsafe atomic::add_u64(&mut TS[i], v, 0);
 }
 
 pub(package) fn ts_get(i: usize) u64 {
@@ -2566,13 +2695,13 @@ pub(package) const fn const_lin_eq(a: &ConstLin, b: &ConstLin) bool {
     }
     let mut na: i32 = 0;
     for i in 0..a.n {
-        if unsafe a.c[i as usize].is_zero() {
+        if a.c[i as usize].is_zero() {
             continue;
         }
         na = na + 1;
         let mut found = false;
         for j in 0..b.n {
-            if unsafe b.p[j as usize].module == unsafe a.p[i as usize].module && unsafe b.p[j as usize].node == unsafe a.p[i as usize].node && unsafe b.c[j as usize] == unsafe a.c[i as usize] {
+            if b.p[j as usize].module == a.p[i as usize].module && b.p[j as usize].node == a.p[i as usize].node && b.c[j as usize] == a.c[i as usize] {
                 found = true;
             }
         }
@@ -2582,7 +2711,7 @@ pub(package) const fn const_lin_eq(a: &ConstLin, b: &ConstLin) bool {
     }
     let mut nb: i32 = 0;
     for j in 0..b.n {
-        if !unsafe b.c[j as usize].is_zero() {
+        if !b.c[j as usize].is_zero() {
             nb = nb + 1;
         }
     }
@@ -2739,6 +2868,15 @@ pub(package) struct Ty {
 }
 
 extend Ty {
+    /// A TYPE_BUILTIN's builtin tag.
+    @always_inline
+    pub(package) const fn builtin(self: &Self) BuiltinType {
+        if self.kind != TypeKind::TYPE_BUILTIN {
+            panic("Ty::builtin: non-builtin type");
+        }
+        return unsafe self.as_data.builtin;
+    }
+
     /// A TYPE_CONST's integer type.
     pub(package) const fn cbt(self: &Self) BuiltinType {
         return self.qualifier as BuiltinType;
@@ -3202,6 +3340,20 @@ extend<T: Copy> ChunkPool<T> {
         return unsafe (self.chunk(i >> POOL_SHIFT) + (i & POOL_CHUNK - 1));
     }
 
+    /// Safe contiguous slice for a run of `len` entries placed inside one chunk by `run_start`.
+    pub(package) const fn slice_at(self: &Self, start: usize, len: usize) []T {
+        if len == 0 {
+            return unsafe Slice::<T> { ptr: self.tab.as_ptr() as *const T, len: 0 };
+        }
+        let c = start >> POOL_SHIFT;
+        let off = start & POOL_CHUNK - 1;
+        let total = unsafe atomic::load_usize(&self.n, 1);
+        if c >= self.nchunks as usize || off + len > POOL_CHUNK || start + len > total {
+            panic("ChunkPool::slice_at: range out of bounds");
+        }
+        return unsafe Slice::<T> { ptr: self.chunk(c) + off, len: len };
+    }
+
     /// Reset the length; chunks stay allocated for reuse.
     pub(package) fn clear(self: &mut Self) {
         unsafe atomic::store_usize(&mut self.n, 0, 2);
@@ -3393,6 +3545,38 @@ extend<T: Copy> SplitVec<T> {
         return self.ovf.ptr_at(i - self.split);
     }
 
+    /// Safe contiguous slice for a run of `len` entries placed by `run_start`.
+    @always_inline
+    pub(package) const fn slice_at(self: &Self, start: usize, len: usize) []T {
+        if len == 0 {
+            return unsafe Slice::<T> { ptr: self.base.as_ptr(), len: 0 };
+        }
+        let n = if self.split == SV_UNFROZEN {
+            self.base.len()
+        } else {
+            self.fast_len
+        };
+        if start < n && len <= n - start {
+            return unsafe Slice::<T> { ptr: self.base.as_ptr() + start, len: len };
+        }
+        return self.slice_at_slow(start, len);
+    }
+
+    @cold
+    const fn slice_at_slow(self: &Self, start: usize, len: usize) []T {
+        if self.split == SV_UNFROZEN {
+            return self.base.as_slice()[start..start + len];
+        }
+        if start < self.split {
+            let bl = unsafe atomic::load_usize(&self.blen, 1);
+            if start > bl || len > bl - start {
+                panic("SplitVec::slice_at: range out of bounds");
+            }
+            return unsafe Slice::<T> { ptr: self.base.as_ptr() + start, len: len };
+        }
+        return self.ovf.slice_at(start - self.split, len);
+    }
+
     /// Pad with copies of `v` so a run of `need` fits contiguously (base region: reserve exactly;
     /// frozen spill: keep the run inside one chunk) and return its start.
     pub(package) fn run_start(self: &mut Self, need: usize, v: T) usize {
@@ -3477,7 +3661,7 @@ pub(package) const fn pub_map1(map: &Vector<TypeId>, t: TypeId) TypeId {
 const fn pub_map_ob(map: &Vector<TypeId>, o: &mut ProjOb) {
     o.owner = pub_map1(map, o.owner);
     for k in 0..o.n {
-        unsafe o.args[k] = pub_map1(map, unsafe o.args[k]);
+        o.args[k] = pub_map1(map, o.args[k]);
     }
 }
 
@@ -3557,11 +3741,11 @@ fn ix_ready<T: Copy + Hash>(ix: &mut Vector<u32>, used: &mut u32, pool: &ChunkPo
 fn ix_slot<T: Copy + Hash + Eq>(ix: &Vector<u32>, pool: &ChunkPool<T>, v: &T, hit: &mut bool, stat: usize) usize {
     let ts = unsafe TS_ON;
     let mask = ix.len() - 1;
-    let ixp = ix.as_ptr();
+    let ixp = ix.as_slice();
     let pn = pool.len();
     let mut i = ix_home(v, mask);
     loop {
-        let idx = unsafe ixp[i];
+        let idx = ixp[i];
         if idx == 0xFFFFFFFFu32 {
             *hit = false;
             return i;
@@ -3586,11 +3770,11 @@ const fn ix_find<T: Copy + Hash + Eq>(ix: &Vector<u32>, pool: &ChunkPool<T>, v: 
         return -1;
     }
     let mask = ix.len() - 1;
-    let ixp = ix.as_ptr();
+    let ixp = ix.as_slice();
     let pn = pool.len();
     let mut i = ix_home(v, mask);
     loop {
-        let idx = unsafe ixp[i];
+        let idx = ixp[i];
         if idx == 0xFFFFFFFFu32 {
             return -1;
         }
@@ -3799,7 +3983,7 @@ extend TypePool {
                 if r != NO_REC {
                     let it = self.instance(r as usize);
                     for i in 0..it.n {
-                        if !self.at((unsafe it.args[i as usize]) as usize).concrete {
+                        if !self.at(it.args[i as usize] as usize).concrete {
                             ok = false;
                         }
                     }
@@ -3892,7 +4076,7 @@ extend TypePool {
     /// canonical as `Ast::intern_sig_rec` makes it.
     pub(package) fn intern_sig_g(self: &mut Self, it: &TyInstance, qual: u8) TypeId {
         let r0 = *self.at(it.args[0] as usize);
-        if it.module == 1 && r0.kind == TypeKind::TYPE_BUILTIN && unsafe r0.as_data.builtin == BuiltinType::BT_VOID {
+        if it.module == 1 && r0.kind == TypeKind::TYPE_BUILTIN && r0.builtin() == BuiltinType::BT_VOID {
             let mut ps = Vector::<TypeId>::with_capacity((rec_len(it) - 1) as usize);
             for i in 0..rec_len(it) - 1 {
                 let mut c = *it;
@@ -3901,7 +4085,7 @@ extend TypePool {
                     c = *self.instance(self.at(c.args[7] as usize).as_data.fnp.sig as usize);
                     k = k - 7;
                 }
-                ps.push(unsafe c.args[k as usize]);
+                ps.push(c.args[k as usize]);
             }
             return self.intern_sig_slots_g(ps.as_ptr(), 0, it.decl, qual, it.lts);
         }
@@ -4465,7 +4649,7 @@ extend Ast {
         let fd = self.at_const(wb.func);
         let gens = self.ext(wb.func).function.generics;
         for i in 0..gens.len {
-            if unsafe self.list(gens)[i as usize] == gp {
+            if self.list(gens)[i as usize] == gp {
                 return WHERE_OWN;
             }
         }
@@ -4666,7 +4850,7 @@ extend Ast {
             let u = *self.mono.at(i);
             if Ast::in_body(u.node) {
                 for k in 0..u.n {
-                    self.mono_live.push(unsafe u.args[k as usize]);
+                    self.mono_live.push(u.args[k as usize]);
                 }
                 continue;
             }
@@ -5155,7 +5339,7 @@ extend Ast {
     fn intern_const_lin_i(self: &mut Self, l: &ConstLin) TypeId {
         let mut nz: i32 = 0;
         for i in 0..l.n {
-            if !unsafe l.c[i as usize].is_zero() {
+            if !l.c[i as usize].is_zero() {
                 nz = nz + 1;
             }
         }
@@ -5287,7 +5471,7 @@ extend Ast {
             if a == TYPE_ERROR {
                 return TYPE_ERROR;
             }
-            unsafe it.args[j] = a;
+            it.args[j] = a;
         }
         self.ilock_enter();
         let idx = self.intern_rec(&it);
@@ -5310,7 +5494,7 @@ extend Ast {
             return TYPE_ERROR;
         }
         let r0 = *self.type_at(it.args[0]);
-        if it.module == 1 && r0.kind == TypeKind::TYPE_BUILTIN && unsafe r0.as_data.builtin == BuiltinType::BT_VOID {
+        if it.module == 1 && r0.kind == TypeKind::TYPE_BUILTIN && r0.builtin() == BuiltinType::BT_VOID {
             let mut ps = Vector::<TypeId>::with_capacity((rec_len(it) - 1) as usize);
             for i in 1..rec_len(it) {
                 ps.push(self.rec_slot(it, i));
@@ -5438,7 +5622,7 @@ extend Ast {
             it = *self.instance(self.type_at(it.args[7]).as_data.fnp.sig);
             k = k - 7;
         }
-        return unsafe it.args[k as usize];
+        return it.args[k as usize];
     }
 
     /// Intern a `dyn` type: the payload is an instance-table index carrying the interface decl
@@ -5503,7 +5687,7 @@ extend Ast {
         for i in 0..self.mono.len() {
             let u = self.mono.index_mut(i);
             for k in 0..u.n {
-                unsafe u.args[k as usize] = pub_map1(map, unsafe u.args[k as usize]);
+                u.args[k as usize] = pub_map1(map, u.args[k as usize]);
             }
         }
         for i in 0..self.method_refs.len() {
@@ -5527,7 +5711,7 @@ extend Ast {
         for i in 0..self.frame_uses.len() {
             let f = self.frame_uses.index_mut(i);
             for k in 0..f.n {
-                unsafe f.args[k] = pub_map1(map, unsafe f.args[k]);
+                f.args[k] = pub_map1(map, f.args[k]);
             }
         }
         for i in 0..self.bound_calls.len() {
@@ -5557,7 +5741,7 @@ extend Ast {
             let d = self.deref_uses.index_mut(i);
             d.target = pub_map1(map, d.target);
             for k in 0..d.n {
-                unsafe d.recv[k as usize] = pub_map1(map, unsafe d.recv[k as usize]);
+                d.recv[k as usize] = pub_map1(map, d.recv[k as usize]);
             }
         }
         for i in 0..self.used.len() {
@@ -5639,7 +5823,7 @@ extend Ast {
         for i in 0..self.mono.len() {
             let u = self.mono.at(i);
             for k in 0..u.n {
-                if (unsafe u.args[k as usize] & TYPE_PROV) != 0 {
+                if (u.args[k as usize] & TYPE_PROV) != 0 {
                     return true;
                 }
             }
@@ -5825,7 +6009,7 @@ extend Ast {
         if list.len != 0 {
             self.ghost_at.insert(owner, list);
             for j in 0..list.len {
-                self.ghost_field.insert(unsafe self.list(list)[j as usize], true);
+                self.ghost_field.insert(self.list(list)[j as usize], true);
             }
         }
     }
@@ -5938,7 +6122,7 @@ extend Ast {
                 if r != NO_REC {
                     let it = self.instance(r);
                     for i in 0..it.n {
-                        if !self.type_concrete(unsafe it.args[i]) {
+                        if !self.type_concrete(it.args[i]) {
                             return false;
                         }
                     }
@@ -5988,7 +6172,7 @@ extend Ast {
                 let inst = *src.instance(ty.as_data.inst);
                 let mut na: [TypeId; 8] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
                 for i in 0..inst.n {
-                    unsafe na[i] = self.reintern(src, unsafe inst.args[i]);
+                    na[i] = self.reintern(src, inst.args[i]);
                 }
                 self.intern_instance(inst.module, inst.decl, &na[0], inst.n)
             },
@@ -6001,7 +6185,7 @@ extend Ast {
                 let inst = *src.instance(ty.as_data.inst);
                 let mut na: [TypeId; 8] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
                 for i in 0..inst.n {
-                    unsafe na[i] = self.reintern(src, unsafe inst.args[i]);
+                    na[i] = self.reintern(src, inst.args[i]);
                 }
                 self.intern_assoc(inst.module, inst.decl, &na[0], inst.n)
             },
@@ -6011,7 +6195,7 @@ extend Ast {
                 let inst = *src.instance(ty.as_data.inst);
                 let mut na: [TypeId; 8] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
                 for i in 0..inst.n {
-                    unsafe na[i] = self.reintern(src, unsafe inst.args[i]);
+                    na[i] = self.reintern(src, inst.args[i]);
                 }
                 let r9 = if inst.decl == NODE_NONE {
                     self.intern_dyn_fn(na[0], ty.qualifier)
@@ -6028,7 +6212,7 @@ extend Ast {
                 if ty.fn_sig() || ty.fn_inst() {
                     it = *src.instance(ty.as_data.fnp.sig);
                     for i in 0..it.n {
-                        unsafe it.args[i] = self.reintern(src, unsafe it.args[i]);
+                        it.args[i] = self.reintern(src, it.args[i]);
                     }
                 }
                 let r9 = if ty.fn_sig() {
@@ -6299,6 +6483,48 @@ extend Ast {
         };
         return unsafe &*sv.ptr_at(n.as_data.ext.at as usize);
     }
+
+    @always_inline
+    pub(package) const fn ext_agg(self: &Self, id: NodeId) AggregateData {
+        let k = self.at_const(id).kind;
+        if k != NodeKind::NODE_STRUCT && k != NodeKind::NODE_ENUM {
+            panic("Ast::ext_agg: wrong node kind");
+        }
+        return unsafe self.ext(id).aggregate;
+    }
+
+    @always_inline
+    pub(package) const fn ext_extend(self: &Self, id: NodeId) ExtendData {
+        if self.at_const(id).kind != NodeKind::NODE_EXTEND {
+            panic("Ast::ext_extend: wrong node kind");
+        }
+        return unsafe self.ext(id).extend_def;
+    }
+
+    @always_inline
+    pub(package) const fn ext_for(self: &Self, id: NodeId) ForData {
+        let k = self.at_const(id).kind;
+        if k != NodeKind::NODE_FOR && k != NodeKind::NODE_INLINE_FOR && k != NodeKind::NODE_PARALLEL_FOR && k != NodeKind::NODE_FORALL && k != NodeKind::NODE_EXISTS && k != NodeKind::NODE_FIELD_FOR {
+            panic("Ast::ext_for: wrong node kind");
+        }
+        return unsafe self.ext(id).for_stmt;
+    }
+
+    @always_inline
+    pub(package) const fn ext_gparam(self: &Self, id: NodeId) GenericParamData {
+        if self.at_const(id).kind != NodeKind::NODE_GENERIC_PARAM {
+            panic("Ast::ext_gparam: wrong node kind");
+        }
+        return unsafe self.ext(id).generic_param;
+    }
+
+    @always_inline
+    pub(package) const fn ext_closure(self: &Self, id: NodeId) ClosureData {
+        if self.at_const(id).kind != NodeKind::NODE_CLOSURE {
+            panic("Ast::ext_closure: wrong node kind");
+        }
+        return unsafe self.ext(id).closure;
+    }
     /// The associated type bindings of type path `id` (`Add<i32, Output = T>`): NODE_TYPE_ALIAS nodes,
     /// empty for most paths; only a generic bound's interface may carry them.
     pub(package) fn type_bindings(self: &Self, id: NodeId) NodeList {
@@ -6336,13 +6562,13 @@ extend Ast {
         return sv.index_mut(x);
     }
     @always_inline
-    pub(package) const fn list(self: &Self, list: NodeList) *const NodeId {
+    pub(package) const fn list(self: &Self, list: NodeList) []NodeId {
         let sv = if (list.start & NODE_BODY) != 0 {
             &self.b.children
         } else {
             &self.children
         };
-        return sv.ptr_at((list.start & NODE_BODY_MASK) as usize);
+        return sv.slice_at((list.start & NODE_BODY_MASK) as usize, list.len as usize);
     }
     /// Whether the payload enum `decl` stores its tag in one byte: at most 256 variants and no explicit
     /// discriminant, so every tag is its variant's ordinal. Any other payload enum keeps the 4-byte C enum.
@@ -6351,7 +6577,7 @@ extend Ast {
         let ms = self.ext(decl).aggregate.members;
         let mut n: u32 = 0;
         for i in 0..ms.len {
-            let vid = unsafe self.list(ms)[i as usize];
+            let vid = self.list(ms)[i as usize];
             if self.at_const(vid).kind != NodeKind::NODE_VARIANT {
                 continue;
             }
@@ -6375,7 +6601,7 @@ extend Ast {
         *none = NODE_NONE;
         let mut cnt: u32 = 0;
         for i in 0..ms.len {
-            let vid = unsafe self.list(ms)[i as usize];
+            let vid = self.list(ms)[i as usize];
             let v = self.at_const(vid);
             if v.kind != NodeKind::NODE_VARIANT {
                 continue;
@@ -6559,7 +6785,7 @@ extend Ast {
             let n = self.at_const(e);
             if casts && n.kind == NodeKind::NODE_CAST {
                 e = n.as_data.cast.expression;
-            } else if n.kind == NodeKind::NODE_UNARY && (unsafe n.as_data.unary.op == tt::TokenType::Move || unsafe n.as_data.unary.op == tt::TokenType::Unsafe) {
+            } else if n.kind == NodeKind::NODE_UNARY && (n.as_unary().op == tt::TokenType::Move || n.as_unary().op == tt::TokenType::Unsafe) {
                 e = n.as_data.unary.operand;
             } else {
                 return e;
@@ -6614,7 +6840,7 @@ extend Ast {
         if parts.len == 0 {
             return d;
         }
-        return self.resolution_def(unsafe self.list(parts)[(parts.len - 1) as usize]);
+        return self.resolution_def(self.list(parts)[(parts.len - 1) as usize]);
     }
 
     /// The top-level extend or interface whose item list holds `fnode`; NODE_NONE when none.
@@ -6648,8 +6874,8 @@ extend Ast {
             if ck == NodeKind::NODE_EXTEND {
                 let eg = self.ext(cont).extend_def.generics;
                 for i in 0..eg.len {
-                    let gp = unsafe self.list(eg)[i as usize];
-                    if !unsafe self.ext(gp).generic_param.is_lifetime {
+                    let gp = self.list(eg)[i as usize];
+                    if !self.ext_gparam(gp).is_lifetime {
                         if n < 8 {
                             unsafe out[n as usize] = gp;
                         }
@@ -6663,8 +6889,8 @@ extend Ast {
                 n += 1;
                 let ig = self.ext(cont).interface_def.generics;
                 for i in 0..ig.len {
-                    let gp = unsafe self.list(ig)[i as usize];
-                    if !unsafe self.ext(gp).generic_param.is_lifetime {
+                    let gp = self.list(ig)[i as usize];
+                    if !self.ext_gparam(gp).is_lifetime {
                         if n < 8 {
                             unsafe out[n as usize] = gp;
                         }
@@ -6675,8 +6901,8 @@ extend Ast {
         }
         let fg = self.ext(fn_node).function.generics;
         for i in 0..fg.len {
-            let gp = unsafe self.list(fg)[i as usize];
-            if !unsafe self.ext(gp).generic_param.is_lifetime {
+            let gp = self.list(fg)[i as usize];
+            if !self.ext_gparam(gp).is_lifetime {
                 if n < 8 {
                     unsafe out[n as usize] = gp;
                 }
@@ -6690,7 +6916,7 @@ extend Ast {
     /// (NODE_NONE) when the platform filter drops the container.
     pub(package) fn set_members(self: &mut Self, container: NodeId, items: NodeList) {
         for i in 0..items.len {
-            let m = unsafe self.list(items)[i as usize];
+            let m = self.list(items)[i as usize];
             if container == NODE_NONE {
                 let _ = self.member_of.remove(&m);
             } else {
@@ -6704,6 +6930,14 @@ extend Ast {
         return switch self.attr_ix.get(&(owner as u64 << 8 | kind as u64)) {
             Some(i) => self.attrs.at((*i) as usize),
             None => null,
+        };
+    }
+
+    /// The first attribute of `kind` on `owner`, if present.
+    pub(package) const fn attr_ref(self: &Self, owner: NodeId, kind: AttrKind) Option<&Attr> {
+        return switch self.attr_ix.get(&(owner as u64 << 8 | kind as u64)) {
+            Some(i) => Some(self.attrs.at((*i) as usize)),
+            None => None,
         };
     }
 
@@ -6736,7 +6970,7 @@ extend Ast {
     pub(package) const fn enum_has_payload(self: &Self, decl: NodeId) bool {
         let ms = self.ext(decl).aggregate.members;
         for i in 0..ms.len {
-            if self.at_const(unsafe self.list(ms)[i as usize]).as_data.variant.payload.len != 0 {
+            if self.at_const(self.list(ms)[i as usize]).as_data.variant.payload.len != 0 {
                 return true;
             }
         }
@@ -6747,7 +6981,7 @@ extend Ast {
     /// the C enum, an `int`), with ENUM_INT_SIGNED when one is negative. 0 while an explicit
     /// discriminant is not checked yet.
     pub(package) const fn enum_int(self: &Self, decl: NodeId) u8 {
-        let agg = unsafe self.ext(decl).aggregate;
+        let agg = self.ext_agg(decl);
         if self.enum_explicit(decl) {
             return agg.discr_int;
         }
@@ -6758,7 +6992,7 @@ extend Ast {
     pub(package) const fn enum_explicit(self: &Self, decl: NodeId) bool {
         let ms = self.ext(decl).aggregate.members;
         for i in 0..ms.len {
-            if self.at_const(unsafe self.list(ms)[i as usize]).as_data.variant.value != NODE_NONE {
+            if self.at_const(self.list(ms)[i as usize]).as_data.variant.value != NODE_NONE {
                 return true;
             }
         }
@@ -6841,7 +7075,7 @@ extend Ast {
             return false;
         }
         let c = self.at_const(d.callee);
-        if c.kind != NodeKind::NODE_MEMBER || unsafe c.as_data.member.path {
+        if c.kind != NodeKind::NODE_MEMBER || c.as_member().path {
             return false;
         }
         let msp = self.at_const(c.as_data.member.member).as_data.name.text;
@@ -6917,7 +7151,7 @@ extend Ast {
         }
         let items = self.at_const(self.root).as_data.program.items;
         for i in 0..items.len {
-            let id = unsafe self.list(items)[i as usize];
+            let id = self.list(items)[i as usize];
             let k = self.at_const(id).kind;
             if k == NodeKind::NODE_FUNCTION {
                 if self.ext(id).function.body != NODE_NONE {
@@ -6930,7 +7164,7 @@ extend Ast {
                     self.ext(id).interface_def.items
                 };
                 for j in 0..members.len {
-                    let m = unsafe self.list(members)[j as usize];
+                    let m = self.list(members)[j as usize];
                     if self.at_const(m).kind == NodeKind::NODE_FUNCTION && self.ext(m).function.body != NODE_NONE {
                         out.bodies += 1;
                     }
@@ -7020,13 +7254,13 @@ fn ensure_u32_len(v: &mut Vector<u32>, nodes_len: usize, need: usize) {
 }
 
 fn remap_types_vec(sv: &mut SplitVec<TypeId>, map: &Vector<TypeId>) {
-    let mp = map.as_ptr();
+    let mp = map.as_slice();
     let bl = sv.base.len();
-    let bp = sv.base.as_mut_ptr();
+    let bp = sv.base.as_mut_slice();
     for i in 0..bl {
-        let t = unsafe bp[i];
+        let t = bp[i];
         if (t & TYPE_PROV) != 0 {
-            unsafe bp[i] = unsafe mp[(t & TYPE_PROV_MASK) as usize];
+            bp[i] = mp[(t & TYPE_PROV_MASK) as usize];
         }
     }
     if sv.split != SV_UNFROZEN {
@@ -7035,7 +7269,7 @@ fn remap_types_vec(sv: &mut SplitVec<TypeId>, map: &Vector<TypeId>) {
             let p = sv.ovf.index_mut(i);
             let t = *p;
             if (t & TYPE_PROV) != 0 {
-                *p = unsafe mp[(t & TYPE_PROV_MASK) as usize];
+                *p = mp[(t & TYPE_PROV_MASK) as usize];
             }
         }
     }

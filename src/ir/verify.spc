@@ -145,7 +145,10 @@ lemma def_chain_mark_sound(kind: u8, proj_len: u32, local_mark: u8)
 // The width in bits of a vector type's lanes, 0 when symbolic.
 const fn lane_bits(da: &Ast, y: &Ty) u64 {
     let e = *da.type_at(y.as_data.arr.elem);
-    return pick(e.kind == TypeKind::TYPE_BUILTIN, bt_lane_bits(unsafe e.as_data.builtin), 0u32);
+    if e.kind == TypeKind::TYPE_BUILTIN {
+        return bt_lane_bits(e.builtin());
+    }
+    return 0;
 }
 
 // The lane class of a vector type's lanes: 1 signed integer, 2 unsigned integer, 3 float, 0 symbolic.
@@ -154,7 +157,7 @@ const fn lane_class(da: &Ast, y: &Ty) u8 {
     if e.kind != TypeKind::TYPE_BUILTIN {
         return 0;
     }
-    let bt = unsafe e.as_data.builtin;
+    let bt = e.builtin();
     if bt == BuiltinType::BT_F32 || bt == BuiltinType::BT_F64 {
         return 3;
     }
@@ -204,16 +207,16 @@ fn vec_types(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue) str<'static> {
     let op = ir::simd_op(r.c);
     let mut tys: [TypeId; 4] = [TYPE_NONE; 4];
     for k in 0..r.b {
-        unsafe tys[k as usize] = b.operand(b.oper_arg((r.a + k) as usize)).ty;
+        tys[k as usize] = b.operand(b.oper_arg((r.a + k) as usize)).ty;
     }
     // The vector operand: the stored one, the last of the masked forms, the choice's first, else
     // operand 0 (the result for `iota` and the loads).
     let vt = if op.rule == ir::SR_ANY || op.rule == ir::SR_LOAD {
         r.target
     } else if op.rule == ir::SR_STORE || op.rule == ir::SR_MASKED || op.rule >= ir::SR_MLOAD {
-        unsafe tys[(op.arity - 1) as usize]
+        tys[(op.arity - 1) as usize]
     } else {
-        unsafe tys[pick(op.rule == ir::SR_CHOOSE, 1usize, 0usize)]
+        tys[pick(op.rule == ir::SR_CHOOSE, 1usize, 0usize)]
     };
     let v = *da.type_at(vt);
     if v.kind != TypeKind::TYPE_SIMD {
@@ -233,9 +236,17 @@ fn vec_types(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue) str<'static> {
     // Lane counts and widths, 0 when symbolic (a generic body): a size rule holds unless both are known.
     let rv = res.kind == TypeKind::TYPE_SIMD;
     let vn = da.lanes(&v);
-    let rn = pick(rv, da.lanes(&res), 0u64);
+    let rn: u64 = if rv {
+        da.lanes(&res)
+    } else {
+        0
+    };
     let vb = lane_bits(da, &v);
-    let rb = pick(rv, lane_bits(da, &res), 0u64);
+    let rb: u64 = if rv {
+        lane_bits(da, &res)
+    } else {
+        0
+    };
     let open = vn * vb == 0 || rn * rb == 0;
     let ok = switch op.rule {
         ir::SR_VEC => same && r.target == vt && (r.b < 3 || tys[2] == vt),
@@ -286,7 +297,7 @@ const fn mask_of(da: &Ast, t: TypeId, v: &Ty) bool {
 // is the vector operand (`vec_types`), `res` the result. A symbolic lane count or width passes.
 fn lane_rules(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue, tys: &[TypeId; 4], v: &Ty, res: &Ty) bool {
     let op = ir::simd_op(r.c);
-    let vt = unsafe tys[(op.arity - 1) as usize];
+    let vt = tys[(op.arity - 1) as usize];
     let vn = da.lanes(v);
     let t1 = *da.type_at(tys[1]);
     let usz = Ast::builtin(BuiltinType::BT_USIZE);
@@ -337,9 +348,9 @@ fn lane_rules(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue, tys: &[TypeId; 4], v: 
         ir::SR_DOT => {
             // A scalar of the lanes' kind, at least as wide.
             let k = lane_class(da, v);
-            let fl = scalar && (unsafe res.as_data.builtin == BuiltinType::BT_F32 || unsafe res.as_data.builtin == BuiltinType::BT_F64);
+            let fl = scalar && (res.builtin() == BuiltinType::BT_F32 || res.builtin() == BuiltinType::BT_F64);
             return tys[1] == vt && (!scalar && k == 0 || scalar && (k == 0 || k == 3 == fl && bt_lane_bits(
-                unsafe res.as_data.builtin,
+                res.builtin(),
             ) as u64 >= lane_bits(da, v)));
         },
         _ => {
@@ -366,7 +377,7 @@ fn lane_rules(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue, tys: &[TypeId; 4], v: 
                 da,
                 &t1,
             ) == 0 || lane_bits(da, &t1) >= 32 && lane_class(da, &t1) == 2) || !gat && (raw || tys[1] == usz);
-            let m = r.c == ir::SIMD_LOAD_OR || mask_of(da, unsafe tys[(op.arity - 2) as usize], v);
+            let m = r.c == ir::SIMD_LOAD_OR || mask_of(da, tys[(op.arity - 2) as usize], v);
             let out = if op.rule == ir::SR_MLOAD {
                 r.target == vt
             } else if r.c == ir::SIMD_COMPRESS_STORE {
@@ -759,7 +770,7 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
     // access's group-check temp.
     if pkg != null {
         let pk = unsafe &*pkg;
-        let da = unsafe &*pk.module_ast_const(b.module);
+        let da = pk.module_ast_const(b.module);
         let sv = safe_views(pk);
         let mut marks = Vector::<u8>::new();
         marks.resize_default(b.locals_len());
@@ -826,7 +837,7 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
                 let ok = if r.b == ir::CAST_SIMD_ARRAY {
                     v.kind == TypeKind::TYPE_SIMD && o.kind == TypeKind::TYPE_ARRAY && o.as_data.arr.elem == v.as_data.arr.elem
                 } else {
-                    v.kind == TypeKind::TYPE_MASK && o.kind == TypeKind::TYPE_BUILTIN && unsafe o.as_data.builtin == BuiltinType::BT_U64
+                    v.kind == TypeKind::TYPE_MASK && o.kind == TypeKind::TYPE_BUILTIN && o.builtin() == BuiltinType::BT_U64
                 };
                 if !ok {
                     fail = "cast-types";

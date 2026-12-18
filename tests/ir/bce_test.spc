@@ -893,11 +893,11 @@ fn typed_package(src: str) loader::Package {
 
 fn find_fn(p: &loader::Package, name: str) NodeId {
     let u = p.modules.len() - 1;
-    let a = unsafe &*p.module_ast_const(u as ModuleId);
+    let a = p.module_ast_const(u as ModuleId);
     let src = p.modules.at(u).source.as_str();
     let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
-        let nid = unsafe a.list(items)[i as usize];
+        let nid = a.list(items)[i as usize];
         if a.at_const(nid).kind != NodeKind::NODE_FUNCTION {
             continue;
         }
@@ -917,7 +917,7 @@ fn verifier_rejects_unchecked_projection() {
     let u = (p.modules.len() - 1) as ModuleId;
     let mut lw = irl::Lowerer::new(&p, u, node);
     assert(lw.lower_fn(node), "body lowers");
-    let tp = unsafe (&*p.module_ast_const(u)).type_bound();
+    let tp = p.module_ast_const(u).type_bound();
     assert_eq(irv::verify(&lw.body, tp, &p), "");
     // corrupt: route the projection operand through the raw `i` parameter, not the check result.
     let mut hit = false;
@@ -948,7 +948,7 @@ fn verifier_rejects_unvalidated_slice_end() {
     let u = (p.modules.len() - 1) as ModuleId;
     let mut lw = irl::Lowerer::new(&p, u, node);
     assert(lw.lower_fn(node), "body lowers");
-    let tp = unsafe (&*p.module_ast_const(u)).type_bound();
+    let tp = p.module_ast_const(u).type_bound();
     assert_eq(irv::verify(&lw.body, tp, &p), "");
     // corrupt: hand RV_SLICE the raw `b2` parameter instead of the validated exclusive end.
     let mut hit = false;

@@ -497,14 +497,14 @@ pub(package) struct RecompileStats {
 fn import_surface(a: &Ast, src: str, out: &mut String) {
     let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
-        let id = unsafe a.list(items)[i as usize];
+        let id = a.list(items)[i as usize];
         let n = a.at_const(id);
         if n.kind != NodeKind::NODE_IMPORT {
             continue;
         }
-        let im = unsafe n.as_data.import_decl;
+        let im = n.as_import();
         for k in 0..im.path.len {
-            let sp = a.at_const(unsafe a.list(im.path)[k as usize]).as_data.name.text;
+            let sp = a.at_const(a.list(im.path)[k as usize]).as_data.name.text;
             out.push_str(src.slice(sp.start as usize, sp.end as usize));
             out.push_byte(b':');
         }
@@ -988,7 +988,7 @@ fn overlay_slots(p: &loader::Package, ov_files: &Vector<str>) Vector<i64> {
 fn body_candidate(a: &Ast, ws: u32, we: u32) NodeId {
     let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
-        let it = unsafe a.list(items)[i as usize];
+        let it = a.list(items)[i as usize];
         let n = a.at_const(it);
         if n.kind == NodeKind::NODE_INTERFACE {
             let sp = n.span;
@@ -2058,7 +2058,7 @@ fn bc_module(
         let a = p.modules[m].ast.get_ref();
         let pl = a.at_const(a.root).as_data.program.items;
         for i in 0..pl.len {
-            items.push(unsafe a.list(pl)[i as usize]);
+            items.push(a.list(pl)[i as usize]);
         }
     }
     let mm = &mut p.modules[m];

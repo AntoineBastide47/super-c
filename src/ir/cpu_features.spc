@@ -322,15 +322,15 @@ const fn closure() [CpuFeatureSet; FEATURE_COUNT] {
     let t: []CpuFeature = CPU_FEATURES;
     let mut c: [CpuFeatureSet; FEATURE_COUNT] = [NONE; FEATURE_COUNT];
     for i in 0..FEATURE_COUNT {
-        unsafe c[i] = with(t[i].implies, i);
+        c[i] = with(t[i].implies, i);
     }
     for k in 0..FEATURE_COUNT {
         let kw = k / 64;
         let kb = (k % 64) as u64;
         for i in 0..FEATURE_COUNT {
-            if (unsafe c[i].w[kw] >> kb & 1) != 0 {
-                unsafe c[i].w[0] |= unsafe c[k].w[0];
-                unsafe c[i].w[1] |= unsafe c[k].w[1];
+            if (c[i].w[kw] >> kb & 1) != 0 {
+                c[i].w[0] |= c[k].w[0];
+                c[i].w[1] |= c[k].w[1];
             }
         }
     }
@@ -346,12 +346,12 @@ pub(package) const fn row(i: usize) CpuFeature {
 }
 
 pub(package) const fn has(s: CpuFeatureSet, i: usize) bool {
-    return (unsafe s.w[i / 64] >> (i % 64) as u64 & 1) != 0;
+    return (s.w[i / 64] >> (i % 64) as u64 & 1) != 0;
 }
 
 pub(package) const fn with(s: CpuFeatureSet, i: usize) CpuFeatureSet {
     let mut r = s;
-    unsafe r.w[i / 64] |= 1u64 << (i % 64) as u64;
+    r.w[i / 64] |= 1u64 << (i % 64) as u64;
     return r;
 }
 
@@ -378,7 +378,7 @@ pub(package) const fn close(s: CpuFeatureSet) CpuFeatureSet {
     let mut r = s;
     for i in 0..FEATURE_COUNT {
         if has(s, i) {
-            r = join(r, unsafe IMPLIED[i]);
+            r = join(r, IMPLIED[i]);
         }
     }
     return r;
@@ -545,7 +545,7 @@ pub(package) fn apply(spec: str, target: i32, arch: i32, strict: bool, s: &mut C
             return false;
         }
         if off {
-            unsafe s.w[k as usize / 64] &= ~(1u64 << (k % 64) as u64);
+            s.w[k as usize / 64] &= ~(1u64 << (k % 64) as u64);
         } else {
             *s = with(*s, k as usize);
         }
@@ -675,8 +675,8 @@ pub(package) fn push_target_attr(s: CpuFeatureSet, build: CpuFeatureSet, target:
         push_c_flags(sa, target, arch, &mut g);
         let mut rest = sa;
         for i in 0..FEATURE_COUNT {
-            if has(unsafe IMPLIED[i], sme as usize) {
-                unsafe rest.w[i / 64] &= ~(1u64 << (i % 64) as u64);
+            if has(IMPLIED[i], sme as usize) {
+                rest.w[i / 64] &= ~(1u64 << (i % 64) as u64);
             }
         }
         let mut g13 = String::new();

@@ -85,13 +85,11 @@ const fn sha_round(a: u32, bb: u32, c: u32, d: &mut u32, e: u32, f: u32, g: u32,
 // One 64-byte block at `at` of `b` into state `h` (16-word circular schedule + unrolled-8 rounds).
 const fn block(h: &mut [u32; 8], b: []u8, at: usize) {
     let k: []u32 = K;
-    let p = unsafe (b.ptr + at);
+    let p = b[at..at + 64];
     let mut w = [0u32; 16];
     for t in 0..16usize {
         let i = 4 * t;
-        unsafe {
-            w[t] = p[i] as u32 << 24 | p[i + 1] as u32 << 16 | p[i + 2] as u32 << 8 | p[i + 3] as u32;
-        }
+        w[t] = p[i] as u32 << 24 | p[i + 1] as u32 << 16 | p[i + 2] as u32 << 8 | p[i + 3] as u32;
     }
     let mut a = h[0];
     let mut bb = h[1];
@@ -104,35 +102,35 @@ const fn block(h: &mut [u32; 8], b: []u8, at: usize) {
     // Rounds 0..16: schedule words already loaded in `w[0..16]`.
     for g0 in 0..2usize {
         let t = g0 * 8;
-        sha_round(a, bb, c, &mut d, e, f, g, &mut hh, k[t].wrapping_add(unsafe w[t]));
-        sha_round(hh, a, bb, &mut c, d, e, f, &mut g, k[t + 1].wrapping_add(unsafe w[t + 1]));
-        sha_round(g, hh, a, &mut bb, c, d, e, &mut f, k[t + 2].wrapping_add(unsafe w[t + 2]));
-        sha_round(f, g, hh, &mut a, bb, c, d, &mut e, k[t + 3].wrapping_add(unsafe w[t + 3]));
-        sha_round(e, f, g, &mut hh, a, bb, c, &mut d, k[t + 4].wrapping_add(unsafe w[t + 4]));
-        sha_round(d, e, f, &mut g, hh, a, bb, &mut c, k[t + 5].wrapping_add(unsafe w[t + 5]));
-        sha_round(c, d, e, &mut f, g, hh, a, &mut bb, k[t + 6].wrapping_add(unsafe w[t + 6]));
-        sha_round(bb, c, d, &mut e, f, g, hh, &mut a, k[t + 7].wrapping_add(unsafe w[t + 7]));
+        sha_round(a, bb, c, &mut d, e, f, g, &mut hh, k[t].wrapping_add(w[t]));
+        sha_round(hh, a, bb, &mut c, d, e, f, &mut g, k[t + 1].wrapping_add(w[t + 1]));
+        sha_round(g, hh, a, &mut bb, c, d, e, &mut f, k[t + 2].wrapping_add(w[t + 2]));
+        sha_round(f, g, hh, &mut a, bb, c, d, &mut e, k[t + 3].wrapping_add(w[t + 3]));
+        sha_round(e, f, g, &mut hh, a, bb, c, &mut d, k[t + 4].wrapping_add(w[t + 4]));
+        sha_round(d, e, f, &mut g, hh, a, bb, &mut c, k[t + 5].wrapping_add(w[t + 5]));
+        sha_round(c, d, e, &mut f, g, hh, a, &mut bb, k[t + 6].wrapping_add(w[t + 6]));
+        sha_round(bb, c, d, &mut e, f, g, hh, &mut a, k[t + 7].wrapping_add(w[t + 7]));
     }
     // Rounds 16..64: update 16-word circular schedule in place, unrolled by 8.
     let mut t: usize = 16;
     while t < 64 {
         for r in 0..8usize {
             let j = t + r & 15;
-            let x = unsafe w[j + 1 & 15];
-            let y = unsafe w[j + 14 & 15];
+            let x = w[j + 1 & 15];
+            let y = w[j + 14 & 15];
             let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ x >> 3;
             let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ y >> 10;
-            unsafe w[j] = unsafe w[j].wrapping_add(s0).wrapping_add(unsafe w[j + 9 & 15]).wrapping_add(s1);
+            w[j] = w[j].wrapping_add(s0).wrapping_add(w[j + 9 & 15]).wrapping_add(s1);
         }
         let b0 = t & 15;
-        sha_round(a, bb, c, &mut d, e, f, g, &mut hh, k[t].wrapping_add(unsafe w[b0]));
-        sha_round(hh, a, bb, &mut c, d, e, f, &mut g, k[t + 1].wrapping_add(unsafe w[b0 + 1]));
-        sha_round(g, hh, a, &mut bb, c, d, e, &mut f, k[t + 2].wrapping_add(unsafe w[b0 + 2]));
-        sha_round(f, g, hh, &mut a, bb, c, d, &mut e, k[t + 3].wrapping_add(unsafe w[b0 + 3]));
-        sha_round(e, f, g, &mut hh, a, bb, c, &mut d, k[t + 4].wrapping_add(unsafe w[b0 + 4]));
-        sha_round(d, e, f, &mut g, hh, a, bb, &mut c, k[t + 5].wrapping_add(unsafe w[b0 + 5]));
-        sha_round(c, d, e, &mut f, g, hh, a, &mut bb, k[t + 6].wrapping_add(unsafe w[b0 + 6]));
-        sha_round(bb, c, d, &mut e, f, g, hh, &mut a, k[t + 7].wrapping_add(unsafe w[b0 + 7]));
+        sha_round(a, bb, c, &mut d, e, f, g, &mut hh, k[t].wrapping_add(w[b0]));
+        sha_round(hh, a, bb, &mut c, d, e, f, &mut g, k[t + 1].wrapping_add(w[b0 + 1]));
+        sha_round(g, hh, a, &mut bb, c, d, e, &mut f, k[t + 2].wrapping_add(w[b0 + 2]));
+        sha_round(f, g, hh, &mut a, bb, c, d, &mut e, k[t + 3].wrapping_add(w[b0 + 3]));
+        sha_round(e, f, g, &mut hh, a, bb, c, &mut d, k[t + 4].wrapping_add(w[b0 + 4]));
+        sha_round(d, e, f, &mut g, hh, a, bb, &mut c, k[t + 5].wrapping_add(w[b0 + 5]));
+        sha_round(c, d, e, &mut f, g, hh, a, &mut bb, k[t + 6].wrapping_add(w[b0 + 6]));
+        sha_round(bb, c, d, &mut e, f, g, hh, &mut a, k[t + 7].wrapping_add(w[b0 + 7]));
         t += 8;
     }
     h[0] = h[0].wrapping_add(a);
@@ -158,23 +156,23 @@ pub(package) const fn digest(data: []u8, out: &mut [u8; 32]) {
     let mut tail = [0u8; 128];
     let rest = n - 64 * full;
     for i in 0..rest {
-        unsafe tail[i] = data[64 * full + i];
+        tail[i] = data[64 * full + i];
     }
-    unsafe tail[rest] = 0x80;
+    tail[rest] = 0x80;
     let total = ast::pick(rest < 56, 64usize, 128usize);
     let bits = n as u64 * 8;
     for i in 0..8usize {
-        unsafe tail[total - 1 - i] = (bits >> (8 * i) as u64 & 0xFF) as u8;
+        tail[total - 1 - i] = (bits >> (8 * i) as u64 & 0xFF) as u8;
     }
-    let ts: []u8 = unsafe tail[0..total];
+    let ts: []u8 = tail[0..total];
     for q in 0..total / 64 {
         block(&mut h, ts, 64 * q);
     }
     let hs: []u32 = h;
     for i in 0..8usize {
-        unsafe out[4 * i] = (hs[i] >> 24) as u8;
-        unsafe out[4 * i + 1] = (hs[i] >> 16 & 0xFF) as u8;
-        unsafe out[4 * i + 2] = (hs[i] >> 8 & 0xFF) as u8;
-        unsafe out[4 * i + 3] = (hs[i] & 0xFF) as u8;
+        out[4 * i] = (hs[i] >> 24) as u8;
+        out[4 * i + 1] = (hs[i] >> 16 & 0xFF) as u8;
+        out[4 * i + 2] = (hs[i] >> 8 & 0xFF) as u8;
+        out[4 * i + 3] = (hs[i] & 0xFF) as u8;
     }
 }

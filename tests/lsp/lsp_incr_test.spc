@@ -385,7 +385,7 @@ fn probe_res(p: &loader::Package, mid: usize, needle: str) u64 {
         if d.node == NODE_NONE {
             continue;
         }
-        let ta = unsafe &*p.module_ast_const(d.module);
+        let ta = p.module_ast_const(d.module);
         return d.module as u64 << 32 | ta.at_const(d.node).span.start as u64;
     }
     return 0;
@@ -1211,7 +1211,7 @@ fn state_lines(p: &loader::Package, m: usize, bodies: bool) Vector<String> {
         let mut line = format("{} {}..{}", n.kind as u32, n.span.start, n.span.end);
         let d = a.resolution_def(id);
         if d.node != NODE_NONE {
-            let ta = unsafe &*p.module_ast_const(d.module);
+            let ta = p.module_ast_const(d.module);
             line.format_into(" -> {}@{}", p.modules.at(d.module as usize).path.as_str(), ta.at_const(d.node).span.start);
         }
         let t = a.type_of(id);
@@ -1316,7 +1316,7 @@ fn summary_lines(p: &loader::Package, m: usize) Vector<String> {
             let pt = *s.points.at((fs.first + x) as usize);
             line.format_into(" | {} {}..{}", pt.kind, pt.span.start, pt.span.end);
             if pt.kind == recur::PK_CALL {
-                let ta = unsafe &*p.module_ast_const(pt.callee.module);
+                let ta = p.module_ast_const(pt.callee.module);
                 line.format_into(
                     " -> {}@{}",
                     p.modules.at(pt.callee.module as usize).path.as_str(),

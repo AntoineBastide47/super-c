@@ -131,7 +131,7 @@ pub(package) fn write(p: &loader::Package, path: str) bool {
             continue;
         }
         let m = mi as ModuleId;
-        let ast = unsafe &*p.module_ast_const(m);
+        let ast = p.module_ast_const(m);
         let n_nodes = ast.nodes.len();
         for di in 0..n_nodes {
             let dn = di as NodeId;
@@ -139,7 +139,7 @@ pub(package) fn write(p: &loader::Package, path: str) bool {
             if nd.kind != NodeKind::NODE_STRUCT {
                 continue;
             }
-            let agg = unsafe ast.ext(dn).aggregate;
+            let agg = ast.ext_agg(dn);
             if agg.is_extern || agg.is_generative || agg.generics.len != 0 || agg.name == NODE_NONE {
                 continue;
             }
@@ -168,7 +168,7 @@ pub(package) fn write(p: &loader::Package, path: str) bool {
             let mut c128: u32 = 0;
             for k in 0..ms.len() {
                 let ma = ms[k];
-                let fnode = unsafe ast.list(agg.members)[ma.pos as usize];
+                let fnode = ast.list(agg.members)[ma.pos as usize];
                 let fdata = ast.at_const(fnode).as_data.field;
                 let fname = if fdata.name != NODE_NONE {
                     let fsp = ast.at_const(fdata.name).as_data.name.text;

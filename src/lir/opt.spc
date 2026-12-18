@@ -413,16 +413,14 @@ const fn op_flags_table() [u32; 256] {
         if op == O_FDIV || op == O_FSQRT {
             f |= OF_FDIV_SQRT;
         }
-        unsafe {
-            t[k as usize] = f;
-        }
+        t[k as usize] = f;
     }
     return t;
 }
 
 @always_inline
 const fn op_flags(op: u8) u32 {
-    return unsafe OP_FLAGS[op as usize];
+    return OP_FLAGS[op as usize];
 }
 
 /// The optimizer's scratch, reused from body to body.
@@ -7239,24 +7237,24 @@ extend Opt {
         self.counted = true;
         let ni = self.ops_at.len() - 1;
         fill(&mut self.icount, ni, 0);
-        let ops_p = self.ops.as_ptr();
-        let ic_p = self.icount.as_mut_ptr();
+        let ops_p = self.ops.as_slice();
+        let ic_p = self.icount.as_mut_slice();
         for u in 0..self.ops.len() {
             // VNONE has the VPARAM bit too.
-            let v = unsafe ops_p[u];
+            let v = ops_p[u];
             if (v & VPARAM) != 0 {
                 continue;
             }
             let x = (v & ~VFLAG) as usize;
-            let c = unsafe ic_p[x];
-            unsafe ic_p[x] = c + (c < 2) as u8;
+            let c = ic_p[x];
+            ic_p[x] = c + (c < 2) as u8;
         }
         if (self.body_ops & OF_OR) == 0 {
             self.in_or.truncate(0);
             return;
         }
         fill(&mut self.in_or, ni, false);
-        let or_p = self.in_or.as_mut_ptr();
+        let or_p = self.in_or.as_mut_slice();
         let nb = b.blocks.len().min(self.blk_ops.len());
         for k in 0..nb {
             if (self.blk_ops[k] & OF_OR) == 0 {
@@ -7269,9 +7267,9 @@ extend Opt {
                     continue;
                 }
                 for u in self.ops_at[i as usize]..self.ops_at[i as usize + 1] {
-                    let v = unsafe ops_p[u as usize];
+                    let v = ops_p[u as usize];
                     if (v & VPARAM) == 0 {
-                        unsafe or_p[(v & ~VFLAG) as usize] = true;
+                        or_p[(v & ~VFLAG) as usize] = true;
                     }
                 }
             }
@@ -10100,7 +10098,7 @@ extend Opt {
             if k != 0 && self.pred_at[k + 1] - self.pred_at[k] == 1 && self.preds[self.pred_at[k] as usize] == self.idom[k] {
                 let d = (dep - 1) * TBAA_TAGS;
                 for g in 0..TBAA_TAGS {
-                    unsafe self.tstate[g] = self.end_state[d + g];
+                    self.tstate[g] = self.end_state[d + g];
                 }
                 self.pstate = self.end_pstate[dep - 1];
                 // Its parameters are its one edge's arguments.
@@ -10138,7 +10136,7 @@ extend Opt {
                 let d = (dep - 1) * TBAA_TAGS;
                 for g in 0..TBAA_TAGS {
                     let kept = w != WRITES_ALL && (w & 1) == 0 && (g == 0 && (w & ~(1u32 << TBAA_COUNT as u32)) == 0 || g != 0 && (w >> g as u32 & 1) == 0);
-                    unsafe self.tstate[g] = if kept {
+                    self.tstate[g] = if kept {
                         self.end_state[d + g]
                     } else {
                         states
@@ -10239,7 +10237,7 @@ extend Opt {
                     self.prior = if private {
                         pbefore
                     } else if g < TBAA_TAGS {
-                        unsafe self.tstate[g]
+                        self.tstate[g]
                     } else {
                         self.tstate[0]
                     };
@@ -10266,7 +10264,7 @@ extend Opt {
                             }
                         } else {
                             self.tbefore = self.tstate;
-                            unsafe self.tstate[g] = states;
+                            self.tstate[g] = states;
                             if g != TBAA_COUNT as usize {
                                 self.tstate[0] = states;
                             }
@@ -10275,7 +10273,7 @@ extend Opt {
                     self.state = if private {
                         self.pstate
                     } else if g < TBAA_TAGS {
-                        unsafe self.tstate[g]
+                        self.tstate[g]
                     } else {
                         self.tstate[0]
                     };
@@ -10468,7 +10466,7 @@ extend Opt {
                 self.end_pstate.push(0);
             }
             for g in 0..TBAA_TAGS {
-                self.end_state[dep * TBAA_TAGS + g] = unsafe self.tstate[g];
+                self.end_state[dep * TBAA_TAGS + g] = self.tstate[g];
             }
             let rlen = self.recent.len().min(RECENT_MAX);
             let base_r = dep * RECENT_MAX;
@@ -12026,7 +12024,7 @@ extend Opt {
                 } else if priv_ld {
                     self.pstate
                 } else if tag0 as usize < TBAA_TAGS {
-                    unsafe self.tstate[tag0 as usize]
+                    self.tstate[tag0 as usize]
                 } else {
                     self.tstate[0]
                 };
@@ -12109,7 +12107,7 @@ extend Opt {
                 } else if priv_ld {
                     self.pstate
                 } else if rtag as usize < TBAA_TAGS {
-                    unsafe self.tstate[rtag as usize]
+                    self.tstate[rtag as usize]
                 } else {
                     self.tstate[0]
                 };
@@ -16328,7 +16326,7 @@ extend Opt {
         if np != 0 {
             let mut all = true;
             for q in 0..np as usize {
-                all = all && (switch self.rel.get(&rel_key(unsafe parts[q], y)) {
+                all = all && (switch self.rel.get(&rel_key(parts[q], y)) {
                     Some(r) => *r != 0,
                     None => false,
                 });
@@ -21946,7 +21944,7 @@ extend Opt {
             } else if priv_ld {
                 self.pstate
             } else if tag as usize < TBAA_TAGS {
-                unsafe self.tstate[tag as usize]
+                self.tstate[tag as usize]
             } else {
                 self.tstate[0]
             };
@@ -22209,7 +22207,7 @@ extend Opt {
                                     b.insts[i as usize] = t;
                                     if stag != 0 {
                                         for h in 0..TBAA_COUNT_DELTA as usize {
-                                            unsafe self.tstate[h] = self.state;
+                                            self.tstate[h] = self.state;
                                         }
                                     }
                                 }
@@ -22853,8 +22851,8 @@ extend Opt {
                 let mut ab = [chunks[2 * p], chunks[2 * p + 1]];
                 let ht = vec_type(lt, lanes(t.ty) * type_bytes(b.type_of(ab[0]), pk.ptr_bytes) / nb);
                 for h in 0..2usize {
-                    if b.type_of(unsafe ab[h]) != ht {
-                        unsafe ab[h] = self.before(
+                    if b.type_of(ab[h]) != ht {
+                        ab[h] = self.before(
                             b,
                             k,
                             i,
@@ -22965,8 +22963,8 @@ extend Opt {
             for p in 0..level.len() / 2 {
                 let mut ab = [level[2 * p], level[2 * p + 1]];
                 for h in 0..2usize {
-                    if b.type_of(unsafe ab[h]) != wt {
-                        unsafe ab[h] = self.before(
+                    if b.type_of(ab[h]) != wt {
+                        ab[h] = self.before(
                             b,
                             k,
                             i,
@@ -23772,7 +23770,7 @@ extend Opt {
                 break;
             }
             sp -= 1;
-            let v = self.val(unsafe stack[sp]);
+            let v = self.val(stack[sp]);
             if (v & (VPARAM | VFLAG)) != 0 {
                 return false;
             }
@@ -23781,8 +23779,8 @@ extend Opt {
                 if sp + 2 > 16 {
                     return false;
                 }
-                unsafe stack[sp] = x.a;
-                unsafe stack[sp + 1] = x.b;
+                stack[sp] = x.a;
+                stack[sp + 1] = x.b;
                 sp += 2;
                 continue;
             }
@@ -27429,7 +27427,6 @@ extend Opt {
         fill(&mut self.soff, ni, 0i64);
         fill(&mut self.sesc, ns, false);
         fill(&mut self.slot_mask, (ni + 63) / 64, 0);
-        let sm_mut = self.slot_mask.as_mut_ptr();
         let ni32 = ni as u32;
         for q in 0..self.order.len() {
             let k = self.order[q];
@@ -27438,7 +27435,7 @@ extend Opt {
                 let t = b.insts[i as usize];
                 if t.op == O_SLOTADDR {
                     self.sbase[i as usize] = t.a;
-                    unsafe sm_mut[(i >> 6) as usize] |= 1u64 << (i & 63) as u64;
+                    self.slot_mask[(i >> 6) as usize] |= 1u64 << (i & 63) as u64;
                     continue;
                 }
                 // A constant index too: a slot's address keeps its index (`simplify`).
@@ -27452,7 +27449,7 @@ extend Opt {
                         if t.b == VNONE {
                             self.sbase[i as usize] = sb;
                             self.soff[i as usize] = self.base_off(t.a) + (t.c as i32) as i64;
-                            unsafe sm_mut[(i >> 6) as usize] |= 1u64 << (i & 63) as u64;
+                            self.slot_mask[(i >> 6) as usize] |= 1u64 << (i & 63) as u64;
                             continue;
                         }
                         let ix = int_bits(b, t.b);
@@ -27463,7 +27460,7 @@ extend Opt {
                             if at >= -0x80000000 && at <= 0x7FFFFFFF {
                                 self.sbase[i as usize] = sb;
                                 self.soff[i as usize] = self.base_off(t.a) + (t.c as i32) as i64 + at as i64;
-                                unsafe sm_mut[(i >> 6) as usize] |= 1u64 << (i & 63) as u64;
+                                self.slot_mask[(i >> 6) as usize] |= 1u64 << (i & 63) as u64;
                                 continue;
                             }
                         }
@@ -27477,7 +27474,7 @@ extend Opt {
                 for u in u0..u1 {
                     let v = self.ops[u as usize];
                     let s = if !has_agg {
-                        if (v & (VPARAM | VFLAG)) == 0 && v < ni32 && (unsafe sm_mut[(v >> 6) as usize] >> (v & 63) as u64 & 1) != 0 {
+                        if (v & (VPARAM | VFLAG)) == 0 && v < ni32 && (self.slot_mask[(v >> 6) as usize] >> (v & 63) as u64 & 1) != 0 {
                             self.sbase[v as usize]
                         } else {
                             NONE
@@ -27948,7 +27945,7 @@ extend Opt {
         }
         fill(&mut self.pder, ni, NONE);
         fill(&mut self.slot_mask, (ni + 63) / 64, 0);
-        let sm_mut = self.slot_mask.as_mut_ptr();
+        let sm_mut = self.slot_mask.as_mut_slice();
         // In reverse postorder a definition comes before its uses: block arguments, which escape, aside.
         let mut any_slot = false;
         for q in 0..self.order.len() {
@@ -27961,13 +27958,13 @@ extend Opt {
                 let t = b.insts[i as usize];
                 if t.op == O_SLOTADDR {
                     self.pder[i as usize] = t.a;
-                    unsafe sm_mut[(i >> 6) as usize] |= 1u64 << (i & 63) as u64;
+                    sm_mut[(i >> 6) as usize] |= 1u64 << (i & 63) as u64;
                     any_slot = true;
                 } else if t.op == O_PTRADD && (t.a & (VPARAM | VFLAG)) == 0 && t.a < ni as u32 {
                     let pd = self.pder[t.a as usize];
                     if pd != NONE {
                         self.pder[i as usize] = pd;
-                        unsafe sm_mut[(i >> 6) as usize] |= 1u64 << (i & 63) as u64;
+                        sm_mut[(i >> 6) as usize] |= 1u64 << (i & 63) as u64;
                     }
                 }
             }
@@ -27978,8 +27975,8 @@ extend Opt {
         }
         // Single pass over all instructions and operands: computes both `pesc`/`pleak` and the compact
         // per-instruction escape events (`sl_ev_*`) that `slot_escapes` propagates without re-scanning `0..ni`.
-        let sm_p = self.slot_mask.as_ptr();
-        let ops_p = self.ops.as_ptr();
+        let sm_p = self.slot_mask.as_slice();
+        let ops_p = self.ops.as_slice();
         let ni32 = ni as u32;
         let nb = b.blocks.len();
         for k in 0..nb {
@@ -28000,9 +27997,9 @@ extend Opt {
                 let mut call_np: u32 = 0;
                 let mut se_mask: u64 = 0;
                 for u in u0..u1 {
-                    let v = unsafe ops_p[u as usize];
+                    let v = ops_p[u as usize];
                     if likely(
-                        (v & (VPARAM | VFLAG)) != 0 || v >= ni32 || (unsafe sm_p[(v >> 6) as usize] >> (v & 63) as u64 & 1) == 0,
+                        (v & (VPARAM | VFLAG)) != 0 || v >= ni32 || (sm_p[(v >> 6) as usize] >> (v & 63) as u64 & 1) == 0,
                     ) {
                         continue;
                     }
@@ -28297,11 +28294,7 @@ extend Opt {
         for r in 0..n {
             let p = self.places[self.recent[r] as usize];
             let g1 = p.tag as usize;
-            let to = ast::pick(
-                unsafe self.tbefore[g1] == p.state && unsafe self.tstate[g1] != p.state,
-                unsafe self.tstate[g1],
-                NONE,
-            );
+            let to = ast::pick(self.tbefore[g1] == p.state && self.tstate[g1] != p.state, self.tstate[g1], NONE);
             if to == NONE {
                 continue;
             }
@@ -28492,11 +28485,7 @@ extend Opt {
             let to = if g1 == 0 {
                 ast::pick(self.end_state[d] == p.state && self.tstate[0] != p.state, self.tstate[0], NONE)
             } else {
-                ast::pick(
-                    self.end_state[d + g1] == p.state && unsafe self.tstate[g1] != p.state,
-                    unsafe self.tstate[g1],
-                    NONE,
-                )
+                ast::pick(self.end_state[d + g1] == p.state && self.tstate[g1] != p.state, self.tstate[g1], NONE)
             };
             if to == NONE {
                 continue;
@@ -28595,11 +28584,7 @@ extend Opt {
             let to = if !tagged {
                 ast::pick(self.end_state[d] == p.state && self.tstate[0] != p.state, self.tstate[0], NONE)
             } else {
-                ast::pick(
-                    self.end_state[d + g1] == p.state && unsafe self.tstate[g1] != p.state,
-                    unsafe self.tstate[g1],
-                    NONE,
-                )
+                ast::pick(self.end_state[d + g1] == p.state && self.tstate[g1] != p.state, self.tstate[g1], NONE)
             };
             if to == NONE {
                 continue;
@@ -28727,7 +28712,7 @@ extend Opt {
                 continue;
             }
             let k_st = if g != 0 {
-                unsafe self.tstate[g]
+                self.tstate[g]
             } else {
                 self.tstate[0]
             };
@@ -30227,17 +30212,15 @@ extend Opt {
         if unlikely(self.work.len() < wcap) {
             self.work.resize_default(wcap);
         }
-        let wp = self.work.as_mut_ptr();
-        let lp = self.live.as_mut_ptr();
         let mut wlen: usize = 0;
         let has_slots = b.slots.len() != 0;
         let has_nofx = nofx.len() != 0;
         let e0 = b.blocks[0];
         for q in e0.param_start..e0.param_start + e0.param_len as u32 {
             let x = ni as u32 + q;
-            let was = unsafe lp[x as usize];
-            unsafe lp[x as usize] = true;
-            unsafe wp[wlen] = x;
+            let was = self.live[x as usize];
+            self.live[x as usize] = true;
+            self.work[wlen] = x;
             wlen += (!was) as usize;
         }
         for k in 0..nb {
@@ -30249,9 +30232,9 @@ extend Opt {
                 let t = b.insts[i as usize];
                 if unlikely((op_flags(t.op) & OF_PURE) == 0) {
                     if self.repl[i as usize] == VNONE && !droppable(t) && !(has_slots && self.dead_store(b, t)) && !(has_nofx && t.op == O_CALL && i as usize < nofx.len() && nofx[i as usize]) {
-                        let was = unsafe lp[i as usize];
-                        unsafe lp[i as usize] = true;
-                        unsafe wp[wlen] = i;
+                        let was = self.live[i as usize];
+                        self.live[i as usize] = true;
+                        self.work[wlen] = i;
                         wlen += (!was) as usize;
                     }
                 }
@@ -30270,43 +30253,45 @@ extend Opt {
                 b,
                 t,
             )) {
-                let was = unsafe lp[v as usize];
-                unsafe lp[v as usize] = true;
-                unsafe wp[wlen] = v;
+                let was = self.live[v as usize];
+                self.live[v as usize] = true;
+                self.work[wlen] = v;
                 wlen += (!was) as usize;
             }
         }
         // Each instruction and parameter enters the walk once (branchless mark into pre-sized `work`).
+        let wp = self.work.as_mut_slice();
+        let lp = self.live.as_mut_slice();
         let ni32 = ni as u32;
         while wlen != 0 {
             wlen -= 1;
-            let x = unsafe wp[wlen];
+            let x = wp[wlen];
             if likely(x < ni32) {
                 let t = b.insts[x as usize];
                 let m = lv::op_use_mask(t.op);
                 if (m & lv::U_A) != 0 && t.a != VNONE {
                     let v = t.a;
                     let idx = ast::pick((v & VPARAM) != 0, ni32 + (v & ~VPARAM), v & ~VFLAG);
-                    let was = unsafe lp[idx as usize];
-                    unsafe lp[idx as usize] = true;
-                    unsafe wp[wlen] = idx;
+                    let was = lp[idx as usize];
+                    lp[idx as usize] = true;
+                    wp[wlen] = idx;
                     wlen += (!was) as usize;
                 }
                 if (m & lv::U_B) != 0 && t.b != VNONE {
                     let v = t.b;
                     let idx = ast::pick((v & VPARAM) != 0, ni32 + (v & ~VPARAM), v & ~VFLAG);
-                    let was = unsafe lp[idx as usize];
-                    unsafe lp[idx as usize] = true;
-                    unsafe wp[wlen] = idx;
+                    let was = lp[idx as usize];
+                    lp[idx as usize] = true;
+                    wp[wlen] = idx;
                     wlen += (!was) as usize;
                 }
                 if unlikely((m & (lv::U_C | lv::U_POOL)) != 0) {
                     if (m & lv::U_C) != 0 && t.c != VNONE {
                         let v = t.c;
                         let idx = ast::pick((v & VPARAM) != 0, ni32 + (v & ~VPARAM), v & ~VFLAG);
-                        let was = unsafe lp[idx as usize];
-                        unsafe lp[idx as usize] = true;
-                        unsafe wp[wlen] = idx;
+                        let was = lp[idx as usize];
+                        lp[idx as usize] = true;
+                        wp[wlen] = idx;
                         wlen += (!was) as usize;
                     }
                     if (m & lv::U_POOL) != 0 {
@@ -30318,9 +30303,9 @@ extend Opt {
                         for q in s..s + n {
                             let v = b.pool[q];
                             let idx = ast::pick((v & VPARAM) != 0, ni32 + (v & ~VPARAM), v & ~VFLAG);
-                            let was = unsafe lp[idx as usize];
-                            unsafe lp[idx as usize] = true;
-                            unsafe wp[wlen] = idx;
+                            let was = lp[idx as usize];
+                            lp[idx as usize] = true;
+                            wp[wlen] = idx;
                             wlen += (!was) as usize;
                         }
                     }
@@ -30333,9 +30318,9 @@ extend Opt {
             for j in self.in_at[k]..self.in_at[k + 1] {
                 let v = b.edge_arg(self.ins[j as usize], q);
                 let idx = ast::pick((v & VPARAM) != 0, ni32 + (v & ~VPARAM), v & ~VFLAG);
-                let was = unsafe lp[idx as usize];
-                unsafe lp[idx as usize] = true;
-                unsafe wp[wlen] = idx;
+                let was = lp[idx as usize];
+                lp[idx as usize] = true;
+                wp[wlen] = idx;
                 wlen += (!was) as usize;
             }
         }
@@ -30510,9 +30495,9 @@ extend Opt {
         // with `VPARAM` set for branchless `renum`), then its chain's instructions.
         fill(&mut self.newidx, ni + npar, NONE);
         self.params.truncate(0);
-        let lp = self.live.as_ptr();
-        let mp = self.moved.as_ptr();
-        let ni_p = self.newidx.as_mut_ptr();
+        let lp = self.live.as_slice();
+        let mp = self.moved.as_slice();
+        let ni_p = self.newidx.as_mut_slice();
         let mut n: u32 = 0;
         for k in 0..nb {
             if self.bmap[k] == NONE || self.done[k] {
@@ -30520,17 +30505,17 @@ extend Opt {
             }
             let bk = b.blocks[k];
             for q in bk.param_start..bk.param_start + bk.param_len as u32 {
-                if unsafe lp[ni + q as usize] {
-                    unsafe ni_p[ni + q as usize] = VPARAM | self.params.len() as u32;
+                if lp[ni + q as usize] {
+                    ni_p[ni + q as usize] = VPARAM | self.params.len() as u32;
                     self.params.push(b.params[q as usize]);
                 }
             }
             if k == 0 {
                 for q in 0..self.extra.len() {
                     let ex = self.extra[q] as usize;
-                    let keep = unsafe lp[ex];
-                    let old = unsafe ni_p[ex];
-                    unsafe ni_p[ex] = ast::pick(keep, n, old);
+                    let keep = lp[ex];
+                    let old = ni_p[ex];
+                    ni_p[ex] = ast::pick(keep, n, old);
                     n += keep as u32;
                 }
             }
@@ -30540,34 +30525,34 @@ extend Opt {
                 let ck = b.blocks[cur as usize];
                 if !has_pre {
                     for i in ck.start..ck.start + ck.len - 1 {
-                        let keep = unsafe lp[i as usize] && !unsafe mp[i as usize];
-                        let old = unsafe ni_p[i as usize];
-                        unsafe ni_p[i as usize] = ast::pick(keep, n, old);
+                        let keep = lp[i as usize] && !mp[i as usize];
+                        let old = ni_p[i as usize];
+                        ni_p[i as usize] = ast::pick(keep, n, old);
                         n += keep as u32;
                     }
                 } else {
                     for i in ck.start..ck.start + ck.len - 1 {
                         for q in self.pre_at[i as usize]..self.pre_at[i as usize + 1] {
                             let x = self.pre_list[q as usize] as usize;
-                            let keep = unsafe lp[x];
-                            let old = unsafe ni_p[x];
-                            unsafe ni_p[x] = ast::pick(keep, n, old);
+                            let keep = lp[x];
+                            let old = ni_p[x];
+                            ni_p[x] = ast::pick(keep, n, old);
                             n += keep as u32;
                         }
-                        let keep = unsafe lp[i as usize] && !unsafe mp[i as usize];
-                        let old = unsafe ni_p[i as usize];
-                        unsafe ni_p[i as usize] = ast::pick(keep, n, old);
+                        let keep = lp[i as usize] && !mp[i as usize];
+                        let old = ni_p[i as usize];
+                        ni_p[i as usize] = ast::pick(keep, n, old);
                         n += keep as u32;
                     }
                 }
                 if has_hoisted {
                     for q in self.work[cur as usize]..self.work[cur as usize + 1] {
-                        unsafe ni_p[self.into[q as usize] as usize] = n;
+                        ni_p[self.into[q as usize] as usize] = n;
                         n += 1;
                     }
                 }
                 if self.nxt[cur as usize] == NONE {
-                    unsafe ni_p[(ck.start + ck.len - 1) as usize] = n;
+                    ni_p[(ck.start + ck.len - 1) as usize] = n;
                     n += 1;
                 }
                 cur = self.nxt[cur as usize];
@@ -30734,17 +30719,17 @@ extend Opt {
         let nw = (ni + 63) / 64;
         fill(&mut self.slot_mask, nw + 1, 0);
         let mut any_slot = false;
-        let sm_mut = self.slot_mask.as_mut_ptr();
+        let sm_mut = self.slot_mask.as_mut_slice();
         for i in 0..ni {
             let t = b.insts[i];
             if unlikely(t.op == O_SLOTADDR || t.op == O_PTRADD) {
                 if t.op == O_SLOTADDR {
-                    unsafe sm_mut[i >> 6] |= 1u64 << (i & 63) as u64;
+                    sm_mut[i >> 6] |= 1u64 << (i & 63) as u64;
                     any_slot = true;
                 } else {
                     let r = t.a;
-                    if (r & (VPARAM | VFLAG)) == 0 && (r as usize >= i || (unsafe sm_mut[(r >> 6) as usize] >> (r & 63) as u64 & 1) != 0) {
-                        unsafe sm_mut[i >> 6] |= 1u64 << (i & 63) as u64;
+                    if (r & (VPARAM | VFLAG)) == 0 && (r as usize >= i || (sm_mut[(r >> 6) as usize] >> (r & 63) as u64 & 1) != 0) {
+                        sm_mut[i >> 6] |= 1u64 << (i & 63) as u64;
                     }
                 }
             }
@@ -30861,13 +30846,13 @@ extend Opt {
         }
         let m = lv::op_use_mask(t.op);
         let zbit = self.slot_mask.len() - 1 << 6;
-        let sm = self.slot_mask.as_ptr();
+        let sm = self.slot_mask.as_slice();
         let sa = ast::pick((m & lv::U_A) != 0 && (t.a & (VPARAM | VFLAG)) == 0, t.a as usize, zbit);
         let sb = ast::pick((m & lv::U_B) != 0 && (t.b & (VPARAM | VFLAG)) == 0, t.b as usize, zbit);
         let sc = ast::pick((m & lv::U_C) != 0 && (t.c & (VPARAM | VFLAG)) == 0, t.c as usize, zbit);
-        let ba = unsafe sm[sa >> 6] >> (sa & 63) as u64 & 1;
-        let bb = unsafe sm[sb >> 6] >> (sb & 63) as u64 & 1;
-        let bc = unsafe sm[sc >> 6] >> (sc & 63) as u64 & 1;
+        let ba = sm[sa >> 6] >> (sa & 63) as u64 & 1;
+        let bb = sm[sb >> 6] >> (sb & 63) as u64 & 1;
+        let bc = sm[sc >> 6] >> (sc & 63) as u64 & 1;
         if unlikely((ba | bb | bc) != 0) {
             if ba != 0 {
                 self.slot_read_val(pk, b, k, at, i, t, t.a);
@@ -36272,7 +36257,7 @@ const fn max_parts(b: &Body, x: Value, out: &mut [Value; 2]) u32 {
         if int_bits(b, v) == Some(0u64) {
             continue; // 0 is at most any part
         }
-        unsafe out[k as usize] = arm_top(b, t.a, v, side == 0);
+        out[k as usize] = arm_top(b, t.a, v, side == 0);
         k += 1;
     }
     return k;
@@ -37546,16 +37531,14 @@ pub(package) const fn param_twins(b: &mut Body, ptr: u32) bool {
         }
         let mut first = NONE;
         for q in 0..n {
-            let o = b.insts[(unsafe seen[q]) as usize];
+            let o = b.insts[seen[q] as usize];
             if o.a == t.a && o.c == t.c {
-                first = unsafe seen[q];
+                first = seen[q];
             }
         }
         if first == NONE {
             if n < TWIN_READS {
-                unsafe {
-                    seen[n] = i;
-                }
+                seen[n] = i;
                 n += 1;
             }
             continue;

@@ -85,13 +85,12 @@ static mut G_SQK_IDS: [u64; 32] = [0u64; 32];
 @inline
 const fn big_hash(x: &BigInt) u64 {
     static_assert(sizeof(BigInt) == NUM_LIMBS * sizeof(u64), "BigInt layout");
-    let p = (x as *const BigInt) as *const u64;
-    let mut h = (unsafe p[0]).wrapping_mul(0x9E3779B97F4A7C15u64) ^ (unsafe p[1]).wrapping_mul(0xBF58476D1CE4E5B9u64);
-    let hi = unsafe p[2] | unsafe p[3] | unsafe p[4] | unsafe p[5] | unsafe p[6] | unsafe p[7] | unsafe p[8];
+    let mut h = x.limb(0).wrapping_mul(0x9E3779B97F4A7C15u64) ^ x.limb(1).wrapping_mul(0xBF58476D1CE4E5B9u64);
+    let hi = x.limb(2) | x.limb(3) | x.limb(4) | x.limb(5) | x.limb(6) | x.limb(7) | x.limb(8);
     if unlikely(hi != 0) {
-        h ^= (unsafe p[2]).wrapping_mul(0x94D049BB133111EBu64) ^ (unsafe p[3]).wrapping_mul(0xD6E8FEB86659FD93u64);
-        h ^= (unsafe p[4]).wrapping_mul(0x517CC1B727220A95u64) ^ (unsafe p[5]).wrapping_mul(0x2545F4914F6CDD1Du64);
-        h ^= (unsafe p[6]).wrapping_mul(0x9E3779B97F4A7C15u64) ^ (unsafe p[7]).wrapping_mul(0xBF58476D1CE4E5B9u64) ^ unsafe p[8];
+        h ^= x.limb(2).wrapping_mul(0x94D049BB133111EBu64) ^ x.limb(3).wrapping_mul(0xD6E8FEB86659FD93u64);
+        h ^= x.limb(4).wrapping_mul(0x517CC1B727220A95u64) ^ x.limb(5).wrapping_mul(0x2545F4914F6CDD1Du64);
+        h ^= x.limb(6).wrapping_mul(0x9E3779B97F4A7C15u64) ^ x.limb(7).wrapping_mul(0xBF58476D1CE4E5B9u64) ^ x.limb(8);
     }
     h = (h ^ h >> 30).wrapping_mul(0xBF58476D1CE4E5B9u64);
     return h ^ h >> 27;
@@ -124,19 +123,18 @@ fn big_ptr(idx: usize) *const BigInt {
 @cold
 @noinline
 const fn big_cmp_ptrs(a: *const BigInt, b: *const BigInt) i32 {
-    static_assert(sizeof(BigInt) == NUM_LIMBS * sizeof(u64), "BigInt layout");
-    let pa = a as *const u64;
-    let pb = b as *const u64;
-    let sa = (unsafe pa[8]) as i64;
-    let sb = (unsafe pb[8]) as i64;
+    let ra = unsafe &*a;
+    let rb = unsafe &*b;
+    let sa = ra.limb(8) as i64;
+    let sb = rb.limb(8) as i64;
     if sa != sb {
         return pick(sa < sb, -1, 1);
     }
     let mut i: usize = 8;
     while i > 0 {
         i -= 1;
-        let la = unsafe pa[i];
-        let lb = unsafe pb[i];
+        let la = ra.limb(i);
+        let lb = rb.limb(i);
         if la != lb {
             return pick(la < lb, -1, 1);
         }
@@ -147,96 +145,72 @@ const fn big_cmp_ptrs(a: *const BigInt, b: *const BigInt) i32 {
 @cold
 @noinline
 fn big_add_num_checked(a: Num, b: Num) Option<Num> {
-    static_assert(sizeof(BigInt) == NUM_LIMBS * sizeof(u64), "BigInt layout");
     let mut tmp_a = BigInt::zero();
     let mut tmp_b = BigInt::zero();
-    let pa: *const u64 = if (a.raw & 1) == 0 {
-        let va = a.raw as i64 >> 1;
-        let ext: u64 = pick(va < 0, u64::MAX, 0u64);
-        let p = ((&mut tmp_a) as *mut BigInt) as *mut u64;
-        unsafe p[0] = va as u64;
-        unsafe p[1] = ext;
-        unsafe p[2] = ext;
-        unsafe p[3] = ext;
-        unsafe p[4] = ext;
-        unsafe p[5] = ext;
-        unsafe p[6] = ext;
-        unsafe p[7] = ext;
-        unsafe p[8] = ext;
-        p
+    let ra: &BigInt = if (a.raw & 1) == 0 {
+        tmp_a = BigInt::from_i64(a.raw as i64 >> 1);
+        &tmp_a
     } else {
-        big_ptr(a.pool_idx()) as *const u64
+        unsafe &*big_ptr(a.pool_idx())
     };
-    let pb: *const u64 = if (b.raw & 1) == 0 {
-        let vb = b.raw as i64 >> 1;
-        let ext: u64 = pick(vb < 0, u64::MAX, 0u64);
-        let p = ((&mut tmp_b) as *mut BigInt) as *mut u64;
-        unsafe p[0] = vb as u64;
-        unsafe p[1] = ext;
-        unsafe p[2] = ext;
-        unsafe p[3] = ext;
-        unsafe p[4] = ext;
-        unsafe p[5] = ext;
-        unsafe p[6] = ext;
-        unsafe p[7] = ext;
-        unsafe p[8] = ext;
-        p
+    let rb: &BigInt = if (b.raw & 1) == 0 {
+        tmp_b = BigInt::from_i64(b.raw as i64 >> 1);
+        &tmp_b
     } else {
-        big_ptr(b.pool_idx()) as *const u64
+        unsafe &*big_ptr(b.pool_idx())
     };
     let mut out = BigInt::zero();
-    let pr = ((&mut out) as *mut BigInt) as *mut u64;
-    let a0 = unsafe pa[0];
-    let b0 = unsafe pb[0];
+    let a0 = ra.limb(0);
+    let b0 = rb.limb(0);
     let r0 = a0.wrapping_add(b0);
     let c0 = (r0 < a0) as u64;
-    unsafe pr[0] = r0;
-    let a1 = unsafe pa[1];
-    let b1 = unsafe pb[1];
+    out.set_limb(0, r0);
+    let a1 = ra.limb(1);
+    let b1 = rb.limb(1);
     let t1 = a1.wrapping_add(b1);
     let r1 = t1.wrapping_add(c0);
     let c1 = (t1 < a1) as u64 | (r1 < t1) as u64;
-    unsafe pr[1] = r1;
-    let a2 = unsafe pa[2];
-    let b2 = unsafe pb[2];
+    out.set_limb(1, r1);
+    let a2 = ra.limb(2);
+    let b2 = rb.limb(2);
     let t2 = a2.wrapping_add(b2);
     let r2 = t2.wrapping_add(c1);
     let c2 = (t2 < a2) as u64 | (r2 < t2) as u64;
-    unsafe pr[2] = r2;
-    let a3 = unsafe pa[3];
-    let b3 = unsafe pb[3];
+    out.set_limb(2, r2);
+    let a3 = ra.limb(3);
+    let b3 = rb.limb(3);
     let t3 = a3.wrapping_add(b3);
     let r3 = t3.wrapping_add(c2);
     let c3 = (t3 < a3) as u64 | (r3 < t3) as u64;
-    unsafe pr[3] = r3;
-    let a4 = unsafe pa[4];
-    let b4 = unsafe pb[4];
+    out.set_limb(3, r3);
+    let a4 = ra.limb(4);
+    let b4 = rb.limb(4);
     let t4 = a4.wrapping_add(b4);
     let r4 = t4.wrapping_add(c3);
     let c4 = (t4 < a4) as u64 | (r4 < t4) as u64;
-    unsafe pr[4] = r4;
-    let a5 = unsafe pa[5];
-    let b5 = unsafe pb[5];
+    out.set_limb(4, r4);
+    let a5 = ra.limb(5);
+    let b5 = rb.limb(5);
     let t5 = a5.wrapping_add(b5);
     let r5 = t5.wrapping_add(c4);
     let c5 = (t5 < a5) as u64 | (r5 < t5) as u64;
-    unsafe pr[5] = r5;
-    let a6 = unsafe pa[6];
-    let b6 = unsafe pb[6];
+    out.set_limb(5, r5);
+    let a6 = ra.limb(6);
+    let b6 = rb.limb(6);
     let t6 = a6.wrapping_add(b6);
     let r6 = t6.wrapping_add(c5);
     let c6 = (t6 < a6) as u64 | (r6 < t6) as u64;
-    unsafe pr[6] = r6;
-    let a7 = unsafe pa[7];
-    let b7 = unsafe pb[7];
+    out.set_limb(6, r6);
+    let a7 = ra.limb(7);
+    let b7 = rb.limb(7);
     let t7 = a7.wrapping_add(b7);
     let r7 = t7.wrapping_add(c6);
     let c7 = (t7 < a7) as u64 | (r7 < t7) as u64;
-    unsafe pr[7] = r7;
-    let a8 = unsafe pa[8];
-    let b8 = unsafe pb[8];
+    out.set_limb(7, r7);
+    let a8 = ra.limb(8);
+    let b8 = rb.limb(8);
     let r8 = a8.wrapping_add(b8).wrapping_add(c7);
-    unsafe pr[8] = r8;
+    out.set_limb(8, r8);
     if ((a8 ^ r8) & (b8 ^ r8)) as i64 < 0 {
         return None;
     }
@@ -246,96 +220,72 @@ fn big_add_num_checked(a: Num, b: Num) Option<Num> {
 @cold
 @noinline
 fn big_sub_num_checked(a: Num, b: Num) Option<Num> {
-    static_assert(sizeof(BigInt) == NUM_LIMBS * sizeof(u64), "BigInt layout");
     let mut tmp_a = BigInt::zero();
     let mut tmp_b = BigInt::zero();
-    let pa: *const u64 = if (a.raw & 1) == 0 {
-        let va = a.raw as i64 >> 1;
-        let ext: u64 = pick(va < 0, u64::MAX, 0u64);
-        let p = ((&mut tmp_a) as *mut BigInt) as *mut u64;
-        unsafe p[0] = va as u64;
-        unsafe p[1] = ext;
-        unsafe p[2] = ext;
-        unsafe p[3] = ext;
-        unsafe p[4] = ext;
-        unsafe p[5] = ext;
-        unsafe p[6] = ext;
-        unsafe p[7] = ext;
-        unsafe p[8] = ext;
-        p
+    let ra: &BigInt = if (a.raw & 1) == 0 {
+        tmp_a = BigInt::from_i64(a.raw as i64 >> 1);
+        &tmp_a
     } else {
-        big_ptr(a.pool_idx()) as *const u64
+        unsafe &*big_ptr(a.pool_idx())
     };
-    let pb: *const u64 = if (b.raw & 1) == 0 {
-        let vb = b.raw as i64 >> 1;
-        let ext: u64 = pick(vb < 0, u64::MAX, 0u64);
-        let p = ((&mut tmp_b) as *mut BigInt) as *mut u64;
-        unsafe p[0] = vb as u64;
-        unsafe p[1] = ext;
-        unsafe p[2] = ext;
-        unsafe p[3] = ext;
-        unsafe p[4] = ext;
-        unsafe p[5] = ext;
-        unsafe p[6] = ext;
-        unsafe p[7] = ext;
-        unsafe p[8] = ext;
-        p
+    let rb: &BigInt = if (b.raw & 1) == 0 {
+        tmp_b = BigInt::from_i64(b.raw as i64 >> 1);
+        &tmp_b
     } else {
-        big_ptr(b.pool_idx()) as *const u64
+        unsafe &*big_ptr(b.pool_idx())
     };
     let mut out = BigInt::zero();
-    let pr = ((&mut out) as *mut BigInt) as *mut u64;
-    let a0 = unsafe pa[0];
-    let b0 = unsafe pb[0];
+    let a0 = ra.limb(0);
+    let b0 = rb.limb(0);
     let r0 = a0.wrapping_sub(b0);
     let k0 = (a0 < b0) as u64;
-    unsafe pr[0] = r0;
-    let a1 = unsafe pa[1];
-    let b1 = unsafe pb[1];
+    out.set_limb(0, r0);
+    let a1 = ra.limb(1);
+    let b1 = rb.limb(1);
     let t1 = a1.wrapping_sub(b1);
     let r1 = t1.wrapping_sub(k0);
     let k1 = (a1 < b1) as u64 | (t1 < k0) as u64;
-    unsafe pr[1] = r1;
-    let a2 = unsafe pa[2];
-    let b2 = unsafe pb[2];
+    out.set_limb(1, r1);
+    let a2 = ra.limb(2);
+    let b2 = rb.limb(2);
     let t2 = a2.wrapping_sub(b2);
     let r2 = t2.wrapping_sub(k1);
     let k2 = (a2 < b2) as u64 | (t2 < k1) as u64;
-    unsafe pr[2] = r2;
-    let a3 = unsafe pa[3];
-    let b3 = unsafe pb[3];
+    out.set_limb(2, r2);
+    let a3 = ra.limb(3);
+    let b3 = rb.limb(3);
     let t3 = a3.wrapping_sub(b3);
     let r3 = t3.wrapping_sub(k2);
     let k3 = (a3 < b3) as u64 | (t3 < k2) as u64;
-    unsafe pr[3] = r3;
-    let a4 = unsafe pa[4];
-    let b4 = unsafe pb[4];
+    out.set_limb(3, r3);
+    let a4 = ra.limb(4);
+    let b4 = rb.limb(4);
     let t4 = a4.wrapping_sub(b4);
     let r4 = t4.wrapping_sub(k3);
     let k4 = (a4 < b4) as u64 | (t4 < k3) as u64;
-    unsafe pr[4] = r4;
-    let a5 = unsafe pa[5];
-    let b5 = unsafe pb[5];
+    out.set_limb(4, r4);
+    let a5 = ra.limb(5);
+    let b5 = rb.limb(5);
     let t5 = a5.wrapping_sub(b5);
     let r5 = t5.wrapping_sub(k4);
     let k5 = (a5 < b5) as u64 | (t5 < k4) as u64;
-    unsafe pr[5] = r5;
-    let a6 = unsafe pa[6];
-    let b6 = unsafe pb[6];
+    out.set_limb(5, r5);
+    let a6 = ra.limb(6);
+    let b6 = rb.limb(6);
     let t6 = a6.wrapping_sub(b6);
     let r6 = t6.wrapping_sub(k5);
     let k6 = (a6 < b6) as u64 | (t6 < k5) as u64;
-    unsafe pr[6] = r6;
-    let a7 = unsafe pa[7];
-    let b7 = unsafe pb[7];
+    out.set_limb(6, r6);
+    let a7 = ra.limb(7);
+    let b7 = rb.limb(7);
     let t7 = a7.wrapping_sub(b7);
     let r7 = t7.wrapping_sub(k6);
     let k7 = (a7 < b7) as u64 | (t7 < k6) as u64;
-    unsafe pr[7] = r7;
-    let a8 = unsafe pa[8];
-    let b8 = unsafe pb[8];
+    out.set_limb(7, r7);
+    let a8 = ra.limb(8);
+    let b8 = rb.limb(8);
     let r8 = a8.wrapping_sub(b8).wrapping_sub(k7);
-    unsafe pr[8] = r8;
+    out.set_limb(8, r8);
     if ((a8 ^ b8) & (a8 ^ r8)) as i64 < 0 {
         return None;
     }
@@ -1767,9 +1717,9 @@ extend Terms {
         }
         if self.ix_ctrl.len() > 16384 || self.ix_ctrl.capacity() > 65536 {
             vec_decommit_trunc(&mut self.ix_ctrl, 4096, 16384, 16 * 1024 * 1024);
-            vec_decommit_trunc(&mut self.ix_vals, 0, 16384, VA_CAP);
-            if self.ix_vals.capacity() < self.ix_ctrl.len() {
-                self.ix_vals.reserve_exact(self.ix_ctrl.len() - self.ix_vals.len());
+            vec_decommit_trunc(&mut self.ix_vals, 4096, 16384, VA_CAP);
+            if self.ix_vals.len() < self.ix_ctrl.len() {
+                vec_prep_u32(&mut self.ix_vals, self.ix_ctrl.len());
             }
             if self.ix_ctrl.len() != 0 {
                 fill_u8(&mut self.ix_ctrl, CTRL_EMPTY);
@@ -1901,9 +1851,9 @@ extend Terms {
             h = hmix(h, k.raw);
         }
         if is_pool {
-            let ap = self.args.as_ptr();
+            let ap = self.args.as_slice();
             for j in a..a + b {
-                h = hmix(h, unsafe ap[j as usize]);
+                h = hmix(h, ap[j as usize]);
             }
         }
         h = (h ^ h >> 30).wrapping_mul(0xBF58476D1CE4E5B9u64);
@@ -1940,11 +1890,11 @@ extend Terms {
         if has_k(op) && *self.num_ref(x) != *k {
             return false;
         }
-        let ap = self.args.as_ptr();
+        let ap = self.args.as_slice();
         let xa = x.a as usize;
         let ya = a as usize;
         for j in 0..b as usize {
-            if unsafe ap[xa + j] != unsafe ap[ya + j] {
+            if ap[xa + j] != ap[ya + j] {
                 return false;
             }
         }
@@ -1968,11 +1918,11 @@ extend Terms {
         if has_k(op) && x.k_ix != k_ix && (k_ix <= 1 || x.k_ix <= 1 || *self.num_ref(x) != unsafe self.nums.as_ptr()[k_ix as usize]) {
             return false;
         }
-        let ap = self.args.as_ptr();
+        let ap = self.args.as_slice();
         let xa = x.a as usize;
         let ya = a as usize;
         for j in 0..b as usize {
-            if unsafe ap[xa + j] != unsafe ap[ya + j] {
+            if ap[xa + j] != ap[ya + j] {
                 return false;
             }
         }
@@ -1994,9 +1944,12 @@ extend Terms {
             vec_simd_fill_u8(&mut nc, new_cap, CTRL_EMPTY);
             self.ix_ctrl = nc;
         }
-        if new_cap > self.ix_vals.capacity() {
-            self.ix_vals.clear_copy();
-            self.ix_vals.reserve_exact(new_cap);
+        if new_cap > self.ix_vals.len() {
+            if new_cap > self.ix_vals.capacity() {
+                self.ix_vals.clear_copy();
+                self.ix_vals.reserve_exact(new_cap);
+            }
+            vec_prep_u32(&mut self.ix_vals, new_cap);
         }
         self.ix_dirty_full = true;
         self.ix_limit = new_cap * 4 / 5;
@@ -2040,7 +1993,7 @@ extend Terms {
         let tag_v = Simd::<u8, 16>::splat(tag);
         let empty_v = Simd::<u8, 16>::splat(CTRL_EMPTY);
         let cp = self.ix_ctrl.as_ptr();
-        let vp = self.ix_vals.as_ptr();
+        let vp = self.ix_vals.as_slice();
         let tp = self.ts.as_ptr();
         let mut step: usize = 0;
         for _p in 0..ng {
@@ -2052,7 +2005,7 @@ extend Terms {
                     break;
                 }
                 let slot = base + m.trailing_zeros();
-                let id = unsafe vp[slot];
+                let id = vp[slot];
                 if self.same_parts(unsafe &*(tp + id as usize), op, a, b, w, sg, k) {
                     return id, slot;
                 }
@@ -2081,7 +2034,7 @@ extend Terms {
         let tag_v = Simd::<u8, 16>::splat(tag);
         let empty_v = Simd::<u8, 16>::splat(CTRL_EMPTY);
         let cp = self.ix_ctrl.as_ptr();
-        let vp = self.ix_vals.as_ptr();
+        let vp = self.ix_vals.as_slice();
         let tp = self.ts.as_ptr();
         let mut step: usize = 0;
         for _p in 0..ng {
@@ -2093,7 +2046,7 @@ extend Terms {
                     break;
                 }
                 let slot = base + m.trailing_zeros();
-                let id = unsafe vp[slot];
+                let id = vp[slot];
                 if self.same_kix(unsafe &*(tp + id as usize), op, a, b, w, sg, k_ix) {
                     return id, slot;
                 }
@@ -5444,16 +5397,16 @@ pub(package) fn merge_terms(v: &mut Vector<LinTerm>, s: usize, e: usize) Option<
     if n == 0 {
         return Some(s);
     }
-    let vp = v.as_mut_ptr();
+    let vp = v.as_mut_slice();
     if n == 1 {
-        if (unsafe vp[s]).c.is_zero() {
+        if vp[s].c.is_zero() {
             return Some(s);
         }
         return Some(e);
     }
     if n == 2 {
-        let mut a = unsafe vp[s];
-        let b = unsafe vp[s + 1];
+        let mut a = vp[s];
+        let b = vp[s + 1];
         if a.atom == b.atom {
             if ((a.c.raw | b.c.raw) & 1) == 0 {
                 let sum = (a.c.raw as i64 >> 1) + (b.c.raw as i64 >> 1);
@@ -5462,7 +5415,7 @@ pub(package) fn merge_terms(v: &mut Vector<LinTerm>, s: usize, e: usize) Option<
                         return Some(s);
                     }
                     a.c = Num { raw: sum as u64 << 1 };
-                    unsafe vp[s] = a;
+                    vp[s] = a;
                     return Some(s + 1);
                 }
             }
@@ -5475,20 +5428,20 @@ pub(package) fn merge_terms(v: &mut Vector<LinTerm>, s: usize, e: usize) Option<
             if a.c.is_zero() {
                 return Some(s);
             }
-            unsafe vp[s] = a;
+            vp[s] = a;
             return Some(s + 1);
         }
         if a.atom > b.atom {
-            unsafe vp[s] = b;
-            unsafe vp[s + 1] = a;
+            vp[s] = b;
+            vp[s + 1] = a;
         }
         let mut o = s;
-        if !(unsafe vp[s]).c.is_zero() {
+        if !vp[s].c.is_zero() {
             o += 1;
         }
-        if !(unsafe vp[s + 1]).c.is_zero() {
+        if !vp[s + 1].c.is_zero() {
             if o != s + 1 {
-                unsafe vp[o] = unsafe vp[s + 1];
+                vp[o] = vp[s + 1];
             }
             o += 1;
         }
@@ -5496,38 +5449,38 @@ pub(package) fn merge_terms(v: &mut Vector<LinTerm>, s: usize, e: usize) Option<
     }
     if n <= 32 {
         for j in s + 1..e {
-            let x = unsafe vp[j];
+            let x = vp[j];
             let mut q = j;
-            while q > s && (unsafe vp[q - 1]).atom > x.atom {
-                unsafe vp[q] = unsafe vp[q - 1];
+            while q > s && vp[q - 1].atom > x.atom {
+                vp[q] = vp[q - 1];
                 q -= 1;
             }
-            unsafe vp[q] = x;
+            vp[q] = x;
         }
     } else {
         let mut sorted = true;
         for j in s + 1..e {
-            if (unsafe vp[j - 1]).atom > (unsafe vp[j]).atom {
+            if vp[j - 1].atom > vp[j].atom {
                 sorted = false;
                 break;
             }
         }
         if !sorted {
             // In-place heapsort by `atom` (zero heap allocations).
-            let bp = unsafe (vp + s);
+            let bp = &mut vp[s..e];
             let mut start = n / 2;
             while start > 0 {
                 start -= 1;
                 let mut root = start;
                 while root * 2 + 1 < n {
                     let mut child = root * 2 + 1;
-                    if child + 1 < n && (unsafe bp[child]).atom < (unsafe bp[child + 1]).atom {
+                    if child + 1 < n && bp[child].atom < bp[child + 1].atom {
                         child += 1;
                     }
-                    if (unsafe bp[root]).atom < (unsafe bp[child]).atom {
-                        let tmp = unsafe bp[root];
-                        unsafe bp[root] = unsafe bp[child];
-                        unsafe bp[child] = tmp;
+                    if bp[root].atom < bp[child].atom {
+                        let tmp = bp[root];
+                        bp[root] = bp[child];
+                        bp[child] = tmp;
                         root = child;
                     } else {
                         break;
@@ -5537,19 +5490,19 @@ pub(package) fn merge_terms(v: &mut Vector<LinTerm>, s: usize, e: usize) Option<
             let mut end = n;
             while end > 1 {
                 end -= 1;
-                let tmp = unsafe bp[end];
-                unsafe bp[end] = unsafe bp[0];
-                unsafe bp[0] = tmp;
+                let tmp = bp[end];
+                bp[end] = bp[0];
+                bp[0] = tmp;
                 let mut root = 0usize;
                 while root * 2 + 1 < end {
                     let mut child = root * 2 + 1;
-                    if child + 1 < end && (unsafe bp[child]).atom < (unsafe bp[child + 1]).atom {
+                    if child + 1 < end && bp[child].atom < bp[child + 1].atom {
                         child += 1;
                     }
-                    if (unsafe bp[root]).atom < (unsafe bp[child]).atom {
-                        let t2 = unsafe bp[root];
-                        unsafe bp[root] = unsafe bp[child];
-                        unsafe bp[child] = t2;
+                    if bp[root].atom < bp[child].atom {
+                        let t2 = bp[root];
+                        bp[root] = bp[child];
+                        bp[child] = t2;
                         root = child;
                     } else {
                         break;
@@ -5561,10 +5514,10 @@ pub(package) fn merge_terms(v: &mut Vector<LinTerm>, s: usize, e: usize) Option<
     let mut o = s;
     let mut j = s;
     while j < e {
-        let mut x = unsafe vp[j];
+        let mut x = vp[j];
         j += 1;
-        while j < e && (unsafe vp[j]).atom == x.atom {
-            let c2 = (unsafe vp[j]).c;
+        while j < e && vp[j].atom == x.atom {
+            let c2 = vp[j].c;
             if ((x.c.raw | c2.raw) & 1) == 0 {
                 let sum = (x.c.raw as i64 >> 1) + (c2.raw as i64 >> 1);
                 if sum >= INLINE_MIN && sum <= INLINE_MAX {
@@ -5582,7 +5535,7 @@ pub(package) fn merge_terms(v: &mut Vector<LinTerm>, s: usize, e: usize) Option<
             j += 1;
         }
         if !x.c.is_zero() {
-            unsafe vp[o] = x;
+            vp[o] = x;
             o += 1;
         }
     }
@@ -5678,21 +5631,21 @@ pub(package) fn lin_form(
 }
 
 @always_inline
-const fn cswap_u64_ptr(p: *mut u64, i: usize, j: usize) {
-    let a = unsafe p[i];
-    let b = unsafe p[j];
+const fn cswap_u64_slice(p: []mut u64, i: usize, j: usize) {
+    let a = p[i];
+    let b = p[j];
     let lt = b < a;
-    unsafe p[i] = pick(lt, b, a);
-    unsafe p[j] = pick(lt, a, b);
+    p[i] = pick(lt, b, a);
+    p[j] = pick(lt, a, b);
 }
 
 // Branchless 4-element sorting network on `p[0..4]`.
 @always_inline
-const fn sort4_u64(p: *mut u64) {
-    let mut a = unsafe p[0];
-    let mut b = unsafe p[1];
-    let mut c = unsafe p[2];
-    let mut d = unsafe p[3];
+const fn sort4_u64(p: []mut u64) {
+    let mut a = p[0];
+    let mut b = p[1];
+    let mut c = p[2];
+    let mut d = p[3];
     let l0 = b < a;
     let a1 = pick(l0, b, a);
     let b1 = pick(l0, a, b);
@@ -5708,26 +5661,27 @@ const fn sort4_u64(p: *mut u64) {
     let l4 = c2 < b2;
     b = pick(l4, c2, b2);
     c = pick(l4, b2, c2);
-    unsafe p[0] = a;
-    unsafe p[1] = b;
-    unsafe p[2] = c;
-    unsafe p[3] = d;
+    p[0] = a;
+    p[1] = b;
+    p[2] = c;
+    p[3] = d;
 }
 
 // Branchless small sort for `n <= 48`: sorting networks up to 4, branchless bubble-down up to 8,
 // insertion sort for 9..=48.
-const fn sort_u64_small(p: *mut u64, n: usize) {
+const fn sort_u64_small(p: []mut u64) {
+    let n = p.len();
     if n <= 1 {
         return;
     }
     if n == 2 {
-        cswap_u64_ptr(p, 0, 1);
+        cswap_u64_slice(p, 0, 1);
         return;
     }
     if n == 3 {
-        let a0 = unsafe p[0];
-        let b0 = unsafe p[1];
-        let c0 = unsafe p[2];
+        let a0 = p[0];
+        let b0 = p[1];
+        let c0 = p[2];
         let l0 = b0 < a0;
         let a1 = pick(l0, b0, a0);
         let b1 = pick(l0, a0, b0);
@@ -5735,9 +5689,9 @@ const fn sort_u64_small(p: *mut u64, n: usize) {
         let b2 = pick(l1, c0, b1);
         let c1 = pick(l1, b1, c0);
         let l2 = b2 < a1;
-        unsafe p[0] = pick(l2, b2, a1);
-        unsafe p[1] = pick(l2, a1, b2);
-        unsafe p[2] = c1;
+        p[0] = pick(l2, b2, a1);
+        p[1] = pick(l2, a1, b2);
+        p[2] = c1;
         return;
     }
     sort4_u64(p);
@@ -5751,58 +5705,100 @@ const fn sort_u64_small(p: *mut u64, n: usize) {
                 if j == 0 {
                     break;
                 }
-                cswap_u64_ptr(p, j - 1, j);
+                cswap_u64_slice(p, j - 1, j);
                 j -= 1;
             }
         }
         return;
     }
     for i in 4..n {
-        let key = unsafe p[i];
-        if key < unsafe p[i - 1] {
+        let key = p[i];
+        if key < p[i - 1] {
             let mut j = i;
             for _k in 0..48 {
-                if j == 0 || unsafe p[j - 1] <= key {
+                if j == 0 || p[j - 1] <= key {
                     break;
                 }
-                unsafe p[j] = unsafe p[j - 1];
+                p[j] = p[j - 1];
                 j -= 1;
             }
-            unsafe p[j] = key;
+            p[j] = key;
         }
     }
 }
 
 // 4-unrolled scalar exclusive prefix sum over a 256-entry radix histogram.
 @inline
-const fn prefix_sum_256_u32(p: *mut u32) {
+const fn prefix_sum_256_u32(p: &mut [u32; 256]) {
     let mut sum: u32 = 0;
     let mut k: usize = 0;
     while k < 256 {
-        let c0 = unsafe p[k];
-        let c1 = unsafe p[k + 1];
-        let c2 = unsafe p[k + 2];
-        let c3 = unsafe p[k + 3];
-        unsafe p[k] = sum;
+        let c0 = p[k];
+        let c1 = p[k + 1];
+        let c2 = p[k + 2];
+        let c3 = p[k + 3];
+        p[k] = sum;
         sum += c0;
-        unsafe p[k + 1] = sum;
+        p[k + 1] = sum;
         sum += c1;
-        unsafe p[k + 2] = sum;
+        p[k + 2] = sum;
         sum += c2;
-        unsafe p[k + 3] = sum;
+        p[k + 3] = sum;
         sum += c3;
         k += 4;
+    }
+}
+
+@inline
+const fn radix_pass_u64(src: []u64, dst: []mut u64, sh: u64, c: &mut [u32; 256]) {
+    let n = src.len();
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        let v0 = src[i];
+        let v1 = src[i + 1];
+        let v2 = src[i + 2];
+        let v3 = src[i + 3];
+        c[(v0 >> sh & 0xFF) as usize] += 1;
+        c[(v1 >> sh & 0xFF) as usize] += 1;
+        c[(v2 >> sh & 0xFF) as usize] += 1;
+        c[(v3 >> sh & 0xFF) as usize] += 1;
+        i += 4;
+    }
+    while i < n {
+        c[(src[i] >> sh & 0xFF) as usize] += 1;
+        i += 1;
+    }
+    prefix_sum_256_u32(c);
+    i = 0;
+    while i + 2 <= n {
+        let v0 = src[i];
+        let v1 = src[i + 1];
+        let d0 = (v0 >> sh & 0xFF) as usize;
+        let pos0 = c[d0] as usize;
+        c[d0] = (pos0 + 1) as u32;
+        dst[pos0] = v0;
+        let d1 = (v1 >> sh & 0xFF) as usize;
+        let pos1 = c[d1] as usize;
+        c[d1] = (pos1 + 1) as u32;
+        dst[pos1] = v1;
+        i += 2;
+    }
+    if i < n {
+        let v = src[i];
+        let d = (v >> sh & 0xFF) as usize;
+        let pos = c[d] as usize;
+        c[d] = (pos + 1) as u32;
+        dst[pos] = v;
     }
 }
 
 // 8-bit LSD radix sort using caller-owned persistent `buf` (zero stack `memset` for `buf`),
 // L1-resident `cnt[256]`, and scalar exclusive prefix sums.
 @noinline
-const fn radix_sort_u64_into(p: *mut u64, n: usize, diff: u64, buf: *mut u64) {
+const fn radix_sort_u64_into(p: []mut u64, diff: u64, buf: []mut u64) {
+    let n = p.len();
     let mut cnt: [u32; 256] = [0; 256];
-    let c: *mut u32 = &mut cnt[0];
-    let mut src: *mut u64 = p;
-    let mut dst: *mut u64 = buf;
+    let mut flipped = false;
     let mut first_pass = true;
     for b in 0..8usize {
         let sh = (b * 8) as u64;
@@ -5810,84 +5806,50 @@ const fn radix_sort_u64_into(p: *mut u64, n: usize, diff: u64, buf: *mut u64) {
             continue;
         }
         if !first_pass {
-            simd_fill_u32(c, 256, 0);
+            simd_fill_u32(&mut cnt[0], 256, 0);
         }
         first_pass = false;
-        let mut i: usize = 0;
-        while i + 4 <= n {
-            let v0 = unsafe src[i];
-            let v1 = unsafe src[i + 1];
-            let v2 = unsafe src[i + 2];
-            let v3 = unsafe src[i + 3];
-            unsafe c[(v0 >> sh & 0xFF) as usize] += 1;
-            unsafe c[(v1 >> sh & 0xFF) as usize] += 1;
-            unsafe c[(v2 >> sh & 0xFF) as usize] += 1;
-            unsafe c[(v3 >> sh & 0xFF) as usize] += 1;
-            i += 4;
+        if !flipped {
+            radix_pass_u64(p.as_slice(), buf[0..n], sh, &mut cnt);
+        } else {
+            radix_pass_u64(buf[0..n].as_slice(), p, sh, &mut cnt);
         }
-        while i < n {
-            unsafe c[(unsafe src[i] >> sh & 0xFF) as usize] += 1;
-            i += 1;
-        }
-        prefix_sum_256_u32(c);
-        i = 0;
-        while i + 2 <= n {
-            let v0 = unsafe src[i];
-            let v1 = unsafe src[i + 1];
-            let d0 = (v0 >> sh & 0xFF) as usize;
-            let pos0 = (unsafe c[d0]) as usize;
-            unsafe c[d0] = (pos0 + 1) as u32;
-            unsafe dst[pos0] = v0;
-            let d1 = (v1 >> sh & 0xFF) as usize;
-            let pos1 = (unsafe c[d1]) as usize;
-            unsafe c[d1] = (pos1 + 1) as u32;
-            unsafe dst[pos1] = v1;
-            i += 2;
-        }
-        if i < n {
-            let v = unsafe src[i];
-            let d = (v >> sh & 0xFF) as usize;
-            let pos = (unsafe c[d]) as usize;
-            unsafe c[d] = (pos + 1) as u32;
-            unsafe dst[pos] = v;
-        }
-        let tmp = src;
-        src = dst;
-        dst = tmp;
+        flipped = !flipped;
     }
-    if src != p {
-        simd_copy_u64(p, src, n);
+    if flipped {
+        simd_copy_u64(p.as_mut_ptr(), buf.as_ptr(), n);
     }
 }
 
 // 8-bit LSD radix sort using a stack scratch buffer of `CAP` elements (`n <= CAP`), skipping every
 // byte position where `diff` has no varying bits.
 @noinline
-const fn radix_sort_u64_buf<const CAP: usize>(p: *mut u64, n: usize, diff: u64) {
+const fn radix_sort_u64_buf<const CAP: usize>(p: []mut u64, diff: u64) {
     let mut buf: [u64; CAP] = [0; CAP];
-    radix_sort_u64_into(p, n, diff, &mut buf[0]);
+    radix_sort_u64_into(p, diff, &mut buf[0..CAP]);
 }
 
 // Fast 4-wide unrolled scan returning `(diff, out_of_order)` over `p[0..n]` (`n >= 2`).
 @inline
-const fn scan_diff_ooo_u64(p: *const u64, n: usize) (u64, bool) {
-    let first = unsafe p[0];
+const fn scan_diff_ooo_u64(p: []u64) (u64, bool) {
+    let n = p.len();
+    let first = p[0];
     let mut prev = first;
     let mut diff: u64 = 0;
     let mut ooo: u64 = 0;
     let mut i: usize = 1;
     while i + 4 <= n {
-        let c0 = unsafe p[i];
-        let c1 = unsafe p[i + 1];
-        let c2 = unsafe p[i + 2];
-        let c3 = unsafe p[i + 3];
+        let c0 = p[i];
+        let c1 = p[i + 1];
+        let c2 = p[i + 2];
+        let c3 = p[i + 3];
         diff |= c0 ^ first | c1 ^ first | c2 ^ first | c3 ^ first;
         ooo |= (prev > c0) as u64 | (c0 > c1) as u64 | (c1 > c2) as u64 | (c2 > c3) as u64;
         prev = c3;
         i += 4;
     }
     while i < n {
-        let cur = unsafe p[i];
+        let cur = p[i];
         diff |= cur ^ first;
         ooo |= (prev > cur) as u64;
         prev = cur;
@@ -5899,7 +5861,8 @@ const fn scan_diff_ooo_u64(p: *const u64, n: usize) (u64, bool) {
 // In-place iterative introsort for medium arrays (`48 < n <= 192`): avoids 256-bucket radix
 // overhead and stack buffer zeroing.
 @noinline
-const fn sort_u64_mid(p: *mut u64, n: usize) {
+const fn sort_u64_mid(p: []mut u64) {
+    let n = p.len();
     let mut lo_s: [usize; 32] = [0; 32];
     let mut hi_s: [usize; 32] = [0; 32];
     let mut dep_s: [u32; 32] = [0; 32];
@@ -5917,18 +5880,18 @@ const fn sort_u64_mid(p: *mut u64, n: usize) {
         let dep = dep_s[sp];
         let len = hi - lo;
         if len <= 32 {
-            sort_u64_small(unsafe (p + lo), len);
+            sort_u64_small(p[lo..hi]);
             continue;
         }
         if dep == 0 {
-            heapsort_u64(unsafe (p + lo), len);
+            heapsort_u64(p[lo..hi]);
             continue;
         }
         let mid = lo + (len >> 1);
         let last = hi - 1;
-        let a0 = unsafe p[lo];
-        let b0 = unsafe p[mid];
-        let c0 = unsafe p[last];
+        let a0 = p[lo];
+        let b0 = p[mid];
+        let c0 = p[last];
         let l0 = b0 < a0;
         let a1 = pick(l0, b0, a0);
         let b1 = pick(l0, a0, b0);
@@ -5937,24 +5900,24 @@ const fn sort_u64_mid(p: *mut u64, n: usize) {
         let c1 = pick(l1, b1, c0);
         let l2 = b2 < a1;
         let pivot = pick(l2, a1, b2);
-        unsafe p[lo] = pick(l2, b2, a1);
-        unsafe p[mid] = pivot;
-        unsafe p[last] = c1;
+        p[lo] = pick(l2, b2, a1);
+        p[mid] = pivot;
+        p[last] = c1;
         let mut i = lo;
         let mut j = last;
         for _p in 0..len {
-            while i < last && unsafe p[i] < pivot {
+            while i < last && p[i] < pivot {
                 i += 1;
             }
-            while j > lo && unsafe p[j] > pivot {
+            while j > lo && p[j] > pivot {
                 j -= 1;
             }
             if i >= j {
                 break;
             }
-            let tmp = unsafe p[i];
-            unsafe p[i] = unsafe p[j];
-            unsafe p[j] = tmp;
+            let tmp = p[i];
+            p[i] = p[j];
+            p[j] = tmp;
             i += 1;
             j -= 1;
         }
@@ -5992,17 +5955,18 @@ const fn sort_u64_mid(p: *mut u64, n: usize) {
 }
 
 // Fast sort: insertion for `<= 48`, in-place introsort for `<= 192`, persistent-scratch radix above.
-pub(package) fn sort_u64_scratch(p: *mut u64, n: usize, buf: &mut Vector<u64>) {
+pub(package) fn sort_u64_scratch(p: []mut u64, buf: &mut Vector<u64>) {
+    let n = p.len();
     if n <= 48 {
-        sort_u64_small(p, n);
+        sort_u64_small(p);
         return;
     }
-    let (diff, ooo) = scan_diff_ooo_u64(p, n);
+    let (diff, ooo) = scan_diff_ooo_u64(p.as_slice());
     if diff == 0 || !ooo {
         return;
     }
     if n <= 192 {
-        sort_u64_mid(p, n);
+        sort_u64_mid(p);
         return;
     }
     if unlikely(buf.len() < n) {
@@ -6013,23 +5977,24 @@ pub(package) fn sort_u64_scratch(p: *mut u64, n: usize, buf: &mut Vector<u64>) {
         }
         buf.assign_fill(n, 0);
     }
-    radix_sort_u64_into(p, n, diff, buf.as_mut_ptr());
+    radix_sort_u64_into(p, diff, buf.as_mut_slice());
 }
 
 // Like `sort_u64_scratch`, but for arrays whose low 32 bits are either already in ascending order
 // (so stable radix sort on bits 32..63 preserves them) or uniquely determined by bits 32..63.
-pub(package) fn sort_u64_hi32_scratch(p: *mut u64, n: usize, buf: &mut Vector<u64>) {
+pub(package) fn sort_u64_hi32_scratch(p: []mut u64, buf: &mut Vector<u64>) {
+    let n = p.len();
     if n <= 48 {
-        sort_u64_small(p, n);
+        sort_u64_small(p);
         return;
     }
-    let (diff, ooo) = scan_diff_ooo_u64(p, n);
+    let (diff, ooo) = scan_diff_ooo_u64(p.as_slice());
     let hi_diff = diff & 0xFFFFFFFF00000000u64;
     if hi_diff == 0 || !ooo {
         return;
     }
     if n <= 192 {
-        sort_u64_mid(p, n);
+        sort_u64_mid(p);
         return;
     }
     if unlikely(buf.len() < n) {
@@ -6040,12 +6005,13 @@ pub(package) fn sort_u64_hi32_scratch(p: *mut u64, n: usize, buf: &mut Vector<u6
         }
         buf.assign_fill(n, 0);
     }
-    radix_sort_u64_into(p, n, hi_diff, buf.as_mut_ptr());
+    radix_sort_u64_into(p, hi_diff, buf.as_mut_slice());
 }
 
 // Heapsort fallback for worst-case depth on huge (`n > 4096`) arrays.
 @noinline
-const fn heapsort_u64(p: *mut u64, n: usize) {
+const fn heapsort_u64(p: []mut u64) {
+    let n = p.len();
     if n <= 1 {
         return;
     }
@@ -6063,18 +6029,18 @@ const fn heapsort_u64(p: *mut u64, n: usize) {
             }
             let right = left + 1;
             let mut best = root;
-            if unsafe p[left] > unsafe p[best] {
+            if p[left] > p[best] {
                 best = left;
             }
-            if right < n && unsafe p[right] > unsafe p[best] {
+            if right < n && p[right] > p[best] {
                 best = right;
             }
             if best == root {
                 break;
             }
-            let t = unsafe p[root];
-            unsafe p[root] = unsafe p[best];
-            unsafe p[best] = t;
+            let t = p[root];
+            p[root] = p[best];
+            p[best] = t;
             root = best;
         }
     }
@@ -6084,9 +6050,9 @@ const fn heapsort_u64(p: *mut u64, n: usize) {
             break;
         }
         end -= 1;
-        let t = unsafe p[end];
-        unsafe p[end] = unsafe p[0];
-        unsafe p[0] = t;
+        let t = p[end];
+        p[end] = p[0];
+        p[0] = t;
         let mut root: usize = 0;
         for _s in 0..64 {
             let left = (root << 1) + 1;
@@ -6095,51 +6061,52 @@ const fn heapsort_u64(p: *mut u64, n: usize) {
             }
             let right = left + 1;
             let mut best = root;
-            if unsafe p[left] > unsafe p[best] {
+            if p[left] > p[best] {
                 best = left;
             }
-            if right < end && unsafe p[right] > unsafe p[best] {
+            if right < end && p[right] > p[best] {
                 best = right;
             }
             if best == root {
                 break;
             }
-            let tmp = unsafe p[root];
-            unsafe p[root] = unsafe p[best];
-            unsafe p[best] = tmp;
+            let tmp = p[root];
+            p[root] = p[best];
+            p[best] = tmp;
             root = best;
         }
     }
 }
 
 // Dispatch `p[0..n]` (`n <= 4096`) to small sort, in-place introsort, or stack-buffered radix sort.
-const fn sort_u64_upto_4096(p: *mut u64, n: usize) {
+const fn sort_u64_upto_4096(p: []mut u64) {
+    let n = p.len();
     if n <= 48 {
-        sort_u64_small(p, n);
+        sort_u64_small(p);
         return;
     }
-    let (diff, ooo) = scan_diff_ooo_u64(p, n);
+    let (diff, ooo) = scan_diff_ooo_u64(p.as_slice());
     if diff == 0 || !ooo {
         return;
     }
     if n <= 192 {
-        sort_u64_mid(p, n);
+        sort_u64_mid(p);
     } else if n <= 1024 {
-        radix_sort_u64_buf::<1024>(p, n, diff);
+        radix_sort_u64_buf::<1024>(p, diff);
     } else {
-        radix_sort_u64_buf::<4096>(p, n, diff);
+        radix_sort_u64_buf::<4096>(p, diff);
     }
 }
 
 // Branchless BlockQuicksort partition for `p[lo..hi]` (`hi - lo > 4096`), returning `split` in
 // `(lo, hi)` with `p[lo..split] <= pivot <= p[split..hi]`.
-const fn block_partition_u64(p: *mut u64, lo: usize, hi: usize) usize {
+const fn block_partition_u64(p: []mut u64, lo: usize, hi: usize) usize {
     let len = hi - lo;
     let mid = lo + (len >> 1);
     let last = hi - 1;
-    let a0 = unsafe p[lo];
-    let b0 = unsafe p[mid];
-    let c0 = unsafe p[last];
+    let a0 = p[lo];
+    let b0 = p[mid];
+    let c0 = p[last];
     let l0 = b0 < a0;
     let a1 = pick(l0, b0, a0);
     let b1 = pick(l0, a0, b0);
@@ -6149,9 +6116,9 @@ const fn block_partition_u64(p: *mut u64, lo: usize, hi: usize) usize {
     let l2 = b2 < a1;
     let a2 = pick(l2, b2, a1);
     let pivot = pick(l2, a1, b2);
-    unsafe p[lo] = a2;
-    unsafe p[mid] = pivot;
-    unsafe p[last] = c1;
+    p[lo] = a2;
+    p[mid] = pivot;
+    p[last] = c1;
 
     let mut off_l: [u8; 64] = [0; 64];
     let mut off_r: [u8; 64] = [0; 64];
@@ -6162,6 +6129,7 @@ const fn block_partition_u64(p: *mut u64, lo: usize, hi: usize) usize {
     let pivot2 = Simd::<u64, 2>::splat(pivot);
     let mut l = lo;
     let mut r = hi;
+    let ptr = p.as_ptr();
     for _blk in 0..len {
         if r - l < 128 {
             break;
@@ -6170,7 +6138,7 @@ const fn block_partition_u64(p: *mut u64, lo: usize, hi: usize) usize {
             start_l = 0;
             let mut k: usize = 0;
             while k < 64 {
-                let v = unsafe simd::load_unaligned::<u64, 2>(p + l + k);
+                let v = unsafe simd::load_unaligned::<u64, 2>(ptr + l + k);
                 let m = v.greater_equal(pivot2).to_bits() as usize;
                 off_l[num_l] = k as u8;
                 num_l += m & 1;
@@ -6183,7 +6151,7 @@ const fn block_partition_u64(p: *mut u64, lo: usize, hi: usize) usize {
             start_r = 0;
             let mut k: usize = 0;
             while k < 64 {
-                let v = unsafe simd::load_unaligned::<u64, 2>(p + r - 2 - k);
+                let v = unsafe simd::load_unaligned::<u64, 2>(ptr + r - 2 - k);
                 let m = v.less_equal(pivot2).to_bits() as usize;
                 off_r[num_r] = k as u8;
                 num_r += m >> 1 & 1;
@@ -6196,9 +6164,9 @@ const fn block_partition_u64(p: *mut u64, lo: usize, hi: usize) usize {
         for k in 0..num {
             let il = l + off_l[start_l + k] as usize;
             let ir = r - 1 - off_r[start_r + k] as usize;
-            let t = unsafe p[il];
-            unsafe p[il] = unsafe p[ir];
-            unsafe p[ir] = t;
+            let t = p[il];
+            p[il] = p[ir];
+            p[ir] = t;
         }
         num_l -= num;
         num_r -= num;
@@ -6215,13 +6183,13 @@ const fn block_partition_u64(p: *mut u64, lo: usize, hi: usize) usize {
     let mut j = r;
     for _rem in 0..256 {
         for _a in 0..256 {
-            if i >= j || unsafe p[i] >= pivot {
+            if i >= j || p[i] >= pivot {
                 break;
             }
             i += 1;
         }
         for _b in 0..256 {
-            if j <= i || unsafe p[j - 1] <= pivot {
+            if j <= i || p[j - 1] <= pivot {
                 break;
             }
             j -= 1;
@@ -6230,9 +6198,9 @@ const fn block_partition_u64(p: *mut u64, lo: usize, hi: usize) usize {
             break;
         }
         j -= 1;
-        let t = unsafe p[i];
-        unsafe p[i] = unsafe p[j];
-        unsafe p[j] = t;
+        let t = p[i];
+        p[i] = p[j];
+        p[j] = t;
         i += 1;
     }
     return pick(i >= hi, hi - 1, pick(i <= lo, lo + 1, i));
@@ -6241,7 +6209,8 @@ const fn block_partition_u64(p: *mut u64, lo: usize, hi: usize) usize {
 // Iterative branchless BlockQuicksort for `n > 4096`, delegating every subrange `<= 4096` to
 // 8-bit LSD radix sort and falling back to heapsort on pathological depth.
 @noinline
-const fn sort_u64_large(p: *mut u64, n: usize) {
+const fn sort_u64_large(p: []mut u64) {
+    let n = p.len();
     let mut lo_stk: [usize; 64] = [0; 64];
     let mut hi_stk: [usize; 64] = [0; 64];
     let mut dep_stk: [u8; 64] = [0; 64];
@@ -6261,11 +6230,11 @@ const fn sort_u64_large(p: *mut u64, n: usize) {
         for _step in 0..n {
             let len = hi - lo;
             if len <= 4096 {
-                sort_u64_upto_4096(unsafe (p + lo), len);
+                sort_u64_upto_4096(p[lo..hi]);
                 break;
             }
             if unlikely(dep == 0) {
-                heapsort_u64(unsafe (p + lo), len);
+                heapsort_u64(p[lo..hi]);
                 break;
             }
             dep -= 1;
@@ -6296,20 +6265,21 @@ const fn sort_u64_large(p: *mut u64, n: usize) {
 // Direct ascending sort of `u64` slices without generic `Ord`/`OrdLess` dispatch: branchless small
 // sort (`n <= 48`), stack-buffered 8-bit LSD radix sort skipping uniform bytes (`n <= 4096`), and
 // iterative branchless BlockQuicksort with heapsort fallback (`n > 4096`).
-pub(package) const fn sort_u64_ptr(p: *mut u64, n: usize) {
+pub(package) const fn sort_u64_slice(p: []mut u64) {
+    let n = p.len();
     if n <= 48 {
-        sort_u64_small(p, n);
+        sort_u64_small(p);
         return;
     }
     if likely(n <= 4096) {
-        sort_u64_upto_4096(p, n);
+        sort_u64_upto_4096(p);
         return;
     }
-    sort_u64_large(p, n);
+    sort_u64_large(p);
 }
 
 pub(package) const fn sort_u64(v: &mut Vector<u64>) {
-    sort_u64_ptr(v.as_mut_ptr(), v.len());
+    sort_u64_slice(v.as_mut_slice());
 }
 
 // ---- TCB soundness proofs ----------------------------------------------------------------------

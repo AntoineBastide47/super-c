@@ -104,7 +104,7 @@ const VEC_SCALE: usize = 4;
 /// The blocks, statements and locals the counted-loop lowering added (`count_blocks`, `chunks`)
 /// and the contract checks added (`contract_blocks`, `contract_stmts`, `contract_locals`) do not
 /// count.
-pub(package) fn callee_size_ok(b: &ir::CoreBody, pkg: *const loader::Package) bool {
+pub(package) fn callee_size_ok(b: &ir::CoreBody, pkg: &loader::Package) bool {
     return size_within(b, size_scale(b, pkg));
 }
 
@@ -119,8 +119,8 @@ const fn size_within(b: &ir::CoreBody, k: usize) bool {
 
 /// Whether a local of `b` (package `pkg`) is a vector: vector code, where the inliner reaches further
 /// (`CalleeInfo.vec_only`).
-pub(package) fn holds_vector(b: &ir::CoreBody, pkg: *const loader::Package) bool {
-    let a = unsafe &*(&*pkg).module_ast_const(b.module);
+pub(package) fn holds_vector(b: &ir::CoreBody, pkg: &loader::Package) bool {
+    let a = pkg.module_ast_const(b.module);
     for i in 0..b.locals_len() {
         let t = b.local(i as u32).ty;
         if t != TYPE_NONE && a.type_at(t).kind == TypeKind::TYPE_SIMD {
@@ -164,8 +164,8 @@ fn in_cycle(b: &ir::CoreBody, k: u32, seen: &mut Vector<bool>, work: &mut Vector
 }
 
 /// `VEC_SCALE` when a parameter or result of `b` (package `pkg`) is a vector, else 1.
-fn size_scale(b: &ir::CoreBody, pkg: *const loader::Package) usize {
-    let a = unsafe &*(&*pkg).module_ast_const(b.module);
+fn size_scale(b: &ir::CoreBody, pkg: &loader::Package) usize {
+    let a = pkg.module_ast_const(b.module);
     for i in 0..(b.returns + b.args) as usize {
         let t = b.local(i as u32).ty;
         if t != TYPE_NONE && a.type_at(t).kind == TypeKind::TYPE_SIMD {
@@ -218,7 +218,7 @@ pub(package) struct CalleeInfo {
 
 /// Whether `d` is `@always_inline`: the splice takes it whatever its size.
 fn always_inline(p: &loader::Package, d: DefId) bool {
-    return p.modules.at(d.module as usize).has_ast && unsafe (*p.module_ast_const(d.module)).attr_of(
+    return p.modules.at(d.module as usize).has_ast && p.module_ast_const(d.module).attr_of(
         d.node,
         AttrKind::ATTR_ALWAYS_INLINE,
     ) != null;
@@ -226,8 +226,8 @@ fn always_inline(p: &loader::Package, d: DefId) bool {
 
 /// Whether `d` is `@always_inline` in a native build of `pkg`: the splice also passes the budget and the
 /// vector gates (the C compiler inlines it in a C build; the LIR inliner, `Sym.always`, past this one).
-pub(package) fn always_native(pkg: *const loader::Package, d: DefId) bool {
-    let p = unsafe &*pkg;
+pub(package) fn always_native(pkg: &loader::Package, d: DefId) bool {
+    let p = pkg;
     return p.native && always_inline(p, d);
 }
 
@@ -358,7 +358,7 @@ fn bind_add(binds: &mut Vector<GBind>, pm: ModuleId, pnode: NodeId, at: TypeId) 
 /// it with: every callee generic parameter met in a matching position binds to the caller type.
 /// Mismatched shapes (coercions) contribute nothing; the final translation decides viability.
 fn unify(
-    pkg: *const loader::Package,
+    pkg: &loader::Package,
     km: ModuleId,
     kt: TypeId,
     cm: ModuleId,
@@ -369,13 +369,13 @@ fn unify(
     if kt == TYPE_NONE || ct == TYPE_NONE || depth > 8 {
         return;
     }
-    let p = unsafe &*pkg;
-    let y = *(unsafe &*p.module_ast_const(km)).type_at(kt);
+    let p = pkg;
+    let y = *p.module_ast_const(km).type_at(kt);
     if y.kind == TypeKind::TYPE_GENERIC {
         bind_add(binds, y.module, y.as_data.decl, ct);
         return;
     }
-    let z = *(unsafe &*p.module_ast_const(cm)).type_at(ct);
+    let z = *p.module_ast_const(cm).type_at(ct);
     if z.kind != y.kind {
         // one-sided reference: the checker's autoref/deref adjustment is applied at the call
         // boundary, not in the operand type -- peel it and keep unifying (wire() decides validity)
@@ -391,7 +391,7 @@ fn unify(
         if y.arr_sym() {
             let ca = unsafe &mut *p.module_ast_ptr(cm);
             // A count binds a bare length parameter as a value of that parameter's type.
-            let ly = *(unsafe &*p.module_ast_const(km)).type_at(y.as_data.arr.len);
+            let ly = *p.module_ast_const(km).type_at(y.as_data.arr.len);
             let zl = if z.arr_sym() {
                 z.as_data.arr.len
             } else if ly.kind == TypeKind::TYPE_GENERIC {
@@ -404,11 +404,11 @@ fn unify(
         return;
     }
     if y.kind == TypeKind::TYPE_INSTANCE || y.fn_sig() && z.fn_sig() || y.fn_inst() && z.fn_inst() && y.as_data.fnp.decl == z.as_data.fnp.decl {
-        let yi = *(unsafe &*p.module_ast_const(km)).instance(y.rec());
-        let zi = *(unsafe &*p.module_ast_const(cm)).instance(z.rec());
+        let yi = *p.module_ast_const(km).instance(y.rec());
+        let zi = *p.module_ast_const(cm).instance(z.rec());
         if yi.module == zi.module && yi.decl == zi.decl && yi.n == zi.n {
             for i in 0..yi.n {
-                unify(pkg, km, unsafe yi.args[i as usize], cm, unsafe zi.args[i as usize], binds, depth + 1);
+                unify(pkg, km, yi.args[i as usize], cm, zi.args[i as usize], binds, depth + 1);
             }
         }
     }
@@ -417,7 +417,7 @@ fn unify(
 /// Callee type `kt` with the bound generic parameters substituted, interned for the caller
 /// module. TYPE_NONE on failure (unbound parameter, const-generic expression, or a function or
 /// closure item's type under an active substitution).
-fn xty(pkg: *const loader::Package, km: ModuleId, kt: TypeId, cm: ModuleId, binds: &Vector<GBind>, depth: u32) TypeId {
+fn xty(pkg: &loader::Package, km: ModuleId, kt: TypeId, cm: ModuleId, binds: &Vector<GBind>, depth: u32) TypeId {
     if kt == TYPE_NONE || depth > 24 {
         return TYPE_NONE;
     }
@@ -439,9 +439,9 @@ fn xty(pkg: *const loader::Package, km: ModuleId, kt: TypeId, cm: ModuleId, bind
     return r;
 }
 
-fn xty_i(pkg: *const loader::Package, km: ModuleId, kt: TypeId, cm: ModuleId, binds: &Vector<GBind>, depth: u32) TypeId {
-    let p = unsafe &*pkg;
-    let ka = unsafe &*p.module_ast_const(km);
+fn xty_i(pkg: &loader::Package, km: ModuleId, kt: TypeId, cm: ModuleId, binds: &Vector<GBind>, depth: u32) TypeId {
+    let p = pkg;
+    let ka = p.module_ast_const(km);
     let y = *ka.type_at(kt);
     if y.has_pat() {
         return xty_pat(pkg, km, kt, y, cm, binds, depth);
@@ -451,17 +451,9 @@ fn xty_i(pkg: *const loader::Package, km: ModuleId, kt: TypeId, cm: ModuleId, bi
 
 // `xty` of pattern type `y` (at `kt`): its base, then its pattern's bounds (`usize is 0..N`), an
 // exclusive bound made constant inclusive, as the checker's substitution leaves it.
-fn xty_pat(
-    pkg: *const loader::Package,
-    km: ModuleId,
-    kt: TypeId,
-    y: Ty,
-    cm: ModuleId,
-    binds: &Vector<GBind>,
-    depth: u32,
-) TypeId {
-    let p = unsafe &*pkg;
-    let ka = unsafe &*p.module_ast_const(km);
+fn xty_pat(pkg: &loader::Package, km: ModuleId, kt: TypeId, y: Ty, cm: ModuleId, binds: &Vector<GBind>, depth: u32) TypeId {
+    let p = pkg;
+    let ka = p.module_ast_const(km);
     let ca = unsafe &mut *p.module_ast_ptr(cm);
     if ka.type_concrete(kt) && (km == cm || (kt & TYPE_PROV) == 0) {
         return kt;
@@ -500,9 +492,9 @@ fn xty_pat(
 }
 
 // `xty` of type `y`, the record at `kt` (TYPE_NONE for a record no id names: a pattern type's base).
-fn xty_ty(pkg: *const loader::Package, km: ModuleId, kt: TypeId, y: Ty, cm: ModuleId, binds: &Vector<GBind>, depth: u32) TypeId {
-    let p = unsafe &*pkg;
-    let ka = unsafe &*p.module_ast_const(km);
+fn xty_ty(pkg: &loader::Package, km: ModuleId, kt: TypeId, y: Ty, cm: ModuleId, binds: &Vector<GBind>, depth: u32) TypeId {
+    let p = pkg;
+    let ka = p.module_ast_const(km);
     let ca = unsafe &mut *p.module_ast_ptr(cm);
     return switch y.kind {
         TYPE_GENERIC => {
@@ -521,7 +513,7 @@ fn xty_ty(pkg: *const loader::Package, km: ModuleId, kt: TypeId, y: Ty, cm: Modu
             let mut v = l.k;
             let mut ok = true;
             for i in 0..l.n {
-                let pd = unsafe l.p[i as usize];
+                let pd = l.p[i as usize];
                 let mut x = TYPE_NONE;
                 for j in 0..binds.len() {
                     if binds.at(j).pm == pd.module && binds.at(j).pnode == pd.node {
@@ -530,7 +522,7 @@ fn xty_ty(pkg: *const loader::Package, km: ModuleId, kt: TypeId, y: Ty, cm: Modu
                 }
                 ok = ok && x != TYPE_NONE && ca.type_at(x).kind == TypeKind::TYPE_CONST && lin_acc(
                     &mut v,
-                    unsafe l.c[i as usize],
+                    l.c[i as usize],
                     cval_exact(ca.type_at(x).as_data.value, ca.type_at(x).cbt()),
                 );
             }
@@ -551,11 +543,11 @@ fn xty_ty(pkg: *const loader::Package, km: ModuleId, kt: TypeId, y: Ty, cm: Modu
                 let mut it = *ka.instance(y.as_data.fnp.sig);
                 let mut ok = true;
                 for i in 0..it.n {
-                    let ai = xty(pkg, km, unsafe it.args[i as usize], cm, binds, depth + 1);
+                    let ai = xty(pkg, km, it.args[i as usize], cm, binds, depth + 1);
                     if ai == TYPE_NONE {
                         ok = false;
                     }
-                    unsafe it.args[i as usize] = ai;
+                    it.args[i as usize] = ai;
                 }
                 if ok {
                     r = ca.intern_sig_rec(&it, y.qualifier);
@@ -564,11 +556,11 @@ fn xty_ty(pkg: *const loader::Package, km: ModuleId, kt: TypeId, y: Ty, cm: Modu
                 let mut it = *ka.instance(y.as_data.fnp.sig);
                 let mut ok = true;
                 for i in 0..it.n {
-                    let ai = xty(pkg, km, unsafe it.args[i as usize], cm, binds, depth + 1);
+                    let ai = xty(pkg, km, it.args[i as usize], cm, binds, depth + 1);
                     if ai == TYPE_NONE {
                         ok = false;
                     }
-                    unsafe it.args[i as usize] = ai;
+                    it.args[i as usize] = ai;
                 }
                 if ok {
                     r = ca.intern_closure_inst(y.module, y.as_data.fnp.decl, it.decl, &it.args[0], it.n);
@@ -598,11 +590,11 @@ fn xty_ty(pkg: *const loader::Package, km: ModuleId, kt: TypeId, y: Ty, cm: Modu
             let mut na: [TypeId; 8] = [[0] = TYPE_NONE];
             let mut ok = true;
             for i in 0..inst.n {
-                let ai = xty(pkg, km, unsafe inst.args[i as usize], cm, binds, depth + 1);
+                let ai = xty(pkg, km, inst.args[i as usize], cm, binds, depth + 1);
                 if ai == TYPE_NONE {
                     ok = false;
                 }
-                unsafe na[i as usize] = ai;
+                na[i as usize] = ai;
             }
             let mut r = TYPE_NONE;
             if ok && y.kind == TypeKind::TYPE_DYN {
@@ -631,12 +623,12 @@ const fn callee_key(d: DefId) u64 {
 
 /// A function with a body, or an interface method a call dispatches per receiver: its call spells
 /// from the call's own types (the splice translates them) and demands what it names, in any TU.
-fn is_spelled_fn(pkg: *const loader::Package, d: DefId) bool {
-    let p = unsafe &*pkg;
+fn is_spelled_fn(pkg: &loader::Package, d: DefId) bool {
+    let p = pkg;
     if d.node == NODE_NONE || d.module as usize >= p.modules.len() || !p.modules.at(d.module as usize).has_ast {
         return false;
     }
-    let a = unsafe &*p.module_ast_const(d.module);
+    let a = p.module_ast_const(d.module);
     let n = a.at_const(d.node);
     if n.kind != NodeKind::NODE_FUNCTION || a.ext(d.node).function.is_extern() {
         return false;
@@ -647,9 +639,9 @@ fn is_spelled_fn(pkg: *const loader::Package, d: DefId) bool {
 
 /// A public non-extern CONCRETE function with a body (no generics of its own, and any enclosing
 /// extend non-generic): an inner call of it keeps a callee a candidate for any caller (`vet_body`).
-fn is_concrete_pub_fn(pkg: *const loader::Package, d: DefId) bool {
-    let p = unsafe &*pkg;
-    let a = unsafe &*p.module_ast_const(d.module);
+fn is_concrete_pub_fn(pkg: &loader::Package, d: DefId) bool {
+    let p = pkg;
+    let a = p.module_ast_const(d.module);
     let n = a.at_const(d.node);
     if n.kind != NodeKind::NODE_FUNCTION {
         return false;
@@ -666,14 +658,14 @@ fn is_concrete_pub_fn(pkg: *const loader::Package, d: DefId) bool {
 /// header of its block in `__sc_fwd.h`, a header the runtime includes, or the prototype the emitter
 /// writes into `__sc_fwd.h` (`CEmit::collect_extern_proto`), so a call to it spells the same in any
 /// TU. A scoped header (`Package::extern_header_scoped`) would bring its macros into the caller's.
-fn is_global_extern_fn(pkg: *const loader::Package, d: DefId) bool {
-    let p = unsafe &*pkg;
+fn is_global_extern_fn(pkg: &loader::Package, d: DefId) bool {
+    let p = pkg;
     if d.node == NODE_NONE || d.module as usize >= p.modules.len() || !p.modules.at(d.module as usize).has_ast || p.extern_item_scoped(
         d,
     ) {
         return false;
     }
-    let a = unsafe &*p.module_ast_const(d.module);
+    let a = p.module_ast_const(d.module);
     let n = a.at_const(d.node);
     return n.kind == NodeKind::NODE_FUNCTION && a.ext(d.node).function.is_extern() && !a.ext(d.node).function.is_variadic();
 }
@@ -681,7 +673,7 @@ fn is_global_extern_fn(pkg: *const loader::Package, d: DefId) bool {
 // Whether type `t` of module `m` is, or reaches through pointers, references, slices and arrays, a
 // type of an extern block whose header is scoped (`Package::extern_item_scoped`).
 fn ty_scoped(p: &loader::Package, m: ModuleId, t: TypeId) bool {
-    let a = unsafe &*p.module_ast_const(m);
+    let a = p.module_ast_const(m);
     let mut x = t;
     // An element chain is acyclic: it ends at a type of another kind.
     for _d in 0..ELEM_CHAIN_MAX {
@@ -723,7 +715,7 @@ extend InlineCtx {
     /// something (a fresh lowering carries no elaborated drops).
     fn relowered(
         self: &mut Self,
-        pkg: *const loader::Package,
+        pkg: &loader::Package,
         ki: *const CalleeInfo,
         d: DefId,
         cm: ModuleId,
@@ -758,7 +750,7 @@ extend InlineCtx {
             self.rl_ix.insert(key, REJ_BASE);
             return null;
         }
-        let pk = unsafe &*pkg;
+        let pk = pkg;
         ir_ct::skip_contracts(
             &mut lw.body,
             pk.contract_checks_run(d.module),
@@ -791,7 +783,7 @@ extend InlineCtx {
     /// Whether kept callee `d` (package `pkg`) computes its result from the instance's arguments
     /// alone: no parameter, no call, and no static it reads but its const-generic parameters
     /// (`V<N>::len()`, `return N;`), so its splice is a constant of the caller's instance.
-    pub(package) fn fixed_result(self: &Self, pkg: *const loader::Package, d: DefId) bool {
+    pub(package) fn fixed_result(self: &Self, pkg: &loader::Package, d: DefId) bool {
         let slot = self.callee_slot(d);
         if slot >= REJ_BASE {
             return false;
@@ -806,7 +798,7 @@ extend InlineCtx {
             }
         }
         for i in 0..k.locals_len() {
-            if k.local(i as u32).storage == ir::LS_STATIC_REF && !is_param(unsafe &*pkg, k.local(i as u32).item) {
+            if k.local(i as u32).storage == ir::LS_STATIC_REF && !is_param(pkg, k.local(i as u32).item) {
                 return false;
             }
         }
@@ -830,7 +822,7 @@ extend InlineCtx {
 
 // Is `d` a generic parameter (an item local of a const-generic parameter names it)?
 const fn is_param(p: &loader::Package, d: DefId) bool {
-    return d.node != NODE_NONE && (unsafe &*p.module_ast_const(d.module)).at_const(d.node).kind == NodeKind::NODE_GENERIC_PARAM;
+    return d.node != NODE_NONE && p.module_ast_const(d.module).at_const(d.node).kind == NodeKind::NODE_GENERIC_PARAM;
 }
 
 // The operand switch scrutinee `o` of `b` copies: through locals of `l0..`, each written once among
@@ -853,8 +845,8 @@ fn scrutinee(p: &loader::Package, b: &ir::CoreBody, o0: u32, s0: usize, l0: u32,
         if rv.kind != ir::RV_DISCRIMINANT || b.place(rv.a).proj_len != 0 {
             return o;
         }
-        let y = *(unsafe &*p.module_ast_const(b.module)).type_at(b.place(rv.a).ty);
-        if y.kind != TypeKind::TYPE_ENUM || (unsafe &*p.module_ast_const(y.module)).enum_has_payload(y.as_data.decl) {
+        let y = *p.module_ast_const(b.module).type_at(b.place(rv.a).ty);
+        if y.kind != TypeKind::TYPE_ENUM || p.module_ast_const(y.module).enum_has_payload(y.as_data.decl) {
             return o;
         }
         let src = temp_source(b, rv.a, s0, l0, bl0);
@@ -1091,13 +1083,13 @@ const fn b_param_read(p: &loader::Package, b: &ir::CoreBody, o: u32) bool {
 // bindings (`CEmit::callee_sym_i`).
 fn env_receiver(p: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator) bool {
     let d = t.callee;
-    let a = unsafe &*p.module_ast_const(d.module);
+    let a = p.module_ast_const(d.module);
     if a.extend_arity(d.node) <= 0 || a.at_const(d.node).kind != NodeKind::NODE_FUNCTION || t.recv != TYPE_NONE {
         return false;
     }
     let ps = a.ext(d.node).function.params;
     if ps.len != 0 {
-        let nm = a.at_const(a.at_const(unsafe a.list(ps)[0]).as_data.parameter.name).as_data.name.text;
+        let nm = a.at_const(a.at_const(a.list(ps)[0]).as_data.parameter.name).as_data.name.text;
         if p.modules.at(d.module as usize).source.as_str().slice(nm.start as usize, nm.end as usize) == "self" {
             return false;
         }
@@ -1110,7 +1102,7 @@ fn env_receiver(p: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator) bool 
         tdecl = DefId { module: tg.module, node: tg.decl };
     }
     if t.dests_len == 1 {
-        let ba = unsafe &*p.module_ast_const(b.module);
+        let ba = p.module_ast_const(b.module);
         let mut dt = b.place(b.dest_arg(t.dests_start as usize)).ty;
         for _ in 0..4 {
             let y = *ba.type_at(dt);
@@ -1127,10 +1119,10 @@ fn env_receiver(p: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator) bool 
     if tdecl.node == NODE_NONE || t.targs_len == 0 {
         return true;
     }
-    let td = (unsafe &*p.module_ast_const(tdecl.module)).at_const(tdecl.node);
-    return !((td.kind == NodeKind::NODE_STRUCT || td.kind == NodeKind::NODE_ENUM) && (unsafe &*p.module_ast_const(
-        tdecl.module,
-    )).ext(tdecl.node).aggregate.generics.len == t.targs_len);
+    let td = p.module_ast_const(tdecl.module).at_const(tdecl.node);
+    return !((td.kind == NodeKind::NODE_STRUCT || td.kind == NodeKind::NODE_ENUM) && p.module_ast_const(tdecl.module).ext(
+        tdecl.node,
+    ).aggregate.generics.len == t.targs_len);
 }
 
 // Is `d` a const or static outside any generic scope: a module's, or a non-generic extend's? Every TU
@@ -1139,7 +1131,7 @@ fn is_plain_item(p: &loader::Package, d: DefId) bool {
     if d.node == NODE_NONE || Ast::in_body(d.node) {
         return false;
     }
-    let a = unsafe &*p.module_ast_const(d.module);
+    let a = p.module_ast_const(d.module);
     let c = a.container_of(d.node);
     return c == NODE_NONE || a.at_const(c).kind == NodeKind::NODE_EXTEND && a.ext(c).extend_def.generics.len == 0;
 }
@@ -1160,7 +1152,7 @@ fn param_param(p: &loader::Package, d: DefId, cm: ModuleId, binds: &Vector<GBind
     for i in 0..binds.len() {
         let g = binds.at(i);
         if g.pm == d.module && g.pnode == d.node {
-            let y = *(unsafe &*p.module_ast_const(cm)).type_at(g.at);
+            let y = *p.module_ast_const(cm).type_at(g.at);
             let q = DefId { module: y.module, node: y.as_data.decl };
             return pick(y.kind == TypeKind::TYPE_GENERIC && is_param(p, q), q, DefId { module: 0, node: NODE_NONE });
         }
@@ -1173,7 +1165,7 @@ fn param_value(p: &loader::Package, d: DefId, cm: ModuleId, binds: &Vector<GBind
     for i in 0..binds.len() {
         let g = binds.at(i);
         if g.pm == d.module && g.pnode == d.node {
-            let y = *(unsafe &*p.module_ast_const(cm)).type_at(g.at);
+            let y = *p.module_ast_const(cm).type_at(g.at);
             *v = y.as_data.value;
             return y.kind == TypeKind::TYPE_CONST;
         }
@@ -1262,12 +1254,12 @@ const fn alias_copy_t(bt: &ir::CoreTables, i: usize, alias: &Vector<u32>) u32 {
 
 // The declaration-level checks: 0 = a candidate worth keeping, else the rejection. A candidate's
 // enclosing extend block (or NODE_NONE) is written to `ext`.
-fn vet_decl(pkg: *const loader::Package, d: DefId, ext: &mut NodeId, demand: &mut bool) u64 {
-    let p = unsafe &*pkg;
+fn vet_decl(pkg: &loader::Package, d: DefId, ext: &mut NodeId, demand: &mut bool) u64 {
+    let p = pkg;
     if d.module as usize >= p.modules.len() || !p.modules.at(d.module as usize).has_ast {
         return REJ_BASE | IJ_NOT_FN as u64;
     }
-    let a = unsafe &*p.module_ast_const(d.module);
+    let a = p.module_ast_const(d.module);
     let n = a.at_const(d.node);
     if n.kind != NodeKind::NODE_FUNCTION {
         return REJ_BASE | IJ_NOT_FN as u64;
@@ -1385,7 +1377,7 @@ fn inline_called_chunk(raw: *mut void, c: usize) {
         let d = b.owner;
         let at = called_bit(base, d);
         if at >= 0 {
-            let a = unsafe &*p.module_ast_const(d.module);
+            let a = p.module_ast_const(d.module);
             let ext = extend_of(a, d.node);
             if ext != NODE_NONE && a.ext(ext).extend_def.interface_type != NODE_NONE {
                 let wp = unsafe (ctx.called + at as usize / 64);
@@ -1433,14 +1425,14 @@ fn inline_vet_chunk(raw: *mut void, c: usize) {
             continue;
         }
         let key = callee_key(d);
-        if ctx.vec_prog && lw.closures.len() == 0 && holds_vector(&lw.body, ctx.pkg) {
+        if ctx.vec_prog && lw.closures.len() == 0 && holds_vector(&lw.body, p) {
             out.vec_k.push(key);
             out.vec_b.push(ir::CoreBody::compact_from(&lw.body));
         }
         // When LIR inlines (`native && lir_opt`) and the program has no SIMD (`!vec_prog`), Core IR
         // only queries `InlineStore` in `bound_calls` (for interface conformance methods).
         if ctx.lir_only_iface {
-            let a = unsafe &*p.module_ast_const(d.module);
+            let a = p.module_ast_const(d.module);
             let ext = extend_of(a, d.node);
             if ext == NODE_NONE || a.ext(ext).extend_def.interface_type == NODE_NONE {
                 continue;
@@ -1451,7 +1443,7 @@ fn inline_vet_chunk(raw: *mut void, c: usize) {
             if ctx.lir_mode && (lw.body.inline_size_ok || always_inline(p, d)) {
                 let mut ext = NODE_NONE;
                 let mut demand = false;
-                if vet_decl(ctx.pkg, d, &mut ext, &mut demand) == 0 {
+                if vet_decl(p, d, &mut ext, &mut demand) == 0 {
                     out.lir_small.push(key);
                 }
             }
@@ -1464,9 +1456,9 @@ fn inline_vet_chunk(raw: *mut void, c: usize) {
         } else {
             let mut ext = NODE_NONE;
             let mut demand = false;
-            r = vet_decl(ctx.pkg, d, &mut ext, &mut demand);
+            r = vet_decl(p, d, &mut ext, &mut demand);
             if r == 0 {
-                r = vet_body_ro(ctx.pkg, d, ext, &lw.body, lw.closures.len(), demand, ctx.vec_prog, &mut info);
+                r = vet_body_ro(p, d, ext, &lw.body, lw.closures.len(), demand, ctx.vec_prog, &mut info);
             }
         }
         out.vet_k.push(key);
@@ -1478,17 +1470,17 @@ fn inline_vet_chunk(raw: *mut void, c: usize) {
 extend InlineStore {
     /// Vet every kept env-free function lowering of `keep` (the borrow checker's product, the same
     /// lowering an on-demand vet would build) and copy the accepted callees.
-    pub(package) fn build(self: &mut Self, pkg: *const loader::Package, keep: &irl::Keep) {
+    pub(package) fn build(self: &mut Self, pkg: &loader::Package, keep: &irl::Keep) {
         // Only a body some kept body calls can be inlined: collect the call targets first, so
         // the vetting (an attribute walk and a statement scan per body) runs for those alone.
         // A bit per module node (`called_bit`): a call costs a store, not a table insert.
-        let p = unsafe &*pkg;
+        let p = pkg;
         let mut base = Vector::<usize>::new();
         let mut words: usize = 0;
         for m in 0..p.modules.len() {
             base.push(words);
             if p.modules.at(m).has_ast {
-                words += ((unsafe &*p.module_ast_const(m as ModuleId)).nodes.len() + 63) / 64;
+                words += (p.module_ast_const(m as ModuleId).nodes.len() + 63) / 64;
             }
         }
         base.push(words);
@@ -1676,7 +1668,7 @@ extend InlineStore {
 // with `nclosures` hoisted closures, after the size gate passed: returns 0 and sets `out_info`
 // when accepted, or returns the rejection code.
 fn vet_body_ro(
-    pkg: *const loader::Package,
+    pkg: &loader::Package,
     d: DefId,
     ext: NodeId,
     body: &ir::CoreBody,
@@ -1685,8 +1677,8 @@ fn vet_body_ro(
     vec_prog: bool,
     out_info: &mut Option<CalleeInfo>,
 ) u64 {
-    let p = unsafe &*pkg;
-    let a = unsafe &*p.module_ast_const(d.module);
+    let p = pkg;
+    let a = p.module_ast_const(d.module);
     let f = a.ext(d.node).function;
     let shape = REJ_BASE | IJ_SHAPE as u64;
     // A callee that reads a module's constant or static, or makes an inner call another function
@@ -1788,12 +1780,12 @@ fn vet_body_ro(
     if ext != NODE_NONE {
         let xg = a.ext(ext).extend_def.generics;
         for i in 0..xg.len {
-            gp.push(unsafe a.list(xg)[i as usize]);
+            gp.push(a.list(xg)[i as usize]);
         }
     }
     let fgl = f.generics;
     for i in 0..fgl.len {
-        gp.push(unsafe a.list(fgl)[i as usize]);
+        gp.push(a.list(fgl)[i as usize]);
     }
     *out_info = Some(
         CalleeInfo {
@@ -1818,7 +1810,7 @@ pub(package) fn stats_line(st: &InlineStats, out: &mut String) {
     out.push_str(" reasons");
     for i in 0..IJ_COUNT {
         out.push_str(" ");
-        out.push_u64(unsafe st.reasons[i]);
+        out.push_u64(st.reasons[i]);
     }
 }
 
@@ -1845,7 +1837,7 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
             return;
         }
     }
-    let pkg = lw.pkg;
+    let pkg = lw.p();
     let owner_key = callee_key(lw.body.owner);
     // splice provenance: per block, an origin-record index (IR_NONE = original block)
     let mut blk_origin = replace(&mut cx.sc_blk_origin, Vector::<u32>::new());
@@ -1883,7 +1875,7 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
     let mut wr_on = false;
     let mut pf = replace(&mut cx.sc_pf, Vector::<u8>::new());
     // A closure's captures live in its environment, which the closure value owns.
-    let cl = unsafe (&*(*pkg).module_ast_const(lw.body.owner.module)).closure_fact(lw.body.owner.node) != null;
+    let cl = pkg.module_ast_const(lw.body.owner.module).closure_fact(lw.body.owner.node) != null;
     let budget = MAX_ADDED_STMTS * pick(vec_caller, VEC_SCALE, 1usize);
     let mut reserved = false;
     let mut bi: usize = 0;
@@ -1930,10 +1922,10 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
         }
         // A callee that needs features its caller lacks runs only after the caller's run-time check:
         // its body never splices into the caller (whose C has no `target` attribute for them).
-        let ca = unsafe &*(*pkg).module_ast_const(t.callee.module);
+        let ca = pkg.module_ast_const(t.callee.module);
         if ca.at_const(t.callee.node).kind == NodeKind::NODE_FUNCTION && ca.ext(t.callee.node).function.needs_features() && !cf::contains(
-            unsafe (*pkg).fn_set(lw.body.owner.module, lw.body.owner.node),
-            unsafe (*pkg).fn_features(t.callee.module, t.callee.node),
+            pkg.fn_set(lw.body.owner.module, lw.body.owner.node),
+            pkg.fn_features(t.callee.module, t.callee.node),
         ) {
             st.reasons[IJ_NOT_FN as usize] = st.reasons[IJ_NOT_FN as usize] + 1;
             continue;
@@ -1941,9 +1933,7 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
         let slot = cx.callee_slot(t.callee);
         if slot >= REJ_BASE {
             let rr = (slot & 0xFFu64) as usize;
-            unsafe {
-                st.reasons[rr] = st.reasons[rr] + 1;
-            }
+            st.reasons[rr] = st.reasons[rr] + 1;
             continue;
         }
         let ki0 = unsafe (&*cx.store).kept.at(slot as usize);
@@ -1985,7 +1975,7 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
         }
         // A function of a generic extend called through its receiver type (`V::<3>::len()`, a bound
         // call made direct) binds the extend's parameters from that type, `Terminator.recv`.
-        let ka = unsafe &*(&*pkg).module_ast_const(km);
+        let ka = pkg.module_ast_const(km);
         if t.recv != TYPE_NONE && ka.extend_arity(t.callee.node) > 0 {
             let xt = ka.ext(ka.container_of(t.callee.node)).extend_def.target_type;
             unify(pkg, km, ka.type_of(xt), cm, t.recv, &mut binds, 0);
@@ -2016,7 +2006,7 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
         let mut kstmts = k.stmts_len();
         if ki.big {
             let mut nb: usize = 0;
-            kstmts = live_size(unsafe &*pkg, k, cm, &binds, &mut nb);
+            kstmts = live_size(pkg, k, cm, &binds, &mut nb);
             let sc = size_scale(k, pkg);
             if kstmts > MAX_CALLEE_STMTS * sc || nb > MAX_CALLEE_BLOCKS * sc {
                 st.reasons[IJ_TOO_BIG as usize] = st.reasons[IJ_TOO_BIG as usize] + 1;
@@ -2121,7 +2111,7 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
                 wire.push(W_EXACT);
                 continue;
             }
-            let ca = unsafe &*(&*pkg).module_ast_const(cm);
+            let ca = pkg.module_ast_const(cm);
             let mut mode: u8 = 255;
             if pt != TYPE_NONE && sty != TYPE_NONE {
                 // &mut T into a &T parameter, *mut T into *const T, a reference into a pointer
@@ -2176,13 +2166,13 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
         for i in 0..k.locals_len() {
             let mut v: i64 = 0;
             let it = k.local(i as u32).item;
-            if wok && k.local(i as u32).storage == ir::LS_STATIC_REF && is_param(unsafe &*pkg, it) && !param_value(
-                unsafe &*pkg,
+            if wok && k.local(i as u32).storage == ir::LS_STATIC_REF && is_param(pkg, it) && !param_value(
+                pkg,
                 it,
                 cm,
                 &binds,
                 &mut v,
-            ) && param_param(unsafe &*pkg, it, cm, &binds).node == NODE_NONE {
+            ) && param_param(pkg, it, cm, &binds).node == NODE_NONE {
                 wok = false;
             }
         }
@@ -2195,7 +2185,7 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
             alias.truncate(0);
         }
         let prelude = lw.body.blocks_len() + k.blocks_len();
-        let cma = unsafe &*(*pkg).module_ast_const(cm);
+        let cma = pkg.module_ast_const(cm);
         let b_old = lw.body.blocks_len();
         // The facts depend on the callee and its translation only: one computation per call shape.
         let mut wfree = false;
@@ -2207,7 +2197,7 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
             }
             wfree = cx.xm_wf[cix as usize] == 2;
         } else {
-            wfree = param_facts(unsafe &*pkg, k, cma, tyr, &mut pf);
+            wfree = param_facts(pkg, k, cma, tyr, &mut pf);
             if cix >= 0 {
                 cx.xm_pfo.set(cix as usize, cx.xm_pfs.len() as u32);
                 for q in 0..pf.len() {
@@ -2219,11 +2209,11 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
         // The exposure counts (`exposed`), built at the first decision that reads them; from then on
         // the call leaves them and what the splice adds joins them.
         if !expo_on && !wfree && reads_exposure(&lw.body, cma, &t, &wire, &pf) {
-            scan_all(unsafe &*pkg, &lw.body, cma, &mut expo);
+            scan_all(pkg, &lw.body, cma, &mut expo);
             expo_on = true;
         }
         if expo_on {
-            expose_term(unsafe &*pkg, &lw.body, cma, &t, &mut expo, false);
+            expose_term(pkg, &lw.body, cma, &t, &mut expo, false);
         }
         if !reserved {
             // A kept caller's pools hold no slack (`compact_from`): grow each once for the run's
@@ -2254,10 +2244,10 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
         );
         if expo_on && multi {
             // The splice moved member reads of the call's temporary onto the return slots.
-            scan_all(unsafe &*pkg, &lw.body, cma, &mut expo);
+            scan_all(pkg, &lw.body, cma, &mut expo);
         } else if expo_on {
             expo.resize_default(lw.body.locals_len());
-            scan_from(unsafe &*pkg, &lw.body, cma, b_old, &mut expo);
+            scan_from(pkg, &lw.body, cma, b_old, &mut expo);
         }
         // The call's results now come from the spliced returns.
         if multi {
@@ -2383,7 +2373,7 @@ const fn takes_type(rv: &ir::Rvalue) bool {
 /// concrete body, so a call the instance resolves to a concrete method splices with matching types
 /// (`run`). False, the body unchanged, when a type does not substitute.
 pub(package) fn ground_body(lw: &mut irl::Lowerer, binds: &Vector<GBind>) bool {
-    let pkg = lw.pkg;
+    let pkg = lw.p();
     let m = lw.body.module;
     let mut tys = Vector::<TypeId>::new();
     body_types(&lw.body, &mut tys);
@@ -2442,7 +2432,7 @@ pub(package) fn ground_body(lw: &mut irl::Lowerer, binds: &Vector<GBind>) bool {
     for i in 0..b.operands_len() {
         let mut v: i64 = 0;
         let op = b.operand(i as u32);
-        if op.kind != ir::OP_CONST && int_operand(unsafe &*pkg, b, i as u32, m, binds, &mut v) {
+        if op.kind != ir::OP_CONST && int_operand(pkg, b, i as u32, m, binds, &mut v) {
             b.replace_operand_const(
                 i as u32,
                 ir::Constant {
@@ -2458,8 +2448,8 @@ pub(package) fn ground_body(lw: &mut irl::Lowerer, binds: &Vector<GBind>) bool {
     for i in 0..b.blocks_len() {
         let tm = b.block(i as u32).term;
         if tm.kind == ir::TM_SWITCH && b.operand(tm.a).kind != ir::OP_CONST {
-            let o = scrutinee(unsafe &*pkg, b, tm.a, 0, 0, 0);
-            if switch_on_const(unsafe &*pkg, b, o) {
+            let o = scrutinee(pkg, b, tm.a, 0, 0, 0);
+            if switch_on_const(pkg, b, o) {
                 b.set_term_a(i as u32, o);
             }
         }
@@ -2535,7 +2525,7 @@ fn ty_table(pairs: &Vector<u64>, out: &mut Vector<u64>) {
 // or a pointer, where the callee's own type is neither (types of the package table, read through
 // module `m`).
 fn drop_of_borrow(p: &loader::Package, m: ModuleId, t: TypeId, tymap: []u64) bool {
-    let a = unsafe &*p.module_ast_const(m);
+    let a = p.module_ast_const(m);
     let st = mty(tymap, t);
     if st == t || t == TYPE_NONE {
         return false;
@@ -2828,7 +2818,7 @@ fn recv_ref(p: &loader::Package, t: &ir::Terminator) bool {
     if Ast::in_body(t.callee.node) {
         return true;
     }
-    let fa = unsafe &*p.module_ast_const(t.callee.module);
+    let fa = p.module_ast_const(t.callee.module);
     let fnn = fa.at_const(t.callee.node);
     if fnn.kind != NodeKind::NODE_FUNCTION {
         return true;
@@ -2837,7 +2827,7 @@ fn recv_ref(p: &loader::Package, t: &ir::Terminator) bool {
     if ps.len == 0 {
         return false;
     }
-    let pn = fa.at_const(unsafe fa.list(ps)[0]);
+    let pn = fa.at_const(fa.list(ps)[0]);
     if pn.kind != NodeKind::NODE_PARAMETER || pn.as_data.parameter.ty == NODE_NONE {
         return true;
     }
@@ -2855,11 +2845,11 @@ fn item_fixed(p: &loader::Package, d: DefId) bool {
     if d.node == NODE_NONE || Ast::in_body(d.node) || !p.modules.at(d.module as usize).has_ast {
         return false;
     }
-    let n = (unsafe &*p.module_ast_const(d.module)).at_const(d.node);
+    let n = p.module_ast_const(d.module).at_const(d.node);
     if n.kind == NodeKind::NODE_FUNCTION || n.kind == NodeKind::NODE_GENERIC_PARAM {
         return true;
     }
-    return n.kind == NodeKind::NODE_CONST && !unsafe n.as_data.const_def.is_static_mut && !unsafe n.as_data.const_def.is_extern;
+    return n.kind == NodeKind::NODE_CONST && !n.as_const_def().is_static_mut && !n.as_const_def().is_extern;
 }
 
 /// Whether local `x` of `b` can change while code that holds no pointer it was given runs: an
@@ -3166,7 +3156,7 @@ const fn once_aggregate(bt: &ir::CoreTables, w: &Writes, p: ir::PlaceId) u32 {
 // defines, a parameter nothing writes), else IR_NONE.
 fn agg_field(p: &loader::Package, bm: ModuleId, bt: &ir::CoreTables, w: &Writes, r: u32, pj: &ir::Projection) u32 {
     let rv = *bt.rvalues.at(r as usize);
-    let a = unsafe &*p.module_ast_const(bm);
+    let a = p.module_ast_const(bm);
     let mut i = pj.data;
     if i == ir::IR_NONE {
         // The struct's declaration: the aggregate's item, else its type's.
@@ -3180,10 +3170,10 @@ fn agg_field(p: &loader::Package, bm: ModuleId, bt: &ir::CoreTables, w: &Writes,
             }
         }
         if d.node != NODE_NONE {
-            let da = unsafe &*p.module_ast_const(d.module);
+            let da = p.module_ast_const(d.module);
             let ms = da.ext(d.node).aggregate.members;
             for j in 0..ms.len {
-                if unsafe da.list(ms)[j as usize] == pj.sub {
+                if da.list(ms)[j as usize] == pj.sub {
                     i = j;
                 }
             }
@@ -3236,7 +3226,7 @@ fn splice(
     let sp = t.span;
     // How each parameter reads its argument, decided over the caller as the call left it.
     {
-        let ca = unsafe &*(&*pkg9).module_ast_const(b.module);
+        let ca = unsafe (*pkg9).module_ast_const(b.module);
         for j in 0..k.args {
             let op = b.operand(b.oper_arg((t.args_start + j) as usize));
             let f = pf[j as usize];
@@ -3634,7 +3624,7 @@ fn splice(
                 // the callee's reference parameter takes the caller's place directly
                 let aty = bt.locals.at(al as usize).ty;
                 let src9 = bt.operands.at(opid as usize).data;
-                let a9 = unsafe &*(&*pkg9).module_ast_const(b.module);
+                let a9 = unsafe (*pkg9).module_ast_const(b.module);
                 let mut mf: u32 = 0;
                 if a9.type_at(aty).qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
                     mf = 1;
@@ -3877,7 +3867,7 @@ pub(package) fn is_panic_callee(p: &loader::Package, d: DefId) bool {
     if d.module as usize >= p.modules.len() || !p.modules.at(d.module as usize).has_ast {
         return false;
     }
-    let a = unsafe &*p.module_ast_const(d.module);
+    let a = p.module_ast_const(d.module);
     if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
         return false;
     }
@@ -3900,7 +3890,7 @@ pub(package) fn std_bounds_kind(p: &loader::Package, d: DefId, args_len: u32) u8
     if !mp.starts_with("std::") && !mp.starts_with("__std::") {
         return ir::SBK_NONE;
     }
-    let a = unsafe &*p.module_ast_const(d.module);
+    let a = p.module_ast_const(d.module);
     if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
         return ir::SBK_NONE;
     }
@@ -3916,7 +3906,7 @@ pub(package) fn std_bounds_kind(p: &loader::Package, d: DefId, args_len: u32) u8
     if tdef.node == NODE_NONE || tdef.module as usize >= p.modules.len() || !p.modules.at(tdef.module as usize).has_ast {
         return ir::SBK_NONE;
     }
-    let ta = unsafe &*p.module_ast_const(tdef.module);
+    let ta = p.module_ast_const(tdef.module);
     if ta.at_const(tdef.node).kind != NodeKind::NODE_STRUCT {
         return ir::SBK_NONE;
     }

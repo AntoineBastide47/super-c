@@ -68,11 +68,13 @@ fn fill(v: &mut Vector<u32>, n: usize) {
     vec_simd_fill_u32(v, n, NONE);
 }
 
-// 4-wide SIMD linear search for `target` in `p[0..n]`.
+// 4-wide SIMD linear search for `target` in `s`.
 @always_inline
-const fn simd_contains_u32(p: *const u32, n: usize, target: u32) bool {
+const fn simd_contains_u32(s: []u32, target: u32) bool {
+    let n = s.len();
     let mut i: usize = 0;
     if n >= 4 {
+        let p = s.as_ptr();
         let tv = Simd::<u32, 4>::splat(target);
         while i + 4 <= n {
             let v = unsafe simd::load_unaligned::<u32, 4>(p + i);
@@ -83,7 +85,7 @@ const fn simd_contains_u32(p: *const u32, n: usize, target: u32) bool {
         }
     }
     while i < n {
-        if unsafe p[i] == target {
+        if s[i] == target {
             return true;
         }
         i += 1;
@@ -91,11 +93,13 @@ const fn simd_contains_u32(p: *const u32, n: usize, target: u32) bool {
     return false;
 }
 
-// 2-wide SIMD linear search for `target` in `p[0..n]`.
+// 2-wide SIMD linear search for `target` in `s`.
 @always_inline
-const fn simd_contains_u64(p: *const u64, n: usize, target: u64) bool {
+const fn simd_contains_u64(s: []u64, target: u64) bool {
+    let n = s.len();
     let mut i: usize = 0;
     if n >= 2 {
+        let p = s.as_ptr();
         let tv = Simd::<u64, 2>::splat(target);
         while i + 2 <= n {
             let v = unsafe simd::load_unaligned::<u64, 2>(p + i);
@@ -106,7 +110,7 @@ const fn simd_contains_u64(p: *const u64, n: usize, target: u64) bool {
         }
     }
     while i < n {
-        if unsafe p[i] == target {
+        if s[i] == target {
             return true;
         }
         i += 1;
@@ -116,21 +120,21 @@ const fn simd_contains_u64(p: *const u64, n: usize, target: u64) bool {
 
 // Length of the common prefix of `a[0..n]` and `b[0..n]` using 4-wide SIMD comparisons.
 @always_inline
-const fn simd_prefix_eq_u32(a: *const u32, b: *const u32, n: usize) usize {
+const fn simd_prefix_eq_u32(a: []u32, b: []u32, n: usize) usize {
     let mut k: usize = 0;
     if n >= 4 {
+        let pa = a.as_ptr();
+        let pb = b.as_ptr();
         while k + 4 <= n {
-            let va = unsafe simd::load_unaligned::<u32, 4>(a + k);
-            let vb = unsafe simd::load_unaligned::<u32, 4>(b + k);
+            let va = unsafe simd::load_unaligned::<u32, 4>(pa + k);
+            let vb = unsafe simd::load_unaligned::<u32, 4>(pb + k);
             if simd::reduce_or((va ^ vb).bitcast::<u64, 2>()) != 0 {
                 break;
             }
             k += 4;
         }
     }
-    while k < n && unsafe {
-        a[k] == b[k]
-    } {
+    while k < n && a[k] == b[k] {
         k += 1;
     }
     return k;
@@ -928,6 +932,13 @@ struct QClo {
     // The ADD version of the call whose clauses made it, or NONE: its instances' blocks are the call's
     // gifts, no block held before the call (`claim_pair`).
     gift: u32,
+}
+
+extend QClo {
+    @always_inline
+    const fn quant(self: &Self) &ir::QuantSite {
+        return &(unsafe &*self.cb).quants[self.qi as usize];
+    }
 }
 
 // The prover's own functions over sequences (`Prover::sqk`) and the modeled container methods.
@@ -3160,7 +3171,7 @@ fn impure_consts(p: &loader::Package, keep: &irl::Keep, deps: &mut Map<u64, Vect
         if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !p.modules.at(d.module as usize).has_ast {
             continue;
         }
-        let a = unsafe &*p.module_ast_const(d.module);
+        let a = p.module_ast_const(d.module);
         if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION || !a.ext(d.node).function.is_const() && !a.ext(d.node).function.is_spec() {
             continue;
         }
@@ -3377,8 +3388,8 @@ fn reads_static_mut(p: &loader::Package, b: &ir::CoreBody) bool {
         ).has_ast {
             continue;
         }
-        let n = unsafe (&*p.module_ast_const(d.module)).at_const(d.node);
-        if n.kind == NodeKind::NODE_CONST && unsafe n.as_data.const_def.is_static_mut {
+        let n = p.module_ast_const(d.module).at_const(d.node);
+        if n.kind == NodeKind::NODE_CONST && n.as_const_def().is_static_mut {
             return true;
         }
     }
@@ -3818,7 +3829,7 @@ extend Prover {
     }
 
     const fn ast_of(self: &Self, m: ModuleId) &Ast {
-        return unsafe &*(&*self.p).module_syntax(m);
+        return unsafe (*self.p).module_syntax(m);
     }
 
     // The kept body of function `d`, null when none is kept; a read of the job (`rd`).
@@ -4067,12 +4078,12 @@ extend Prover {
             let lin = a.const_lin_at(y.as_data.inst);
             let mut acc: i128 = lin.k;
             for i in 0..lin.n {
-                let p = unsafe lin.p[i as usize];
+                let p = lin.p[i as usize];
                 let (ok, pv) = self.lookup_const_param(p.module, p.node);
                 if !ok {
                     return false, 0;
                 }
-                let ci = unsafe lin.c[i as usize];
+                let ci = lin.c[i as usize];
                 acc = acc + ci * i128::from_i64(pv);
             }
             let dv = lin.div_of();
@@ -4152,7 +4163,7 @@ extend Prover {
         if y.kind != TypeKind::TYPE_BUILTIN {
             return W_OTHER, false;
         }
-        let bt = unsafe y.as_data.builtin;
+        let bt = y.builtin();
         if bt == BuiltinType::BT_BOOL {
             return W_BOOL, false;
         }
@@ -4215,7 +4226,7 @@ extend Prover {
         if y.kind != TypeKind::TYPE_BUILTIN {
             return 0;
         }
-        let bt = unsafe y.as_data.builtin;
+        let bt = y.builtin();
         return pick(bt == BuiltinType::BT_F32, 32u16, pick(bt == BuiltinType::BT_F64, 64u16, 0u16));
     }
 
@@ -4397,7 +4408,7 @@ extend Prover {
             if t.targs_len == fg.len && fg.len != 0 || self.soft_check_k != 0 && t.targs_len == eg.len && eg.len != 0 {
                 let list = pick(t.targs_len == fg.len && fg.len != 0, fg, eg);
                 for j in 0..list.len {
-                    let pn = unsafe a.list(list)[j as usize];
+                    let pn = a.list(list)[j as usize];
                     let k = d.module as u64 << 32 | pn as u64;
                     let mut has = false;
                     let mut q: usize = 0;
@@ -4421,9 +4432,9 @@ extend Prover {
             }
             for j in 0..eg.len + fg.len {
                 let pn = if j < eg.len {
-                    unsafe a.list(eg)[j as usize]
+                    a.list(eg)[j as usize]
                 } else {
-                    unsafe a.list(fg)[(j - eg.len) as usize]
+                    a.list(fg)[(j - eg.len) as usize]
                 };
                 if !out.contains(&(d.module as u64 << 32 | pn as u64)) {
                     return false;
@@ -4441,9 +4452,9 @@ extend Prover {
                 return false;
             }
             let pn = if j < eg.len {
-                unsafe a.list(eg)[j as usize]
+                a.list(eg)[j as usize]
             } else {
-                unsafe a.list(fg)[(j - eg.len) as usize]
+                a.list(fg)[(j - eg.len) as usize]
             };
             out.push(d.module as u64 << 32 | pn as u64);
             out.push(m2 as u64 << 32 | t2 as u64);
@@ -4531,7 +4542,7 @@ extend Prover {
         if y.kind == TypeKind::TYPE_CONST_EXPR {
             let l = self.ast_of(m).const_lin_at(y.as_data.inst);
             for i in 0..l.n {
-                let p = unsafe l.p[i as usize];
+                let p = l.p[i as usize];
                 if self.rigid(p.module, p.node) {
                     continue;
                 }
@@ -4603,7 +4614,7 @@ extend Prover {
         if y.kind == TypeKind::TYPE_CONST_EXPR {
             let l = a.const_lin_at(y.as_data.inst);
             for i in 0..l.n {
-                let p = unsafe l.p[i as usize];
+                let p = l.p[i as usize];
                 if !self.rigid(p.module, p.node) {
                     return true;
                 }
@@ -4635,7 +4646,7 @@ extend Prover {
         }
         let fg = a.ext(d.node).function.generics;
         for j in 0..fg.len {
-            if unsafe a.list(fg)[j as usize] == p {
+            if a.list(fg)[j as usize] == p {
                 return true;
             }
         }
@@ -4645,7 +4656,7 @@ extend Prover {
         }
         let eg = a.ext(c).extend_def.generics;
         for j in 0..eg.len {
-            if unsafe a.list(eg)[j as usize] == p {
+            if a.list(eg)[j as usize] == p {
                 return true;
             }
         }
@@ -4664,7 +4675,7 @@ extend Prover {
         }
         let fg = a.ext(d.node).function.generics;
         for j in 0..fg.len {
-            if a.ext(unsafe a.list(fg)[j as usize]).generic_param.bounds.len != 0 {
+            if a.ext(a.list(fg)[j as usize]).generic_param.bounds.len != 0 {
                 return false;
             }
         }
@@ -4677,7 +4688,7 @@ extend Prover {
         }
         let eg = a.ext(c).extend_def.generics;
         for j in 0..eg.len {
-            if a.ext(unsafe a.list(eg)[j as usize]).generic_param.bounds.len != 0 {
+            if a.ext(a.list(eg)[j as usize]).generic_param.bounds.len != 0 {
                 return false;
             }
         }
@@ -4815,14 +4826,14 @@ extend Prover {
             return false;
         }
         let da = self.ast_of(dm);
-        let ag = unsafe da.ext(dn).aggregate;
+        let ag = da.ext_agg(dn);
         for j in 0..ag.members.len {
-            let vn = *da.at_const(unsafe da.list(ag.members)[j as usize]);
+            let vn = *da.at_const(da.list(ag.members)[j as usize]);
             if vn.kind != NodeKind::NODE_VARIANT {
                 continue;
             }
             for k in 0..vn.as_data.variant.payload.len {
-                let pid = unsafe da.list(vn.as_data.variant.payload)[k as usize];
+                let pid = da.list(vn.as_data.variant.payload)[k as usize];
                 let pt = da.type_of(da.member_type_node(pid, true));
                 if pt == TYPE_NONE || !self.frozen_member(m, dm, pt, ag.generics, &inst, depth + 1, gen) {
                     return false;
@@ -4841,7 +4852,7 @@ extend Prover {
             return false;
         }
         let da = self.ast_of(dm);
-        let ag = unsafe da.ext(dn).aggregate;
+        let ag = da.ext_agg(dn);
         // For a spec call's argument its ghost fields are members too: values only a write to the struct
         // changes.
         let gs = if gen == FZ_GHOST_ARG {
@@ -4854,9 +4865,9 @@ extend Prover {
         }
         for j in 0..ag.members.len + gs.len {
             let f = if j < ag.members.len {
-                unsafe da.list(ag.members)[j as usize]
+                da.list(ag.members)[j as usize]
             } else {
-                unsafe da.list(gs)[(j - ag.members.len) as usize]
+                da.list(gs)[(j - ag.members.len) as usize]
             };
             let mt = da.member_ty(f);
             if mt == TYPE_NONE || !self.frozen_member(m, dm, mt, ag.generics, &inst, depth + 1, gen) {
@@ -4888,7 +4899,7 @@ extend Prover {
             return self.frozen_d(dm, mt, depth, gen);
         }
         for i in 0..gs.len {
-            if my.module == dm && unsafe da.list(gs)[i as usize] == my.as_data.decl && i as u8 < inst.n {
+            if my.module == dm && da.list(gs)[i as usize] == my.as_data.decl && i as u8 < inst.n {
                 return self.frozen_d(m, inst.args[i as usize], depth, gen);
             }
         }
@@ -4936,7 +4947,7 @@ extend Prover {
                 ) {
                     return none;
                 }
-                binds.push(dm as u64 << 32 | (unsafe a.list(gs)[j as usize]) as u64);
+                binds.push(dm as u64 << 32 | a.list(gs)[j as usize] as u64);
                 binds.push(am as u64 << 32 | at as u64);
             }
         } else if gs.len != 0 {
@@ -5112,7 +5123,7 @@ extend Prover {
         }
         let a = self.ast_of(d.module);
         let n = a.at_const(d.node);
-        if n.kind != NodeKind::NODE_CONST || !unsafe n.as_data.const_def.is_static_mut {
+        if n.kind != NodeKind::NODE_CONST || !n.as_const_def().is_static_mut {
             return NODE_NONE;
         }
         let (cs, ce) = a.contracts_of(d.node);
@@ -5136,10 +5147,7 @@ extend Prover {
             return false;
         }
         let n = self.ast_of(d.module).at_const(d.node);
-        return n.kind == NodeKind::NODE_CONST && unsafe n.as_data.const_def.is_static_mut && self.mi_type(
-            cb.module,
-            ld.ty,
-        );
+        return n.kind == NodeKind::NODE_CONST && n.as_const_def().is_static_mut && self.mi_type(cb.module, ld.ty);
     }
 
     // The invariant of value `v` of the static at address `r` (`static_addr`).
@@ -5637,7 +5645,7 @@ extend Prover {
             }
         }
         self.put_u32(ptrs);
-        let w = unsafe &mut *self.tw1.get();
+        let w = self.tw1.get_mut();
         w.begin_one(self.tm.ts.len(), goal);
         let mut left = (LIN_MAX * 16) as usize;
         for _s in 0..LIN_MAX * 16 {
@@ -5734,7 +5742,7 @@ extend Prover {
         if let Some(c) = self.qof.get(&goal) {
             let ci = *c;
             let k = self.qclo[ci as usize].k;
-            let ex = ((unsafe &*self.qclo[ci as usize].cb).quants[self.qclo[ci as usize].qi as usize].flags & ir::QF_EXISTS) != 0;
+            let ex = (self.qclo[ci as usize].quant().flags & ir::QF_EXISTS) != 0;
             if ex || k == NONE {
                 return false;
             }
@@ -6196,7 +6204,7 @@ extend Prover {
         let ms = da.ext(dn).aggregate.members;
         let mut fidx: u64 = 0;
         for j in 0..ms.len {
-            let fid = unsafe da.list(ms)[j as usize];
+            let fid = da.list(ms)[j as usize];
             let mn = da.at_const(fid);
             if mn.kind != NodeKind::NODE_FIELD {
                 continue;
@@ -6264,7 +6272,7 @@ extend Prover {
         let ms = self.ast_of(dm).ext(dn).aggregate.members;
         let mut ord: i64 = 0;
         for j in 0..ms.len {
-            let mn = *self.ast_of(dm).at_const(unsafe self.ast_of(dm).list(ms)[j as usize]);
+            let mn = *self.ast_of(dm).at_const(self.ast_of(dm).list(ms)[j as usize]);
             if mn.kind != NodeKind::NODE_VARIANT {
                 continue;
             }
@@ -6277,7 +6285,7 @@ extend Prover {
             let ps = mn.as_data.variant.payload;
             let mut pay: u64 = 0;
             if ps.len == 1 {
-                let pt = self.ast_of(dm).member_ty(unsafe self.ast_of(dm).list(ps)[0]);
+                let pt = self.ast_of(dm).member_ty(self.ast_of(dm).list(ps)[0]);
                 let (pm, ptt) = self.arg_of(rm, rt, dm, pt);
                 if self.struct_inv_here(pm, ptt) {
                     pay = pm as u64 << 32 | ptt as u64;
@@ -7817,9 +7825,9 @@ extend Prover {
         if dk != NodeKind::NODE_STRUCT && dk != NodeKind::NODE_ENUM {
             return false;
         }
-        let ag = unsafe self.ast_of(dm).ext(dn).aggregate;
+        let ag = self.ast_of(dm).ext_agg(dn);
         for j in 0..ag.members.len {
-            let mid = unsafe self.ast_of(dm).list(ag.members)[j as usize];
+            let mid = self.ast_of(dm).list(ag.members)[j as usize];
             let mn = *self.ast_of(dm).at_const(mid);
             if dk == NodeKind::NODE_STRUCT {
                 if !self.no_borrow(dm, self.ast_of(dm).member_ty(mid), depth + 1) {
@@ -7828,11 +7836,7 @@ extend Prover {
             } else if mn.kind == NodeKind::NODE_VARIANT {
                 let ps = mn.as_data.variant.payload;
                 for p in 0..ps.len {
-                    if !self.no_borrow(
-                        dm,
-                        self.ast_of(dm).member_ty(unsafe self.ast_of(dm).list(ps)[p as usize]),
-                        depth + 1,
-                    ) {
+                    if !self.no_borrow(dm, self.ast_of(dm).member_ty(self.ast_of(dm).list(ps)[p as usize]), depth + 1) {
                         return false;
                     }
                 }
@@ -9003,7 +9007,7 @@ extend Prover {
         }
         let gs = da.ext(it.decl).aggregate.generics;
         for i in 0..gs.len {
-            if unsafe da.list(gs)[i as usize] == ey.as_data.decl && i as u8 < it.n {
+            if da.list(gs)[i as usize] == ey.as_data.decl && i as u8 < it.n {
                 return m1, it.args[i as usize];
             }
         }
@@ -9029,9 +9033,9 @@ extend Prover {
         if da.at_const(dn).kind != NodeKind::NODE_STRUCT {
             return;
         }
-        let ag = unsafe da.ext(dn).aggregate;
+        let ag = da.ext_agg(dn);
         for j in 0..ag.members.len {
-            let mt = da.member_ty(unsafe da.list(ag.members)[j as usize]);
+            let mt = da.member_ty(da.list(ag.members)[j as usize]);
             let my = da.type_at(mt);
             if my.kind != TypeKind::TYPE_GENERIC {
                 out.push(dm as u64 << 32 | mt as u64);
@@ -9039,7 +9043,7 @@ extend Prover {
             }
             let mut at = TYPE_NONE;
             for i in 0..ag.generics.len {
-                if unsafe da.list(ag.generics)[i as usize] == my.as_data.decl && i as u8 < inst.n {
+                if da.list(ag.generics)[i as usize] == my.as_data.decl && i as u8 < inst.n {
                     at = inst.args[i as usize];
                 }
             }
@@ -9175,7 +9179,7 @@ extend Prover {
             if da.at_const(dn).kind != NodeKind::NODE_STRUCT {
                 return v;
             }
-            let ag = unsafe da.ext(dn).aggregate;
+            let ag = da.ext_agg(dn);
             // A union's value is its bytes (`union_coherence`): its members stay terms of their own. A struct
             // with ghost fields stays one term: its members alone would drop them, and two values with equal
             // members but other ghost fields would be one.
@@ -9183,7 +9187,7 @@ extend Prover {
                 return v;
             }
             for j in 0..ag.members.len {
-                let mt = da.member_ty(unsafe da.list(ag.members)[j as usize]);
+                let mt = da.member_ty(da.list(ag.members)[j as usize]);
                 let my = *da.type_at(mt);
                 // A handle (`Seq`'s pointer) is a value the walk models by its own term.
                 if my.kind == TypeKind::TYPE_POINTER || my.kind == TypeKind::TYPE_REFERENCE {
@@ -9223,7 +9227,7 @@ extend Prover {
                 }
                 let mut at = TYPE_NONE;
                 for i in 0..ag.generics.len {
-                    if unsafe da.list(ag.generics)[i as usize] == my.as_data.decl && i as u8 < inst.n {
+                    if da.list(ag.generics)[i as usize] == my.as_data.decl && i as u8 < inst.n {
                         at = inst.args[i as usize];
                     }
                 }
@@ -9275,7 +9279,7 @@ extend Prover {
             return pick(self.mentions_generic(dm, t, 0), 0, dm as u64 << 32 | t as u64);
         }
         for i in 0..gs.len {
-            if y.module == dm && unsafe da.list(gs)[i as usize] == y.as_data.decl && i as u8 < inst.n && inst.args[i as usize] != TYPE_NONE {
+            if y.module == dm && da.list(gs)[i as usize] == y.as_data.decl && i as u8 < inst.n && inst.args[i as usize] != TYPE_NONE {
                 return m as u64 << 32 | inst.args[i as usize] as u64;
             }
         }
@@ -9357,7 +9361,7 @@ extend Prover {
         // `(N as int + 63) / 64` is the same term.
         let mut sum = NONE;
         for i in 0..lin.n {
-            let d = unsafe lin.p[i as usize];
+            let d = lin.p[i as usize];
             let c0 = self.const_arg_from(d, lm, us, subst_from);
             let pv = pick(c0 != NONE, c0, self.param_var(d, lm, us));
             let wv = self.widened(pv, W_INT, true);
@@ -9366,7 +9370,7 @@ extend Prover {
             } else {
                 self.tm.unary(T_CAST, pv, W_INT, true)
             };
-            let ci = unsafe lin.c[i as usize];
+            let ci = lin.c[i as usize];
             let t = if ci == i128::one() {
                 pi
             } else {
@@ -9503,7 +9507,7 @@ extend Prover {
     fn pat_base_of(self: &Self, m: ModuleId, ty: TypeId) TypeId {
         let y = *self.ast_of(m).type_at(ty);
         return if y.kind == TypeKind::TYPE_BUILTIN {
-            Ast::builtin(unsafe y.as_data.builtin)
+            Ast::builtin(y.builtin())
         } else {
             ty
         };
@@ -9955,7 +9959,7 @@ extend Prover {
 
     fn stated(self: &Self, pc: &Vector<u32>, goal: u32) bool {
         let n = pc.len();
-        if simd_contains_u32(pc.as_ptr(), n, goal) {
+        if simd_contains_u32(pc[0..n], goal) {
             return true;
         }
         let mut gs: [u32; 16] = [0; 16];
@@ -10279,7 +10283,7 @@ extend Prover {
             }
             // The constants it is compared with, FIX_BOUNDS at most, ascending.
             let mut ks = Vector::<Num>::new();
-            let w = unsafe &mut *self.tw1.get();
+            let w = self.tw1.get_mut();
             w.reset_epoch(self.tm.ts.len());
             w.stack.extend_copy(&hyps);
             // Breadth first, the path's facts before the definitions.
@@ -10534,7 +10538,7 @@ extend Prover {
         if let Some(c) = self.qof.get(&goal) {
             let ci = *c;
             let qc = &self.qclo[ci as usize];
-            if ((unsafe &*qc.cb).quants[qc.qi as usize].flags & ir::QF_EXISTS) != 0 || !self.al_free.contains(&true) {
+            if (qc.quant().flags & ir::QF_EXISTS) != 0 || !self.al_free.contains(&true) {
                 return false;
             }
             let lx = self.tm.at(qc.lo);
@@ -11276,8 +11280,8 @@ extend Prover {
     // Whether `forall` closures `a` and `b` range over one range: one bound terms, both universal.
     const fn quant_shape(self: &Self, a: u32, b: u32) bool {
         let (ca, cb) = (&self.qclo[a as usize], &self.qclo[b as usize]);
-        let qa = (unsafe &*ca.cb).quants[ca.qi as usize];
-        let qb = (unsafe &*cb.cb).quants[cb.qi as usize];
+        let qa = *ca.quant();
+        let qb = *cb.quant();
         return ca.lo == cb.lo && ca.hi == cb.hi && ca.w == cb.w && ca.sg == cb.sg && (qa.flags & ir::QF_EXISTS) == 0 && (qb.flags & ir::QF_EXISTS) == 0 && (qa.flags & ir::QF_INCLUSIVE) == (qb.flags & ir::QF_INCLUSIVE);
     }
 
@@ -11285,8 +11289,8 @@ extend Prover {
     // exclusive, one body at a new unknown.
     fn quant_top(self: &mut Self, a: u32, b: u32) bool {
         let (ca, cb) = (&self.qclo[a as usize], &self.qclo[b as usize]);
-        let qa = (unsafe &*ca.cb).quants[ca.qi as usize];
-        let qb = (unsafe &*cb.cb).quants[cb.qi as usize];
+        let qa = *ca.quant();
+        let qb = *cb.quant();
         if ca.lo != cb.lo || ca.hi == cb.hi || ca.w != cb.w || ca.sg != cb.sg || ((qa.flags | qb.flags) & (ir::QF_EXISTS | ir::QF_INCLUSIVE)) != 0 {
             return false;
         }
@@ -11366,8 +11370,8 @@ extend Prover {
             return *v;
         }
         let (ca, cb) = (&self.qclo[a as usize], &self.qclo[b as usize]);
-        let qa = (unsafe &*ca.cb).quants[ca.qi as usize];
-        let qb = (unsafe &*cb.cb).quants[cb.qi as usize];
+        let qa = *ca.quant();
+        let qb = *cb.quant();
         let same_shape = ca.lo == cb.lo && ca.hi == cb.hi && ca.w == cb.w && ca.sg == cb.sg && (qa.flags & ir::QF_EXISTS) == 0 && (qb.flags & ir::QF_EXISTS) == 0 && (qa.flags & ir::QF_INCLUSIVE) == (qb.flags & ir::QF_INCLUSIVE);
         let mut same = false;
         if same_shape {
@@ -12454,7 +12458,7 @@ extend Prover {
         let mut keys = self.take_u32();
         let mut sel = self.take_u32();
         for i in 0..calls.len() {
-            if simd_contains_u32(stated.as_ptr(), stated.len(), calls[i]) {
+            if simd_contains_u32(&stated, calls[i]) {
                 continue;
             }
             for j in 0..stated.len() {
@@ -12683,7 +12687,7 @@ extend Prover {
         if !da && !db {
             return false;
         }
-        let w = unsafe &mut *self.tw1.get();
+        let w = self.tw1.get_mut();
         w.reset_epoch(self.tm.ts.len());
         w.stack.extend_copy(pc0);
         let mut left = (LIN_MAX * 4) as usize;
@@ -14063,7 +14067,7 @@ extend Prover {
     fn ptr_pairs_into(self: &mut Self, pc: &Vector<u32>, t: u32, out: &mut Vector<u32>) {
         let mut ats = self.take_u32();
         let mut adrs = self.take_u32();
-        let w = unsafe &mut *self.tw1.get();
+        let w = self.tw1.get_mut();
         w.begin_one(self.tm.ts.len(), t);
         let (k17, k18) = (u64_val(skey_mix(17, 0)), u64_val(skey_mix(18, 0)));
         let mut next = pc.len();
@@ -14405,9 +14409,9 @@ extend Prover {
                                 let in_hyps = if ihnow != 0 {
                                     ps.inst_hyps_has(d, ihnow)
                                 } else {
-                                    simd_contains_u32(hyps.as_ptr(), hyps.len(), d)
+                                    simd_contains_u32(hyps.as_slice(), d)
                                 };
-                                if !in_hyps && !simd_contains_u32(extra.as_ptr(), extra.len(), d) {
+                                if !in_hyps && !simd_contains_u32(&extra, d) {
                                     extra.push(d);
                                 }
                             }
@@ -14502,13 +14506,9 @@ extend Prover {
                                 let in_hyps = if ihnow != 0 {
                                     ps.inst_hyps_has(f, ihnow)
                                 } else {
-                                    simd_contains_u32(hyps.as_ptr(), hyps.len(), f)
+                                    simd_contains_u32(hyps.as_slice(), f)
                                 };
-                                if !self.tm.is_true(f) && !in_hyps && !simd_contains_u32(
-                                    sfacts.as_ptr(),
-                                    sfacts.len(),
-                                    f,
-                                ) {
+                                if !self.tm.is_true(f) && !in_hyps && !simd_contains_u32(&sfacts, f) {
                                     sfacts.push(f);
                                     seqadd = true;
                                 }
@@ -14542,9 +14542,9 @@ extend Prover {
                         let in_hyps = if ihnow != 0 {
                             ps.inst_hyps_has(f, ihnow)
                         } else {
-                            simd_contains_u32(hyps.as_ptr(), hyps.len(), f)
+                            simd_contains_u32(hyps.as_slice(), f)
                         };
-                        if !self.tm.is_true(f) && !in_hyps && !simd_contains_u32(sfacts.as_ptr(), sfacts.len(), f) {
+                        if !self.tm.is_true(f) && !in_hyps && !simd_contains_u32(&sfacts, f) {
                             sfacts.push(f);
                             seqadd = true;
                         }
@@ -14563,9 +14563,9 @@ extend Prover {
                     let in_hyps = if ihnow != 0 {
                         ps.inst_hyps_has(dj, ihnow)
                     } else {
-                        simd_contains_u32(hyps.as_ptr(), hyps.len(), dj)
+                        simd_contains_u32(hyps.as_slice(), dj)
                     };
-                    if !in_hyps && !simd_contains_u32(extra.as_ptr(), extra.len(), dj) {
+                    if !in_hyps && !simd_contains_u32(&extra, dj) {
                         extra.push(dj);
                     }
                 }
@@ -14650,7 +14650,7 @@ extend Prover {
                 let ci = *self.qof.get(&q).unwrap();
                 let c = &self.qclo[ci as usize];
                 let (w, sg, own) = (c.w, c.sg, c.k);
-                let ex = ((unsafe &*c.cb).quants[c.qi as usize].flags & ir::QF_EXISTS) != 0;
+                let ex = (c.quant().flags & ir::QF_EXISTS) != 0;
                 let p = ps.inst_pol[q as usize];
                 // A quantifier only denied so far: a later round may state it.
                 if (p & pick(ex, 2u8, 1u8)) == 0 {
@@ -14679,7 +14679,7 @@ extend Prover {
                         if tg == own {
                             for x in 0..rlen {
                                 let t = unsafe rp[x];
-                                if t != own && !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
+                                if t != own && !simd_contains_u32(&cands, t) {
                                     cands.push(t);
                                 }
                             }
@@ -14716,7 +14716,7 @@ extend Prover {
                                             continue;
                                         }
                                         let t = unsafe t_args[(ux.a + 1) as usize];
-                                        if !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
+                                        if !simd_contains_u32(&cands, t) {
                                             cands.push(t);
                                         }
                                     }
@@ -14739,7 +14739,7 @@ extend Prover {
                                             continue;
                                         }
                                         let t = unsafe t_args[ux.a as usize];
-                                        if !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
+                                        if !simd_contains_u32(&cands, t) {
                                             cands.push(t);
                                         }
                                     }
@@ -14759,7 +14759,7 @@ extend Prover {
                                         continue;
                                     }
                                     let t = unsafe t_args[ux.a as usize];
-                                    if !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
+                                    if !simd_contains_u32(&cands, t) {
                                         cands.push(t);
                                     }
                                 }
@@ -14781,7 +14781,7 @@ extend Prover {
                                     continue;
                                 }
                                 let t = self.matched(tg, own, rx);
-                                if t != NONE && !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
+                                if t != NONE && !simd_contains_u32(&cands, t) {
                                     cands.push(t);
                                 }
                             }
@@ -14800,7 +14800,7 @@ extend Prover {
                 } else {
                     None
                 };
-                let incl = ((unsafe &*self.qclo[ci as usize].cb).quants[self.qclo[ci as usize].qi as usize].flags & ir::QF_INCLUSIVE) != 0;
+                let incl = (self.qclo[ci as usize].quant().flags & ir::QF_INCLUSIVE) != 0;
                 for x in 0..cands.len() {
                     let mut t = cands[x];
                     if mode == QI_MODEL {
@@ -14867,7 +14867,7 @@ extend Prover {
                         let in_hyps = if ihnow != 0 {
                             ps.inst_hyps_has(f, ihnow)
                         } else {
-                            simd_contains_u32(hyps.as_ptr(), hyps.len(), f)
+                            simd_contains_u32(hyps.as_slice(), f)
                         };
                         if !in_hyps {
                             hyps.push(f);
@@ -14971,12 +14971,12 @@ extend Prover {
     // The witnesses of the quantifiers `fill_sure_atoms` decides as a `forall` that holds or an
     // `exists` that fails: any value, no term an instance needs.
     fn idle_witnesses_into(self: &Self, out: &mut Vector<u32>) {
-        let ps = unsafe &*self.ps.get();
+        let ps = self.ps.get_ref();
         for j in 0..ps.sure_list.len() {
             let q = ps.sure_list[j];
             if let Some(ci) = self.qof.get(&q) {
                 let c = &self.qclo[(*ci) as usize];
-                let ex = ((unsafe &*c.cb).quants[c.qi as usize].flags & ir::QF_EXISTS) != 0;
+                let ex = (c.quant().flags & ir::QF_EXISTS) != 0;
                 if ps.sure_val[q as usize] == pick(ex, 2u8, 1u8) && c.k != NONE {
                     out.push(c.k);
                 }
@@ -14991,7 +14991,7 @@ extend Prover {
         if x.op != T_OR {
             return false;
         }
-        let ps = unsafe &*self.ps.get();
+        let ps = self.ps.get_ref();
         let now = ps.sure_now;
         for q in [x.a, x.b] {
             let y = self.tm.ref_at(q);
@@ -15206,7 +15206,7 @@ extend Prover {
         }
         let vs = *self.asm_src.get(&ci).unwrap();
         let (v, src) = ((vs >> 32) as u32, (vs & 0xFFFFFFFFu64) as u32);
-        let ex = ((unsafe &*self.qclo[ci as usize].cb).quants[self.qclo[ci as usize].qi as usize].flags & ir::QF_EXISTS) != 0;
+        let ex = (self.qclo[ci as usize].quant().flags & ir::QF_EXISTS) != 0;
         // The other assumed closures of the version, of a source the instance's claims are apart from.
         let mut cs2 = self.take_u32();
         for j in 0..self.asm_ci.len() {
@@ -15349,7 +15349,7 @@ extend Prover {
         self.put_u32(made);
         self.utrig_on = oo;
         self.chain_ovf = co;
-        let ex = ((unsafe &*self.qclo[ci as usize].cb).quants[self.qclo[ci as usize].qi as usize].flags & ir::QF_EXISTS) != 0;
+        let ex = (self.qclo[ci as usize].quant().flags & ir::QF_EXISTS) != 0;
         let inr = self.quant_range(ci, t);
         let out = self.tm.not(inr);
         let f0 = if ex {
@@ -15371,7 +15371,7 @@ extend Prover {
     fn quant_range(self: &mut Self, ci: u32, t: u32) u32 {
         let c = &self.qclo[ci as usize];
         let (lo, hi) = (c.lo, c.hi);
-        let incl = ((unsafe &*c.cb).quants[c.qi as usize].flags & ir::QF_INCLUSIVE) != 0;
+        let incl = (c.quant().flags & ir::QF_INCLUSIVE) != 0;
         let a = self.tm.cmp(T_LE, lo, t);
         let b = self.tm.cmp(pick(incl, T_LE, T_LT), t, hi);
         return self.tm.and(a, b);
@@ -15753,13 +15753,7 @@ extend Prover {
     }
 
     const fn fac_has(self: &Self, s: usize, l: usize, x: u32) bool {
-        return simd_contains_u32(
-            unsafe {
-                self.fac_pool.as_ptr() + s
-            },
-            l,
-            x,
-        );
+        return simd_contains_u32(self.fac_pool[s..s + l], x);
     }
 
     fn conjuncts_pool(self: &mut Self, f: u32, start: usize, depth: u32) {
@@ -15770,14 +15764,7 @@ extend Prover {
             self.conjuncts_pool(xa, start, depth + 1);
             self.conjuncts_pool(xb, start, depth + 1);
         } else if !self.tm.is_true(f) {
-            let ln = self.fac_pool.len() - start;
-            if !simd_contains_u32(
-                unsafe {
-                    self.fac_pool.as_ptr() + start
-                },
-                ln,
-                f,
-            ) {
+            if !simd_contains_u32(self.fac_pool[start..self.fac_pool.len()], f) {
                 self.fac_pool.push(f);
             }
         }
@@ -16221,7 +16208,7 @@ extend Prover {
         if let Some(c) = self.qof.get(&goal) {
             let ci = *c;
             let qc = &self.qclo[ci as usize];
-            if ((unsafe &*qc.cb).quants[qc.qi as usize].flags & ir::QF_EXISTS) != 0 {
+            if (qc.quant().flags & ir::QF_EXISTS) != 0 {
                 return NONE;
             }
             let lx = self.tm.at(qc.lo);
@@ -16247,7 +16234,7 @@ extend Prover {
         if self.fcond.len() == 0 {
             return conds;
         }
-        let w = unsafe &mut *self.tw1.get();
+        let w = self.tw1.get_mut();
         w.begin_one(self.tm.ts.len(), goal);
         let mut left = (LIN_MAX * 16) as usize;
         for _s in 0..LIN_MAX * 16 {
@@ -16289,7 +16276,7 @@ extend Prover {
         // The variables the path's facts name: a part on another (a quantifier's witness, a frame in its
         // body) holds per instance, not on the path.
         let mut vars = Map::<u32, bool>::new();
-        let w = unsafe &mut *self.tw1.get();
+        let w = self.tw1.get_mut();
         w.reset_epoch(self.tm.ts.len());
         w.stack.extend_copy(pc);
         let mut left = (LIN_MAX * 64) as usize;
@@ -18304,7 +18291,7 @@ extend Prover {
             return false;
         }
         let n = self.ast_of(d.module).at_const(d.node);
-        return n.kind == NodeKind::NODE_CONST && !unsafe n.as_data.const_def.is_static_mut;
+        return n.kind == NodeKind::NODE_CONST && !n.as_const_def().is_static_mut;
     }
 
     // The value place `pl` of body `cb` holds. `all`: every whole local is modeled (a callee frame).
@@ -18806,7 +18793,7 @@ extend Prover {
                     if k == NodeKind::NODE_STRUCT || k == NodeKind::NODE_ENUM {
                         let gs = da.ext(it.decl).aggregate.generics;
                         for i in 0..gs.len.min(it.n) {
-                            let g = unsafe da.list(gs)[i as usize];
+                            let g = da.list(gs)[i as usize];
                             let (am, at) = self.resolve(bm, it.args[i as usize]);
                             binds.push(it.module as u64 << 32 | g as u64);
                             binds.push(am as u64 << 32 | at as u64);
@@ -19188,12 +19175,12 @@ extend Prover {
         if da.at_const(dn).kind != NodeKind::NODE_STRUCT {
             return -1;
         }
-        let ag = unsafe da.ext(dn).aggregate;
+        let ag = da.ext_agg(dn);
         if ag.is_tuple {
             return -1;
         }
         for j in 0..ag.members.len {
-            if unsafe da.list(ag.members)[j as usize] == sub {
+            if da.list(ag.members)[j as usize] == sub {
                 return j;
             }
         }
@@ -20578,12 +20565,12 @@ extend Prover {
         let mut stat = false;
         // The struct's `free`, its type arguments bound.
         let mut binds = Vector::<u64>::new();
-        let ag = unsafe self.ast_of(dm).ext(dn).aggregate;
+        let ag = self.ast_of(dm).ext_agg(dn);
         if y.kind == TypeKind::TYPE_INSTANCE {
             let it = *self.ast_of(rm).instance(y.as_data.inst);
             for i in 0..ag.generics.len {
                 if i as u8 < it.n {
-                    binds.push(dm as u64 << 32 | (unsafe self.ast_of(dm).list(ag.generics)[i as usize]) as u64);
+                    binds.push(dm as u64 << 32 | self.ast_of(dm).list(ag.generics)[i as usize] as u64);
                     binds.push(rm as u64 << 32 | it.args[i as usize] as u64);
                 }
             }
@@ -20628,7 +20615,7 @@ extend Prover {
         let n0 = self.subst.len();
         self.subst.extend_copy(&binds);
         for k in 0..ag.members.len {
-            let mt = self.ast_of(dm).member_ty(unsafe self.ast_of(dm).list(ag.members)[k as usize]);
+            let mt = self.ast_of(dm).member_ty(self.ast_of(dm).list(ag.members)[k as usize]);
             let f = self.drop_foot(dm, mt);
             if f == FP_ALL {
                 self.subst.truncate_copy(n0);
@@ -20677,7 +20664,7 @@ extend Prover {
         let items = ia.ext(fi.node).interface_def.items;
         let mut fm = NODE_NONE;
         for j in 0..items.len {
-            let it = unsafe ia.list(items)[j as usize];
+            let it = ia.list(items)[j as usize];
             if ia.at_const(it).kind == NodeKind::NODE_FUNCTION && self.text(
                 fi.module,
                 ia.at_const(ia.ext_name(it)).span,
@@ -20826,7 +20813,7 @@ extend Prover {
         ).has_ast || self.ast_of(dm).at_const(dn).kind != NodeKind::NODE_STRUCT {
             return 0, TYPE_NONE;
         }
-        let ag = unsafe self.ast_of(dm).ext(dn).aggregate;
+        let ag = self.ast_of(dm).ext_agg(dn);
         if ag.is_union || k >= ag.members.len {
             return 0, TYPE_NONE;
         }
@@ -20834,12 +20821,12 @@ extend Prover {
             let it = *self.ast_of(rm).instance(y.as_data.inst);
             for i in 0..ag.generics.len {
                 if i as u8 < it.n {
-                    bind.push(dm as u64 << 32 | (unsafe self.ast_of(dm).list(ag.generics)[i as usize]) as u64);
+                    bind.push(dm as u64 << 32 | self.ast_of(dm).list(ag.generics)[i as usize] as u64);
                     bind.push(rm as u64 << 32 | it.args[i as usize] as u64);
                 }
             }
         }
-        return dm, self.ast_of(dm).member_ty(unsafe self.ast_of(dm).list(ag.members)[k as usize]);
+        return dm, self.ast_of(dm).member_ty(self.ast_of(dm).list(ag.members)[k as usize]);
     }
 
     // Record the frame of epoch `ep` that a call or a drop made from epoch `old`: the regions `fp_eval`
@@ -21323,8 +21310,8 @@ extend Prover {
         let (dm, dn) = self.decl_of(rm, rt);
         if !whole && (y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_INSTANCE) && dn != NODE_NONE && self.pkg().modules.at(
             dm as usize,
-        ).has_ast && self.ast_of(dm).at_const(dn).kind == NodeKind::NODE_STRUCT && !(unsafe self.ast_of(dm).ext(dn).aggregate).is_union {
-            let ag = unsafe self.ast_of(dm).ext(dn).aggregate;
+        ).has_ast && self.ast_of(dm).at_const(dn).kind == NodeKind::NODE_STRUCT && !self.ast_of(dm).ext_agg(dn).is_union {
+            let ag = self.ast_of(dm).ext_agg(dn);
             for k in 0..ag.members.len {
                 let mut free = self.tm.boolean(true);
                 for j in 0..rb.len() {
@@ -21332,7 +21319,7 @@ extend Prover {
                         free = self.tm.and(free, self.tm.cmp(T_NE, r, rb[j]));
                     }
                 }
-                let (am, mty) = self.field_ty_in(dm, dn, rm, y, unsafe self.ast_of(dm).list(ag.members)[k as usize]);
+                let (am, mty) = self.field_ty_in(dm, dn, rm, y, self.ast_of(dm).list(ag.members)[k as usize]);
                 if mty == TYPE_NONE {
                     continue;
                 }
@@ -21352,7 +21339,7 @@ extend Prover {
                     }
                 }
                 for q in 0..gs.len {
-                    let gf = unsafe self.ast_of(dm).list(gs)[q as usize];
+                    let gf = self.ast_of(dm).list(gs)[q as usize];
                     let (am, mty) = self.field_ty_in(dm, dn, rm, y, gf);
                     if mty == TYPE_NONE {
                         continue;
@@ -21375,11 +21362,11 @@ extend Prover {
         if my.kind != TypeKind::TYPE_GENERIC || y.kind != TypeKind::TYPE_INSTANCE {
             return dm, mt;
         }
-        let ag = unsafe self.ast_of(dm).ext(dn).aggregate;
+        let ag = self.ast_of(dm).ext_agg(dn);
         let it = *self.ast_of(rm).instance(y.as_data.inst);
         let mut a = TYPE_NONE;
         for i in 0..ag.generics.len {
-            if unsafe self.ast_of(dm).list(ag.generics)[i as usize] == my.as_data.decl && i as u8 < it.n {
+            if self.ast_of(dm).list(ag.generics)[i as usize] == my.as_data.decl && i as u8 < it.n {
                 a = it.args[i as usize];
             }
         }
@@ -21400,20 +21387,20 @@ extend Prover {
         ).has_ast || self.ast_of(dm).at_const(dn).kind != NodeKind::NODE_STRUCT || dm == self.wcore.mid && dn == self.wcore.node {
             return now;
         }
-        let ag = unsafe self.ast_of(dm).ext(dn).aggregate;
+        let ag = self.ast_of(dm).ext_agg(dn);
         if ag.is_union {
             return now;
         }
         let mut out = fixed;
         for j in 0..ag.members.len {
-            let mt = self.ast_of(dm).member_ty(unsafe self.ast_of(dm).list(ag.members)[j as usize]);
+            let mt = self.ast_of(dm).member_ty(self.ast_of(dm).list(ag.members)[j as usize]);
             let my = *self.ast_of(dm).type_at(mt);
             // A member of a type parameter: the instance's argument.
             let (am, at) = if my.kind == TypeKind::TYPE_GENERIC && y.kind == TypeKind::TYPE_INSTANCE {
                 let it = *self.ast_of(rm).instance(y.as_data.inst);
                 let mut a = TYPE_NONE;
                 for i in 0..ag.generics.len {
-                    if unsafe self.ast_of(dm).list(ag.generics)[i as usize] == my.as_data.decl && i as u8 < it.n {
+                    if self.ast_of(dm).list(ag.generics)[i as usize] == my.as_data.decl && i as u8 < it.n {
                         a = it.args[i as usize];
                     }
                 }
@@ -21639,7 +21626,7 @@ extend Prover {
         if t.callee.node != NODE_NONE && (t.callee.node & NODE_BODY) == 0 {
             self.note_read(t.callee);
         }
-        return unsafe (*self.shared().caps).may_keep(self.p, t, j);
+        return unsafe (*self.shared().caps).may_keep(unsafe &*self.p, t, j);
     }
 
     // Whether parameter `j` of call `t`'s callee is a reference of an elided lifetime: a region of its own,
@@ -21657,7 +21644,7 @@ extend Prover {
         if j >= ps.len {
             return false;
         }
-        let tyn = a.at_const(unsafe a.list(ps)[j as usize]).as_data.parameter.ty;
+        let tyn = a.at_const(a.list(ps)[j as usize]).as_data.parameter.ty;
         if tyn == NODE_NONE {
             return false;
         }
@@ -21665,7 +21652,7 @@ extend Prover {
         if !(n.kind == NodeKind::NODE_REFERENCE_TYPE && n.as_data.indirect_type.lifetime == NODE_NONE) {
             return false;
         }
-        return unsafe n.as_data.indirect_type.qualifier != TypeQualifier::TYPE_QUAL_MUT || !self.callee_may_keep(t, j);
+        return n.as_indirect_type().qualifier != TypeQualifier::TYPE_QUAL_MUT || !self.callee_may_keep(t, j);
     }
 
     // The call of block `blk` returned: the borrows that end with it (`copen`) end, and a local no other
@@ -22121,9 +22108,9 @@ extend Prover {
                 return NONE;
             }
             let pn = if j < eg.len {
-                unsafe a.list(eg)[j as usize]
+                a.list(eg)[j as usize]
             } else {
-                unsafe a.list(fg)[(j - eg.len) as usize]
+                a.list(fg)[(j - eg.len) as usize]
             };
             binds.push(d.module as u64 << 32 | pn as u64);
             binds.push(m2 as u64 << 32 | t2 as u64);
@@ -22219,9 +22206,9 @@ extend Prover {
             return;
         }
         let a = self.ast_of(dm);
-        let ag = unsafe a.ext(dn).aggregate;
+        let ag = a.ext_agg(dn);
         for j in 0..ag.members.len {
-            if a.attr_of(unsafe a.list(ag.members)[j as usize], AttrKind::ATTR_COUNTER) != null {
+            if a.attr_of(a.list(ag.members)[j as usize], AttrKind::ATTR_COUNTER) != null {
                 out.push(j);
             }
         }
@@ -22240,7 +22227,7 @@ extend Prover {
             }
             let (dm, dn) = self.decl_of(m, ty);
             let a = self.ast_of(dm);
-            let f = unsafe a.list(a.ext(dn).aggregate.members)[fi as usize];
+            let f = a.list(a.ext(dn).aggregate.members)[fi as usize];
             let at = a.attr_of(f, AttrKind::ATTR_COUNTER);
             let name = self.text(dm, unsafe (*at).str_span);
             let gn = self.pkg().lookup_own(dm, name, false);
@@ -22538,7 +22525,7 @@ extend Prover {
                 ) {
                     return NONE;
                 }
-                binds.push(gd.module as u64 << 32 | (unsafe self.ast_of(gd.module).list(fg)[j as usize]) as u64);
+                binds.push(gd.module as u64 << 32 | self.ast_of(gd.module).list(fg)[j as usize] as u64);
                 binds.push(am as u64 << 32 | at as u64);
             }
         } else if fg.len != 0 {
@@ -23245,7 +23232,7 @@ extend Prover {
     // where its atom does) and through the definitions of the calls it names, whatever their paths (a
     // definition `r == value` gives `value`), as `held_g_at` walks claims.
     fn closures_in(self: &mut Self, f: u32, out: &mut Vector<u32>, depth: u32) {
-        let w = unsafe &mut *self.tw1.get();
+        let w = self.tw1.get_mut();
         w.begin_one(self.tm.ts.len(), f);
         let mut left: usize = 4096;
         for _k in 0..4096 {
@@ -23363,7 +23350,7 @@ extend Prover {
         if let Some(c) = self.qof.get(&t) {
             let ci = *c;
             let k = self.qclo[ci as usize].k;
-            let ex = ((unsafe &*self.qclo[ci as usize].cb).quants[self.qclo[ci as usize].qi as usize].flags & ir::QF_EXISTS) != 0;
+            let ex = (self.qclo[ci as usize].quant().flags & ir::QF_EXISTS) != 0;
             if !ex && k != NONE && g != NONE {
                 let inr = self.quant_range(ci, k);
                 let mut pc1 = Vector::<u32>::new();
@@ -23397,7 +23384,7 @@ extend Prover {
         let mut hs = Vector::<u32>::new();
         self.held_in(t, v, &mut hs);
         for j in 0..hs.len() {
-            let ps = unsafe &mut *self.ps.get();
+            let ps = self.ps.get_mut();
             ps.sf_now = ps.sf_now.wrapping_add(1);
             if ps.sf_now == 0 {
                 zero_vec(&mut ps.sf_stamp);
@@ -23423,7 +23410,7 @@ extend Prover {
         if t == h {
             return self.tm.boolean(false);
         }
-        let ps = unsafe &mut *self.ps.get();
+        let ps = self.ps.get_mut();
         let ti = t as usize;
         if ti < ps.sf_stamp.len() && ps.sf_stamp[ti] == sf_now {
             return ps.sf_val[ti];
@@ -23470,7 +23457,7 @@ extend Prover {
             } else {
                 self.qclo[c as usize].k
             };
-            if self.hg_exact && k != NONE && ((unsafe &*self.qclo[c as usize].cb).quants[self.qclo[c as usize].qi as usize].flags & ir::QF_EXISTS) == 0 {
+            if self.hg_exact && k != NONE && (self.qclo[c as usize].quant().flags & ir::QF_EXISTS) == 0 {
                 let inr = self.quant_range(c, k);
                 let mut pc1 = Vector::<u32>::new();
                 pc1.push(inr);
@@ -23486,7 +23473,7 @@ extend Prover {
         } else {
             t
         };
-        let ps2 = unsafe &mut *self.ps.get();
+        let ps2 = self.ps.get_mut();
         if ti >= ps2.sf_stamp.len() {
             let nl = (ti + 1).max(ps2.sf_stamp.len() * 2);
             vec_grow_zero_u16(&mut ps2.sf_stamp, nl);
@@ -24493,7 +24480,7 @@ extend Prover {
         if da.at_const(dn).kind != NodeKind::NODE_STRUCT {
             return 0;
         }
-        return (unsafe da.ext(dn).aggregate).members.len;
+        return da.ext_agg(dn).members.len;
     }
 
     // The layout key of the first member of struct type `ty` (module `m`) where that member is `@ordered`
@@ -24514,18 +24501,15 @@ extend Prover {
         if da.at_const(dn).kind != NodeKind::NODE_STRUCT {
             return 0;
         }
-        let ag = unsafe da.ext(dn).aggregate;
-        if ag.members.len == 0 || ag.members.len > 1 && da.attr_of(
-            unsafe da.list(ag.members)[0],
-            AttrKind::ATTR_ORDERED,
-        ) == null {
+        let ag = da.ext_agg(dn);
+        if ag.members.len == 0 || ag.members.len > 1 && da.attr_of(da.list(ag.members)[0], AttrKind::ATTR_ORDERED) == null {
             return 0;
         }
-        let mt = da.member_ty(unsafe da.list(ag.members)[0]);
+        let mt = da.member_ty(da.list(ag.members)[0]);
         let mut bind = Vector::<u64>::new();
         for i in 0..ag.generics.len {
             if i as u8 < n {
-                bind.push(dm as u64 << 32 | (unsafe da.list(ag.generics)[i as usize]) as u64);
+                bind.push(dm as u64 << 32 | da.list(ag.generics)[i as usize] as u64);
                 bind.push(m1 as u64 << 32 | args[i as usize] as u64);
             }
         }
@@ -26233,17 +26217,17 @@ extend Prover {
         if val == NODE_NONE || a.at_const(val).kind != NodeKind::NODE_ARRAY_LITERAL {
             return NONE;
         }
-        let al = unsafe a.at_const(val).as_data.array_literal;
+        let al = a.at_const(val).as_array_literal();
         let en = if al.repeat {
             if al.elements.len == 0 {
                 return NONE;
             }
-            unsafe a.list(al.elements)[0]
+            a.list(al.elements)[0]
         } else {
             if iv as u64 >= al.elements.len as u64 {
                 return NONE;
             }
-            unsafe a.list(al.elements)[iv as usize]
+            a.list(al.elements)[iv as usize]
         };
         if en == NODE_NONE || a.at_const(en).kind != NodeKind::NODE_LITERAL {
             return NONE;
@@ -26303,7 +26287,7 @@ extend Prover {
         if val == NODE_NONE || a.at_const(val).kind != NodeKind::NODE_ARRAY_LITERAL {
             return 0;
         }
-        let al = unsafe a.at_const(val).as_data.array_literal;
+        let al = a.at_const(val).as_array_literal();
         if al.repeat {
             return 0;
         }
@@ -26533,7 +26517,7 @@ extend Prover {
             }
             self.unify(found.module, tt, m, t, binds, 0);
             for j in 0..eg.len {
-                if !binds.contains(&(found.module as u64 << 32 | (unsafe fa.list(eg)[j as usize]) as u64)) {
+                if !binds.contains(&(found.module as u64 << 32 | fa.list(eg)[j as usize] as u64)) {
                     return none;
                 }
             }
@@ -26662,7 +26646,7 @@ extend Prover {
                 let a = self.ast_of(em);
                 let items = a.ext(e).extend_def.items;
                 for q in 0..items.len {
-                    let f = unsafe a.list(items)[q as usize];
+                    let f = a.list(items)[q as usize];
                     if a.at_const(f).kind == NodeKind::NODE_FUNCTION && self.text(em, a.at_const(a.ext_name(f)).span) == name {
                         return DefId { module: em, node: f };
                     }
@@ -26687,13 +26671,13 @@ extend Prover {
             return NONE;
         }
         let sm = y2.module;
-        let ag = unsafe self.ast_of(sm).ext(y2.as_data.decl).aggregate;
+        let ag = self.ast_of(sm).ext_agg(y2.as_data.decl);
         if ag.is_union {
             return NONE;
         }
         let mut f = self.tm.boolean(true);
         for k in 0..ag.members.len {
-            let mt = self.ast_of(sm).member_ty(unsafe self.ast_of(sm).list(ag.members)[k as usize]);
+            let mt = self.ast_of(sm).member_ty(self.ast_of(sm).list(ag.members)[k as usize]);
             let (mw, msg) = self.ty_of(sm, mt);
             let mk = self.ast_of(sm).type_at(mt).kind;
             let key = self.tm.int(wide(k), 64, false);
@@ -26729,7 +26713,7 @@ extend Prover {
             return NONE;
         }
         let sm = y2.module;
-        let ag = unsafe self.ast_of(sm).ext(y2.as_data.decl).aggregate;
+        let ag = self.ast_of(sm).ext_agg(y2.as_data.decl);
         if ag.is_union {
             return NONE;
         }
@@ -26737,11 +26721,11 @@ extend Prover {
         let mut k = ag.members.len;
         while k > 0 {
             k -= 1;
-            let mt = self.ast_of(sm).member_ty(unsafe self.ast_of(sm).list(ag.members)[k as usize]);
+            let mt = self.ast_of(sm).member_ty(self.ast_of(sm).list(ag.members)[k as usize]);
             let (mw, msg) = self.ty_of(sm, mt);
             let my = *self.ast_of(sm).type_at(mt);
             let bt = if my.kind == TypeKind::TYPE_BUILTIN && !my.has_pat() {
-                unsafe my.as_data.builtin
+                my.builtin()
             } else {
                 BuiltinType::BT_VOID
             };
@@ -26772,7 +26756,7 @@ extend Prover {
         let items = a.ext(self.weq.node).interface_def.items;
         let mut d = NODE_NONE;
         for j in 0..items.len {
-            let f = unsafe a.list(items)[j as usize];
+            let f = a.list(items)[j as usize];
             if a.at_const(f).kind == NodeKind::NODE_FUNCTION && self.text(self.weq.mid, a.at_const(a.ext_name(f)).span) == "eq" {
                 d = f;
             }
@@ -26806,7 +26790,7 @@ extend Prover {
         let sup = iface.mid as u64 << 32 | iface.node as u64;
         let bs = ga.ext(y.as_data.decl).generic_param.bounds;
         for k in 0..bs.len {
-            let bd = ga.resolution_def(unsafe ga.list(bs)[k as usize]);
+            let bd = ga.resolution_def(ga.list(bs)[k as usize]);
             if bd.node != NODE_NONE && self.iface_within(bd.module as u64 << 32 | bd.node as u64, sup, 0) {
                 return true;
             }
@@ -26840,7 +26824,7 @@ extend Prover {
         let items = a.ext(self.word.node).interface_def.items;
         let mut d = NODE_NONE;
         for j in 0..items.len {
-            let f = unsafe a.list(items)[j as usize];
+            let f = a.list(items)[j as usize];
             if a.at_const(f).kind == NodeKind::NODE_FUNCTION && self.text(self.word.mid, a.at_const(a.ext_name(f)).span) == "less" {
                 d = f;
             }
@@ -26866,7 +26850,7 @@ extend Prover {
         let items = a.ext(self.weq.node).interface_def.items;
         let mut d = NODE_NONE;
         for j in 0..items.len {
-            let f = unsafe a.list(items)[j as usize];
+            let f = a.list(items)[j as usize];
             if a.at_const(f).kind == NodeKind::NODE_FUNCTION && self.text(self.weq.mid, a.at_const(a.ext_name(f)).span) == "equiv" {
                 d = f;
             }
@@ -26900,7 +26884,7 @@ extend Prover {
             let (rm, rt) = self.resolve(m, ty);
             let ry = *self.ast_of(rm).type_at(rt);
             let bt = if ry.kind == TypeKind::TYPE_BUILTIN && !ry.has_pat() {
-                unsafe ry.as_data.builtin
+                ry.builtin()
             } else {
                 BuiltinType::BT_VOID
             };
@@ -27016,7 +27000,7 @@ extend Prover {
             }
             let bs = ga.ext(y.as_data.decl).generic_param.bounds;
             for j in 0..bs.len {
-                let bd = ga.resolution_def(unsafe ga.list(bs)[j as usize]);
+                let bd = ga.resolution_def(ga.list(bs)[j as usize]);
                 if bd.node != NODE_NONE && self.iface_within(bd.module as u64 << 32 | bd.node as u64, eqk, 0) {
                     return true;
                 }
@@ -27061,14 +27045,14 @@ extend Prover {
         let mut out = Vector::<u64>::new();
         let gs = a.ext(e).extend_def.generics;
         for j in 0..gs.len {
-            let g = unsafe a.list(gs)[j as usize];
+            let g = a.list(gs)[j as usize];
             if a.at_const(g).kind != NodeKind::NODE_GENERIC_PARAM {
                 continue;
             }
             let mut needs = false;
             let bs = a.ext(g).generic_param.bounds;
             for q in 0..bs.len {
-                let bd = a.resolution_def(unsafe a.list(bs)[q as usize]);
+                let bd = a.resolution_def(a.list(bs)[q as usize]);
                 needs = needs || bd.node != NODE_NONE && self.iface_within(
                     bd.module as u64 << 32 | bd.node as u64,
                     eqk,
@@ -27179,7 +27163,7 @@ extend Prover {
         let e = a.container_of(d.node);
         let gs = a.ext(e).extend_def.generics;
         for j in 0..gs.len {
-            let g = unsafe a.list(gs)[j as usize];
+            let g = a.list(gs)[j as usize];
             if a.at_const(g).kind == NodeKind::NODE_GENERIC_PARAM {
                 out.push(d.module as u64 << 32 | g as u64);
             }
@@ -27233,7 +27217,7 @@ extend Prover {
         let (rm, rt) = self.resolve(m, ty);
         let ry = *self.ast_of(rm).type_at(rt);
         if ry.kind == TypeKind::TYPE_BUILTIN && !ry.has_pat() {
-            let bt = unsafe ry.as_data.builtin;
+            let bt = ry.builtin();
             return self.tm.boolean(
                 bt == BuiltinType::BT_BOOL || bt == BuiltinType::BT_CHAR || bt as u32 >= BuiltinType::BT_I8 as u32 && bt as u32 <= BuiltinType::BT_USIZE as u32,
             );
@@ -27272,9 +27256,9 @@ extend Prover {
         let mut kty = TYPE_NONE;
         {
             let da = self.ast_of(dy.module);
-            let ag = unsafe da.ext(dy.as_data.decl).aggregate;
+            let ag = da.ext_agg(dy.as_data.decl);
             for j in 0..ag.members.len {
-                let mb = unsafe da.list(ag.members)[j as usize];
+                let mb = da.list(ag.members)[j as usize];
                 let nm = self.text(dy.module, da.at_const(da.at_const(mb).as_data.field.name).span);
                 if nm == "name" {
                     ni = j;
@@ -27295,7 +27279,7 @@ extend Prover {
             let vs = ta.ext(tag.node).aggregate.members;
             let mut ord: i64 = 0;
             for v in 0..vs.len {
-                let vn = unsafe ta.list(vs)[v as usize];
+                let vn = ta.list(vs)[v as usize];
                 if ta.at_const(vn).kind != NodeKind::NODE_VARIANT {
                     continue;
                 }
@@ -27371,7 +27355,7 @@ extend Prover {
             }
             return t;
         }
-        let bt = unsafe ry.as_data.builtin;
+        let bt = ry.builtin();
         let (ord, nlen) = switch bt {
             BuiltinType::BT_BOOL => (lo.ob, 4i64),
             BuiltinType::BT_I8 => (lo.oi, 2i64),
@@ -27468,13 +27452,13 @@ extend Prover {
         }
         let gs = a.ext(e).extend_def.generics;
         for j in 0..gs.len {
-            let g = unsafe a.list(gs)[j as usize];
+            let g = a.list(gs)[j as usize];
             if g != y.as_data.decl {
                 continue;
             }
             let bs = a.ext(g).generic_param.bounds;
             for k in 0..bs.len {
-                let bd = a.resolution_def(unsafe a.list(bs)[k as usize]);
+                let bd = a.resolution_def(a.list(bs)[k as usize]);
                 if bd.node == NODE_NONE || !self.conforms(bd, dm, dn, rm, rt, depth + 1) {
                     return false;
                 }
@@ -27499,7 +27483,7 @@ extend Prover {
         }
         let bs = a.ext(n).interface_def.bounds;
         for k in 0..bs.len {
-            let bd = a.resolution_def(unsafe a.list(bs)[k as usize]);
+            let bd = a.resolution_def(a.list(bs)[k as usize]);
             if bd.node != NODE_NONE && self.iface_within(bd.module as u64 << 32 | bd.node as u64, sup, depth + 1) {
                 return true;
             }
@@ -27519,7 +27503,7 @@ extend Prover {
                     let ikey = i.module as u64 << 32 | i.node as u64;
                     let bs = ga.ext(gn).generic_param.bounds;
                     for j in 0..bs.len {
-                        let bd = ga.resolution_def(unsafe ga.list(bs)[j as usize]);
+                        let bd = ga.resolution_def(ga.list(bs)[j as usize]);
                         if bd.node != NODE_NONE && self.iface_within(bd.module as u64 << 32 | bd.node as u64, ikey, 0) {
                             return true;
                         }
@@ -27599,17 +27583,17 @@ extend Prover {
         if da.at_const(dn).kind != NodeKind::NODE_STRUCT {
             return;
         }
-        let ag = unsafe da.ext(dn).aggregate;
+        let ag = da.ext_agg(dn);
         if ag.is_union || ag.is_tuple || ag.members.len as u64 > ETA_MAX {
             return;
         }
         let mut mts = Vector::<TypeId>::with_capacity(ag.members.len as usize);
         for j in 0..ag.members.len {
-            mts.push(da.member_ty(unsafe da.list(ag.members)[j as usize]));
+            mts.push(da.member_ty(da.list(ag.members)[j as usize]));
         }
         let mut gens = Vector::<NodeId>::with_capacity(ag.generics.len as usize);
         for j in 0..ag.generics.len {
-            gens.push(unsafe da.list(ag.generics)[j as usize]);
+            gens.push(da.list(ag.generics)[j as usize]);
         }
         let mut binds = self.subst.clone();
         if y.kind == TypeKind::TYPE_INSTANCE {
@@ -27822,7 +27806,7 @@ extend Prover {
         // A builtin by its kind (`*mut void` of two modules is one type), a struct or an enum by its
         // declaration; a pattern type by its id.
         if !y.has_pat() && y.kind == TypeKind::TYPE_BUILTIN {
-            return skey_mix(skey_mix(14, 0), (unsafe y.as_data.builtin) as u64);
+            return skey_mix(skey_mix(14, 0), y.builtin() as u64);
         }
         if !y.has_pat() && (y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM) {
             return skey_mix(skey_mix(15, 0), y.module as u64 << 32 | y.as_data.decl as u64);
@@ -27836,8 +27820,8 @@ extend Prover {
             k = skey_mix(k, dv.to_i64() as u64);
             k = skey_mix(k, dv.shr(64).to_i64() as u64);
             for i in 0..l.n {
-                let p = unsafe l.p[i as usize];
-                let c = unsafe l.c[i as usize];
+                let p = l.p[i as usize];
+                let c = l.c[i as usize];
                 k = skey_mix(k, p.module as u64 << 32 | p.node as u64);
                 k = skey_mix(k, c.to_i64() as u64);
                 k = skey_mix(k, c.shr(64).to_i64() as u64);
@@ -28145,16 +28129,16 @@ extend Prover {
         if da.at_const(dn).kind != NodeKind::NODE_STRUCT {
             return true;
         }
-        let ag = unsafe da.ext(dn).aggregate;
+        let ag = da.ext_agg(dn);
         if i >= ag.generics.len {
             return true;
         }
-        let g = unsafe da.list(ag.generics)[i as usize];
+        let g = da.list(ag.generics)[i as usize];
         // A cycle through a member's type counts as a use.
         self.pb_memo.insert(key, 3);
         let mut r = false;
         for j in 0..ag.members.len {
-            let mt = self.ast_of(dm).member_ty(unsafe self.ast_of(dm).list(ag.members)[j as usize]);
+            let mt = self.ast_of(dm).member_ty(self.ast_of(dm).list(ag.members)[j as usize]);
             r = r || self.ty_bytes_use(dm, mt, dm, g, 0);
         }
         self.pb_memo.insert(key, pick(r, 2u8, 1u8));
@@ -28508,7 +28492,7 @@ extend Prover {
         if dn == NODE_NONE {
             return v;
         }
-        let ag = unsafe self.ast_of(dm).ext(dn).aggregate;
+        let ag = self.ast_of(dm).ext_agg(dn);
         if ag.is_tuple {
             return v;
         }
@@ -28516,7 +28500,7 @@ extend Prover {
         self.member_types(m, ty, &mut mts);
         let mut out = v;
         for j in 0..ag.members.len {
-            let f = unsafe self.ast_of(dm).list(ag.members)[j as usize];
+            let f = self.ast_of(dm).list(ag.members)[j as usize];
             if self.ast_of(dm).attr_of(f, AttrKind::ATTR_OWNED) != null {
                 if cells && j as usize < mts.len() {
                     let (pm, pt) = ((mts[j as usize] >> 32) as ModuleId, (mts[j as usize] & 0xFFFFFFFFu64) as TypeId);
@@ -28582,9 +28566,9 @@ extend Prover {
         let da = self.ast_of(dm);
         let mut res = false;
         if da.at_const(dn).kind == NodeKind::NODE_STRUCT {
-            let ag = unsafe da.ext(dn).aggregate;
+            let ag = da.ext_agg(dn);
             for j in 0..ag.members.len {
-                let f = unsafe da.list(ag.members)[j as usize];
+                let f = da.list(ag.members)[j as usize];
                 if da.attr_of(f, AttrKind::ATTR_OWNED) != null {
                     res = true;
                     break;
@@ -28596,7 +28580,7 @@ extend Prover {
                 } else {
                     let mut at = TYPE_NONE;
                     for i in 0..ag.generics.len {
-                        if unsafe da.list(ag.generics)[i as usize] == my.as_data.decl && i as u8 < inst.n {
+                        if da.list(ag.generics)[i as usize] == my.as_data.decl && i as u8 < inst.n {
                             at = inst.args[i as usize];
                         }
                     }
@@ -28880,7 +28864,7 @@ extend Prover {
         let gs = self.ast_of(dm).ghosts_of(dn);
         let mut v = nv;
         for q in 0..gs.len {
-            let gf = unsafe self.ast_of(dm).list(gs)[q as usize];
+            let gf = self.ast_of(dm).list(gs)[q as usize];
             let (am, mty) = self.field_ty_in(dm, dn, rm, y, gf);
             if mty == TYPE_NONE {
                 continue;
@@ -34378,7 +34362,7 @@ extend Prover {
             i += 1;
         }
         let min_c = a.conds.len().min(b.conds.len());
-        let k = simd_prefix_eq_u32(a.conds.as_ptr(), b.conds.as_ptr(), min_c);
+        let k = simd_prefix_eq_u32(&a.conds, &b.conds, min_c);
         let nt = self.tm.ts.len();
         let ps = unsafe &mut *self.ps.get();
         if ps.na_lits_stamp.len() < nt {
@@ -34410,13 +34394,13 @@ extend Prover {
         }
         let mut cb = self.tm.boolean(true);
         let bclen = b.conds.len();
-        let bcp = b.conds.as_ptr();
-        let stp = ps.na_lits_stamp.as_ptr();
-        let vlp = ps.na_lits_val.as_ptr();
+        let bcp = b.conds.as_slice();
+        let stp = ps.na_lits_stamp.as_slice();
+        let vlp = ps.na_lits_val.as_slice();
         for j in k..bclen {
-            let f = unsafe bcp[j];
+            let f = bcp[j];
             let fi = f as usize;
-            if unsafe stp[fi] != mnow || unsafe vlp[fi] != 2 {
+            if stp[fi] != mnow || vlp[fi] != 2 {
                 cb = self.tm.and(cb, f);
             }
         }
@@ -34525,7 +34509,7 @@ extend Prover {
             i += 1;
         }
         let min_c = a.conds.len().min(b.conds.len());
-        let k = simd_prefix_eq_u32(a.conds.as_ptr(), b.conds.as_ptr(), min_c);
+        let k = simd_prefix_eq_u32(&a.conds, &b.conds, min_c);
         let nt = self.tm.ts.len();
         let ps = unsafe &mut *self.ps.get();
         if ps.na_lits_stamp.len() < nt {
@@ -37003,7 +36987,7 @@ extend Prover {
     fn op_facts(self: &mut Self, goal: u32, hyps: &mut Vector<u32>, goal_only: bool, deep: bool) {
         let bp = self.tm.bitty.as_ptr();
         let mut found = self.take_u32();
-        let w = unsafe &mut *self.tw1.get();
+        let w = self.tw1.get_mut();
         w.reset_epoch(self.tm.ts.len());
         if (unsafe bp[goal as usize] & 4) != 0 {
             w.stack.push(goal);
@@ -38178,8 +38162,8 @@ extend Prover {
         }
         let c = self.tm.num(&ct);
         let mut e = t.a;
-        let mut lin = replace(unsafe &mut *self.s_lin.get(), Vector::<LinTerm>::new());
-        let mut st = replace(unsafe &mut *self.s_lin_st.get(), Vector::<LinTerm>::new());
+        let mut lin = replace(self.s_lin.get_mut(), Vector::<LinTerm>::new());
+        let mut st = replace(self.s_lin_st.get_mut(), Vector::<LinTerm>::new());
         for _round in 0..MULTIPLE_ROUNDS {
             lin.clear_copy();
             let mut k = Num::zero();
@@ -38617,7 +38601,7 @@ extend Prover {
             let (m2, t2) = self.resolve(cm, cb.targ_pool[t.targs_start as usize]);
             let ry = *self.ast_of(m2).type_at(t2);
             let bt = if ry.kind == TypeKind::TYPE_BUILTIN && !ry.has_pat() {
-                unsafe ry.as_data.builtin
+                ry.builtin()
             } else {
                 BuiltinType::BT_VOID
             };
@@ -40820,7 +40804,7 @@ extend Prover {
         let ms = a.ext(self.vecl.node).aggregate.members;
         let (mut ip, mut il) = (-1i64, -1i64);
         for j in 0..ms.len {
-            let mn = a.at_const(unsafe a.list(ms)[j as usize]);
+            let mn = a.at_const(a.list(ms)[j as usize]);
             if mn.kind != NodeKind::NODE_FIELD {
                 continue;
             }
@@ -41695,7 +41679,7 @@ extend Prover {
         if j >= ps.len {
             return (true, TYPE_NONE);
         }
-        let pt = a.type_of(unsafe a.list(ps)[j as usize]);
+        let pt = a.type_of(a.list(ps)[j as usize]);
         return (pt != TYPE_NONE, pt);
     }
 
@@ -42408,7 +42392,7 @@ extend Prover {
             if y.kind != TypeKind::TYPE_BUILTIN || y.has_pat() {
                 return false;
             }
-            let bt = unsafe y.as_data.builtin;
+            let bt = y.builtin();
             if bt == BuiltinType::BT_F32 || bt == BuiltinType::BT_F64 || bt == BuiltinType::BT_C32 || bt == BuiltinType::BT_C64 || bt == BuiltinType::BT_VALIST || bt == BuiltinType::BT_COUNT {
                 return false;
             }
@@ -43719,7 +43703,7 @@ extend Prover {
             if !p.modules.at(m).has_ast || !mods[m] {
                 continue;
             }
-            let a = unsafe &*p.module_ast_const(m as ModuleId);
+            let a = p.module_ast_const(m as ModuleId);
             for j in 0..a.contracts.len() {
                 // A loop's or a block's record (a body node, which a language server may have released).
                 let o = a.contracts.at(j).owner;
@@ -43804,7 +43788,7 @@ extend Prover {
                     let ms = sa.ext(y.as_data.decl).aggregate.members;
                     let nf = ms.len as usize;
                     for fi in 0..nf {
-                        let fid = unsafe sa.list(ms)[fi];
+                        let fid = sa.list(ms)[fi];
                         let mn = sa.at_const(fid);
                         if mn.kind == NodeKind::NODE_FIELD {
                             let fty = sa.member_ty(fid);
@@ -43960,7 +43944,7 @@ extend Prover {
                                         let inst = *ea.instance(iy.as_data.inst);
                                         for g in 0..igs.len {
                                             if g < inst.n {
-                                                let gn = unsafe ia.list(igs)[g as usize];
+                                                let gn = ia.list(igs)[g as usize];
                                                 let (rm, rt) = self.resolve(kb.body.owner.module, inst.args[g as usize]);
                                                 extra.push(idef.module as u64 << 32 | gn as u64);
                                                 extra.push(rm as u64 << 32 | rt as u64);
@@ -44044,14 +44028,14 @@ extend Prover {
             return;
         }
         let mut cs = Vector::<u64>::with_capacity((3 + ex.len) * 2);
-        cs.push(d.module as u64 << 32 | (unsafe a.list(eg)[0]) as u64);
+        cs.push(d.module as u64 << 32 | a.list(eg)[0] as u64);
         cs.push(e as u64);
-        cs.push(d.module as u64 << 32 | (unsafe a.list(eg)[1]) as u64);
+        cs.push(d.module as u64 << 32 | a.list(eg)[1] as u64);
         cs.push(f as u64);
-        cs.push(d.module as u64 << 32 | (unsafe a.list(eg)[2]) as u64);
+        cs.push(d.module as u64 << 32 | a.list(eg)[2] as u64);
         cs.push(fam as u64);
         for j in 0..ex.len {
-            cs.push(d.module as u64 << 32 | (unsafe a.list(fg)[j]) as u64);
+            cs.push(d.module as u64 << 32 | a.list(fg)[j] as u64);
             cs.push(ex[j] as u64);
         }
         let ocs = replace(&mut self.const_subst, cs);
@@ -44259,7 +44243,7 @@ extend Prover {
             names.push(nm);
             params.push_str(nm);
             params.push_str(": ");
-            let ty = rnd::type_str_of(self.p, a, src, b.local(l as u32).ty);
+            let ty = rnd::type_str_of(unsafe &*self.p, a, src, b.local(l as u32).ty);
             params.push_string(&ty);
         }
         let mut lemma = format("lemma {}({})\n", name.as_str(), params.as_str());
@@ -44624,7 +44608,7 @@ extend Prover {
             let ms = ea.ext(decl).aggregate.members;
             let mut cur: i64 = 0 - 1;
             for j in 0..ms.len {
-                let vid = unsafe ea.list(ms)[j as usize];
+                let vid = ea.list(ms)[j as usize];
                 if !e.discr(y.module, vid, cur, &mut cur) {
                     return None;
                 }
@@ -44779,7 +44763,7 @@ extend Prover {
         }
         let ps = a.ext(d.node).function.params;
         for j in 0..ps.len {
-            let pt = a.type_of(unsafe a.list(ps)[j as usize]);
+            let pt = a.type_of(a.list(ps)[j as usize]);
             if pt == TYPE_NONE {
                 return false;
             }
@@ -44818,7 +44802,7 @@ extend Prover {
         if ps.len == 0 {
             return false;
         }
-        let p0 = a.type_of(unsafe a.list(ps)[0]);
+        let p0 = a.type_of(a.list(ps)[0]);
         if p0 == TYPE_NONE {
             return false;
         }
@@ -44827,7 +44811,7 @@ extend Prover {
             return false;
         }
         for j in 1..ps.len {
-            let pt = a.type_of(unsafe a.list(ps)[j as usize]);
+            let pt = a.type_of(a.list(ps)[j as usize]);
             if pt == TYPE_NONE {
                 return false;
             }
@@ -44972,7 +44956,7 @@ extend Prover {
         let name = self.text(d.module, a.at_const(a.ext_name(d.node)).span);
         let items = ia.ext(idef.node).interface_def.items;
         for j in 0..items.len {
-            let mid = unsafe ia.list(items)[j as usize];
+            let mid = ia.list(items)[j as usize];
             if ia.at_const(mid).kind == NodeKind::NODE_FUNCTION && self.text(
                 idef.module,
                 ia.at_const(ia.ext_name(mid)).span,
@@ -45132,7 +45116,7 @@ extend Prover {
             let ga = self.ast_of(b.owner.module);
             let gs = ga.ext(b.owner.node).function.generics;
             for g in 0..gs.len {
-                let gn = unsafe ga.list(gs)[g as usize];
+                let gn = ga.list(gs)[g as usize];
                 let gty = ga.type_of(gn);
                 if gty != TYPE_NONE {
                     kt.push(gty);
@@ -45183,14 +45167,14 @@ extend Prover {
         let bt = a.ext(gt).generic_param.bounds;
         let be = a.ext(ge).generic_param.bounds;
         for j in 0..bt.len {
-            let dt = a.resolution_def(unsafe a.list(bt)[j as usize]);
+            let dt = a.resolution_def(a.list(bt)[j as usize]);
             if dt.node == NODE_NONE {
                 return false;
             }
             let dtk = dt.module as u64 << 32 | dt.node as u64;
             let mut ok = false;
             for q in 0..be.len {
-                let de = a.resolution_def(unsafe a.list(be)[q as usize]);
+                let de = a.resolution_def(a.list(be)[q as usize]);
                 if de.node != NODE_NONE && self.iface_within(de.module as u64 << 32 | de.node as u64, dtk, 0) {
                     ok = true;
                     break;
@@ -46061,7 +46045,7 @@ extend Prover {
                 self.fx.rpo.clear_copy();
                 self.fx.rpo_of.clear_copy();
             } else {
-                self.fx.begin(b, self.p);
+                self.fx.begin(b, unsafe &*self.p);
             }
             self.scan_tracked(b);
             fill(&mut self.site_of_chain, nb);
@@ -46266,23 +46250,19 @@ extend Prover {
         let none4 = Simd::<u32, 4>::splat(NONE);
         let mut i: usize = 0;
         if slen >= 4 {
-            let ap = a.state.as_mut_ptr();
-            let bp = b.state.as_ptr();
             while i + 4 <= slen {
-                let va = unsafe simd::load_unaligned::<u32, 4>(ap as *const u32 + i);
-                let vb = unsafe simd::load_unaligned::<u32, 4>(bp + i);
+                let va = unsafe simd::load_unaligned::<u32, 4>(a.state.as_ptr() + i);
+                let vb = unsafe simd::load_unaligned::<u32, 4>(b.state.as_ptr() + i);
                 let skip = va.equal(vb) | va.equal(none4) | vb.equal(none4);
                 let mut dm = (!skip).to_bits() & 0xFu64;
                 while dm != 0 {
                     let lane = dm.trailing_zeros();
                     dm &= dm - 1;
                     let idx = i + lane;
-                    let (tx, ty) = (self.tm.at(unsafe ap[idx]), self.tm.at(unsafe bp[idx]));
+                    let (tx, ty) = (self.tm.at(a.state[idx]), self.tm.at(b.state[idx]));
                     if ty.w != tx.w || ty.sg != tx.sg {
                         if self.facts_only {
-                            unsafe {
-                                ap[idx] = NONE;
-                            }
+                            a.state[idx] = NONE;
                             continue;
                         }
                         self.put_u32(diff);
@@ -46329,32 +46309,32 @@ extend Prover {
             si += 1;
         }
         for j in 0..b.esc.len() {
-            if !simd_contains_u32(a.esc.as_ptr(), a.esc.len(), b.esc[j]) {
+            if !simd_contains_u32(&a.esc, b.esc[j]) {
                 a.esc.push(b.esc[j]);
             }
         }
         for j in 0..b.aesc.len() {
-            if !simd_contains_u32(a.aesc.as_ptr(), a.aesc.len(), b.aesc[j]) {
+            if !simd_contains_u32(&a.aesc, b.aesc[j]) {
                 a.aesc.push(b.aesc[j]);
             }
         }
         for j in 0..b.copen.len() {
-            if !simd_contains_u64(a.copen.as_ptr(), a.copen.len(), b.copen[j]) {
+            if !simd_contains_u64(&a.copen, b.copen[j]) {
                 a.copen.push(b.copen[j]);
             }
         }
         for j in 0..b.links.len() {
-            if !simd_contains_u64(a.links.as_ptr(), a.links.len(), b.links[j]) {
+            if !simd_contains_u64(&a.links, b.links[j]) {
                 a.links.push(b.links[j]);
             }
         }
         for j in 0..b.views.len() {
-            if !simd_contains_u64(a.views.as_ptr(), a.views.len(), b.views[j]) {
+            if !simd_contains_u64(&a.views, b.views[j]) {
                 a.views.push(b.views[j]);
             }
         }
         let min_pc = a.pc.len().min(b.pc.len());
-        let k = simd_prefix_eq_u32(a.pc.as_ptr(), b.pc.as_ptr(), min_pc);
+        let k = simd_prefix_eq_u32(&a.pc, &b.pc, min_pc);
         let nt = self.tm.ts.len();
         let ps = unsafe &mut *self.ps.get();
         if ps.na_lits_stamp.len() < nt {
@@ -46386,13 +46366,13 @@ extend Prover {
         }
         let mut cb = self.tm.boolean(true);
         let bplen = b.pc.len();
-        let bpp = b.pc.as_ptr();
-        let stp = ps.na_lits_stamp.as_ptr();
-        let vlp = ps.na_lits_val.as_ptr();
+        let bpp = b.pc.as_slice();
+        let stp = ps.na_lits_stamp.as_slice();
+        let vlp = ps.na_lits_val.as_slice();
         for j in k..bplen {
-            let f = unsafe bpp[j];
+            let f = bpp[j];
             let fi = f as usize;
-            if unsafe stp[fi] != mnow || unsafe vlp[fi] != 2 {
+            if stp[fi] != mnow || vlp[fi] != 2 {
                 cb = self.tm.and(cb, f);
             }
         }
@@ -50188,7 +50168,7 @@ extend Prover {
                 let et = self.ast_of(rm).type_at(rt).as_data.elem;
                 let ey = *self.ast_of(rm).type_at(et);
                 // A `*void` names its first byte.
-                let void = ey.kind == TypeKind::TYPE_BUILTIN && !ey.has_pat() && unsafe ey.as_data.builtin == BuiltinType::BT_VOID;
+                let void = ey.kind == TypeKind::TYPE_BUILTIN && !ey.has_pat() && ey.builtin() == BuiltinType::BT_VOID;
                 let sz = pick(void, self.tm.int(Num::one(), self.pw, false), self.size_term(rm, et));
                 let g = self.own_cover_sz(pv, sz);
                 self.oblige(
@@ -51500,7 +51480,7 @@ extend Prover {
         if j >= ps.len {
             return false;
         }
-        let pt = a.type_of(unsafe a.list(ps)[j as usize]);
+        let pt = a.type_of(a.list(ps)[j as usize]);
         return pt != TYPE_NONE && a.type_at(pt).kind == TypeKind::TYPE_GENERIC;
     }
 
@@ -51575,7 +51555,7 @@ extend Prover {
         self.member_types(rm, rt, &mut mtys);
         let ms = self.ast_of(dm).ext(dn).aggregate.members;
         for j in 0..ms.len.min(mtys.len() as u32) {
-            let f = unsafe self.ast_of(dm).list(ms)[j as usize];
+            let f = self.ast_of(dm).list(ms)[j as usize];
             let fo = self.lsv.field_offset(rm, rt, f);
             if fo < 0 {
                 continue;
@@ -51732,7 +51712,7 @@ extend Prover {
         let ms = self.ast_of(dm).ext(dn).aggregate.members;
         let mut out = agg;
         for j in 0..ms.len {
-            let f = unsafe self.ast_of(dm).list(ms)[j as usize];
+            let f = self.ast_of(dm).list(ms)[j as usize];
             if j as usize >= xs.len() || self.ast_of(dm).attr_of(f, AttrKind::ATTR_OWNED) == null {
                 continue;
             }
@@ -51786,7 +51766,7 @@ extend Prover {
             let y = *self.ast_of(b.module).type_at(ty);
             let ms = self.ast_of(dm).ext(dn).aggregate.members;
             for j in 0..ms.len {
-                let f = unsafe self.ast_of(dm).list(ms)[j as usize];
+                let f = self.ast_of(dm).list(ms)[j as usize];
                 if self.ast_of(dm).attr_of(f, AttrKind::ATTR_OWNED) == null {
                     continue;
                 }
@@ -51804,7 +51784,7 @@ extend Prover {
                             let it = *self.ast_of(b.module).instance(y.as_data.inst);
                             let gs = self.ast_of(dm).ext(dn).aggregate.generics;
                             for g in 0..gs.len {
-                                if unsafe self.ast_of(dm).list(gs)[g as usize] == ey.as_data.decl && g < it.n as u32 {
+                                if self.ast_of(dm).list(gs)[g as usize] == ey.as_data.decl && g < it.n as u32 {
                                     *et = it.args[g as usize];
                                 }
                             }
@@ -51891,7 +51871,7 @@ extend Prover {
             if j as usize >= mts.len() {
                 break;
             }
-            let f = unsafe self.ast_of(dm).list(ms)[j as usize];
+            let f = self.ast_of(dm).list(ms)[j as usize];
             let (fm, ft) = ((mts[j as usize] >> 32) as ModuleId, (mts[j as usize] & 0xFFFFFFFFu64) as TypeId);
             let is_owned = self.ast_of(dm).attr_of(f, AttrKind::ATTR_OWNED) != null;
             if !is_owned && (depth + 1 >= PTR_DEPTH || !self.holds_owned(fm, ft, 0)) {
@@ -53596,7 +53576,7 @@ extend Prover {
         let da = self.ast_of(dm);
         let ms = da.ext(dn).aggregate.members;
         for j in 0..ms.len {
-            let ft = da.type_of(unsafe da.list(ms)[j as usize]);
+            let ft = da.type_of(da.list(ms)[j as usize]);
             if ft == TYPE_NONE {
                 return false;
             }
@@ -53627,7 +53607,7 @@ extend Prover {
         if j >= ps.len {
             return false;
         }
-        let pt = a.type_of(unsafe a.list(ps)[j as usize]);
+        let pt = a.type_of(a.list(ps)[j as usize]);
         if pt == TYPE_NONE || a.type_at(pt).kind != TypeKind::TYPE_REFERENCE {
             return false;
         }
@@ -53734,10 +53714,10 @@ extend Prover {
         if dn == NODE_NONE || y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_INSTANCE {
             return out0;
         }
-        let ag = unsafe self.ast_of(dm).ext(dn).aggregate;
+        let ag = self.ast_of(dm).ext_agg(dn);
         let mut out = out0;
         for j in 0..ag.members.len {
-            let f = unsafe self.ast_of(dm).list(ag.members)[j as usize];
+            let f = self.ast_of(dm).list(ag.members)[j as usize];
             let mt = self.ast_of(dm).member_ty(f);
             let my = *self.ast_of(dm).type_at(mt);
             if mt == TYPE_NONE || my.kind == TypeKind::TYPE_POINTER || self.ast_of(dm).attr_of(f, AttrKind::ATTR_OWNED) != null {
@@ -53752,7 +53732,7 @@ extend Prover {
                 if y.kind == TypeKind::TYPE_INSTANCE {
                     let it = *self.ast_of(rm).instance(y.as_data.inst);
                     for i in 0..ag.generics.len {
-                        if unsafe self.ast_of(dm).list(ag.generics)[i as usize] == my.as_data.decl && i as u8 < it.n {
+                        if self.ast_of(dm).list(ag.generics)[i as usize] == my.as_data.decl && i as u8 < it.n {
                             fm = rm;
                             ft = it.args[i as usize];
                             free = self.no_cell_in(rm, ft, 0, 0, NODE_NONE, false);
@@ -53830,12 +53810,12 @@ extend Prover {
             // type checker's `check_hash_conformance`).
             let ga = self.ast_of(y.module);
             if ga.at_const(y.as_data.decl).kind == NodeKind::NODE_GENERIC_PARAM {
-                if unsafe ga.ext(y.as_data.decl).generic_param.is_const {
+                if ga.ext_gparam(y.as_data.decl).is_const {
                     return true;
                 }
                 let bs = ga.ext(y.as_data.decl).generic_param.bounds;
                 for k in 0..bs.len {
-                    let bd = ga.resolution_def(unsafe ga.list(bs)[k as usize]);
+                    let bd = ga.resolution_def(ga.list(bs)[k as usize]);
                     if bd.node != NODE_NONE {
                         let sub = bd.module as u64 << 32 | bd.node as u64;
                         if self.whash.node != NODE_NONE && self.iface_within(
@@ -53862,7 +53842,7 @@ extend Prover {
             }
             let gs = self.ast_of(gm).ext(gd).aggregate.generics;
             for i in 0..gs.len {
-                if unsafe self.ast_of(gm).list(gs)[i as usize] == y.as_data.decl {
+                if self.ast_of(gm).list(gs)[i as usize] == y.as_data.decl {
                     return true;
                 }
             }
@@ -53899,9 +53879,9 @@ extend Prover {
                     }
                 }
                 if res {
-                    let ag = unsafe self.ast_of(dm).ext(dn).aggregate;
+                    let ag = self.ast_of(dm).ext_agg(dn);
                     for j in 0..ag.members.len {
-                        let mid = unsafe self.ast_of(dm).list(ag.members)[j as usize];
+                        let mid = self.ast_of(dm).list(ag.members)[j as usize];
                         let mn = *self.ast_of(dm).at_const(mid);
                         if dk == NodeKind::NODE_STRUCT {
                             if !self.member_no_cell(dm, dn, self.ast_of(dm).member_ty(mid), rm, &it, depth, through) {
@@ -53911,7 +53891,7 @@ extend Prover {
                         } else if mn.kind == NodeKind::NODE_VARIANT {
                             let ps = mn.as_data.variant.payload;
                             for p in 0..ps.len {
-                                let mt = self.ast_of(dm).member_ty(unsafe self.ast_of(dm).list(ps)[p as usize]);
+                                let mt = self.ast_of(dm).member_ty(self.ast_of(dm).list(ps)[p as usize]);
                                 if !self.member_no_cell(dm, dn, mt, rm, &it, depth, through) {
                                     res = false;
                                     break;
@@ -53952,7 +53932,7 @@ extend Prover {
             let gs = self.ast_of(dm).ext(dn).aggregate.generics;
             let mut a = TYPE_NONE;
             for i in 0..gs.len {
-                if my.module == dm && unsafe self.ast_of(dm).list(gs)[i as usize] == my.as_data.decl && i as u8 < it.n {
+                if my.module == dm && self.ast_of(dm).list(gs)[i as usize] == my.as_data.decl && i as u8 < it.n {
                     a = it.args[i as usize];
                 }
             }
@@ -54213,10 +54193,10 @@ const fn param_bit(cb: &ir::CoreBody, l: u32) u64 {
 /// nothing to prove.
 pub(package) fn any_contracts(p: &loader::Package) bool {
     for m in 0..p.modules.len() {
-        if p.modules.at(m).has_ast && (unsafe (&*p.module_ast_const(m as ModuleId)).contracts.len() != 0 || any_exhaustive_in(
+        if p.modules.at(m).has_ast && (p.module_ast_const(m as ModuleId).contracts.len() != 0 || any_exhaustive_in(p, m) || any_pattern_in(
             p,
             m,
-        ) || any_pattern_in(p, m)) {
+        )) {
             return true;
         }
     }
@@ -54227,7 +54207,7 @@ pub(package) fn any_contracts(p: &loader::Package) bool {
 // a `CT_PATTERN` site the prover proves.
 // A module that uses a pattern type (its facts may remove bounds checks) counts too.
 fn any_pattern_in(p: &loader::Package, m: usize) bool {
-    let a = unsafe &*p.module_ast_const(m as ModuleId);
+    let a = p.module_ast_const(m as ModuleId);
     for j in 0..a.coerces.len() {
         let c = a.coerces.at(j);
         if c.method.node == NODE_NONE && a.type_at(c.target).has_pat() {
@@ -54243,7 +54223,7 @@ fn any_pattern_in(p: &loader::Package, m: usize) bool {
 }
 
 fn any_exhaustive_in(p: &loader::Package, m: usize) bool {
-    let a = unsafe &*p.module_ast_const(m as ModuleId);
+    let a = p.module_ast_const(m as ModuleId);
     for j in 0..a.attrs.len() {
         let kd = a.attrs.at(j).kind;
         if kd == AttrKind::ATTR_PROVE_EXHAUSTIVE as u8 || kd == AttrKind::ATTR_REFINES as u8 {
@@ -54307,7 +54287,7 @@ fn describe_input(p: &loader::Package, b: &ir::CoreBody, job: &PJob, x: u64, out
         if d.kind == PD_BOOL {
             out.push_str(pick(i == 0, "false", "true"));
         } else if d.kind == PD_ENUM {
-            let ea = unsafe &*p.module_ast_const(d.em);
+            let ea = p.module_ast_const(d.em);
             let es = p.modules.at(d.em as usize).source.as_str();
             let en = ea.at_const(ea.ext_name(d.decl)).span;
             out.push_str(es.slice(en.start as usize, en.end as usize));
@@ -54330,7 +54310,7 @@ fn engine(p: &loader::Package) iri::Interp {
 
 // The name of function `d`, as its source spells it.
 fn fn_name(p: &loader::Package, d: DefId) str {
-    let a = unsafe &*p.module_ast_const(d.module);
+    let a = p.module_ast_const(d.module);
     if (d.node & NODE_BODY) != 0 || a.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
         return "<closure>";
     }
@@ -54377,7 +54357,7 @@ fn run_inputs(
         if !r.cut {
             fail_report(p, b, e, k, r);
         } else {
-            let a = unsafe &*p.module_ast_const(b.module);
+            let a = p.module_ast_const(b.module);
             r.sp = a.at_const(a.ext_name(b.owner.node)).span;
         }
         for _q in 0..64 {
@@ -54392,11 +54372,11 @@ fn run_inputs(
 
 // The report of the run of body `b` that ended `k` (`iri::PR_*`) in `e`.
 fn fail_report(p: &loader::Package, b: &ir::CoreBody, e: &mut iri::Interp, k: u8, r: &mut PRes) {
-    let a = unsafe &*p.module_ast_const(b.module);
+    let a = p.module_ast_const(b.module);
     r.sp = a.at_const(a.ext_name(b.owner.node)).span;
     if k == iri::PR_ASSERT {
         let owner = String::from_str(fn_name(p, e.pa_owner));
-        let ca = unsafe &*p.module_ast_const(e.pa_owner.module);
+        let ca = p.module_ast_const(e.pa_owner.module);
         let clause = if e.pa_kind != iri::PA_PLAIN {
             let sp = ca.span_of_node(ca.contracts.at(e.pa_clause as usize).expr);
             String::from_str(
@@ -54710,7 +54690,7 @@ pub(package) fn omi_set_of(p: &loader::Package, keep: &irl::Keep) Map<u64, bool>
         ).has_ast {
             continue;
         }
-        let sp = unsafe (*p.module_ast_const(d.module)).at_const(d.node).span;
+        let sp = p.module_ast_const(d.module).at_const(d.node).span;
         let src = p.modules.at(d.module as usize).source.as_str();
         if sp.end >= sp.start + 9 && sp.start as usize + 9 <= src.len() && src.slice(
             sp.start as usize,
@@ -54787,7 +54767,7 @@ pub(package) fn check_kept(
             let d = kb.body.owner;
             o = true;
             if (d.node & NODE_BODY) == 0 {
-                let sp = unsafe (*p.module_ast_const(d.module)).at_const(d.node).span;
+                let sp = p.module_ast_const(d.module).at_const(d.node).span;
                 let call = p.proof_only[0];
                 o = !(sp.start <= call && call < sp.end);
                 for j in 1..p.proof_only.len() {
@@ -54804,7 +54784,7 @@ pub(package) fn check_kept(
         let mut any_shell = false;
         for m in 0..p.modules.len() {
             if !skip[m] && p.modules.at(m).has_ast {
-                let a = unsafe &*p.module_ast_const(m as ModuleId);
+                let a = p.module_ast_const(m as ModuleId);
                 for j in 0..a.contracts.len() {
                     let o = a.contracts.at(j).owner;
                     if (o & NODE_BODY) == 0 && a.at_const(o).kind == NodeKind::NODE_FUNCTION && a.ext(o).function.body == NODE_NONE {
@@ -54876,7 +54856,7 @@ pub(package) fn check_kept(
     let mut need_shells = false;
     for m in 0..p.modules.len() {
         if !skip[m] && p.modules.at(m).has_ast {
-            let a = unsafe &*p.module_ast_const(m as ModuleId);
+            let a = p.module_ast_const(m as ModuleId);
             for j in 0..a.contracts.len() {
                 let o = a.contracts.at(j).owner;
                 if (o & NODE_BODY) == 0 {
@@ -54906,7 +54886,7 @@ pub(package) fn check_kept(
             }
             let d = b.owner;
             if (d.node & NODE_BODY) == 0 && d.module as usize < p.modules.len() && p.modules.at(d.module as usize).has_ast {
-                let a = unsafe &*p.module_ast_const(d.module);
+                let a = p.module_ast_const(d.module);
                 if a.valid(d.node) {
                     if a.attr_of(d.node, AttrKind::ATTR_REFINES) != null {
                         need_shells = true;
@@ -54943,7 +54923,7 @@ pub(package) fn check_kept(
                             break;
                         }
                         if cm < p.modules.len() && p.modules.at(cm).has_ast {
-                            let ca = unsafe &*p.module_ast_const(t.callee.module);
+                            let ca = p.module_ast_const(t.callee.module);
                             if ca.valid(t.callee.node) {
                                 if ca.attr_of(t.callee.node, AttrKind::ATTR_REFINES) != null {
                                     need_shells = true;

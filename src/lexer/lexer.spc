@@ -252,8 +252,8 @@ const fn build_keyword_table() KeywordTable {
     let k: []Keyword = SHORT_KEYWORDS;
     for i in 0..KEYWORD_COUNT {
         let w = word_of(k[i].text);
-        unsafe t.word[kw_slot(w)] = w;
-        unsafe t.kind[kw_slot(w)] = k[i].kind;
+        t.word[kw_slot(w)] = w;
+        t.kind[kw_slot(w)] = k[i].kind;
     }
     return t;
 }
@@ -263,8 +263,8 @@ const KEYWORDS: KeywordTable = build_keyword_table();
 // The keyword of word `w` (an identifier of 2 to 8 bytes, see `word_of`), or Identifier.
 const fn short_keyword(w: u64) TokenType {
     let h = kw_slot(w);
-    if unsafe KEYWORDS.word[h] == w {
-        return unsafe KEYWORDS.kind[h];
+    if KEYWORDS.word[h] == w {
+        return KEYWORDS.kind[h];
     }
     return Identifier;
 }

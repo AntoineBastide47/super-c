@@ -167,7 +167,7 @@ fn header_hash(p: &loader::Package, target: i32) u64 {
     h = fnv_mix(fnv_mix(h, p.fn_union.w[0]), p.fn_union.w[1]);
     for i in 0..p.simd_table.len() {
         let e = *p.simd_table.at(i);
-        let a = unsafe &*p.module_ast_const(e.module);
+        let a = p.module_ast_const(e.module);
         let nm = a.at_const(a.ext_name(e.node)).as_data.name.text;
         h = fnv_mix(fnv_mix(h, e.key), e.fs.w[0] ^ e.fs.w[1] << 1);
         h = fnv_cont(h, p.modules[e.module as usize].source.as_str().slice(nm.start as usize, nm.end as usize));
@@ -276,7 +276,7 @@ pub(package) fn shapes(p: &loader::Package, gen_root: str) Shapes {
         if !p.modules[m].has_ast {
             continue;
         }
-        let a = unsafe &*p.module_ast_const(m as ModuleId);
+        let a = p.module_ast_const(m as ModuleId);
         // The declarations' nodes: the pinned bodies past them count by their callers (`dep_hash`,
         // `reach_mix`).
         let nb = pick(a.decl_end != 0, a.decl_end as usize, a.nodes.len());
@@ -330,7 +330,7 @@ fn ext_inner(p: &loader::Package, a: &Ast, src: str, i: usize) (usize, usize) {
         return (0, 0);
     }
     let sd = a.at_const(it.node).span;
-    let ed = unsafe a.ext(it.node).extend_def;
+    let ed = a.ext_extend(it.node);
     let mut at = a.at_const(ed.target_type).span.end as usize;
     if ed.interface_type != NODE_NONE {
         at = at.max(a.at_const(ed.interface_type).span.end as usize);
@@ -495,7 +495,7 @@ fn item_toks(
             s.htok.set(m, oit[o + i1 - i0]);
             continue;
         }
-        let a = unsafe &*p.module_ast_const(m as ModuleId);
+        let a = p.module_ast_const(m as ModuleId);
         let src = p.modules[m].source.as_str();
         // Each item's tokens start from its attributes' hash (kind, expression, argument, text).
         at.clear();
@@ -643,7 +643,7 @@ pub(package) fn dep_hash(p: &loader::Package, s: &Shapes, d: DefId) u64 {
     if d.module as usize >= p.modules.len() || !p.modules[d.module as usize].has_ast {
         return 0;
     }
-    let a = unsafe &*p.module_ast_const(d.module);
+    let a = p.module_ast_const(d.module);
     if Ast::in_body(d.node) || !a.valid(d.node) || a.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
         return 0;
     }
@@ -1105,7 +1105,7 @@ fn decl_line(p: &loader::Package, d: u64) u64 {
     if m >= p.modules.len() || !p.modules[m].has_ast || Ast::in_body(node) {
         return 0;
     }
-    let a = unsafe &*p.module_ast_const(m as ModuleId);
+    let a = p.module_ast_const(m as ModuleId);
     if !a.valid(node) {
         return 0;
     }
@@ -1125,8 +1125,8 @@ fn decl_line(p: &loader::Package, d: u64) u64 {
 /// which every build renders again).
 pub(package) fn ce_sites(p: &loader::Package) Vector<u64> {
     let n = p.modules.len();
-    let br = ce_pairs(unsafe &*p.ce_breads.get());
-    let mut ce = (unsafe &*p.ce_reads.get()).clone();
+    let br = ce_pairs(p.ce_breads.get_ref());
+    let mut ce = p.ce_reads.get_ref().clone();
     ce.sort();
     ce.dedup();
     let mut out = Vector::<u64>::with_capacity(2 * n + 1);
@@ -1155,7 +1155,7 @@ pub(package) fn ce_sites(p: &loader::Package) Vector<u64> {
         ce_close(&br, &mut set);
         out.set(s, set_hash(p, &set));
     }
-    let cv = ce_pairs(unsafe &*p.ce_vals.get());
+    let cv = ce_pairs(p.ce_vals.get_ref());
     for k in 0..cv.len() {
         let m = (cv[k].key >> 32) as usize;
         if m < n {
@@ -1181,7 +1181,7 @@ pub(package) fn ce_mod_vals(p: &loader::Package) Vector<u64> {
     let n = p.modules.len();
     let mut out = Vector::<u64>::with_capacity(n);
     out.resize_default(n);
-    let cv = ce_pairs(unsafe &*p.ce_vals.get());
+    let cv = ce_pairs(p.ce_vals.get_ref());
     for k in 0..cv.len() {
         let m = (cv[k].key >> 32) as usize;
         if m < n {
@@ -1199,7 +1199,7 @@ pub(package) fn ce_mod_vals(p: &loader::Package) Vector<u64> {
 /// (`Package.ce_breads`), closed (`ce_close`), each with its text (`body_hash`): what a copy of its body
 /// holds of them (`dep_hash`).
 pub(package) fn body_evals(p: &loader::Package) Map<u64, u64> {
-    let br = ce_pairs(unsafe &*p.ce_breads.get());
+    let br = ce_pairs(p.ce_breads.get_ref());
     let mut out = Map::<u64, u64>::new();
     let mut set = Vector::<u64>::new();
     let mut i: usize = 0;
@@ -1338,7 +1338,7 @@ fn body_hash_sid(p: &loader::Package, key: u64, s: u64) u64 {
     if node == NODE_NONE {
         return fnv_mix(h, canon_module_hash(p, m as ModuleId)) | 1;
     }
-    let a = unsafe &*p.module_ast_const(m as ModuleId);
+    let a = p.module_ast_const(m as ModuleId);
     if Ast::in_body(node) || !a.valid(node) || a.at_const(node).kind != NodeKind::NODE_FUNCTION {
         return 0;
     }
@@ -1482,7 +1482,7 @@ pub(package) fn tuc_setup(
     let mut mk = Vector::<u64>::with_capacity(n);
     t.sh.ceh = ce_sites(p);
     t.sh.beh = body_evals(p);
-    let cv = ce_pairs(unsafe &*p.ce_vals.get());
+    let cv = ce_pairs(p.ce_vals.get_ref());
     for k in 0..cv.len() {
         let it = p.item_of((cv[k].key >> 32) as ModuleId, (cv[k].key & 0xFFFFFFFF) as NodeId);
         if it != loader::ITEM_NONE {
@@ -1700,7 +1700,7 @@ fn node_kind(p: &loader::Package, m: u32, node: NodeId) u32 {
     if !p.modules[m as usize].has_ast {
         return 0xFFFF;
     }
-    let a = unsafe &*p.module_ast_const(m as ModuleId);
+    let a = p.module_ast_const(m as ModuleId);
     return pick(a.valid(node), a.at_const(node).kind as u32, 0xFFFF);
 }
 
@@ -1740,7 +1740,7 @@ pub(package) fn tt_ref(p: &loader::Package, r: &mut TtRec, am: ModuleId, at: Typ
         },
         None => {},
     }
-    let a = unsafe &*p.module_ast_const(am);
+    let a = p.module_ast_const(am);
     let ty = *a.type_at(at);
     let k = ty.kind;
     if ty.has_pat() {
@@ -1789,7 +1789,7 @@ pub(package) fn tt_ref(p: &loader::Package, r: &mut TtRec, am: ModuleId, at: Typ
         }
         let mut ar = Array::<u32, 8> {};
         for i in 0..it.n {
-            ar[i as usize] = tt_ref(p, r, am, unsafe it.args[i as usize]);
+            ar[i as usize] = tt_ref(p, r, am, it.args[i as usize]);
         }
         r.tab.push_byte(TT_INST);
         r.tab.push_byte(k as u8);
@@ -1830,11 +1830,11 @@ pub(package) fn tt_ref(p: &loader::Package, r: &mut TtRec, am: ModuleId, at: Typ
         w128(&mut r.tab, l.div_of());
         w32(&mut r.tab, l.n as u32);
         for i in 0..l.n {
-            let d = unsafe l.p[i as usize];
+            let d = l.p[i as usize];
             w32(&mut r.tab, d.module);
             let dn = dref(p, r, d.module, d.node);
             w32(&mut r.tab, dn);
-            w128(&mut r.tab, unsafe l.c[i as usize]);
+            w128(&mut r.tab, l.c[i as usize]);
         }
     } else {
         // Nominal / leaf payloads carry no pool-relative data: raw bytes round-trip.
@@ -1929,7 +1929,7 @@ pub(package) fn tt_id(p: &loader::Package, tab: &Vector<TtEnt>, cache: &mut Map<
     } else if e.tag == TT_INST {
         let mut ar = Array::<TypeId, 8> {};
         for i in 0..e.n {
-            ar[i as usize] = tt_id(p, tab, cache, unsafe e.argr[i as usize], am);
+            ar[i as usize] = tt_id(p, tab, cache, e.argr[i as usize], am);
         }
         id = if e.kind as TypeKind == TypeKind::TYPE_DYN {
             a.intern_dyn(e.im as ModuleId, e.idecl, &ar[0], e.n, e.qual)
@@ -1940,7 +1940,7 @@ pub(package) fn tt_id(p: &loader::Package, tab: &Vector<TtEnt>, cache: &mut Map<
         } else if e.kind as TypeKind == TypeKind::TYPE_FUNCTION {
             let mut it = TyInstance { module: e.im as ModuleId, decl: e.idecl, n: e.n, lts: e.lts };
             for i in 0..e.n {
-                unsafe it.args[i as usize] = ar[i as usize];
+                it.args[i as usize] = ar[i as usize];
             }
             a.intern_sig_rec(&it, e.qual)
         } else {
@@ -2224,7 +2224,7 @@ extend Rd {
             };
             if e.tag == TT_RAW {
                 for b in 0..sizeof(Ty) {
-                    unsafe e.raw[b] = self.r8();
+                    e.raw[b] = self.r8();
                 }
             } else if e.tag == TT_WRAP {
                 e.kind = self.r8();
@@ -2250,7 +2250,7 @@ extend Rd {
                     return false;
                 }
                 for i in 0..e.n {
-                    unsafe e.argr[i as usize] = self.r32();
+                    e.argr[i as usize] = self.r32();
                 }
                 e.lts = self.r64();
             } else if e.tag == TT_PROJ || e.tag == TT_PATREC {
@@ -2283,8 +2283,8 @@ extend Rd {
                 for i in 0..ln {
                     let dm = self.r32() as ModuleId;
                     let dn = self.r32();
-                    unsafe e.lin.p[i as usize] = DefId { module: dm, node: dn };
-                    unsafe e.lin.c[i as usize] = self.r128();
+                    e.lin.p[i as usize] = DefId { module: dm, node: dn };
+                    e.lin.c[i as usize] = self.r128();
                 }
             } else {
                 return false;
@@ -2299,7 +2299,7 @@ extend Rd {
                 refs_ok = tt_earlier(e.r0, i) && (e.tag != TT_ARR || e.qual != ARR_SYM || tt_earlier(e.aux, i));
             } else if e.tag == TT_INST {
                 for k in 0..e.n {
-                    refs_ok = refs_ok && tt_earlier(unsafe e.argr[k as usize], i);
+                    refs_ok = refs_ok && tt_earlier(e.argr[k as usize], i);
                 }
             }
             if !refs_ok {
@@ -2360,7 +2360,7 @@ extend Rd {
                 e.aux = dnode(dn, e.aux);
             } else if e.tag == TT_LIN {
                 for k in 0..e.lin.n {
-                    unsafe e.lin.p[k as usize].node = dnode(dn, unsafe e.lin.p[k as usize].node);
+                    e.lin.p[k as usize].node = dnode(dn, e.lin.p[k as usize].node);
                 }
             }
         }
@@ -2617,7 +2617,7 @@ extend<'a> CanonHasher<'a> {
         let lts = a.lifetimes_of(owner);
         self.mix(lts.len);
         for i in 0..lts.len {
-            let lid = unsafe a.list(lts)[i as usize];
+            let lid = a.list(lts)[i as usize];
             if self.node_ok(lid) {
                 self.mix_tokens_of(a.at_const(lid).span);
             }
@@ -2659,7 +2659,7 @@ extend<'a> CanonHasher<'a> {
         let a = unsafe &*self.a;
         self.mix(list.len);
         for i in 0..list.len {
-            self.hash_node(unsafe a.list(list)[i as usize], depth + 1);
+            self.hash_node(a.list(list)[i as usize], depth + 1);
         }
     }
 
@@ -2682,14 +2682,14 @@ extend<'a> CanonHasher<'a> {
         self.mix_lifetimes(fn_node);
         self.mix(fd.generics.len);
         for i in 0..fd.generics.len {
-            let gid = unsafe a.list(fd.generics)[i as usize];
+            let gid = a.list(fd.generics)[i as usize];
             if self.node_ok(gid) {
                 self.mix_tokens_of(a.at_const(gid).span);
             }
         }
         self.mix(fd.where_clause.len);
         for i in 0..fd.where_clause.len {
-            let wid = unsafe a.list(fd.where_clause)[i as usize];
+            let wid = a.list(fd.where_clause)[i as usize];
             if self.node_ok(wid) {
                 self.mix_tokens_of(a.at_const(wid).span);
             }
@@ -2697,9 +2697,9 @@ extend<'a> CanonHasher<'a> {
         // Parameters: hash mutability + type tokens + canonical local ordinal (NOT parameter spelling).
         self.mix(fd.params.len);
         for i in 0..fd.params.len {
-            let pid = unsafe a.list(fd.params)[i as usize];
+            let pid = a.list(fd.params)[i as usize];
             if self.node_ok(pid) {
-                let p = unsafe a.at_const(pid).as_data.parameter;
+                let p = a.at_const(pid).as_parameter();
                 self.mix(p.is_mutable as u64);
                 if self.node_ok(p.ty) {
                     self.mix_tokens_of(a.at_const(p.ty).span);
@@ -2711,14 +2711,14 @@ extend<'a> CanonHasher<'a> {
         }
         self.mix(fd.returns.len);
         for i in 0..fd.returns.len {
-            let rid = unsafe a.list(fd.returns)[i as usize];
+            let rid = a.list(fd.returns)[i as usize];
             if self.node_ok(rid) {
                 self.mix_tokens_of(a.at_const(rid).span);
             }
         }
         self.mix(fd.named_returns.len);
         for i in 0..fd.named_returns.len {
-            let nid = unsafe a.list(fd.named_returns)[i as usize];
+            let nid = a.list(fd.named_returns)[i as usize];
             if self.node_ok(nid) {
                 self.bind_local(nid);
             }
@@ -2765,7 +2765,7 @@ extend<'a> CanonHasher<'a> {
                 self.mix_span_text(n.as_data.name.text);
             },
             NODE_LITERAL => {
-                let lit = unsafe n.as_data.literal;
+                let lit = n.as_literal();
                 self.mix(lit.token_type as u64);
                 self.mix(lit.seg as u64);
                 self.mix_span_text(lit.raw);
@@ -2774,7 +2774,7 @@ extend<'a> CanonHasher<'a> {
                 self.hash_list(n.as_data.block.statements, depth + 1);
             },
             NODE_LET => {
-                let ld = unsafe n.as_data.let_stmt;
+                let ld = n.as_let();
                 self.mix(ld.is_mutable as u64);
                 if self.node_ok(ld.ty) {
                     self.mix_tokens_of(a.at_const(ld.ty).span);
@@ -2787,14 +2787,14 @@ extend<'a> CanonHasher<'a> {
                     let ch = a.at_const(ld.name).as_data.pattern.children;
                     self.mix(ch.len);
                     for i in 0..ch.len {
-                        self.bind_local(unsafe a.list(ch)[i as usize]);
+                        self.bind_local(a.list(ch)[i as usize]);
                     }
                 } else {
                     self.bind_local(id);
                 }
             },
             NODE_EXPRESSION_STATEMENT | NODE_OLD | NODE_LAUNCH => {
-                self.mix((unsafe n.as_data.single.semi) as u64);
+                self.mix(n.as_single().semi as u64);
                 self.hash_node(n.as_data.single.value, depth + 1);
             },
             NODE_DEFER => {
@@ -2826,14 +2826,14 @@ extend<'a> CanonHasher<'a> {
                 self.hash_node(ifs.else_branch, depth + 1);
             },
             NODE_WHILE => {
-                let ws = unsafe n.as_data.while_stmt;
+                let ws = n.as_while();
                 self.mix(ws.is_do as u64);
                 self.mix_span_text(ws.label);
                 self.hash_node(ws.condition, depth + 1);
                 self.hash_node(ws.body, depth + 1);
             },
             NODE_FOR | NODE_INLINE_FOR | NODE_PARALLEL_FOR | NODE_FORALL | NODE_EXISTS => {
-                let fr = unsafe a.ext(id).for_stmt;
+                let fr = a.ext_for(id);
                 self.mix_span_text(fr.label);
                 self.hash_node(fr.iterable, depth + 1);
                 self.bind_local(id);
@@ -2844,13 +2844,13 @@ extend<'a> CanonHasher<'a> {
                 self.hash_node(fr.body, depth + 1);
             },
             NODE_BINARY | NODE_ASSIGNMENT => {
-                let b = unsafe n.as_data.binary;
+                let b = n.as_binary();
                 self.mix(b.op as u64);
                 self.hash_node(b.left, depth + 1);
                 self.hash_node(b.right, depth + 1);
             },
             NODE_UNARY => {
-                let u = unsafe n.as_data.unary;
+                let u = n.as_unary();
                 self.mix(u.op as u64);
                 self.mix(u.qualifier as u64);
                 self.hash_node(u.operand, depth + 1);
@@ -2873,7 +2873,7 @@ extend<'a> CanonHasher<'a> {
                 self.hash_node(ix.index, depth + 1);
             },
             NODE_MEMBER => {
-                let md = unsafe n.as_data.member;
+                let md = n.as_member();
                 self.mix(md.path as u64);
                 self.hash_node(md.object, depth + 1);
                 if self.node_ok(md.member) {
@@ -2881,14 +2881,14 @@ extend<'a> CanonHasher<'a> {
                 }
                 self.mix(md.targs.len);
                 for i in 0..md.targs.len {
-                    let ta = unsafe a.list(md.targs)[i as usize];
+                    let ta = a.list(md.targs)[i as usize];
                     if self.node_ok(ta) {
                         self.mix_tokens_of(a.at_const(ta).span);
                     }
                 }
             },
             NODE_CAST => {
-                let cs = unsafe n.as_data.cast;
+                let cs = n.as_cast();
                 self.mix(cs.checked as u64);
                 self.hash_node(cs.expression, depth + 1);
                 if self.node_ok(cs.ty) {
@@ -2900,14 +2900,14 @@ extend<'a> CanonHasher<'a> {
                 self.hash_node(gs.expression, depth + 1);
                 self.mix(gs.types.len);
                 for i in 0..gs.types.len {
-                    let ta = unsafe a.list(gs.types)[i as usize];
+                    let ta = a.list(gs.types)[i as usize];
                     if self.node_ok(ta) {
                         self.mix_tokens_of(a.at_const(ta).span);
                     }
                 }
             },
             NODE_ARRAY_LITERAL | NODE_TUPLE => {
-                let al = unsafe n.as_data.array_literal;
+                let al = n.as_array_literal();
                 self.mix(al.repeat as u64);
                 self.hash_list(al.elements, depth + 1);
             },
@@ -2946,7 +2946,7 @@ extend<'a> CanonHasher<'a> {
                 self.hash_node(n.as_data.single.value, depth + 1);
             },
             NODE_PATTERN_RANGE | NODE_RANGE => {
-                let pr = unsafe n.as_data.pattern_range;
+                let pr = n.as_pattern_range();
                 self.mix(pr.inclusive as u64);
                 self.hash_node(pr.start, depth + 1);
                 self.hash_node(pr.end, depth + 1);
@@ -2993,13 +2993,13 @@ extend<'a> CanonHasher<'a> {
                 self.hash_node(pd.name, depth + 1);
             },
             NODE_CLOSURE => {
-                let cl = unsafe a.ext(id).closure;
+                let cl = a.ext_closure(id);
                 self.mix(cl.expr_body as u64);
                 self.mix(cl.params.len);
                 for i in 0..cl.params.len {
-                    let pid = unsafe a.list(cl.params)[i as usize];
+                    let pid = a.list(cl.params)[i as usize];
                     if self.node_ok(pid) {
-                        let p = unsafe a.at_const(pid).as_data.parameter;
+                        let p = a.at_const(pid).as_parameter();
                         self.mix(p.is_mutable as u64);
                         if self.node_ok(p.ty) {
                             self.mix_tokens_of(a.at_const(p.ty).span);
@@ -3011,7 +3011,7 @@ extend<'a> CanonHasher<'a> {
                 }
                 self.mix(cl.returns.len);
                 for i in 0..cl.returns.len {
-                    let rid = unsafe a.list(cl.returns)[i as usize];
+                    let rid = a.list(cl.returns)[i as usize];
                     if self.node_ok(rid) {
                         self.mix_tokens_of(a.at_const(rid).span);
                     }
@@ -3022,7 +3022,7 @@ extend<'a> CanonHasher<'a> {
                 self.hash_fn(id, true);
             },
             NODE_CONST => {
-                let cd = unsafe n.as_data.const_def;
+                let cd = n.as_const_def();
                 self.mix(cd.vis);
                 self.mix(cd.is_extern as u64);
                 self.mix(cd.is_static_mut as u64);
@@ -3036,7 +3036,7 @@ extend<'a> CanonHasher<'a> {
                 self.hash_node(cd.value, depth + 1);
             },
             NODE_FIELD_FOR => {
-                let fr = unsafe a.ext(id).for_stmt;
+                let fr = a.ext_for(id);
                 self.hash_node(fr.iterable, depth + 1);
                 self.bind_local(id);
                 if fr.binding != NODE_NONE && fr.binding != id {
@@ -3071,7 +3071,7 @@ extend<'a> CanonHasher<'a> {
         let items = a.at_const(root).as_data.program.items;
         self.mix(items.len);
         for i in 0..items.len {
-            let iid = unsafe a.list(items)[i as usize];
+            let iid = a.list(items)[i as usize];
             if !self.node_ok(iid) {
                 continue;
             }
@@ -3079,14 +3079,14 @@ extend<'a> CanonHasher<'a> {
             if k == NodeKind::NODE_FUNCTION {
                 self.hash_fn(iid, true);
             } else if k == NodeKind::NODE_EXTEND {
-                let ex = unsafe a.ext(iid).extend_def;
+                let ex = a.ext_extend(iid);
                 self.mix(0x455854454E445F30u64);
                 self.mix(ex.is_unsafe as u64);
                 self.mix_attrs(iid);
                 self.mix_lifetimes(iid);
                 self.mix(ex.generics.len);
                 for g in 0..ex.generics.len {
-                    let gid = unsafe a.list(ex.generics)[g as usize];
+                    let gid = a.list(ex.generics)[g as usize];
                     if self.node_ok(gid) {
                         self.mix_tokens_of(a.at_const(gid).span);
                     }
@@ -3099,7 +3099,7 @@ extend<'a> CanonHasher<'a> {
                 }
                 self.mix(ex.items.len);
                 for j in 0..ex.items.len {
-                    let mid = unsafe a.list(ex.items)[j as usize];
+                    let mid = a.list(ex.items)[j as usize];
                     if !self.node_ok(mid) {
                         continue;
                     }
@@ -3128,7 +3128,7 @@ extend<'a> CanonHasher<'a> {
         let items = a.at_const(root).as_data.program.items;
         self.mix(0x4E4F4E464E5F3032u64);
         for i in 0..items.len {
-            let iid = unsafe a.list(items)[i as usize];
+            let iid = a.list(items)[i as usize];
             if !self.node_ok(iid) {
                 continue;
             }
@@ -3150,7 +3150,7 @@ extend<'a> CanonHasher<'a> {
                 self.mix_lifetimes(iid);
                 self.mix(ex.generics.len);
                 for g in 0..ex.generics.len {
-                    let gid = unsafe a.list(ex.generics)[g as usize];
+                    let gid = a.list(ex.generics)[g as usize];
                     if self.node_ok(gid) {
                         self.mix_tokens_of(a.at_const(gid).span);
                     }
@@ -3162,7 +3162,7 @@ extend<'a> CanonHasher<'a> {
                     self.mix_tokens_of(a.at_const(ex.interface_type).span);
                 }
                 for j in 0..ex.items.len {
-                    let mid = unsafe a.list(ex.items)[j as usize];
+                    let mid = a.list(ex.items)[j as usize];
                     if !self.node_ok(mid) {
                         continue;
                     }
@@ -3207,7 +3207,7 @@ pub(package) fn canon_fn_hash(p: &loader::Package, m: ModuleId, fn_node: NodeId,
     if m as usize >= p.modules.len() || !p.modules[m as usize].has_ast {
         return 0;
     }
-    let a = unsafe &*p.module_ast_const(m);
+    let a = p.module_ast_const(m);
     let src = p.modules[m as usize].source.as_str();
     return canon_ast_fn_hash(a, src, fn_node, include_body);
 }
@@ -3217,7 +3217,7 @@ pub(package) fn canon_module_hash(p: &loader::Package, m: ModuleId) u64 {
     if m as usize >= p.modules.len() || !p.modules[m as usize].has_ast {
         return 0;
     }
-    let a = unsafe &*p.module_ast_const(m);
+    let a = p.module_ast_const(m);
     let src = p.modules[m as usize].source.as_str();
     return canon_ast_module_hash(a, src);
 }
@@ -3229,7 +3229,7 @@ pub(package) fn canon_nonfn_module_hash(p: &loader::Package, m: ModuleId) u64 {
     if m as usize >= p.modules.len() || !p.modules[m as usize].has_ast {
         return 0;
     }
-    let a = unsafe &*p.module_ast_const(m);
+    let a = p.module_ast_const(m);
     let src = p.modules[m as usize].source.as_str();
     let mut ch = CanonHasher::new(a, src);
     ch.hash_nonfn_module_ast();

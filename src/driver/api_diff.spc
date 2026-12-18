@@ -140,7 +140,7 @@ fn list_text(a: &ast::Ast, src: str, nl: ast::NodeList) String {
         if i != 0 {
             out.push_str(", ");
         }
-        let nid = unsafe a.list(nl)[i as usize];
+        let nid = a.list(nl)[i as usize];
         let nt = node_text(a, src, nid);
         out.push_string(&nt);
     }
@@ -176,7 +176,7 @@ fn extract_fn(a: &ast::Ast, src: str, id: ast::NodeId, key: String) ApiFn {
         if i != 0 {
             params_str.push_str(", ");
         }
-        let pid = unsafe a.list(fd.params)[i as usize];
+        let pid = a.list(fd.params)[i as usize];
         let pty = a.at_const(pid).as_data.parameter.ty;
         let pt = node_text(a, src, pty);
         params_str.push_string(&pt);
@@ -248,7 +248,7 @@ pub(package) fn extract_package(p: &loader::Package) ApiSnapshot {
         }
         let decls = a.at_const(a.root).as_data.program.items;
         for di in 0..decls.len {
-            let id = unsafe a.list(decls)[di as usize];
+            let id = a.list(decls)[di as usize];
             let n = a.at_const(id);
             switch n.kind {
                 ast::NodeKind::NODE_FUNCTION => {
@@ -259,13 +259,13 @@ pub(package) fn extract_package(p: &loader::Package) ApiSnapshot {
                     }
                 },
                 ast::NodeKind::NODE_STRUCT => {
-                    let agg = unsafe a.ext(id).aggregate;
+                    let agg = a.ext_agg(id);
                     if agg.vis == ast::VIS_PUB {
                         let nm = node_text(a, src, agg.name);
                         let mut fields = Vector::<ApiField>::new();
                         let mut non_pub = false;
                         for fi in 0..agg.members.len {
-                            let fid = unsafe a.list(agg.members)[fi as usize];
+                            let fid = a.list(agg.members)[fi as usize];
                             let fn2 = a.at_const(fid);
                             if fn2.kind != ast::NodeKind::NODE_FIELD {
                                 continue;
@@ -302,17 +302,17 @@ pub(package) fn extract_package(p: &loader::Package) ApiSnapshot {
                     }
                 },
                 ast::NodeKind::NODE_ENUM => {
-                    let agg = unsafe a.ext(id).aggregate;
+                    let agg = a.ext_agg(id);
                     if agg.vis == ast::VIS_PUB {
                         let nm = node_text(a, src, agg.name);
                         let mut vars = Vector::<ApiVariant>::new();
                         for vi in 0..agg.members.len {
-                            let vid = unsafe a.list(agg.members)[vi as usize];
+                            let vid = a.list(agg.members)[vi as usize];
                             let vn = a.at_const(vid);
                             if vn.kind != ast::NodeKind::NODE_VARIANT {
                                 continue;
                             }
-                            let vd = unsafe vn.as_data.variant;
+                            let vd = vn.as_variant();
                             vars.push(
                                 ApiVariant { name: node_text(a, src, vd.name), payload: list_text(a, src, vd.payload) },
                             );
@@ -332,7 +332,7 @@ pub(package) fn extract_package(p: &loader::Package) ApiSnapshot {
                         let nm = node_text(a, src, itf.name);
                         let mut meths = Vector::<ApiIfaceMethod>::new();
                         for ii in 0..itf.items.len {
-                            let iid = unsafe a.list(itf.items)[ii as usize];
+                            let iid = a.list(itf.items)[ii as usize];
                             let in2 = a.at_const(iid);
                             if in2.kind == ast::NodeKind::NODE_FUNCTION {
                                 let fd = a.ext(iid).function;
@@ -346,7 +346,7 @@ pub(package) fn extract_package(p: &loader::Package) ApiSnapshot {
                                     if pi != 0 {
                                         sig.push_str(", ");
                                     }
-                                    let pid = unsafe a.list(fd.params)[pi as usize];
+                                    let pid = a.list(fd.params)[pi as usize];
                                     let pt = node_text(a, src, a.at_const(pid).as_data.parameter.ty);
                                     sig.push_string(&pt);
                                 }
@@ -377,7 +377,7 @@ pub(package) fn extract_package(p: &loader::Package) ApiSnapshot {
                     }
                 },
                 ast::NodeKind::NODE_CONST => {
-                    let cd = unsafe n.as_data.const_def;
+                    let cd = n.as_const_def();
                     if cd.vis == ast::VIS_PUB {
                         let nm = node_text(a, src, cd.name);
                         let mut b = node_text(a, src, cd.ty);
@@ -388,7 +388,7 @@ pub(package) fn extract_package(p: &loader::Package) ApiSnapshot {
                     }
                 },
                 ast::NodeKind::NODE_EXTEND => {
-                    let ed = unsafe a.ext(id).extend_def;
+                    let ed = a.ext_extend(id);
                     let tgt = node_text(a, src, ed.target_type);
                     if ed.interface_type != ast::NODE_NONE {
                         let it = node_text(a, src, ed.interface_type);
@@ -409,7 +409,7 @@ pub(package) fn extract_package(p: &loader::Package) ApiSnapshot {
                         );
                     } else {
                         for ii in 0..ed.items.len {
-                            let iid = unsafe a.list(ed.items)[ii as usize];
+                            let iid = a.list(ed.items)[ii as usize];
                             if a.at_const(iid).kind == ast::NodeKind::NODE_FUNCTION {
                                 let fd = a.ext(iid).function;
                                 if fd.vis == ast::VIS_PUB && !fd.is_ghost() {

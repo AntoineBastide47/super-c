@@ -711,11 +711,11 @@ pub(package) const fn simd_cond(c: u8, sg: bool, fl: bool) u16 {
     let s: [u16; 6] = [C_EQ, C_NE, C_SLT, C_SLE, C_SGT, C_SGE];
     let u: [u16; 6] = [C_EQ, C_NE, C_ULT, C_ULE, C_UGT, C_UGE];
     return if fl {
-        unsafe f[k]
+        f[k]
     } else if sg {
-        unsafe s[k]
+        s[k]
     } else {
-        unsafe u[k]
+        u[k]
     };
 }
 
@@ -1044,9 +1044,7 @@ const fn writes_memory_ops() [bool; 256] {
     let mut t = [false; 256];
     for k in 0..256u32 {
         let op = k as u8;
-        unsafe {
-            t[k as usize] = op == O_STORE || op == O_MEMCPY || op == O_MEMSET || op >= O_ALOAD && op <= O_FENCE || op == O_CALL || op == O_CALLIND || op == O_ASM || op == O_SYS || op >= O_VOP && op <= O_VAEND;
-        }
+        t[k as usize] = op == O_STORE || op == O_MEMCPY || op == O_MEMSET || op >= O_ALOAD && op <= O_FENCE || op == O_CALL || op == O_CALLIND || op == O_ASM || op == O_SYS || op >= O_VOP && op <= O_VAEND;
     }
     return t;
 }

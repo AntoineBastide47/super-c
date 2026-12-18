@@ -3012,16 +3012,16 @@ fn test_filter_imports(p: &loader::Package, prefix: str, filter: str, out: &mut 
         }
         let src = p.modules[m].source.as_str();
         let a = p.module_ast_const(m as ModuleId);
-        let items = unsafe (*a).at_const((*a).root).as_data.program.items;
+        let items = a.at_const(a.root).as_data.program.items;
         let mut hit = false;
         for i in 0..items.len {
-            let id = unsafe (*a).list(items)[i as usize];
-            let item = unsafe (*a).at_const(id);
+            let id = a.list(items)[i as usize];
+            let item = a.at_const(id);
             if item.kind == NodeKind::NODE_FUNCTION {
                 hit = hit || test_name_has(a, src, id, path, "", filter);
             } else if item.kind == NodeKind::NODE_EXTEND {
                 // A suite test's runner name holds its type's declared name: the last segment of the target.
-                let ts = unsafe (*a).at_const(unsafe (*a).ext(id).extend_def.target_type).span;
+                let ts = a.at_const(a.ext(id).extend_def.target_type).span;
                 let mut cut = ts.start as usize;
                 for k in cut + 1..ts.end as usize {
                     if src[k - 1] == b':' && src[k] == b':' {
@@ -3029,9 +3029,9 @@ fn test_filter_imports(p: &loader::Package, prefix: str, filter: str, out: &mut 
                     }
                 }
                 let ty = src.slice(cut, ts.end as usize);
-                let ed = unsafe (*a).ext(id).extend_def;
+                let ed = a.ext_extend(id);
                 for j in 0..ed.items.len {
-                    hit = hit || test_name_has(a, src, unsafe (*a).list(ed.items)[j as usize], path, ty, filter);
+                    hit = hit || test_name_has(a, src, a.list(ed.items)[j as usize], path, ty, filter);
                 }
             }
         }
@@ -3088,16 +3088,16 @@ fn bench_collect(p: &loader::Package, prefix: str, out: &mut Vector<String>) boo
         let a = p.module_ast_const(mid);
         // The live top-level items: `platform_filter` dropped the gated-out ones, and the parser rejects
         // `@bench` anywhere but on a top-level function.
-        let items = unsafe (*a).at_const((*a).root).as_data.program.items;
+        let items = a.at_const(a.root).as_data.program.items;
         for i in 0..items.len {
-            let id = unsafe (*a).list(items)[i as usize];
-            let at = unsafe (*a).attr_of(id, AttrKind::ATTR_BENCH);
-            let fnode = unsafe (*a).at_const(id);
+            let id = a.list(items)[i as usize];
+            let at = a.attr_of(id, AttrKind::ATTR_BENCH);
+            let fnode = a.at_const(id);
             if at == null || fnode.kind != NodeKind::NODE_FUNCTION {
                 // A `@bench` on anything else is the parser's error.
                 continue;
             }
-            if unsafe (*a).ext(id).function.vis != VIS_PUB {
+            if a.ext(id).function.vis != VIS_PUB {
                 let sp = fnode.span;
                 eprintln(
                     "bench: '@bench' function at {}:{} must be 'pub' -- the generated runner calls it from another module",
@@ -3106,7 +3106,7 @@ fn bench_collect(p: &loader::Package, prefix: str, out: &mut Vector<String>) boo
                 );
                 return false;
             }
-            let nm = unsafe (*a).at_const(unsafe (*a).ext_name(id)).as_data.name.text;
+            let nm = a.at_const(a.ext_name(id)).as_data.name.text;
             let mut entry = String::new();
             if unsafe (*at).arg != 0 {
                 // `@bench(log_results = false)`: it prints for itself.

@@ -22,19 +22,19 @@ pub(package) struct Loc {
     pub(package) end: u32,
 }
 
-const fn mod_ast(p: &loader::Package, m: usize) *const Ast {
+const fn mod_ast(p: &loader::Package, m: usize) &Ast {
     return p.modules.at(m).ast.get_ref();
 }
 
 /// The innermost node whose span contains `off` (ties prefer the later, more specific node). Linear over
 /// the node pool: microseconds at compiler scale.
-pub(package) fn node_at(a: *const Ast, off: u32) NodeId {
+pub(package) fn node_at(a: &Ast, off: u32) NodeId {
     let mut best: NodeId = NODE_NONE;
     let mut blen: u32 = 0xFFFFFFFF;
-    let n = unsafe (*a).nnodes();
+    let n = a.nnodes();
     for i0 in 1..n {
-        let i = unsafe (*a).nth_id(i0);
-        let sp = unsafe (*a).at_const(i).span;
+        let i = a.nth_id(i0);
+        let sp = a.at_const(i).span;
         if sp.start <= off && off < sp.end && sp.end - sp.start <= blen {
             best = i;
             blen = sp.end - sp.start;
@@ -44,7 +44,7 @@ pub(package) fn node_at(a: *const Ast, off: u32) NodeId {
 }
 
 // node_at with the editor convention that a cursor sitting just past a word still means that word.
-fn node_at_or_before(a: *const Ast, off: u32) NodeId {
+fn node_at_or_before(a: &Ast, off: u32) NodeId {
     let id = node_at(a, off);
     if id == NODE_NONE && off > 0 {
         return node_at(a, off - 1);
@@ -54,13 +54,13 @@ fn node_at_or_before(a: *const Ast, off: u32) NodeId {
 
 /// The declaration's NAME node (whose span is the go-to/rename target); NODE_NONE when the kind has no
 /// distinct name node (callers fall back to the decl span).
-pub(package) const fn decl_name(a: *const Ast, id: NodeId) NodeId {
-    let n = unsafe (*a).at_const(id);
+pub(package) const fn decl_name(a: &Ast, id: NodeId) NodeId {
+    let n = a.at_const(id);
     if n.kind == NodeKind::NODE_FUNCTION {
-        return unsafe (*a).ext_name(id);
+        return a.ext_name(id);
     }
     if n.kind == NodeKind::NODE_STRUCT || n.kind == NodeKind::NODE_ENUM {
-        return unsafe (*a).ext_name(id);
+        return a.ext_name(id);
     }
     if n.kind == NodeKind::NODE_PARAMETER {
         return n.as_data.parameter.name;
@@ -72,7 +72,7 @@ pub(package) const fn decl_name(a: *const Ast, id: NodeId) NodeId {
         return n.as_data.variant.name;
     }
     if n.kind == NodeKind::NODE_INTERFACE {
-        return unsafe (*a).ext_name(id);
+        return a.ext_name(id);
     }
     if n.kind == NodeKind::NODE_TYPE_ALIAS {
         return n.as_data.type_alias.name;
@@ -81,7 +81,7 @@ pub(package) const fn decl_name(a: *const Ast, id: NodeId) NodeId {
         return n.as_data.const_def.name;
     }
     if n.kind == NodeKind::NODE_GENERIC_PARAM {
-        return unsafe (*a).ext_name(id);
+        return a.ext_name(id);
     }
     if n.kind == NodeKind::NODE_LET {
         return n.as_data.let_stmt.name;
@@ -94,9 +94,9 @@ pub(package) const fn decl_name(a: *const Ast, id: NodeId) NodeId {
 
 // The name node of pattern binding `i` and `i` itself (a cursor lands on either), else NODE_NONE: a
 // pattern name that resolves is a variant or constant pattern, no binding.
-fn binding_name(a: *const Ast, i: NodeId) NodeId {
-    let n = unsafe (*a).at_const(i);
-    if n.kind != NodeKind::NODE_PATTERN_NAME || unsafe (*a).resolution_def(i).node != NODE_NONE {
+fn binding_name(a: &Ast, i: NodeId) NodeId {
+    let n = a.at_const(i);
+    if n.kind != NodeKind::NODE_PATTERN_NAME || a.resolution_def(i).node != NODE_NONE {
         return NODE_NONE;
     }
     return n.as_data.pattern.name;
@@ -104,15 +104,15 @@ fn binding_name(a: *const Ast, i: NodeId) NodeId {
 
 // The smallest node containing `off` that carries a resolution (a name node's resolution sometimes
 // lives on its enclosing member/path node, so innermost-alone is not enough).
-fn resolved_at(p: &loader::Package, a: *const Ast, off: u32) DefId {
+fn resolved_at(p: &loader::Package, a: &Ast, off: u32) DefId {
     let mut best = DefId { module: 0, node: NODE_NONE };
     let mut blen: u32 = 0xFFFFFFFF;
-    let nn = unsafe (*a).nnodes();
+    let nn = a.nnodes();
     for i0 in 1..nn {
-        let i = unsafe (*a).nth_id(i0);
-        let sp = unsafe (*a).at_const(i).span;
+        let i = a.nth_id(i0);
+        let sp = a.at_const(i).span;
         if sp.start <= off && off < sp.end && sp.end - sp.start <= blen {
-            let d = unsafe (*a).resolution_def(i);
+            let d = a.resolution_def(i);
             if d.node != NODE_NONE && d.module as usize < p.modules.len() {
                 best = d;
                 blen = sp.end - sp.start;
@@ -143,15 +143,15 @@ pub(package) fn def_at(p: &loader::Package, mi: usize, off: u32) DefId {
     } else {
         decl_name(a, id)
     };
-    if nm != NODE_NONE && nm != id && unsafe (*a).at_const(nm).span.start == unsafe (*a).at_const(id).span.start && unsafe (*a).at_const(
-        nm,
-    ).span.end == unsafe (*a).at_const(id).span.end {
+    if nm != NODE_NONE && nm != id && a.at_const(nm).span.start == a.at_const(id).span.start && a.at_const(nm).span.end == a.at_const(
+        id,
+    ).span.end {
         return DefId { module: mi as ModuleId, node: id };
     }
     if id != NODE_NONE {
-        let n = unsafe (*a).nnodes();
+        let n = a.nnodes();
         for i0 in 1..n {
-            let i = unsafe (*a).nth_id(i0);
+            let i = a.nth_id(i0);
             let bn = binding_name(a, i);
             if decl_name(a, i) == id && i != id || bn != NODE_NONE && (bn == id || i == id) {
                 return DefId { module: mi as ModuleId, node: i };
@@ -168,7 +168,7 @@ pub(package) fn target_at(p: &loader::Package, mi: usize, off: u32) DefId {
     let a = mod_ast(p, mi);
     let id = node_at(a, off);
     if id != NODE_NONE {
-        switch unsafe (*a).op_method.get(&id) {
+        switch a.op_method.get(&id) {
             Some(v) => {
                 return DefId { module: (*v >> 32) as ModuleId, node: (*v & 0xFFFFFFFFu64) as NodeId };
             },
@@ -183,10 +183,10 @@ pub(package) fn target_at(p: &loader::Package, mi: usize, off: u32) DefId {
 pub(package) fn decl_signature(p: &loader::Package, d: DefId) String {
     let da = mod_ast(p, d.module as usize);
     let src = p.modules.at(d.module as usize).source.as_str();
-    let n = unsafe (*da).at_const(d.node);
+    let n = da.at_const(d.node);
     let s = n.span.start;
     let mut e = n.span.end;
-    if n.kind == NodeKind::NODE_FUNCTION && unsafe (*da).ext(d.node).function.body != NODE_NONE {
+    if n.kind == NodeKind::NODE_FUNCTION && da.ext(d.node).function.body != NODE_NONE {
         // The signature ends at the body's brace: the first one after `fn` (no signature
         // production spells a brace). The body node itself may be released with its module.
         let mut k = s as usize;
@@ -198,18 +198,18 @@ pub(package) fn decl_signature(p: &loader::Package, d: DefId) String {
         // The head up to the generic parameter list's `>`, or the name.
         let gs = decl_generics(da, d.node);
         if gs.len == 0 {
-            e = unsafe (*da).at_const(decl_name(da, d.node)).span.end;
+            e = da.at_const(decl_name(da, d.node)).span.end;
         } else {
-            let mut k = (unsafe (*da).at_const(unsafe (*da).list(gs)[(gs.len - 1) as usize]).span.end) as usize;
+            let mut k = da.at_const(da.list(gs)[(gs.len - 1) as usize]).span.end as usize;
             while k < e as usize && src[k] != b'>' {
                 k += 1;
             }
             e = (k + 1) as u32;
         }
     } else if n.kind == NodeKind::NODE_LET {
-        e = unsafe (*da).at_const(n.as_data.let_stmt.name).span.end;
+        e = da.at_const(n.as_data.let_stmt.name).span.end;
         if n.as_data.let_stmt.ty != NODE_NONE {
-            e = unsafe (*da).at_const(n.as_data.let_stmt.ty).span.end;
+            e = da.at_const(n.as_data.let_stmt.ty).span.end;
         }
     }
     if e as usize > src.len() {
@@ -264,7 +264,7 @@ const fn next_line_start(src: str, le: usize) usize {
 pub(package) fn decl_doc(p: &loader::Package, d: DefId) String {
     let da = mod_ast(p, d.module as usize);
     let src = p.modules.at(d.module as usize).source.as_str();
-    let sp = unsafe (*da).at_const(d.node).span;
+    let sp = da.at_const(d.node).span;
     if sp.start as usize > src.len() {
         return String::new();
     }
@@ -970,7 +970,7 @@ pub(package) fn reflect_hover(p: &loader::Package, mi: usize, off: u32) Option<S
     if id == NODE_NONE {
         return None;
     }
-    let idk = unsafe (*a).at_const(id).kind;
+    let idk = a.at_const(id).kind;
     if idk == NodeKind::NODE_FIELD_TYPE {
         let docs: []ReflectDoc = FIELD_BINDER_DOCS;
         for k in 0..docs.len() {
@@ -992,26 +992,26 @@ pub(package) fn reflect_hover(p: &loader::Package, mi: usize, off: u32) Option<S
     if idk != NodeKind::NODE_IDENTIFIER {
         return None;
     }
-    let sp = unsafe (*a).at_const(id).as_data.name.text;
+    let sp = a.at_const(id).as_data.name.text;
     let name = src.slice(sp.start as usize, sp.end as usize);
     // A binder member (`f.name`, `v.tag`) or a `Reflect::<intrinsic>` path member.
-    let n = unsafe (*a).nnodes();
+    let n = a.nnodes();
     for i0 in 1..n {
-        let i = unsafe (*a).nth_id(i0);
-        let mn = unsafe (*a).at_const(i);
+        let i = a.nth_id(i0);
+        let mn = a.at_const(i);
         if mn.kind != NodeKind::NODE_MEMBER || mn.as_data.member.member != id {
             continue;
         }
         let ob = mn.as_data.member.object;
-        if unsafe mn.as_data.member.path {
-            if unsafe (*a).valid(ob) {
-                let od = unsafe (*a).resolution_def(ob);
+        if mn.as_member().path {
+            if a.valid(ob) {
+                let od = a.resolution_def(ob);
                 if od.node != NODE_NONE && od.module as usize < p.modules.len() && p.modules.at(od.module as usize).prelude {
                     let oa = mod_ast(p, od.module as usize);
-                    if unsafe (*oa).at_const(od.node).kind == NodeKind::NODE_STRUCT && name_str(
+                    if oa.at_const(od.node).kind == NodeKind::NODE_STRUCT && name_str(
                         p,
                         od.module as usize,
-                        unsafe (*oa).ext_name(od.node),
+                        oa.ext_name(od.node),
                     ) == "Reflect" {
                         let ins: []ReflectDoc = REFLECT_INTRINSICS;
                         for k in 0..ins.len() {
@@ -1024,26 +1024,26 @@ pub(package) fn reflect_hover(p: &loader::Package, mi: usize, off: u32) Option<S
             }
             return None;
         }
-        if unsafe (*a).at_const(ob).kind != NodeKind::NODE_IDENTIFIER {
+        if a.at_const(ob).kind != NodeKind::NODE_IDENTIFIER {
             return None;
         }
-        let blid = unsafe (*a).resolution(ob);
+        let blid = a.resolution(ob);
         if blid == NODE_NONE {
             return None;
         }
-        let blk = unsafe (*a).at_const(blid).kind;
+        let blk = a.at_const(blid).kind;
         if blk != NodeKind::NODE_INLINE_FOR && blk != NodeKind::NODE_FIELD_FOR {
             return None;
         }
-        let it = unsafe (*a).ext(blid).for_stmt.iterable;
+        let it = a.ext(blid).for_stmt.iterable;
         let mut vmode = false;
-        if unsafe (*a).at_const(it).kind == NodeKind::NODE_CALL {
-            let mut cl = unsafe (*a).at_const(it).as_data.call.callee;
-            if unsafe (*a).at_const(cl).kind == NodeKind::NODE_MEMBER {
-                cl = unsafe (*a).at_const(cl).as_data.member.member;
+        if a.at_const(it).kind == NodeKind::NODE_CALL {
+            let mut cl = a.at_const(it).as_data.call.callee;
+            if a.at_const(cl).kind == NodeKind::NODE_MEMBER {
+                cl = a.at_const(cl).as_data.member.member;
             }
-            if unsafe (*a).at_const(cl).kind == NodeKind::NODE_IDENTIFIER {
-                let csp = unsafe (*a).at_const(cl).as_data.name.text;
+            if a.at_const(cl).kind == NodeKind::NODE_IDENTIFIER {
+                let csp = a.at_const(cl).as_data.name.text;
                 vmode = src.slice(csp.start as usize, csp.end as usize) == "variants";
             }
         }
@@ -1059,7 +1059,7 @@ pub(package) fn reflect_hover(p: &loader::Package, mi: usize, off: u32) Option<S
         }
         return None;
     }
-    if unsafe (*a).resolution_def(id).node != NODE_NONE {
+    if a.resolution_def(id).node != NODE_NONE {
         return None;
     }
     let ins: []ReflectDoc = REFLECT_INTRINSICS;
@@ -1262,7 +1262,7 @@ pub(package) fn hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
     let a = mod_ast(p, mi);
     let id = node_at_or_before(a, off);
     if id != NODE_NONE {
-        let idk = unsafe (*a).at_const(id).kind;
+        let idk = a.at_const(id).kind;
         if idk == NodeKind::NODE_FIELD_TYPE || idk == NodeKind::NODE_FIELD_NAME {
             let rh = reflect_hover(p, mi, off);
             if rh.is_some() {
@@ -1279,8 +1279,8 @@ pub(package) fn hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
     }
     let mut out = String::new();
     let mut t: TypeId = TYPE_NONE;
-    if unsafe (*a).valid(id) {
-        t = unsafe (*a).type_of(id);
+    if a.valid(id) {
+        t = a.type_of(id);
     }
     let d = target_at(p, mi, off);
     if t != TYPE_NONE {
@@ -1288,10 +1288,9 @@ pub(package) fn hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
         let src = p.modules.at(mi).source.as_str();
         // An interface name in a bound, a conformance or a `dyn` type: the interface instance with
         // its defaulted arguments (`Mul<Simd<T, N>>`), not the erased value type that records it.
-        if d.node != NODE_NONE && unsafe (*a).type_at(t).kind == TypeKind::TYPE_DYN && unsafe (*mod_ast(
-            p,
-            d.module as usize,
-        )).at_const(d.node).kind == NodeKind::NODE_INTERFACE {
+        if d.node != NODE_NONE && a.type_at(t).kind == TypeKind::TYPE_DYN && mod_ast(p, d.module as usize).at_const(
+            d.node,
+        ).kind == NodeKind::NODE_INTERFACE {
             rnd::render_iface_str(p, a, src, t, &mut buf);
         } else {
             rnd::render_type_str(p, a, src, t, &mut buf);
@@ -1346,7 +1345,7 @@ pub(package) fn hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
 // layout.
 fn layout_line(p: &loader::Package, mi: usize, off: u32, t: TypeId, d: DefId) String {
     let da = mod_ast(p, d.module as usize);
-    let k = unsafe (*da).at_const(d.node).kind;
+    let k = da.at_const(d.node).kind;
     if k != NodeKind::NODE_STRUCT && k != NodeKind::NODE_ENUM && k != NodeKind::NODE_FIELD && k != NodeKind::NODE_LET && k != NodeKind::NODE_PARAMETER && k != NodeKind::NODE_CONST && k != NodeKind::NODE_IDENTIFIER {
         return String::new();
     }
@@ -1367,12 +1366,12 @@ fn layout_line(p: &loader::Package, mi: usize, off: u32, t: TypeId, d: DefId) St
     } else if k == NodeKind::NODE_FIELD {
         let ma = member_at(a, off);
         if ma != NODE_NONE {
-            let mut ot = unsafe (*a).type_of(unsafe (*a).at_const(ma).as_data.member.object);
+            let mut ot = a.type_of(a.at_const(ma).as_data.member.object);
             for _ in 0..8 {
                 if ot == TYPE_NONE {
                     break;
                 }
-                let y = *unsafe (*a).type_at(ot);
+                let y = *a.type_at(ot);
                 if y.kind != TypeKind::TYPE_POINTER && y.kind != TypeKind::TYPE_REFERENCE {
                     break;
                 }
@@ -1380,14 +1379,14 @@ fn layout_line(p: &loader::Package, mi: usize, off: u32, t: TypeId, d: DefId) St
             }
             if ot != TYPE_NONE {
                 at = svc.field_offset(mi as ModuleId, ot, d.node);
-                l = svc.layout(mi as ModuleId, unsafe (*a).type_of(ma));
+                l = svc.layout(mi as ModuleId, a.type_of(ma));
             }
         }
         let owner = field_owner(da, d.node);
         if (at < 0 || !l.ok) && owner != NODE_NONE {
             svc.defaults = true;
             at = svc.decl_field_offset(d.module, owner, d.node);
-            l = svc.layout(d.module, unsafe (*da).member_ty(d.node));
+            l = svc.layout(d.module, da.member_ty(d.node));
         }
         if at < 0 {
             return String::new();
@@ -1398,7 +1397,7 @@ fn layout_line(p: &loader::Package, mi: usize, off: u32, t: TypeId, d: DefId) St
         l = if t != TYPE_NONE {
             svc.layout(mi as ModuleId, t)
         } else {
-            svc.layout(d.module, unsafe (*da).type_of(d.node))
+            svc.layout(d.module, da.type_of(d.node))
         };
     }
     if !l.ok {
@@ -1418,23 +1417,23 @@ fn layout_line(p: &loader::Package, mi: usize, off: u32, t: TypeId, d: DefId) St
 
 // The type of the innermost node around `off` that is struct or enum `d` or an instance of it (a use:
 // `S<i32>`), TYPE_NONE when none is.
-fn type_naming(a: *const Ast, off: u32, d: DefId) TypeId {
+fn type_naming(a: &Ast, off: u32, d: DefId) TypeId {
     let mut best = TYPE_NONE;
     let mut blen: u32 = 0xFFFFFFFF;
-    let n = unsafe (*a).nnodes();
+    let n = a.nnodes();
     for i0 in 1..n {
-        let i = unsafe (*a).nth_id(i0);
-        let sp = unsafe (*a).at_const(i).span;
-        if sp.start > off || off > sp.end || sp.end - sp.start >= blen || !unsafe (*a).valid(i) {
+        let i = a.nth_id(i0);
+        let sp = a.at_const(i).span;
+        if sp.start > off || off > sp.end || sp.end - sp.start >= blen || !a.valid(i) {
             continue;
         }
-        let t = unsafe (*a).type_of(i);
+        let t = a.type_of(i);
         if t == TYPE_NONE {
             continue;
         }
-        let y = *unsafe (*a).type_at(t);
+        let y = *a.type_at(t);
         let named = if y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *unsafe (*a).instance(y.as_data.inst);
+            let it = *a.instance(y.as_data.inst);
             it.module == d.module && it.decl == d.node
         } else {
             (y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM) && y.module == d.module && y.as_data.decl == d.node
@@ -1448,17 +1447,15 @@ fn type_naming(a: *const Ast, off: u32, d: DefId) TypeId {
 }
 
 // The field access whose member name holds `off` (`g.t`), with a checked object; NODE_NONE off one.
-fn member_at(a: *const Ast, off: u32) NodeId {
-    let n = unsafe (*a).nnodes();
+fn member_at(a: &Ast, off: u32) NodeId {
+    let n = a.nnodes();
     for i0 in 1..n {
-        let i = unsafe (*a).nth_id(i0);
-        let nd = unsafe (*a).at_const(i);
-        if nd.kind != NodeKind::NODE_MEMBER || unsafe nd.as_data.member.path || !unsafe (*a).valid(i) || !unsafe (*a).valid(
-            nd.as_data.member.object,
-        ) {
+        let i = a.nth_id(i0);
+        let nd = a.at_const(i);
+        if nd.kind != NodeKind::NODE_MEMBER || nd.as_member().path || !a.valid(i) || !a.valid(nd.as_data.member.object) {
             continue;
         }
-        let ms = unsafe (*a).at_const(nd.as_data.member.member).span;
+        let ms = a.at_const(nd.as_data.member.member).span;
         if ms.start <= off && off <= ms.end {
             return i;
         }
@@ -1472,18 +1469,18 @@ fn bytes(n: u64) String {
 }
 
 // The struct whose members hold field `fid`, NODE_NONE when none does.
-fn field_owner(a: *const Ast, fid: NodeId) NodeId {
-    let items = unsafe (*a).at_const(unsafe (*a).root).as_data.program.items;
-    let at = unsafe (*a).at_const(fid).span.start;
+fn field_owner(a: &Ast, fid: NodeId) NodeId {
+    let items = a.at_const(a.root).as_data.program.items;
+    let at = a.at_const(fid).span.start;
     for i in 0..items.len {
-        let id = unsafe (*a).list(items)[i as usize];
-        let n = unsafe (*a).at_const(id);
+        let id = a.list(items)[i as usize];
+        let n = a.at_const(id);
         if n.kind != NodeKind::NODE_STRUCT || at < n.span.start || at >= n.span.end {
             continue;
         }
-        let ms = unsafe (*a).ext(id).aggregate.members;
+        let ms = a.ext(id).aggregate.members;
         for j in 0..ms.len {
-            if unsafe (*a).list(ms)[j as usize] == fid {
+            if a.list(ms)[j as usize] == fid {
                 return id;
             }
         }
@@ -1499,25 +1496,25 @@ pub(package) fn definition(p: &loader::Package, mi: usize, off: u32) Option<Loc>
         return None;
     }
     let da = mod_ast(p, d.module as usize);
-    let mut sp = unsafe (*da).at_const(d.node).span;
+    let mut sp = da.at_const(d.node).span;
     let nm = decl_name(da, d.node);
     if nm != NODE_NONE {
-        sp = unsafe (*da).at_const(nm).span;
+        sp = da.at_const(nm).span;
     }
     return Some(Loc { module: d.module, start: sp.start, end: sp.end });
 }
 
 // The span rename/references should touch for a resolved node: a path member or type path narrows to
 // its final NAME segment (replacing the whole `util::Point` span would eat the qualifier).
-const fn ref_span(a: *const Ast, i: NodeId) tok::Span {
-    let n = unsafe (*a).at_const(i);
+const fn ref_span(a: &Ast, i: NodeId) tok::Span {
+    let n = a.at_const(i);
     if n.kind == NodeKind::NODE_MEMBER {
-        return unsafe (*a).at_const(n.as_data.member.member).span;
+        return a.at_const(n.as_data.member.member).span;
     }
     if n.kind == NodeKind::NODE_TYPE_PATH {
-        let parts = unsafe (*a).at_const(i).as_data.type_path.parts;
+        let parts = a.at_const(i).as_data.type_path.parts;
         if parts.len > 0 {
-            return unsafe (*a).at_const(unsafe (*a).list(parts)[(parts.len - 1) as usize]).span;
+            return a.at_const(a.list(parts)[(parts.len - 1) as usize]).span;
         }
     }
     return n.span;
@@ -1554,24 +1551,24 @@ fn fn_is_method(p: &loader::Package, dm: usize, id: NodeId, mc: &mut MethodCache
     if slot == mc.mods.len() {
         let a = mod_ast(p, dm);
         let mut set = Vector::<NodeId>::new();
-        let items = unsafe (*a).at_const((*a).root).as_data.program.items;
+        let items = a.at_const(a.root).as_data.program.items;
         for i in 0..items.len {
-            let iid = unsafe (*a).list(items)[i as usize];
-            if unsafe (*a).at_const(iid).kind != NodeKind::NODE_EXTEND {
+            let iid = a.list(items)[i as usize];
+            if a.at_const(iid).kind != NodeKind::NODE_EXTEND {
                 continue;
             }
-            let eis = unsafe (*a).ext(iid).extend_def.items;
+            let eis = a.ext(iid).extend_def.items;
             for k in 0..eis.len {
-                let eid = unsafe (*a).list(eis)[k as usize];
-                if unsafe (*a).at_const(eid).kind != NodeKind::NODE_FUNCTION {
+                let eid = a.list(eis)[k as usize];
+                if a.at_const(eid).kind != NodeKind::NODE_FUNCTION {
                     continue;
                 }
-                let ps = unsafe (*a).ext(eid).function.params;
+                let ps = a.ext(eid).function.params;
                 // An associated fn (constructor-shaped) still renders as a method.
                 let mut m = true;
                 if ps.len > 0 {
-                    let p0 = unsafe (*a).list(ps)[0];
-                    m = name_str(p, dm, unsafe (*a).at_const(p0).as_data.parameter.name) == "self";
+                    let p0 = a.list(ps)[0];
+                    m = name_str(p, dm, a.at_const(p0).as_data.parameter.name) == "self";
                 }
                 if m {
                     set.push(eid);
@@ -1588,7 +1585,7 @@ fn fn_is_method(p: &loader::Package, dm: usize, id: NodeId, mc: &mut MethodCache
 // Legend index for a resolved declaration; -1 = unclassified (skip the token).
 fn token_type_of(p: &loader::Package, d: DefId, mc: &mut MethodCache) i32 {
     let da = mod_ast(p, d.module as usize);
-    let n = unsafe (*da).at_const(d.node);
+    let n = da.at_const(d.node);
     if n.kind == NodeKind::NODE_FUNCTION {
         if fn_is_method(p, d.module as usize, d.node, mc) {
             return 10;
@@ -1632,23 +1629,23 @@ fn token_type_of(p: &loader::Package, d: DefId, mc: &mut MethodCache) i32 {
 // A `namespace` token for each module segment of the qualified path `i` (`fs::realpath`, `m::T`,
 // `std::time::Duration`): an unresolved segment whose prefix names a loaded module or, alone, an import of
 // module `mi`.
-fn qualifier_tokens(p: &loader::Package, a: *const Ast, mi: usize, i: NodeId, out: &mut Vector<Tok>) {
+fn qualifier_tokens(p: &loader::Package, a: &Ast, mi: usize, i: NodeId, out: &mut Vector<Tok>) {
     let mut segs = Vector::<NodeId>::new();
-    let n = unsafe (*a).at_const(i);
+    let n = a.at_const(i);
     if n.kind == NodeKind::NODE_TYPE_PATH {
-        for k in 0..unsafe (*a).at_const(i).as_data.type_path.head {
-            segs.push(unsafe (*a).list(unsafe (*a).at_const(i).as_data.type_path.parts)[k as usize]);
+        for k in 0..a.at_const(i).as_data.type_path.head {
+            segs.push(a.list(a.at_const(i).as_data.type_path.parts)[k as usize]);
         }
-    } else if n.kind == NodeKind::NODE_MEMBER && unsafe n.as_data.member.path {
+    } else if n.kind == NodeKind::NODE_MEMBER && n.as_member().path {
         let mut o = n.as_data.member.object;
         // Each step moves to the object of one `::`; the node count bounds the chain.
-        for _ in 0..unsafe (*a).nnodes() {
-            let on = unsafe (*a).at_const(o);
+        for _ in 0..a.nnodes() {
+            let on = a.at_const(o);
             if on.kind == NodeKind::NODE_IDENTIFIER {
                 segs.push(o);
                 break;
             }
-            if on.kind != NodeKind::NODE_MEMBER || !unsafe on.as_data.member.path || unsafe (*a).resolution_def(o).node != NODE_NONE {
+            if on.kind != NodeKind::NODE_MEMBER || !on.as_member().path || a.resolution_def(o).node != NODE_NONE {
                 return;
             }
             segs.push(on.as_data.member.member);
@@ -1663,31 +1660,31 @@ fn qualifier_tokens(p: &loader::Package, a: *const Ast, mi: usize, i: NodeId, ou
             prefix.push_str("::");
         }
         prefix.push_str(name_str(p, mi, sg));
-        if unsafe (*a).resolution_def(sg).node == NODE_NONE && (p.find_in(mi as ModuleId, &prefix) >= 0 || k == 0 && import_binds(
+        if a.resolution_def(sg).node == NODE_NONE && (p.find_in(mi as ModuleId, &prefix) >= 0 || k == 0 && import_binds(
             p,
             a,
             mi,
             &prefix,
         )) {
-            let sp = unsafe (*a).at_const(sg).span;
+            let sp = a.at_const(sg).span;
             tok_push(out, sp.start, sp.end, 0, 0);
         }
     }
 }
 
 // Whether an import of module `mi` binds `name` as a qualifier: its alias, else its last segment.
-fn import_binds(p: &loader::Package, a: *const Ast, mi: usize, name: str) bool {
-    let items = unsafe (*a).at_const((*a).root).as_data.program.items;
+fn import_binds(p: &loader::Package, a: &Ast, mi: usize, name: str) bool {
+    let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
-        let im = unsafe (*a).at_const(unsafe (*a).list(items)[i as usize]);
+        let im = a.at_const(a.list(items)[i as usize]);
         if im.kind != NodeKind::NODE_IMPORT {
             continue;
         }
-        let d = unsafe im.as_data.import_decl;
+        let d = im.as_import();
         let q = if d.alias != NODE_NONE {
             d.alias
         } else {
-            unsafe (*a).list(d.path)[(d.path.len - 1) as usize]
+            a.list(d.path)[(d.path.len - 1) as usize]
         };
         if name_str(p, mi, q) == name {
             return true;
@@ -1714,8 +1711,8 @@ fn word_tok(src: str, at: u32, w: str, out: &mut Vector<Tok>) {
 
 // The keywords of the contract records of module `a` (source `src`), which the lexer reads as identifiers:
 // each clause's word, `assert` and the `by` before its block, and `ghost`.
-fn spec_clause_words(a: *const Ast, src: str, out: &mut Vector<Tok>) {
-    let cs = unsafe &(*a).contracts;
+fn spec_clause_words(a: &Ast, src: str, out: &mut Vector<Tok>) {
+    let cs = &a.contracts;
     for c in 0..cs.len() {
         let r = *cs.at(c);
         if r.kind == CT_GHOST {
@@ -1727,9 +1724,9 @@ fn spec_clause_words(a: *const Ast, src: str, out: &mut Vector<Tok>) {
         } else if r.kind <= CT_ASSERT || r.kind == CT_TYPE_INVARIANT {
             word_tok(src, r.at, contract_word(r.kind), out);
         }
-        if r.kind == CT_ASSERT && r.owner != NODE_NONE && unsafe (*a).valid(r.owner) {
+        if r.kind == CT_ASSERT && r.owner != NODE_NONE && a.valid(r.owner) {
             // `by` is the word before the block.
-            let mut k = (unsafe (*a).at_const(r.owner).span.start) as usize;
+            let mut k = a.at_const(r.owner).span.start as usize;
             while k > r.at as usize && (src[k - 1] == b' ' || src[k - 1] == b'\t' || is_eol(src[k - 1])) {
                 k -= 1;
             }
@@ -1742,10 +1739,10 @@ fn spec_clause_words(a: *const Ast, src: str, out: &mut Vector<Tok>) {
 
 // The keyword node `i` of module `a` starts with, which the lexer reads as an identifier: `spec` or
 // `lemma` of a ghost function, a quantifier's `forall` or `exists`, `old`, and the `is` of a pattern type.
-fn spec_node_word(a: *const Ast, src: str, i: NodeId, out: &mut Vector<Tok>) {
-    let n = unsafe (*a).at_const(i);
+fn spec_node_word(a: &Ast, src: str, i: NodeId, out: &mut Vector<Tok>) {
+    let n = a.at_const(i);
     if n.kind == NodeKind::NODE_FUNCTION {
-        let f = unsafe (*a).ext(i).function;
+        let f = a.ext(i).function;
         if f.is_spec() {
             word_tok(src, n.span.start, "spec", out);
         } else if f.is_lemma() {
@@ -1762,7 +1759,7 @@ fn spec_node_word(a: *const Ast, src: str, i: NodeId, out: &mut Vector<Tok>) {
     } else if n.kind == NodeKind::NODE_PARALLEL_FOR {
         word_tok(src, n.span.start, "parallel", out);
     } else if n.kind == NodeKind::NODE_PATTERN_TYPE {
-        let mut k = (unsafe (*a).at_const(n.as_data.pattern_type.base).span.end) as usize;
+        let mut k = a.at_const(n.as_data.pattern_type.base).span.end as usize;
         while k < src.len() && (src[k] == b' ' || src[k] == b'\t' || is_eol(src[k])) {
             k += 1;
         }
@@ -1814,10 +1811,10 @@ pub(package) fn semantic_tokens(p: &loader::Package, mi: usize) Vector<Tok> {
     let par_range = p.sugar_item(loader::SugarItem::SI_PAR_RANGE);
     let mut out = Vector::<Tok>::new();
     let mut mc = MethodCache { mods: Vector::<u32>::new(), sets: Vector::<Vector<NodeId>>::new() };
-    let nn = unsafe (*a).nnodes();
+    let nn = a.nnodes();
     for i0 in 1..nn {
-        let i = unsafe (*a).nth_id(i0);
-        let d = unsafe (*a).resolution_def(i);
+        let i = a.nth_id(i0);
+        let d = a.resolution_def(i);
         if d.node == NODE_NONE || d.module as usize >= p.modules.len() {
             continue;
         }
@@ -1832,7 +1829,7 @@ pub(package) fn semantic_tokens(p: &loader::Package, mi: usize) Vector<Tok> {
             }
         }
         let mut mods: u32 = 0;
-        let dk = unsafe (*mod_ast(p, d.module as usize)).at_const(d.node).kind;
+        let dk = mod_ast(p, d.module as usize).at_const(d.node).kind;
         if dk == NodeKind::NODE_CONST {
             // Readonly.
             mods = 2;
@@ -1840,22 +1837,22 @@ pub(package) fn semantic_tokens(p: &loader::Package, mi: usize) Vector<Tok> {
         tok_push(&mut out, sp.start, sp.end, token_type_of(p, d, &mut mc), mods);
         qualifier_tokens(p, a, mi, i, &mut out);
     }
-    let n = unsafe (*a).nnodes();
+    let n = a.nnodes();
     spec_clause_words(a, src, &mut out);
     for i0 in 1..n {
-        let i = unsafe (*a).nth_id(i0);
+        let i = a.nth_id(i0);
         spec_node_word(a, src, i, &mut out);
-        let k = unsafe (*a).at_const(i).kind;
+        let k = a.at_const(i).kind;
         if k == NodeKind::NODE_FOR || k == NodeKind::NODE_INLINE_FOR || k == NodeKind::NODE_PARALLEL_FOR || k == NodeKind::NODE_FORALL || k == NodeKind::NODE_EXISTS {
-            let b = unsafe (*a).ext(i).for_stmt.binding;
-            if unsafe (*a).at_const(b).kind == NodeKind::NODE_IDENTIFIER {
-                let bs = unsafe (*a).at_const(b).span;
+            let b = a.ext(i).for_stmt.binding;
+            if a.at_const(b).kind == NodeKind::NODE_IDENTIFIER {
+                let bs = a.at_const(b).span;
                 tok_push(&mut out, bs.start, bs.end, 7, 1);
             }
         }
         let bn = binding_name(a, i);
         if bn != NODE_NONE {
-            let bs = unsafe (*a).at_const(bn).span;
+            let bs = a.at_const(bn).span;
             tok_push(&mut out, bs.start, bs.end, 7, 1);
             continue;
         }
@@ -1863,9 +1860,9 @@ pub(package) fn semantic_tokens(p: &loader::Package, mi: usize) Vector<Tok> {
         if nm == NODE_NONE || nm == i {
             continue;
         }
-        let sp = unsafe (*a).at_const(nm).span;
+        let sp = a.at_const(nm).span;
         let mut mods: u32 = 1; // declaration
-        if unsafe (*a).at_const(i).kind == NodeKind::NODE_CONST {
+        if a.at_const(i).kind == NodeKind::NODE_CONST {
             mods = 3;
         }
         tok_push(&mut out, sp.start, sp.end, token_type_of(p, DefId { module: mi as ModuleId, node: i }, &mut mc), mods);
@@ -1943,14 +1940,14 @@ const fn name_str(p: &loader::Package, m: usize, name_node: NodeId) str {
         return "";
     }
     let a = mod_ast(p, m);
-    let k = unsafe (*a).at_const(name_node).kind;
+    let k = a.at_const(name_node).kind;
     if k == NodeKind::NODE_PATTERN_NAME {
-        return name_str(p, m, unsafe (*a).at_const(name_node).as_data.pattern.name);
+        return name_str(p, m, a.at_const(name_node).as_data.pattern.name);
     }
     if k != NodeKind::NODE_IDENTIFIER {
         return "";
     }
-    let sp = unsafe (*a).at_const(name_node).as_data.name.text;
+    let sp = a.at_const(name_node).as_data.name.text;
     let src = p.modules.at(m).source.as_str();
     if sp.start > sp.end || sp.end as usize > src.len() {
         return "";
@@ -1965,14 +1962,14 @@ const fn seen(p: &loader::Package, req: usize, m: usize, v: u8) bool {
 }
 
 // The visibility of top-level item `id` of `a`; VIS_PRIVATE for a kind that names no item.
-const fn item_vis(a: *const Ast, id: NodeId) u8 {
-    let n = unsafe (*a).at_const(id);
+const fn item_vis(a: &Ast, id: NodeId) u8 {
+    let n = a.at_const(id);
     return switch n.kind {
-        NODE_FUNCTION => unsafe (*a).ext(id).function.vis,
-        NODE_STRUCT | NODE_ENUM => unsafe (*a).ext(id).aggregate.vis,
+        NODE_FUNCTION => a.ext(id).function.vis,
+        NODE_STRUCT | NODE_ENUM => a.ext(id).aggregate.vis,
         NODE_CONST => n.as_data.const_def.vis,
         NODE_TYPE_ALIAS => n.as_data.type_alias.vis,
-        NODE_INTERFACE => unsafe (*a).ext(id).interface_def.vis,
+        NODE_INTERFACE => a.ext(id).interface_def.vis,
         _ => VIS_PRIVATE,
     };
 }
@@ -1980,24 +1977,24 @@ const fn item_vis(a: *const Ast, id: NodeId) u8 {
 // Fields and methods of the aggregate decl (dm, dn): fields from its member list, methods from every
 // module's `extend` blocks whose target resolves to it. `req_mod` is the module the request came
 // from: only the fields and methods it sees are offered.
-fn comp_gen_fields(p: &loader::Package, req_mod: usize, a: *const Ast, ty: TypeId, out: &mut Vector<CompItem>) {
+fn comp_gen_fields(p: &loader::Package, req_mod: usize, a: &Ast, ty: TypeId, out: &mut Vector<CompItem>) {
     let mut scratch = Ast::new(0);
     scratch.module = 0xFFFF;
-    scratch.gt = unsafe (*a).gt;
-    let nty = unsafe (*a).pool.len();
+    scratch.gt = a.gt;
+    let nty = a.pool.len();
     for i in 0..nty {
-        let _ = scratch.pool.insert_ty(*unsafe (*a).pool.at(i));
+        let _ = scratch.pool.insert_ty(*a.pool.at(i));
     }
-    let nin = unsafe (*a).pool.ninst();
+    let nin = a.pool.ninst();
     for i in 0..nin {
-        let _ = scratch.pool.insert_inst(unsafe (*a).pool.instance(i));
+        let _ = scratch.pool.insert_inst(a.pool.instance(i));
     }
-    let ncl = unsafe (*a).pool.nclin();
+    let ncl = a.pool.nclin();
     for i in 0..ncl {
-        scratch.pool.clins.push(*unsafe (*a).pool.const_lin_at(i));
+        scratch.pool.clins.push(*a.pool.const_lin_at(i));
     }
-    scratch.pool.simd = unsafe (*a).pool.simd;
-    scratch.pool.mask = unsafe (*a).pool.mask;
+    scratch.pool.simd = a.pool.simd;
+    scratch.pool.mask = a.pool.mask;
     let p_ptr = ptr::cast_mut(p);
     let mut checker = tc::TypeChecker::new(&mut scratch, "", p_ptr);
     let gi = checker.tc_gen_expand(ty, tok::Span::empty(), false);
@@ -2021,42 +2018,42 @@ fn comp_gen_fields(p: &loader::Package, req_mod: usize, a: *const Ast, ty: TypeI
     }
 }
 
-fn comp_soa_fields(p: &loader::Package, req_mod: usize, a: *const Ast, elem_ty: TypeId, out: &mut Vector<CompItem>) {
+fn comp_soa_fields(p: &loader::Package, req_mod: usize, a: &Ast, elem_ty: TypeId, out: &mut Vector<CompItem>) {
     if elem_ty == TYPE_NONE {
         return;
     }
-    let ey = *unsafe (*a).type_at(elem_ty);
+    let ey = *a.type_at(elem_ty);
     let mut dm: usize = 0;
     let mut dn = NODE_NONE;
     if ey.kind == TypeKind::TYPE_STRUCT {
         dm = ey.module as usize;
         dn = ey.as_data.decl;
     } else if ey.kind == TypeKind::TYPE_INSTANCE {
-        let it = *unsafe (*a).instance(ey.as_data.inst);
+        let it = *a.instance(ey.as_data.inst);
         dm = it.module as usize;
         dn = it.decl;
     } else {
         return;
     }
     let da = mod_ast(p, dm);
-    if unsafe (*da).at_const(dn).kind != NodeKind::NODE_STRUCT || unsafe (*da).ext(dn).aggregate.is_union {
+    if da.at_const(dn).kind != NodeKind::NODE_STRUCT || da.ext_agg(dn).is_union {
         return;
     }
     let src = p.modules.at(dm).source.as_str();
-    let members = unsafe (*da).ext(dn).aggregate.members;
+    let members = da.ext(dn).aggregate.members;
     for i in 0..members.len {
-        let mid = unsafe (*da).list(members)[i as usize];
-        if unsafe (*da).at_const(mid).kind != NodeKind::NODE_FIELD {
+        let mid = da.list(members)[i as usize];
+        if da.at_const(mid).kind != NodeKind::NODE_FIELD {
             continue;
         }
-        let fd = unsafe (*da).at_const(mid).as_data.field;
+        let fd = da.at_const(mid).as_data.field;
         if !seen(p, req_mod, dm, fd.vis) {
             continue;
         }
-        let fsp = unsafe (*da).at_const(fd.name).as_data.name.text;
+        let fsp = da.at_const(fd.name).as_data.name.text;
         let nm = String::from_str(src.slice(fsp.start as usize, fsp.end as usize));
         let mut tbuf = String::new();
-        let ft = unsafe (*da).type_of(mid);
+        let ft = da.type_of(mid);
         if ft != TYPE_NONE {
             rnd::render_type_str(p, da, src, ft, &mut tbuf);
         }
@@ -2071,18 +2068,18 @@ fn comp_soa_fields(p: &loader::Package, req_mod: usize, a: *const Ast, elem_ty: 
 
 fn comp_aggregate(p: &loader::Package, dm: usize, dn: NodeId, req_mod: usize, out: &mut Vector<CompItem>) {
     let da = mod_ast(p, dm);
-    let n = unsafe (*da).at_const(dn);
+    let n = da.at_const(dn);
     if n.kind == NodeKind::NODE_STRUCT || n.kind == NodeKind::NODE_ENUM {
-        let ms = unsafe (*da).ext(dn).aggregate.members;
+        let ms = da.ext(dn).aggregate.members;
         for i in 0..ms.len {
-            let mid = unsafe (*da).list(ms)[i as usize];
-            let mk = unsafe (*da).at_const(mid).kind;
+            let mid = da.list(ms)[i as usize];
+            let mk = da.at_const(mid).kind;
             if mk == NodeKind::NODE_FIELD {
-                let fnm = unsafe (*da).at_const(mid).as_data.field.name;
-                if unsafe (*da).at_const(fnm).kind == NodeKind::NODE_FIELD_NAME {
+                let fnm = da.at_const(mid).as_data.field.name;
+                if da.at_const(fnm).kind == NodeKind::NODE_FIELD_NAME {
                     continue;
                 }
-                if !seen(p, req_mod, dm, unsafe (*da).at_const(mid).as_data.field.vis) {
+                if !seen(p, req_mod, dm, da.at_const(mid).as_data.field.vis) {
                     continue;
                 }
                 let d = decl_signature(p, DefId { module: dm as ModuleId, node: mid });
@@ -2095,31 +2092,31 @@ fn comp_aggregate(p: &loader::Package, dm: usize, dn: NodeId, req_mod: usize, ou
         if !p.modules.at(mm).has_ast {
             continue;
         }
-        let items = unsafe (*am).at_const((*am).root).as_data.program.items;
+        let items = am.at_const(am.root).as_data.program.items;
         for i in 0..items.len {
-            let iid = unsafe (*am).list(items)[i as usize];
-            if unsafe (*am).at_const(iid).kind != NodeKind::NODE_EXTEND {
+            let iid = am.list(items)[i as usize];
+            if am.at_const(iid).kind != NodeKind::NODE_EXTEND {
                 continue;
             }
-            let tgt = unsafe (*am).ext(iid).extend_def.target_type;
-            if tgt == NODE_NONE || !unsafe (*am).valid(tgt) {
+            let tgt = am.ext(iid).extend_def.target_type;
+            if tgt == NODE_NONE || !am.valid(tgt) {
                 continue;
             }
-            let td = unsafe (*am).resolution_def(tgt);
+            let td = am.resolution_def(tgt);
             if td.module as usize != dm || td.node != dn {
                 continue;
             }
-            let eis = unsafe (*am).ext(iid).extend_def.items;
+            let eis = am.ext(iid).extend_def.items;
             for k in 0..eis.len {
-                let fid = unsafe (*am).list(eis)[k as usize];
-                if unsafe (*am).at_const(fid).kind != NodeKind::NODE_FUNCTION {
+                let fid = am.list(eis)[k as usize];
+                if am.at_const(fid).kind != NodeKind::NODE_FUNCTION {
                     continue;
                 }
-                if !seen(p, req_mod, mm, unsafe (*am).ext(fid).function.vis) {
+                if !seen(p, req_mod, mm, am.ext(fid).function.vis) {
                     continue;
                 }
                 let sig = decl_signature(p, DefId { module: mm as ModuleId, node: fid });
-                comp_push(out, name_str(p, mm, unsafe (*am).ext_name(fid)), 2, sig);
+                comp_push(out, name_str(p, mm, am.ext_name(fid)), 2, sig);
             }
         }
     }
@@ -2128,17 +2125,17 @@ fn comp_aggregate(p: &loader::Package, dm: usize, dn: NodeId, req_mod: usize, ou
 // The name of top-level item `iid` of module `mm` when it is one of the declarations
 // `comp_module_publics` offers module `req`, else "".
 const fn public_item_name(p: &loader::Package, req: usize, mm: usize, iid: NodeId) str {
-    let n = unsafe (*mod_ast(p, mm)).at_const(iid);
+    let n = mod_ast(p, mm).at_const(iid);
     let v = item_vis(mod_ast(p, mm), iid);
     if v < VIS_MODULE || !seen(p, req, mm, v) {
         return "";
     }
     return switch n.kind {
-        NODE_FUNCTION => name_str(p, mm, unsafe (*mod_ast(p, mm)).ext_name(iid)),
-        NODE_STRUCT | NODE_ENUM => name_str(p, mm, unsafe (*mod_ast(p, mm)).ext_name(iid)),
+        NODE_FUNCTION => name_str(p, mm, mod_ast(p, mm).ext_name(iid)),
+        NODE_STRUCT | NODE_ENUM => name_str(p, mm, mod_ast(p, mm).ext_name(iid)),
         NODE_CONST => name_str(p, mm, n.as_data.const_def.name),
         NODE_TYPE_ALIAS => name_str(p, mm, n.as_data.type_alias.name),
-        _ => name_str(p, mm, unsafe (*mod_ast(p, mm)).ext_name(iid)),
+        _ => name_str(p, mm, mod_ast(p, mm).ext_name(iid)),
     };
 }
 
@@ -2148,13 +2145,13 @@ fn comp_module_publics(p: &loader::Package, req: usize, mm: usize, out: &mut Vec
     if !p.modules.at(mm).has_ast {
         return;
     }
-    let items = unsafe (*am).at_const((*am).root).as_data.program.items;
+    let items = am.at_const(am.root).as_data.program.items;
     for i in 0..items.len {
-        let iid = unsafe (*am).list(items)[i as usize];
+        let iid = am.list(items)[i as usize];
         if p.is_gen_synth(mm as ModuleId, iid) {
             continue;
         }
-        let n = unsafe (*am).at_const(iid);
+        let n = am.at_const(iid);
         let v = item_vis(am, iid);
         if v < VIS_MODULE || !seen(p, req, mm, v) {
             continue;
@@ -2162,7 +2159,7 @@ fn comp_module_publics(p: &loader::Package, req: usize, mm: usize, out: &mut Vec
         if n.kind == NodeKind::NODE_FUNCTION {
             comp_push(
                 out,
-                name_str(p, mm, unsafe (*am).ext_name(iid)),
+                name_str(p, mm, am.ext_name(iid)),
                 3,
                 decl_signature(p, DefId { module: mm as ModuleId, node: iid }),
             );
@@ -2171,7 +2168,7 @@ fn comp_module_publics(p: &loader::Package, req: usize, mm: usize, out: &mut Vec
             if n.kind == NodeKind::NODE_ENUM {
                 kind = 13;
             }
-            comp_push(out, name_str(p, mm, unsafe (*am).ext_name(iid)), kind, String::new());
+            comp_push(out, name_str(p, mm, am.ext_name(iid)), kind, String::new());
         } else if n.kind == NodeKind::NODE_CONST {
             comp_push(
                 out,
@@ -2182,7 +2179,7 @@ fn comp_module_publics(p: &loader::Package, req: usize, mm: usize, out: &mut Vec
         } else if n.kind == NodeKind::NODE_TYPE_ALIAS {
             comp_push(out, name_str(p, mm, n.as_data.type_alias.name), 7, String::new());
         } else if n.kind == NodeKind::NODE_INTERFACE {
-            comp_push(out, name_str(p, mm, unsafe (*am).ext_name(iid)), 8, String::new());
+            comp_push(out, name_str(p, mm, am.ext_name(iid)), 8, String::new());
         }
     }
 }
@@ -2196,17 +2193,17 @@ pub(package) fn complete_member(p: &loader::Package, mi: usize, off: u32) Vector
     let a = mod_ast(p, mi);
     // The enclosing member node whose NAME span contains the probe.
     let mut mem: NodeId = NODE_NONE;
-    let n = unsafe (*a).nnodes();
+    let n = a.nnodes();
     for i0 in 1..n {
-        let i = unsafe (*a).nth_id(i0);
-        if unsafe (*a).at_const(i).kind != NodeKind::NODE_MEMBER {
+        let i = a.nth_id(i0);
+        if a.at_const(i).kind != NodeKind::NODE_MEMBER {
             continue;
         }
-        let mn = unsafe (*a).at_const(i).as_data.member.member;
+        let mn = a.at_const(i).as_data.member.member;
         if mn == NODE_NONE {
             continue;
         }
-        let sp = unsafe (*a).at_const(mn).span;
+        let sp = a.at_const(mn).span;
         if sp.start <= off && off < sp.end {
             mem = i;
             break;
@@ -2215,16 +2212,18 @@ pub(package) fn complete_member(p: &loader::Package, mi: usize, off: u32) Vector
     if mem == NODE_NONE {
         return out;
     }
-    let mo = unsafe (*a).at_const(mem).as_data.member.object;
+    let mo = a.at_const(mem).as_data.member.object;
     // A path object resolving to an enum or an import: variants / module publics.
-    if unsafe (*a).valid(mo) {
-        let od = unsafe (*a).resolution_def(mo);
+    if a.valid(mo) {
+        let od = a.resolution_def(mo);
         if od.node != NODE_NONE && od.module as usize < p.modules.len() {
             let oa = mod_ast(p, od.module as usize);
-            let ok = unsafe (*oa).at_const(od.node).kind;
-            if ok == NodeKind::NODE_STRUCT && unsafe (*a).at_const(mem).as_data.member.path && p.modules.at(
+            let ok = oa.at_const(od.node).kind;
+            if ok == NodeKind::NODE_STRUCT && a.at_const(mem).as_member().path && p.modules.at(od.module as usize).prelude && name_str(
+                p,
                 od.module as usize,
-            ).prelude && name_str(p, od.module as usize, unsafe (*oa).ext_name(od.node)) == "Reflect" {
+                oa.ext_name(od.node),
+            ) == "Reflect" {
                 let ins: []ReflectDoc = REFLECT_INTRINSICS;
                 for k in 0..ins.len() {
                     let r = ins.at(k);
@@ -2233,13 +2232,13 @@ pub(package) fn complete_member(p: &loader::Package, mi: usize, off: u32) Vector
                 return out;
             }
             if ok == NodeKind::NODE_ENUM {
-                let ms = unsafe (*oa).ext(od.node).aggregate.members;
+                let ms = oa.ext(od.node).aggregate.members;
                 for i in 0..ms.len {
-                    let vid = unsafe (*oa).list(ms)[i as usize];
-                    if unsafe (*oa).at_const(vid).kind == NodeKind::NODE_VARIANT {
+                    let vid = oa.list(ms)[i as usize];
+                    if oa.at_const(vid).kind == NodeKind::NODE_VARIANT {
                         comp_push(
                             &mut out,
-                            name_str(p, od.module as usize, unsafe (*oa).at_const(vid).as_data.variant.name),
+                            name_str(p, od.module as usize, oa.at_const(vid).as_data.variant.name),
                             20,
                             String::new(),
                         );
@@ -2250,13 +2249,13 @@ pub(package) fn complete_member(p: &loader::Package, mi: usize, off: u32) Vector
             }
             if ok == NodeKind::NODE_IMPORT {
                 // Resolve the import to its module by the '::'-joined path.
-                let parts = unsafe (*oa).at_const(od.node).as_data.import_decl.path;
+                let parts = oa.at_const(od.node).as_data.import_decl.path;
                 let mut mp = String::new();
                 for i in 0..parts.len {
                     if i != 0 {
                         mp.push_str("::");
                     }
-                    mp.push_str(name_str(p, od.module as usize, unsafe (*oa).list(parts)[i as usize]));
+                    mp.push_str(name_str(p, od.module as usize, oa.list(parts)[i as usize]));
                 }
                 let mid = p.find_in(od.module, &mp);
                 if mid >= 0 {
@@ -2267,33 +2266,33 @@ pub(package) fn complete_member(p: &loader::Package, mi: usize, off: u32) Vector
         }
     }
     // A value receiver: its type, references/pointers peeled, names the aggregate.
-    if !unsafe (*a).valid(mo) {
+    if !a.valid(mo) {
         return out;
     }
-    let mut t = unsafe (*a).type_of(mo);
+    let mut t = a.type_of(mo);
     let mut guard = 0;
     while t != TYPE_NONE && guard < 8 {
         let remapped = p.gen_ty_of(t);
         if remapped != TYPE_NONE {
             t = remapped;
         }
-        let y = *unsafe (*a).type_at(t);
+        let y = *a.type_at(t);
         if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER {
             t = y.as_data.elem;
             guard += 1;
             continue;
         }
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
-            if y.kind == TypeKind::TYPE_STRUCT && unsafe (*mod_ast(p, y.module as usize)).ext(y.as_data.decl).aggregate.is_generative {
+            if y.kind == TypeKind::TYPE_STRUCT && mod_ast(p, y.module as usize).ext_agg(y.as_data.decl).is_generative {
                 comp_gen_fields(p, mi, a, t, &mut out);
             }
             comp_aggregate(p, y.module as usize, y.as_data.decl, mi, &mut out);
         } else if y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *unsafe (*a).instance(y.as_data.inst);
-            if unsafe (*mod_ast(p, it.module as usize)).at_const(it.decl).kind == NodeKind::NODE_STRUCT && unsafe (*mod_ast(
+            let it = *a.instance(y.as_data.inst);
+            if mod_ast(p, it.module as usize).at_const(it.decl).kind == NodeKind::NODE_STRUCT && mod_ast(
                 p,
                 it.module as usize,
-            )).ext(it.decl).aggregate.is_generative {
+            ).ext_agg(it.decl).is_generative {
                 comp_gen_fields(p, mi, a, t, &mut out);
             }
             let sk = p.soa_kind(it.module, it.decl);
@@ -2330,9 +2329,9 @@ pub(package) fn complete_keywords() Vector<CompItem> {
 /// the parser dropped a declaration it could not read.
 pub(package) fn item_at(p: &loader::Package, mi: usize, off: u32) bool {
     let a = mod_ast(p, mi);
-    let items = unsafe (*a).at_const((*a).root).as_data.program.items;
+    let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
-        let sp = unsafe (*a).at_const(unsafe (*a).list(items)[i as usize]).span;
+        let sp = a.at_const(a.list(items)[i as usize]).span;
         if sp.start <= off && off <= sp.end {
             return true;
         }
@@ -2347,14 +2346,14 @@ pub(package) fn complete_general(p: &loader::Package, mi: usize, off: u32) Vecto
     let mut out = complete_keywords();
     let a = mod_ast(p, mi);
     if p.modules.at(mi).has_ast {
-        let items = unsafe (*a).at_const((*a).root).as_data.program.items;
+        let items = a.at_const(a.root).as_data.program.items;
         for i in 0..items.len {
-            let iid = unsafe (*a).list(items)[i as usize];
-            let n = unsafe (*a).at_const(iid);
+            let iid = a.list(items)[i as usize];
+            let n = a.at_const(iid);
             if n.kind == NodeKind::NODE_FUNCTION {
                 comp_push(
                     &mut out,
-                    name_str(p, mi, unsafe (*a).ext_name(iid)),
+                    name_str(p, mi, a.ext_name(iid)),
                     3,
                     decl_signature(p, DefId { module: mi as ModuleId, node: iid }),
                 );
@@ -2363,19 +2362,19 @@ pub(package) fn complete_general(p: &loader::Package, mi: usize, off: u32) Vecto
                 if n.kind == NodeKind::NODE_ENUM {
                     kind = 13;
                 }
-                comp_push(&mut out, name_str(p, mi, unsafe (*a).ext_name(iid)), kind, String::new());
+                comp_push(&mut out, name_str(p, mi, a.ext_name(iid)), kind, String::new());
             } else if n.kind == NodeKind::NODE_CONST {
                 comp_push(&mut out, name_str(p, mi, n.as_data.const_def.name), 21, String::new());
             } else if n.kind == NodeKind::NODE_TYPE_ALIAS {
                 comp_push(&mut out, name_str(p, mi, n.as_data.type_alias.name), 7, String::new());
             } else if n.kind == NodeKind::NODE_INTERFACE {
-                comp_push(&mut out, name_str(p, mi, unsafe (*a).ext_name(iid)), 8, String::new());
+                comp_push(&mut out, name_str(p, mi, a.ext_name(iid)), 8, String::new());
             } else if n.kind == NodeKind::NODE_IMPORT {
                 let alias = n.as_data.import_decl.alias;
                 let parts = n.as_data.import_decl.path;
                 let mut nm = alias;
                 if nm == NODE_NONE && parts.len > 0 {
-                    nm = unsafe (*a).list(parts)[(parts.len - 1) as usize];
+                    nm = a.list(parts)[(parts.len - 1) as usize];
                 }
                 if nm != NODE_NONE {
                     comp_push(&mut out, name_str(p, mi, nm), 9, String::new());
@@ -2384,10 +2383,10 @@ pub(package) fn complete_general(p: &loader::Package, mi: usize, off: u32) Vecto
         }
         // The generic parameters of every declaration enclosing the cursor (a method's and its
         // extend's), its header included.
-        let nn0 = unsafe (*a).nnodes();
+        let nn0 = a.nnodes();
         for i0 in 1..nn0 {
-            let i = unsafe (*a).nth_id(i0);
-            let nd = unsafe (*a).at_const(i);
+            let i = a.nth_id(i0);
+            let nd = a.at_const(i);
             if nd.span.start > off || off > nd.span.end {
                 continue;
             }
@@ -2395,7 +2394,7 @@ pub(package) fn complete_general(p: &loader::Package, mi: usize, off: u32) Vecto
             for k in 0..gs.len {
                 comp_push(
                     &mut out,
-                    name_str(p, mi, unsafe (*a).ext(unsafe (*a).list(gs)[k as usize]).generic_param.name),
+                    name_str(p, mi, a.ext(a.list(gs)[k as usize]).generic_param.name),
                     25,
                     String::new(),
                 );
@@ -2405,30 +2404,30 @@ pub(package) fn complete_general(p: &loader::Package, mi: usize, off: u32) Vecto
         // OWN scope contains the cursor: a `let` from its statement to its enclosing block's end,
         // a pattern name within its match arm / for loop / closure, a closure parameter within the
         // closure. Bindings from closed or sibling scopes are never offered.
-        let nn = unsafe (*a).nnodes();
+        let nn = a.nnodes();
         let mut fnode: NodeId = NODE_NONE;
         let mut flen: u32 = 0xFFFFFFFF;
         for i0 in 1..nn {
-            let i = unsafe (*a).nth_id(i0);
-            let nd = unsafe (*a).at_const(i);
+            let i = a.nth_id(i0);
+            let nd = a.at_const(i);
             if nd.kind == NodeKind::NODE_FUNCTION && nd.span.start <= off && off < nd.span.end && nd.span.end - nd.span.start < flen {
                 fnode = i;
                 flen = nd.span.end - nd.span.start;
             }
         }
         if fnode != NODE_NONE {
-            let ps = unsafe (*a).ext(fnode).function.params;
+            let ps = a.ext(fnode).function.params;
             for i in 0..ps.len {
-                let pid = unsafe (*a).list(ps)[i as usize];
-                let nm = unsafe (*a).at_const(pid).as_data.parameter.name;
+                let pid = a.list(ps)[i as usize];
+                let nm = a.at_const(pid).as_data.parameter.name;
                 if nm != NODE_NONE {
                     comp_push(&mut out, name_str(p, mi, nm), 6, String::new());
                 }
             }
-            let fsp = unsafe (*a).at_const(fnode).span;
+            let fsp = a.at_const(fnode).span;
             for i0 in 1..nn {
-                let i = unsafe (*a).nth_id(i0);
-                let nd = unsafe (*a).at_const(i);
+                let i = a.nth_id(i0);
+                let nd = a.at_const(i);
                 if nd.span.start < fsp.start || nd.span.end > fsp.end {
                     continue;
                 }
@@ -2442,11 +2441,11 @@ pub(package) fn complete_general(p: &loader::Package, mi: usize, off: u32) Vecto
                     }
                 } else if nd.kind == NodeKind::NODE_CLOSURE {
                     if nd.span.start <= off && off < nd.span.end {
-                        let cps = unsafe (*a).ext(i).closure.params;
+                        let cps = a.ext(i).closure.params;
                         for k in 0..cps.len {
-                            let pid = unsafe (*a).list(cps)[k as usize];
-                            if unsafe (*a).at_const(pid).kind == NodeKind::NODE_PARAMETER {
-                                let nm = unsafe (*a).at_const(pid).as_data.parameter.name;
+                            let pid = a.list(cps)[k as usize];
+                            if a.at_const(pid).kind == NodeKind::NODE_PARAMETER {
+                                let nm = a.at_const(pid).as_data.parameter.name;
                                 if nm != NODE_NONE {
                                     comp_push(&mut out, name_str(p, mi, nm), 6, String::new());
                                 }
@@ -2469,17 +2468,17 @@ pub(package) fn complete_general(p: &loader::Package, mi: usize, off: u32) Vecto
 
 // True when the innermost block containing a binder declared at `decl_start` also contains `off`:
 // the `let`-binding visibility rule (from its statement to its block's closing brace).
-fn binder_scope_has(a: *const Ast, decl_start: u32, off: u32) bool {
+fn binder_scope_has(a: &Ast, decl_start: u32, off: u32) bool {
     let mut best: u32 = 0xFFFFFFFF;
     let mut bs: u32 = 0;
     let mut be: u32 = 0;
-    let n = unsafe (*a).nnodes();
+    let n = a.nnodes();
     for i0 in 1..n {
-        let i = unsafe (*a).nth_id(i0);
-        if unsafe (*a).at_const(i).kind != NodeKind::NODE_BLOCK {
+        let i = a.nth_id(i0);
+        if a.at_const(i).kind != NodeKind::NODE_BLOCK {
             continue;
         }
-        let sp = unsafe (*a).at_const(i).span;
+        let sp = a.at_const(i).span;
         if sp.start <= decl_start && decl_start < sp.end && sp.end - sp.start < best {
             best = sp.end - sp.start;
             bs = sp.start;
@@ -2494,26 +2493,26 @@ fn binder_scope_has(a: *const Ast, decl_start: u32, off: u32) bool {
 
 // The scope of a pattern binder: its match arm, for loop, or closure when one encloses it (that
 // node's whole span), else the let rule against its enclosing block.
-fn pattern_scope_has(a: *const Ast, pid: NodeId, off: u32) bool {
-    let psp = unsafe (*a).at_const(pid).span;
+fn pattern_scope_has(a: &Ast, pid: NodeId, off: u32) bool {
+    let psp = a.at_const(pid).span;
     let mut best: u32 = 0xFFFFFFFF;
     let mut owner: NodeId = NODE_NONE;
-    let n = unsafe (*a).nnodes();
+    let n = a.nnodes();
     for i0 in 1..n {
-        let i = unsafe (*a).nth_id(i0);
-        let k = unsafe (*a).at_const(i).kind;
+        let i = a.nth_id(i0);
+        let k = a.at_const(i).kind;
         let scoped = k == NodeKind::NODE_MATCH_ARM || k == NodeKind::NODE_FOR || k == NodeKind::NODE_INLINE_FOR || k == NodeKind::NODE_PARALLEL_FOR || k == NodeKind::NODE_CLOSURE;
         if !scoped {
             continue;
         }
-        let sp = unsafe (*a).at_const(i).span;
+        let sp = a.at_const(i).span;
         if sp.start <= psp.start && psp.end <= sp.end && sp.end - sp.start < best {
             best = sp.end - sp.start;
             owner = i;
         }
     }
     if owner != NODE_NONE {
-        let sp = unsafe (*a).at_const(owner).span;
+        let sp = a.at_const(owner).span;
         return sp.start <= off && off < sp.end;
     }
     return psp.start < off && binder_scope_has(a, psp.start, off);
@@ -2560,11 +2559,11 @@ pub(package) fn complete_interfaces(p: &loader::Package, mi: usize) Vector<CompI
         return out;
     }
     let a = mod_ast(p, mi);
-    let items = unsafe (*a).at_const((*a).root).as_data.program.items;
+    let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
-        let iid = unsafe (*a).list(items)[i as usize];
-        if unsafe (*a).at_const(iid).kind == NodeKind::NODE_INTERFACE {
-            comp_push(&mut out, name_str(p, mi, unsafe (*a).ext_name(iid)), 8, String::new());
+        let iid = a.list(items)[i as usize];
+        if a.at_const(iid).kind == NodeKind::NODE_INTERFACE {
+            comp_push(&mut out, name_str(p, mi, a.ext_name(iid)), 8, String::new());
         }
     }
     let mut visible = Vector::<bool>::new();
@@ -2575,16 +2574,11 @@ pub(package) fn complete_interfaces(p: &loader::Package, mi: usize) Vector<CompI
         }
     }
     for i in 0..items.len {
-        let iid = unsafe (*a).list(items)[i as usize];
-        if unsafe (*a).at_const(iid).kind != NodeKind::NODE_IMPORT {
+        let iid = a.list(items)[i as usize];
+        if a.at_const(iid).kind != NodeKind::NODE_IMPORT {
             continue;
         }
-        let path = loader::join_parts(
-            unsafe &*a,
-            &p.modules.at(mi).source,
-            unsafe (*a).at_const(iid).as_data.import_decl.path,
-            "::",
-        );
+        let path = loader::join_parts(a, &p.modules.at(mi).source, a.at_const(iid).as_data.import_decl.path, "::");
         let target = p.find_in(mi as ModuleId, &path);
         if target >= 0 {
             visible[target as usize] = true;
@@ -2595,11 +2589,11 @@ pub(package) fn complete_interfaces(p: &loader::Package, mi: usize) Vector<CompI
             continue;
         }
         let am = mod_ast(p, mm);
-        let its = unsafe (*am).at_const((*am).root).as_data.program.items;
+        let its = am.at_const(am.root).as_data.program.items;
         for i in 0..its.len {
-            let iid = unsafe (*am).list(its)[i as usize];
-            if unsafe (*am).at_const(iid).kind == NodeKind::NODE_INTERFACE && seen(p, mi, mm, item_vis(am, iid)) {
-                comp_push(&mut out, name_str(p, mm, unsafe (*am).ext_name(iid)), 8, String::new());
+            let iid = am.list(its)[i as usize];
+            if am.at_const(iid).kind == NodeKind::NODE_INTERFACE && seen(p, mi, mm, item_vis(am, iid)) {
+                comp_push(&mut out, name_str(p, mm, am.ext_name(iid)), 8, String::new());
             }
         }
     }
@@ -2626,15 +2620,15 @@ pub(package) fn complete_labels(p: &loader::Package, mi: usize, off: u32) Vector
     }
     let a = mod_ast(p, mi);
     let src = p.modules.at(mi).source.as_str();
-    let n = unsafe (*a).nnodes();
+    let n = a.nnodes();
     for i0 in 1..n {
-        let i = unsafe (*a).nth_id(i0);
-        let nd = unsafe (*a).at_const(i);
+        let i = a.nth_id(i0);
+        let nd = a.at_const(i);
         let mut lab = tok::Span::empty();
         if nd.kind == NodeKind::NODE_WHILE {
             lab = nd.as_data.while_stmt.label;
         } else if nd.kind == NodeKind::NODE_FOR || nd.kind == NodeKind::NODE_INLINE_FOR || nd.kind == NodeKind::NODE_PARALLEL_FOR {
-            lab = unsafe (*a).ext(i).for_stmt.label;
+            lab = a.ext(i).for_stmt.label;
         } else {
             continue;
         }
@@ -2683,8 +2677,8 @@ fn sym_push(
     if name.len() == 0 {
         return -1;
     }
-    let sp = unsafe (*a).at_const(id).span;
-    let nsp = unsafe (*a).at_const(nm).span;
+    let sp = a.at_const(id).span;
+    let nsp = a.at_const(nm).span;
     out.push(
         Sym {
             name: String::from_str(name),
@@ -2714,47 +2708,47 @@ pub(package) fn document_symbols(p: &loader::Package, mi: usize, detail: bool) V
     }
     let a = mod_ast(p, mi);
     let src = p.modules.at(mi).source.as_str();
-    let items = unsafe (*a).at_const((*a).root).as_data.program.items;
+    let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
-        let iid = unsafe (*a).list(items)[i as usize];
-        let n = unsafe (*a).at_const(iid);
+        let iid = a.list(items)[i as usize];
+        let n = a.at_const(iid);
         if n.kind == NodeKind::NODE_FUNCTION {
-            sym_push(p, mi, detail, &mut out, iid, unsafe (*a).ext_name(iid), 12, -1);
+            sym_push(p, mi, detail, &mut out, iid, a.ext_name(iid), 12, -1);
         } else if n.kind == NodeKind::NODE_STRUCT || n.kind == NodeKind::NODE_ENUM {
             let mut kind = 23;
             if n.kind == NodeKind::NODE_ENUM {
                 kind = 10;
             }
-            let me = sym_push(p, mi, detail, &mut out, iid, unsafe (*a).ext_name(iid), kind, -1);
+            let me = sym_push(p, mi, detail, &mut out, iid, a.ext_name(iid), kind, -1);
             if me >= 0 {
-                let ms = unsafe (*a).ext(iid).aggregate.members;
+                let ms = a.ext(iid).aggregate.members;
                 for k in 0..ms.len {
-                    let mid = unsafe (*a).list(ms)[k as usize];
-                    let mk = unsafe (*a).at_const(mid).kind;
+                    let mid = a.list(ms)[k as usize];
+                    let mk = a.at_const(mid).kind;
                     if mk == NodeKind::NODE_FIELD {
-                        sym_push(p, mi, detail, &mut out, mid, unsafe (*a).at_const(mid).as_data.field.name, 8, me);
+                        sym_push(p, mi, detail, &mut out, mid, a.at_const(mid).as_data.field.name, 8, me);
                     } else if mk == NodeKind::NODE_VARIANT {
-                        sym_push(p, mi, detail, &mut out, mid, unsafe (*a).at_const(mid).as_data.variant.name, 22, me);
+                        sym_push(p, mi, detail, &mut out, mid, a.at_const(mid).as_data.variant.name, 22, me);
                     }
                 }
             }
         } else if n.kind == NodeKind::NODE_INTERFACE {
-            let me = sym_push(p, mi, detail, &mut out, iid, unsafe (*a).ext_name(iid), 11, -1);
+            let me = sym_push(p, mi, detail, &mut out, iid, a.ext_name(iid), 11, -1);
             if me >= 0 {
-                let ms = unsafe (*a).ext(iid).interface_def.items;
+                let ms = a.ext(iid).interface_def.items;
                 for k in 0..ms.len {
-                    let mid = unsafe (*a).list(ms)[k as usize];
-                    if unsafe (*a).at_const(mid).kind == NodeKind::NODE_FUNCTION {
-                        sym_push(p, mi, detail, &mut out, mid, unsafe (*a).ext_name(mid), 6, me);
+                    let mid = a.list(ms)[k as usize];
+                    if a.at_const(mid).kind == NodeKind::NODE_FUNCTION {
+                        sym_push(p, mi, detail, &mut out, mid, a.ext_name(mid), 6, me);
                     }
                 }
             }
         } else if n.kind == NodeKind::NODE_EXTEND {
             // Name the extend by its target's source text ("extend Vector as Free").
-            let tgt = unsafe (*a).ext(iid).extend_def.target_type;
+            let tgt = a.ext(iid).extend_def.target_type;
             let mut label = String::from_str("extend");
             if tgt != NODE_NONE {
-                let tsp = unsafe (*a).at_const(tgt).span;
+                let tsp = a.at_const(tgt).span;
                 if tsp.end as usize <= src.len() && tsp.start < tsp.end {
                     label.push_byte(b' ');
                     label.push_str(src.slice(tsp.start as usize, tsp.end as usize));
@@ -2773,11 +2767,11 @@ pub(package) fn document_symbols(p: &loader::Package, mi: usize, detail: bool) V
                 },
             );
             let me = out.len() as i32 - 1;
-            let ms = unsafe (*a).ext(iid).extend_def.items;
+            let ms = a.ext(iid).extend_def.items;
             for k in 0..ms.len {
-                let mid = unsafe (*a).list(ms)[k as usize];
-                if unsafe (*a).at_const(mid).kind == NodeKind::NODE_FUNCTION {
-                    sym_push(p, mi, detail, &mut out, mid, unsafe (*a).ext_name(mid), 6, me);
+                let mid = a.list(ms)[k as usize];
+                if a.at_const(mid).kind == NodeKind::NODE_FUNCTION {
+                    sym_push(p, mi, detail, &mut out, mid, a.ext_name(mid), 6, me);
                 }
             }
         } else if n.kind == NodeKind::NODE_CONST {
@@ -2853,18 +2847,18 @@ pub(package) struct SigInfo {
 }
 
 /// The generic parameters of declaration `id` of `a`: empty for a kind without them.
-const fn decl_generics(a: *const Ast, id: NodeId) NodeList {
-    let n = unsafe (*a).at_const(id);
+const fn decl_generics(a: &Ast, id: NodeId) NodeList {
+    let n = a.at_const(id);
     if n.kind == NodeKind::NODE_FUNCTION {
-        return unsafe (*a).ext(id).function.generics;
+        return a.ext(id).function.generics;
     } else if n.kind == NodeKind::NODE_STRUCT || n.kind == NodeKind::NODE_ENUM {
-        return unsafe (*a).ext(id).aggregate.generics;
+        return a.ext(id).aggregate.generics;
     } else if n.kind == NodeKind::NODE_INTERFACE {
-        return unsafe (*a).ext(id).interface_def.generics;
+        return a.ext(id).interface_def.generics;
     } else if n.kind == NodeKind::NODE_TYPE_ALIAS {
         return n.as_data.type_alias.generics;
     } else if n.kind == NodeKind::NODE_EXTEND {
-        return unsafe (*a).ext(id).extend_def.generics;
+        return a.ext(id).extend_def.generics;
     }
     return NodeList { start: 0, len: 0 };
 }
@@ -2883,21 +2877,21 @@ fn generic_decl_named(p: &loader::Package, mi: usize, qual: str, name: str) DefI
             }
         }
     } else {
-        let items = unsafe (*a).at_const((*a).root).as_data.program.items;
+        let items = a.at_const(a.root).as_data.program.items;
         for i in 0..items.len {
-            let n = unsafe (*a).at_const(unsafe (*a).list(items)[i as usize]);
+            let n = a.at_const(a.list(items)[i as usize]);
             if n.kind != NodeKind::NODE_IMPORT || n.as_data.import_decl.path.len == 0 {
                 continue;
             }
             let parts = n.as_data.import_decl.path;
             let mut nm = n.as_data.import_decl.alias;
             if nm == NODE_NONE {
-                nm = unsafe (*a).list(parts)[(parts.len - 1) as usize];
+                nm = a.list(parts)[(parts.len - 1) as usize];
             }
             if name_str(p, mi, nm) != qual {
                 continue;
             }
-            let path = loader::join_parts(unsafe &*a, &p.modules.at(mi).source, parts, "::");
+            let path = loader::join_parts(a, &p.modules.at(mi).source, parts, "::");
             let target = p.find_in(mi as ModuleId, &path);
             if target >= 0 {
                 mods.push(target as usize);
@@ -2910,9 +2904,9 @@ fn generic_decl_named(p: &loader::Package, mi: usize, qual: str, name: str) DefI
             continue;
         }
         let am = mod_ast(p, mm);
-        let items = unsafe (*am).at_const((*am).root).as_data.program.items;
+        let items = am.at_const(am.root).as_data.program.items;
         for i in 0..items.len {
-            let iid = unsafe (*am).list(items)[i as usize];
+            let iid = am.list(items)[i as usize];
             if decl_generics(am, iid).len != 0 && seen(p, mi, mm, item_vis(am, iid)) && name_str(
                 p,
                 mm,
@@ -3010,7 +3004,7 @@ pub(package) fn type_args_help(p: &loader::Package, mi: usize, off: u32) Option<
     let gs = decl_generics(da, d.node);
     let mut params = Vector::<String>::new();
     for k in 0..gs.len {
-        let sp = unsafe (*da).at_const(unsafe (*da).list(gs)[k as usize]).span;
+        let sp = da.at_const(da.list(gs)[k as usize]).span;
         params.push(String::from_str(dsrc.slice(sp.start as usize, sp.end as usize)));
     }
     let active = pick(commas as usize >= params.len(), params.len() as i32 - 1, commas);
@@ -3027,10 +3021,10 @@ pub(package) fn signature_help(p: &loader::Package, mi: usize, off: u32) Option<
     let a = mod_ast(p, mi);
     let mut call: NodeId = NODE_NONE;
     let mut blen: u32 = 0xFFFFFFFF;
-    let n = unsafe (*a).nnodes();
+    let n = a.nnodes();
     for i0 in 1..n {
-        let i = unsafe (*a).nth_id(i0);
-        let nd = unsafe (*a).at_const(i);
+        let i = a.nth_id(i0);
+        let nd = a.at_const(i);
         if nd.kind != NodeKind::NODE_CALL {
             continue;
         }
@@ -3042,25 +3036,25 @@ pub(package) fn signature_help(p: &loader::Package, mi: usize, off: u32) Option<
     if call == NODE_NONE {
         return None;
     }
-    let callee = unsafe (*a).at_const(call).as_data.call.callee;
-    if !unsafe (*a).valid(callee) {
+    let callee = a.at_const(call).as_data.call.callee;
+    if !a.valid(callee) {
         return None;
     }
-    let d = unsafe (*a).resolution_def(callee);
+    let d = a.resolution_def(callee);
     if d.node == NODE_NONE || d.module as usize >= p.modules.len() {
         return None;
     }
     let da = mod_ast(p, d.module as usize);
-    if unsafe (*da).at_const(d.node).kind != NodeKind::NODE_FUNCTION {
+    if da.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
         return None;
     }
     let dsrc = p.modules.at(d.module as usize).source.as_str();
     let mut params = Vector::<String>::new();
-    let ps = unsafe (*da).ext(d.node).function.params;
+    let ps = da.ext(d.node).function.params;
     let mut skip_self = false;
-    if ps.len > 0 && unsafe (*a).at_const(callee).kind == NodeKind::NODE_MEMBER {
-        let p0 = unsafe (*da).list(ps)[0];
-        if name_str(p, d.module as usize, unsafe (*da).at_const(p0).as_data.parameter.name) == "self" {
+    if ps.len > 0 && a.at_const(callee).kind == NodeKind::NODE_MEMBER {
+        let p0 = da.list(ps)[0];
+        if name_str(p, d.module as usize, da.at_const(p0).as_data.parameter.name) == "self" {
             // The receiver is not an argument slot.
             skip_self = true;
         }
@@ -3069,16 +3063,16 @@ pub(package) fn signature_help(p: &loader::Package, mi: usize, off: u32) Option<
         if i == 0 && skip_self {
             continue;
         }
-        let pid = unsafe (*da).list(ps)[i as usize];
-        let sp = unsafe (*da).at_const(pid).span;
+        let pid = da.list(ps)[i as usize];
+        let sp = da.at_const(pid).span;
         if sp.start < sp.end && sp.end as usize <= dsrc.len() {
             params.push(String::from_str(dsrc.slice(sp.start as usize, sp.end as usize)));
         }
     }
-    let args = unsafe (*a).at_const(call).as_data.call.args;
+    let args = a.at_const(call).as_data.call.args;
     let mut active: i32 = 0;
     for i in 0..args.len {
-        let asp = unsafe (*a).at_const(unsafe (*a).list(args)[i as usize]).span;
+        let asp = a.at_const(a.list(args)[i as usize]).span;
         if asp.end < off {
             active += 1;
         }
@@ -3108,17 +3102,17 @@ pub(package) fn document_highlights(p: &loader::Package, mi: usize, off: u32) Ve
 pub(package) fn type_definition(p: &loader::Package, mi: usize, off: u32) Option<Loc> {
     let a = mod_ast(p, mi);
     let id = node_at_or_before(a, off);
-    if id == NODE_NONE || !unsafe (*a).valid(id) {
+    if id == NODE_NONE || !a.valid(id) {
         return None;
     }
-    let mut t = unsafe (*a).type_of(id);
+    let mut t = a.type_of(id);
     let mut guard = 0;
     while t != TYPE_NONE && guard < 8 {
         let remapped = p.gen_ty_of(t);
         if remapped != TYPE_NONE {
             t = remapped;
         }
-        let y = *unsafe (*a).type_at(t);
+        let y = *a.type_at(t);
         if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER {
             t = y.as_data.elem;
             guard += 1;
@@ -3130,7 +3124,7 @@ pub(package) fn type_definition(p: &loader::Package, mi: usize, off: u32) Option
             dm = y.module as usize;
             dn = y.as_data.decl;
         } else if y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *unsafe (*a).instance(y.as_data.inst);
+            let it = *a.instance(y.as_data.inst);
             dm = it.module as usize;
             dn = it.decl;
         }
@@ -3139,9 +3133,9 @@ pub(package) fn type_definition(p: &loader::Package, mi: usize, off: u32) Option
         }
         let da = mod_ast(p, dm);
         let nm = decl_name(da, dn);
-        let mut sp = unsafe (*da).at_const(dn).span;
+        let mut sp = da.at_const(dn).span;
         if nm != NODE_NONE {
-            sp = unsafe (*da).at_const(nm).span;
+            sp = da.at_const(nm).span;
         }
         return Some(Loc { module: dm as u32, start: sp.start, end: sp.end });
     }
@@ -3157,19 +3151,19 @@ fn owning_container(p: &loader::Package, im: usize, fnid: NodeId, want_iface: bo
     } else {
         NodeKind::NODE_EXTEND
     };
-    let items = unsafe (*a).at_const((*a).root).as_data.program.items;
+    let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
-        let iid = unsafe (*a).list(items)[i as usize];
-        if unsafe (*a).at_const(iid).kind != want {
+        let iid = a.list(items)[i as usize];
+        if a.at_const(iid).kind != want {
             continue;
         }
         let ms = if want_iface {
-            unsafe (*a).ext(iid).interface_def.items
+            a.ext(iid).interface_def.items
         } else {
-            unsafe (*a).ext(iid).extend_def.items
+            a.ext(iid).extend_def.items
         };
         for k in 0..ms.len {
-            if unsafe (*a).list(ms)[k as usize] == fnid {
+            if a.list(ms)[k as usize] == fnid {
                 return iid;
             }
         }
@@ -3186,22 +3180,22 @@ fn matching_extends(p: &loader::Package, def: DefId, by_iface: bool) Vector<DefI
             continue;
         }
         let am = mod_ast(p, mm);
-        let items = unsafe (*am).at_const((*am).root).as_data.program.items;
+        let items = am.at_const(am.root).as_data.program.items;
         for i in 0..items.len {
-            let iid = unsafe (*am).list(items)[i as usize];
-            if unsafe (*am).at_const(iid).kind != NodeKind::NODE_EXTEND {
+            let iid = am.list(items)[i as usize];
+            if am.at_const(iid).kind != NodeKind::NODE_EXTEND {
                 continue;
             }
-            let ed = unsafe (*am).ext(iid).extend_def;
+            let ed = am.ext_extend(iid);
             let ty = if by_iface {
                 ed.interface_type
             } else {
                 ed.target_type
             };
-            if ty == NODE_NONE || !unsafe (*am).valid(ty) {
+            if ty == NODE_NONE || !am.valid(ty) {
                 continue;
             }
-            let idf = unsafe (*am).resolution_def(ty);
+            let idf = am.resolution_def(ty);
             if idf.module == def.module && idf.node == def.node {
                 out.push(DefId { module: mm as ModuleId, node: iid });
             }
@@ -3220,7 +3214,7 @@ pub(package) fn implementations(p: &loader::Package, mi: usize, off: u32) Vector
     }
     let dm = d.module as usize;
     let da = mod_ast(p, dm);
-    let dk = unsafe (*da).at_const(d.node).kind;
+    let dk = da.at_const(d.node).kind;
     let mut iface = DefId { module: 0, node: NODE_NONE };
     let mut method_name = "";
     if dk == NodeKind::NODE_INTERFACE {
@@ -3231,7 +3225,7 @@ pub(package) fn implementations(p: &loader::Package, mi: usize, off: u32) Vector
             return out;
         }
         iface = DefId { module: d.module, node: own };
-        method_name = name_str(p, dm, unsafe (*da).ext_name(d.node));
+        method_name = name_str(p, dm, da.ext_name(d.node));
     } else {
         return out;
     }
@@ -3242,22 +3236,22 @@ pub(package) fn implementations(p: &loader::Package, mi: usize, off: u32) Vector
         let am = mod_ast(p, mm);
         let iid = ex.node;
         if method_name.len() == 0 {
-            let tgt = unsafe (*am).ext(iid).extend_def.target_type;
+            let tgt = am.ext(iid).extend_def.target_type;
             let sp = if tgt != NODE_NONE {
-                unsafe (*am).at_const(tgt).span
+                am.at_const(tgt).span
             } else {
-                unsafe (*am).at_const(iid).span
+                am.at_const(iid).span
             };
             out.push(Loc { module: mm as u32, start: sp.start, end: sp.end });
         } else {
-            let ms = unsafe (*am).ext(iid).extend_def.items;
+            let ms = am.ext(iid).extend_def.items;
             for k in 0..ms.len {
-                let fid = unsafe (*am).list(ms)[k as usize];
-                if unsafe (*am).at_const(fid).kind != NodeKind::NODE_FUNCTION {
+                let fid = am.list(ms)[k as usize];
+                if am.at_const(fid).kind != NodeKind::NODE_FUNCTION {
                     continue;
                 }
-                if name_str(p, mm, unsafe (*am).ext_name(fid)) == method_name {
-                    let sp = unsafe (*am).at_const(unsafe (*am).ext_name(fid)).span;
+                if name_str(p, mm, am.ext_name(fid)) == method_name {
+                    let sp = am.at_const(am.ext_name(fid)).span;
                     out.push(Loc { module: mm as u32, start: sp.start, end: sp.end });
                 }
             }
@@ -3272,10 +3266,10 @@ pub(package) fn folding_ranges(p: &loader::Package, mi: usize) Vector<Loc> {
     let src = p.modules.at(mi).source.as_str();
     if p.modules.at(mi).has_ast {
         let a = mod_ast(p, mi);
-        let n = unsafe (*a).nnodes();
+        let n = a.nnodes();
         for i0 in 1..n {
-            let i = unsafe (*a).nth_id(i0);
-            let nd = unsafe (*a).at_const(i);
+            let i = a.nth_id(i0);
+            let nd = a.at_const(i);
             let k = nd.kind;
             let foldable = k == NodeKind::NODE_BLOCK || k == NodeKind::NODE_STRUCT || k == NodeKind::NODE_ENUM || k == NodeKind::NODE_INTERFACE || k == NodeKind::NODE_EXTEND || k == NodeKind::NODE_MATCH;
             if !foldable {
@@ -3334,11 +3328,11 @@ pub(package) fn selection_ranges(p: &loader::Package, mi: usize, off: u32) Vecto
         return out;
     }
     let a = mod_ast(p, mi);
-    let n = unsafe (*a).nnodes();
+    let n = a.nnodes();
     let mut spans = Vector::<u64>::new(); // (len << 32 | start), sorted by length
     for i0 in 1..n {
-        let i = unsafe (*a).nth_id(i0);
-        let sp = unsafe (*a).at_const(i).span;
+        let i = a.nth_id(i0);
+        let sp = a.at_const(i).span;
         if sp.start <= off && off < sp.end {
             spans.push((sp.end - sp.start) as u64 << 32 | sp.start as u64);
         }
@@ -3380,24 +3374,24 @@ pub(package) fn inlay_hints(p: &loader::Package, mi: usize, start: u32, end: u32
         return out;
     }
     let a = mod_ast(p, mi);
-    let n = unsafe (*a).nnodes();
+    let n = a.nnodes();
     for i0 in 1..n {
-        let i = unsafe (*a).nth_id(i0);
-        let nd = unsafe (*a).at_const(i);
+        let i = a.nth_id(i0);
+        let nd = a.at_const(i);
         if nd.kind != NodeKind::NODE_LET {
             continue;
         }
-        let ls = unsafe nd.as_data.let_stmt;
+        let ls = nd.as_let();
         if ls.ty != NODE_NONE || ls.value == NODE_NONE || ls.name == NODE_NONE {
             continue;
         }
         if nd.span.start < start || nd.span.start >= end {
             continue;
         }
-        if !unsafe (*a).valid(ls.value) {
+        if !a.valid(ls.value) {
             continue;
         }
-        let t = unsafe (*a).type_of(ls.value);
+        let t = a.type_of(ls.value);
         if t == TYPE_NONE {
             continue;
         }
@@ -3408,7 +3402,7 @@ pub(package) fn inlay_hints(p: &loader::Package, mi: usize, start: u32, end: u32
         }
         let mut label = String::from_str(": ");
         label.push_str(rendered);
-        out.push(Hint { off: unsafe (*a).at_const(ls.name).span.end, label: label });
+        out.push(Hint { off: a.at_const(ls.name).span.end, label: label });
     }
     return out;
 }
@@ -3451,7 +3445,7 @@ pub(package) fn sym_key(p: &loader::Package, d: DefId) Option<SymKey> {
     return Some(
         SymKey {
             file: p.modules.at(d.module as usize).file.clone(),
-            kind: (unsafe (*da).at_const(d.node).kind) as u8,
+            kind: da.at_const(d.node).kind as u8,
             name: String::from_str(name),
         },
     );
@@ -3461,10 +3455,10 @@ pub(package) fn sym_key(p: &loader::Package, d: DefId) Option<SymKey> {
 /// FIRST (outermost source order) match, which is the declaration itself.
 pub(package) fn find_decl_by_key(p: &loader::Package, mi: usize, kind: u8, name: str) NodeId {
     let a = mod_ast(p, mi);
-    let n = unsafe (*a).nnodes();
+    let n = a.nnodes();
     for i0 in 1..n {
-        let i = unsafe (*a).nth_id(i0);
-        if (unsafe (*a).at_const(i).kind) as u8 != kind {
+        let i = a.nth_id(i0);
+        if a.at_const(i).kind as u8 != kind {
             continue;
         }
         let nm = decl_name(a, i);
@@ -3493,10 +3487,10 @@ fn refs_in_module(p: &loader::Package, d: DefId, mm: usize, out: &mut Vector<Loc
     }
     let am = mod_ast(p, mm);
     let mut hits = Vector::<Loc>::new();
-    let nn = unsafe (*am).nnodes();
+    let nn = am.nnodes();
     for i0 in 1..nn {
-        let i = unsafe (*am).nth_id(i0);
-        let r = unsafe (*am).resolution_def(i);
+        let i = am.nth_id(i0);
+        let r = am.resolution_def(i);
         if r.module == d.module && r.node == d.node {
             let sp = ref_span(am, i);
             hits.push(Loc { module: mm as u32, start: sp.start, end: sp.end });
@@ -3516,7 +3510,7 @@ fn push_decl_name(p: &loader::Package, d: DefId, out: &mut Vector<Loc>) {
     let da = mod_ast(p, d.module as usize);
     let nm = decl_name(da, d.node);
     if nm != NODE_NONE {
-        let sp = unsafe (*da).at_const(nm).span;
+        let sp = da.at_const(nm).span;
         out.push(Loc { module: d.module, start: sp.start, end: sp.end });
     }
 }
@@ -3577,10 +3571,10 @@ pub(package) fn cursor_ref_span(p: &loader::Package, mi: usize, off: u32) Option
     // The narrowed span of the resolved node under the cursor.
     let mut best: u32 = 0xFFFFFFFF;
     let mut hit = tok::Span::empty();
-    let nn = unsafe (*a).nnodes();
+    let nn = a.nnodes();
     for i0 in 1..nn {
-        let i = unsafe (*a).nth_id(i0);
-        let r = unsafe (*a).resolution_def(i);
+        let i = a.nth_id(i0);
+        let r = a.resolution_def(i);
         if r.module != d.module || r.node != d.node {
             continue;
         }
@@ -3593,7 +3587,7 @@ pub(package) fn cursor_ref_span(p: &loader::Package, mi: usize, off: u32) Option
     if best == 0xFFFFFFFF && d.module as usize == mi {
         let nm = decl_name(a, d.node);
         if nm != NODE_NONE {
-            let sp = unsafe (*a).at_const(nm).span;
+            let sp = a.at_const(nm).span;
             if sp.start <= off && off <= sp.end {
                 hit = sp;
                 best = 0;
@@ -3625,7 +3619,7 @@ pub(package) fn related_decls(p: &loader::Package, d: DefId, out: &mut Vector<De
     }
     let dm = d.module as usize;
     let da = mod_ast(p, dm);
-    if unsafe (*da).at_const(d.node).kind != NodeKind::NODE_FUNCTION {
+    if da.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
         return;
     }
     let mut iface = DefId { module: 0, node: NODE_NONE };
@@ -3635,9 +3629,9 @@ pub(package) fn related_decls(p: &loader::Package, d: DefId, out: &mut Vector<De
     } else {
         let ext = owning_container(p, dm, d.node, false);
         if ext != NODE_NONE {
-            let it = unsafe (*da).ext(ext).extend_def.interface_type;
-            if it != NODE_NONE && unsafe (*da).valid(it) {
-                let idf = unsafe (*da).resolution_def(it);
+            let it = da.ext(ext).extend_def.interface_type;
+            if it != NODE_NONE && da.valid(it) {
+                let idf = da.resolution_def(it);
                 if idf.node != NODE_NONE {
                     iface = idf;
                 }
@@ -3647,18 +3641,14 @@ pub(package) fn related_decls(p: &loader::Package, d: DefId, out: &mut Vector<De
     if iface.node == NODE_NONE {
         return;
     }
-    let name = name_str(p, dm, unsafe (*da).ext_name(d.node));
+    let name = name_str(p, dm, da.ext_name(d.node));
     // The interface's own declaration of this method.
     let ia = mod_ast(p, iface.module as usize);
-    if unsafe (*ia).at_const(iface.node).kind == NodeKind::NODE_INTERFACE {
-        let ms = unsafe (*ia).ext(iface.node).interface_def.items;
+    if ia.at_const(iface.node).kind == NodeKind::NODE_INTERFACE {
+        let ms = ia.ext(iface.node).interface_def.items;
         for k in 0..ms.len {
-            let fid = unsafe (*ia).list(ms)[k as usize];
-            if unsafe (*ia).at_const(fid).kind == NodeKind::NODE_FUNCTION && name_str(
-                p,
-                iface.module as usize,
-                unsafe (*ia).ext_name(fid),
-            ) == name {
+            let fid = ia.list(ms)[k as usize];
+            if ia.at_const(fid).kind == NodeKind::NODE_FUNCTION && name_str(p, iface.module as usize, ia.ext_name(fid)) == name {
                 push_unique_def(out, DefId { module: iface.module, node: fid });
             }
         }
@@ -3669,10 +3659,10 @@ pub(package) fn related_decls(p: &loader::Package, d: DefId, out: &mut Vector<De
         let ex = exts.at(ei);
         let mm = ex.module as usize;
         let am = mod_ast(p, mm);
-        let ms = unsafe (*am).ext(ex.node).extend_def.items;
+        let ms = am.ext(ex.node).extend_def.items;
         for k in 0..ms.len {
-            let fid = unsafe (*am).list(ms)[k as usize];
-            if unsafe (*am).at_const(fid).kind == NodeKind::NODE_FUNCTION && name_str(p, mm, unsafe (*am).ext_name(fid)) == name {
+            let fid = am.list(ms)[k as usize];
+            if am.at_const(fid).kind == NodeKind::NODE_FUNCTION && name_str(p, mm, am.ext_name(fid)) == name {
                 push_unique_def(out, DefId { module: mm as ModuleId, node: fid });
             }
         }
@@ -3680,10 +3670,10 @@ pub(package) fn related_decls(p: &loader::Package, d: DefId, out: &mut Vector<De
 }
 
 // True when `iid` is a top-level item of its module.
-fn is_top_level(a: *const Ast, iid: NodeId) bool {
-    let items = unsafe (*a).at_const((*a).root).as_data.program.items;
+fn is_top_level(a: &Ast, iid: NodeId) bool {
+    let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
-        if unsafe (*a).list(items)[i as usize] == iid {
+        if a.list(items)[i as usize] == iid {
             return true;
         }
     }
@@ -3700,12 +3690,12 @@ pub(package) fn rename_conflict(p: &loader::Package, d: DefId, new_name: str) St
     }
     let dm = d.module as usize;
     let a = mod_ast(p, dm);
-    let k = unsafe (*a).at_const(d.node).kind;
+    let k = a.at_const(d.node).kind;
     // Top-level item: another item of the same module with the new name.
     if is_top_level(a, d.node) {
-        let items = unsafe (*a).at_const((*a).root).as_data.program.items;
+        let items = a.at_const(a.root).as_data.program.items;
         for i in 0..items.len {
-            let iid = unsafe (*a).list(items)[i as usize];
+            let iid = a.list(items)[i as usize];
             if iid == d.node {
                 continue;
             }
@@ -3718,17 +3708,17 @@ pub(package) fn rename_conflict(p: &loader::Package, d: DefId, new_name: str) St
     }
     // Field: sibling members of the owning aggregate.
     if k == NodeKind::NODE_FIELD || k == NodeKind::NODE_VARIANT {
-        let n = unsafe (*a).nnodes();
+        let n = a.nnodes();
         for i0 in 1..n {
-            let i = unsafe (*a).nth_id(i0);
-            let nd = unsafe (*a).at_const(i);
+            let i = a.nth_id(i0);
+            let nd = a.at_const(i);
             if nd.kind != NodeKind::NODE_STRUCT && nd.kind != NodeKind::NODE_ENUM {
                 continue;
             }
-            let ms = unsafe (*a).ext(i).aggregate.members;
+            let ms = a.ext(i).aggregate.members;
             let mut mine = false;
             for q in 0..ms.len {
-                if unsafe (*a).list(ms)[q as usize] == d.node {
+                if a.list(ms)[q as usize] == d.node {
                     mine = true;
                 }
             }
@@ -3736,7 +3726,7 @@ pub(package) fn rename_conflict(p: &loader::Package, d: DefId, new_name: str) St
                 continue;
             }
             for q in 0..ms.len {
-                let mid = unsafe (*a).list(ms)[q as usize];
+                let mid = a.list(ms)[q as usize];
                 if mid == d.node {
                     continue;
                 }
@@ -3753,26 +3743,22 @@ pub(package) fn rename_conflict(p: &loader::Package, d: DefId, new_name: str) St
     if k == NodeKind::NODE_FUNCTION {
         let ext = owning_container(p, dm, d.node, false);
         if ext != NODE_NONE {
-            let tgt = unsafe (*a).ext(ext).extend_def.target_type;
-            if tgt != NODE_NONE && unsafe (*a).valid(tgt) {
-                let td = unsafe (*a).resolution_def(tgt);
+            let tgt = a.ext(ext).extend_def.target_type;
+            if tgt != NODE_NONE && a.valid(tgt) {
+                let td = a.resolution_def(tgt);
                 if td.node != NODE_NONE {
                     let exts = matching_extends(p, td, false);
                     for ei in 0..exts.len() {
                         let ex = exts.at(ei);
                         let mm = ex.module as usize;
                         let am = mod_ast(p, mm);
-                        let ms = unsafe (*am).ext(ex.node).extend_def.items;
+                        let ms = am.ext(ex.node).extend_def.items;
                         for q in 0..ms.len {
-                            let fid = unsafe (*am).list(ms)[q as usize];
+                            let fid = am.list(ms)[q as usize];
                             if fid == d.node && mm == dm {
                                 continue;
                             }
-                            if unsafe (*am).at_const(fid).kind == NodeKind::NODE_FUNCTION && name_str(
-                                p,
-                                mm,
-                                unsafe (*am).ext_name(fid),
-                            ) == new_name {
+                            if am.at_const(fid).kind == NodeKind::NODE_FUNCTION && name_str(p, mm, am.ext_name(fid)) == new_name {
                                 return String::from_str("a method with that name already exists on this type");
                             }
                         }
@@ -3784,26 +3770,26 @@ pub(package) fn rename_conflict(p: &loader::Package, d: DefId, new_name: str) St
     }
     // Local binder or parameter: any other binder of the enclosing function.
     if k == NodeKind::NODE_LET || k == NodeKind::NODE_PATTERN_NAME || k == NodeKind::NODE_PARAMETER {
-        let dsp = unsafe (*a).at_const(d.node).span;
-        let n = unsafe (*a).nnodes();
+        let dsp = a.at_const(d.node).span;
+        let n = a.nnodes();
         let mut fnode: NodeId = NODE_NONE;
         let mut flen: u32 = 0xFFFFFFFF;
         for i0 in 1..n {
-            let i = unsafe (*a).nth_id(i0);
-            let nd = unsafe (*a).at_const(i);
+            let i = a.nth_id(i0);
+            let nd = a.at_const(i);
             if nd.kind == NodeKind::NODE_FUNCTION && nd.span.start <= dsp.start && dsp.end <= nd.span.end && nd.span.end - nd.span.start < flen {
                 fnode = i;
                 flen = nd.span.end - nd.span.start;
             }
         }
         if fnode != NODE_NONE {
-            let fsp = unsafe (*a).at_const(fnode).span;
+            let fsp = a.at_const(fnode).span;
             for i0 in 1..n {
-                let i = unsafe (*a).nth_id(i0);
+                let i = a.nth_id(i0);
                 if i == d.node {
                     continue;
                 }
-                let nd = unsafe (*a).at_const(i);
+                let nd = a.at_const(i);
                 if nd.span.start < fsp.start || nd.span.end > fsp.end {
                     continue;
                 }
@@ -3846,11 +3832,11 @@ pub(package) fn body_functions(p: &loader::Package, mi: usize) Vector<FnSpan> {
         return out;
     }
     let a = mod_ast(p, mi);
-    let n = unsafe (*a).nnodes();
+    let n = a.nnodes();
     for i0 in 1..n {
-        let i = unsafe (*a).nth_id(i0);
-        let nd = unsafe (*a).at_const(i);
-        if nd.kind == NodeKind::NODE_FUNCTION && unsafe (*a).ext(i).function.body != NODE_NONE {
+        let i = a.nth_id(i0);
+        let nd = a.at_const(i);
+        if nd.kind == NodeKind::NODE_FUNCTION && a.ext(i).function.body != NODE_NONE {
             out.push(FnSpan { node: i, start: nd.span.start, end: nd.span.end });
         }
     }
@@ -3883,11 +3869,11 @@ pub(package) struct CallSite {
 pub(package) fn calls_in(p: &loader::Package, mi: usize, fnid: NodeId) Vector<CallSite> {
     let mut out = Vector::<CallSite>::new();
     let a = mod_ast(p, mi);
-    let fsp = unsafe (*a).at_const(fnid).span;
-    let n = unsafe (*a).nnodes();
+    let fsp = a.at_const(fnid).span;
+    let n = a.nnodes();
     for i0 in 1..n {
-        let i = unsafe (*a).nth_id(i0);
-        let nd = unsafe (*a).at_const(i);
+        let i = a.nth_id(i0);
+        let nd = a.at_const(i);
         if nd.kind != NodeKind::NODE_CALL || nd.span.start < fsp.start || nd.span.end > fsp.end {
             continue;
         }
@@ -3896,21 +3882,21 @@ pub(package) fn calls_in(p: &loader::Package, mi: usize, fnid: NodeId) Vector<Ca
             continue;
         }
         // A generic specialization call resolves through its expression.
-        if unsafe (*a).at_const(callee).kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
-            callee = unsafe (*a).at_const(callee).as_data.specialization.expression;
+        if a.at_const(callee).kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
+            callee = a.at_const(callee).as_data.specialization.expression;
         }
-        if callee == NODE_NONE || !unsafe (*a).valid(callee) {
+        if callee == NODE_NONE || !a.valid(callee) {
             continue;
         }
-        let d = unsafe (*a).resolution_def(callee);
+        let d = a.resolution_def(callee);
         if d.node == NODE_NONE {
             continue;
         }
         let da = mod_ast(p, d.module as usize);
-        if unsafe (*da).at_const(d.node).kind != NodeKind::NODE_FUNCTION {
+        if da.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
             continue;
         }
-        let sp = unsafe (*a).at_const(callee).span;
+        let sp = a.at_const(callee).span;
         out.push(CallSite { callee: d, start: sp.start, end: sp.end });
     }
     return out;
@@ -3928,9 +3914,9 @@ pub(package) fn import_candidates(p: &loader::Package, mi: usize, name: str) Vec
             continue;
         }
         let am = mod_ast(p, mm);
-        let items = unsafe (*am).at_const((*am).root).as_data.program.items;
+        let items = am.at_const(am.root).as_data.program.items;
         for i in 0..items.len {
-            if public_item_name(p, mi, mm, unsafe (*am).list(items)[i as usize]) == name {
+            if public_item_name(p, mi, mm, am.list(items)[i as usize]) == name {
                 out.push(p.modules.at(mm).path.clone());
                 break;
             }
@@ -3984,12 +3970,12 @@ pub(package) fn iface_stub(p: &loader::Package, mi: usize, off: u32, method_name
         return none;
     }
     let a = mod_ast(p, mi);
-    let n = unsafe (*a).nnodes();
+    let n = a.nnodes();
     let mut ext = NODE_NONE;
     let mut blen: u32 = 0xFFFFFFFF;
     for i0 in 1..n {
-        let i = unsafe (*a).nth_id(i0);
-        let nd = unsafe (*a).at_const(i);
+        let i = a.nth_id(i0);
+        let nd = a.at_const(i);
         if nd.kind != NodeKind::NODE_EXTEND {
             continue;
         }
@@ -4001,29 +3987,29 @@ pub(package) fn iface_stub(p: &loader::Package, mi: usize, off: u32, method_name
     if ext == NODE_NONE {
         return none;
     }
-    let it = unsafe (*a).ext(ext).extend_def.interface_type;
-    if it == NODE_NONE || !unsafe (*a).valid(it) {
+    let it = a.ext(ext).extend_def.interface_type;
+    if it == NODE_NONE || !a.valid(it) {
         return none;
     }
-    let idf = unsafe (*a).resolution_def(it);
+    let idf = a.resolution_def(it);
     if idf.node == NODE_NONE {
         return none;
     }
     let ia = mod_ast(p, idf.module as usize);
-    if unsafe (*ia).at_const(idf.node).kind != NodeKind::NODE_INTERFACE {
+    if ia.at_const(idf.node).kind != NodeKind::NODE_INTERFACE {
         return none;
     }
     let isrc = p.modules.at(idf.module as usize).source.as_str();
-    let ms = unsafe (*ia).ext(idf.node).interface_def.items;
+    let ms = ia.ext(idf.node).interface_def.items;
     for k in 0..ms.len {
-        let fid = unsafe (*ia).list(ms)[k as usize];
-        if unsafe (*ia).at_const(fid).kind != NodeKind::NODE_FUNCTION {
+        let fid = ia.list(ms)[k as usize];
+        if ia.at_const(fid).kind != NodeKind::NODE_FUNCTION {
             continue;
         }
-        if name_str(p, idf.module as usize, unsafe (*ia).ext_name(fid)) != method_name {
+        if name_str(p, idf.module as usize, ia.ext_name(fid)) != method_name {
             continue;
         }
-        let sp = unsafe (*ia).at_const(fid).span;
+        let sp = ia.at_const(fid).span;
         let mut sig = String::from_str(isrc.slice(sp.start as usize, sp.end as usize));
         // The interface declaration ends in ';' (no body); the stub replaces it with a panicking body.
         while sig.len() != 0 && (sig.as_str()[sig.len() - 1] == b';' || sig.as_str()[sig.len() - 1] == b' ' || sig.as_str()[sig.len() - 1] == b'\n') {
@@ -4032,7 +4018,7 @@ pub(package) fn iface_stub(p: &loader::Package, mi: usize, off: u32, method_name
         let mut text = String::from_str("\n    ");
         text.push_string(&sig);
         text.push_str(" {\n        panic(\"todo: implement\");\n    }\n");
-        let esp = unsafe (*a).at_const(ext).span;
+        let esp = a.at_const(ext).span;
         if esp.end == 0 {
             return none;
         }
@@ -4051,15 +4037,15 @@ pub(package) fn extend_relations(p: &loader::Package, d: DefId, up: bool) Vector
             continue;
         }
         let am = mod_ast(p, mm);
-        let items = unsafe (*am).at_const((*am).root).as_data.program.items;
+        let items = am.at_const(am.root).as_data.program.items;
         for i in 0..items.len {
-            let iid = unsafe (*am).list(items)[i as usize];
-            if unsafe (*am).at_const(iid).kind != NodeKind::NODE_EXTEND {
+            let iid = am.list(items)[i as usize];
+            if am.at_const(iid).kind != NodeKind::NODE_EXTEND {
                 continue;
             }
-            let tgt = unsafe (*am).ext(iid).extend_def.target_type;
-            let it = unsafe (*am).ext(iid).extend_def.interface_type;
-            if tgt == NODE_NONE || it == NODE_NONE || !unsafe (*am).valid(tgt) || !unsafe (*am).valid(it) {
+            let tgt = am.ext(iid).extend_def.target_type;
+            let it = am.ext(iid).extend_def.interface_type;
+            if tgt == NODE_NONE || it == NODE_NONE || !am.valid(tgt) || !am.valid(it) {
                 continue;
             }
             let (mine, other) = if up {
@@ -4067,27 +4053,27 @@ pub(package) fn extend_relations(p: &loader::Package, d: DefId, up: bool) Vector
             } else {
                 (it, tgt)
             };
-            let md = unsafe (*am).resolution_def(mine);
+            let md = am.resolution_def(mine);
             if md.module != d.module || md.node != d.node {
                 continue;
             }
-            let od = unsafe (*am).resolution_def(other);
+            let od = am.resolution_def(other);
             if od.node == NODE_NONE {
                 continue;
             }
             let oa = mod_ast(p, od.module as usize);
-            let on = unsafe (*oa).at_const(od.node);
+            let on = oa.at_const(od.node);
             let nm = if up && on.kind == NodeKind::NODE_INTERFACE {
-                unsafe (*oa).ext_name(od.node)
+                oa.ext_name(od.node)
             } else if !up && (on.kind == NodeKind::NODE_STRUCT || on.kind == NodeKind::NODE_ENUM) {
-                unsafe (*oa).ext_name(od.node)
+                oa.ext_name(od.node)
             } else {
                 NODE_NONE
             };
             if nm == NODE_NONE {
                 continue;
             }
-            let sp = unsafe (*oa).at_const(nm).span;
+            let sp = oa.at_const(nm).span;
             out.push(Loc { module: od.module, start: sp.start, end: sp.end });
         }
     }

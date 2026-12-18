@@ -431,7 +431,7 @@ extend Run {
                 self.dup[k] = NONE;
             }
             let p = unsafe &*self.pk;
-            let bodies = unsafe &*self.bodies.get();
+            let bodies = self.bodies.get_ref();
             self.shape_why.truncate(0);
             self.shape_why.reserve(self.shape.len());
             for k in 0..self.shape.len() {
@@ -455,7 +455,7 @@ extend Run {
         }
         let p = unsafe &*self.pk;
         self.lines = p.debug;
-        let bodies = unsafe &*self.bodies.get();
+        let bodies = self.bodies.get_ref();
         for k in 0..bodies.len() {
             self.lines = self.lines || bodies[k].ct;
         }

@@ -71,23 +71,22 @@ extend tc::TypeChecker {
     /// build, so their memo tables and vector capacities survive across modules.
     pub(package) fn borrowck(self: &mut Self, ow: &mut bfx::Owner, ctx: &mut bfi::BorrowCtx) {
         let tp = ctx.st.pr.start();
-        if unsafe (&*self.package).co_state == 0 || unsafe (&*self.package).cancel_state == 0 {
+        if self.pkg().co_state == 0 || self.pkg().cancel_state == 0 {
             // Single-threaded phase: the const package pointer is the one place mutated (cir precedent).
             unsafe (&mut *self.package).reach_compute();
         }
         ctx.st.pr.stop(bfi::BP_REACH, tp);
-        let a = self.cur_ast();
-        let items = unsafe (*a).at_const((*a).root).as_data.program.items;
+        let items = self.ast_ref().at_const(self.ast_ref().root).as_data.program.items;
         // The lowered bodies of the function under analysis: one vector for the module, emptied
         // after every function (a per-function vector reserves eight Lowerer slots on its first push).
         let mut bodies = Vector::<irl::Lowerer>::new();
         for i in 0..items.len {
-            let id = unsafe (*a).list(items)[i as usize];
+            let id = self.ast_ref().list(items)[i as usize];
             self.bc_item(id, ow, ctx, &mut bodies);
         }
         let mut file: str = "";
         if self.cur_module() as usize < self.pkg_count() {
-            file = unsafe (*self.package).modules[self.cur_module() as usize].file.as_str();
+            file = self.pkg().modules[self.cur_module() as usize].file.as_str();
         }
         let ts = ctx.st.pr.start();
         self.errors.finalize(self.source, file);
@@ -103,13 +102,12 @@ extend tc::TypeChecker {
         ctx: &mut bfi::BorrowCtx,
         bodies: &mut Vector<irl::Lowerer>,
     ) {
-        let a = self.cur_ast();
-        let nk = unsafe (*a).at_const(id).kind;
+        let nk = self.ast_ref().at_const(id).kind;
         switch nk {
             NODE_FUNCTION => {
-                if unsafe (*self.package).has_gen_syntax {
-                    let ext = unsafe (*a).container_of(id);
-                    if ext != NODE_NONE && unsafe (*self.package).is_gen_tmpl_ext(self.cur_module(), ext) {
+                if self.pkg().has_gen_syntax {
+                    let ext = self.ast_ref().container_of(id);
+                    if ext != NODE_NONE && self.pkg().is_gen_tmpl_ext(self.cur_module(), ext) {
                         return;
                     }
                 }
@@ -120,7 +118,7 @@ extend tc::TypeChecker {
             },
             NODE_STRUCT | NODE_ENUM => {
                 let td = ctx.st.pr.start();
-                let agg = unsafe (*a).ext(id).aggregate;
+                let agg = self.ast_ref().ext_agg(id);
                 if agg.is_generative {
                     ctx.st.pr.stop(bfi::BP_DECL, td);
                     return;
@@ -133,22 +131,22 @@ extend tc::TypeChecker {
                 ctx.st.pr.stop(bfi::BP_DECL, td);
             },
             NODE_EXTEND => {
-                if unsafe (*self.package).is_gen_tmpl_ext(self.cur_module(), id) {
+                if self.pkg().is_gen_tmpl_ext(self.cur_module(), id) {
                     return;
                 }
                 self.bc_check_assoc_lifetimes(id);
-                let ms = unsafe (*a).ext(id).extend_def.items;
+                let ms = self.ast_ref().ext(id).extend_def.items;
                 for j in 0..ms.len {
-                    self.bc_item(unsafe (*a).list(ms)[j as usize], ow, ctx, bodies);
+                    self.bc_item(self.ast_ref().list(ms)[j as usize], ow, ctx, bodies);
                 }
             },
             // A default body: the proofs prove it once, over any `Self`, and read a spec function's at each
             // conformance that takes it.
             NODE_INTERFACE => {
-                let ms = unsafe (*a).ext(id).interface_def.items;
+                let ms = self.ast_ref().ext(id).interface_def.items;
                 for j in 0..ms.len {
-                    let f = unsafe (*a).list(ms)[j as usize];
-                    if unsafe (*a).at_const(f).kind == NodeKind::NODE_FUNCTION && unsafe (*a).ext(f).function.body != NODE_NONE {
+                    let f = self.ast_ref().list(ms)[j as usize];
+                    if self.ast_ref().at_const(f).kind == NodeKind::NODE_FUNCTION && self.ast_ref().ext(f).function.body != NODE_NONE {
                         self.bc_fn(f, ow, ctx, bodies);
                     }
                 }
@@ -161,15 +159,14 @@ extend tc::TypeChecker {
     // interface's arguments: otherwise the conformance hands out the type at every lifetime at once
     // (`type Output = Ref<'a>` for any `'a`), so a `'static` bound on it proves nothing.
     pub(package) fn bc_check_assoc_lifetimes(self: &mut Self, id: NodeId) {
-        let a = self.cur_ast();
-        let ed = unsafe (*a).ext(id).extend_def;
+        let ed = self.ast_ref().ext_extend(id);
         if ed.interface_type == NODE_NONE {
             return;
         }
         let m = self.cur_module();
-        let lts = unsafe (*a).lifetimes_of(id);
+        let lts = self.ast_ref().lifetimes_of(id);
         for k in 0..lts.len {
-            let nm = self.tc_lt_name_in(m, unsafe (*a).list(lts)[k as usize]);
+            let nm = self.tc_lt_name_in(m, self.ast_ref().list(lts)[k as usize]);
             if nm.end <= nm.start || self.bc_names_lt(m, ed.target_type, nm, 0) || self.bc_names_lt(
                 m,
                 ed.interface_type,
@@ -179,7 +176,7 @@ extend tc::TypeChecker {
                 continue;
             }
             for j in 0..ed.items.len {
-                let it = unsafe (*a).at_const(unsafe (*a).list(ed.items)[j as usize]);
+                let it = self.ast_ref().at_const(self.ast_ref().list(ed.items)[j as usize]);
                 if it.kind == NodeKind::NODE_TYPE_ALIAS && self.bc_names_lt(m, it.as_data.type_alias.ty, nm, 0) {
                     self.errors.emit_span(
                         dc::LIFETIME_EXTEND_NAMED_ASSOCIATED_TYPE_BUT,
@@ -198,18 +195,17 @@ extend tc::TypeChecker {
     /// Definition-site elision: a return type with an elided lifetime is an error unless rule 3 (a
     /// `self` receiver) or rule 2 (exactly one borrowing input) pins which input it borrows from.
     pub(package) fn tc_check_elision(self: &mut Self, fnid: NodeId) {
-        let a = self.cur_ast();
-        let fnd = unsafe (*a).ext(fnid).function;
+        let fnd = self.ast_ref().ext(fnid).function;
         if fnd.returns.len == 0 || self.tc_elision_source(fnid) >= 0 {
             return;
         }
         for i in 0..fnd.returns.len {
-            let r = unsafe (*a).list(fnd.returns)[i as usize];
-            let rt = unsafe (*a).slot_type_node(r);
+            let r = self.ast_ref().list(fnd.returns)[i as usize];
+            let rt = self.ast_ref().slot_type_node(r);
             if !self.tc_has_elided_lt(self.cur_module(), rt, 0) {
                 continue;
             }
-            let sp = unsafe (*a).at_const(rt).span;
+            let sp = self.ast_ref().at_const(rt).span;
             self.errors.emit_span(
                 dc::MISSING_LIFETIME_SPECIFIER_RETURN_TYPE_BORROWS,
                 sp,
@@ -229,16 +225,15 @@ extend tc::TypeChecker {
     /// else the only parameter with a lifetime position when there is exactly one position (rule 2);
     /// -1 when neither rule applies.
     pub(package) fn tc_elision_source(self: &mut Self, fnid: NodeId) i32 {
-        let a = self.cur_ast();
-        let params = unsafe (*a).ext(fnid).function.params;
+        let params = self.ast_ref().ext(fnid).function.params;
         let mut inputs: i32 = 0;
         let mut src: i32 = -1;
         for i in 0..params.len {
-            let pid = unsafe (*a).list(params)[i as usize];
-            let c = self.tc_count_lt_positions(self.cur_module(), unsafe (*a).at_const(pid).as_data.parameter.ty, 0);
+            let pid = self.ast_ref().list(params)[i as usize];
+            let c = self.tc_count_lt_positions(self.cur_module(), self.ast_ref().at_const(pid).as_data.parameter.ty, 0);
             if i == 0 && c != 0 && span_is(
                 self.source,
-                self.name_span(unsafe (*a).at_const(pid).as_data.parameter.name),
+                self.name_span(self.ast_ref().at_const(pid).as_data.parameter.name),
                 "self",
             ) {
                 return 0;
@@ -257,7 +252,7 @@ extend tc::TypeChecker {
         if tyn == NODE_NONE || depth > 6 {
             return 0;
         }
-        let n = unsafe (*self.mod_ast(m)).at_const(tyn);
+        let n = self.mod_ast_ref(m).at_const(tyn);
         if n.has_lt_slot() {
             return 1 + self.tc_count_lt_positions(m, n.as_data.indirect_type.ty, depth + 1);
         }
@@ -268,7 +263,7 @@ extend tc::TypeChecker {
             let mut c: i32 = 0;
             let es = n.as_data.array_literal.elements;
             for i in 0..es.len {
-                c = c + self.tc_count_lt_positions(m, unsafe (*self.mod_ast(m)).list(es)[i as usize], depth + 1);
+                c = c + self.tc_count_lt_positions(m, self.mod_ast_ref(m).list(es)[i as usize], depth + 1);
             }
             return c;
         }
@@ -276,14 +271,14 @@ extend tc::TypeChecker {
             return 0;
         }
         let mut c: i32 = 0;
-        let dd = unsafe (*self.mod_ast(m)).resolution_def(tyn);
+        let dd = self.mod_ast_ref(m).resolution_def(tyn);
         if dd.node != NODE_NONE {
-            c = (unsafe (*self.mod_ast(dd.module)).lifetimes_of(dd.node).len) as i32;
+            c = self.mod_ast_ref(dd.module).lifetimes_of(dd.node).len as i32;
         }
-        let args = unsafe (*self.mod_ast(m)).at_const(tyn).as_data.type_path.args;
+        let args = self.mod_ast_ref(m).at_const(tyn).as_data.type_path.args;
         for i in 0..args.len {
-            let aid = unsafe (*self.mod_ast(m)).list(args)[i as usize];
-            if unsafe (*self.mod_ast(m)).at_const(aid).kind != NodeKind::NODE_LIFETIME {
+            let aid = self.mod_ast_ref(m).list(args)[i as usize];
+            if self.mod_ast_ref(m).at_const(aid).kind != NodeKind::NODE_LIFETIME {
                 c = c + self.tc_count_lt_positions(m, aid, depth + 1);
             }
         }
@@ -296,7 +291,7 @@ extend tc::TypeChecker {
         if tyn == NODE_NONE || depth > 6 {
             return false;
         }
-        let n = unsafe (*self.mod_ast(m)).at_const(tyn);
+        let n = self.mod_ast_ref(m).at_const(tyn);
         if n.has_lt_slot() {
             if self.tc_span_empty(self.tc_lt_name_in(m, n.as_data.indirect_type.lifetime)) {
                 return true;
@@ -309,7 +304,7 @@ extend tc::TypeChecker {
         if n.kind == NodeKind::NODE_TUPLE_TYPE {
             let es = n.as_data.array_literal.elements;
             for i in 0..es.len {
-                if self.tc_has_elided_lt(m, unsafe (*self.mod_ast(m)).list(es)[i as usize], depth + 1) {
+                if self.tc_has_elided_lt(m, self.mod_ast_ref(m).list(es)[i as usize], depth + 1) {
                     return true;
                 }
             }
@@ -318,26 +313,26 @@ extend tc::TypeChecker {
         if n.kind != NodeKind::NODE_TYPE_PATH {
             return false;
         }
-        let args = unsafe (*self.mod_ast(m)).at_const(tyn).as_data.type_path.args;
+        let args = self.mod_ast_ref(m).at_const(tyn).as_data.type_path.args;
         let mut nlt: i32 = 0;
         for i in 0..args.len {
-            let aid = unsafe (*self.mod_ast(m)).list(args)[i as usize];
-            if unsafe (*self.mod_ast(m)).at_const(aid).kind == NodeKind::NODE_LIFETIME && !self.tc_span_empty(
+            let aid = self.mod_ast_ref(m).list(args)[i as usize];
+            if self.mod_ast_ref(m).at_const(aid).kind == NodeKind::NODE_LIFETIME && !self.tc_span_empty(
                 self.tc_lt_name_in(m, aid),
             ) {
                 nlt = nlt + 1;
             }
         }
-        let dd = unsafe (*self.mod_ast(m)).resolution_def(tyn);
-        if dd.node != NODE_NONE && (unsafe (*self.mod_ast(dd.module)).lifetimes_of(dd.node).len) as i32 > nlt && !self.tc_path_is_self(
+        let dd = self.mod_ast_ref(m).resolution_def(tyn);
+        if dd.node != NODE_NONE && self.mod_ast_ref(dd.module).lifetimes_of(dd.node).len as i32 > nlt && !self.tc_path_is_self(
             m,
             tyn,
         ) {
             return true;
         }
         for i in 0..args.len {
-            let aid = unsafe (*self.mod_ast(m)).list(args)[i as usize];
-            if unsafe (*self.mod_ast(m)).at_const(aid).kind != NodeKind::NODE_LIFETIME && self.tc_has_elided_lt(
+            let aid = self.mod_ast_ref(m).list(args)[i as usize];
+            if self.mod_ast_ref(m).at_const(aid).kind != NodeKind::NODE_LIFETIME && self.tc_has_elided_lt(
                 m,
                 aid,
                 depth + 1,
@@ -351,10 +346,10 @@ extend tc::TypeChecker {
     /// Report fields of aggregate `decl` whose reference types name a lifetime the declaration does not
     /// declare.
     pub(package) fn tc_check_field_lifetimes(self: &mut Self, decl: NodeId, members: NodeList) {
-        let is_tuple = unsafe (*self.cur_ast()).ext(decl).aggregate.is_tuple;
+        let is_tuple = self.ast_ref().ext_agg(decl).is_tuple;
         for i in 0..members.len {
-            let mid = unsafe (*self.cur_ast()).list(members)[i as usize];
-            let tn = unsafe (*self.cur_ast()).member_type_node(mid, is_tuple);
+            let mid = self.ast_ref().list(members)[i as usize];
+            let tn = self.ast_ref().member_type_node(mid, is_tuple);
             if tn == NODE_NONE {
                 continue;
             }
@@ -369,8 +364,7 @@ extend tc::TypeChecker {
         if tyn == NODE_NONE || depth > 6 {
             return;
         }
-        let a = self.cur_ast();
-        let n = unsafe (*a).at_const(tyn);
+        let n = *self.ast_ref().at_const(tyn);
         if n.has_lt_slot() {
             if self.tc_lt_elided(n.as_data.indirect_type.lifetime) {
                 let sp = n.span;
@@ -396,25 +390,25 @@ extend tc::TypeChecker {
         if n.kind == NodeKind::NODE_TUPLE_TYPE {
             let es = n.as_data.array_literal.elements;
             for i in 0..es.len {
-                self.tc_check_ref_lifetime_named(unsafe (*a).list(es)[i as usize], depth + 1);
+                self.tc_check_ref_lifetime_named(self.ast_ref().list(es)[i as usize], depth + 1);
             }
             return;
         }
         if n.kind == NodeKind::NODE_TYPE_PATH {
             // A field whose type is itself a BORROWING type (`str`, `Slice<T>`, any aggregate with
             // lifetime params) must name the lifetime it borrows for, exactly as a bare reference must.
-            let dd = unsafe (*a).resolution_def(tyn);
-            let args = unsafe (*a).at_const(tyn).as_data.type_path.args;
+            let dd = self.ast_ref().resolution_def(tyn);
+            let args = self.ast_ref().at_const(tyn).as_data.type_path.args;
             let mut named = false;
             for j in 0..args.len {
-                let aid = unsafe (*a).list(args)[j as usize];
-                if unsafe (*a).at_const(aid).kind != NodeKind::NODE_LIFETIME {
+                let aid = self.ast_ref().list(args)[j as usize];
+                if self.ast_ref().at_const(aid).kind != NodeKind::NODE_LIFETIME {
                     self.tc_check_ref_lifetime_named(aid, depth + 1);
                     continue;
                 }
                 named = named || !self.tc_lt_elided(aid);
             }
-            if !named && dd.node != NODE_NONE && unsafe (*self.mod_ast(dd.module)).lifetimes_of(dd.node).len != 0 && !self.tc_path_is_self(
+            if !named && dd.node != NODE_NONE && self.mod_ast_ref(dd.module).lifetimes_of(dd.node).len != 0 && !self.tc_path_is_self(
                 self.cur_module(),
                 tyn,
             ) {
@@ -445,8 +439,7 @@ extend tc::TypeChecker {
     /// function, at its name.
     @cold
     fn bc_flow_limit(self: &mut Self, what: str, cap: u32) {
-        let a = self.cur_ast();
-        let sp = self.name_span(unsafe (*a).ext_name(self.icx.current_fn));
+        let sp = self.name_span(self.ast_ref().ext_name(self.icx.current_fn));
         let msg = format("this function exceeds the borrow checker's limit of {} {}", cap, what);
         for k in self.err_wm..self.errors.errors.len() {
             if self.errors.errors[k].start == sp.start && self.errors.errors[k].msg.equals(&msg) {
@@ -465,7 +458,7 @@ extend tc::TypeChecker {
             return false;
         }
         let k = self.nborrows;
-        unsafe self.borrows[k as usize] = Borrow {
+        self.borrows[k as usize] = Borrow {
             root: root,
             place: place,
             kind: kind,
@@ -481,8 +474,8 @@ extend tc::TypeChecker {
     fn borrow_push_bound(self: &mut Self, b: Borrow, binding: NodeId, region: u16) {
         if self.borrow_push(b.root, b.kind, b.place, b.origin) {
             let k = self.nborrows - 1;
-            unsafe self.borrows[k as usize].binding = binding;
-            unsafe self.borrows[k as usize].region = region;
+            self.borrows[k as usize].binding = binding;
+            self.borrows[k as usize].region = region;
         }
     }
 
@@ -493,7 +486,7 @@ extend tc::TypeChecker {
             return;
         }
         let k = self.nmoved;
-        unsafe self.moved[k as usize] = decl;
+        self.moved[k as usize] = decl;
         self.nmoved = k + 1;
         self.ms_bit_set(decl);
     }
@@ -517,8 +510,8 @@ extend tc::TypeChecker {
         let mut w = mark;
         let mut i = mark;
         while i < self.nborrows {
-            if unsafe self.borrows[i as usize].binding != NODE_NONE {
-                unsafe self.borrows[w as usize] = unsafe self.borrows[i as usize];
+            if self.borrows[i as usize].binding != NODE_NONE {
+                self.borrows[w as usize] = self.borrows[i as usize];
                 w = w + 1;
             }
             i = i + 1;
@@ -528,8 +521,8 @@ extend tc::TypeChecker {
 
     /// Tombstone entry `i` (root = NODE_NONE); every scan skips tombstones.
     pub(package) const fn borrow_tombstone_at(self: &mut Self, i: u32) {
-        unsafe self.borrows[i as usize].root = NODE_NONE;
-        unsafe self.borrows[i as usize].binding = NODE_NONE;
+        self.borrows[i as usize].root = NODE_NONE;
+        self.borrows[i as usize].binding = NODE_NONE;
     }
 
     /// Tombstone every live borrow produced by expression `origin` (a reference erased into a raw
@@ -539,7 +532,7 @@ extend tc::TypeChecker {
             return;
         }
         for i in 0..self.nborrows {
-            if unsafe self.borrows[i as usize].origin == origin {
+            if self.borrows[i as usize].origin == origin {
                 self.borrow_tombstone_at(i);
             }
         }
@@ -553,7 +546,7 @@ extend tc::TypeChecker {
             return false;
         }
         for i in 0..self.nborrows {
-            let b = unsafe self.borrows[i as usize];
+            let b = self.borrows[i as usize];
             if b.root != root || kind == BORROW_SHARED && b.kind == BORROW_SHARED || !self.places_overlap(
                 place,
                 b.place,
@@ -584,7 +577,7 @@ extend tc::TypeChecker {
             return false;
         }
         for i in 0..self.nborrows {
-            let b = unsafe self.borrows[i as usize];
+            let b = self.borrows[i as usize];
             if b.root != root || b.kind != BORROW_SHARED || b.binding == NODE_NONE || !self.places_overlap(
                 place,
                 b.place,
@@ -603,12 +596,11 @@ extend tc::TypeChecker {
     /// `let r2 = r1` with a reference RHS: a `&mut` borrow MOVES to the new binding (the source is
     /// marked moved: `&mut` is not duplicable); shared borrows are duplicated onto it.
     pub(package) fn borrow_transfer_ref(self: &mut Self, init: NodeId, binding: NodeId) {
-        let a = self.cur_ast();
-        let e = unsafe (*a).peel(init, false);
-        if unsafe (*a).at_const(e).kind != NodeKind::NODE_IDENTIFIER {
+        let e = self.ast_ref().peel(init, false);
+        if self.ast_ref().at_const(e).kind != NodeKind::NODE_IDENTIFIER {
             return;
         }
-        let rd = unsafe (*a).resolution_def(e);
+        let rd = self.ast_ref().resolution_def(e);
         if rd.node == NODE_NONE || rd.module != self.cur_module() {
             return;
         }
@@ -616,13 +608,13 @@ extend tc::TypeChecker {
         let region = self.tc_binding_depth(binding) as u16;
         let mut moved = false;
         for i in 0..n0 {
-            if unsafe self.borrows[i as usize].binding == rd.node {
-                if unsafe self.borrows[i as usize].kind == BORROW_MUT {
-                    unsafe self.borrows[i as usize].binding = binding;
-                    unsafe self.borrows[i as usize].region = region;
+            if self.borrows[i as usize].binding == rd.node {
+                if self.borrows[i as usize].kind == BORROW_MUT {
+                    self.borrows[i as usize].binding = binding;
+                    self.borrows[i as usize].region = region;
                     moved = true;
                 } else {
-                    self.borrow_push_bound(unsafe self.borrows[i as usize], binding, region);
+                    self.borrow_push_bound(self.borrows[i as usize], binding, region);
                 }
             }
         }
@@ -644,13 +636,13 @@ extend tc::TypeChecker {
         if self.loop_depth != 0 && !self.tc_binding_in_innermost_loop(b.binding) {
             return false;
         }
-        let bn = unsafe (*self.cur_ast()).at_const(b.binding);
-        if bn.kind == NodeKind::NODE_LET && unsafe (*self.cur_ast()).at_const(bn.as_data.let_stmt.name).kind == NodeKind::NODE_PATTERN_TUPLE {
+        let bn = self.ast_ref().at_const(b.binding);
+        if bn.kind == NodeKind::NODE_LET && self.ast_ref().at_const(bn.as_data.let_stmt.name).kind == NodeKind::NODE_PATTERN_TUPLE {
             return false;
         }
         for i in 0..self.nborrows {
-            if unsafe self.borrows[i as usize].binding != b.binding && self.place_through_binding(
-                unsafe self.borrows[i as usize].place,
+            if self.borrows[i as usize].binding != b.binding && self.place_through_binding(
+                self.borrows[i as usize].place,
             ) == b.binding {
                 return false;
             }
@@ -668,22 +660,22 @@ extend tc::TypeChecker {
     /// mentioned again in the block; borrows reaching a kept binding are kept too. The mention scan
     /// walks node ids in (stmt id, block id): a block node is allocated after its children, so that
     /// range is exactly the later statements' subtrees.
-    pub(package) fn borrow_nll_drop(self: &mut Self, block_id: NodeId, ids: *const NodeId, si: u32) {
+    pub(package) fn borrow_nll_drop(self: &mut Self, block_id: NodeId, stmt_id: NodeId) {
         if self.nborrows == 0 {
             return;
         }
         let mut keep = Keep256 {};
         for k in 0..self.nborrows {
             keep[k as usize] = true;
-            let b = unsafe self.borrows[k as usize];
+            let b = self.borrows[k as usize];
             if b.binding != NODE_NONE && b.region == self.scope_depth as u16 {
-                let bn = unsafe (*self.cur_ast()).at_const(b.binding);
-                let tuple = bn.kind == NodeKind::NODE_LET && unsafe (*self.cur_ast()).at_const(bn.as_data.let_stmt.name).kind == NodeKind::NODE_PATTERN_TUPLE;
+                let bn = self.ast_ref().at_const(b.binding);
+                let tuple = bn.kind == NodeKind::NODE_LET && self.ast_ref().at_const(bn.as_data.let_stmt.name).kind == NodeKind::NODE_PATTERN_TUPLE;
                 if !tuple {
                     keep[k as usize] = false;
-                    let mut nid = unsafe ids[si as usize] + 1;
+                    let mut nid = stmt_id + 1;
                     while nid < block_id && !keep[k as usize] {
-                        let rd = unsafe (*self.cur_ast()).resolution_def(nid);
+                        let rd = self.ast_ref().resolution_def(nid);
                         keep[k as usize] = rd.node == b.binding && rd.module == self.cur_module();
                         nid = nid + 1;
                     }
@@ -693,10 +685,10 @@ extend tc::TypeChecker {
         let mut kk = self.nborrows as i32 - 1;
         while kk >= 0 {
             if keep[kk as usize] {
-                let thru = self.place_through_binding(unsafe self.borrows[kk as usize].place);
+                let thru = self.place_through_binding(self.borrows[kk as usize].place);
                 if thru != NODE_NONE {
                     for j in 0..self.nborrows {
-                        if unsafe self.borrows[j as usize].binding == thru {
+                        if self.borrows[j as usize].binding == thru {
                             keep[j as usize] = true;
                         }
                     }
@@ -707,7 +699,7 @@ extend tc::TypeChecker {
         let mut w: u32 = 0;
         for k in 0..self.nborrows {
             if keep[k as usize] {
-                unsafe self.borrows[w as usize] = unsafe self.borrows[k as usize];
+                self.borrows[w as usize] = self.borrows[k as usize];
                 w = w + 1;
             }
         }
@@ -730,8 +722,8 @@ extend tc::TypeChecker {
         }
         let mut esc: i32 = 0;
         for i in 0..self.nborrows {
-            if unsafe self.borrows[i as usize].binding == binding {
-                let e = self.place_escape(unsafe self.borrows[i as usize].place, depth);
+            if self.borrows[i as usize].binding == binding {
+                let e = self.place_escape(self.borrows[i as usize].place, depth);
                 if e == 1 {
                     return 1;
                 }
@@ -752,35 +744,35 @@ extend tc::TypeChecker {
     pub(package) fn tc_flow_save(self: &Self, s: &mut FlowState) {
         s.moved.truncate(0);
         for i in 0..self.nmoved {
-            s.moved.push(unsafe self.moved[i as usize]);
+            s.moved.push(self.moved[i as usize]);
         }
         s.late.truncate(0);
         for i in 0..self.nlate {
-            s.late.push(unsafe self.late[i as usize]);
+            s.late.push(self.late[i as usize]);
         }
         s.borrows.truncate(0);
         for i in 0..self.nborrows {
-            s.borrows.push(unsafe self.borrows[i as usize]);
+            s.borrows.push(self.borrows[i as usize]);
         }
     }
 
     /// Restore the flow state saved in `s`, rebuilding the moved-bit index.
     pub(package) fn tc_flow_set(self: &mut Self, s: &FlowState) {
         for i in 0..self.nmoved {
-            self.ms_bit_clear(unsafe self.moved[i as usize]);
+            self.ms_bit_clear(self.moved[i as usize]);
         }
         self.nmoved = s.moved.len() as u32;
         for i in 0..s.moved.len() {
-            unsafe self.moved[i] = s.moved[i];
+            self.moved[i] = s.moved[i];
             self.ms_bit_set(s.moved[i]);
         }
         self.nlate = s.late.len() as u32;
         for i in 0..s.late.len() {
-            unsafe self.late[i] = s.late[i];
+            self.late[i] = s.late[i];
         }
         self.nborrows = s.borrows.len() as u32;
         for i in 0..s.borrows.len() {
-            unsafe self.borrows[i] = s.borrows[i];
+            self.borrows[i] = s.borrows[i];
         }
     }
 
@@ -796,36 +788,36 @@ extend tc::TypeChecker {
     pub(package) fn tc_flow_collect(self: &mut Self, acc: &mut FlowState) {
         'm: for i in 0..self.nmoved {
             for j in 0..acc.moved.len() {
-                if acc.moved[j] == unsafe self.moved[i as usize] {
+                if acc.moved[j] == self.moved[i as usize] {
                     continue 'm;
                 }
             }
             if acc.moved.len() < BC_MOVED_CAP as usize {
-                acc.moved.push(unsafe self.moved[i as usize]);
+                acc.moved.push(self.moved[i as usize]);
             } else {
                 self.bc_flow_limit("moved bindings", BC_MOVED_CAP);
             }
         }
         'l: for i in 0..self.nlate {
             for j in 0..acc.late.len() {
-                if acc.late[j] == unsafe self.late[i as usize] {
+                if acc.late[j] == self.late[i as usize] {
                     continue 'l;
                 }
             }
             if acc.late.len() < BC_TABLE_CAP as usize {
-                acc.late.push(unsafe self.late[i as usize]);
+                acc.late.push(self.late[i as usize]);
             } else {
                 self.bc_flow_limit("split-initialized bindings", BC_TABLE_CAP);
             }
         }
         'b: for i in 0..self.nborrows {
             for j in 0..acc.borrows.len() {
-                if self.borrow_same(acc.borrows[j], unsafe self.borrows[i as usize]) {
+                if self.borrow_same(acc.borrows[j], self.borrows[i as usize]) {
                     continue 'b;
                 }
             }
             if acc.borrows.len() < BC_TABLE_CAP as usize {
-                acc.borrows.push(unsafe self.borrows[i as usize]);
+                acc.borrows.push(self.borrows[i as usize]);
             } else {
                 self.bc_flow_limit("live borrows", BC_TABLE_CAP);
             }
@@ -839,17 +831,16 @@ extend tc::TypeChecker {
         if expr0 == NODE_NONE {
             return;
         }
-        let a = self.cur_ast();
-        let expr = unsafe (*a).peel(expr0, false);
-        let xk = unsafe (*a).at_const(expr).kind;
+        let expr = self.ast_ref().peel(expr0, false);
+        let xk = self.ast_ref().at_const(expr).kind;
         // A constant is named bare (`V`) or qualified (`data::V`); both must reach the const rule below.
-        let path_const = xk == NodeKind::NODE_MEMBER && unsafe (*a).at_const(expr).as_data.member.path;
+        let path_const = xk == NodeKind::NODE_MEMBER && self.ast_ref().at_const(expr).as_member().path;
         if xk != NodeKind::NODE_IDENTIFIER && !path_const {
             return;
         }
-        let mut d = unsafe (*a).resolution_def(expr);
+        let mut d = self.ast_ref().resolution_def(expr);
         if d.node == NODE_NONE && path_const {
-            d = unsafe (*a).resolution_def(unsafe (*a).at_const(expr).as_data.member.member);
+            d = self.ast_ref().resolution_def(self.ast_ref().at_const(expr).as_data.member.member);
         }
         if d.node == NODE_NONE {
             return;
@@ -859,18 +850,18 @@ extend tc::TypeChecker {
         if d.module != self.cur_module() && d.module as usize >= self.pkg_count() {
             return;
         }
-        if unsafe (*self.mod_ast(d.module)).at_const(d.node).kind != NodeKind::NODE_CONST {
+        if self.mod_ast_ref(d.module).at_const(d.node).kind != NodeKind::NODE_CONST {
             return;
         }
         // An owning `const` stays put: read it or borrow it, never move it. A local one is a runtime
         // value freed at scope exit, so a copy would double-free; a top-level one lives in the binary,
         // so a copy would free storage the allocator never handed out.
-        let cd = unsafe (*self.mod_ast(d.module)).at_const(d.node).as_data.const_def;
+        let cd = self.mod_ast_ref(d.module).at_const(d.node).as_const_def();
         // A `.free()` receiver reaches the IR as a `&mut` temp, never a marked move: its const check
         // stays here even when the IR rules are authoritative. So does a call FOLDED to its value:
         // the fold erased the move from the IR.
-        if !cd.is_static_mut && !cd.is_extern && self.tc_type_is_free(unsafe (*a).type_of(expr)) {
-            let sp = unsafe (*a).at_const(expr).span;
+        if !cd.is_static_mut && !cd.is_extern && self.tc_type_is_free(self.ast_ref().type_of(expr)) {
+            let sp = self.ast_ref().at_const(expr).span;
             self.errors.emit_span(
                 dc::CANNOT_MOVE_VALUE_OUT_CONST_BINDING,
                 sp,
@@ -888,9 +879,9 @@ extend tc::TypeChecker {
     pub(package) fn tc_unmark_move(self: &mut Self, decl: NodeId) {
         let mut i: u32 = 0;
         while i < self.nmoved {
-            if unsafe self.moved[i as usize] == decl {
+            if self.moved[i as usize] == decl {
                 self.nmoved = self.nmoved - 1;
-                unsafe self.moved[i as usize] = unsafe self.moved[self.nmoved as usize];
+                self.moved[i as usize] = self.moved[self.nmoved as usize];
                 break;
             }
             i = i + 1;
@@ -900,7 +891,7 @@ extend tc::TypeChecker {
         let mut still = false;
         i = 0;
         while i < self.nmoved {
-            if unsafe self.moved[i as usize] == decl {
+            if self.moved[i as usize] == decl {
                 still = true;
                 break;
             }
@@ -913,7 +904,7 @@ extend tc::TypeChecker {
 
     /// O(1) membership: moved_bits is a bitset over the dense node index mirroring moved[] (duplicates share one bit).
     pub(package) const fn is_moved(self: &Self, decl: NodeId) bool {
-        let dk = unsafe (*self.cur_ast()).dense(decl);
+        let dk = self.ast_ref().dense(decl);
         let idx = dk >> 6;
         if idx >= self.moved_bits.len() {
             return false;
@@ -923,7 +914,7 @@ extend tc::TypeChecker {
 
     /// Set `d`'s moved bit, growing the bitset on demand.
     pub(package) fn ms_bit_set(self: &mut Self, d: NodeId) {
-        let dk = unsafe (*self.cur_ast()).dense(d);
+        let dk = self.ast_ref().dense(d);
         let idx = dk >> 6;
         while self.moved_bits.len() <= idx {
             self.moved_bits.push(0u64);
@@ -933,7 +924,7 @@ extend tc::TypeChecker {
 
     /// Clear `d`'s moved bit; a no-op when the bitset is shorter.
     pub(package) const fn ms_bit_clear(self: &mut Self, d: NodeId) {
-        let dk = unsafe (*self.cur_ast()).dense(d);
+        let dk = self.ast_ref().dense(d);
         let idx = dk >> 6;
         if idx < self.moved_bits.len() {
             self.moved_bits.set(idx, self.moved_bits[idx] & ~(1u64 << (dk & 63) as u64));
@@ -946,7 +937,7 @@ extend tc::TypeChecker {
         let d = self.scope_depth;
         let mut w: u32 = 0;
         for i in 0..self.nborrows {
-            let b = unsafe self.borrows[i as usize];
+            let b = self.borrows[i as usize];
             if b.region as u32 >= d {
                 continue;
             }
@@ -956,7 +947,7 @@ extend tc::TypeChecker {
             // Whenever such a reference does borrow a local, that local is the root of its OWN borrow
             // and is still reported here, so this is not a hole.
             if b.root != NODE_NONE && self.tc_root_is_reference(b.root) {
-                unsafe self.borrows[w as usize] = unsafe self.borrows[i as usize];
+                self.borrows[w as usize] = self.borrows[i as usize];
                 w = w + 1;
                 continue;
             }
@@ -964,7 +955,7 @@ extend tc::TypeChecker {
                 // The loan solver owns the block-scope dangle wording.
                 continue;
             }
-            unsafe self.borrows[w as usize] = unsafe self.borrows[i as usize];
+            self.borrows[w as usize] = self.borrows[i as usize];
             w = w + 1;
         }
         self.nborrows = w;
@@ -982,7 +973,7 @@ extend tc::TypeChecker {
 
     /// The scope depth `decl` was bound at; 0 for parameters and unknown bindings.
     pub(package) fn tc_binding_depth(self: &Self, decl: NodeId) u32 {
-        if decl == NODE_NONE || unsafe (*self.cur_ast()).at_const(decl).kind == NodeKind::NODE_PARAMETER {
+        if decl == NODE_NONE || self.ast_ref().at_const(decl).kind == NodeKind::NODE_PARAMETER {
             return 0;
         }
         switch self.binding_depth.get(&decl) {
@@ -999,23 +990,22 @@ extend tc::TypeChecker {
         if self.nloops == 0 {
             return false;
         }
-        return self.tc_binding_depth(binding) > unsafe self.loop_stack[(self.nloops - 1) as usize].depth;
+        return self.tc_binding_depth(binding) > self.loop_stack[(self.nloops - 1) as usize].depth;
     }
 
     /// Escape class of `e0` used as an address/reference source: 0 = none, 1 = borrows a local,
     /// 2 = borrows a by-value parameter.
     pub(package) fn addr_escape_at(self: &mut Self, e0: NodeId, depth: u32) i32 {
-        let a = self.cur_ast();
-        let e = unsafe (*a).peel(e0, true);
-        let n = unsafe (*a).at_const(e);
-        if n.kind == NodeKind::NODE_UNARY && unsafe n.as_data.unary.op == TokenType::Ampersand {
+        let e = self.ast_ref().peel(e0, true);
+        let n = self.ast_ref().at_const(e);
+        if n.kind == NodeKind::NODE_UNARY && n.as_unary().op == TokenType::Ampersand {
             return self.place_escape(n.as_data.unary.operand, depth);
         }
         if n.kind == NodeKind::NODE_IDENTIFIER && depth < BORROW_ESCAPE_MAX_DEPTH {
-            let d = unsafe (*a).resolution_def(e);
+            let d = self.ast_ref().resolution_def(e);
             if d.module == self.cur_module() && d.node != NODE_NONE {
-                let dn = unsafe (*a).at_const(d.node);
-                let dt = unsafe (*a).type_of(d.node);
+                let dn = self.ast_ref().at_const(d.node);
+                let dt = self.ast_ref().type_of(d.node);
                 if dt != TYPE_NONE && self.type_at(dt).kind == TypeKind::TYPE_REFERENCE {
                     return self.borrow_escape_of_binding(d.node, depth);
                 }
@@ -1043,12 +1033,12 @@ extend tc::TypeChecker {
             }
         }
         if thru {
-            if unsafe (*self.cur_ast()).at_const(root).kind == NodeKind::NODE_PARAMETER {
+            if self.ast_ref().at_const(root).kind == NodeKind::NODE_PARAMETER {
                 return 0;
             }
             return self.borrow_escape_of_binding(root, depth + 1);
         }
-        if unsafe (*self.cur_ast()).at_const(root).kind == NodeKind::NODE_PARAMETER {
+        if self.ast_ref().at_const(root).kind == NodeKind::NODE_PARAMETER {
             return 2;
         }
         return 1;
@@ -1062,9 +1052,9 @@ extend tc::TypeChecker {
         if tyn == NODE_NONE {
             return 0;
         }
-        let k = unsafe (*self.mod_ast(m)).at_const(tyn).kind;
-        if unsafe (*self.mod_ast(m)).at_const(tyn).has_lt_slot() {
-            out[0] = self.tc_lt_name_in(m, unsafe (*self.mod_ast(m)).at_const(tyn).as_data.indirect_type.lifetime);
+        let k = self.mod_ast_ref(m).at_const(tyn).kind;
+        if self.mod_ast_ref(m).at_const(tyn).has_lt_slot() {
+            out[0] = self.tc_lt_name_in(m, self.mod_ast_ref(m).at_const(tyn).as_data.indirect_type.lifetime);
             return 1;
         }
         let mut n = self.tc_collect_lt_args(m, tyn, out);
@@ -1072,11 +1062,11 @@ extend tc::TypeChecker {
             return n;
         }
         // Lifetime params the path leaves unwritten are elided slots.
-        let dd = unsafe (*self.mod_ast(m)).resolution_def(tyn);
+        let dd = self.mod_ast_ref(m).resolution_def(tyn);
         if dd.node == NODE_NONE {
             return n;
         }
-        let nlt = (unsafe (*self.mod_ast(dd.module)).lifetimes_of(dd.node).len) as i32;
+        let nlt = self.mod_ast_ref(dd.module).lifetimes_of(dd.node).len as i32;
         while n < nlt && n as usize < out.len() {
             out[n as usize] = tok::Span { start: 0, end: 0 };
             n = n + 1;
@@ -1120,7 +1110,6 @@ extend tc::TypeChecker {
         if ns < n {
             n = ns;
         }
-        let a = self.cur_ast();
         for i in 0..n {
             let mut d = dest[i as usize];
             if self.tc_span_empty(d) {
@@ -1130,8 +1119,8 @@ extend tc::TypeChecker {
                 if es < 0 {
                     continue;
                 }
-                let params = unsafe (*a).ext(self.icx.current_fn).function.params;
-                let etyn = unsafe (*a).at_const(unsafe (*a).list(params)[es as usize]).as_data.parameter.ty;
+                let params = self.ast_ref().ext(self.icx.current_fn).function.params;
+                let etyn = self.ast_ref().at_const(self.ast_ref().list(params)[es as usize]).as_data.parameter.ty;
                 let mut es_lts = Spans8 {};
                 if etyn == ptyn || self.tc_collect_slot_lts(self.cur_module(), etyn, &mut es_lts) == 0 {
                     continue;
@@ -1147,7 +1136,7 @@ extend tc::TypeChecker {
 
     /// Report returned value `vid` whose lifetime is not declared to outlive the return type's.
     fn tc_return_lifetime_diag(self: &mut Self, vid: NodeId) {
-        let sp = unsafe (*self.cur_ast()).at_const(vid).span;
+        let sp = self.ast_ref().at_const(vid).span;
         let di = self.tc_region_diag(
             dc::RETURN_OUTLIVES,
             sp.start,
@@ -1182,7 +1171,7 @@ extend tc::TypeChecker {
         for which in 0..2u32 {
             let lts = self.tc_scope_lts(fnid, which);
             for i in 0..lts.len {
-                let lp = unsafe (*self.cur_ast()).list(lts)[i as usize];
+                let lp = self.ast_ref().list(lts)[i as usize];
                 let r = self.region_new();
                 self.lt_region.insert(lp, r);
             }
@@ -1192,36 +1181,36 @@ extend tc::TypeChecker {
         for which in 0..2u32 {
             let lts = self.tc_scope_lts(fnid, which);
             for i in 0..lts.len {
-                let lp = unsafe (*self.cur_ast()).list(lts)[i as usize];
+                let lp = self.ast_ref().list(lts)[i as usize];
                 let sup = self.tc_lt_region_of_name(self.tc_lt_name(lp));
-                let bnds = unsafe (*self.cur_ast()).ext(lp).generic_param.bounds;
+                let bnds = self.ast_ref().ext(lp).generic_param.bounds;
                 for b in 0..bnds.len {
-                    let bid = unsafe (*self.cur_ast()).list(bnds)[b as usize];
+                    let bid = self.ast_ref().list(bnds)[b as usize];
                     self.region_add_outlives(sup, self.tc_lt_region_of_name(self.tc_lt_name(bid)));
                 }
             }
         }
         // The bounds the parameter types and the extend's target imply (`s: &S<'x>` of `struct S<'a:
         // 'static>` gives `'x: 'static`): a caller proves them for its arguments.
-        let ps = unsafe (*self.cur_ast()).ext(fnid).function.params;
+        let ps = self.ast_ref().ext(fnid).function.params;
         for i in 0..ps.len {
-            let ptn = unsafe (*self.cur_ast()).at_const(unsafe (*self.cur_ast()).list(ps)[i as usize]).as_data.parameter.ty;
+            let ptn = self.ast_ref().at_const(self.ast_ref().list(ps)[i as usize]).as_data.parameter.ty;
             self.region_implied(ptn, 0);
         }
         let ext = self.enclosing(self.cur_module(), fnid, NodeKind::NODE_EXTEND);
         if ext != NODE_NONE {
-            self.region_implied(unsafe (*self.cur_ast()).ext(ext).extend_def.target_type, 0);
+            self.region_implied(self.ast_ref().ext(ext).extend_def.target_type, 0);
         }
-        let wc = unsafe (*self.cur_ast()).ext(fnid).function.where_clause;
+        let wc = self.ast_ref().ext(fnid).function.where_clause;
         for w in 0..wc.len {
-            let wp = unsafe (*self.cur_ast()).at_const(unsafe (*self.cur_ast()).list(wc)[w as usize]).as_data.where_predicate;
-            if unsafe (*self.cur_ast()).at_const(wp.ty).kind != NodeKind::NODE_LIFETIME {
+            let wp = self.ast_ref().at_const(self.ast_ref().list(wc)[w as usize]).as_data.where_predicate;
+            if self.ast_ref().at_const(wp.ty).kind != NodeKind::NODE_LIFETIME {
                 continue;
             }
             let sup = self.tc_lt_region_of_name(self.tc_lt_name(wp.ty));
             for b in 0..wp.bounds.len {
-                let bid = unsafe (*self.cur_ast()).list(wp.bounds)[b as usize];
-                if unsafe (*self.cur_ast()).at_const(bid).kind == NodeKind::NODE_LIFETIME {
+                let bid = self.ast_ref().list(wp.bounds)[b as usize];
+                if self.ast_ref().at_const(bid).kind == NodeKind::NODE_LIFETIME {
                     self.region_add_outlives(sup, self.tc_lt_region_of_name(self.tc_lt_name(bid)));
                 }
             }
@@ -1242,11 +1231,11 @@ extend tc::TypeChecker {
         if self.icx.current_fn == NODE_NONE {
             return REGION_NONE;
         }
-        let a = self.cur_ast();
+        let a = self.ast_ref();
         for which in 0..2u32 {
             let lts = self.tc_scope_lts(self.icx.current_fn, which);
             for i in 0..lts.len {
-                let lp = unsafe (*a).list(lts)[i as usize];
+                let lp = a.list(lts)[i as usize];
                 if spans_eq2(self.source, self.tc_lt_name(lp), self.source, name) {
                     switch self.lt_region.get(&lp) {
                         Some(v) => {
@@ -1263,13 +1252,13 @@ extend tc::TypeChecker {
     /// The lifetime parameters in scope in function `fnid`: its own (`which` 0), its extend's (1).
     pub(package) fn tc_scope_lts(self: &Self, fnid: NodeId, which: u32) NodeList {
         if which == 0 {
-            return unsafe (*self.cur_ast()).lifetimes_of(fnid);
+            return self.ast_ref().lifetimes_of(fnid);
         }
         let ext = self.enclosing(self.cur_module(), fnid, NodeKind::NODE_EXTEND);
         if ext == NODE_NONE {
             return NodeList { start: 0, len: 0 };
         }
-        return unsafe (*self.cur_ast()).lifetimes_of(ext);
+        return self.ast_ref().lifetimes_of(ext);
     }
 
     // Record the outlives edges type node `tyn` (current module) implies: a path to a struct or enum
@@ -1278,8 +1267,7 @@ extend tc::TypeChecker {
         if tyn == NODE_NONE || depth > 6 {
             return;
         }
-        let a = self.cur_ast();
-        let n = *unsafe (*a).at_const(tyn);
+        let n = *self.ast_ref().at_const(tyn);
         if n.has_lt_slot() {
             self.region_implied(n.as_data.indirect_type.ty, depth + 1);
             return;
@@ -1292,31 +1280,30 @@ extend tc::TypeChecker {
         if n.kind == NodeKind::NODE_TUPLE_TYPE {
             es = n.as_data.array_literal.elements;
         } else if n.kind == NodeKind::NODE_TYPE_PATH {
-            es = unsafe (*a).at_const(tyn).as_data.type_path.args;
+            es = self.ast_ref().at_const(tyn).as_data.type_path.args;
         }
         for i in 0..es.len {
-            let e = unsafe (*a).list(es)[i as usize];
-            if unsafe (*a).at_const(e).kind != NodeKind::NODE_LIFETIME {
+            let e = self.ast_ref().list(es)[i as usize];
+            if self.ast_ref().at_const(e).kind != NodeKind::NODE_LIFETIME {
                 self.region_implied(e, depth + 1);
             }
         }
         if n.kind != NodeKind::NODE_TYPE_PATH {
             return;
         }
-        let d = unsafe (*a).path_def(tyn);
+        let d = self.ast_ref().path_def(tyn);
         if d.node == NODE_NONE {
             return;
         }
-        let da = self.mod_ast(d.module);
-        let dk = unsafe (*da).at_const(d.node).kind;
-        let lts = unsafe (*da).lifetimes_of(d.node);
+        let dk = self.mod_ast_ref(d.module).at_const(d.node).kind;
+        let lts = self.mod_ast_ref(d.module).lifetimes_of(d.node);
         if dk != NodeKind::NODE_STRUCT && dk != NodeKind::NODE_ENUM || lts.len == 0 {
             return;
         }
         for i in 0..lts.len {
-            let bs = unsafe (*da).ext(unsafe (*da).list(lts)[i as usize]).generic_param.bounds;
+            let bs = self.mod_ast_ref(d.module).ext(self.mod_ast_ref(d.module).list(lts)[i as usize]).generic_param.bounds;
             for b in 0..bs.len {
-                let bn = self.tc_lt_name_in(d.module, unsafe (*da).list(bs)[b as usize]);
+                let bn = self.tc_lt_name_in(d.module, self.mod_ast_ref(d.module).list(bs)[b as usize]);
                 if span_is(self.mod_src(d.module), bn, "'static") {
                     self.region_add_outlives(self.region_of_lt_arg(es, i), REGION_STATIC);
                     continue;
@@ -1324,7 +1311,7 @@ extend tc::TypeChecker {
                 for j in 0..lts.len {
                     if spans_eq2(
                         self.mod_src(d.module),
-                        self.tc_lt_name_in(d.module, unsafe (*da).list(lts)[j as usize]),
+                        self.tc_lt_name_in(d.module, self.mod_ast_ref(d.module).list(lts)[j as usize]),
                         self.mod_src(d.module),
                         bn,
                     ) {
@@ -1338,11 +1325,11 @@ extend tc::TypeChecker {
     // The region of lifetime argument `i` (by parameter position) among path arguments `es`
     // (current module); REGION_NONE when elided.
     fn region_of_lt_arg(self: &Self, es: NodeList, i: u32) u32 {
-        let a = self.cur_ast();
+        let a = self.ast_ref();
         let mut k: u32 = 0;
         for x in 0..es.len {
-            let e = unsafe (*a).list(es)[x as usize];
-            if unsafe (*a).at_const(e).kind == NodeKind::NODE_LIFETIME {
+            let e = a.list(es)[x as usize];
+            if a.at_const(e).kind == NodeKind::NODE_LIFETIME {
                 if k == i {
                     return self.tc_lt_region_of_name(self.tc_lt_name(e));
                 }
@@ -1433,20 +1420,20 @@ extend tc::TypeChecker {
         if p == NODE_NONE {
             return tok::Span { start: 0, end: 0 };
         }
-        return self.tc_ref_typenode_lt(unsafe (*self.cur_ast()).at_const(p).as_data.parameter.ty);
+        return self.tc_ref_typenode_lt(self.ast_ref().at_const(p).as_data.parameter.ty);
     }
 
     /// The lifetime arguments written on type path `tyn` of module `m` into `out` (at most 8); returns
     /// the count.
     pub(package) fn tc_collect_lt_args(self: &Self, m: ModuleId, tyn: NodeId, out: &mut Spans8) i32 {
-        if tyn == NODE_NONE || unsafe (*self.mod_ast(m)).at_const(tyn).kind != NodeKind::NODE_TYPE_PATH {
+        if tyn == NODE_NONE || self.mod_ast_ref(m).at_const(tyn).kind != NodeKind::NODE_TYPE_PATH {
             return 0;
         }
-        let args = unsafe (*self.mod_ast(m)).at_const(tyn).as_data.type_path.args;
+        let args = self.mod_ast_ref(m).at_const(tyn).as_data.type_path.args;
         let mut n: i32 = 0;
         for i in 0..args.len {
-            let aid = unsafe (*self.mod_ast(m)).list(args)[i as usize];
-            if unsafe (*self.mod_ast(m)).at_const(aid).kind == NodeKind::NODE_LIFETIME && n as usize < out.len() {
+            let aid = self.mod_ast_ref(m).list(args)[i as usize];
+            if self.mod_ast_ref(m).at_const(aid).kind == NodeKind::NODE_LIFETIME && n as usize < out.len() {
                 out[n as usize] = self.tc_lt_name_in(m, aid);
                 n = n + 1;
             }
@@ -1460,16 +1447,16 @@ extend tc::TypeChecker {
         if ptyn == NODE_NONE {
             return tok::Span { start: 0, end: 0 };
         }
-        let n = unsafe (*self.mod_ast(m)).at_const(ptyn);
+        let n = self.mod_ast_ref(m).at_const(ptyn);
         if n.kind == NodeKind::NODE_REFERENCE_TYPE {
             return self.tc_container_elem_lt(m, n.as_data.indirect_type.ty);
         }
         if n.kind == NodeKind::NODE_TYPE_PATH {
-            let args = unsafe (*self.mod_ast(m)).at_const(ptyn).as_data.type_path.args;
+            let args = self.mod_ast_ref(m).at_const(ptyn).as_data.type_path.args;
             for i in 0..args.len {
-                let aid = unsafe (*self.mod_ast(m)).list(args)[i as usize];
-                if unsafe (*self.mod_ast(m)).at_const(aid).is_ref_type() {
-                    return self.tc_lt_name_in(m, unsafe (*self.mod_ast(m)).at_const(aid).as_data.indirect_type.lifetime);
+                let aid = self.mod_ast_ref(m).list(args)[i as usize];
+                if self.mod_ast_ref(m).at_const(aid).is_ref_type() {
+                    return self.tc_lt_name_in(m, self.mod_ast_ref(m).at_const(aid).as_data.indirect_type.lifetime);
                 }
             }
         }
@@ -1479,12 +1466,11 @@ extend tc::TypeChecker {
     /// The reference-typed parameter that argument expression `arg0` names directly (through casts,
     /// `move`, `unsafe`), or NODE_NONE.
     pub(package) fn tc_ident_ref_param(self: &mut Self, arg0: NodeId) NodeId {
-        let a = self.cur_ast();
-        let e = unsafe (*a).peel(arg0, true);
-        if unsafe (*a).at_const(e).kind != NodeKind::NODE_IDENTIFIER {
+        let e = self.ast_ref().peel(arg0, true);
+        if self.ast_ref().at_const(e).kind != NodeKind::NODE_IDENTIFIER {
             return NODE_NONE;
         }
-        let d = unsafe (*a).resolution_def(e);
+        let d = self.ast_ref().resolution_def(e);
         if d.module != self.cur_module() || d.node == NODE_NONE || !self.tc_is_ref_param(d.node) {
             return NODE_NONE;
         }
@@ -1496,11 +1482,10 @@ extend tc::TypeChecker {
         if node == NODE_NONE {
             return false;
         }
-        let a = self.cur_ast();
-        if unsafe (*a).at_const(node).kind != NodeKind::NODE_PARAMETER {
+        if self.ast_ref().at_const(node).kind != NodeKind::NODE_PARAMETER {
             return false;
         }
-        let tyn = unsafe (*a).at_const(node).as_data.parameter.ty;
+        let tyn = self.ast_ref().at_const(node).as_data.parameter.ty;
         if tyn == NODE_NONE {
             return false;
         }
@@ -1511,10 +1496,10 @@ extend tc::TypeChecker {
     /// The binding a `&place` / `&mut place` argument borrows, or the argument's own base binding;
     /// NODE_NONE when neither.
     pub(package) fn tc_ref_arg_referent(self: &Self, arg0: NodeId) NodeId {
-        let a = self.cur_ast();
-        let e = unsafe (*a).peel(arg0, true);
-        let n = unsafe (*a).at_const(e);
-        if n.kind == NodeKind::NODE_UNARY && unsafe n.as_data.unary.op == TokenType::Ampersand {
+        let a = self.ast_ref();
+        let e = a.peel(arg0, true);
+        let n = a.at_const(e);
+        if n.kind == NodeKind::NODE_UNARY && n.as_unary().op == TokenType::Ampersand {
             return self.tc_place_base_binding(n.as_data.unary.operand);
         }
         return self.tc_place_base_binding(e);
@@ -1553,7 +1538,7 @@ extend tc::TypeChecker {
         if node == NODE_NONE || self.tc_span_empty(lt) {
             return false;
         }
-        let n = unsafe (*self.mod_ast(m)).at_const(node);
+        let n = self.mod_ast_ref(m).at_const(node);
         if n.has_lt_slot() {
             let rl = self.tc_lt_name_in(m, n.as_data.indirect_type.lifetime);
             if !self.tc_span_empty(rl) && spans_eq2(self.mod_src(m), rl, self.mod_src(m), lt) {
@@ -1568,11 +1553,11 @@ extend tc::TypeChecker {
         if n.kind == NodeKind::NODE_TUPLE_TYPE {
             subs = n.as_data.array_literal.elements;
         } else if n.kind == NodeKind::NODE_TYPE_PATH {
-            subs = unsafe (*self.mod_ast(m)).at_const(node).as_data.type_path.args;
+            subs = self.mod_ast_ref(m).at_const(node).as_data.type_path.args;
         }
         for i in 0..subs.len {
-            let aid = unsafe (*self.mod_ast(m)).list(subs)[i as usize];
-            if unsafe (*self.mod_ast(m)).at_const(aid).kind == NodeKind::NODE_LIFETIME {
+            let aid = self.mod_ast_ref(m).list(subs)[i as usize];
+            if self.mod_ast_ref(m).at_const(aid).kind == NodeKind::NODE_LIFETIME {
                 if spans_eq2(self.mod_src(m), self.tc_lt_name_in(m, aid), self.mod_src(m), lt) {
                     return true;
                 }
@@ -1663,7 +1648,7 @@ extend tc::TypeChecker {
         let region = self.tc_binding_depth(to_ref) as u16;
         let n = self.nborrows;
         for b in 0..n {
-            let bb = unsafe self.borrows[b as usize];
+            let bb = self.borrows[b as usize];
             if bb.binding == from_ref && bb.root != NODE_NONE && bb.root != to_ref {
                 self.borrow_push_bound(bb, to_ref, region);
             }
@@ -1681,26 +1666,25 @@ extend tc::TypeChecker {
         args: NodeList,
         skip: u32,
     ) {
-        let fa = self.mod_ast(fmod);
-        if unsafe (*fa).at_const(fdecl).kind != NodeKind::NODE_FUNCTION {
+        if self.mod_ast_ref(fmod).at_const(fdecl).kind != NodeKind::NODE_FUNCTION {
             return;
         }
         // Parameters `skip..end` take arguments `0..end - skip`.
         let end = params.len.min(args.len + skip);
         for i in skip..end {
             let ai = i - skip;
-            let ei = self.tc_mut_ref_invariant_elem(fmod, unsafe (*fa).list(params)[i as usize]);
+            let ei = self.tc_mut_ref_invariant_elem(fmod, self.mod_ast_ref(fmod).list(params)[i as usize]);
             if ei == TYPE_NONE {
                 continue;
             }
             for j in i + 1..end {
                 let aj = j - skip;
-                let ej = self.tc_mut_ref_invariant_elem(fmod, unsafe (*fa).list(params)[j as usize]);
+                let ej = self.tc_mut_ref_invariant_elem(fmod, self.mod_ast_ref(fmod).list(params)[j as usize]);
                 if ej != ei {
                     continue;
                 }
-                let ri = self.tc_ref_arg_referent(unsafe (*self.cur_ast()).list(args)[ai as usize]);
-                let rj = self.tc_ref_arg_referent(unsafe (*self.cur_ast()).list(args)[aj as usize]);
+                let ri = self.tc_ref_arg_referent(self.ast_ref().list(args)[ai as usize]);
+                let rj = self.tc_ref_arg_referent(self.ast_ref().list(args)[aj as usize]);
                 if ri == NODE_NONE || rj == NODE_NONE || ri == rj {
                     continue;
                 }
@@ -1720,32 +1704,31 @@ extend tc::TypeChecker {
         args: NodeList,
         skip: u32,
     ) {
-        let fa = self.mod_ast(fmod);
-        if unsafe (*fa).at_const(fdecl).kind != NodeKind::NODE_FUNCTION {
+        if self.mod_ast_ref(fmod).at_const(fdecl).kind != NodeKind::NODE_FUNCTION {
             return;
         }
-        let gens = unsafe (*fa).ext(fdecl).function.generics;
+        let gens = self.mod_ast_ref(fmod).ext(fdecl).function.generics;
         if gens.len == 0 {
             return;
         }
         for gi in 0..gens.len {
-            let g = unsafe (*fa).list(gens)[gi as usize];
+            let g = self.mod_ast_ref(fmod).list(gens)[gi as usize];
             if !self.tc_generic_has_static_bound(fmod, fdecl, g) {
                 continue;
             }
             // Every parameter declared as exactly this type variable must receive a borrow-free type.
             for pi in skip..params.len.min(args.len + skip) {
                 let ai = pi - skip;
-                let pt = self.decl_type_in(fmod, unsafe (*fa).list(params)[pi as usize]);
+                let pt = self.decl_type_in(fmod, self.mod_ast_ref(fmod).list(params)[pi as usize]);
                 if pt == TYPE_NONE || self.type_at(pt).kind != TypeKind::TYPE_GENERIC || self.type_at(pt).as_data.decl != g {
                     continue;
                 }
-                let aid = unsafe (*self.cur_ast()).list(args)[ai as usize];
-                let at = unsafe (*self.cur_ast()).type_of(aid);
+                let aid = self.ast_ref().list(args)[ai as usize];
+                let at = self.ast_ref().type_of(aid);
                 if at == TYPE_NONE || !self.tc_may_borrow(at, 0) {
                     continue;
                 }
-                let asp = unsafe (*self.cur_ast()).at_const(aid).span;
+                let asp = self.ast_ref().at_const(aid).span;
                 let di = self.tc_region_diag(
                     dc::REGION_ERROR,
                     asp.start,
@@ -1778,14 +1761,13 @@ extend tc::TypeChecker {
 
     /// True when generic param `g` of function `(fmod, fdecl)` carries a `'static` bound.
     pub(package) fn tc_generic_has_static_bound(self: &mut Self, fmod: ModuleId, fdecl: NodeId, g: NodeId) bool {
-        let fa = self.mod_ast(fmod);
-        if self.tc_bounds_have_static(fmod, unsafe (*fa).ext(g).generic_param.bounds) {
+        if self.tc_bounds_have_static(fmod, self.mod_ast_ref(fmod).ext(g).generic_param.bounds) {
             return true;
         }
-        let wc = unsafe (*fa).ext(fdecl).function.where_clause;
+        let wc = self.mod_ast_ref(fmod).ext(fdecl).function.where_clause;
         for w in 0..wc.len {
-            let wp = unsafe (*fa).at_const(unsafe (*fa).list(wc)[w as usize]).as_data.where_predicate;
-            if unsafe (*fa).resolution(wp.ty) == g && self.tc_bounds_have_static(fmod, wp.bounds) {
+            let wp = self.mod_ast_ref(fmod).at_const(self.mod_ast_ref(fmod).list(wc)[w as usize]).as_data.where_predicate;
+            if self.mod_ast_ref(fmod).resolution(wp.ty) == g && self.tc_bounds_have_static(fmod, wp.bounds) {
                 return true;
             }
         }
@@ -1795,13 +1777,12 @@ extend tc::TypeChecker {
     /// True when method `md`'s parameter `idx` is a bare type variable the receiver instantiates with a
     /// borrow-carrying type, so the argument must outlive the receiver.
     pub(package) fn tc_param_shares_recv_region(self: &mut Self, md: DefId, recv_ty: TypeId, idx: i32, arg: NodeId) bool {
-        let fa = self.mod_ast(md.module);
-        let fnn = unsafe (*fa).at_const(md.node);
-        if fnn.kind != NodeKind::NODE_FUNCTION || (unsafe (*fa).ext(md.node).function.params.len) as i32 <= idx {
+        let fnn = self.mod_ast_ref(md.module).at_const(md.node);
+        if fnn.kind != NodeKind::NODE_FUNCTION || self.mod_ast_ref(md.module).ext(md.node).function.params.len as i32 <= idx {
             return false;
         }
-        let pdecl = unsafe (*fa).list(unsafe (*fa).ext(md.node).function.params)[idx as usize];
-        let ptyn = unsafe (*fa).at_const(pdecl).as_data.parameter.ty;
+        let pdecl = self.mod_ast_ref(md.module).list(self.mod_ast_ref(md.module).ext(md.node).function.params)[idx as usize];
+        let ptyn = self.mod_ast_ref(md.module).at_const(pdecl).as_data.parameter.ty;
         if ptyn == NODE_NONE {
             return false;
         }
@@ -1817,9 +1798,9 @@ extend tc::TypeChecker {
         // (`extend<T, A> Vector<T, A> { fn push(value: T) }`) shares the receiver's region.
         let gdecl = self.type_at(pt).as_data.decl;
         let gmod = self.type_at(pt).module;
-        let own = unsafe (*fa).ext(md.node).function.generics;
+        let own = self.mod_ast_ref(md.module).ext(md.node).function.generics;
         for k in 0..own.len {
-            if unsafe (*fa).list(own)[k as usize] == gdecl && gmod == md.module {
+            if self.mod_ast_ref(md.module).list(own)[k as usize] == gdecl && gmod == md.module {
                 return false;
             }
         }
@@ -1841,11 +1822,11 @@ extend tc::TypeChecker {
     /// whether the RHS may have re-exposed captured borrows (bc_closure) that must be tied to the
     /// destination's region: the closure's own stored type is `dyn fn` and cannot carry that borrow.
     pub(package) fn tc_expr_is_closure(self: &Self, e0: NodeId) bool {
-        let a = self.cur_ast();
+        let a = self.ast_ref();
         let mut e = e0;
         loop {
-            let n = unsafe (*a).at_const(e);
-            if n.kind == NodeKind::NODE_UNARY && (unsafe n.as_data.unary.op == TokenType::Move || unsafe n.as_data.unary.op == TokenType::Unsafe) {
+            let n = a.at_const(e);
+            if n.kind == NodeKind::NODE_UNARY && (n.as_unary().op == TokenType::Move || n.as_unary().op == TokenType::Unsafe) {
                 e = n.as_data.unary.operand;
             } else {
                 return n.kind == NodeKind::NODE_CLOSURE;
@@ -1858,7 +1839,7 @@ extend tc::TypeChecker {
         if root == NODE_NONE {
             return false;
         }
-        let t = unsafe (*self.cur_ast()).type_of(root);
+        let t = self.ast_ref().type_of(root);
         return t != TYPE_NONE && self.type_at(t).kind == TypeKind::TYPE_REFERENCE;
     }
 
@@ -1871,7 +1852,7 @@ extend tc::TypeChecker {
         }
         let n = self.nborrows;
         for i in 0..n {
-            let b = unsafe self.borrows[i as usize];
+            let b = self.borrows[i as usize];
             if b.binding == root && b.root != NODE_NONE {
                 self.borrow_push(b.root, b.kind, b.place, origin);
             }
@@ -1884,7 +1865,7 @@ extend tc::TypeChecker {
         if result == TYPE_NONE || !self.tc_carries_borrow(result) {
             return;
         }
-        let rty = self.strip(unsafe (*self.cur_ast()).type_of(obj_n));
+        let rty = self.strip(self.ast_ref().type_of(obj_n));
         if !self.tc_carries_borrow(rty) {
             self.borrow_create(obj_n, BORROW_SHARED, obj_n);
         } else {
@@ -1901,18 +1882,17 @@ extend tc::TypeChecker {
         if to_binding == NODE_NONE {
             return;
         }
-        let a = self.cur_ast();
-        let e = unsafe (*a).peel(from_expr, false);
-        if unsafe (*a).at_const(e).kind != NodeKind::NODE_IDENTIFIER {
+        let e = self.ast_ref().peel(from_expr, false);
+        if self.ast_ref().at_const(e).kind != NodeKind::NODE_IDENTIFIER {
             return;
         }
-        let d = unsafe (*a).resolution_def(e);
+        let d = self.ast_ref().resolution_def(e);
         if d.module != self.cur_module() || d.node == NODE_NONE || d.node == to_binding {
             return;
         }
         let cnt = self.nborrows;
         for i in 0..cnt {
-            let b = unsafe self.borrows[i as usize];
+            let b = self.borrows[i as usize];
             if b.binding == d.node && b.root != NODE_NONE {
                 self.borrow_push_bound(b, to_binding, to_region);
             }
@@ -1921,15 +1901,15 @@ extend tc::TypeChecker {
 
     /// The local binding a place expression is rooted in, or NODE_NONE (foreign items, paths, rvalues).
     pub(package) fn tc_place_base_binding(self: &Self, place: NodeId) NodeId {
-        let a = self.cur_ast();
-        let pn = unsafe (*a).at_const(place);
+        let a = self.ast_ref();
+        let pn = a.at_const(place);
         switch pn.kind {
             NODE_IDENTIFIER => {
-                let d = unsafe (*a).resolution_def(place);
+                let d = a.resolution_def(place);
                 return pick(d.module == self.cur_module(), d.node, NODE_NONE);
             },
             NODE_MEMBER => {
-                if unsafe pn.as_data.member.path {
+                if pn.as_member().path {
                     return NODE_NONE;
                 }
                 return self.tc_place_base_binding(pn.as_data.member.object);
@@ -1938,7 +1918,7 @@ extend tc::TypeChecker {
                 return self.tc_place_base_binding(pn.as_data.index.object);
             },
             NODE_UNARY => {
-                if unsafe pn.as_data.unary.op == TokenType::Star {
+                if pn.as_unary().op == TokenType::Star {
                     return self.tc_place_base_binding(pn.as_data.unary.operand);
                 }
                 return NODE_NONE;
@@ -1979,8 +1959,7 @@ extend tc::TypeChecker {
         ctx: &mut bfi::BorrowCtx,
         irbodies: &mut Vector<irl::Lowerer>,
     ) {
-        let a = self.cur_ast();
-        let fnd = unsafe (*a).ext(id).function;
+        let fnd = self.ast_ref().ext(id).function;
         // An intrinsic only `--bootstrap-tags` accepts has no operation to fill its empty body with.
         if fnd.body == NODE_NONE || self.tc_unknown_intrinsic(self.cur_module(), id) {
             return;
@@ -2026,7 +2005,7 @@ extend tc::TypeChecker {
                         ctx.st.pr.stop(bfi::BP_KEEP, tk);
                     }
                     if ctx.recur != null && lw.body.owner.node == id {
-                        unsafe (&mut *ctx.recur).add(unsafe &*self.package, &lw.body);
+                        unsafe (&mut *ctx.recur).add(self.pkg(), &lw.body);
                     }
                     ctx.lower_pool.push(lw);
                 },
@@ -2041,7 +2020,7 @@ extend tc::TypeChecker {
     // Clear the per-function flow facts and make `f` the function under check.
     fn bc_flow_reset(self: &mut Self, f: NodeId) {
         for mi in 0..self.nmoved {
-            self.ms_bit_clear(unsafe self.moved[mi as usize]);
+            self.ms_bit_clear(self.moved[mi as usize]);
         }
         self.nmoved = 0;
         self.nlate = 0;
@@ -2062,11 +2041,10 @@ extend tc::TypeChecker {
         hi: usize,
         st: &mut bfi::RepSt,
     ) {
-        let a = self.cur_ast();
-        let tp9 = bodies.at(bi).tape.as_ptr();
+        let tp9 = bodies.at(bi).tape.as_slice();
         let mut i = lo;
         while i < hi {
-            let e = unsafe tp9[i];
+            let e = tp9[i];
             let k = (e >> 56) as u8;
             let aux = (e >> 32 & 0xFFFFFFu64) as u32;
             let node = (e & 0xFFFFFFFFu64) as NodeId;
@@ -2085,8 +2063,9 @@ extend tc::TypeChecker {
                 self.tc_scope_exit();
             } else if k == ir::TP_NLL {
                 if self.nborrows != 0 {
-                    let ss = unsafe (*a).at_const(node).as_data.block.statements;
-                    self.borrow_nll_drop(node, unsafe (*a).list(ss), aux);
+                    let ss = self.ast_ref().at_const(node).as_data.block.statements;
+                    let sid = self.ast_ref().list(ss)[aux as usize];
+                    self.borrow_nll_drop(node, sid);
                 }
             } else if k == ir::TP_LET {
                 let bm = rep_bm(st);
@@ -2102,9 +2081,9 @@ extend tc::TypeChecker {
                 self.bc_assign_post(node, bm);
             } else if k == ir::TP_RET_VAL {
                 if self.icx.current_fn != NODE_NONE {
-                    let rl = unsafe (*a).ext(self.icx.current_fn).function.returns;
+                    let rl = self.ast_ref().ext(self.icx.current_fn).function.returns;
                     if aux < rl.len {
-                        self.tc_check_return_lifetime(node, unsafe (*a).list(rl)[aux as usize]);
+                        self.tc_check_return_lifetime(node, self.ast_ref().list(rl)[aux as usize]);
                     }
                 }
             } else if k == ir::TP_RET_POST {
@@ -2113,15 +2092,15 @@ extend tc::TypeChecker {
             } else if k == ir::TP_CALL {
                 if aux == 1 {
                     // `d.free()` on a dyn receiver: destruction consumes the value.
-                    let obj = unsafe (*a).at_const(unsafe (*a).at_const(node).as_data.call.callee).as_data.member.object;
+                    let obj = self.ast_ref().at_const(self.ast_ref().at_const(node).as_data.call.callee).as_data.member.object;
                     self.tc_mark_move(obj);
                 } else {
                     let bm = rep_bm(st);
                     self.bc_call_post(node, bm, self.nborrows);
                 }
             } else if k == ir::TP_REF {
-                let operand = unsafe (*a).at_const(node).as_data.unary.operand;
-                let rt = unsafe (*a).type_of(node);
+                let operand = self.ast_ref().at_const(node).as_data.unary.operand;
+                let rt = self.ast_ref().type_of(node);
                 let mut bk = BORROW_SHARED;
                 if rt != TYPE_NONE && self.type_at(rt).kind == TypeKind::TYPE_REFERENCE && self.type_at(rt).qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
                     bk = BORROW_MUT;
@@ -2130,11 +2109,14 @@ extend tc::TypeChecker {
             } else if k == ir::TP_CAST_ERASE {
                 self.borrow_erase_origin(node);
             } else if k == ir::TP_SLICE {
-                self.tc_slice_result_borrows(unsafe (*a).at_const(node).as_data.index.object, unsafe (*a).type_of(node));
+                self.tc_slice_result_borrows(
+                    self.ast_ref().at_const(node).as_data.index.object,
+                    self.ast_ref().type_of(node),
+                );
             } else if k == ir::TP_CLOSURE {
                 if self.icx.nclos < 8 {
                     let cn = self.icx.nclos;
-                    unsafe self.icx.clos_stack[cn as usize] = node;
+                    self.icx.clos_stack[cn as usize] = node;
                     self.icx.nclos = cn + 1;
                     for b2 in 0..bodies.len() {
                         if bodies.at(b2).body.owner.node == node {
@@ -2151,21 +2133,21 @@ extend tc::TypeChecker {
                 rep_flow_push(self, st);
             } else if k == ir::TP_FLOW_ELSE {
                 let ti = st.fdepth - 1;
-                if !self.tc_stmt_returns(unsafe (*a).at_const(node).as_data.if_stmt.then_branch) {
+                if !self.tc_stmt_returns(self.ast_ref().at_const(node).as_data.if_stmt.then_branch) {
                     self.tc_flow_collect(st.acc.index_mut(ti));
                 }
                 self.tc_flow_set(st.pre.at(ti));
             } else if k == ir::TP_FLOW_JOIN {
                 let ti = st.fdepth - 1;
-                if !self.tc_stmt_returns(unsafe (*a).at_const(node).as_data.if_stmt.else_branch) {
+                if !self.tc_stmt_returns(self.ast_ref().at_const(node).as_data.if_stmt.else_branch) {
                     self.tc_flow_collect(st.acc.index_mut(ti));
                 }
                 self.tc_flow_set(st.acc.at(ti));
                 st.fdepth = ti;
             } else if k == ir::TP_MATCH_PRE {
                 let bm = rep_bm(st);
-                let scrut = unsafe (*a).at_const(node).as_data.match_expr.value;
-                let sy = unsafe (*a).type_of(scrut);
+                let scrut = self.ast_ref().at_const(node).as_data.match_expr.value;
+                let sy = self.ast_ref().type_of(scrut);
                 let mut bind_ref = false;
                 if sy != TYPE_NONE {
                     let sk = self.type_at(sy).kind;
@@ -2179,10 +2161,10 @@ extend tc::TypeChecker {
             } else if k == ir::TP_ARM {
                 let ti = st.fdepth - 1;
                 self.tc_flow_set(st.pre.at(ti));
-                self.bc_pattern_depths(unsafe (*a).at_const(node).as_data.match_arm.pattern);
+                self.bc_pattern_depths(self.ast_ref().at_const(node).as_data.match_arm.pattern);
             } else if k == ir::TP_ARM_END {
-                let body = unsafe (*a).at_const(node).as_data.match_arm.body;
-                let bt = unsafe (*a).type_of(body);
+                let body = self.ast_ref().at_const(node).as_data.match_arm.body;
+                let bt = self.ast_ref().type_of(body);
                 let diverges = self.tc_stmt_returns(body) || bt != TYPE_NONE && self.type_at(bt).kind == TypeKind::TYPE_NEVER;
                 let ti = st.fdepth - 1;
                 if !diverges {
@@ -2190,18 +2172,18 @@ extend tc::TypeChecker {
                 }
             } else if k == ir::TP_MATCH_POST {
                 let ti = st.fdepth - 1;
-                if unsafe (*a).at_const(node).as_data.match_expr.arms.len != 0 {
+                if self.ast_ref().at_const(node).as_data.match_expr.arms.len != 0 {
                     self.tc_flow_set(st.acc.at(ti));
                 }
                 st.fdepth = ti;
                 self.borrow_release_to(st.mbm.pop().unwrap_or(0));
             } else if k == ir::TP_LOOP_PUSH {
                 self.loop_depth = self.loop_depth + 1;
-                let nk9 = unsafe (*a).at_const(node).kind;
+                let nk9 = self.ast_ref().at_const(node).kind;
                 let lbl = if nk9 == NodeKind::NODE_WHILE {
-                    unsafe (*a).at_const(node).as_data.while_stmt.label
+                    self.ast_ref().at_const(node).as_data.while_stmt.label
                 } else {
-                    unsafe (*a).ext(node).for_stmt.label
+                    self.ast_ref().ext(node).for_stmt.label
                 };
                 st.les.push(self.tc_loop_push(lbl, node, false));
             } else if k == ir::TP_LOOP_POP {
@@ -2212,11 +2194,11 @@ extend tc::TypeChecker {
                 }
                 self.loop_depth = self.loop_depth - 1;
             } else if k == ir::TP_BODY_START {
-                let nk9 = unsafe (*a).at_const(node).kind;
+                let nk9 = self.ast_ref().at_const(node).kind;
                 if nk9 == NodeKind::NODE_FOR || nk9 == NodeKind::NODE_INLINE_FOR {
                     self.tc_record_binding_depth(node);
                     // A pattern binding's names are declarations of their own.
-                    self.bc_pattern_depths(unsafe (*a).ext(node).for_stmt.binding);
+                    self.bc_pattern_depths(self.ast_ref().ext(node).for_stmt.binding);
                 }
                 st.seg.push((i + 1) as u64 << 32 | self.nmoved as u64 << 16 | self.nborrows as u64);
             } else if k == ir::TP_BODY_END {
@@ -2237,14 +2219,13 @@ extend tc::TypeChecker {
     /// The walk's return-statement second pass: escape and region checks over the returned
     /// values, then the statement's borrow release. Shared with the tape replay.
     pub(package) fn bc_return_post(self: &mut Self, id: NodeId, bm: u32) {
-        let a = self.cur_ast();
-        let values = unsafe (*a).at_const(id).as_data.return_stmt.values;
+        let values = self.ast_ref().at_const(id).as_data.return_stmt.values;
         let mut ret_list = NodeList { start: 0, len: 0 };
         if self.icx.current_fn != NODE_NONE {
-            ret_list = unsafe (*a).ext(self.icx.current_fn).function.returns;
+            ret_list = self.ast_ref().ext(self.icx.current_fn).function.returns;
         }
         for i in 0..values.len {
-            let vid = unsafe (*a).list(values)[i as usize];
+            let vid = self.ast_ref().list(values)[i as usize];
             let esc = self.addr_escape_at(vid, 0);
             if esc != 0 {
                 // The Core IR path reports escapes only for borrow-CARRYING returns; addresses
@@ -2254,16 +2235,16 @@ extend tc::TypeChecker {
                 // borrow away, so no Core IR loan reaches the return there.
                 let mut ret_ptr = false;
                 if i < ret_list.len {
-                    let rt2 = unsafe (*a).slot_type_node(unsafe (*a).list(ret_list)[i as usize]);
-                    ret_ptr = unsafe (*a).at_const(rt2).kind == NodeKind::NODE_POINTER_TYPE;
+                    let rt2 = self.ast_ref().slot_type_node(self.ast_ref().list(ret_list)[i as usize]);
+                    ret_ptr = self.ast_ref().at_const(rt2).kind == NodeKind::NODE_POINTER_TYPE;
                 }
-                let vt2 = unsafe (*a).type_of(vid);
+                let vt2 = self.ast_ref().type_of(vid);
                 let vt2k = pick(vt2 != TYPE_NONE, self.type_at(vt2).kind as u8, 0xFF);
                 if !ret_ptr && vt2 != TYPE_NONE && vt2k != TypeKind::TYPE_POINTER as u8 && self.tc_carries_borrow(vt2) {
                     // The Core IR path reports carrying-return escapes.
                     continue;
                 }
-                let sp = unsafe (*a).at_const(vid).span;
+                let sp = self.ast_ref().at_const(vid).span;
                 let w = if esc == 2 {
                     "function parameter"
                 } else {
@@ -2284,17 +2265,16 @@ extend tc::TypeChecker {
     /// when any element is a reference. Shared with the tape replay; depth recording moved after
     /// the value (the initializer cannot name the binding, so the order is unobservable).
     pub(package) fn bc_let_tuple_post(self: &mut Self, id: NodeId, bm: u32) {
-        let a = self.cur_ast();
-        let nm = unsafe (*a).at_const(id).as_data.let_stmt.name;
-        let eids = unsafe (*a).at_const(nm).as_data.pattern.children;
+        let nm = self.ast_ref().at_const(id).as_data.let_stmt.name;
+        let eids = self.ast_ref().at_const(nm).as_data.pattern.children;
         for k in 0..eids.len {
-            self.tc_record_binding_depth(unsafe (*a).list(eids)[k as usize]);
+            self.tc_record_binding_depth(self.ast_ref().list(eids)[k as usize]);
         }
         self.tc_record_binding_depth(id);
         if self.bc_tuple_binds_reference(nm) && self.nborrows > bm {
             for j in bm..self.nborrows {
-                unsafe self.borrows[j as usize].binding = id;
-                unsafe self.borrows[j as usize].region = self.scope_depth as u16;
+                self.borrows[j as usize].binding = id;
+                self.borrows[j as usize].region = self.scope_depth as u16;
             }
         } else {
             self.borrow_release_to(bm);
@@ -2303,16 +2283,15 @@ extend tc::TypeChecker {
 
     /// Plain let: binding depth, then tie or release the initializer's borrows.
     pub(package) fn bc_let_post(self: &mut Self, id: NodeId, bm: u32) {
-        let a = self.cur_ast();
-        let value = unsafe (*a).at_const(id).as_data.let_stmt.value;
+        let value = self.ast_ref().at_const(id).as_data.let_stmt.value;
         self.tc_record_binding_depth(id);
-        let binding = unsafe (*a).type_of(id);
+        let binding = self.ast_ref().type_of(id);
         let binding_is_ref = binding != TYPE_NONE && self.type_at(binding).kind == TypeKind::TYPE_REFERENCE;
         let binding_carries = binding != TYPE_NONE && self.tc_carries_borrow(binding);
         if binding_carries && self.nborrows > bm {
             for k in bm..self.nborrows {
-                unsafe self.borrows[k as usize].binding = id;
-                unsafe self.borrows[k as usize].region = self.scope_depth as u16;
+                self.borrows[k as usize].binding = id;
+                self.borrows[k as usize].region = self.scope_depth as u16;
             }
         } else if binding_carries && !binding_is_ref && value != NODE_NONE {
             // Whole-value move of a borrow-carrying aggregate out of an identifier (`let x =
@@ -2330,10 +2309,9 @@ extend tc::TypeChecker {
 
     /// True when any element of tuple pattern `nm` binds a reference-typed value.
     pub(package) fn bc_tuple_binds_reference(self: &mut Self, nm: NodeId) bool {
-        let a = self.cur_ast();
-        let eids = unsafe (*a).at_const(nm).as_data.pattern.children;
+        let eids = self.ast_ref().at_const(nm).as_data.pattern.children;
         for k in 0..eids.len {
-            let t = unsafe (*a).type_of(unsafe (*a).list(eids)[k as usize]);
+            let t = self.ast_ref().type_of(self.ast_ref().list(eids)[k as usize]);
             if t != TYPE_NONE && self.type_at(t).kind == TypeKind::TYPE_REFERENCE {
                 return true;
             }
@@ -2347,8 +2325,7 @@ extend tc::TypeChecker {
         if pat == NODE_NONE {
             return;
         }
-        let a = self.cur_ast();
-        let n = unsafe (*a).at_const(pat);
+        let n = self.ast_ref().at_const(pat);
         if n.kind == NodeKind::NODE_PATTERN_NAME {
             self.tc_record_binding_depth(pat);
             // Entering the arm BINDS this name afresh from the scrutinee, exactly as a `let` with a value
@@ -2361,7 +2338,7 @@ extend tc::TypeChecker {
         if n.kind == NodeKind::NODE_PATTERN_TUPLE || n.kind == NodeKind::NODE_PATTERN_STRUCT || n.kind == NodeKind::NODE_PATTERN_SLICE {
             let cs = n.as_data.pattern.children;
             for i in 0..cs.len {
-                self.bc_pattern_depths(unsafe (*a).list(cs)[i as usize]);
+                self.bc_pattern_depths(self.ast_ref().list(cs)[i as usize]);
             }
             return;
         }
@@ -2373,21 +2350,20 @@ extend tc::TypeChecker {
     /// Assignment pre-pass: split-init enforcement and rebind tombstones; everything the walk
     /// does BEFORE evaluating either side. Shared with the tape replay.
     pub(package) fn bc_assign_pre(self: &mut Self, id: NodeId) {
-        let a = self.cur_ast();
-        let bd = unsafe (*a).at_const(id).as_data.binary;
+        let bd = self.ast_ref().at_const(id).as_binary();
         let plain = bd.op == TokenType::Equal;
         let mut ld = DefId { module: 0, node: NODE_NONE };
-        if plain && unsafe (*a).at_const(bd.left).kind == NodeKind::NODE_IDENTIFIER {
-            ld = unsafe (*a).resolution_def(bd.left);
+        if plain && self.ast_ref().at_const(bd.left).kind == NodeKind::NODE_IDENTIFIER {
+            ld = self.ast_ref().resolution_def(bd.left);
         }
         let lhs_local = ld.node != NODE_NONE && ld.module == self.cur_module();
         if lhs_local {
             // Split initialization of an immutable binding: the assignment is its ONE initialization.
             // Reject a second one (or one already made on some earlier path), and one inside a loop
             // the binding does not belong to (it would re-run against the same binding; use `mut`).
-            let ln = unsafe (*a).at_const(ld.node);
-            if ln.kind == NodeKind::NODE_LET && !unsafe ln.as_data.let_stmt.is_mutable {
-                let sp = unsafe (*a).at_const(bd.left).span;
+            let ln = self.ast_ref().at_const(ld.node);
+            if ln.kind == NodeKind::NODE_LET && !ln.as_let().is_mutable {
+                let sp = self.ast_ref().at_const(bd.left).span;
                 if self.tc_is_late(ld.node) {
                     self.errors.emit_span(
                         dc::CANNOT_ASSIGN_TWICE_IMMUTABLE_BINDING_DECLARE,
@@ -2409,12 +2385,12 @@ extend tc::TypeChecker {
                 }
             }
         }
-        let lt = pick(lhs_local, unsafe (*a).type_of(ld.node), TYPE_NONE);
+        let lt = pick(lhs_local, self.ast_ref().type_of(ld.node), TYPE_NONE);
         let ref_rebind = lt != TYPE_NONE && self.type_at(lt).kind == TypeKind::TYPE_REFERENCE;
         let carrier_rebind = lt != TYPE_NONE && !ref_rebind && self.tc_carries_borrow(lt);
         if ref_rebind || carrier_rebind {
             for i in 0..self.nborrows {
-                if unsafe self.borrows[i as usize].binding == ld.node {
+                if self.borrows[i as usize].binding == ld.node {
                     self.borrow_tombstone_at(i);
                 }
             }
@@ -2424,24 +2400,23 @@ extend tc::TypeChecker {
     /// Assignment post-pass: retie the fresh borrows, then the write-conflict check: everything the
     /// walk does AFTER both sides. Shared with the tape replay.
     pub(package) fn bc_assign_post(self: &mut Self, id: NodeId, bm: u32) {
-        let a = self.cur_ast();
-        let bd = unsafe (*a).at_const(id).as_data.binary;
+        let bd = self.ast_ref().at_const(id).as_binary();
         let plain = bd.op == TokenType::Equal;
         let mut ld = DefId { module: 0, node: NODE_NONE };
-        if plain && unsafe (*a).at_const(bd.left).kind == NodeKind::NODE_IDENTIFIER {
-            ld = unsafe (*a).resolution_def(bd.left);
+        if plain && self.ast_ref().at_const(bd.left).kind == NodeKind::NODE_IDENTIFIER {
+            ld = self.ast_ref().resolution_def(bd.left);
         }
         let lhs_local = ld.node != NODE_NONE && ld.module == self.cur_module();
-        let lt = pick(lhs_local, unsafe (*a).type_of(ld.node), TYPE_NONE);
+        let lt = pick(lhs_local, self.ast_ref().type_of(ld.node), TYPE_NONE);
         let ref_rebind = lt != TYPE_NONE && self.type_at(lt).kind == TypeKind::TYPE_REFERENCE;
         let carrier_rebind = lt != TYPE_NONE && !ref_rebind && self.tc_carries_borrow(lt);
-        let l = unsafe (*a).type_of(bd.left);
+        let l = self.ast_ref().type_of(bd.left);
         if ref_rebind {
             if self.nborrows > bm {
                 let region = self.tc_binding_depth(ld.node) as u16;
                 for k in bm..self.nborrows {
-                    unsafe self.borrows[k as usize].binding = ld.node;
-                    unsafe self.borrows[k as usize].region = region;
+                    self.borrows[k as usize].binding = ld.node;
+                    self.borrows[k as usize].region = region;
                 }
             } else {
                 self.borrow_transfer_ref(bd.right, ld.node);
@@ -2451,9 +2426,9 @@ extend tc::TypeChecker {
             if proot != NODE_NONE {
                 let region = self.tc_binding_depth(proot) as u16;
                 for k in bm..self.nborrows {
-                    if unsafe self.borrows[k as usize].binding == NODE_NONE && unsafe self.borrows[k as usize].root != NODE_NONE {
-                        unsafe self.borrows[k as usize].binding = proot;
-                        unsafe self.borrows[k as usize].region = region;
+                    if self.borrows[k as usize].binding == NODE_NONE && self.borrows[k as usize].root != NODE_NONE {
+                        self.borrows[k as usize].binding = proot;
+                        self.borrows[k as usize].region = region;
                     }
                 }
                 self.bc_move_held_borrows(bd.right, proot, region);
@@ -2473,28 +2448,28 @@ extend tc::TypeChecker {
         if packed == 0u64 {
             return;
         }
-        let a = self.cur_ast();
-        let callee_id = unsafe (*a).at_const(id).as_data.call.callee;
-        let args = unsafe (*a).at_const(id).as_data.call.args;
+        let callee_id = self.ast_ref().at_const(id).as_data.call.callee;
+        let args = self.ast_ref().at_const(id).as_data.call.args;
         let mut recv_n = NODE_NONE;
-        if unsafe (*a).at_const(callee_id).kind == NodeKind::NODE_MEMBER && !unsafe (*a).at_const(callee_id).as_data.member.path {
-            recv_n = unsafe (*a).at_const(callee_id).as_data.member.object;
+        if self.ast_ref().at_const(callee_id).kind == NodeKind::NODE_MEMBER && !self.ast_ref().at_const(callee_id).as_member().path {
+            recv_n = self.ast_ref().at_const(callee_id).as_data.member.object;
         }
         let md = DefId { module: (packed >> 40) as ModuleId, node: (packed >> 8 & 0xFFFFFFFFu64) as NodeId };
         let skip = (packed & 0xFFu64) as u32;
-        let fa = self.mod_ast(md.module);
-        let params = unsafe (*fa).ext(md.node).function.params;
-        let returns = unsafe (*fa).ext(md.node).function.returns;
+        let params = self.mod_ast_ref(md.module).ext(md.node).function.params;
+        let returns = self.mod_ast_ref(md.module).ext(md.node).function.returns;
         // A ref->ptr coercion at an argument erases the borrow.
         for pi in skip..params.len.min(args.len + skip) {
             let i = pi - skip;
-            let ptyn = unsafe (*fa).at_const(unsafe (*fa).list(params)[pi as usize]).as_data.parameter.ty;
+            let ptyn = self.mod_ast_ref(md.module).at_const(self.mod_ast_ref(md.module).list(params)[pi as usize]).as_data.parameter.ty;
             if ptyn == NODE_NONE {
                 continue;
             }
-            let aid = unsafe (*a).list(args)[i as usize];
-            let at = unsafe (*a).type_of(aid);
-            if unsafe (*fa).at_const(ptyn).kind == NodeKind::NODE_POINTER_TYPE && at != TYPE_NONE && self.type_at(at).kind == TypeKind::TYPE_REFERENCE {
+            let aid = self.ast_ref().list(args)[i as usize];
+            let at = self.ast_ref().type_of(aid);
+            if self.mod_ast_ref(md.module).at_const(ptyn).kind == NodeKind::NODE_POINTER_TYPE && at != TYPE_NONE && self.type_at(
+                at,
+            ).kind == TypeKind::TYPE_REFERENCE {
                 self.borrow_erase_origin(aid);
             }
         }
@@ -2506,12 +2481,12 @@ extend tc::TypeChecker {
             self.tc_twophase_wm = saved_tp;
         }
         // A result that carries a borrow pins (or reborrows through) its receiver.
-        let ret = unsafe (*a).type_of(id);
+        let ret = self.ast_ref().type_of(id);
         let ret_kind = pick(ret != TYPE_NONE, self.type_at(ret).kind as u8, 0xFF);
         if recv_n != NODE_NONE && skip == 1 && ret != TYPE_NONE && ret_kind != TypeKind::TYPE_REFERENCE as u8 && self.tc_carries_borrow(
             ret,
         ) {
-            let raw = unsafe (*a).type_of(recv_n);
+            let raw = self.ast_ref().type_of(recv_n);
             let via_ref = raw != TYPE_NONE && self.type_at(raw).kind == TypeKind::TYPE_REFERENCE;
             let rty = self.strip(raw);
             if !via_ref && !self.tc_carries_borrow(rty) {
@@ -2530,7 +2505,11 @@ extend tc::TypeChecker {
         // argument to it: this is what makes `fn first<'a,'b>(x:&'a,y:&'b) &'a { x }` usable with a
         // short-lived second argument.
         if ret != TYPE_NONE && self.tc_carries_borrow(ret) && recv_n == NODE_NONE {
-            let rtn = pick(returns.len > 0, unsafe (*fa).list(returns)[0], NODE_NONE);
+            let rtn = if returns.len > 0 {
+                self.mod_ast_ref(md.module).list(returns)[0]
+            } else {
+                NODE_NONE
+            };
             self.relate_result_precision(md, params, args, skip, arg_bm, arg_end, rtn);
         }
     }
@@ -2539,23 +2518,22 @@ extend tc::TypeChecker {
     /// package's item table (`ItemSched.ret_attr`), right after its type check and before any
     /// module releases its body syntax: the borrow pass of every caller reads the table instead.
     pub(package) fn bc_record_ret_attr(self: &mut Self) {
-        if !unsafe (&*self.package).sched.built {
+        if !self.pkg().sched.built {
             return;
         }
         let m = self.cur_module();
-        let a = self.cur_ast();
-        let items = unsafe (*a).at_const((*a).root).as_data.program.items;
+        let items = self.ast_ref().at_const(self.ast_ref().root).as_data.program.items;
         for i in 0..items.len {
-            let id = unsafe (*a).list(items)[i as usize];
-            let k = unsafe (*a).at_const(id).kind;
+            let id = self.ast_ref().list(items)[i as usize];
+            let k = self.ast_ref().at_const(id).kind;
             if k == NodeKind::NODE_FUNCTION {
                 let ra = self.bc_fn_ret_attr(m, id);
                 unsafe (&mut *self.package).set_item_ret_attr(m, id, ra);
-            } else if k == NodeKind::NODE_EXTEND && !unsafe (*self.package).is_gen_tmpl_ext(m, id) {
-                let ms = unsafe (*a).ext(id).extend_def.items;
+            } else if k == NodeKind::NODE_EXTEND && !self.pkg().is_gen_tmpl_ext(m, id) {
+                let ms = self.ast_ref().ext(id).extend_def.items;
                 for j in 0..ms.len {
-                    let mid = unsafe (*a).list(ms)[j as usize];
-                    if unsafe (*a).at_const(mid).kind == NodeKind::NODE_FUNCTION {
+                    let mid = self.ast_ref().list(ms)[j as usize];
+                    if self.ast_ref().at_const(mid).kind == NodeKind::NODE_FUNCTION {
                         let ra = self.bc_fn_ret_attr(m, mid);
                         unsafe (&mut *self.package).set_item_ret_attr(m, mid, ra);
                     }
@@ -2567,20 +2545,19 @@ extend tc::TypeChecker {
     // The verdict of function `f`: a caller reads it only for a result that carries a borrow, so a
     // function without results records true without the body scan.
     fn bc_fn_ret_attr(self: &mut Self, m: ModuleId, f: NodeId) bool {
-        let a = self.cur_ast();
-        let fd = unsafe (*a).ext(f).function;
+        let fd = self.ast_ref().ext(f).function;
         if fd.returns.len == 0 {
             return true;
         }
         let mut any_borrow = false;
         for i in 0..fd.returns.len {
-            let rn = unsafe (*a).slot_type_node(unsafe (*a).list(fd.returns)[i as usize]);
+            let rn = self.ast_ref().slot_type_node(self.ast_ref().list(fd.returns)[i as usize]);
             let rt = if rn != NODE_NONE {
-                unsafe (*a).type_of(rn)
+                self.ast_ref().type_of(rn)
             } else {
                 TYPE_NONE
             };
-            if rt == TYPE_NONE || !unsafe (*a).type_concrete(rt) || self.tc_carries_borrow(rt) {
+            if rt == TYPE_NONE || !self.ast_ref().type_concrete(rt) || self.tc_carries_borrow(rt) {
                 any_borrow = true;
                 break;
             }
@@ -2595,12 +2572,11 @@ extend tc::TypeChecker {
     pub(package) fn tc_result_attributable(self: &mut Self, md: DefId) bool {
         // The checker recorded the verdict at the end of the callee's body check (its syntax may be
         // released by now); a call target outside the item table is scanned directly.
-        let v = unsafe (&*self.package).item_ret_attr(md.module, md.node);
+        let v = self.pkg().item_ret_attr(md.module, md.node);
         if v == 0 || v == 1 {
             return v != 0;
         }
-        let fa = self.mod_ast(md.module);
-        let body = unsafe (*fa).ext(md.node).function.body;
+        let body = self.mod_ast_ref(md.module).ext(md.node).function.body;
         return self.tc_scan_returns_attributable(md.module, body, 0);
     }
 
@@ -2613,15 +2589,14 @@ extend tc::TypeChecker {
         if depth > 64 {
             return false;
         }
-        let fa = self.mod_ast(m);
-        let n = *unsafe (*fa).at_const(node);
+        let n = *self.mod_ast_ref(m).at_const(node);
         let d = depth + 1;
         return switch n.kind {
             NODE_RETURN => {
                 let vals = n.as_data.return_stmt.values;
                 for i in 0..vals.len {
-                    let vid = unsafe (*self.mod_ast(m)).list(vals)[i as usize];
-                    let vt = unsafe (*self.mod_ast(m)).type_of(vid);
+                    let vid = self.mod_ast_ref(m).list(vals)[i as usize];
+                    let vt = self.mod_ast_ref(m).type_of(vid);
                     // An owned (borrow-free) result attributes to nothing: fine to release all args.
                     if vt != TYPE_NONE && !self.tc_carries_borrow(vt) {
                         continue;
@@ -2647,9 +2622,9 @@ extend tc::TypeChecker {
             ),
             NODE_FOR | NODE_INLINE_FOR => self.tc_scan_returns_attributable(
                 m,
-                unsafe (*fa).ext(node).for_stmt.iterable,
+                self.mod_ast_ref(m).ext(node).for_stmt.iterable,
                 d,
-            ) && self.tc_scan_returns_attributable(m, unsafe (*fa).ext(node).for_stmt.body, d),
+            ) && self.tc_scan_returns_attributable(m, self.mod_ast_ref(m).ext(node).for_stmt.body, d),
             NODE_MATCH => {
                 if !self.tc_scan_returns_attributable(m, n.as_data.match_expr.value, d) {
                     return false;
@@ -2709,7 +2684,7 @@ extend tc::TypeChecker {
     // tc_scan_returns_attributable over every node of `list`.
     fn tc_scan_list_attributable(self: &mut Self, m: ModuleId, list: NodeList, depth: i32) bool {
         for i in 0..list.len {
-            if !self.tc_scan_returns_attributable(m, unsafe (*self.mod_ast(m)).list(list)[i as usize], depth) {
+            if !self.tc_scan_returns_attributable(m, self.mod_ast_ref(m).list(list)[i as usize], depth) {
                 return false;
             }
         }
@@ -2721,16 +2696,15 @@ extend tc::TypeChecker {
     /// covered by the local-escape check and the call-site relation. A parameter resolves only within
     /// its own function, so the result indexes `m`'s AST.
     pub(package) fn tc_returned_param_typenode(self: &mut Self, m: ModuleId, vid: NodeId) NodeId {
-        let fa = self.mod_ast(m);
-        let e = unsafe (*fa).peel(vid, true);
-        if unsafe (*fa).at_const(e).kind != NodeKind::NODE_IDENTIFIER {
+        let e = self.mod_ast_ref(m).peel(vid, true);
+        if self.mod_ast_ref(m).at_const(e).kind != NodeKind::NODE_IDENTIFIER {
             return NODE_NONE;
         }
-        let d = unsafe (*fa).resolution_def(e);
-        if d.node == NODE_NONE || unsafe (*self.mod_ast(d.module)).at_const(d.node).kind != NodeKind::NODE_PARAMETER {
+        let d = self.mod_ast_ref(m).resolution_def(e);
+        if d.node == NODE_NONE || self.mod_ast_ref(d.module).at_const(d.node).kind != NodeKind::NODE_PARAMETER {
             return NODE_NONE;
         }
-        return unsafe (*self.mod_ast(d.module)).at_const(d.node).as_data.parameter.ty;
+        return self.mod_ast_ref(d.module).at_const(d.node).as_data.parameter.ty;
     }
 
     /// Tombstone the transient, UNSTORED borrows of arguments that do not flow into the call's result,
@@ -2756,14 +2730,13 @@ extend tc::TypeChecker {
         if !self.tc_result_attributable(md) {
             return;
         }
-        let fa = self.mod_ast(md.module);
         let dest = self.tc_return_dest_lifetime(md.module, ret_tyn);
         // Elided return with exactly one input reference: that reference flows (elision rule 1).
         let mut nref: i32 = 0;
         let mut only_ref: i32 = -1;
         for pi in skip..params.len {
-            let pt = unsafe (*fa).at_const(unsafe (*fa).list(params)[pi as usize]).as_data.parameter.ty;
-            if pt != NODE_NONE && unsafe (*fa).at_const(pt).is_ref_type() {
+            let pt = self.mod_ast_ref(md.module).at_const(self.mod_ast_ref(md.module).list(params)[pi as usize]).as_data.parameter.ty;
+            if pt != NODE_NONE && self.mod_ast_ref(md.module).at_const(pt).is_ref_type() {
                 nref = nref + 1;
                 only_ref = pi as i32;
             }
@@ -2777,7 +2750,7 @@ extend tc::TypeChecker {
         let mut flowing = Nodes8 {};
         let mut nflow: i32 = 0;
         for pi in skip..params.len.min(args.len + skip) {
-            let ptyn = unsafe (*fa).at_const(unsafe (*fa).list(params)[pi as usize]).as_data.parameter.ty;
+            let ptyn = self.mod_ast_ref(md.module).at_const(self.mod_ast_ref(md.module).list(params)[pi as usize]).as_data.parameter.ty;
             let mut flows = false;
             if self.tc_span_empty(dest) {
                 flows = pi as i32 == only_ref;
@@ -2790,13 +2763,13 @@ extend tc::TypeChecker {
                     // More flowing referents than recorded: keep the conservative all-args tie.
                     return;
                 }
-                flowing[nflow as usize] = self.tc_ref_arg_referent(unsafe (*self.cur_ast()).list(args)[ai as usize]);
+                flowing[nflow as usize] = self.tc_ref_arg_referent(self.ast_ref().list(args)[ai as usize]);
                 nflow = nflow + 1;
             }
         }
         for pi in skip..params.len.min(args.len + skip) {
             let ai = pi - skip;
-            let ptyn = unsafe (*fa).at_const(unsafe (*fa).list(params)[pi as usize]).as_data.parameter.ty;
+            let ptyn = self.mod_ast_ref(md.module).at_const(self.mod_ast_ref(md.module).list(params)[pi as usize]).as_data.parameter.ty;
             let mut flows = false;
             if self.tc_span_empty(dest) {
                 flows = pi as i32 == only_ref;
@@ -2806,7 +2779,7 @@ extend tc::TypeChecker {
             if flows {
                 continue;
             }
-            let referent = self.tc_ref_arg_referent(unsafe (*self.cur_ast()).list(args)[ai as usize]);
+            let referent = self.tc_ref_arg_referent(self.ast_ref().list(args)[ai as usize]);
             if referent == NODE_NONE {
                 continue;
             }
@@ -2821,7 +2794,7 @@ extend tc::TypeChecker {
                 continue;
             }
             for bi in arg_bm..arg_end {
-                if unsafe self.borrows[bi as usize].binding == NODE_NONE && unsafe self.borrows[bi as usize].root == referent {
+                if self.borrows[bi as usize].binding == NODE_NONE && self.borrows[bi as usize].root == referent {
                     self.borrow_tombstone_at(bi);
                 }
             }
@@ -2845,8 +2818,7 @@ extend tc::TypeChecker {
         arg_bm: u32,
         arg_end: u32,
     ) {
-        let fa = self.mod_ast(md.module);
-        if unsafe (*fa).at_const(md.node).kind != NodeKind::NODE_FUNCTION {
+        if self.mod_ast_ref(md.module).at_const(md.node).kind != NodeKind::NODE_FUNCTION {
             return;
         }
         self.tc_check_type_outlives_bounds(md.module, md.node, params, args, skip);
@@ -2866,18 +2838,18 @@ extend tc::TypeChecker {
             let mut ps_pointee = NODE_NONE;
             if cur == -1 {
                 is_recv = true;
-                recv_ty = unsafe (*self.cur_ast()).type_of(recv_n);
+                recv_ty = self.ast_ref().type_of(recv_n);
                 let mut arg_closure = false;
                 for ci in 0..args.len {
-                    if self.tc_expr_is_closure(unsafe (*self.cur_ast()).list(args)[ci as usize]) {
+                    if self.tc_expr_is_closure(self.ast_ref().list(args)[ci as usize]) {
                         arg_closure = true;
                     }
                 }
                 if !self.tc_carries_borrow(recv_ty) && !arg_closure || params.len <= 1 {
                     continue;
                 }
-                if unsafe (*self.cur_ast()).at_const(recv_n).kind == NodeKind::NODE_IDENTIFIER {
-                    let rd = unsafe (*self.cur_ast()).resolution_def(recv_n);
+                if self.ast_ref().at_const(recv_n).kind == NodeKind::NODE_IDENTIFIER {
+                    let rd = self.ast_ref().resolution_def(recv_n);
                     if rd.module == self.cur_module() && rd.node != NODE_NONE {
                         store_root = rd.node;
                     }
@@ -2888,21 +2860,21 @@ extend tc::TypeChecker {
                 if cur as u32 < skip {
                     continue;
                 }
-                let ps_ty = unsafe (*fa).at_const(unsafe (*fa).list(params)[cur as usize]).as_data.parameter.ty;
+                let ps_ty = self.mod_ast_ref(md.module).at_const(self.mod_ast_ref(md.module).list(params)[cur as usize]).as_data.parameter.ty;
                 if ps_ty == NODE_NONE {
                     continue;
                 }
-                let lt = self.decl_type_in(md.module, unsafe (*fa).list(params)[cur as usize]);
+                let lt = self.decl_type_in(md.module, self.mod_ast_ref(md.module).list(params)[cur as usize]);
                 if lt == TYPE_NONE || self.type_at(lt).kind != TypeKind::TYPE_REFERENCE || self.type_at(lt).qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 {
                     continue;
                 }
                 ps_elem = self.type_at(lt).as_data.elem;
-                ps_pointee = unsafe (*fa).at_const(ps_ty).as_data.indirect_type.ty;
+                ps_pointee = self.mod_ast_ref(md.module).at_const(ps_ty).as_data.indirect_type.ty;
                 let sa = cur as u32 - skip;
                 if sa >= args.len {
                     continue;
                 }
-                store_root = self.tc_ref_arg_referent(unsafe (*self.cur_ast()).list(args)[sa as usize]);
+                store_root = self.tc_ref_arg_referent(self.ast_ref().list(args)[sa as usize]);
             }
             if store_root == NODE_NONE {
                 continue;
@@ -2928,17 +2900,16 @@ extend tc::TypeChecker {
     /// Is the storage of a call the parameter binding itself (the receiver `self`, or an argument
     /// naming the parameter), rather than a place inside it?
     fn tc_storage_is_root(self: &mut Self, is_recv: bool, recv_n: NodeId, args: NodeList, sidx: i32, skip: u32) bool {
-        let a = self.cur_ast();
         if is_recv {
-            return recv_n != NODE_NONE && unsafe (*a).at_const(unsafe (*a).peel(recv_n, true)).kind == NodeKind::NODE_IDENTIFIER;
+            return recv_n != NODE_NONE && self.ast_ref().at_const(self.ast_ref().peel(recv_n, true)).kind == NodeKind::NODE_IDENTIFIER;
         }
         if sidx < skip as i32 || sidx as u32 - skip >= args.len {
             return false;
         }
-        let e = unsafe (*a).peel(unsafe (*a).list(args)[(sidx as u32 - skip) as usize], true);
-        let n = unsafe (*a).at_const(e);
-        if n.kind == NodeKind::NODE_UNARY && unsafe n.as_data.unary.op == TokenType::Ampersand {
-            return unsafe (*a).at_const(unsafe (*a).peel(n.as_data.unary.operand, true)).kind == NodeKind::NODE_IDENTIFIER;
+        let e = self.ast_ref().peel(self.ast_ref().list(args)[(sidx as u32 - skip) as usize], true);
+        let n = self.ast_ref().at_const(e);
+        if n.kind == NodeKind::NODE_UNARY && n.as_unary().op == TokenType::Ampersand {
+            return self.ast_ref().at_const(self.ast_ref().peel(n.as_data.unary.operand, true)).kind == NodeKind::NODE_IDENTIFIER;
         }
         return n.kind == NodeKind::NODE_IDENTIFIER;
     }
@@ -2967,7 +2938,7 @@ extend tc::TypeChecker {
         if is_ref_store {
             elem_lt = self.tc_container_elem_lt(
                 self.cur_module(),
-                unsafe (*self.cur_ast()).at_const(store_root).as_data.parameter.ty,
+                self.ast_ref().at_const(store_root).as_data.parameter.ty,
             );
         }
         for c in skip..params.len.min(args.len + skip) {
@@ -2975,15 +2946,15 @@ extend tc::TypeChecker {
                 continue;
             }
             let ca = c - skip;
-            let aid = unsafe (*self.cur_ast()).list(args)[ca as usize];
+            let aid = self.ast_ref().list(args)[ca as usize];
             let shares = self.relate_consumer_shares(md, c, aid, is_recv, recv_ty, ps_elem, ps_pointee);
             if !shares {
                 continue;
             }
             for bi in arg_bm..arg_end {
-                if unsafe self.borrows[bi as usize].binding == NODE_NONE && unsafe self.borrows[bi as usize].root != NODE_NONE && unsafe self.borrows[bi as usize].root != store_root {
-                    unsafe self.borrows[bi as usize].binding = store_root;
-                    unsafe self.borrows[bi as usize].region = region;
+                if self.borrows[bi as usize].binding == NODE_NONE && self.borrows[bi as usize].root != NODE_NONE && self.borrows[bi as usize].root != store_root {
+                    self.borrows[bi as usize].binding = store_root;
+                    self.borrows[bi as usize].region = region;
                 }
             }
             let vbase = self.tc_place_base_binding(aid);
@@ -2997,7 +2968,7 @@ extend tc::TypeChecker {
                 // lifetimes position by position; any other storage place uses its element lifetime.
                 let mut sp = NODE_NONE;
                 if !is_recv {
-                    sp = self.tc_ident_ref_param(unsafe (*self.cur_ast()).list(args)[(sidx as u32 - skip) as usize]);
+                    sp = self.tc_ident_ref_param(self.ast_ref().list(args)[(sidx as u32 - skip) as usize]);
                 }
                 if sp == store_root {
                     escapes = !self.relate_store_lts_ok(md, c, sp, cp, ps_pointee);
@@ -3008,7 +2979,7 @@ extend tc::TypeChecker {
                 // lifetime: the flow analysis's universal check reads it there.
             }
             if escapes {
-                let asp = unsafe (*self.cur_ast()).at_const(aid).span;
+                let asp = self.ast_ref().at_const(aid).span;
                 let di = self.tc_region_diag(
                     dc::ESCAPING_BORROW,
                     asp.start,
@@ -3033,15 +3004,14 @@ extend tc::TypeChecker {
     /// same position of `sp`'s pointee (invariant, so exactly that one); every caller lifetime of
     /// `cp`'s type at a position where parameter `c` names it must outlive it. False when one does not.
     pub(package) fn relate_store_lts_ok(self: &mut Self, md: DefId, c: u32, sp: NodeId, cp: NodeId, ps_pointee: NodeId) bool {
-        let fa = self.mod_ast(md.module);
-        let params = unsafe (*fa).ext(md.node).function.params;
-        let ct = unsafe (*fa).at_const(unsafe (*fa).list(params)[c as usize]).as_data.parameter.ty;
-        let rst = unsafe (*self.cur_ast()).at_const(sp).as_data.parameter.ty;
-        let rct = unsafe (*self.cur_ast()).at_const(cp).as_data.parameter.ty;
-        if unsafe (*self.cur_ast()).at_const(rst).kind != NodeKind::NODE_REFERENCE_TYPE {
+        let params = self.mod_ast_ref(md.module).ext(md.node).function.params;
+        let ct = self.mod_ast_ref(md.module).at_const(self.mod_ast_ref(md.module).list(params)[c as usize]).as_data.parameter.ty;
+        let rst = self.ast_ref().at_const(sp).as_data.parameter.ty;
+        let rct = self.ast_ref().at_const(cp).as_data.parameter.ty;
+        if self.ast_ref().at_const(rst).kind != NodeKind::NODE_REFERENCE_TYPE {
             return true;
         }
-        let rpointee = unsafe (*self.cur_ast()).at_const(rst).as_data.indirect_type.ty;
+        let rpointee = self.ast_ref().at_const(rst).as_data.indirect_type.ty;
         let mut lts = Vector::<tok::Span>::new();
         self.tc_typenode_lifetimes(md.module, ps_pointee, &mut lts, 0);
         for i in 0..lts.len() {
@@ -3083,10 +3053,10 @@ extend tc::TypeChecker {
         if ct == NODE_NONE || rt == NODE_NONE || depth > 6 {
             return;
         }
-        let ca = self.mod_ast(cm);
-        let ra = self.cur_ast();
-        let cn = unsafe (*ca).at_const(ct);
-        let rn = unsafe (*ra).at_const(rt);
+        let ca = self.mod_ast_ref(cm);
+        let ra = self.ast_ref();
+        let cn = ca.at_const(ct);
+        let rn = ra.at_const(rt);
         if cn.kind != rn.kind {
             return;
         }
@@ -3123,24 +3093,24 @@ extend tc::TypeChecker {
             cs = cn.as_data.array_literal.elements;
             rs = rn.as_data.array_literal.elements;
         } else if cn.kind == NodeKind::NODE_TYPE_PATH {
-            let cd = unsafe (*ca).resolution_def(ct);
-            let rd = unsafe (*ra).resolution_def(rt);
+            let cd = ca.resolution_def(ct);
+            let rd = ra.resolution_def(rt);
             if cd.node == NODE_NONE || cd.node != rd.node || cd.module != rd.module || self.tc_path_is_self(
                 self.cur_module(),
                 rt,
             ) {
                 return;
             }
-            cs = unsafe (*ca).at_const(ct).as_data.type_path.args;
-            rs = unsafe (*ra).at_const(rt).as_data.type_path.args;
+            cs = ca.at_const(ct).as_data.type_path.args;
+            rs = ra.at_const(rt).as_data.type_path.args;
         }
         // Lifetime arguments pair by lifetime index and type arguments by type index; an unwritten
         // caller lifetime argument is elided.
         let mut nlt: u32 = 0;
         let mut nty: u32 = 0;
         for i in 0..cs.len {
-            let cid = unsafe (*ca).list(cs)[i as usize];
-            let is_lt = unsafe (*ca).at_const(cid).kind == NodeKind::NODE_LIFETIME;
+            let cid = ca.list(cs)[i as usize];
+            let is_lt = ca.at_const(cid).kind == NodeKind::NODE_LIFETIME;
             let rid = self.tc_nth_arg(rs, is_lt, pick(is_lt, nlt, nty));
             if !is_lt {
                 nty = nty + 1;
@@ -3160,11 +3130,11 @@ extend tc::TypeChecker {
     /// The `k`-th lifetime argument (`lts`) or type argument (otherwise) of current-module list `args`,
     /// or NODE_NONE.
     pub(package) fn tc_nth_arg(self: &Self, args: NodeList, lts: bool, k: u32) NodeId {
-        let a = self.cur_ast();
+        let a = self.ast_ref();
         let mut seen: u32 = 0;
         for i in 0..args.len {
-            let aid = unsafe (*a).list(args)[i as usize];
-            if unsafe (*a).at_const(aid).kind == NodeKind::NODE_LIFETIME == lts {
+            let aid = a.list(args)[i as usize];
+            if a.at_const(aid).kind == NodeKind::NODE_LIFETIME == lts {
                 if seen == k {
                     return aid;
                 }
@@ -3190,13 +3160,12 @@ extend tc::TypeChecker {
         if is_recv {
             return self.tc_param_shares_recv_region(md, recv_ty, c as i32, aid);
         }
-        let fa = self.mod_ast(md.module);
-        let params = unsafe (*fa).ext(md.node).function.params;
-        let pv_ty = unsafe (*fa).at_const(unsafe (*fa).list(params)[c as usize]).as_data.parameter.ty;
+        let params = self.mod_ast_ref(md.module).ext(md.node).function.params;
+        let pv_ty = self.mod_ast_ref(md.module).at_const(self.mod_ast_ref(md.module).list(params)[c as usize]).as_data.parameter.ty;
         if pv_ty == NODE_NONE {
             return false;
         }
-        let vt = self.decl_type_in(md.module, unsafe (*fa).list(params)[c as usize]);
+        let vt = self.decl_type_in(md.module, self.mod_ast_ref(md.module).list(params)[c as usize]);
         if vt != TYPE_NONE && self.type_at(vt).kind == TypeKind::TYPE_GENERIC {
             if self.tc_ref_covers_generic(ps_elem, self.type_at(vt).as_data.decl, self.type_at(vt).module) {
                 return true;
@@ -3216,21 +3185,20 @@ extend tc::TypeChecker {
     /// re-exposure through the closure value, and implicit mut-capture borrows. Everything the
     /// walk does after the closure body; shared with the tape replay.
     pub(package) fn bc_closure_caps(self: &mut Self, id: NodeId) {
-        let a = self.cur_ast();
-        let caps = unsafe (*a).ext(id).closure.captures;
-        let mut_caps = (unsafe (*a).ext(id).closure.mut_caps) as u64;
-        let ref_caps = (unsafe (*a).ext(id).closure.ref_caps) as u64;
+        let caps = self.ast_ref().ext(id).closure.captures;
+        let mut_caps = self.ast_ref().ext(id).closure.mut_caps as u64;
+        let ref_caps = self.ast_ref().ext(id).closure.ref_caps as u64;
         for i in 0..caps.len {
-            let cid = unsafe (*a).list(caps)[i as usize];
-            let cty = unsafe (*a).type_of(cid);
+            let cid = self.ast_ref().list(caps)[i as usize];
+            let cty = self.ast_ref().type_of(cid);
             let by_ptr = ((mut_caps | ref_caps) >> i as u64 & 1u64) != 0;
             if by_ptr || !self.tc_value_owns(cty) {
                 continue;
             }
             // Capture-of-moved is IR-owned (CAT_C_CAP).
             for f in 0..self.icx.nclos {
-                if self.tc_capture_index(unsafe self.icx.clos_stack[f as usize], cid) >= 0 {
-                    let sp = unsafe (*a).at_const(id).span;
+                if self.tc_capture_index(self.icx.clos_stack[f as usize], cid) >= 0 {
+                    let sp = self.ast_ref().at_const(id).span;
                     self.errors.emit_span(
                         dc::CANNOT_TAKE_OWNERSHIP_VALUE_ALSO_CAPTURED,
                         sp,
@@ -3240,10 +3208,7 @@ extend tc::TypeChecker {
                 }
             }
             for b in 0..self.nborrows {
-                if unsafe self.borrows[b as usize].root == cid && self.borrow_dead_after(
-                    unsafe self.borrows[b as usize],
-                    id,
-                ) {
+                if self.borrows[b as usize].root == cid && self.borrow_dead_after(self.borrows[b as usize], id) {
                     // Capture-while-borrowed is IR-owned.
                     self.borrow_tombstone_at(b);
                 }
@@ -3254,9 +3219,9 @@ extend tc::TypeChecker {
         // (origin = the closure node): storing or returning the closure carries them.
         let cap_bw = self.nborrows;
         for i in 0..caps.len {
-            let cid = unsafe (*a).list(caps)[i as usize];
+            let cid = self.ast_ref().list(caps)[i as usize];
             for b in 0..cap_bw {
-                let bb = unsafe self.borrows[b as usize];
+                let bb = self.borrows[b as usize];
                 if bb.binding == cid && bb.root != NODE_NONE {
                     self.borrow_push(bb.root, bb.kind, bb.place, id);
                 }
@@ -3271,8 +3236,8 @@ extend tc::TypeChecker {
             if (mut_caps >> i as u64 & 1u64) == 0 {
                 continue;
             }
-            let cid = unsafe (*a).list(caps)[i as usize];
-            let cty = unsafe (*a).type_of(cid);
+            let cid = self.ast_ref().list(caps)[i as usize];
+            let cty = self.ast_ref().type_of(cid);
             if cty == TYPE_NONE {
                 continue;
             }
@@ -3286,7 +3251,7 @@ extend tc::TypeChecker {
         // A BORROWED capture (`ref_caps`) is an implicit `&` of its local, held the same way.
         for i in 0..caps.len {
             if (ref_caps >> i as u64 & 1u64) != 0 {
-                let cid = unsafe (*a).list(caps)[i as usize];
+                let cid = self.ast_ref().list(caps)[i as usize];
                 self.borrow_push(cid, BORROW_SHARED, cid, id);
             }
         }
@@ -3295,15 +3260,15 @@ extend tc::TypeChecker {
     // Whether method name `mem` of a `.free()` call names the destructor: the prelude `Free`'s `free`
     // (through a bound, or an extend of `Free`), or the intrinsic derived one (no method resolved).
     fn free_is_destructor(self: &Self, mem: NodeId) bool {
-        let d = unsafe (*self.cur_ast()).resolution_def(mem);
+        let d = self.ast_ref().resolution_def(mem);
         if d.node == NODE_NONE {
             return true;
         }
-        let da = self.mod_ast(d.module);
+        let da = self.mod_ast_ref(d.module);
         let ext = self.enclosing(d.module, d.node, NodeKind::NODE_EXTEND);
         if ext != NODE_NONE {
-            let it = unsafe (*da).ext(ext).extend_def.interface_type;
-            return it != NODE_NONE && self.is_free_iface(unsafe (*da).resolution_def(it));
+            let it = da.ext(ext).extend_def.interface_type;
+            return it != NODE_NONE && self.is_free_iface(da.resolution_def(it));
         }
         let itf = self.enclosing(d.module, d.node, NodeKind::NODE_INTERFACE);
         return itf != NODE_NONE && self.is_free_iface(DefId { module: d.module, node: itf });
@@ -3313,8 +3278,7 @@ extend tc::TypeChecker {
     // the place is reached through a reference, not through a raw pointer (an unsafe drop in place),
     // and its value holds a Box (`tc_holds_box`). A destructor (a `free` method) frees its own parts.
     fn free_leaves_box(self: &mut Self, recv: NodeId) bool {
-        let a = self.cur_ast();
-        let mut vt = unsafe (*a).type_of(recv);
+        let mut vt = self.ast_ref().type_of(recv);
         if vt == TYPE_NONE || self.type_at(vt).kind == TypeKind::TYPE_POINTER {
             return false;
         }
@@ -3324,19 +3288,19 @@ extend tc::TypeChecker {
             vt = self.type_at(vt).as_data.elem;
         }
         let mut place = recv;
-        for _ in 0..unsafe (*a).nnodes() {
-            let pn = unsafe (*a).at_const(place);
+        for _ in 0..self.ast_ref().nnodes() {
+            let pn = self.ast_ref().at_const(place);
             let mut base = NODE_NONE;
-            if pn.kind == NodeKind::NODE_UNARY && unsafe pn.as_data.unary.op == TokenType::Star {
+            if pn.kind == NodeKind::NODE_UNARY && pn.as_unary().op == TokenType::Star {
                 base = pn.as_data.unary.operand;
-            } else if pn.kind == NodeKind::NODE_MEMBER && !unsafe pn.as_data.member.path {
+            } else if pn.kind == NodeKind::NODE_MEMBER && !pn.as_member().path {
                 base = pn.as_data.member.object;
             } else if pn.kind == NodeKind::NODE_INDEX {
                 base = pn.as_data.index.object;
             } else {
                 break;
             }
-            let bt = unsafe (*a).type_of(base);
+            let bt = self.ast_ref().type_of(base);
             if bt != TYPE_NONE && self.type_at(bt).kind == TypeKind::TYPE_POINTER {
                 return false;
             }
@@ -3349,9 +3313,9 @@ extend tc::TypeChecker {
             return false;
         }
         let f = self.icx.current_fn;
-        if f != NODE_NONE && unsafe (*a).at_const(f).kind == NodeKind::NODE_FUNCTION && unsafe (*a).ext(f).function.params.len >= 1 && span_is(
+        if f != NODE_NONE && self.ast_ref().at_const(f).kind == NodeKind::NODE_FUNCTION && self.ast_ref().ext(f).function.params.len >= 1 && span_is(
             self.mod_src(self.cur_module()),
-            unsafe (*a).at_const(unsafe (*a).ext_name(f)).as_data.name.text,
+            self.ast_ref().at_const(self.ast_ref().ext_name(f)).as_data.name.text,
             "free",
         ) {
             return false;
@@ -3368,31 +3332,28 @@ extend tc::TypeChecker {
         params: NodeList,
         returns: NodeList,
     ) {
-        let a = self.cur_ast();
-        let mem = unsafe (*a).at_const(callee_id).as_data.member.member;
-        let recv = unsafe (*a).at_const(callee_id).as_data.member.object;
+        let mem = self.ast_ref().at_const(callee_id).as_data.member.member;
+        let recv = self.ast_ref().at_const(callee_id).as_data.member.object;
         // A method returning a reference borrows its receiver (elision). If the receiver is a
         // TEMPORARY (an rvalue: a call/constructor result, not a named place), the returned
         // reference would outlive the temporary: today the temporary is kept alive to back it but
         // never freed (leak), and any other lowering would dangle. Reject it: bind the receiver to
         // a variable first. (`self`-by-value methods return an owned value, not a borrow of a temp.)
-        let rvk = self.type_at(unsafe (*a).type_of(recv)).kind;
+        let rvk = self.type_at(self.ast_ref().type_of(recv)).kind;
         let recv_is_owned_temp = !self.is_place(recv) && rvk != TypeKind::TYPE_REFERENCE && rvk != TypeKind::TYPE_POINTER;
         // A method that takes `self` by value cannot return a borrow of it (the callee would return a
         // reference to its own local): its reference result comes from the borrows the value holds,
         // which outlive the temporary (`m.entry(k).or_insert(0)`).
         let mut self_by_ref = true;
         if params.len >= 1 {
-            let fa1 = self.mod_ast(fmod);
-            let p0 = unsafe (*fa1).list(params)[0];
-            let pt = unsafe (*fa1).at_const(p0).as_data.parameter.ty;
-            self_by_ref = pt == NODE_NONE || unsafe (*fa1).at_const(pt).kind == NodeKind::NODE_REFERENCE_TYPE;
+            let p0 = self.mod_ast_ref(fmod).list(params)[0];
+            let pt = self.mod_ast_ref(fmod).at_const(p0).as_data.parameter.ty;
+            self_by_ref = pt == NODE_NONE || self.mod_ast_ref(fmod).at_const(pt).kind == NodeKind::NODE_REFERENCE_TYPE;
         }
         if returns.len == 1 && recv_is_owned_temp && self_by_ref {
-            let fa0 = self.mod_ast(fmod);
-            let r0 = unsafe (*fa0).list(returns)[0];
-            if unsafe (*fa0).at_const(r0).is_ref_type() {
-                let rsp = unsafe (*a).at_const(recv).span;
+            let r0 = self.mod_ast_ref(fmod).list(returns)[0];
+            if self.mod_ast_ref(fmod).at_const(r0).is_ref_type() {
+                let rsp = self.ast_ref().at_const(recv).span;
                 self.errors.emit_span(
                     dc::CANNOT_BORROW_INTO_TEMPORARY_VALUE_BIND,
                     rsp,
@@ -3400,21 +3361,21 @@ extend tc::TypeChecker {
                 );
             }
         }
-        let is_free = span_is(self.mod_src(self.cur_module()), unsafe (*a).at_const(mem).as_data.name.text, "free");
+        let is_free = span_is(self.mod_src(self.cur_module()), self.ast_ref().at_const(mem).as_data.name.text, "free");
         if is_free && self.free_is_destructor(mem) && self.free_leaves_box(recv) {
             self.errors.emit_span(
                 dc::CANNOT_FREE_BOX_THROUGH_REFERENCE,
-                unsafe (*a).at_const(recv).span,
+                self.ast_ref().at_const(recv).span,
                 format(
                     "cannot free a value that holds a Box through a reference: its owner frees it again; assign a new value or free the owner",
                 ),
             );
         }
         if is_free {
-            let rty = *self.type_at(unsafe (*a).type_of(recv));
+            let rty = *self.type_at(self.ast_ref().type_of(recv));
             let mut thru = NODE_NONE;
-            if rty.kind == TypeKind::TYPE_REFERENCE && unsafe (*a).at_const(recv).kind == NodeKind::NODE_IDENTIFIER {
-                let rd = unsafe (*a).resolution_def(recv);
+            if rty.kind == TypeKind::TYPE_REFERENCE && self.ast_ref().at_const(recv).kind == NodeKind::NODE_IDENTIFIER {
+                let rd = self.ast_ref().resolution_def(recv);
                 if rd.module == self.cur_module() {
                     thru = rd.node;
                 }
@@ -3424,14 +3385,14 @@ extend tc::TypeChecker {
             let mut through_owner = false;
             let mut i: u32 = 0;
             while thru != NODE_NONE && i < self.nborrows && !through_owner {
-                let b = unsafe self.borrows[i as usize];
+                let b = self.borrows[i as usize];
                 if b.binding == thru && b.root != NODE_NONE {
-                    let rk = unsafe (*a).at_const(b.root).kind;
+                    let rk = self.ast_ref().at_const(b.root).kind;
                     if rk == NodeKind::NODE_LET || rk == NodeKind::NODE_PATTERN_NAME || rk == NodeKind::NODE_IDENTIFIER || rk == NodeKind::NODE_FOR || rk == NodeKind::NODE_INLINE_FOR {
                         // A free THROUGH a reference binding never reaches the Core IR free access
                         // (the receiver operand is already a reference), so that case stays noisy.
                         if rty.kind == TypeKind::TYPE_REFERENCE {
-                            let rsp = unsafe (*a).at_const(recv).span;
+                            let rsp = self.ast_ref().at_const(recv).span;
                             self.errors.emit_span(
                                 dc::CANNOT_FREE_BORROWED_VALUE_OWNING_BINDING,
                                 rsp,
@@ -3444,45 +3405,44 @@ extend tc::TypeChecker {
                 i = i + 1;
             }
             if !through_owner && rty.kind != TypeKind::TYPE_POINTER && rty.kind != TypeKind::TYPE_REFERENCE && self.tc_type_is_free(
-                unsafe (*a).type_of(recv),
+                self.ast_ref().type_of(recv),
             ) {
                 self.tc_mark_move(recv);
             }
             return;
         }
-        let fa = self.mod_ast(fmod);
-        let p0 = unsafe (*fa).list(params)[0];
-        let pt = unsafe (*fa).at_const(p0).as_data.parameter.ty;
+        let p0 = self.mod_ast_ref(fmod).list(params)[0];
+        let pt = self.mod_ast_ref(fmod).at_const(p0).as_data.parameter.ty;
         let mut ptk = NodeKind::NODE_NONE_KIND;
         if pt != NODE_NONE {
-            ptk = unsafe (*fa).at_const(pt).kind;
+            ptk = self.mod_ast_ref(fmod).at_const(pt).kind;
         }
         if ptk != NodeKind::NODE_POINTER_TYPE && ptk != NodeKind::NODE_REFERENCE_TYPE {
             // A by-value `self` reached through a reference moves the referent out of it, which its owner
             // frees again: only a value that owns nothing may be copied out that way.
-            let rt = *self.type_at(unsafe (*a).type_of(recv));
+            let rt = *self.type_at(self.ast_ref().type_of(recv));
             if rt.kind == TypeKind::TYPE_REFERENCE && self.tc_value_owns(rt.as_data.elem) {
                 self.errors.emit_span(
                     dc::CANNOT_CALL_VALUE_SELF_METHOD_THROUGH,
-                    unsafe (*a).at_const(recv).span,
+                    self.ast_ref().at_const(recv).span,
                     format(
                         "cannot move a Free value out of a reference to call a by-value 'self' method (it would be freed twice); call it on the owner, or take '&self'",
                     ),
                 );
             }
-            if unsafe (*a).deref_use_at(mem) != null {
+            if self.ast_ref().deref_use_at(mem) != null {
                 self.borrow_report_conflict(recv, BORROW_SHARED, recv);
             }
         } else {
             let mut bk = BORROW_SHARED;
-            if unsafe (*fa).at_const(pt).as_data.indirect_type.qualifier == TypeQualifier::TYPE_QUAL_MUT {
+            if self.mod_ast_ref(fmod).at_const(pt).as_indirect_type().qualifier == TypeQualifier::TYPE_QUAL_MUT {
                 bk = BORROW_MUT;
             }
             let mut ret_ref = false;
             if returns.len == 1 {
-                let rr0 = unsafe (*fa).list(returns)[0];
-                let rtn = unsafe (*fa).slot_type_node(rr0);
-                ret_ref = rtn != NODE_NONE && unsafe (*fa).at_const(rtn).is_ref_type();
+                let rr0 = self.mod_ast_ref(fmod).list(returns)[0];
+                let rtn = self.mod_ast_ref(fmod).slot_type_node(rr0);
+                ret_ref = rtn != NODE_NONE && self.mod_ast_ref(fmod).at_const(rtn).is_ref_type();
             }
             if ret_ref {
                 self.borrow_create(recv, bk, recv);
@@ -3496,7 +3456,7 @@ extend tc::TypeChecker {
         if tyn == NODE_NONE {
             return tok::Span { start: 0, end: 0 };
         }
-        let n = unsafe (*self.cur_ast()).at_const(tyn);
+        let n = self.ast_ref().at_const(tyn);
         if !n.is_ref_type() {
             return tok::Span { start: 0, end: 0 };
         }
@@ -3506,6 +3466,6 @@ extend tc::TypeChecker {
     /// The typechecker's recorded callee for call `id`: fmod<<40 | fdecl<<8 | receiver-skip (the
     /// call_info side table); 0 = no resolution recorded, and bc_call skips the call-boundary analyses.
     pub(package) fn bc_call_info(self: &Self, id: NodeId) u64 {
-        return unsafe (*self.cur_ast()).call_info_of(id).unwrap_or(0u64);
+        return self.ast_ref().call_info_of(id).unwrap_or(0u64);
     }
 }

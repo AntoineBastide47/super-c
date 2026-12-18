@@ -289,7 +289,7 @@ const fn is_math_int(a: &Ast, ty: TypeId) bool {
     if t.kind != TypeKind::TYPE_BUILTIN {
         return false;
     }
-    let bt = unsafe t.as_data.builtin;
+    let bt = t.builtin();
     return bt == BuiltinType::BT_INT || bt == BuiltinType::BT_NAT;
 }
 
@@ -299,7 +299,7 @@ const fn resolve_const_int(b: &CoreBody, blk: BlockId, x: OperandId, a: &Ast) (b
     let o = b.operand(x);
     if o.kind == OP_CONST && b.constant(o.data).kind == CK_INT {
         let ct = *a.type_at(b.constant(o.data).ty);
-        let csg = ct.kind == TypeKind::TYPE_BUILTIN && !bt_is_unsigned(unsafe ct.as_data.builtin);
+        let csg = ct.kind == TypeKind::TYPE_BUILTIN && !bt_is_unsigned(ct.builtin());
         return true, b.constant(o.data).val as u64, csg;
     }
     if o.kind != OP_COPY && o.kind != OP_MOVE {
@@ -330,7 +330,7 @@ const fn resolve_const_int(b: &CoreBody, blk: BlockId, x: OperandId, a: &Ast) (b
                     let ct = *a.type_at(b.constant(so.data).ty);
                     found = true;
                     val = cv;
-                    csg = ct.kind == TypeKind::TYPE_BUILTIN && !bt_is_unsigned(unsafe ct.as_data.builtin);
+                    csg = ct.kind == TypeKind::TYPE_BUILTIN && !bt_is_unsigned(ct.builtin());
                     continue;
                 }
             }
@@ -579,8 +579,8 @@ fn note_compare(b: &mut CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: 
         let lx = *a.type_at(tx);
         let ly = *a.type_at(ty);
         if lx.kind == TypeKind::TYPE_BUILTIN && ly.kind == TypeKind::TYPE_BUILTIN {
-            let btx = unsafe lx.as_data.builtin;
-            let bty = unsafe ly.as_data.builtin;
+            let btx = lx.builtin();
+            let bty = ly.builtin();
             let wx = bt_int_width(btx, ptr32);
             let wy = bt_int_width(bty, ptr32);
             let sgx = !bt_is_unsigned(btx);
@@ -645,7 +645,7 @@ fn note_compare(b: &mut CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: 
     if ly.kind != TypeKind::TYPE_BUILTIN {
         return;
     }
-    let bt = unsafe ly.as_data.builtin;
+    let bt = ly.builtin();
     let w = bt_int_width(bt, ptr32);
     if w == 0 || w > 64 {
         return;

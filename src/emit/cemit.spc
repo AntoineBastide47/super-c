@@ -1135,7 +1135,7 @@ extend CEmit {
         at: TypeId,
         lim: u32,
     ) {
-        let y = *unsafe (*self.p().module_ast_const(am)).type_at(at);
+        let y = *self.p().module_ast_const(am).type_at(at);
         if y.kind == TypeKind::TYPE_GENERIC && y.module == pm && y.as_data.decl == pnode {
             return;
         }
@@ -1163,27 +1163,27 @@ extend CEmit {
         if ext == NODE_NONE {
             return;
         }
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         if y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *unsafe (*self.p().module_ast_const(rm)).instance(y.as_data.inst);
+            let it = *self.p().module_ast_const(rm).instance(y.as_data.inst);
             self.bind_recv(snap, em, ext, rm, &it);
         }
         let ea = self.p().module_ast_const(em);
-        let itn = unsafe (*ea).ext(ext).extend_def.interface_type;
-        if unsafe (*ea).at_const(itn).kind != NodeKind::NODE_TYPE_PATH {
+        let itn = ea.ext(ext).extend_def.interface_type;
+        if ea.at_const(itn).kind != NodeKind::NODE_TYPE_PATH {
             return;
         }
-        let targs = unsafe (*ea).at_const(itn).as_data.type_path.args;
-        let igens = unsafe (*self.p().module_ast_const(iface.module)).ext(iface.node).interface_def.generics;
+        let targs = ea.at_const(itn).as_data.type_path.args;
+        let igens = self.p().module_ast_const(iface.module).ext(iface.node).interface_def.generics;
         let l0 = snap.len() as u32;
         let mut g: u32 = 0;
         while g < targs.len && g < igens.len {
-            let at = unsafe (*ea).type_of(unsafe (*ea).list(targs)[g as usize]);
+            let at = ea.type_of(ea.list(targs)[g as usize]);
             if at != TYPE_NONE {
                 self.push_bind(
                     snap,
                     iface.module,
-                    unsafe (*self.p().module_ast_const(iface.module)).list(igens)[g as usize],
+                    self.p().module_ast_const(iface.module).list(igens)[g as usize],
                     em,
                     at,
                     l0,
@@ -1199,13 +1199,13 @@ extend CEmit {
     // through. Node NODE_NONE when at most one conformance applies (the by-name lookup finds it).
     fn conf_for_args(self: &mut Self, rm: ModuleId, rt: TypeId, pm: ModuleId, iit: &TyInstance) DefId {
         let none = DefId { module: 0, node: NODE_NONE };
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         let mut rit = TyInstance { module: y.module, decl: NODE_NONE, n: 0 };
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
             rit.decl = y.as_data.decl;
-        } else if unsafe (*self.p().module_ast_const(rm)).targs_of(rt, &mut rit) {} else if y.kind == TypeKind::TYPE_BUILTIN {
+        } else if self.p().module_ast_const(rm).targs_of(rt, &mut rit) {} else if y.kind == TypeKind::TYPE_BUILTIN {
             rit.module = self.p().core_module;
-            rit.decl = self.p().builtin_decl(unsafe y.as_data.builtin);
+            rit.decl = self.p().builtin_decl(y.builtin());
         }
         if rit.decl == NODE_NONE {
             return none;
@@ -1230,9 +1230,9 @@ extend CEmit {
             let em = (e >> 32) as ModuleId;
             let iid = e as NodeId;
             let da = self.p().module_ast_const(em);
-            let ed = unsafe (*da).ext(iid).extend_def;
-            let ir0 = unsafe (*da).resolution_def(ed.interface_type);
-            let tg = unsafe (*da).resolution_def(ed.target_type);
+            let ed = da.ext_extend(iid);
+            let ir0 = da.resolution_def(ed.interface_type);
+            let tg = da.resolution_def(ed.target_type);
             if ir0.module != iit.module || ir0.node != iit.decl || tg.module != rit.module || tg.node != rit.decl {
                 continue;
             }
@@ -1253,18 +1253,18 @@ extend CEmit {
             }
             // The conformance's whole argument list, defaults included, as the checker recorded it
             // on the interface path (`dyn I<args>`).
-            let dt = unsafe (*da).type_of(ed.interface_type);
+            let dt = da.type_of(ed.interface_type);
             let mut same = dt != TYPE_NONE;
             if same {
-                let di = *unsafe (*da).instance(unsafe (*da).type_at(dt).as_data.inst);
+                let di = *da.instance(da.type_at(dt).as_data.inst);
                 same = di.n == iit.n;
                 let mut k: u8 = 0;
                 while same && k < di.n {
                     let mut g1 = TYPE_NONE;
                     let mut g2 = TYPE_NONE;
-                    same = self.mg.ground(em, unsafe di.args[k as usize], pm, &mut g1) && self.mg.ground(
+                    same = self.mg.ground(em, di.args[k as usize], pm, &mut g1) && self.mg.ground(
                         pm,
-                        unsafe iit.args[k as usize],
+                        iit.args[k as usize],
                         pm,
                         &mut g2,
                     ) && g1 == g2;
@@ -1288,21 +1288,18 @@ extend CEmit {
                 continue;
             }
             let da = self.p().module_ast_const(xm as ModuleId);
-            let items = unsafe (*da).at_const((*da).root).as_data.program.items;
+            let items = da.at_const(da.root).as_data.program.items;
             for i in 0..items.len {
-                let iid = unsafe (*da).list(items)[i as usize];
-                if unsafe (*da).at_const(iid).kind != NodeKind::NODE_EXTEND || self.p().is_gen_tmpl_ext(
-                    xm as ModuleId,
-                    iid,
-                ) {
+                let iid = da.list(items)[i as usize];
+                if da.at_const(iid).kind != NodeKind::NODE_EXTEND || self.p().is_gen_tmpl_ext(xm as ModuleId, iid) {
                     continue;
                 }
-                let ed = unsafe (*da).ext(iid).extend_def;
-                if ed.interface_type == NODE_NONE || unsafe (*da).at_const(ed.interface_type).kind != NodeKind::NODE_TYPE_PATH {
+                let ed = da.ext_extend(iid);
+                if ed.interface_type == NODE_NONE || da.at_const(ed.interface_type).kind != NodeKind::NODE_TYPE_PATH {
                     continue;
                 }
-                let ir0 = unsafe (*da).resolution_def(ed.interface_type);
-                let tg = unsafe (*da).resolution_def(ed.target_type);
+                let ir0 = da.resolution_def(ed.interface_type);
+                let tg = da.resolution_def(ed.target_type);
                 let key = conf_key(ir0.module, ir0.node, tg.module, tg.node);
                 self.conf_ix.entry(key).or_default().push(xm as u64 << 32 | iid as u64);
             }
@@ -1316,26 +1313,26 @@ extend CEmit {
     fn bind_recv(self: &Self, snap: &mut Vector<mbe::MSub>, em: ModuleId, ext: NodeId, am: ModuleId, it: &TyInstance) {
         let g0 = snap.len() as u32;
         let ea = self.p().module_ast_const(em);
-        let eg = unsafe (*ea).ext(ext).extend_def.generics;
-        let pat = unsafe (*ea).type_of(unsafe (*ea).ext(ext).extend_def.target_type);
-        if ext_is_identity(unsafe &*ea, pat, unsafe &*ea, em, ext) {
+        let eg = ea.ext(ext).extend_def.generics;
+        let pat = ea.type_of(ea.ext(ext).extend_def.target_type);
+        if ext_is_identity(ea, pat, ea, em, ext) {
             let mut gi: u32 = 0;
             while gi < eg.len && gi as u8 < it.n {
-                self.push_bind(snap, em, unsafe (*ea).list(eg)[gi as usize], am, unsafe it.args[gi as usize], g0);
+                self.push_bind(snap, em, ea.list(eg)[gi as usize], am, it.args[gi as usize], g0);
                 gi += 1;
             }
         } else {
             let mut pi = TyInstance {};
-            let _ = unsafe (*ea).targs_of(pat, &mut pi);
-            let np = ext_arity(unsafe &*ea, ext, pi.n);
+            let _ = ea.targs_of(pat, &mut pi);
+            let np = ext_arity(ea, ext, pi.n);
             let mut j: u32 = 0;
             while j < np && j < it.n {
-                let x = xarg_of(unsafe &*ea, unsafe pi.args[j as usize], unsafe &*ea, em, eg);
-                let at = unsafe it.args[j as usize];
+                let x = xarg_of(ea, pi.args[j as usize], ea, em, eg);
+                let at = it.args[j as usize];
                 if x.kind == XA_PARAM {
-                    self.push_bind(snap, em, unsafe (*ea).list(eg)[x.par as usize], am, at, g0);
+                    self.push_bind(snap, em, ea.list(eg)[x.par as usize], am, at, g0);
                 } else if x.kind == XA_FORM {
-                    let gid = unsafe (*ea).list(eg)[x.par as usize];
+                    let gid = ea.list(eg)[x.par as usize];
                     let gbt = self.p().const_param_bt(em, gid);
                     let mut v: i64 = 0;
                     let mut vbt = BuiltinType::BT_COUNT;
@@ -1356,10 +1353,10 @@ extend CEmit {
             }
         }
         let ra = self.p().module_ast_const(it.module);
-        let sg = unsafe (*ra).ext(it.decl).aggregate.generics;
+        let sg = ra.ext(it.decl).aggregate.generics;
         let mut gj: u32 = 0;
         while gj < sg.len && gj as u8 < it.n {
-            self.push_bind(snap, it.module, unsafe (*ra).list(sg)[gj as usize], am, unsafe it.args[gj as usize], g0);
+            self.push_bind(snap, it.module, ra.list(sg)[gj as usize], am, it.args[gj as usize], g0);
             gj += 1;
         }
     }
@@ -1372,7 +1369,7 @@ extend CEmit {
     // The prelude `str` view type.
     const fn is_str_ty(self: &Self, rm: ModuleId, rt: TypeId) bool {
         let a = self.p().module_ast_const(rm);
-        let y = *unsafe (*a).type_at(rt);
+        let y = *a.type_at(rt);
         return y.kind == TypeKind::TYPE_STRUCT && self.is_prelude(y.module, y.as_data.decl, "str");
     }
 
@@ -1382,11 +1379,7 @@ extend CEmit {
         if rt == TYPE_NONE || t != tt::TokenType::LessThan && t != tt::TokenType::LessThanEqual && t != tt::TokenType::GreaterThan && t != tt::TokenType::GreaterThanEqual {
             return "";
         }
-        return mbe::if_s(
-            unsafe (*self.p().module_ast_const(rm)).type_at(rt).kind == TypeKind::TYPE_POINTER,
-            "(uintptr_t)",
-            "",
-        );
+        return mbe::if_s(self.p().module_ast_const(rm).type_at(rt).kind == TypeKind::TYPE_POINTER, "(uintptr_t)", "");
     }
 
     // The C-visible fixed-array length of the value a place denotes, or -1: the recorded types may
@@ -1417,35 +1410,35 @@ extend CEmit {
         let da = self.p().module_ast_const(dm);
         // Named field: `sub` is the NODE_FIELD. Tuple member: `sub` is NODE_NONE and `data` is the index.
         let ftn = if pj.sub != NODE_NONE {
-            if unsafe (*da).at_const(pj.sub).kind != NodeKind::NODE_FIELD {
+            if da.at_const(pj.sub).kind != NodeKind::NODE_FIELD {
                 return 0 - 1;
             }
-            unsafe (*da).at_const(pj.sub).as_data.field.ty
+            da.at_const(pj.sub).as_data.field.ty
         } else {
             let decl = self.agg_decl_res(rm, rt);
             if decl == NODE_NONE {
                 return 0 - 1;
             }
-            let ms = unsafe (*da).ext(decl).aggregate.members;
+            let ms = da.ext(decl).aggregate.members;
             if pj.data >= ms.len {
                 return 0 - 1;
             }
-            unsafe (*da).list(ms)[pj.data as usize]
+            da.list(ms)[pj.data as usize]
         };
-        let ftl = unsafe (*da).type_of(ftn);
+        let ftl = da.type_of(ftn);
         if ftl == TYPE_NONE {
             return 0 - 1;
         }
-        let yF = *unsafe (*da).type_at(ftl);
+        let yF = *da.type_at(ftl);
         if yF.kind != TypeKind::TYPE_ARRAY {
             return 0 - 1;
         }
         // A symbolic field length folds under the aggregate instance's arguments.
-        let ay = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let ay = *self.p().module_ast_const(rm).type_at(rt);
         let mut nb: usize = 0;
         if yF.arr_sym() && ay.kind == TypeKind::TYPE_INSTANCE {
-            let it = *unsafe (*self.p().module_ast_const(rm)).instance(ay.as_data.inst);
-            nb = self.mg.push_generics(dm, unsafe (*da).ext(it.decl).aggregate.generics, rm, &it);
+            let it = *self.p().module_ast_const(rm).instance(ay.as_data.inst);
+            nb = self.mg.push_generics(dm, da.ext(it.decl).aggregate.generics, rm, &it);
         }
         let n = self.mg.arr_len(dm, &yF);
         self.mg.pop_subs(nb);
@@ -1479,15 +1472,15 @@ extend CEmit {
     // no function, has no such parameter or leaves it untyped.
     fn param_decl_ty(self: &Self, d: DefId, i: u32) TypeId {
         let fa = self.p().module_ast_const(d.module);
-        let fnn = unsafe (*fa).at_const(d.node);
-        if fnn.kind != NodeKind::NODE_FUNCTION || i >= unsafe (*fa).ext(d.node).function.params.len {
+        let fnn = fa.at_const(d.node);
+        if fnn.kind != NodeKind::NODE_FUNCTION || i >= fa.ext(d.node).function.params.len {
             return TYPE_NONE;
         }
-        let pn = unsafe (*fa).at_const(unsafe (*fa).list(unsafe (*fa).ext(d.node).function.params)[i as usize]);
+        let pn = fa.at_const(fa.list(fa.ext(d.node).function.params)[i as usize]);
         if pn.kind != NodeKind::NODE_PARAMETER || pn.as_data.parameter.ty == NODE_NONE {
             return TYPE_NONE;
         }
-        return unsafe (*fa).type_of(pn.as_data.parameter.ty);
+        return fa.type_of(pn.as_data.parameter.ty);
     }
 
     // Does parameter `i` of `callee` take its argument by value, not as a reference or pointer (a
@@ -1497,12 +1490,12 @@ extend CEmit {
         if pty == TYPE_NONE {
             return missing;
         }
-        let mut pk = unsafe (*self.p().module_ast_const(callee.module)).type_at(pty).kind;
+        let mut pk = self.p().module_ast_const(callee.module).type_at(pty).kind;
         if pk == TypeKind::TYPE_GENERIC {
             let mut xm = callee.module;
             let mut xt = pty;
             if self.mg.resolve(callee.module, pty, &mut xm, &mut xt) {
-                pk = unsafe (*self.p().module_ast_const(xm)).type_at(xt).kind;
+                pk = self.p().module_ast_const(xm).type_at(xt).kind;
             }
         }
         return pk != TypeKind::TYPE_REFERENCE && pk != TypeKind::TYPE_POINTER;
@@ -1518,8 +1511,8 @@ extend CEmit {
         let mut rt = b.operand(opid).ty;
         if rt != TYPE_NONE && (callee0.node == NODE_NONE || self.param_decl_kind(callee0, i) == TypeKind::TYPE_ARRAY) {
             self.rty(b, rt, &mut rm, &mut rt);
-            let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
-            if y.kind == TypeKind::TYPE_ARRAY && unsafe (*self.p().module_ast_const(rm)).type_at(y.as_data.arr.elem).kind == TypeKind::TYPE_ARRAY {
+            let y = *self.p().module_ast_const(rm).type_at(rt);
+            if y.kind == TypeKind::TYPE_ARRAY && self.p().module_ast_const(rm).type_at(y.as_data.arr.elem).kind == TypeKind::TYPE_ARRAY {
                 dst.push_str("(");
                 if !self.mg.param_ctype(rm, y.as_data.arr.elem, "(*)", dst) {
                     return self.fail("ctype");
@@ -1545,7 +1538,7 @@ extend CEmit {
         if pty == TYPE_NONE {
             return TYPE_NEVER;
         }
-        return unsafe (*self.p().module_ast_const(d.module)).type_at(pty).kind;
+        return self.p().module_ast_const(d.module).type_at(pty).kind;
     }
 
     fn emit_call_arg_i(self: &mut Self, b: &ir::CoreBody, callee0: DefId, i: u32, opid: ir::OperandId, dst: &mut String) bool {
@@ -1589,7 +1582,7 @@ extend CEmit {
         }
         // A reference the call reads the value through (`want_val`).
         for _ in 0..4 {
-            let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+            let y = *self.p().module_ast_const(rm).type_at(rt);
             if y.kind != TypeKind::TYPE_REFERENCE {
                 break;
             }
@@ -1617,10 +1610,8 @@ extend CEmit {
             callee = self.mg.last_method_def;
         }
         let fa = self.p().module_ast_const(callee.module);
-        let fnn = unsafe (*fa).at_const(callee.node);
-        if fnn.kind == NodeKind::NODE_FUNCTION && i >= unsafe (*fa).ext(callee.node).function.params.len && unsafe (*fa).ext(
-            callee.node,
-        ).function.is_variadic() {
+        let fnn = fa.at_const(callee.node);
+        if fnn.kind == NodeKind::NODE_FUNCTION && i >= fa.ext(callee.node).function.params.len && fa.ext(callee.node).function.is_variadic() {
             return self.emit_vararg(b, opid, dst);
         }
         if self.extern_fn(callee) && self.wrap_ptr(b, b.operand(opid).ty) {
@@ -1642,23 +1633,21 @@ extend CEmit {
         let mut want_val = false; // the param takes the VALUE: reference args deref
         let mut param_box = false; // the param's own pointee IS a Box or a generic: no deref hop
         if fnn.kind == NodeKind::NODE_FUNCTION {
-            let ps = unsafe (*fa).ext(callee.node).function.params;
+            let ps = fa.ext(callee.node).function.params;
             if i < ps.len {
-                let pn = unsafe (*fa).at_const(unsafe (*fa).list(ps)[i as usize]);
+                let pn = fa.at_const(fa.list(ps)[i as usize]);
                 if pn.kind == NodeKind::NODE_PARAMETER && pn.as_data.parameter.ty != NODE_NONE {
-                    let mut pty = unsafe (*fa).type_of(pn.as_data.parameter.ty);
+                    let mut pty = fa.type_of(pn.as_data.parameter.ty);
                     let mut fap = fa;
                     // A GENERIC param decides shapes by its BOUND type under the active
                     // substitution (T = &i64 is a reference param, not a by-value one); an
                     // UNRESOLVED generic decides nothing, so the lowered operand's shape stands.
                     // An associated type (`T::Output`) is known per instance only, like a parameter.
-                    if pty != TYPE_NONE && (unsafe (*fap).type_at(pty).kind == TypeKind::TYPE_GENERIC || unsafe (*fap).type_at(
-                        pty,
-                    ).kind == TypeKind::TYPE_ASSOC) {
+                    if pty != TYPE_NONE && (fap.type_at(pty).kind == TypeKind::TYPE_GENERIC || fap.type_at(pty).kind == TypeKind::TYPE_ASSOC) {
                         let mut xm = callee.module;
                         let mut xt = pty;
                         let grounded = self.mg.resolve(callee.module, pty, &mut xm, &mut xt);
-                        let xk = unsafe (*self.p().module_ast_const(xm)).type_at(xt).kind;
+                        let xk = self.p().module_ast_const(xm).type_at(xt).kind;
                         if grounded && xk != TypeKind::TYPE_GENERIC && xk != TypeKind::TYPE_ASSOC {
                             pty = xt;
                             fap = self.p().module_ast_const(xm);
@@ -1666,18 +1655,16 @@ extend CEmit {
                             pty = TYPE_NONE;
                         }
                     }
-                    if pty != TYPE_NONE && unsafe (*fap).type_at(pty).kind != TypeKind::TYPE_REFERENCE && unsafe (*fap).type_at(
-                        pty,
-                    ).kind != TypeKind::TYPE_POINTER {
+                    if pty != TYPE_NONE && fap.type_at(pty).kind != TypeKind::TYPE_REFERENCE && fap.type_at(pty).kind != TypeKind::TYPE_POINTER {
                         want_val = true;
                         // A wide-literal arg into a SCALAR param (a `from` widening shim) fits
                         // one limb by construction.
-                        if unsafe (*fap).type_at(pty).kind == TypeKind::TYPE_BUILTIN {
+                        if fap.type_at(pty).kind == TypeKind::TYPE_BUILTIN {
                             // Every unit includes <tgmath.h>, whose math names are type-generic: an
                             // `f32` argument to an `f64` parameter of a function with such a C name (a
                             // binding, or an `@export` of wasm's libm) would call the `float` function,
                             // so the widening is spelled.
-                            if unsafe (*fap).type_at(pty).as_data.builtin == BuiltinType::BT_F64 && self.is_f32(
+                            if fap.type_at(pty).builtin() == BuiltinType::BT_F64 && self.is_f32(
                                 b,
                                 self.operand_ty(b, opid),
                             ) {
@@ -1686,15 +1673,10 @@ extend CEmit {
                                 dst.push_str(")");
                                 return okd;
                             }
-                            if self.extern_fn(callee) && self.emit_int_arg(
-                                b,
-                                opid,
-                                unsafe (*fap).type_at(pty).as_data.builtin,
-                                dst,
-                            ) {
+                            if self.extern_fn(callee) && self.emit_int_arg(b, opid, fap.type_at(pty).builtin(), dst) {
                                 return true;
                             }
-                            let pbt = unsafe (*fap).type_at(pty).as_data.builtin;
+                            let pbt = fap.type_at(pty).builtin();
                             let abt = self.int_builtin(b, self.operand_ty(b, opid));
                             if self.extern_fn(callee) && b.operand(opid).kind != ir::OP_CONST && abt != pbt && bt_int_width(
                                 abt,
@@ -1716,7 +1698,7 @@ extend CEmit {
                                 let c0 = b.constant(op0.data);
                                 if c0.kind == ir::CK_WIDE {
                                     let aW = self.p().module_ast_const(b.module);
-                                    let wW = *unsafe (*aW).wide_lits.at(c0.val as usize);
+                                    let wW = *aW.wide_lits.at(c0.val as usize);
                                     dst.push_str("0x");
                                     dst.push_hex(wW.limbs[0], false);
                                     dst.push_str("ULL");
@@ -1725,15 +1707,15 @@ extend CEmit {
                             }
                         }
                     }
-                    if pty != TYPE_NONE && unsafe (*fap).type_at(pty).kind == TypeKind::TYPE_REFERENCE {
+                    if pty != TYPE_NONE && fap.type_at(pty).kind == TypeKind::TYPE_REFERENCE {
                         want_ref = true;
-                        let pe = unsafe (*fap).type_at(pty).as_data.elem;
-                        if pe != TYPE_NONE && unsafe (*fap).type_at(pe).kind == TypeKind::TYPE_GENERIC {
+                        let pe = fap.type_at(pty).as_data.elem;
+                        if pe != TYPE_NONE && fap.type_at(pe).kind == TypeKind::TYPE_GENERIC {
                             // A generic pointee binds to the argument's own type (a Deref coercion
                             // the checker chose is already in the operand): no hop either.
                             param_box = true;
-                        } else if pe != TYPE_NONE && unsafe (*fap).type_at(pe).kind == TypeKind::TYPE_INSTANCE {
-                            let pit = *unsafe (*fap).instance(unsafe (*fap).type_at(pe).as_data.inst);
+                        } else if pe != TYPE_NONE && fap.type_at(pe).kind == TypeKind::TYPE_INSTANCE {
+                            let pit = *fap.instance(fap.type_at(pe).as_data.inst);
                             param_box = self.is_prelude(pit.module, pit.decl, "Box");
                         }
                     }
@@ -1746,7 +1728,7 @@ extend CEmit {
                 let mut rm0 = b.module;
                 let mut rt0 = aty0;
                 self.rty(b, aty0, &mut rm0, &mut rt0);
-                if unsafe (*self.p().module_ast_const(rm0)).type_at(rt0).kind == TypeKind::TYPE_REFERENCE {
+                if self.p().module_ast_const(rm0).type_at(rt0).kind == TypeKind::TYPE_REFERENCE {
                     dst.push_str("(*");
                     let ok0 = self.emit_operand(b, opid, dst);
                     dst.push_str(")");
@@ -1759,14 +1741,14 @@ extend CEmit {
         let mut rm = b.module;
         let mut rt = aty;
         self.rty(b, aty, &mut rm, &mut rt);
-        let mut ay = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let mut ay = *self.p().module_ast_const(rm).type_at(rt);
         let mut through_ref = false;
         if ay.kind == TypeKind::TYPE_REFERENCE || ay.kind == TypeKind::TYPE_POINTER {
             // A reference arg may still need the Box hop: peel one level and check.
             let mut em2 = rm;
             let mut et2 = ay.as_data.elem;
             if self.mg.resolve(rm, ay.as_data.elem, &mut em2, &mut et2) {
-                let ey = *unsafe (*self.p().module_ast_const(em2)).type_at(et2);
+                let ey = *self.p().module_ast_const(em2).type_at(et2);
                 if ey.kind == TypeKind::TYPE_INSTANCE {
                     rm = em2;
                     rt = et2;
@@ -1782,7 +1764,7 @@ extend CEmit {
         // Box<T> receivers deref through their owning pointer.
         if ay.kind == TypeKind::TYPE_INSTANCE {
             let a2 = self.p().module_ast_const(rm);
-            let it = *unsafe (*a2).instance(ay.as_data.inst);
+            let it = *a2.instance(ay.as_data.inst);
             if !param_box && self.is_prelude(it.module, it.decl, "Box") {
                 // A folded definition (`&b`) binds looser than the member access.
                 let op9 = b.operand(opid);
@@ -1820,7 +1802,7 @@ extend CEmit {
             // Never-typed temps hold no value (their writers do not return).
             return true;
         }
-        return y.kind == TypeKind::TYPE_BUILTIN && unsafe y.as_data.builtin == BuiltinType::BT_VOID;
+        return y.kind == TypeKind::TYPE_BUILTIN && y.builtin() == BuiltinType::BT_VOID;
     }
 
     // A body value with no C storage: unit-like (no value exists) or zero-sized (the value exists
@@ -1831,10 +1813,10 @@ extend CEmit {
         if t == TYPE_NONE {
             return true;
         }
-        let y = *unsafe (*self.p().module_ast_const(b.module)).type_at(t);
+        let y = *self.p().module_ast_const(b.module).type_at(t);
         if y.kind == TypeKind::TYPE_BUILTIN {
             // `int` and `nat` exist in ghost code only: a skipped contract's temporaries.
-            let bt = unsafe y.as_data.builtin;
+            let bt = y.builtin();
             return bt == BuiltinType::BT_VOID || bt == BuiltinType::BT_INT || bt == BuiltinType::BT_NAT;
         }
         if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_FUNCTION || y.kind == TypeKind::TYPE_DYN {
@@ -1909,7 +1891,7 @@ extend CEmit {
         let mut rm = b.module;
         let mut rt = t;
         self.rty(b, t, &mut rm, &mut rt);
-        return *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        return *self.p().module_ast_const(rm).type_at(rt);
     }
 
     // The element count of `(b.module, t)` when it resolves to an array (a symbolic length folded
@@ -1918,7 +1900,7 @@ extend CEmit {
         let mut rm = b.module;
         let mut rt = t;
         self.rty(b, t, &mut rm, &mut rt);
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         if y.kind != TypeKind::TYPE_ARRAY {
             return -1;
         }
@@ -1955,17 +1937,17 @@ extend CEmit {
     fn drop_emits_nothing(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
         let pl = b.place(t.a);
         let a = self.p().module_ast_const(b.module);
-        let uk = unsafe (*a).type_at(pl.ty).kind;
+        let uk = a.type_at(pl.ty).kind;
         if uk == TypeKind::TYPE_POINTER || uk == TypeKind::TYPE_REFERENCE {
             return false;
         }
-        if unsafe (*a).type_concrete(pl.ty) {
+        if a.type_concrete(pl.ty) {
             return !self.is_destructible(b.module, pl.ty);
         }
         let mut rm = b.module;
         let mut rt = pl.ty;
         self.rty(b, pl.ty, &mut rm, &mut rt);
-        let rk = unsafe (*self.p().module_ast_const(rm)).type_at(rt).kind;
+        let rk = self.p().module_ast_const(rm).type_at(rt).kind;
         if rk == TypeKind::TYPE_POINTER || rk == TypeKind::TYPE_REFERENCE {
             return true;
         }
@@ -1974,17 +1956,17 @@ extend CEmit {
 
     const fn agg_module_res(self: &Self, rm: ModuleId, rt: TypeId) ModuleId {
         let a = self.p().module_ast_const(rm);
-        let y = *unsafe (*a).type_at(rt);
+        let y = *a.type_at(rt);
         if y.kind == TypeKind::TYPE_INSTANCE {
-            return unsafe (*a).instance(y.as_data.inst).module;
+            return a.instance(y.as_data.inst).module;
         }
         return y.module;
     }
     const fn agg_decl_res(self: &Self, rm: ModuleId, rt: TypeId) NodeId {
         let a = self.p().module_ast_const(rm);
-        let y = *unsafe (*a).type_at(rt);
+        let y = *a.type_at(rt);
         if y.kind == TypeKind::TYPE_INSTANCE {
-            return unsafe (*a).instance(y.as_data.inst).decl;
+            return a.instance(y.as_data.inst).decl;
         }
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
             return y.as_data.decl;
@@ -2088,7 +2070,7 @@ extend CEmit {
         if self.lir.is_none() || self.mg.macro_on || (self.backends[m as usize] & (BK_CT | BK_LIR)) != BK_CT || d.node == NODE_NONE {
             return false;
         }
-        return unsafe (*self.p().module_ast_const(d.module)).attr_of(d.node, AttrKind::ATTR_CONSTANT_TIME) != null;
+        return self.p().module_ast_const(d.module).attr_of(d.node, AttrKind::ATTR_CONSTANT_TIME) != null;
     }
 
     // Lower body `b` (symbol `name`; a closure's when `cnode` names it) to LIR with the bindings the
@@ -2239,7 +2221,7 @@ extend CEmit {
                 let sb = *self.mg.subs.at(i);
                 if !self.is_std(sb.pm) {
                     m = sb.pm;
-                    sp = unsafe (*self.p().module_ast_const(m)).at_const(sb.pnode).span;
+                    sp = self.p().module_ast_const(m).at_const(sb.pnode).span;
                     break;
                 }
             }
@@ -2302,7 +2284,7 @@ extend CEmit {
 
     fn emit_fn_inner(self: &mut Self, b: &ir::CoreBody, name: str) bool {
         self.arr_ret = false;
-        self.cur_tail_call = b.owner.node != NODE_NONE && unsafe (*self.p().module_ast_const(b.owner.module)).attr_of(
+        self.cur_tail_call = b.owner.node != NODE_NONE && self.p().module_ast_const(b.owner.module).attr_of(
             b.owner.node,
             AttrKind::ATTR_TAIL_CALL,
         ) != null;
@@ -2458,10 +2440,8 @@ extend CEmit {
         }
         {
             // A DEFINED variadic keeps its `...` tail (va_start in a fixed-args fn is a C error).
-            let on9 = unsafe (*self.p().module_ast_const(b.owner.module)).at_const(b.owner.node);
-            if on9.kind == NodeKind::NODE_FUNCTION && unsafe (*self.p().module_ast_const(b.owner.module)).ext(
-                b.owner.node,
-            ).function.is_variadic() && np9 != 0 {
+            let on9 = self.p().module_ast_const(b.owner.module).at_const(b.owner.node);
+            if on9.kind == NodeKind::NODE_FUNCTION && self.p().module_ast_const(b.owner.module).ext(b.owner.node).function.is_variadic() && np9 != 0 {
                 self.out.push_str(", ...");
             }
         }
@@ -2478,7 +2458,7 @@ extend CEmit {
             return false;
         }
         self.out.push_str(" {\n");
-        if (unsafe (*self.p().module_ast_const(b.owner.module)).unsafe_claims(b.owner.node) & UNSAFE_NAKED) != 0 {
+        if (self.p().module_ast_const(b.owner.module).unsafe_claims(b.owner.node) & UNSAFE_NAKED) != 0 {
             return self.emit_naked_body(b, &fname, hstart, hhead);
         }
         self.dispatch_prologue(b, name, split, ret_void, &pnames, true);
@@ -2555,11 +2535,11 @@ extend CEmit {
                 continue;
             }
             let fa = self.p().module_ast_const(t.callee.module);
-            let cn = unsafe (*fa).at_const(t.callee.node);
+            let cn = fa.at_const(t.callee.node);
             if cn.kind != NodeKind::NODE_FUNCTION {
                 continue;
             }
-            let sp = unsafe (*fa).at_const((*fa).ext(t.callee.node).function.name).as_data.name.text;
+            let sp = fa.at_const(fa.ext(t.callee.node).function.name).as_data.name.text;
             let nm = self.p().modules.at(t.callee.module as usize).source.as_str().slice(
                 sp.start as usize,
                 sp.end as usize,
@@ -2639,11 +2619,11 @@ extend CEmit {
         let mut rm = b.module;
         let mut rt = t;
         self.rty(b, t, &mut rm, &mut rt);
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         if y.kind != TypeKind::TYPE_INSTANCE {
             return false;
         }
-        let it = *unsafe (*self.p().module_ast_const(rm)).instance(y.as_data.inst);
+        let it = *self.p().module_ast_const(rm).instance(y.as_data.inst);
         return self.is_prelude(it.module, it.decl, "SliceMut");
     }
 
@@ -2656,10 +2636,10 @@ extend CEmit {
         if self.no_split || self.mg.macro_on || self.ct_only(b) {
             return false;
         }
-        let fnn = unsafe (*self.p().module_ast_const(b.owner.module)).at_const(b.owner.node);
-        if fnn.kind != NodeKind::NODE_FUNCTION || unsafe (*self.p().module_ast_const(b.owner.module)).ext(b.owner.node).function.is_extern() || unsafe (*self.p().module_ast_const(
+        let fnn = self.p().module_ast_const(b.owner.module).at_const(b.owner.node);
+        if fnn.kind != NodeKind::NODE_FUNCTION || self.p().module_ast_const(b.owner.module).ext(b.owner.node).function.is_extern() || self.p().module_ast_const(
             b.owner.module,
-        )).ext(b.owner.node).function.is_variadic() {
+        ).ext(b.owner.node).function.is_variadic() {
             return false;
         }
         for i in 0..b.args {
@@ -2683,13 +2663,13 @@ extend CEmit {
             c = self.mg.last_method_def;
         }
         let ca = self.p().module_ast_const(c.module);
-        let fnn = unsafe (*ca).at_const(c.node);
-        if fnn.kind != NodeKind::NODE_FUNCTION || unsafe (*ca).ext(c.node).function.is_extern() || unsafe (*ca).ext(
+        let fnn = ca.at_const(c.node);
+        if fnn.kind != NodeKind::NODE_FUNCTION || ca.ext(c.node).function.is_extern() || ca.ext(c.node).function.is_variadic() || ca.ext(
             c.node,
-        ).function.is_variadic() || unsafe (*ca).ext(c.node).function.body == NODE_NONE || self.ct_def(c.module, c) {
+        ).function.body == NODE_NONE || self.ct_def(c.module, c) {
             return false;
         }
-        return unsafe (*ca).attr_of(c.node, AttrKind::ATTR_SIMD_IMPL) == null;
+        return ca.attr_of(c.node, AttrKind::ATTR_SIMD_IMPL) == null;
     }
 
     // Does argument `i` (operand `opid`) of a direct call of `callee0` pass a `[]mut T` by value, the
@@ -2719,7 +2699,7 @@ extend CEmit {
         let mut rm = b.module;
         let mut rt = b.local(l).ty;
         self.rty(b, rt, &mut rm, &mut rt);
-        let py = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let py = *self.p().module_ast_const(rm).type_at(rt);
         return py.kind == TypeKind::TYPE_REFERENCE && py.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 && !b.local(l).is_mutable && !self.mg.is_zst(
             rm,
             py.as_data.elem,
@@ -2734,13 +2714,13 @@ extend CEmit {
         let mut rm = b.module;
         let mut rt = t;
         self.rty(b, t, &mut rm, &mut rt);
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
-        let it = *unsafe (*self.p().module_ast_const(rm)).instance(y.as_data.inst);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
+        let it = *self.p().module_ast_const(rm).instance(y.as_data.inst);
         let da = self.p().module_ast_const(it.module);
-        let f0 = unsafe (*da).list(unsafe (*da).ext(it.decl).aggregate.members)[0];
-        let fty = unsafe (*da).type_of(unsafe (*da).at_const(f0).as_data.field.ty);
-        let nb = self.mg.push_generics(it.module, unsafe (*da).ext(it.decl).aggregate.generics, rm, &it);
-        let elem = unsafe (*da).type_at(fty).as_data.elem;
+        let f0 = da.list(da.ext(it.decl).aggregate.members)[0];
+        let fty = da.type_of(da.at_const(f0).as_data.field.ty);
+        let nb = self.mg.push_generics(it.module, da.ext(it.decl).aggregate.generics, rm, &it);
+        let elem = da.type_at(fty).as_data.elem;
         let mut d = self.sget();
         d.push_str(mbe::if_s(restrict_ok && !self.mg.is_zst(it.module, elem), "restrict ", ""));
         d.push_str("__sc_sp");
@@ -2855,7 +2835,7 @@ extend CEmit {
     // it may be a function-like macro of an included header, which must not expand in the definition or
     // its prototype.
     fn decl_name(self: &Self, b: &ir::CoreBody, name: str, o: &mut String) {
-        let pinned = unsafe (*self.p().module_ast_const(b.owner.module)).attr_of(b.owner.node, AttrKind::ATTR_EXPORT) != null;
+        let pinned = self.p().module_ast_const(b.owner.module).attr_of(b.owner.node, AttrKind::ATTR_EXPORT) != null;
         if pinned {
             o.push_str("(");
         }
@@ -3014,21 +2994,21 @@ extend CEmit {
             return;
         }
         let a = self.p().module_ast_const(m);
-        let nd = unsafe (*a).at_const(node);
+        let nd = a.at_const(node);
         let mut nn = NODE_NONE;
         if nd.kind == NodeKind::NODE_FUNCTION {
-            nn = unsafe (*a).ext_name(node);
+            nn = a.ext_name(node);
         } else if nd.kind == NodeKind::NODE_CONST {
             nn = nd.as_data.const_def.name;
         } else if nd.kind == NodeKind::NODE_STRUCT || nd.kind == NodeKind::NODE_ENUM {
-            nn = unsafe (*a).ext_name(node);
+            nn = a.ext_name(node);
         } else if nd.kind == NodeKind::NODE_VARIANT {
             nn = nd.as_data.variant.name;
         }
         if nn == NODE_NONE {
             return;
         }
-        let sp = unsafe (*a).at_const(nn).as_data.name.text;
+        let sp = a.at_const(nn).as_data.name.text;
         let mut s = self.sget();
         self.mg.ident(m, sp, &mut s);
         self.sx_reserved.insert(fnv(&s), 1);
@@ -3058,8 +3038,8 @@ extend CEmit {
         if am == cm && at == ct {
             return true;
         }
-        let ay = *unsafe (*self.p().module_ast_const(am)).type_at(at);
-        let cy = *unsafe (*self.p().module_ast_const(cm)).type_at(ct);
+        let ay = *self.p().module_ast_const(am).type_at(at);
+        let cy = *self.p().module_ast_const(cm).type_at(ct);
         if ptr_mode {
             let aptr = ay.kind == TypeKind::TYPE_POINTER || ay.kind == TypeKind::TYPE_REFERENCE;
             let cptr = cy.kind == TypeKind::TYPE_POINTER || cy.kind == TypeKind::TYPE_REFERENCE;
@@ -3106,8 +3086,8 @@ extend CEmit {
         let mut sm = b.module;
         let mut st = src;
         self.rty(b, src, &mut sm, &mut st);
-        let dy = *unsafe (*self.p().module_ast_const(dm)).type_at(dt);
-        let sy = *unsafe (*self.p().module_ast_const(sm)).type_at(st);
+        let dy = *self.p().module_ast_const(dm).type_at(dt);
+        let sy = *self.p().module_ast_const(sm).type_at(st);
         if dy.kind != TypeKind::TYPE_ARRAY || sy.kind != TypeKind::TYPE_ARRAY || self.mg.arr_len(dm, &dy) <= 0 || self.filled_len(
             b,
             slocal,
@@ -3629,7 +3609,7 @@ extend CEmit {
         let mut at = TYPE_NONE;
         let _ = self.bin_op_ty(b, rv.a, &mut am, &mut at);
         if at != TYPE_NONE {
-            let ay = *unsafe (*self.p().module_ast_const(am)).type_at(at);
+            let ay = *self.p().module_ast_const(am).type_at(at);
             if ay.kind == TypeKind::TYPE_POINTER {
                 let mut em = am;
                 let mut et = ay.as_data.elem;
@@ -3681,7 +3661,7 @@ extend CEmit {
         if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE {
             return true;
         }
-        return y.kind == TypeKind::TYPE_BUILTIN && unsafe y.as_data.builtin != BuiltinType::BT_VOID;
+        return y.kind == TypeKind::TYPE_BUILTIN && y.builtin() != BuiltinType::BT_VOID;
     }
 
     // Pure, scalar rvalue kinds whose result is a self-contained C expression (parenthesized or
@@ -4420,7 +4400,7 @@ extend CEmit {
     // parameter is not `self` has no receiver. A destination is no such position: C evaluates it
     // unordered with the call.
     fn call_new_read(self: &Self, b: &ir::CoreBody, t: &ir::Terminator, l: u32) bool {
-        let first: u32 = if t.callee.node != NODE_NONE && unsafe (*self.p().module_ast_const(t.callee.module)).at_const(
+        let first: u32 = if t.callee.node != NODE_NONE && self.p().module_ast_const(t.callee.module).at_const(
             t.callee.node,
         ).kind == NodeKind::NODE_FUNCTION && !self.self_first(t.callee) {
             0
@@ -5189,11 +5169,11 @@ extend CEmit {
             }
             if q != ir::IR_NONE {
                 ok = ok && self.fused_lanes(b, q, pre);
-                unsafe a[i as usize].format_into("__sc_v{}", q);
+                a[i as usize].format_into("__sc_v{}", q);
             } else {
                 ok = ok && self.emit_operand(b, opid, unsafe &mut a[i as usize]);
                 if vec {
-                    unsafe a[i as usize].push_str(".l[__sc_i]");
+                    a[i as usize].push_str(".l[__sc_i]");
                 }
             }
         }
@@ -5474,7 +5454,7 @@ extend CEmit {
         if y.kind == TypeKind::TYPE_NEVER || y.kind == TypeKind::TYPE_ARRAY && self.arr_n(b, t) <= 0 {
             return false;
         }
-        return !(y.kind == TypeKind::TYPE_BUILTIN && unsafe y.as_data.builtin == BuiltinType::BT_VOID);
+        return !(y.kind == TypeKind::TYPE_BUILTIN && y.builtin() == BuiltinType::BT_VOID);
     }
 
     // Whether statement `si` (`dst = src`, both vectors) runs right after the one definition of
@@ -6192,8 +6172,8 @@ extend CEmit {
             if d.item.node == NODE_NONE || Ast::in_body(d.item.node) {
                 return false;
             }
-            let n = unsafe (*self.p().module_ast_const(d.item.module)).at_const(d.item.node);
-            return n.kind == NodeKind::NODE_FUNCTION || n.kind == NodeKind::NODE_GENERIC_PARAM || n.kind == NodeKind::NODE_CONST && !unsafe n.as_data.const_def.is_static_mut && !unsafe n.as_data.const_def.is_extern;
+            let n = self.p().module_ast_const(d.item.module).at_const(d.item.node);
+            return n.kind == NodeKind::NODE_FUNCTION || n.kind == NodeKind::NODE_GENERIC_PARAM || n.kind == NodeKind::NODE_CONST && !n.as_const_def().is_static_mut && !n.as_const_def().is_extern;
         }
         if esc[l as usize] || self.cap_on && l >= self.cap_base && l < b.returns + b.args {
             return false;
@@ -7102,7 +7082,7 @@ extend CEmit {
             }
         }
         if ct.callee.node != NODE_NONE {
-            let ca = unsafe &*self.p().module_ast_const(ct.callee.module);
+            let ca = self.p().module_ast_const(ct.callee.module);
             let cn = ca.at_const(ct.callee.node);
             if cn.kind != NodeKind::NODE_FUNCTION {
                 return false;
@@ -7146,11 +7126,11 @@ extend CEmit {
             ctV = b.operand(ct.a).ty;
             envV = self.mg.subs.len();
         }
-        let cy = *unsafe (*self.p().module_ast_const(cmV)).type_at(ctV);
+        let cy = *self.p().module_ast_const(cmV).type_at(ctV);
         if !cy.fn_sig() {
             return false;
         }
-        let ca = unsafe &*self.p().module_ast_const(cmV);
+        let ca = self.p().module_ast_const(cmV);
         if ca.sig_len(&cy, false) != b.args || ca.sig_len(&cy, true) != 1 {
             return false;
         }
@@ -7249,7 +7229,7 @@ extend CEmit {
             return false;
         }
         let y = self.rty_y(b, t);
-        return y.kind == TypeKind::TYPE_BUILTIN && unsafe y.as_data.builtin == BuiltinType::BT_BOOL;
+        return y.kind == TypeKind::TYPE_BUILTIN && y.builtin() == BuiltinType::BT_BOOL;
     }
 
     // The condition text without one redundant enclosing paren pair. An inlined comparison already
@@ -7295,7 +7275,7 @@ extend CEmit {
             return v;
         }
         let y = self.rty_y(b, ty);
-        if y.kind == TypeKind::TYPE_BUILTIN && (unsafe y.as_data.builtin) as u8 >= BuiltinType::BT_I8 as u8 && (unsafe y.as_data.builtin) as u8 <= BuiltinType::BT_ISIZE as u8 {
+        if y.kind == TypeKind::TYPE_BUILTIN && y.builtin() as u8 >= BuiltinType::BT_I8 as u8 && y.builtin() as u8 <= BuiltinType::BT_ISIZE as u8 {
             return v - 4294967296;
         }
         return v;
@@ -8141,7 +8121,7 @@ extend CEmit {
             return true;
         }
         self.arr_ret = false;
-        self.cur_tail_call = b.owner.node != NODE_NONE && unsafe (*self.p().module_ast_const(b.owner.module)).attr_of(
+        self.cur_tail_call = b.owner.node != NODE_NONE && self.p().module_ast_const(b.owner.module).attr_of(
             b.owner.node,
             AttrKind::ATTR_TAIL_CALL,
         ) != null;
@@ -8218,7 +8198,7 @@ extend CEmit {
                 if pty == TYPE_NONE {
                     continue;
                 }
-                let py = *unsafe (*self.p().module_ast_const(tm.callee.module)).type_at(pty);
+                let py = *self.p().module_ast_const(tm.callee.module).type_at(pty);
                 if py.kind == TypeKind::TYPE_REFERENCE && py.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
                     return true;
                 }
@@ -8251,7 +8231,7 @@ extend CEmit {
         env_out: &mut String,
     ) bool {
         let ca = self.p().module_ast_const(cm);
-        let cf = unsafe &*(*ca).closure_fact(cnode);
+        let cf = unsafe &*ca.closure_fact(cnode);
         let np = cf.nparams;
         let ncaps = cf.ncaps;
         if b.args != np + ncaps {
@@ -8264,7 +8244,7 @@ extend CEmit {
         self.setup_locals(b);
         self.pr.stop(prb::P_DECL, dm);
         for k in 0..ncaps {
-            let csp = unsafe (*ca).caps_of(cf)[k as usize].name;
+            let csp = unsafe ca.caps_of(cf)[k as usize].name;
             if csp.end <= csp.start {
                 return self.fail("closure-cap-name");
             }
@@ -8490,15 +8470,15 @@ extend CEmit {
             }
             // A concrete result with storage decides without the scan of the reads.
             let ca = self.p().module_ast_const(tm.callee.module);
-            let fd = unsafe (*ca).at_const(tm.callee.node);
-            if fd.kind != NodeKind::NODE_FUNCTION || unsafe (*ca).ext(tm.callee.node).function.returns.len < 2 {
+            let fd = ca.at_const(tm.callee.node);
+            if fd.kind != NodeKind::NODE_FUNCTION || ca.ext(tm.callee.node).function.returns.len < 2 {
                 stored.set(r, true);
                 continue;
             }
-            let rs = unsafe (*ca).ext(tm.callee.node).function.returns;
+            let rs = ca.ext(tm.callee.node).function.returns;
             for i in 0..rs.len {
-                let rt = unsafe (*ca).type_of(unsafe (*ca).slot_type_node(unsafe (*ca).list(rs)[i as usize]));
-                if unsafe (*ca).type_concrete(rt) && !self.mg.is_zst(tm.callee.module, rt) {
+                let rt = ca.type_of(ca.slot_type_node(ca.list(rs)[i as usize]));
+                if ca.type_concrete(rt) && !self.mg.is_zst(tm.callee.module, rt) {
                     stored.set(r, true);
                 }
             }
@@ -8561,8 +8541,8 @@ extend CEmit {
                 continue;
             }
             let ca = self.p().module_ast_const(tm.callee.module);
-            let fd = unsafe (*ca).at_const(tm.callee.node);
-            if fd.kind != NodeKind::NODE_FUNCTION || unsafe (*ca).ext(tm.callee.node).function.returns.len < 2 {
+            let fd = ca.at_const(tm.callee.node);
+            if fd.kind != NodeKind::NODE_FUNCTION || ca.ext(tm.callee.node).function.returns.len < 2 {
                 continue;
             }
             // Through a vtable the results arrive in the slot's carrier: the interface's result list
@@ -8575,14 +8555,14 @@ extend CEmit {
                 if !self.dyn_iface_inst(dm0, dt0, tm.callee, &mut it) {
                     return false;
                 }
-                let ifn = unsafe (*self.p().module_ast_const(it.module)).ext(it.decl).interface_def;
+                let ifn = self.p().module_ast_const(it.module).ext(it.decl).interface_def;
                 let nb = self.mg.push_generics(it.module, ifn.generics, dm0, &it);
                 let mut tys = Vector::<TypeId>::new();
                 let mut rtys = Vector::<TypeId>::new();
                 let ok = self.slot_types(
                     tm.callee.module,
-                    unsafe (*ca).ext(tm.callee.node).function.params,
-                    unsafe (*ca).ext(tm.callee.node).function.returns,
+                    ca.ext(tm.callee.node).function.params,
+                    ca.ext(tm.callee.node).function.returns,
                     1,
                     &mut tys,
                     &mut rtys,
@@ -8641,7 +8621,7 @@ extend CEmit {
             if dp.base != l || dp.proj_len != 0 {
                 continue;
             }
-            if unsafe (*self.p().module_ast_const(t.callee.module)).at_const(t.callee.node).kind != NodeKind::NODE_FUNCTION {
+            if self.p().module_ast_const(t.callee.module).at_const(t.callee.node).kind != NodeKind::NODE_FUNCTION {
                 continue;
             }
             let rt = self.fn_ret_ty(t.callee.module, t.callee.node);
@@ -8710,8 +8690,8 @@ extend CEmit {
         }
         let am = self.agg_module(b, rv.target);
         let sa = self.p().module_ast_const(am);
-        let is_tuple = unsafe (*sa).ext(sdecl).aggregate.is_tuple;
-        let ms = unsafe (*sa).ext(sdecl).aggregate.members;
+        let is_tuple = sa.ext_agg(sdecl).is_tuple;
+        let ms = sa.ext(sdecl).aggregate.members;
         if ms.len != rv.b {
             return self.fail("agg-arity");
         }
@@ -8743,7 +8723,7 @@ extend CEmit {
                         continue;
                     }
                 }
-                let fid = unsafe (*sa).list(ms)[i as usize];
+                let fid = sa.list(ms)[i as usize];
                 fnm.clear();
                 if is_tuple {
                     fnm.push_str("_");
@@ -8796,7 +8776,7 @@ extend CEmit {
         }
         let am = self.agg_module(b, rv.target);
         let ea = self.p().module_ast_const(am);
-        let vn = unsafe (*ea).at_const(rv.item.node);
+        let vn = ea.at_const(rv.item.node);
         let pl = vn.as_data.variant.payload;
         if pl.len != rv.b {
             return self.fail("agg-arity");
@@ -8826,15 +8806,11 @@ extend CEmit {
             mem.clear();
             mem.push_string(&lhs);
             mem.push_str(".payload.");
-            self.mg.ident(am, unsafe (*ea).at_const(vn.as_data.variant.name).as_data.name.text, &mut mem);
+            self.mg.ident(am, ea.at_const(vn.as_data.variant.name).as_data.name.text, &mut mem);
             mem.push_str(".");
-            let pid = unsafe (*ea).list(pl)[i as usize];
-            if unsafe vn.as_data.variant.struct_payload && unsafe (*ea).at_const(pid).kind == NodeKind::NODE_FIELD {
-                self.mg.ident(
-                    am,
-                    unsafe (*ea).at_const(unsafe (*ea).at_const(pid).as_data.field.name).as_data.name.text,
-                    &mut mem,
-                );
+            let pid = ea.list(pl)[i as usize];
+            if vn.as_variant().struct_payload && ea.at_const(pid).kind == NodeKind::NODE_FIELD {
+                self.mg.ident(am, ea.at_const(ea.at_const(pid).as_data.field.name).as_data.name.text, &mut mem);
             } else {
                 mem.push_str("_");
                 mem.push_u64(i);
@@ -9048,9 +9024,9 @@ extend CEmit {
                 let mut rmS = b.module;
                 let mut rtS = b.place(s.place).ty;
                 self.rty(b, b.place(s.place).ty, &mut rmS, &mut rtS);
-                let yS = *unsafe (*self.p().module_ast_const(rmS)).type_at(rtS);
+                let yS = *self.p().module_ast_const(rmS).type_at(rtS);
                 if yS.kind == TypeKind::TYPE_INSTANCE {
-                    let itS = *unsafe (*self.p().module_ast_const(rmS)).instance(yS.as_data.inst);
+                    let itS = *self.p().module_ast_const(rmS).instance(yS.as_data.inst);
                     if (self.is_prelude(itS.module, itS.decl, "Slice") || self.is_prelude(
                         itS.module,
                         itS.decl,
@@ -9130,7 +9106,7 @@ extend CEmit {
                 let mut omD = b.module;
                 let mut otD = b.operand(rv0.a).ty;
                 self.rty(b, b.operand(rv0.a).ty, &mut omD, &mut otD);
-                if unsafe (*self.p().module_ast_const(omD)).type_at(otD).kind == TypeKind::TYPE_FUNCTION {
+                if self.p().module_ast_const(omD).type_at(otD).kind == TypeKind::TYPE_FUNCTION {
                     return self.emit_dyn_env_store(o, b, s, &rv0, omD, otD);
                 }
             }
@@ -9479,7 +9455,7 @@ extend CEmit {
         let mut rm = b.module;
         let mut rt = t;
         self.rty(b, t, &mut rm, &mut rt);
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         if !y.is_vec() {
             return false;
         }
@@ -9488,7 +9464,7 @@ extend CEmit {
             let mut em = rm;
             let mut et = y.as_data.arr.elem;
             let _ = self.mg.resolve(rm, y.as_data.arr.elem, &mut em, &mut et);
-            *bt = unsafe (*self.p().module_ast_const(em)).type_at(et).as_data.builtin;
+            *bt = self.p().module_ast_const(em).type_at(et).builtin();
         }
         return *n > 0;
     }
@@ -9518,7 +9494,7 @@ extend CEmit {
         if rv.kind == ir::RV_SIMD {
             nops = rv.b;
             for i in 0..nops {
-                unsafe ops[i as usize] = b.oper_arg((rv.a + i) as usize);
+                ops[i as usize] = b.oper_arg((rv.a + i) as usize);
             }
         } else if rv.kind == ir::RV_BINARY {
             nops = 2;
@@ -9538,11 +9514,11 @@ extend CEmit {
         let mut rbt = BuiltinType::BT_VOID;
         let mut obt = BuiltinType::BT_VOID;
         for i in 0..nops {
-            let opid = unsafe ops[i as usize];
+            let opid = ops[i as usize];
             let mut on: i64 = 0;
             let ot = b.operand(opid).ty;
-            unsafe lanes[i as usize] = self.vec_ty(b, ot, &mut on, &mut obt) && self.rty_y(b, ot).kind == TypeKind::TYPE_SIMD;
-            if unsafe lanes[i as usize] && (n == 0 || c == ir::SIMD_CHOOSE) {
+            lanes[i as usize] = self.vec_ty(b, ot, &mut on, &mut obt) && self.rty_y(b, ot).kind == TypeKind::TYPE_SIMD;
+            if lanes[i as usize] && (n == 0 || c == ir::SIMD_CHOOSE) {
                 n = on;
                 bt = obt;
             }
@@ -9550,8 +9526,8 @@ extend CEmit {
             let q = self.fused_local(b, opid);
             if q != ir::IR_NONE {
                 ok = ok && self.fused_lanes(b, q, &mut pre);
-                unsafe sp[i as usize].format_into("__sc_v{}", q);
-                unsafe fz[i as usize] = true;
+                sp[i as usize].format_into("__sc_v{}", q);
+                fz[i as usize] = true;
             } else {
                 ok = ok && self.emit_operand(b, opid, unsafe &mut sp[i as usize]);
             }
@@ -9582,7 +9558,7 @@ extend CEmit {
                 pn = rn;
                 pbt = rbt;
             } else {
-                let _ = self.vec_ty(b, b.operand(unsafe ops[vi]).ty, &mut pn, &mut pbt);
+                let _ = self.vec_ty(b, b.operand(ops[vi]).ty, &mut pn, &mut pbt);
             }
             vp.pl = self.vplan(
                 ir::OP_SIMD + pick(ld, ir::SIMD_LOAD, ir::SIMD_STORE) as u32,
@@ -9670,7 +9646,7 @@ extend CEmit {
             let hc = n as u64 * lane_bytes(bt) / 16;
             for j in 0..hc {
                 for h in 0..2u64 {
-                    o.format_into("  {}.c[{}] = {}", d.as_str(), h * hc + j, unsafe sp[h as usize].as_str());
+                    o.format_into("  {}.c[{}] = {}", d.as_str(), h * hc + j, sp[h as usize].as_str());
                     if hc > 1 {
                         o.format_into(".c[{}]", j);
                     }
@@ -9716,9 +9692,9 @@ extend CEmit {
         let mut rm = b.module;
         let mut rt = rv.target;
         self.rty(b, rv.target, &mut rm, &mut rt);
-        let ry = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let ry = *self.p().module_ast_const(rm).type_at(rt);
         if ry.kind == TypeKind::TYPE_BUILTIN {
-            rbt = unsafe ry.as_data.builtin;
+            rbt = ry.builtin();
         } else {
             let _ = self.vec_ty(b, rv.target, &mut rn, &mut rbt);
         }
@@ -9740,13 +9716,13 @@ extend CEmit {
         for i in 0..rv.b {
             let ot = b.operand(b.oper_arg((rv.a + i) as usize)).ty;
             let k = self.rty_y(b, ot).kind;
-            if k != TypeKind::TYPE_SIMD && k != TypeKind::TYPE_ARRAY && !plain_spelling(unsafe sp[i as usize].as_str()) {
+            if k != TypeKind::TYPE_SIMD && k != TypeKind::TYPE_ARRAY && !plain_spelling(&sp[i as usize]) {
                 let mut nm = String::new();
                 nm.format_into("__sc_o{}", i);
                 o.push_str("  ");
                 ok = ok && self.ty_c(b.module, ot, &nm, o);
-                o.format_into(" = {};\n", unsafe sp[i as usize].as_str());
-                unsafe sp[i as usize] = nm;
+                o.format_into(" = {};\n", sp[i as usize].as_str());
+                sp[i as usize] = nm;
             }
         }
         let raw = self.vec_addr_taken(b, s.place, rv);
@@ -9858,7 +9834,7 @@ extend CEmit {
                     let mut xn: i64 = 0;
                     let mut ib = BuiltinType::BT_VOID;
                     let _ = self.vec_ty(b, b.operand(b.oper_arg((rv.a + 1) as usize)).ty, &mut xn, &mut ib);
-                    let m = unsafe sp[(op.arity - 2) as usize].as_str();
+                    let m = sp[(op.arity - 2) as usize].as_str();
                     let unchecked = c == ir::SIMD_GATHER_UNCHECKED;
                     checked = unchecked || self.index_check_planned(o, &sp[0], &sp[1], m, n, ib);
                     let ge = self.ventry_whole(
@@ -10365,8 +10341,8 @@ extend CEmit {
         let op = ir::simd_op(c);
         let s = sp[0].as_str();
         let st = sp[1].as_str();
-        let m = unsafe sp[(op.arity - 2) as usize].as_str();
-        let v = unsafe sp[(op.arity - 1) as usize].as_str();
+        let m = sp[(op.arity - 2) as usize].as_str();
+        let v = sp[(op.arity - 1) as usize].as_str();
         let store = op.rule == ir::SR_MSTORE;
         let gat = c == ir::SIMD_GATHER || c == ir::SIMD_SCATTER || c == ir::SIMD_GATHER_UNCHECKED;
         let lp = "  for (uint32_t __sc_i = 0; __sc_i < ";
@@ -10661,9 +10637,9 @@ extend CEmit {
             let mut rm = b.module;
             let mut rt = rv.target;
             self.rty(b, rv.target, &mut rm, &mut rt);
-            let ry = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+            let ry = *self.p().module_ast_const(rm).type_at(rt);
             if ry.kind == TypeKind::TYPE_BUILTIN {
-                r = unsafe ry.as_data.builtin;
+                r = ry.builtin();
             } else {
                 let mut rn: i64 = 0;
                 if !self.vec_ty(b, rv.target, &mut rn, &mut r) {
@@ -10753,12 +10729,12 @@ extend CEmit {
     // The bytes of parameter `i` of table entry `e` (its result for VP_RET).
     fn entry_bytes(self: &mut Self, e: u32, i: u32) u64 {
         let en = *self.p().simd_table.at(e as usize);
-        let a = unsafe &*self.p().module_ast_const(en.module);
+        let a = self.p().module_ast_const(en.module);
         let f = a.ext(en.node).function;
         let tn = if i == VP_RET {
-            a.slot_type_node(unsafe a.list(f.returns)[0])
+            a.slot_type_node(a.list(f.returns)[0])
         } else {
-            a.at_const(unsafe a.list(f.params)[i as usize]).as_data.parameter.ty
+            a.at_const(a.list(f.params)[i as usize]).as_data.parameter.ty
         };
         let lo = self.mg.layout_sub(en.module, a.type_of(tn));
         return pick(lo.ok, lo.size, 0);
@@ -10767,12 +10743,12 @@ extend CEmit {
     // The C declaration of `name` at parameter `i` of table entry `e` (its result for VP_RET).
     fn entry_ty(self: &mut Self, e: u32, i: u32, name: str, o: &mut String) bool {
         let en = *self.p().simd_table.at(e as usize);
-        let a = unsafe &*self.p().module_ast_const(en.module);
+        let a = self.p().module_ast_const(en.module);
         let f = a.ext(en.node).function;
         let tn = if i == VP_RET {
-            a.slot_type_node(unsafe a.list(f.returns)[0])
+            a.slot_type_node(a.list(f.returns)[0])
         } else {
-            a.at_const(unsafe a.list(f.params)[i as usize]).as_data.parameter.ty
+            a.at_const(a.list(f.params)[i as usize]).as_data.parameter.ty
         };
         return self.ty_c(en.module, a.type_of(tn), name, o);
     }
@@ -10854,13 +10830,13 @@ extend CEmit {
         let chunked = split && !vp.raw && self.mg.vec_chunked(pl.chunks * 16, 16);
         let mut inp: [bool; 3] = [false; 3];
         for i in 0..na {
-            unsafe inp[i as usize] = chunked && unsafe vp.kinds[i as usize] == VK_VEC && self.entry_bytes(pl.entry, i) == 16;
+            inp[i as usize] = chunked && vp.kinds[i as usize] == VK_VEC && self.entry_bytes(pl.entry, i) == 16;
         }
         let rin = chunked && vp.res == VR_VEC && vp.nsteps == 0 && self.entry_bytes(re, VP_RET) == 16;
         if vp.res == VR_LANES && !vp.top {
             // The comparison's lane masks outlive this statement: its `choose` follows (`straight`);
             // narrowed, they are the last cast's chunks.
-            let ne = pick(vp.nsteps > 0, unsafe vp.narrow[(vp.nsteps - pick(vp.nsteps > 0, 1u32, 0u32)) as usize], re);
+            let ne = pick(vp.nsteps > 0, vp.narrow[(vp.nsteps - pick(vp.nsteps > 0, 1u32, 0u32)) as usize], re);
             for k in 0..pl.chunks >> vp.npairs.count_ones() as u64 {
                 o.push_str("  ");
                 ok = ok && self.entry_ty(ne as u32, VP_RET, format("{}_{}", d, k).as_str(), o);
@@ -10875,15 +10851,10 @@ extend CEmit {
             // form's pointer may address it or the result. Pointers, masks and scalars are spelled at
             // each call.
             for i in 0..na {
-                if unsafe vp.kinds[i as usize] == VK_VEC && !unsafe inp[i as usize] {
+                if vp.kinds[i as usize] == VK_VEC && !inp[i as usize] {
                     o.push_str("  ");
                     ok = ok && self.entry_ty(pl.entry, i, format("__sc_k{}[{}]", i, pl.chunks).as_str(), o);
-                    o.format_into(
-                        ";\n  memcpy(__sc_k{}, &{}, sizeof(__sc_k{}));\n",
-                        i,
-                        unsafe sp[i as usize].as_str(),
-                        i,
-                    );
+                    o.format_into(";\n  memcpy(__sc_k{}, &{}, sizeof(__sc_k{}));\n", i, sp[i as usize].as_str(), i);
                 }
             }
             if !rin && vp.res == VR_VEC {
@@ -10907,7 +10878,7 @@ extend CEmit {
             self.entry_name(pl.entry, &mut call);
             call.push_byte(b'(');
             for i in 0..na {
-                let s = unsafe sp[i as usize].as_str();
+                let s = sp[i as usize].as_str();
                 if i != 0 {
                     call.push_str(", ");
                 }
@@ -10916,10 +10887,10 @@ extend CEmit {
                     self.entry_name(vp.warg as u32, &mut call);
                     call.push_byte(b'(');
                 }
-                let kd = unsafe vp.kinds[i as usize];
+                let kd = vp.kinds[i as usize];
                 if kd == VK_LANES {
                     call.format_into("{}_{}", s, k);
-                } else if unsafe inp[i as usize] {
+                } else if inp[i as usize] {
                     call.format_into("{}.c[{}]", s, k);
                 } else if !split {
                     call.push_str(s);
@@ -11001,7 +10972,7 @@ extend CEmit {
     fn emit_narrow(self: &mut Self, o: &mut String, vp: &VPlan, d: str, calls: &mut Vector<String>) bool {
         let mut ok = true;
         for s in 0..vp.nsteps {
-            let e = (unsafe vp.narrow[s as usize]) as u32;
+            let e = vp.narrow[s as usize] as u32;
             let pair = (vp.npairs >> s & 1) != 0;
             let chunked = self.mg.vec_chunked(self.entry_bytes(e, 0), 16);
             let lanes = self.p().simd_table.at(e as usize).key >> 32;
@@ -11062,7 +11033,7 @@ extend CEmit {
     ) bool {
         let fl = bt == BuiltinType::BT_F32 || bt == BuiltinType::BT_F64;
         for i in 0..3usize {
-            unsafe vp.kinds[i] = pick(unsafe lanes[i], VK_VEC, VK_SCALAR);
+            vp.kinds[i] = pick(lanes[i], VK_VEC, VK_SCALAR);
         }
         let mut op = ir::OP_COUNT;
         let mut r = bt;
@@ -11233,12 +11204,7 @@ extend CEmit {
             );
             let w = ir::simd_op(c).arity as usize;
             for i in 0..w {
-                o.format_into(
-                    "  __sc_gv __sc_g{};\n  memcpy(&__sc_g{}, &{}, sizeof(__sc_gv));\n",
-                    i,
-                    i,
-                    unsafe sp[i].as_str(),
-                );
+                o.format_into("  __sc_gv __sc_g{};\n  memcpy(&__sc_g{}, &{}, sizeof(__sc_gv));\n", i, i, sp[i].as_str());
             }
             o.format_into("  __auto_type __sc_gr = __builtin_shufflevector(__sc_g0, __sc_g{}", w - 1);
             for i in 0..rn as u64 {
@@ -11907,7 +11873,7 @@ extend CEmit {
         let mut psp: [String; 3] = [String::new(), String::new(), String::new()];
         let na = pick(un, 1u32, 2u32);
         for i in 0..na {
-            unsafe psp[i as usize].format_into("__sc_ml{}", self.ml_root(lf_local(b, pick(i == 0, rv.a, rv.b))));
+            psp[i as usize].format_into("__sc_ml{}", self.ml_root(lf_local(b, pick(i == 0, rv.a, rv.b))));
         }
         let ok = self.emit_planned(o, &vp, &psp, na, format("__sc_ml{}", l).as_str());
         return ok && self.lf_bits(o, b, s.place);
@@ -12021,7 +11987,7 @@ extend CEmit {
             if e < 0 {
                 return false;
             }
-            unsafe vp.narrow[s as usize] = e;
+            vp.narrow[s as usize] = e;
             if pe >= 0 {
                 vp.npairs |= 1u32 << s;
                 *cl *= 2;
@@ -12054,7 +12020,7 @@ extend CEmit {
                 return (x, u, cast);
             }
             let y = b.place(st.place).base;
-            let to_u64 = rv.kind == ir::RV_CAST && !cast && unsafe self.rty_y(b, rv.target).as_data.builtin == BuiltinType::BT_U64;
+            let to_u64 = rv.kind == ir::RV_CAST && !cast && self.rty_y(b, rv.target).builtin() == BuiltinType::BT_U64;
             if b.place(st.place).proj_len != 0 || self.ml_def[y as usize] != u || rv.kind != ir::RV_USE && !to_u64 {
                 return (ir::IR_NONE, ir::IR_NONE, false);
             }
@@ -12166,11 +12132,11 @@ extend CEmit {
             return false;
         }
         let a = self.p().module_ast_const(t.callee.module);
-        let f = unsafe (*a).at_const(t.callee.node);
+        let f = a.at_const(t.callee.node);
         if f.kind != NodeKind::NODE_FUNCTION {
             return false;
         }
-        let sp = unsafe (*a).at_const(unsafe (*a).ext_name(t.callee.node)).as_data.name.text;
+        let sp = a.at_const(a.ext_name(t.callee.node)).as_data.name.text;
         return self.p().modules.at(t.callee.module as usize).source.as_str().slice(sp.start as usize, sp.end as usize) == "sc_popcount64";
     }
 
@@ -12191,7 +12157,7 @@ extend CEmit {
             return false;
         }
         let y = self.rty_y(b, b.local(pl.base).ty);
-        let bt = unsafe y.as_data.builtin;
+        let bt = y.builtin();
         if y.kind != TypeKind::TYPE_BUILTIN || !bt_is_unsigned(bt) {
             return false;
         }
@@ -12255,14 +12221,14 @@ extend CEmit {
         // are one variable.
         let mut a: [String; 3] = [String::new(), String::new(), String::new()];
         for j in 0..3usize {
-            if unsafe lanes[j] && unsafe fz[j] {
-                unsafe a[j].push_string(unsafe &sp[j]); // a merged operand's lane, already in a local
-            } else if unsafe lanes[j] {
+            if lanes[j] && fz[j] {
+                a[j].push_string(unsafe &sp[j]); // a merged operand's lane, already in a local
+            } else if lanes[j] {
                 let ty = lane_c(pick(j == 1 && c == ir::SIMD_CAST_CHANGED, rbt, bt));
-                o.format_into("{} __sc_{} = {}.l[__sc_i]; ", ty, unsafe ["a", "b", "c"][j], unsafe sp[j].as_str());
-                unsafe a[j].format_into("__sc_{}", unsafe ["a", "b", "c"][j]);
+                o.format_into("{} __sc_{} = {}.l[__sc_i]; ", ty, unsafe ["a", "b", "c"][j], sp[j].as_str());
+                a[j].format_into("__sc_{}", unsafe ["a", "b", "c"][j]);
             } else {
-                unsafe a[j].push_string(unsafe &sp[j]);
+                a[j].push_string(unsafe &sp[j]);
             }
         }
         let dx = format("{}{}", d, pick(mask, "", ".l[__sc_i]"));
@@ -12486,7 +12452,7 @@ extend CEmit {
     fn peel_refs_in(self: &Self, rm: &mut ModuleId, rt: &mut TypeId, fallback: bool) u32 {
         let mut levels: u32 = 0;
         while levels < 4 {
-            let y = *unsafe (*self.p().module_ast_const(*rm)).type_at(*rt);
+            let y = *self.p().module_ast_const(*rm).type_at(*rt);
             if y.kind != TypeKind::TYPE_POINTER && y.kind != TypeKind::TYPE_REFERENCE {
                 break;
             }
@@ -12732,9 +12698,9 @@ extend CEmit {
                 } else {
                     let am = self.agg_module_res(fm, ft);
                     let fa = self.p().module_ast_const(am);
-                    let sn = unsafe (*fa).at_const(pj.sub);
+                    let sn = fa.at_const(pj.sub);
                     if pj.kind == ir::PJ_DOWNCAST {
-                        self.mg.ident(am, unsafe (*fa).at_const(sn.as_data.variant.name).as_data.name.text, dst);
+                        self.mg.ident(am, fa.at_const(sn.as_data.variant.name).as_data.name.text, dst);
                     } else {
                         self.mg.field_ident(am, pj.sub, dst);
                     }
@@ -12747,7 +12713,7 @@ extend CEmit {
                 self.rty(b, pre, &mut rm2, &mut rt2);
                 let mut g2 = 0;
                 while g2 < 4 {
-                    let py2 = *unsafe (*self.p().module_ast_const(rm2)).type_at(rt2);
+                    let py2 = *self.p().module_ast_const(rm2).type_at(rt2);
                     if py2.kind == TypeKind::TYPE_POINTER {
                         // Raw pointers ARE element storage: C subscripts them directly.
                         break;
@@ -12761,11 +12727,11 @@ extend CEmit {
                     if !self.mg.resolve(rm2, el2, &mut nm2, &mut nt2) {
                         break;
                     }
-                    let ek2 = unsafe (*self.p().module_ast_const(nm2)).type_at(nt2).kind;
+                    let ek2 = self.p().module_ast_const(nm2).type_at(nt2).kind;
                     let mut hop = ek2 == TypeKind::TYPE_ARRAY || ek2 == TypeKind::TYPE_SIMD;
                     if ek2 == TypeKind::TYPE_INSTANCE {
                         let a3 = self.p().module_ast_const(nm2);
-                        let it3 = *unsafe (*a3).instance(unsafe (*a3).type_at(nt2).as_data.inst);
+                        let it3 = *a3.instance(a3.type_at(nt2).as_data.inst);
                         hop = self.is_prelude(it3.module, it3.decl, "Array") || self.is_prelude(
                             it3.module,
                             it3.decl,
@@ -12809,15 +12775,15 @@ extend CEmit {
                 // Checks are explicit Core IR operations (IN_BOUNDS); the emitter only addresses.
                 let a2 = self.p().module_ast_const(rm2);
                 // Pointer storage (a raw pointer, `.ptr`) of arrays names their wrapper struct.
-                let mut wrapped = unsafe (*a2).type_at(rt2).kind == TypeKind::TYPE_POINTER;
-                if unsafe (*a2).type_at(rt2).kind == TypeKind::TYPE_INSTANCE {
-                    let it2 = *unsafe (*a2).instance(unsafe (*a2).type_at(rt2).as_data.inst);
+                let mut wrapped = a2.type_at(rt2).kind == TypeKind::TYPE_POINTER;
+                if a2.type_at(rt2).kind == TypeKind::TYPE_INSTANCE {
+                    let it2 = *a2.instance(a2.type_at(rt2).as_data.inst);
                     let arr_st = self.is_prelude(it2.module, it2.decl, "Array");
                     dst.push_str(mbe::if_s(arr_st, ".data", ".ptr"));
                     wrapped = !arr_st;
                 } else if self.is_str_ty(rm2, rt2) {
                     dst.push_str(".ptr");
-                } else if unsafe (*a2).type_at(rt2).kind == TypeKind::TYPE_SIMD {
+                } else if a2.type_at(rt2).kind == TypeKind::TYPE_SIMD {
                     // `((T *)&v)[i]`: a lane of a register-sized vector has no address of its own.
                     let mut pre = String::from_str("((");
                     ok = self.ty_c(b.module, pj.ty, "*", &mut pre);
@@ -12880,7 +12846,7 @@ extend CEmit {
         *rm = b.module;
         *rt = op.ty;
         self.rty(b, op.ty, rm, rt);
-        let y = *unsafe (*self.p().module_ast_const(*rm)).type_at(*rt);
+        let y = *self.p().module_ast_const(*rm).type_at(*rt);
         if y.kind == TypeKind::TYPE_REFERENCE {
             let em = *rm;
             let mut nm = em;
@@ -12917,11 +12883,11 @@ extend CEmit {
         if !ir::generic_cmp(rv) {
             return "";
         }
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         if y.kind != TypeKind::TYPE_BUILTIN {
             return "";
         }
-        let bt = unsafe y.as_data.builtin;
+        let bt = y.builtin();
         return if bt == BuiltinType::BT_F32 {
             "__sc_tkey_f32"
         } else if bt == BuiltinType::BT_F64 {
@@ -12936,17 +12902,17 @@ extend CEmit {
         let mut rt = TYPE_NONE;
         let _ = self.bin_op_ty(b, rv.a, &mut rm, &mut rt);
         let t = rv.c as tt::TokenType;
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         if y.kind != TypeKind::TYPE_BUILTIN {
             return "";
         }
-        *bt = unsafe y.as_data.builtin;
+        *bt = y.builtin();
         if t != tt::TokenType::LeftShift && t != tt::TokenType::RightShift && t != tt::TokenType::LeftShiftEqual && t != tt::TokenType::RightShiftEqual {
             // An operand the checker widened (`i32 * i64`) computes at the result's width: a shift
             // keeps its left operand's type, every other scalar operator has the result's.
             let ty = self.rty_y(b, rv.target);
             if ty.kind == TypeKind::TYPE_BUILTIN {
-                *bt = unsafe ty.as_data.builtin;
+                *bt = ty.builtin();
             }
         }
         let op = switch t {
@@ -13153,8 +13119,8 @@ extend CEmit {
         let mut rm = b.module;
         let mut rt = TYPE_NONE;
         let _ = self.bin_op_ty(b, opid, &mut rm, &mut rt);
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
-        return y.kind == TypeKind::TYPE_BUILTIN && self.cmp_side_ty(unsafe y.as_data.builtin, s);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
+        return y.kind == TypeKind::TYPE_BUILTIN && self.cmp_side_ty(y.builtin(), s);
     }
 
     // The result of integer comparison `rv` when the range of one operand's C type decides it
@@ -13304,7 +13270,7 @@ extend CEmit {
             return ok;
         }
         if c.kind == ir::CK_ITEM {
-            if c.targ_len() != 0 && unsafe (*self.p().module_ast_const(c.item.module)).at_const(c.item.node).kind == NodeKind::NODE_CONST {
+            if c.targ_len() != 0 && self.p().module_ast_const(c.item.module).at_const(c.item.node).kind == NodeKind::NODE_CONST {
                 return self.assoc_const_ref(b, &c, dst);
             }
             if self.collect_demand {
@@ -13326,7 +13292,7 @@ extend CEmit {
         if c.kind == ir::CK_WIDE {
             // the frozen wide-int shape: `((T){ .bits = { .limbs = { 0x..ULL, ... } } })`.
             let a0 = self.p().module_ast_const(b.module);
-            let w = *unsafe (*a0).wide_lits.at(c.val as usize);
+            let w = *a0.wide_lits.at(c.val as usize);
             // The CONTEXTUAL type wins (`let mx: i128 = <lit>` spells Int__128, not the default),
             // but only when it resolves to a big-int instance (operand-position literals type
             // as the SCALAR the checker later widens).
@@ -13343,7 +13309,7 @@ extend CEmit {
             dst.push_str("){ .bits = { .limbs = { ");
             let mut last: usize = 0;
             for i in 0..16 {
-                if unsafe w.limbs[i as usize] != 0 {
+                if w.limbs[i as usize] != 0 {
                     last = i as usize;
                 }
             }
@@ -13352,7 +13318,7 @@ extend CEmit {
                     dst.push_str(", ");
                 }
                 dst.push_str("0x");
-                dst.push_hex(unsafe w.limbs[i], false);
+                dst.push_hex(w.limbs[i], false);
                 dst.push_str("ULL");
             }
             dst.push_str(" } } })");
@@ -13395,7 +13361,7 @@ extend CEmit {
             let mut rmS = b.module;
             let mut rtS = c.ty;
             self.rty(b, c.ty, &mut rmS, &mut rtS);
-            if unsafe (*self.p().module_ast_const(rmS)).type_at(rtS).kind == TypeKind::TYPE_POINTER {
+            if self.p().module_ast_const(rmS).type_at(rtS).kind == TypeKind::TYPE_POINTER {
                 // A C-string context: the bare data, cast to the target pointer type.
                 dst.push_str("(");
                 if !self.ty_c(b.module, c.ty, "", dst) {
@@ -13406,7 +13372,7 @@ extend CEmit {
                 return true;
             }
         }
-        let is_slice = c.ty != TYPE_NONE && unsafe (*self.p().module_ast_const(b.module)).type_at(c.ty).kind == TypeKind::TYPE_INSTANCE;
+        let is_slice = c.ty != TYPE_NONE && self.p().module_ast_const(b.module).type_at(c.ty).kind == TypeKind::TYPE_INSTANCE;
         dst.push_str("(");
         if c.ty == TYPE_NONE {
             // Untyped string tests (switch patterns) are `str` views.
@@ -13570,8 +13536,8 @@ extend CEmit {
         if c.kind != ir::CK_FLOAT || self.is_f32(b, c.ty) {
             return; // an f32 literal is spelled with its suffix already
         }
-        let py = *unsafe (*self.p().module_ast_const(pm)).type_at(pt);
-        if py.kind != TypeKind::TYPE_BUILTIN || unsafe py.as_data.builtin != BuiltinType::BT_F32 {
+        let py = *self.p().module_ast_const(pm).type_at(pt);
+        if py.kind != TypeKind::TYPE_BUILTIN || py.builtin() != BuiltinType::BT_F32 {
             return;
         }
         let txt = self.const_src(b, &c).slice(c.raw.start as usize, c.raw.end as usize);
@@ -13598,7 +13564,7 @@ extend CEmit {
         if y.kind != TypeKind::TYPE_BUILTIN {
             return BT_VOID;
         }
-        return unsafe y.as_data.builtin;
+        return y.builtin();
     }
 
     // Peel references/pointers off `t` and answer the receiver instance when it instantiates the
@@ -13616,14 +13582,14 @@ extend CEmit {
             cm = rm;
             cur = rt;
             let a = self.p().module_ast_const(cm);
-            let y = *unsafe (*a).type_at(cur);
+            let y = *a.type_at(cur);
             if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE {
                 cur = y.as_data.elem;
                 guard += 1;
                 continue;
             }
             let mut it = TyInstance {};
-            if unsafe (*a).targs_of(cur, &mut it) && it.module == tgt.module && it.decl == tgt.node {
+            if a.targs_of(cur, &mut it) && it.module == tgt.module && it.decl == tgt.node {
                 *rpm = cm;
                 return it;
             }
@@ -13927,8 +13893,8 @@ extend CEmit {
     /// Whether the C header of static `item`'s extern block declares it (`ext_backed`). A static of a
     /// header-less block takes a declaration like any static.
     fn header_owned(self: &Self, item: DefId) bool {
-        let idn = unsafe (*self.p().module_ast_const(item.module)).at_const(item.node);
-        return idn.kind == NodeKind::NODE_CONST && unsafe idn.as_data.const_def.is_extern && self.ext_backs(
+        let idn = self.p().module_ast_const(item.module).at_const(item.node);
+        return idn.kind == NodeKind::NODE_CONST && idn.as_const_def().is_extern && self.ext_backs(
             &skey_mix(0, item.module as u64 << 32 | item.node as u64),
         );
     }
@@ -13937,8 +13903,8 @@ extend CEmit {
     /// name one C object (wasm's `errno`: ffi binds it, `std::rt::libc` defines it; `environ`, which a
     /// program binds with no header), so a binding takes its own key: it never hides the definition.
     fn stat_key(self: &Self, h: u64, item: DefId) u64 {
-        let idn = unsafe (*self.p().module_ast_const(item.module)).at_const(item.node);
-        if idn.kind == NodeKind::NODE_CONST && unsafe idn.as_data.const_def.is_extern {
+        let idn = self.p().module_ast_const(item.module).at_const(item.node);
+        if idn.kind == NodeKind::NODE_CONST && idn.as_const_def().is_extern {
             return h ^ 0x9e3779b97f4a7c15;
         }
         return h;
@@ -13946,7 +13912,7 @@ extend CEmit {
 
     /// Whether static `item` is `@thread_local`.
     pub(package) fn is_tls(self: &Self, item: DefId) bool {
-        return item.node != NODE_NONE && unsafe (*self.p().module_ast_const(item.module)).attr_of(
+        return item.node != NODE_NONE && self.p().module_ast_const(item.module).attr_of(
             item.node,
             AttrKind::ATTR_THREAD_LOCAL,
         ) != null;
@@ -13975,14 +13941,14 @@ extend CEmit {
     /// (`stat_ro`). The definition and every declaration spell the same specifiers.
     pub(package) fn stat_specs(self: &mut Self, item: DefId, em: ModuleId, ty: TypeId, out: &mut String) {
         let a = self.p().module_ast_const(item.module);
-        if unsafe (*a).attr_of(item.node, AttrKind::ATTR_THREAD_LOCAL) != null {
+        if a.attr_of(item.node, AttrKind::ATTR_THREAD_LOCAL) != null {
             out.push_str("_Thread_local ");
         }
-        let at = unsafe (*a).attr_of(item.node, AttrKind::ATTR_ALIGN);
+        let at = a.attr_of(item.node, AttrKind::ATTR_ALIGN);
         if at != null {
             let mut v = (unsafe (*at).arg) as u64;
             if unsafe (*at).expr {
-                let av = unsafe (*a).attr_value(item.node, AttrKind::ATTR_ALIGN);
+                let av = a.attr_value(item.node, AttrKind::ATTR_ALIGN);
                 assert(av.ok, "the checker folds every '@align' argument of an emitted static");
                 v = av.v;
             }
@@ -14002,22 +13968,22 @@ extend CEmit {
     // holds no `UnsafeCell` and takes a leading `const`; any other constant stays writable C data (a
     // struct may hold an `UnsafeCell`, a pointer would spell a const pointee).
     pub(package) fn stat_ro(self: &Self, item: DefId, em: ModuleId, ty: TypeId) bool {
-        let cd = unsafe (*self.p().module_ast_const(item.module)).at_const(item.node);
-        if cd.kind != NodeKind::NODE_CONST || unsafe cd.as_data.const_def.is_static_mut || unsafe cd.as_data.const_def.is_extern {
+        let cd = self.p().module_ast_const(item.module).at_const(item.node);
+        if cd.kind != NodeKind::NODE_CONST || cd.as_const_def().is_static_mut || cd.as_const_def().is_extern {
             return false;
         }
         let ea = self.p().module_ast_const(em);
         let mut t = ty;
         // Each step enters one array level of a finite type.
-        while unsafe (*ea).type_at(t).kind == TypeKind::TYPE_ARRAY {
-            t = unsafe (*ea).type_at(t).as_data.arr.elem;
+        while ea.type_at(t).kind == TypeKind::TYPE_ARRAY {
+            t = ea.type_at(t).as_data.arr.elem;
         }
-        let y = *unsafe (*ea).type_at(t);
+        let y = *ea.type_at(t);
         if y.kind == TypeKind::TYPE_BUILTIN {
-            return unsafe y.as_data.builtin != BuiltinType::BT_VOID && unsafe y.as_data.builtin != BuiltinType::BT_VALIST;
+            return y.builtin() != BuiltinType::BT_VOID && y.builtin() != BuiltinType::BT_VALIST;
         }
         if y.kind == TypeKind::TYPE_ENUM {
-            return !unsafe (*self.p().module_ast_const(y.module)).enum_has_payload(y.as_data.decl);
+            return !self.p().module_ast_const(y.module).enum_has_payload(y.as_data.decl);
         }
         return self.is_str_ty(em, t);
     }
@@ -14033,7 +13999,7 @@ extend CEmit {
         }
         let ta = self.p().module_ast_const(tgt.module);
         let tg = if tgt.node != NODE_NONE {
-            unsafe (*ta).ext(tgt.node).aggregate.generics
+            ta.ext(tgt.node).aggregate.generics
         } else {
             NodeList { start: 0, len: 0 }
         };
@@ -14041,7 +14007,7 @@ extend CEmit {
         let mut args = Vector::<mbe::MSub>::new();
         for k in 0..n {
             let t0 = b.targ_pool[(c.targ_start() + k) as usize];
-            let y0 = *unsafe (*self.p().module_ast_const(b.module)).type_at(t0);
+            let y0 = *self.p().module_ast_const(b.module).type_at(t0);
             let mut at = TYPE_NONE;
             // A local constant's arguments are the parameters themselves; an extend constant's bind
             // the target's parameters in order.
@@ -14049,11 +14015,11 @@ extend CEmit {
             if !local_ok && k >= tg.len || !self.mg.ground(b.module, t0, b.module, &mut at) {
                 return self.fail("assoc-const-targ");
             }
-            unsafe rit.args[k as usize] = at;
+            rit.args[k as usize] = at;
             let mut sb = mbe::MSub { pm: y0.module, pnode: y0.as_data.decl, am: b.module, at: at, lim: 0 };
             if !local_ok {
                 sb.pm = tgt.module;
-                sb.pnode = unsafe (*ta).list(tg)[k as usize];
+                sb.pnode = ta.list(tg)[k as usize];
             }
             args.push(sb);
         }
@@ -14071,7 +14037,7 @@ extend CEmit {
             let ca = self.p().module_ast_const(c.item.module);
             self.mg.ident(
                 c.item.module,
-                unsafe (*ca).at_const(unsafe (*ca).at_const(c.item.node).as_data.const_def.name).as_data.name.text,
+                ca.at_const(ca.at_const(c.item.node).as_data.const_def.name).as_data.name.text,
                 dst,
             );
         }
@@ -14105,7 +14071,7 @@ extend CEmit {
     /// Queue item `item`, whose storage a constant's static data addresses, as a referenced const
     /// or static is: false when it has no storage of its own (zero-sized, or an associated const).
     pub(package) fn stat_item(self: &mut Self, item: DefId) bool {
-        let ty = unsafe (*self.p().module_ast_const(item.module)).type_of(item.node);
+        let ty = self.p().module_ast_const(item.module).type_of(item.node);
         if ty == TYPE_NONE || self.mg.method_target(item.module, item.node).node != NODE_NONE || self.mg.is_zst(
             item.module,
             ty,
@@ -14136,15 +14102,13 @@ extend CEmit {
             return;
         }
         let mut rit = TyInstance {};
-        let has_rit = unsafe (*self.p().module_ast_const(rm6)).targs_of(rt6, &mut rit);
+        let has_rit = self.p().module_ast_const(rm6).targs_of(rt6, &mut rit);
         if !has_tg && !has_rit {
             return;
         }
         let ia = self.p().module_ast_const(idef.module);
-        let ifd = unsafe (*ia).at_const(idef.node);
-        if ifd.kind != NodeKind::NODE_FUNCTION || unsafe (*ia).ext(idef.node).function.is_extern() || unsafe (*ia).ext(
-            idef.node,
-        ).function.body == NODE_NONE {
+        let ifd = ia.at_const(idef.node);
+        if ifd.kind != NodeKind::NODE_FUNCTION || ia.ext(idef.node).function.is_extern() || ia.ext(idef.node).function.body == NODE_NONE {
             return;
         }
         if !self.mg.rec_on {
@@ -14172,7 +14136,7 @@ extend CEmit {
             return;
         }
         if has_tg {
-            self.bind_targs(&mut snap, idef.module, unsafe (*ia).ext(idef.node).function.generics, tg, env);
+            self.bind_targs(&mut snap, idef.module, ia.ext(idef.node).function.generics, tg, env);
         }
         let d9 = Demand { def: idef, sym: sym.clone(), dk: 0, subs: snap, sfx: sfx };
         self.rec_demand(&d9, 0, 0);
@@ -14249,12 +14213,12 @@ extend CEmit {
     // Aggregate operands that dispatch operators through methods: structs, instances, and
     // payload-carrying enums (their C value is a struct; bare enums compare as integers).
     pub(package) fn op_dispatch_agg(self: &mut Self, rm: ModuleId, rt: TypeId) bool {
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_INSTANCE {
             return true;
         }
         if y.kind == TypeKind::TYPE_ENUM {
-            return unsafe (*self.p().module_ast_const(y.module)).enum_has_payload(y.as_data.decl);
+            return self.p().module_ast_const(y.module).enum_has_payload(y.as_data.decl);
         }
         return false;
     }
@@ -14264,13 +14228,13 @@ extend CEmit {
     // per-conformance symbol. False = no conformance supplies it.
     fn conf_default_sym(self: &mut Self, rm: ModuleId, rt: TypeId, mname: str, dst: &mut String) bool {
         let a = self.p().module_ast_const(rm);
-        let y = *unsafe (*a).type_at(rt);
+        let y = *a.type_at(rt);
         let mut dm = y.module;
         let mut dd = NODE_NONE;
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
             dd = y.as_data.decl;
         } else if y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *unsafe (*a).instance(y.as_data.inst);
+            let it = *a.instance(y.as_data.inst);
             dm = it.module;
             dd = it.decl;
         }
@@ -14278,11 +14242,11 @@ extend CEmit {
             return false;
         }
         let da = self.p().module_ast_const(dm);
-        let items = unsafe (*da).at_const((*da).root).as_data.program.items;
+        let items = da.at_const(da.root).as_data.program.items;
         for i in 0..items.len {
-            let iid = unsafe (*da).list(items)[i as usize];
-            let itn = unsafe (*da).at_const(iid);
-            if itn.kind != NodeKind::NODE_EXTEND || self.p().is_gen_tmpl_ext(dm, iid) || unsafe (*da).ext(iid).extend_def.target_type == NODE_NONE || unsafe (*da).ext(
+            let iid = da.list(items)[i as usize];
+            let itn = da.at_const(iid);
+            if itn.kind != NodeKind::NODE_EXTEND || self.p().is_gen_tmpl_ext(dm, iid) || da.ext(iid).extend_def.target_type == NODE_NONE || da.ext(
                 iid,
             ).extend_def.interface_type == NODE_NONE {
                 continue;
@@ -14291,23 +14255,23 @@ extend CEmit {
             if tg.module != dm || tg.node != dd {
                 continue;
             }
-            let ifd = unsafe (*da).resolution_def(unsafe (*da).ext(iid).extend_def.interface_type);
+            let ifd = da.resolution_def(da.ext(iid).extend_def.interface_type);
             if ifd.node == NODE_NONE {
                 continue;
             }
             let ia = self.p().module_ast_const(ifd.module);
-            if unsafe (*ia).at_const(ifd.node).kind != NodeKind::NODE_INTERFACE {
+            if ia.at_const(ifd.node).kind != NodeKind::NODE_INTERFACE {
                 continue;
             }
-            let ms = unsafe (*ia).ext(ifd.node).interface_def.items;
+            let ms = ia.ext(ifd.node).interface_def.items;
             let isrc = self.p().modules.at(ifd.module as usize).source.as_str();
             for j in 0..ms.len {
-                let mid = unsafe (*ia).list(ms)[j as usize];
-                let mn = unsafe (*ia).at_const(mid);
-                if mn.kind != NodeKind::NODE_FUNCTION || unsafe (*ia).ext(mid).function.body == NODE_NONE {
+                let mid = ia.list(ms)[j as usize];
+                let mn = ia.at_const(mid);
+                if mn.kind != NodeKind::NODE_FUNCTION || ia.ext(mid).function.body == NODE_NONE {
                     continue;
                 }
-                let s2 = unsafe (*ia).at_const(unsafe (*ia).ext_name(mid)).as_data.name.text;
+                let s2 = ia.at_const(ia.ext_name(mid)).as_data.name.text;
                 if isrc.slice(s2.start as usize, s2.end as usize) == mname {
                     return self.iface_target_sym(
                         rm,
@@ -14359,7 +14323,7 @@ extend CEmit {
         }
         let ba = self.p().module_ast_const(b.module);
         for _ in 0..4 {
-            let y = *unsafe (*ba).type_at(g);
+            let y = *ba.type_at(g);
             if y.kind != TypeKind::TYPE_POINTER && y.kind != TypeKind::TYPE_REFERENCE {
                 break;
             }
@@ -14368,7 +14332,7 @@ extend CEmit {
         let mut em: ModuleId = 0;
         let mut ext = NODE_NONE;
         if t.iface != TYPE_NONE {
-            let iit = *unsafe (*ba).instance(unsafe (*ba).type_at(t.iface).as_data.inst);
+            let iit = *ba.instance(ba.type_at(t.iface).as_data.inst);
             let conf = self.conf_for_args(b.module, g, b.module, &iit);
             em = conf.module;
             ext = conf.node;
@@ -14377,24 +14341,24 @@ extend CEmit {
             ext = self.mg.conform_ext(b.module, g, DefId { module: t.callee.module, node: inode }, &mut em);
         }
         let ea = self.p().module_ast_const(em);
-        if ext == NODE_NONE || ext_keyed(unsafe &*ea, ext) {
+        if ext == NODE_NONE || ext_keyed(ea, ext) {
             return none;
         }
         let ca = self.p().module_ast_const(t.callee.module);
-        let mn = unsafe (*ca).at_const(unsafe (*ca).ext_name(t.callee.node)).as_data.name.text;
+        let mn = ca.at_const(ca.ext_name(t.callee.node)).as_data.name.text;
         let mname = self.p().modules.at(t.callee.module as usize).source.as_str().slice(
             mn.start as usize,
             mn.end as usize,
         );
         let esrc = self.p().modules.at(em as usize).source.as_str();
-        let its = unsafe (*ea).ext(ext).extend_def.items;
+        let its = ea.ext(ext).extend_def.items;
         for j in 0..its.len {
-            let iid = unsafe (*ea).list(its)[j as usize];
-            let inn = unsafe (*ea).at_const(iid);
+            let iid = ea.list(its)[j as usize];
+            let inn = ea.at_const(iid);
             if inn.kind != NodeKind::NODE_FUNCTION {
                 continue;
             }
-            let isp = unsafe (*ea).at_const(unsafe (*ea).ext_name(iid)).as_data.name.text;
+            let isp = ea.at_const(ea.ext_name(iid)).as_data.name.text;
             if esrc.slice(isp.start as usize, isp.end as usize) == mname {
                 *recv = g;
                 return DefId { module: em, node: iid };
@@ -14427,20 +14391,20 @@ extend CEmit {
     // interface arguments fit, the call takes the one whose bounds hold, as the checker does.
     fn keyed_bounds_hold(self: &mut Self, snap: &Vector<mbe::MSub>, from: u32, em: ModuleId, ext: NodeId, wm: ModuleId) bool {
         let ea = self.p().module_ast_const(em);
-        let gens = unsafe (*ea).ext(ext).extend_def.generics;
+        let gens = ea.ext(ext).extend_def.generics;
         if gens.len > 8 {
             return true;
         }
         let mut lp: [DefId; 8] = [[0] = DefId { module: 0, node: NODE_NONE }];
         let mut la: [TypeId; 8] = [[0] = TYPE_NONE];
         for g in 0..gens.len {
-            let gid = unsafe (*ea).list(gens)[g as usize];
-            unsafe lp[g as usize] = DefId { module: em, node: gid };
+            let gid = ea.list(gens)[g as usize];
+            lp[g as usize] = DefId { module: em, node: gid };
             let k = CEmit::snap_find(snap, from, em, gid);
             if k >= 0 {
                 let mut gt = TYPE_NONE;
                 if self.mg.ground(snap.at(k as usize).am, snap.at(k as usize).at, wm, &mut gt) {
-                    unsafe la[g as usize] = gt;
+                    la[g as usize] = gt;
                 }
             }
         }
@@ -14473,22 +14437,22 @@ extend CEmit {
         want: *const TyInstance,
     ) bool {
         let ea = self.p().module_ast_const(em);
-        let ed = unsafe (*ea).ext(ext).extend_def;
+        let ed = ea.ext_extend(ext);
         let l0 = snap.len() as u32;
-        let b = ext_blanket(unsafe &*ea, unsafe (*ea).type_of(ed.target_type), unsafe &*ea, em, ext);
+        let b = ext_blanket(ea, ea.type_of(ed.target_type), ea, em, ext);
         if b >= 0 {
-            self.push_bind(snap, em, unsafe (*ea).list(ed.generics)[b as usize], rm, rt, l0);
+            self.push_bind(snap, em, ea.list(ed.generics)[b as usize], rm, rt, l0);
         } else {
-            let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+            let y = *self.p().module_ast_const(rm).type_at(rt);
             let mut it = TyInstance {};
-            if unsafe (*self.p().module_ast_const(rm)).targs_of(rt, &mut it) {
+            if self.p().module_ast_const(rm).targs_of(rt, &mut it) {
                 self.bind_recv(snap, em, ext, rm, &it);
             }
             let _ = y;
         }
-        let dt = unsafe (*ea).type_of(ed.interface_type);
-        if want != null && dt != TYPE_NONE && unsafe (*ea).type_at(dt).kind == TypeKind::TYPE_DYN {
-            let di = *unsafe (*ea).instance(unsafe (*ea).type_at(dt).as_data.inst);
+        let dt = ea.type_of(ed.interface_type);
+        if want != null && dt != TYPE_NONE && ea.type_at(dt).kind == TypeKind::TYPE_DYN {
+            let di = *ea.instance(ea.type_at(dt).as_data.inst);
             let mut bp = Vector::<NodeId>::new();
             let mut bm = Vector::<ModuleId>::new();
             let mut bt = Vector::<TypeId>::new();
@@ -14496,7 +14460,7 @@ extend CEmit {
             while k < di.n && k < unsafe (*want).n {
                 self.unify_bind(
                     em,
-                    unsafe di.args[k as usize],
+                    di.args[k as usize],
                     wm,
                     unsafe (*want).args[k as usize],
                     em,
@@ -14515,24 +14479,24 @@ extend CEmit {
             }
         }
         for g in 0..ed.generics.len {
-            if CEmit::snap_find(snap, l0, em, unsafe (*ea).list(ed.generics)[g as usize]) < 0 {
+            if CEmit::snap_find(snap, l0, em, ea.list(ed.generics)[g as usize]) < 0 {
                 return false;
             }
         }
-        if want == null || dt == TYPE_NONE || unsafe (*ea).type_at(dt).kind != TypeKind::TYPE_DYN {
+        if want == null || dt == TYPE_NONE || ea.type_at(dt).kind != TypeKind::TYPE_DYN {
             return true;
         }
         // The conformance's arguments, grounded under the bindings, are the interface instance's.
         for k in l0 as usize..snap.len() {
             self.mg.push_msub(snap[k]);
         }
-        let di = *unsafe (*ea).instance(unsafe (*ea).type_at(dt).as_data.inst);
+        let di = *ea.instance(ea.type_at(dt).as_data.inst);
         let mut same = di.n == unsafe (*want).n;
         let mut k: u8 = 0;
         while same && k < di.n {
             let mut g1 = TYPE_NONE;
             let mut g2 = TYPE_NONE;
-            same = self.mg.ground(em, unsafe di.args[k as usize], wm, &mut g1) && self.mg.ground(
+            same = self.mg.ground(em, di.args[k as usize], wm, &mut g1) && self.mg.ground(
                 wm,
                 unsafe (*want).args[k as usize],
                 wm,
@@ -14562,9 +14526,9 @@ extend CEmit {
         }
         let st = sym.len();
         let ea = self.p().module_ast_const(md.module);
-        let gens = unsafe (*ea).ext(ext).extend_def.generics;
+        let gens = ea.ext(ext).extend_def.generics;
         for g in 0..gens.len {
-            let i = CEmit::snap_find(&sn, from, md.module, unsafe (*ea).list(gens)[g as usize]);
+            let i = CEmit::snap_find(&sn, from, md.module, ea.list(gens)[g as usize]);
             if i < 0 {
                 return self.fail("keyed-arg");
             }
@@ -14578,7 +14542,7 @@ extend CEmit {
             return false;
         }
         self.mg.mark_used(md.module);
-        if !self.collect_demand || unsafe (*ea).ext(md.node).function.is_extern() || unsafe (*ea).ext(md.node).function.body == NODE_NONE {
+        if !self.collect_demand || ea.ext(md.node).function.is_extern() || ea.ext(md.node).function.body == NODE_NONE {
             return true;
         }
         if !self.mg.rec_on {
@@ -14588,7 +14552,7 @@ extend CEmit {
             }
             self.demand_seen.insert(k0);
         }
-        self.bind_targs(&mut sn, md.module, unsafe (*ea).ext(md.node).function.generics, tg, from);
+        self.bind_targs(&mut sn, md.module, ea.ext(md.node).function.generics, tg, from);
         let sfx = String::from_str(sym.as_str().slice(st, sym.len()));
         let d9 = Demand { def: md, sym: sym.clone(), dk: 0, subs: sn, sfx: sfx };
         self.rec_demand(&d9, 0, 0);
@@ -14617,7 +14581,7 @@ extend CEmit {
         let fa = self.p().module_ast_const(fm);
         let mut k: u32 = 0;
         while k < gens.len && k < tg.n {
-            self.push_bind(snap, fm, unsafe (*fa).list(gens)[k as usize], tg.m, unsafe tg.at[k as usize], lim);
+            self.push_bind(snap, fm, fa.list(gens)[k as usize], tg.m, unsafe tg.at[k as usize], lim);
             k += 1;
         }
     }
@@ -14637,7 +14601,7 @@ extend CEmit {
     ) bool {
         {
             let ca8 = self.p().module_ast_const(callee.module);
-            let msp8 = unsafe (*ca8).at_const(unsafe (*ca8).ext_name(callee.node)).as_data.name.text;
+            let msp8 = ca8.at_const(ca8.ext_name(callee.node)).as_data.name.text;
             let msrc8 = self.p().modules.at(callee.module as usize).source.as_str();
             let mname8 = msrc8.slice(msp8.start as usize, msp8.end as usize);
             // `sym` doubles as the impl spelling here; the default-body symbol below starts fresh. The
@@ -14656,7 +14620,7 @@ extend CEmit {
             // argument of the extend.
             let mut ksnap = mbe::subs_copy(&self.mg.subs);
             let k0 = ksnap.len() as u32;
-            let mut keyed8 = ce8 != NODE_NONE && ext_keyed(unsafe &*self.p().module_ast_const(cm8), ce8);
+            let mut keyed8 = ce8 != NODE_NONE && ext_keyed(self.p().module_ast_const(cm8), ce8);
             if ce8 != NODE_NONE && !keyed8 && conf.node == NODE_NONE && want != null {
                 // The conformance by target serves another interface instance: a generic one below.
                 let mut chk = mbe::subs_copy(&self.mg.subs);
@@ -14718,13 +14682,13 @@ extend CEmit {
             if keyed8 {
                 let mut km = DefId { module: 0, node: NODE_NONE };
                 let ka8 = self.p().module_ast_const(cm8);
-                let its = unsafe (*ka8).ext(ce8).extend_def.items;
+                let its = ka8.ext(ce8).extend_def.items;
                 for j in 0..its.len {
-                    let iid = unsafe (*ka8).list(its)[j as usize];
-                    if unsafe (*ka8).at_const(iid).kind != NodeKind::NODE_FUNCTION {
+                    let iid = ka8.list(its)[j as usize];
+                    if ka8.at_const(iid).kind != NodeKind::NODE_FUNCTION {
                         continue;
                     }
-                    let isp = unsafe (*ka8).at_const(unsafe (*ka8).ext_name(iid)).as_data.name.text;
+                    let isp = ka8.at_const(ka8.ext_name(iid)).as_data.name.text;
                     if self.p().modules.at(cm8 as usize).source.as_str().slice(isp.start as usize, isp.end as usize) == mname8 {
                         km = DefId { module: cm8, node: iid };
                     }
@@ -14767,14 +14731,14 @@ extend CEmit {
                 }
             }
         }
-        let y7 = *unsafe (*self.p().module_ast_const(rm6)).type_at(rt6);
+        let y7 = *self.p().module_ast_const(rm6).type_at(rt6);
         if y7.kind == TypeKind::TYPE_BUILTIN {
             self.mg.modpfx(callee.module, sym);
             if !self.mg.type_m(rm6, rt6, sym) {
                 return self.fail("iface-default-recv");
             }
         } else if y7.kind == TypeKind::TYPE_INSTANCE {
-            let it7 = *unsafe (*self.p().module_ast_const(rm6)).instance(y7.as_data.inst);
+            let it7 = *self.p().module_ast_const(rm6).instance(y7.as_data.inst);
             if !self.mg.inst_name(rm6, &it7, sym) {
                 return self.fail("iface-default-inst");
             }
@@ -14785,15 +14749,11 @@ extend CEmit {
                 self.mg.modpfx(y7.module, sym);
             }
             let da7 = self.p().module_ast_const(y7.module);
-            self.mg.ident(
-                y7.module,
-                unsafe (*da7).at_const(unsafe (*da7).ext_name(y7.as_data.decl)).as_data.name.text,
-                sym,
-            );
+            self.mg.ident(y7.module, da7.at_const(da7.ext_name(y7.as_data.decl)).as_data.name.text, sym);
         }
         sym.push_str("__");
         let ca7 = self.p().module_ast_const(callee.module);
-        self.mg.ident(callee.module, unsafe (*ca7).at_const(unsafe (*ca7).ext_name(callee.node)).as_data.name.text, sym);
+        self.mg.ident(callee.module, ca7.at_const(ca7.ext_name(callee.node)).as_data.name.text, sym);
         if conf.node != NODE_NONE {
             sym.push_str("__");
             sym.push_str(csfx);
@@ -14806,16 +14766,14 @@ extend CEmit {
         // Demand the default BODY under `Self -> receiver` (the interface DECL NODE is Self's
         // binding key: the extend-frame convention).
         if self.collect_demand {
-            let fd7 = unsafe (*ca7).at_const(callee.node);
-            if fd7.kind == NodeKind::NODE_FUNCTION && !unsafe (*ca7).ext(callee.node).function.is_extern() && unsafe (*ca7).ext(
-                callee.node,
-            ).function.body != NODE_NONE {
+            let fd7 = ca7.at_const(callee.node);
+            if fd7.kind == NodeKind::NODE_FUNCTION && !ca7.ext(callee.node).function.is_extern() && ca7.ext(callee.node).function.body != NODE_NONE {
                 let idecl = self.mg.in_interface(callee.module, callee.node);
                 let mut snap = mbe::subs_copy(&self.mg.subs);
                 let l7 = snap.len() as u32;
                 snap.push(mbe::MSub { pm: callee.module, pnode: idecl, am: rm6, at: rt6, lim: l7 });
                 self.bind_conformance(&mut snap, rm6, rt6, DefId { module: callee.module, node: idecl }, conf);
-                self.bind_targs(&mut snap, callee.module, unsafe (*ca7).ext(callee.node).function.generics, tg, l7);
+                self.bind_targs(&mut snap, callee.module, ca7.ext(callee.node).function.generics, tg, l7);
                 let d9 = Demand { def: callee, sym: sym.clone(), dk: 0, subs: snap, sfx: String::new() };
                 self.rec_demand(&d9, 0, 0);
                 self.demand.push(d9);
@@ -14856,11 +14814,11 @@ extend CEmit {
         let da = self.p().module_ast_const(dm);
         rtys.clear();
         for i in 0..rs.len {
-            rtys.push(unsafe (*da).type_of(unsafe (*da).slot_type_node(unsafe (*da).list(rs)[i as usize])));
+            rtys.push(da.type_of(da.slot_type_node(da.list(rs)[i as usize])));
         }
         tys.clear();
         for i in start..ps.len {
-            tys.push(unsafe (*da).type_of(unsafe (*da).list(ps)[i as usize]));
+            tys.push(da.type_of(da.list(ps)[i as usize]));
         }
         return true;
     }
@@ -14868,14 +14826,14 @@ extend CEmit {
     // `slot_types` of function-pointer type `sig` (pool `pm`), the signature of a `dyn fn`.
     fn sig_slot_types(self: &mut Self, pm: ModuleId, sig: TypeId, tys: &mut Vector<TypeId>, rtys: &mut Vector<TypeId>) bool {
         let a = self.p().module_ast_const(pm);
-        let y = *unsafe (*a).type_at(sig);
+        let y = *a.type_at(sig);
         rtys.clear();
-        for i in 0..unsafe (*a).sig_len(&y, true) {
-            rtys.push(unsafe (*a).sig_at(&y, true, i));
+        for i in 0..a.sig_len(&y, true) {
+            rtys.push(a.sig_at(&y, true, i));
         }
         tys.clear();
-        for i in 0..unsafe (*a).sig_len(&y, false) {
-            tys.push(unsafe (*a).sig_at(&y, false, i));
+        for i in 0..a.sig_len(&y, false) {
+            tys.push(a.sig_at(&y, false, i));
         }
         return true;
     }
@@ -14914,7 +14872,7 @@ extend CEmit {
     /// `dyn_defs`. Interface vtables carry `__free`/`tid` then every self-taking member in decl
     /// order (defaults included); structural `dyn fn` vtables carry `__free` then `call`.
     pub(package) fn dyn_request(self: &mut Self, pm: ModuleId, t: TypeId) bool {
-        let y = *unsafe (*self.p().module_ast_const(pm)).type_at(t);
+        let y = *self.p().module_ast_const(pm).type_at(t);
         if y.kind != TypeKind::TYPE_DYN {
             return self.fail("dyn-req");
         }
@@ -14940,7 +14898,7 @@ extend CEmit {
         // workers).
         let ne = replace(&mut self.mg.no_edges, true);
         let a = self.p().module_ast_const(pm);
-        let it = *unsafe (*a).instance(y.as_data.inst);
+        let it = *a.instance(y.as_data.inst);
         let mut tys = Vector::<TypeId>::new();
         let mut rtys = Vector::<TypeId>::new();
         let r0 = self.mg.dyn_reqs.len();
@@ -14974,14 +14932,14 @@ extend CEmit {
                 if !ok {
                     break;
                 }
-                let sit = *unsafe (*a).instance(unsafe (*a).type_at(sup[si]).as_data.inst);
+                let sit = *a.instance(a.type_at(sup[si]).as_data.inst);
                 ok = self.vt_fields(pm, &sit, &mut tys, &mut rtys, &mut o);
             }
             for si in 1..sup.len() {
                 if !ok {
                     break;
                 }
-                let sy = *unsafe (*a).type_at(sup[si]);
+                let sy = *a.type_at(sup[si]);
                 let mut ss = String::new();
                 ok = self.dyn_request(pm, sup[si]) && self.mg.dyn_stem(pm, &sy, &mut ss);
                 o.push_str("    const ");
@@ -15035,30 +14993,29 @@ extend CEmit {
         o: &mut String,
     ) bool {
         let da = self.p().module_ast_const(it.module);
-        let nb = self.mg.push_generics(it.module, unsafe (*da).ext(it.decl).interface_def.generics, pm, it);
-        let ms = unsafe (*da).ext(it.decl).interface_def.items;
+        let nb = self.mg.push_generics(it.module, da.ext(it.decl).interface_def.generics, pm, it);
+        let ms = da.ext(it.decl).interface_def.items;
         let mut ok = true;
         for i in 0..ms.len {
             if !ok {
                 break;
             }
-            let mid = unsafe (*da).list(ms)[i as usize];
-            let mn = unsafe (*da).at_const(mid);
-            if mn.kind != NodeKind::NODE_FUNCTION || unsafe (*da).ext(mid).function.params.len == 0 {
+            let mid = da.list(ms)[i as usize];
+            let mn = da.at_const(mid);
+            if mn.kind != NodeKind::NODE_FUNCTION || da.ext(mid).function.params.len == 0 {
                 // Receiver-less members never dyn-dispatch.
                 continue;
             }
             o.push_str("    ");
             let mut nm = String::new();
-            self.mg.ident(it.module, unsafe (*da).at_const(unsafe (*da).ext_name(mid)).as_data.name.text, &mut nm);
-            ok = self.slot_types(
+            self.mg.ident(it.module, da.at_const(da.ext_name(mid)).as_data.name.text, &mut nm);
+            ok = self.slot_types(it.module, da.ext(mid).function.params, da.ext(mid).function.returns, 1, tys, rtys) && self.dyn_sig(
                 it.module,
-                unsafe (*da).ext(mid).function.params,
-                unsafe (*da).ext(mid).function.returns,
-                1,
                 tys,
                 rtys,
-            ) && self.dyn_sig(it.module, tys, rtys, &nm, o);
+                &nm,
+                o,
+            );
             o.push_str(";\n");
         }
         self.mg.pop_subs(nb);
@@ -15074,13 +15031,13 @@ extend CEmit {
         let a = self.p().module_ast_const(pm);
         let mut scan: usize = 0;
         while scan < out.len() {
-            let it = *unsafe (*a).instance(unsafe (*a).type_at(out[scan]).as_data.inst);
+            let it = *a.instance(a.type_at(out[scan]).as_data.inst);
             let da = self.p().module_ast_const(it.module);
-            let nb = self.mg.push_generics(it.module, unsafe (*da).ext(it.decl).interface_def.generics, pm, &it);
-            let bs = unsafe (*da).ext(it.decl).interface_def.bounds;
+            let nb = self.mg.push_generics(it.module, da.ext(it.decl).interface_def.generics, pm, &it);
+            let bs = da.ext(it.decl).interface_def.bounds;
             let mut ok = true;
             for b in 0..bs.len {
-                let bt = unsafe (*da).type_of(unsafe (*da).list(bs)[b as usize]);
+                let bt = da.type_of(da.list(bs)[b as usize]);
                 if bt == TYPE_NONE {
                     continue;
                 }
@@ -15089,11 +15046,11 @@ extend CEmit {
                     ok = false;
                     break;
                 }
-                let gd = unsafe (*a).instance(unsafe (*a).type_at(g).as_data.inst).decl;
-                let gm = unsafe (*a).instance(unsafe (*a).type_at(g).as_data.inst).module;
+                let gd = a.instance(a.type_at(g).as_data.inst).decl;
+                let gm = a.instance(a.type_at(g).as_data.inst).module;
                 let mut seen = false;
                 for k in 0..out.len() {
-                    let ki = unsafe (*a).instance(unsafe (*a).type_at(out[k]).as_data.inst);
+                    let ki = a.instance(a.type_at(out[k]).as_data.inst);
                     seen = seen || ki.decl == gd && ki.module == gm;
                 }
                 if !seen {
@@ -15115,12 +15072,12 @@ extend CEmit {
         let a = self.p().module_ast_const(pm);
         let mut k: u32 = 2;
         for si in 0..sup.len() {
-            let it = *unsafe (*a).instance(unsafe (*a).type_at(sup[si]).as_data.inst);
+            let it = *a.instance(a.type_at(sup[si]).as_data.inst);
             let da = self.p().module_ast_const(it.module);
-            let ms = unsafe (*da).ext(it.decl).interface_def.items;
+            let ms = da.ext(it.decl).interface_def.items;
             for i in 0..ms.len {
-                let mid = unsafe (*da).list(ms)[i as usize];
-                if unsafe (*da).at_const(mid).kind != NodeKind::NODE_FUNCTION || unsafe (*da).ext(mid).function.params.len == 0 {
+                let mid = da.list(ms)[i as usize];
+                if da.at_const(mid).kind != NodeKind::NODE_FUNCTION || da.ext(mid).function.params.len == 0 {
                     continue;
                 }
                 if callee.node != NODE_NONE && it.module == callee.module && it.decl == iface && mid == callee.node {
@@ -15137,7 +15094,7 @@ extend CEmit {
     /// NONE when it has none; `Free::free` is slot 0.
     pub(package) fn vt_slot(self: &mut Self, pm: ModuleId, t: TypeId, callee: DefId) u32 {
         let ca = self.p().module_ast_const(callee.module);
-        let mn = unsafe (*ca).at_const(unsafe (*ca).ext_name(callee.node)).as_data.name.text;
+        let mn = ca.at_const(ca.ext_name(callee.node)).as_data.name.text;
         if self.p().modules.at(callee.module as usize).source.as_str().slice(mn.start as usize, mn.end as usize) == "free" {
             return 0;
         }
@@ -15159,10 +15116,10 @@ extend CEmit {
         }
         let (mut k, _) = self.vt_scan_slots(pm, &sup, DefId { module: 0, node: NODE_NONE }, NODE_NONE);
         let a = self.p().module_ast_const(pm);
-        let dy = *unsafe (*self.p().module_ast_const(dm)).type_at(dt);
-        let dit = *unsafe (*self.p().module_ast_const(dm)).instance(dy.as_data.inst);
+        let dy = *self.p().module_ast_const(dm).type_at(dt);
+        let dit = *self.p().module_ast_const(dm).instance(dy.as_data.inst);
         for si in 1..sup.len() {
-            let it = *unsafe (*a).instance(unsafe (*a).type_at(sup[si]).as_data.inst);
+            let it = *a.instance(a.type_at(sup[si]).as_data.inst);
             if it.module == dit.module && it.decl == dit.decl {
                 return k;
             }
@@ -15181,7 +15138,7 @@ extend CEmit {
         }
         let a = self.p().module_ast_const(pm);
         for k in 0..sup.len() {
-            let it = *unsafe (*a).instance(unsafe (*a).type_at(sup[k]).as_data.inst);
+            let it = *a.instance(a.type_at(sup[k]).as_data.inst);
             if it.module == callee.module && it.decl == iface {
                 *out = it;
                 return true;
@@ -15214,28 +15171,21 @@ extend CEmit {
         } else {
             DefId { module: 0, node: NODE_NONE }
         };
-        let nb = self.mg.push_generics(it.module, unsafe (*da).ext(it.decl).interface_def.generics, pm, it);
-        let ms = unsafe (*da).ext(it.decl).interface_def.items;
+        let nb = self.mg.push_generics(it.module, da.ext(it.decl).interface_def.generics, pm, it);
+        let ms = da.ext(it.decl).interface_def.items;
         let mut ok = true;
         for i in 0..ms.len {
             if !ok {
                 break;
             }
-            let mid = unsafe (*da).list(ms)[i as usize];
-            let mn = unsafe (*da).at_const(mid);
-            if mn.kind != NodeKind::NODE_FUNCTION || unsafe (*da).ext(mid).function.params.len == 0 {
+            let mid = da.list(ms)[i as usize];
+            let mn = da.at_const(mid);
+            if mn.kind != NodeKind::NODE_FUNCTION || da.ext(mid).function.params.len == 0 {
                 continue;
             }
             let mut nm = String::new();
-            self.mg.ident(it.module, unsafe (*da).at_const(unsafe (*da).ext_name(mid)).as_data.name.text, &mut nm);
-            ok = self.slot_types(
-                it.module,
-                unsafe (*da).ext(mid).function.params,
-                unsafe (*da).ext(mid).function.returns,
-                1,
-                tys,
-                rtys,
-            ) && self.dyn_thunk(
+            self.mg.ident(it.module, da.at_const(da.ext_name(mid)).as_data.name.text, &mut nm);
+            ok = self.slot_types(it.module, da.ext(mid).function.params, da.ext(mid).function.returns, 1, tys, rtys) && self.dyn_thunk(
                 it.module,
                 mid,
                 tys,
@@ -15273,11 +15223,11 @@ extend CEmit {
     // changes what the section read.
     fn sole_conformer(self: &mut Self, pm: ModuleId, dt: TypeId, em: &mut ModuleId, st: &mut TypeId) bool {
         let a = self.p().module_ast_const(pm);
-        let y = *unsafe (*a).type_at(dt);
+        let y = *a.type_at(dt);
         if !self.p().native || y.kind != TypeKind::TYPE_DYN {
             return false;
         }
-        let di = *unsafe (*a).instance(y.as_data.inst);
+        let di = *a.instance(y.as_data.inst);
         if di.decl == NODE_NONE {
             return false;
         }
@@ -15291,8 +15241,8 @@ extend CEmit {
         }
         *em = (row >> 32) as ModuleId;
         let ea = self.p().module_ast_const(*em);
-        let ed = unsafe (*ea).ext(row as NodeId).extend_def;
-        *st = unsafe (*ea).type_of(ed.target_type);
+        let ed = ea.ext_extend(row as NodeId);
+        *st = ea.type_of(ed.target_type);
         return ed.generics.len == 0 && *st != TYPE_NONE;
     }
 
@@ -15321,7 +15271,7 @@ extend CEmit {
         tab.push_str("__vtbl");
         out.push_str("__");
         let ca = self.p().module_ast_const(callee.module);
-        self.mg.ident(callee.module, unsafe (*ca).at_const(unsafe (*ca).ext_name(callee.node)).as_data.name.text, out);
+        self.mg.ident(callee.module, ca.at_const(ca.ext_name(callee.node)).as_data.name.text, out);
         return true;
     }
 
@@ -15355,7 +15305,7 @@ extend CEmit {
             }
             self.mg.rec.push(ev);
         }
-        let y = *unsafe (*self.p().module_ast_const(pm)).type_at(dt);
+        let y = *self.p().module_ast_const(pm).type_at(dt);
         if y.kind != TypeKind::TYPE_DYN || !self.dyn_request(pm, dt) {
             return self.fail("dyn-req");
         }
@@ -15389,7 +15339,7 @@ extend CEmit {
                 let own9 = if od9 >= 0 {
                     od9 as ModuleId
                 } else {
-                    unsafe (*self.p().module_ast_const(pm)).instance(y.as_data.inst).module
+                    self.p().module_ast_const(pm).instance(y.as_data.inst).module
                 };
                 if self.lir.is_none() && !self.mg.macro_on && (self.backends[own9 as usize] & BK_LIR) != 0 {
                     // A body's LIR lowering demands it: its LIR waits for the lowering (`lir_put`).
@@ -15437,7 +15387,7 @@ extend CEmit {
         h: u64,
         own9: ModuleId,
     ) bool {
-        let sy = *unsafe (*self.p().module_ast_const(srm)).type_at(srt);
+        let sy = *self.p().module_ast_const(srm).type_at(srt);
         let is_clos = sy.kind == TypeKind::TYPE_FUNCTION;
         let saved = replace(&mut self.dyl, DynLir::new(own9, self.lir_on(own9)));
         let ok = self.dyn_pair_tabs_in(pm, dt, srm, srt, own, am, at, pair, stem, src, h, own9, is_clos);
@@ -15461,11 +15411,11 @@ extend CEmit {
         own9: ModuleId,
         is_clos: bool,
     ) bool {
-        let y = *unsafe (*self.p().module_ast_const(pm)).type_at(dt);
+        let y = *self.p().module_ast_const(pm).type_at(dt);
         let mut srcc = String::new();
         let mut ok = self.mg.ctype(srm, srt, "", &mut srcc);
         let a = self.p().module_ast_const(pm);
-        let it = *unsafe (*a).instance(y.as_data.inst);
+        let it = *a.instance(y.as_data.inst);
         let mut tabs = String::new();
         let mut slots = String::new();
         let mut tys = Vector::<TypeId>::new();
@@ -15510,8 +15460,8 @@ extend CEmit {
                 if !ok {
                     break;
                 }
-                let sy = *unsafe (*a).type_at(sup[si]);
-                let sit = *unsafe (*a).instance(sy.as_data.inst);
+                let sy = *a.type_at(sup[si]);
+                let sit = *a.instance(sy.as_data.inst);
                 let mut ss = String::new();
                 ok = self.mg.dyn_stem(pm, &sy, &mut ss) && self.vt_slots(
                     pm,
@@ -15633,7 +15583,7 @@ extend CEmit {
                 } else {
                     ""
                 };
-                let named = unsafe (*self.p().module_ast_const(pm)).instance(y.as_data.inst).decl != NODE_NONE;
+                let named = self.p().module_ast_const(pm).instance(y.as_data.inst).decl != NODE_NONE;
                 let _ = l.deref_mut().dyn_table(
                     &vt,
                     fnv(stem.as_str()),
@@ -15654,13 +15604,13 @@ extend CEmit {
     // The declared single return type of `fnid` (pool `m`), or TYPE_NONE.
     pub(package) const fn fn_ret_ty(self: &Self, m: ModuleId, fnid: NodeId) TypeId {
         let a = self.p().module_ast_const(m);
-        let rs = unsafe (*a).ext(fnid).function.returns;
+        let rs = a.ext(fnid).function.returns;
         if rs.len != 1 {
             return TYPE_NONE;
         }
-        let r0 = unsafe (*a).list(rs)[0];
-        let tn = unsafe (*a).slot_type_node(r0);
-        return unsafe (*a).type_of(tn);
+        let r0 = a.list(rs)[0];
+        let tn = a.slot_type_node(r0);
+        return a.type_of(tn);
     }
 
     /// One `--test` wrapper: `void __sc_test_w_<m>_<node>(void *__genv)` constructing the fixture
@@ -15890,7 +15840,7 @@ extend CEmit {
                 ok = self.mg.param_ctype(dm, ps[i], &an, &mut head);
             }
         }
-        let sy = *unsafe (*self.p().module_ast_const(srm)).type_at(srt);
+        let sy = *self.p().module_ast_const(srm).type_at(srt);
         if ok {
             head.push_str(")");
             ok = self.fn_decl(dm, rt, hdecl - ret.len() - 1, hdecl, &mut head);
@@ -15904,7 +15854,7 @@ extend CEmit {
             let t0 = head.len();
             let mut t1 = t0;
             let sa = self.p().module_ast_const(sy.module);
-            if sy.kind == TypeKind::TYPE_FUNCTION && unsafe (*sa).closure_fact(sy.as_data.decl) == null {
+            if sy.kind == TypeKind::TYPE_FUNCTION && sa.closure_fact(sy.as_data.decl) == null {
                 // A function item: its value names this one function, so no env is read.
                 ok = self.mg.fn_sym(
                     sy.module,
@@ -15924,7 +15874,7 @@ extend CEmit {
                 t1 = head.len();
                 head.push_str("(");
                 // A closure without captures has no env: its value names this one function.
-                env = unsafe (&*(*self.p().module_ast_const(sy.module)).closure_fact(sy.as_data.decl)).ncaps != 0;
+                env = unsafe (*self.p().module_ast_const(sy.module).closure_fact(sy.as_data.decl)).ncaps != 0;
                 if env {
                     // The closure's env param is NON-const (the body frees its captures on call).
                     head.push_str("(");
@@ -15951,8 +15901,8 @@ extend CEmit {
                 head.push_str(" *)__self");
                 // The method takes `self` by reference: the table's data pointer.
                 let ma = self.p().module_ast_const(dm);
-                let fp = unsafe (*ma).ext(mid).function.params;
-                let k0 = unsafe (*ma).type_at(unsafe (*ma).type_of(unsafe (*ma).list(fp)[0])).kind;
+                let fp = ma.ext(mid).function.params;
+                let k0 = ma.type_at(ma.type_of(ma.list(fp)[0])).kind;
                 self.dyl.ok = self.dyl.ok && (k0 == TypeKind::TYPE_REFERENCE || k0 == TypeKind::TYPE_POINTER);
             }
             if ok && self.dyl.ok {
@@ -16007,12 +15957,12 @@ extend CEmit {
         let mut am = am0;
         let mut at = at0;
         let _ = self.mg.resolve(am0, at0, &mut am, &mut at);
-        let dy = *unsafe (*self.p().module_ast_const(dm)).type_at(dt);
-        let ay = *unsafe (*self.p().module_ast_const(am)).type_at(at);
+        let dy = *self.p().module_ast_const(dm).type_at(dt);
+        let ay = *self.p().module_ast_const(am).type_at(at);
         if dy.kind == TypeKind::TYPE_GENERIC {
             let ga = self.p().module_ast_const(gm);
             for i in 0..gens.len {
-                if dy.module == gm && dy.as_data.decl == unsafe (*ga).list(gens)[i as usize] {
+                if dy.module == gm && dy.as_data.decl == ga.list(gens)[i as usize] {
                     out_p.push(dy.as_data.decl);
                     out_m.push(am);
                     out_t.push(at);
@@ -16063,7 +16013,7 @@ extend CEmit {
             } else if dy.arr_sym() {
                 // A concrete array holds its length as a count: a length parameter takes it as a
                 // constant of the parameter's type.
-                let ly = *unsafe (*self.p().module_ast_const(dm)).type_at(dy.as_data.arr.len);
+                let ly = *self.p().module_ast_const(dm).type_at(dy.as_data.arr.len);
                 if ly.kind == TypeKind::TYPE_GENERIC && ly.module == gm {
                     let bt = self.p().const_param_bt(gm, ly.as_data.decl);
                     let ct = unsafe (*self.p().module_ast_ptr(am)).const_value(ay.as_data.arr.len, bt);
@@ -16073,16 +16023,16 @@ extend CEmit {
             return;
         }
         if dy.kind == TypeKind::TYPE_INSTANCE && ay.kind == TypeKind::TYPE_INSTANCE {
-            let dit = *unsafe (*self.p().module_ast_const(dm)).instance(dy.as_data.inst);
-            let ait = *unsafe (*self.p().module_ast_const(am)).instance(ay.as_data.inst);
+            let dit = *self.p().module_ast_const(dm).instance(dy.as_data.inst);
+            let ait = *self.p().module_ast_const(am).instance(ay.as_data.inst);
             if dit.module == ait.module && dit.decl == ait.decl {
                 let mut k: u8 = 0;
                 while k < dit.n && k < ait.n {
                     self.unify_bind(
                         dm,
-                        unsafe dit.args[k as usize],
+                        dit.args[k as usize],
                         am,
-                        unsafe ait.args[k as usize],
+                        ait.args[k as usize],
                         gm,
                         gens,
                         out_p,
@@ -16115,28 +16065,17 @@ extend CEmit {
             return self.fail("conv-recv");
         }
         // Bind the method's own generics from the first declared param vs the argument.
-        let gens = unsafe (*ca).ext(callee.node).function.generics;
-        let ps = unsafe (*ca).ext(callee.node).function.params;
+        let gens = ca.ext(callee.node).function.generics;
+        let ps = ca.ext(callee.node).function.params;
         let mut bp = Vector::<NodeId>::new();
         let mut bm = Vector::<ModuleId>::new();
         let mut bt = Vector::<TypeId>::new();
         if ps.len != 0 {
-            let p0 = unsafe (*ca).list(ps)[0];
+            let p0 = ca.list(ps)[0];
             let mut arm = b.module;
             let mut art = arg_ty;
             self.rty(b, arg_ty, &mut arm, &mut art);
-            self.unify_bind(
-                callee.module,
-                unsafe (*ca).type_of(p0),
-                arm,
-                art,
-                callee.module,
-                gens,
-                &mut bp,
-                &mut bm,
-                &mut bt,
-                0,
-            );
+            self.unify_bind(callee.module, ca.type_of(p0), arm, art, callee.module, gens, &mut bp, &mut bm, &mut bt, 0);
         }
         if bp.len() as u32 < gens.len {
             // Generics the argument does not name bind from the RESULT (`from<const M>() UInt<M>`).
@@ -16158,11 +16097,7 @@ extend CEmit {
         // The instance body's prototype lives in the method's declaring module.
         self.mg.mark_used(callee.module);
         sym.push_str("__");
-        self.mg.ident(
-            callee.module,
-            unsafe (*ca).at_const(unsafe (*ca).ext_name(callee.node)).as_data.name.text,
-            &mut sym,
-        );
+        self.mg.ident(callee.module, ca.at_const(ca.ext_name(callee.node)).as_data.name.text, &mut sym);
         let mut sfx = String::new();
         let mut sok = true;
         for i in 0..bp.len() {
@@ -16176,7 +16111,7 @@ extend CEmit {
             return self.fail("conv-targ");
         }
         sym.push_string(&sfx);
-        if self.collect_demand && !unsafe (*ca).ext(callee.node).function.is_extern() && unsafe (*ca).ext(callee.node).function.body != NODE_NONE {
+        if self.collect_demand && !ca.ext(callee.node).function.is_extern() && ca.ext(callee.node).function.body != NODE_NONE {
             let mut snap = mbe::subs_copy(&self.mg.subs);
             let g0 = snap.len() as u32;
             let ext = self.mg.extend_of(callee.module, callee.node);
@@ -16441,8 +16376,8 @@ extend CEmit {
                     let mut rt = TYPE_NONE;
                     let aref = self.bin_op_ty(b, rv.a, &mut rm, &mut rt);
                     if !self.is_str_ty(rm, rt) && !self.op_dispatch_agg(rm, rt) {
-                        let yk = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
-                        let is_float = yk.kind == TypeKind::TYPE_BUILTIN && (unsafe yk.as_data.builtin == BuiltinType::BT_F32 || unsafe yk.as_data.builtin == BuiltinType::BT_F64);
+                        let yk = *self.p().module_ast_const(rm).type_at(rt);
+                        let is_float = yk.kind == TypeKind::TYPE_BUILTIN && (yk.builtin() == BuiltinType::BT_F32 || yk.builtin() == BuiltinType::BT_F64);
                         let t = rv.c as tt::TokenType;
                         let mut fop: str<'static> = "";
                         if t == tt::TokenType::EqualEqual {
@@ -16592,7 +16527,7 @@ extend CEmit {
         if depth > 16 || t == TYPE_NONE {
             return true;
         }
-        let a = unsafe &*self.p().module_ast_const(m);
+        let a = self.p().module_ast_const(m);
         let y = *a.type_at(t);
         let k = y.kind;
         if k == TypeKind::TYPE_BUILTIN || k == TypeKind::TYPE_NEVER || k == TypeKind::TYPE_CONST || k == TypeKind::TYPE_CONST_EXPR {
@@ -16613,7 +16548,7 @@ extend CEmit {
                 return true;
             }
             for i in 0..it.n {
-                if self.user_type(m, unsafe it.args[i as usize], depth + 1) {
+                if self.user_type(m, it.args[i as usize], depth + 1) {
                     return true;
                 }
             }
@@ -16629,7 +16564,7 @@ extend CEmit {
 
     // A `@blocking` extern function (non-variadic): calls route through a pool wrapper.
     fn blocking_callee(self: &Self, d: DefId) bool {
-        let a = unsafe &*self.p().module_ast_const(d.module);
+        let a = self.p().module_ast_const(d.module);
         if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION || a.ext(d.node).function.is_variadic() {
             return false;
         }
@@ -16742,12 +16677,12 @@ extend CEmit {
         }
         out.push_str("__");
         let a = self.p().module_ast_const(d.module);
-        self.mg.c_ident(d.module, unsafe (*a).at_const(unsafe (*a).ext_name(d.node)).as_data.name.text, out);
+        self.mg.c_ident(d.module, a.at_const(a.ext_name(d.node)).as_data.name.text, out);
     }
 
     fn blk_wrapper_defs(self: &mut Self, d: DefId, key: u64) bool {
         let a = self.p().module_ast_const(d.module);
-        let f = unsafe (*a).ext(d.node).function;
+        let f = a.ext(d.node).function;
         // The C symbol the wrapper calls: the `@import` pin, a scoped header's alias.
         let mut nm = String::new();
         let _ = self.mg.fn_sym(d.module, d.node, DefId { module: 0, node: NODE_NONE }, &mut nm);
@@ -16755,13 +16690,13 @@ extend CEmit {
         self.blk_stem(d, &mut wn);
         let mut rt = TYPE_NONE;
         if f.returns.len == 1 {
-            rt = unsafe (*a).type_of(unsafe (*a).list(f.returns)[0]);
+            rt = a.type_of(a.list(f.returns)[0]);
         }
         let mut rty = String::new();
         let mut is_void = rt == TYPE_NONE;
         if !is_void {
-            let y = *unsafe (*a).type_at(rt);
-            is_void = y.kind == TypeKind::TYPE_BUILTIN && unsafe y.as_data.builtin == BuiltinType::BT_VOID;
+            let y = *a.type_at(rt);
+            is_void = y.kind == TypeKind::TYPE_BUILTIN && y.builtin() == BuiltinType::BT_VOID;
         }
         // The env holds the values as the signatures pass them (a 128-bit integer as C's `__int128`:
         // `Mangler::ret_ctype`).
@@ -16774,8 +16709,8 @@ extend CEmit {
         let mut env = String::from_str("typedef struct { ");
         let mut wrap_params = String::new();
         for k in 0..np {
-            let pid = unsafe (*a).list(f.params)[k as usize];
-            let pt = unsafe (*a).type_of(unsafe (*a).at_const(pid).as_data.parameter.ty);
+            let pid = a.list(f.params)[k as usize];
+            let pt = a.type_of(a.at_const(pid).as_data.parameter.ty);
             let mut an = String::from_str("a");
             an.push_u64(k);
             if !self.mg.ret_ctype(d.module, pt, &an, &mut env) {
@@ -16829,9 +16764,9 @@ extend CEmit {
             self.blk_defs.push_string(&wn);
             self.blk_defs.push_str("_env __v; ");
             for k in 0..np {
-                let pid = unsafe (*a).list(f.params)[k as usize];
-                let pt = unsafe (*a).type_of(unsafe (*a).at_const(pid).as_data.parameter.ty);
-                if unsafe (*a).type_at(pt).kind == TypeKind::TYPE_ARRAY {
+                let pid = a.list(f.params)[k as usize];
+                let pt = a.type_of(a.at_const(pid).as_data.parameter.ty);
+                if a.type_at(pt).kind == TypeKind::TYPE_ARRAY {
                     // C cannot assign an array: the env field takes a copy of the caller's.
                     self.blk_defs.push_str("memcpy(__v.a");
                     self.blk_defs.push_u64(k);
@@ -16910,8 +16845,8 @@ extend CEmit {
     // a cast, `-Wpedantic`), write the cast to `o`. A header declares its own parameter type.
     fn ext_nested_cast(self: &mut Self, d: DefId, pt: TypeId, o: &mut String) bool {
         let a = self.p().module_ast_const(d.module);
-        let y = *unsafe (*a).type_at(pt);
-        if y.kind != TypeKind::TYPE_ARRAY || unsafe (*a).type_at(y.as_data.arr.elem).kind != TypeKind::TYPE_ARRAY || self.ext_backs(
+        let y = *a.type_at(pt);
+        if y.kind != TypeKind::TYPE_ARRAY || a.type_at(y.as_data.arr.elem).kind != TypeKind::TYPE_ARRAY || self.ext_backs(
             &skey_mix(0, d.module as u64 << 32 | d.node as u64),
         ) {
             return true;
@@ -16936,15 +16871,15 @@ extend CEmit {
         is_void: bool,
     ) bool {
         let a = self.p().module_ast_const(d.module);
-        let f = unsafe (*a).ext(d.node).function;
+        let f = a.ext(d.node).function;
         if !self.emit_blk_decl(d, wn, rty, wrap_params, rt, false) {
             return false;
         }
         self.blk_defs.push_str(" { ");
         for k in 0..f.params.len {
-            let pid = unsafe (*a).list(f.params)[k as usize];
-            let pt = unsafe (*a).type_of(unsafe (*a).at_const(pid).as_data.parameter.ty);
-            if unsafe (*a).type_at(pt).kind != TypeKind::TYPE_ARRAY {
+            let pid = a.list(f.params)[k as usize];
+            let pt = a.type_of(a.at_const(pid).as_data.parameter.ty);
+            if a.type_at(pt).kind != TypeKind::TYPE_ARRAY {
                 continue;
             }
             let mut cn = String::from_str("c");
@@ -16977,8 +16912,8 @@ extend CEmit {
             if k != 0 {
                 self.blk_defs.push_str(", ");
             }
-            let pid = unsafe (*a).list(params)[k as usize];
-            let pt = unsafe (*a).type_of(unsafe (*a).at_const(pid).as_data.parameter.ty);
+            let pid = a.list(params)[k as usize];
+            let pt = a.type_of(a.at_const(pid).as_data.parameter.ty);
             if self.wrap_ptr_in(d.module, pt) {
                 self.blk_defs.push_str("(void *)");
             }
@@ -16991,7 +16926,7 @@ extend CEmit {
             if from_env {
                 self.blk_defs.push_str("__v->a");
             } else {
-                self.blk_defs.push_str(mbe::if_s(unsafe (*a).type_at(pt).kind == TypeKind::TYPE_ARRAY, "c", "a"));
+                self.blk_defs.push_str(mbe::if_s(a.type_at(pt).kind == TypeKind::TYPE_ARRAY, "c", "a"));
             }
             self.blk_defs.push_u64(k);
         }
@@ -17044,7 +16979,7 @@ extend CEmit {
             h = (h ^ (rpm as u64 << 32 | rit.module as u64)).wrapping_mul(1099511628211u64);
             h = (h ^ (rit.decl as u64 << 32 | rit.n as u64)).wrapping_mul(1099511628211u64);
             for k in 0..rit.n {
-                h = (h ^ (unsafe rit.args[k as usize]) as u64).wrapping_mul(1099511628211u64);
+                h = (h ^ rit.args[k as usize] as u64).wrapping_mul(1099511628211u64);
             }
         }
         return h;
@@ -17148,10 +17083,10 @@ extend CEmit {
             return;
         }
         let d = b.owner;
-        let fnn = unsafe (*p.module_ast_const(d.module)).at_const(d.node);
-        if fnn.kind != NodeKind::NODE_FUNCTION || unsafe (*p.module_ast_const(d.module)).ext(d.node).function.is_extern() || unsafe (*p.module_ast_const(
+        let fnn = p.module_ast_const(d.module).at_const(d.node);
+        if fnn.kind != NodeKind::NODE_FUNCTION || p.module_ast_const(d.module).ext(d.node).function.is_extern() || p.module_ast_const(
             d.module,
-        )).ext(d.node).function.is_variadic() {
+        ).ext(d.node).function.is_variadic() {
             return;
         }
         if !cf::is_empty(p.fn_features(d.module, d.node)) || unsafe (*(p.inl_store as *const inl::InlineStore)).vec_body(
@@ -17251,8 +17186,8 @@ extend CEmit {
         if d.node == NODE_NONE {
             return false;
         }
-        let fnn = unsafe (*self.p().module_ast_const(d.module)).at_const(d.node);
-        return fnn.kind == NodeKind::NODE_FUNCTION && unsafe (*self.p().module_ast_const(d.module)).ext(d.node).function.is_extern();
+        let fnn = self.p().module_ast_const(d.module).at_const(d.node);
+        return fnn.kind == NodeKind::NODE_FUNCTION && self.p().module_ast_const(d.module).ext(d.node).function.is_extern();
     }
 
     // Whether `(b.module, t)` is a pointer or reference to an array its C spelling wraps.
@@ -17272,9 +17207,9 @@ extend CEmit {
             return false;
         }
         let fa = self.p().module_ast_const(d.module);
-        for i in 0..unsafe (*fa).ext(d.node).function.params.len {
+        for i in 0..fa.ext(d.node).function.params.len {
             let pty = self.param_decl_ty(d, i);
-            if pty != TYPE_NONE && unsafe (*fa).type_at(pty).kind == TypeKind::TYPE_ARRAY {
+            if pty != TYPE_NONE && fa.type_at(pty).kind == TypeKind::TYPE_ARRAY {
                 return true;
             }
         }
@@ -17288,12 +17223,12 @@ extend CEmit {
             return false;
         }
         let fa = self.p().module_ast_const(d.module);
-        let y = *unsafe (*fa).type_at(pty);
+        let y = *fa.type_at(pty);
         if y.kind != TypeKind::TYPE_POINTER {
             return false;
         }
-        let e = *unsafe (*fa).type_at(y.as_data.elem);
-        return e.kind == TypeKind::TYPE_BUILTIN && unsafe e.as_data.builtin == BuiltinType::BT_VOID;
+        let e = *fa.type_at(y.as_data.elem);
+        return e.kind == TypeKind::TYPE_BUILTIN && e.builtin() == BuiltinType::BT_VOID;
     }
 
     // Whether `(b.module, t)` is a pointer or reference to something other than `void`.
@@ -17304,7 +17239,7 @@ extend CEmit {
         let mut rm = b.module;
         let mut rt = t;
         self.rty(b, t, &mut rm, &mut rt);
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         if y.kind != TypeKind::TYPE_POINTER && y.kind != TypeKind::TYPE_REFERENCE {
             return false;
         }
@@ -17314,8 +17249,8 @@ extend CEmit {
             em = rm;
             et = y.as_data.elem;
         }
-        let e = *unsafe (*self.p().module_ast_const(em)).type_at(et);
-        return !(e.kind == TypeKind::TYPE_BUILTIN && unsafe e.as_data.builtin == BuiltinType::BT_VOID);
+        let e = *self.p().module_ast_const(em).type_at(et);
+        return !(e.kind == TypeKind::TYPE_BUILTIN && e.builtin() == BuiltinType::BT_VOID);
     }
 
     // `wrap_ptr` of resolved `(m, t)`.
@@ -17323,7 +17258,7 @@ extend CEmit {
         if t == TYPE_NONE {
             return false;
         }
-        let y = *unsafe (*self.p().module_ast_const(m)).type_at(t);
+        let y = *self.p().module_ast_const(m).type_at(t);
         return (y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE) && self.mg.ptr_wraps(
             m,
             y.as_data.elem,
@@ -17363,12 +17298,12 @@ extend CEmit {
     // Whether function `f`'s first parameter is `self` (a method, not an associated function).
     const fn self_first(self: &Self, f: DefId) bool {
         let ca0 = self.p().module_ast_const(f.module);
-        let ps0 = unsafe (*ca0).ext(f.node).function.params;
+        let ps0 = ca0.ext(f.node).function.params;
         if ps0.len == 0 {
             return false;
         }
-        let p0 = unsafe (*ca0).list(ps0)[0];
-        let nm0 = unsafe (*ca0).at_const(unsafe (*ca0).at_const(p0).as_data.parameter.name).as_data.name.text;
+        let p0 = ca0.list(ps0)[0];
+        let nm0 = ca0.at_const(ca0.at_const(p0).as_data.parameter.name).as_data.name.text;
         let src0 = self.p().modules.at(f.module as usize).source.as_str();
         return src0.slice(nm0.start as usize, nm0.end as usize) == "self";
     }
@@ -17409,7 +17344,7 @@ extend CEmit {
             // parameter (`Terminator.recv`).
             if impl_ty != TYPE_NONE {
                 self.rty(b, impl_ty, &mut rm6, &mut rt6);
-                let k6 = unsafe (*self.p().module_ast_const(rm6)).type_at(rt6).kind;
+                let k6 = self.p().module_ast_const(rm6).type_at(rt6).kind;
                 got = k6 == TypeKind::TYPE_STRUCT || k6 == TypeKind::TYPE_ENUM || k6 == TypeKind::TYPE_INSTANCE || k6 == TypeKind::TYPE_BUILTIN || k6 == TypeKind::TYPE_SIMD || k6 == TypeKind::TYPE_MASK;
             }
             // The first argument names the implementor only when its parameter is `Self` (behind
@@ -17418,12 +17353,12 @@ extend CEmit {
             if !got && recv_ty != TYPE_NONE && self.self_param0(callee) {
                 self.rty(b, recv_ty, &mut rm6, &mut rt6);
                 self.peel_refs(&mut rm6, &mut rt6);
-                let k6 = unsafe (*self.p().module_ast_const(rm6)).type_at(rt6).kind;
+                let k6 = self.p().module_ast_const(rm6).type_at(rt6).kind;
                 got = k6 == TypeKind::TYPE_STRUCT || k6 == TypeKind::TYPE_ENUM || k6 == TypeKind::TYPE_INSTANCE || k6 == TypeKind::TYPE_BUILTIN || k6 == TypeKind::TYPE_SIMD || k6 == TypeKind::TYPE_MASK;
             }
             if !got && dest_ty != TYPE_NONE {
                 self.rty(b, dest_ty, &mut rm6, &mut rt6);
-                let k6 = unsafe (*self.p().module_ast_const(rm6)).type_at(rt6).kind;
+                let k6 = self.p().module_ast_const(rm6).type_at(rt6).kind;
                 got = k6 == TypeKind::TYPE_STRUCT || k6 == TypeKind::TYPE_ENUM || k6 == TypeKind::TYPE_INSTANCE || k6 == TypeKind::TYPE_BUILTIN || k6 == TypeKind::TYPE_SIMD || k6 == TypeKind::TYPE_MASK;
             }
             if !got {
@@ -17431,7 +17366,7 @@ extend CEmit {
             }
             // A generic interface method's own arguments (the trailing ones of the call's) bind the
             // method the call dispatches to by position.
-            let own = unsafe (*self.p().module_ast_const(callee.module)).ext(callee.node).function.generics.len;
+            let own = self.p().module_ast_const(callee.module).ext(callee.node).function.generics.len;
             let tn = pick(own < targs_len, own, targs_len);
             let tat: *const TypeId = if tn != 0 {
                 &b.targ_pool[(targs_start + targs_len - tn) as usize]
@@ -17454,8 +17389,8 @@ extend CEmit {
             }
             // A bound call on a generic interface: the conformance with the bound's arguments,
             // resolved under this instance (`conf_for_args`), and its default bodies' suffix.
-            let dy = *unsafe (*self.p().module_ast_const(b.module)).type_at(iface);
-            let iit = *unsafe (*self.p().module_ast_const(b.module)).instance(dy.as_data.inst);
+            let dy = *self.p().module_ast_const(b.module).type_at(iface);
+            let iit = *self.p().module_ast_const(b.module).instance(dy.as_data.inst);
             let conf = self.conf_for_args(rm6, rt6, b.module, &iit);
             let mut csfx = self.sget();
             let mut ok6 = conf.node == NODE_NONE || self.mg.dyn_stem(b.module, &dy, &mut csfx);
@@ -17470,14 +17405,14 @@ extend CEmit {
         // A call inside a monomorphized generic function targeting a generative struct's template
         // extend method redirects to the concrete synthesized method for the grounded receiver.
         if self.p().has_gen_syntax {
-            let cext = unsafe (*self.p().module_ast_const(callee.module)).container_of(callee.node);
+            let cext = self.p().module_ast_const(callee.module).container_of(callee.node);
             if cext != NODE_NONE && self.p().is_gen_tmpl_ext(callee.module, cext) {
                 let mut gty = TYPE_NONE;
                 if self.self_first(callee) && recv_ty != TYPE_NONE {
                     let mut r0 = recv_ty;
                     let ba = self.p().module_ast_const(b.module);
                     for _ in 0..4 {
-                        let ry = *unsafe (*ba).type_at(r0);
+                        let ry = *ba.type_at(r0);
                         if ry.kind == TypeKind::TYPE_REFERENCE || ry.kind == TypeKind::TYPE_POINTER {
                             r0 = ry.as_data.elem;
                         } else {
@@ -17505,7 +17440,7 @@ extend CEmit {
                     let td = self.mg.ext_target(callee.module, cext);
                     if td.node != NODE_NONE {
                         let tda = self.p().module_ast_const(td.module);
-                        let ng = unsafe (*tda).ext(td.node).aggregate.generics.len;
+                        let ng = tda.ext(td.node).aggregate.generics.len;
                         if ng != 0 && targs_len >= ng && ng <= 8 {
                             let mut ga: [TypeId; 8] = [[0] = TYPE_NONE];
                             let mut ok_g = true;
@@ -17532,7 +17467,7 @@ extend CEmit {
                 if gty != TYPE_NONE {
                     let sfn = self.p().gen_fn_of(callee.module, callee.node, gty);
                     if sfn.node != NODE_NONE {
-                        let eg = unsafe (*self.p().module_ast_const(callee.module)).ext(cext).extend_def.generics.len;
+                        let eg = self.p().module_ast_const(callee.module).ext(cext).extend_def.generics.len;
                         let drop_n = pick(eg < targs_len, eg, targs_len);
                         return self.callee_sym_i(
                             b,
@@ -17573,8 +17508,8 @@ extend CEmit {
                 // A qualifier without the arguments the extend's target fixes (`V::new` of `extend<T>
                 // V<T, 3>`) names no instance of its own: the destination's type does.
                 let ta = self.p().module_ast_const(tgt.module);
-                let tk = unsafe (*ta).at_const(tgt.node).kind;
-                if rit.decl != NODE_NONE && (tk == NodeKind::NODE_STRUCT || tk == NodeKind::NODE_ENUM) && rit.n as u32 < unsafe (*ta).ext(
+                let tk = ta.at_const(tgt.node).kind;
+                if rit.decl != NODE_NONE && (tk == NodeKind::NODE_STRUCT || tk == NodeKind::NODE_ENUM) && rit.n as u32 < ta.ext(
                     tgt.node,
                 ).aggregate.generics.len {
                     let mut dpm = rpm;
@@ -17594,13 +17529,13 @@ extend CEmit {
                 // `Type::<Args>::assoc()`: no receiver value or typed dest; the checker's bound
                 // args ARE the target's generic arguments (inst_name resolves each through the env).
                 let tda = self.p().module_ast_const(tgt.module);
-                let tk9 = unsafe (*tda).at_const(tgt.node).kind;
-                if (tk9 == NodeKind::NODE_STRUCT || tk9 == NodeKind::NODE_ENUM) && unsafe (*tda).ext(tgt.node).aggregate.generics.len == targs_len && targs_len <= 8 {
+                let tk9 = tda.at_const(tgt.node).kind;
+                if (tk9 == NodeKind::NODE_STRUCT || tk9 == NodeKind::NODE_ENUM) && tda.ext(tgt.node).aggregate.generics.len == targs_len && targs_len <= 8 {
                     rit.module = tgt.module;
                     rit.decl = tgt.node;
                     rit.n = targs_len as u8;
                     for k9 in 0..targs_len {
-                        unsafe rit.args[k9 as usize] = b.targ_pool[(targs_start + k9) as usize];
+                        rit.args[k9 as usize] = b.targ_pool[(targs_start + k9) as usize];
                     }
                     rpm = b.module;
                     recv_targs = true;
@@ -17611,15 +17546,15 @@ extend CEmit {
                 // CURRENT receiver: every target generic is bound in the active env (the demand
                 // snapshot keys struct params by (target module, param node)).
                 let tda = self.p().module_ast_const(tgt.module);
-                let tk9 = unsafe (*tda).at_const(tgt.node).kind;
+                let tk9 = tda.at_const(tgt.node).kind;
                 if tk9 == NodeKind::NODE_STRUCT || tk9 == NodeKind::NODE_ENUM {
-                    let gs9 = unsafe (*tda).ext(tgt.node).aggregate.generics;
+                    let gs9 = tda.ext(tgt.node).aggregate.generics;
                     if gs9.len != 0 && gs9.len <= 8 {
                         let mut all9 = true;
                         let mut pool9: ModuleId = 0;
                         let mut nb9: u32 = 0;
                         for g9 in 0..gs9.len {
-                            let pn9 = unsafe (*tda).list(gs9)[g9 as usize];
+                            let pn9 = tda.list(gs9)[g9 as usize];
                             let mut hit9 = false;
                             let mut i9 = self.mg.subs.len();
                             while i9 > 0 {
@@ -17630,7 +17565,7 @@ extend CEmit {
                                         pool9 = sb9.am;
                                     }
                                     if sb9.am == pool9 {
-                                        unsafe rit.args[nb9 as usize] = sb9.at;
+                                        rit.args[nb9 as usize] = sb9.at;
                                         nb9 += 1;
                                         hit9 = true;
                                     }
@@ -17797,10 +17732,8 @@ extend CEmit {
         }
         if ok && self.collect_demand && (is_minst || targs_len != 0) {
             let ca = self.p().module_ast_const(callee.module);
-            let fd = unsafe (*ca).at_const(callee.node);
-            if fd.kind == NodeKind::NODE_FUNCTION && !unsafe (*ca).ext(callee.node).function.is_extern() && unsafe (*ca).ext(
-                callee.node,
-            ).function.body != NODE_NONE {
+            let fd = ca.at_const(callee.node);
+            if fd.kind == NodeKind::NODE_FUNCTION && !ca.ext(callee.node).function.is_extern() && ca.ext(callee.node).function.body != NODE_NONE {
                 // fingerprint of what the snapshot + suffix WOULD hold (env, receiver, targs):
                 // duplicates skip the clone/snapshot entirely.
                 let dk9 = self.call_fp(fnv(sym.as_str()), b, rpm, &rit, is_minst, targs_start, targs_len, recv_targs);
@@ -17872,12 +17805,12 @@ extend CEmit {
         }
         let mut gskip: u32 = 0;
         if keyed {
-            let xg = unsafe (*ca).ext(self.mg.extend_of(callee.module, callee.node)).extend_def.generics;
+            let xg = ca.ext(self.mg.extend_of(callee.module, callee.node)).extend_def.generics;
             while gskip < xg.len && gskip < targs_len {
                 self.push_bind(
                     snap,
                     callee.module,
-                    unsafe (*ca).list(xg)[gskip as usize],
+                    ca.list(xg)[gskip as usize],
                     b.module,
                     b.targ_pool[(targs_start + gskip) as usize],
                     g0,
@@ -17885,13 +17818,13 @@ extend CEmit {
                 gskip += 1;
             }
         }
-        let gens = unsafe (*ca).ext(callee.node).function.generics;
+        let gens = ca.ext(callee.node).function.generics;
         let mut gi2: u32 = 0;
         while !recv_targs && gi2 < gens.len && gskip + gi2 < targs_len {
             self.push_bind(
                 snap,
                 callee.module,
-                unsafe (*ca).list(gens)[gi2 as usize],
+                ca.list(gens)[gi2 as usize],
                 b.module,
                 b.targ_pool[(targs_start + gskip + gi2) as usize],
                 g0,
@@ -17992,11 +17925,11 @@ extend CEmit {
         let mut rm = b.module;
         let mut rt = want;
         self.rty(b, want, &mut rm, &mut rt);
-        let yw = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let yw = *self.p().module_ast_const(rm).type_at(rt);
         if yw.kind != TypeKind::TYPE_INSTANCE {
             return false;
         }
-        let it = *unsafe (*self.p().module_ast_const(rm)).instance(yw.as_data.inst);
+        let it = *self.p().module_ast_const(rm).instance(yw.as_data.inst);
         if !self.is_prelude(it.module, it.decl, "Slice") && !self.is_prelude(it.module, it.decl, "SliceMut") {
             return false;
         }
@@ -18060,7 +17993,7 @@ extend CEmit {
         let mut tm = b.module;
         let mut tt9 = target;
         self.rty(b, target, &mut tm, &mut tt9);
-        let ty = *unsafe (*self.p().module_ast_const(tm)).type_at(tt9);
+        let ty = *self.p().module_ast_const(tm).type_at(tt9);
         if ty.kind != TypeKind::TYPE_REFERENCE && ty.kind != TypeKind::TYPE_POINTER {
             return true;
         }
@@ -18075,7 +18008,7 @@ extend CEmit {
         // A pointer to a fixed array spells its element unqualified (`Mangler`), while the address of
         // an array reached through a `const` path is `const T (*)[N]`: C11 converts neither into the
         // other, so the address is cast.
-        let ek = unsafe (*self.p().module_ast_const(em)).type_at(et).kind;
+        let ek = self.p().module_ast_const(em).type_at(et).kind;
         if ek == TypeKind::TYPE_ARRAY && !self.mg.ptr_wraps(em, et) {
             return true;
         }
@@ -18137,8 +18070,8 @@ extend CEmit {
                     let mut rm9 = b.module;
                     let mut rt9 = pty9;
                     self.rty(b, pty9, &mut rm9, &mut rt9);
-                    let y9 = *unsafe (*self.p().module_ast_const(rm9)).type_at(rt9);
-                    let void9 = y9.kind == TypeKind::TYPE_BUILTIN && unsafe y9.as_data.builtin == BuiltinType::BT_VOID;
+                    let y9 = *self.p().module_ast_const(rm9).type_at(rt9);
+                    let void9 = y9.kind == TypeKind::TYPE_BUILTIN && y9.builtin() == BuiltinType::BT_VOID;
                     // A zero-sized FIELD of a sized struct (a flexible array member) sits at its
                     // offset inside that struct: the address is the struct's plus the offset. A
                     // `void` field has no place in it.
@@ -18154,17 +18087,17 @@ extend CEmit {
                         self.rty(b, ownt, &mut om, &mut ot);
                         // Only a struct field: a tuple element and an enum payload keep the sentinel.
                         let oa = self.p().module_ast_const(om);
-                        let oy = *unsafe (*oa).type_at(ot);
+                        let oy = *oa.type_at(ot);
                         let mut ostruct = oy.kind == TypeKind::TYPE_STRUCT;
                         if oy.kind == TypeKind::TYPE_INSTANCE {
-                            let oi = *unsafe (*oa).instance(oy.as_data.inst);
-                            ostruct = unsafe (*self.p().module_ast_const(oi.module)).at_const(oi.decl).kind == NodeKind::NODE_STRUCT;
+                            let oi = *oa.instance(oy.as_data.inst);
+                            ostruct = self.p().module_ast_const(oi.module).at_const(oi.decl).kind == NodeKind::NODE_STRUCT;
                         }
                         if ostruct && !self.erased(b, ownt) {
                             // The layout reads concrete types only: an instance over the body's
                             // parameters (`Holder<A>`) grounds through the substitutions first.
                             let mut gt = ot;
-                            if !unsafe (*oa).type_concrete(ot) && !self.mg.ground(om, ot, om, &mut gt) {
+                            if !oa.type_concrete(ot) && !self.mg.ground(om, ot, om, &mut gt) {
                                 return self.fail("zst-field-offset");
                             }
                             let off = self.mg.lay.field_offset(om, gt, b.proj((lastj - 1) as u32).sub);
@@ -18219,9 +18152,7 @@ extend CEmit {
                 // receiver is always the coercion TARGET.
                 let cvr = b.operand(rv.a).ty;
                 let cga = self.p().module_ast_const(rv.item.module);
-                let has_own = unsafe (*cga).at_const(rv.item.node).kind == NodeKind::NODE_FUNCTION && unsafe (*cga).ext(
-                    rv.item.node,
-                ).function.generics.len != 0;
+                let has_own = cga.at_const(rv.item.node).kind == NodeKind::NODE_FUNCTION && cga.ext(rv.item.node).function.generics.len != 0;
                 // A 128-bit integer result: C's `__int128` (`Mangler::ret_ctype`), into its limbs.
                 let k = self.c128_of(b, rv.target);
                 let mut ok = true;
@@ -18331,7 +18262,7 @@ extend CEmit {
                 // C pointer arithmetic scales by the COMPLETE element type; a zero-sized element
                 // has none. `p +- n` is `p` (bytes cannot advance); `p - q` cannot yield a count
                 // and traps with its own diagnostic (rule: bytes cannot encode ZST elements).
-                let ya4 = *unsafe (*self.p().module_ast_const(rm4)).type_at(rt4);
+                let ya4 = *self.p().module_ast_const(rm4).type_at(rt4);
                 if ya4.kind == TypeKind::TYPE_POINTER {
                     let mut em4 = rm4;
                     let mut et4 = ya4.as_data.elem;
@@ -18342,7 +18273,7 @@ extend CEmit {
                     self.mg.need_ty(em4, et4);
                     if self.mg.is_zst(em4, et4) {
                         let yb4k = if bt4 != TYPE_NONE {
-                            unsafe (*self.p().module_ast_const(bm4)).type_at(bt4).kind
+                            self.p().module_ast_const(bm4).type_at(bt4).kind
                         } else {
                             TypeKind::TYPE_ERROR
                         };
@@ -18414,7 +18345,7 @@ extend CEmit {
                         }
                         let mut ok5 = self.emit_operand(b, rv.a, dst);
                         dst.push_str(", ");
-                        let bk5 = unsafe (*self.p().module_ast_const(bm4)).type_at(bt4).kind;
+                        let bk5 = self.p().module_ast_const(bm4).type_at(bt4).kind;
                         let bagg5 = bk5 == TypeKind::TYPE_STRUCT || bk5 == TypeKind::TYPE_INSTANCE;
                         if bagg5 && !bref {
                             dst.push_str("&");
@@ -18501,7 +18432,7 @@ extend CEmit {
             let mut rm = b.module;
             let mut rt = pl.ty;
             self.rty(b, pl.ty, &mut rm, &mut rt);
-            let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+            let y = *self.p().module_ast_const(rm).type_at(rt);
             if (y.kind == TypeKind::TYPE_ARRAY || y.kind == TypeKind::TYPE_SIMD) && self.mg.arr_len(rm, &y) >= 0 {
                 dst.push_u64(self.mg.arr_len(rm, &y) as u64);
                 return true;
@@ -18510,7 +18441,7 @@ extend CEmit {
                 // The views measure by their `len` field, std's `Array` by its storage; nothing else
                 // takes RV_LEN.
                 let dai = self.p().module_ast_const(rm);
-                let it = *unsafe (*dai).instance(y.as_data.inst);
+                let it = *dai.instance(y.as_data.inst);
                 if self.is_prelude(it.module, it.decl, "Slice") || self.is_prelude(it.module, it.decl, "SliceMut") {
                     dst.push_str("(");
                     let ok = self.emit_place(b, rv.a, dst);
@@ -18551,7 +18482,7 @@ extend CEmit {
             let am = self.agg_module_res(rm0, rt0);
             // a payload enum's tag reads through `->` on the last dereference: `self->tag`, not
             // `(*self).tag`. A bare enum has no member, so its value stays a plain dereference.
-            let payload = unsafe (*self.p().module_ast_const(am)).enum_has_payload(decl);
+            let payload = self.p().module_ast_const(am).enum_has_payload(decl);
             if payload {
                 let mut ndm: ModuleId = 0;
                 let mut ndn = NODE_NONE;
@@ -18621,7 +18552,7 @@ extend CEmit {
                         }
                         return true;
                     }
-                    let yz = *unsafe (*self.p().module_ast_const(rmZ)).type_at(rtZ);
+                    let yz = *self.p().module_ast_const(rmZ).type_at(rtZ);
                     if yz.kind == TypeKind::TYPE_ARRAY {
                         let nz = self.mg.arr_len(rmZ, &yz);
                         if nz < 0 {
@@ -18718,10 +18649,10 @@ extend CEmit {
                 let mut rmA = b.module;
                 let mut rtA = rv.target;
                 self.rty(b, rv.target, &mut rmA, &mut rtA);
-                let yA = *unsafe (*self.p().module_ast_const(rmA)).type_at(rtA);
+                let yA = *self.p().module_ast_const(rmA).type_at(rtA);
                 let mut promoted = "";
                 if yA.kind == TypeKind::TYPE_BUILTIN {
-                    let bt = unsafe yA.as_data.builtin;
+                    let bt = yA.builtin();
                     if bt == BuiltinType::BT_F32 {
                         promoted = "double";
                     } else if bt == BuiltinType::BT_BOOL || bt == BuiltinType::BT_CHAR || bt == BuiltinType::BT_I8 || bt == BuiltinType::BT_U8 || bt == BuiltinType::BT_I16 || bt == BuiltinType::BT_U16 {
@@ -18758,7 +18689,7 @@ extend CEmit {
                 let mut rmT = b.module;
                 let mut rtT = rv.target;
                 self.rty(b, rv.target, &mut rmT, &mut rtT);
-                let yT = *unsafe (*self.p().module_ast_const(rmT)).type_at(rtT);
+                let yT = *self.p().module_ast_const(rmT).type_at(rtT);
                 if yT.kind != TypeKind::TYPE_REFERENCE {
                     return self.fail("dyn-tid");
                 }
@@ -18885,7 +18816,7 @@ extend CEmit {
             let mut om = b.module;
             let mut ot = oty;
             self.rty(b, oty, &mut om, &mut ot);
-            let oy = *unsafe (*self.p().module_ast_const(om)).type_at(ot);
+            let oy = *self.p().module_ast_const(om).type_at(ot);
             let mut dm = b.module;
             let mut dt = rv.target;
             self.rty(b, rv.target, &mut dm, &mut dt);
@@ -18895,7 +18826,7 @@ extend CEmit {
             if ok && oy.kind == TypeKind::TYPE_DYN {
                 // An upcast: the data pointer stays, and the table is the superinterface's that the
                 // source table points at.
-                let dty = *unsafe (*self.p().module_ast_const(dm)).type_at(dt);
+                let dty = *self.p().module_ast_const(dm).type_at(dt);
                 ok = self.dyn_request(om, ot) && self.dyn_request(dm, dt) && self.mg.dyn_stem(dm, &dty, &mut pair);
                 if ok {
                     dst.push_str("((");
@@ -18914,7 +18845,7 @@ extend CEmit {
                 if !self.mg.resolve(om, oy.as_data.elem, &mut em, &mut et) {
                     ok = self.fail("dyn-src");
                 }
-                if ok && unsafe (*self.p().module_ast_const(em)).type_at(et).kind == TypeKind::TYPE_DYN {
+                if ok && self.p().module_ast_const(em).type_at(et).kind == TypeKind::TYPE_DYN {
                     // A borrow of an owned dyn value of the same interface (`&Box<dyn I>` as `&dyn I`): its
                     // data and table, which every dyn type of the interface spells alike.
                     dst.push_str("(*(");
@@ -18941,7 +18872,7 @@ extend CEmit {
                 let mut boxed = false;
                 if oy.kind == TypeKind::TYPE_INSTANCE {
                     let a9 = self.p().module_ast_const(om);
-                    let it9 = *unsafe (*a9).instance(oy.as_data.inst);
+                    let it9 = *a9.instance(oy.as_data.inst);
                     if self.is_prelude(it9.module, it9.decl, "Box") && it9.n > 0 {
                         let mut em = om;
                         let mut et = it9.args[0];
@@ -18990,7 +18921,7 @@ extend CEmit {
         let mut rm = b.module;
         let mut rt = bpl.ty;
         self.rty(b, bpl.ty, &mut rm, &mut rt);
-        let by = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let by = *self.p().module_ast_const(rm).type_at(rt);
         let is_arr = by.kind == TypeKind::TYPE_ARRAY;
         if !is_arr && by.kind != TypeKind::TYPE_INSTANCE && !self.is_str_ty(rm, rt) {
             return self.fail("slice-base");
@@ -19012,7 +18943,7 @@ extend CEmit {
         // An `Array<T, N>` value stores in `data` (a fixed C array), not `ptr`.
         let mut is_arri = false;
         if !is_arr && by.kind == TypeKind::TYPE_INSTANCE {
-            let itA = *unsafe (*self.p().module_ast_const(rm)).instance(by.as_data.inst);
+            let itA = *self.p().module_ast_const(rm).instance(by.as_data.inst);
             is_arri = self.is_prelude(itA.module, itA.decl, "Array");
         }
         if ok {
@@ -19021,9 +18952,9 @@ extend CEmit {
             dst.push_str("){ .ptr = ");
             // A C array of arrays decays to an array pointer; the view of arrays of aggregates
             // holds a pointer to their wrapper struct (`Mangler::ptr_wraps`): convert the value.
-            let ty9 = *unsafe (*self.p().module_ast_const(b.module)).type_at(rv.target);
+            let ty9 = *self.p().module_ast_const(b.module).type_at(rv.target);
             let elem9 = if ty9.kind == TypeKind::TYPE_INSTANCE {
-                unsafe (*self.p().module_ast_const(b.module)).instance(ty9.as_data.inst).args[0]
+                self.p().module_ast_const(b.module).instance(ty9.as_data.inst).args[0]
             } else {
                 TYPE_NONE
             };
@@ -19116,7 +19047,7 @@ extend CEmit {
             self.mg.closure_sym(cm, cn, dst);
             return true;
         }
-        let cf = unsafe &*(*ca).closure_fact(cn);
+        let cf = unsafe &*ca.closure_fact(cn);
         if cf.ncaps != rv.b {
             return self.fail("closure-caps");
         }
@@ -19137,7 +19068,7 @@ extend CEmit {
                 // Zero-sized captures have no env member (see the env struct).
                 continue;
             }
-            let csp = unsafe (*ca).caps_of(cf)[i as usize].name;
+            let csp = unsafe ca.caps_of(cf)[i as usize].name;
             if csp.end <= csp.start {
                 ok = self.fail("closure-cap-name");
                 break;
@@ -19190,10 +19121,10 @@ extend CEmit {
         if rv.b == 0 {
             return false;
         }
-        let cf = unsafe &*(*self.p().module_ast_const(rv.item.module)).closure_fact(rv.item.node);
+        let cf = self.p().module_ast_const(rv.item.module).closure_fact(rv.item.node);
         for i in 0..rv.b {
             let op = b.operand(b.oper_arg((rv.a + i) as usize));
-            let by_ref = ((cf.mut_caps | cf.ref_caps) >> i as u64 & 1u64) != 0;
+            let by_ref = ((unsafe (*cf).mut_caps | unsafe (*cf).ref_caps) >> i as u64 & 1u64) != 0;
             if !by_ref && (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && self.rty_y(b, op.ty).kind == TypeKind::TYPE_ARRAY {
                 return true;
             }
@@ -19226,7 +19157,7 @@ extend CEmit {
                 return self.fail("agg-enum");
             }
             let am = self.agg_module(b, rv.target);
-            if !unsafe (*self.p().module_ast_const(am)).enum_has_payload(edecl) {
+            if !self.p().module_ast_const(am).enum_has_payload(edecl) {
                 self.mg.enum_tag(am, edecl, rv.item.node, dst);
                 return true;
             }
@@ -19260,11 +19191,7 @@ extend CEmit {
                 }
                 dst.push_str("){ .payload.");
                 let ea = self.p().module_ast_const(am);
-                self.mg.ident(
-                    am,
-                    unsafe (*ea).at_const(unsafe (*ea).at_const(ns).as_data.variant.name).as_data.name.text,
-                    dst,
-                );
+                self.mg.ident(am, ea.at_const(ea.at_const(ns).as_data.variant.name).as_data.name.text, dst);
                 dst.push_str(" = { ");
                 ok = self.emit_operand(b, b.oper_arg(rv.a as usize), dst);
                 dst.push_str(" } }");
@@ -19287,8 +19214,8 @@ extend CEmit {
                 if vmat9 != 0 {
                     dst.push_str(", .payload.");
                     let ea = self.p().module_ast_const(am);
-                    let vd9 = unsafe (*ea).at_const(rv.item.node).as_data.variant;
-                    self.mg.ident(am, unsafe (*ea).at_const(vd9.name).as_data.name.text, dst);
+                    let vd9 = ea.at_const(rv.item.node).as_variant();
+                    self.mg.ident(am, ea.at_const(vd9.name).as_data.name.text, dst);
                     dst.push_str(" = ");
                     ok = self.emit_agg_fields(b, rv, am, vd9.payload, pick(vd9.struct_payload, 2u8, 0u8), dst);
                 }
@@ -19317,7 +19244,7 @@ extend CEmit {
             }
             let am = self.agg_module(b, rv.target);
             let sa = self.p().module_ast_const(am);
-            let ms = unsafe (*sa).ext(sdecl).aggregate.members;
+            let ms = sa.ext(sdecl).aggregate.members;
             if ms.len != rv.b {
                 return self.fail("agg-arity");
             }
@@ -19366,15 +19293,11 @@ extend CEmit {
                 dst.push_u64(i);
             } else {
                 dst.push_str(".");
-                let fid = unsafe (*sa).list(ms)[i as usize];
+                let fid = sa.list(ms)[i as usize];
                 if mode == 1 {
                     self.mg.field_ident(am, fid, dst);
                 } else {
-                    self.mg.ident(
-                        am,
-                        unsafe (*sa).at_const(unsafe (*sa).at_const(fid).as_data.field.name).as_data.name.text,
-                        dst,
-                    );
+                    self.mg.ident(am, sa.at_const(sa.at_const(fid).as_data.field.name).as_data.name.text, dst);
                 }
             }
             dst.push_str(" = ");
@@ -19398,11 +19321,11 @@ extend CEmit {
             return;
         }
         let ca = self.p().module_ast_const(callee.module);
-        let fd = unsafe (*ca).at_const(callee.node);
+        let fd = ca.at_const(callee.node);
         if fd.kind != NodeKind::NODE_FUNCTION {
             return;
         }
-        if !unsafe (*ca).ext(callee.node).function.is_extern() {
+        if !ca.ext(callee.node).function.is_extern() {
             return;
         }
         if self.ext_backs(&skey_mix(0, callee.module as u64 << 32 | callee.node as u64)) {
@@ -19438,11 +19361,11 @@ extend CEmit {
         }
         let cm = callee.module;
         let mut pr = String::from_str("extern ");
-        let rets = unsafe (*ca).ext(callee.node).function.returns;
+        let rets = ca.ext(callee.node).function.returns;
         let rty = if rets.len == 0 {
             Ast::builtin(BuiltinType::BT_VOID)
         } else {
-            unsafe (*ca).type_of(unsafe (*ca).list(rets)[0])
+            ca.type_of(ca.list(rets)[0])
         };
         let mut pok = rets.len <= 1 && rty != TYPE_NONE && self.ret_c(cm, rty, "", &mut pr);
         let rdecl = pr.len() + 1;
@@ -19450,13 +19373,13 @@ extend CEmit {
             pr.push_str(" ");
             pr.push_string(&sym);
             pr.push_str("(");
-            let np = unsafe (*ca).ext(callee.node).function.params.len;
+            let np = ca.ext(callee.node).function.params.len;
             for i in 0..np {
                 if i != 0 {
                     pr.push_str(", ");
                 }
-                let pid = unsafe (*ca).list(unsafe (*ca).ext(callee.node).function.params)[i as usize];
-                let pty = unsafe (*ca).type_of(unsafe (*ca).at_const(pid).as_data.parameter.ty);
+                let pid = ca.list(ca.ext(callee.node).function.params)[i as usize];
+                let pty = ca.type_of(ca.at_const(pid).as_data.parameter.ty);
                 if pty == TYPE_NONE {
                     pok = false;
                     break;
@@ -19466,10 +19389,10 @@ extend CEmit {
                     break;
                 }
             }
-            if unsafe (*ca).ext(callee.node).function.is_variadic() {
+            if ca.ext(callee.node).function.is_variadic() {
                 pr.push_str(", ...");
             }
-            if np == 0 && !unsafe (*ca).ext(callee.node).function.is_variadic() {
+            if np == 0 && !ca.ext(callee.node).function.is_variadic() {
                 pr.push_str("void");
             }
             pr.push_str(")");
@@ -19537,16 +19460,16 @@ extend CEmit {
         }
         // A user free method: demand its instance body when the receiver is generic.
         let a = self.p().module_ast_const(rm);
-        let y = *unsafe (*a).type_at(rt);
+        let y = *a.type_at(rt);
         if y.kind != TypeKind::TYPE_INSTANCE {
             // Concrete frees are seeds already.
             return;
         }
-        let it = *unsafe (*a).instance(y.as_data.inst);
+        let it = *a.instance(y.as_data.inst);
         let da = self.p().module_ast_const(it.module);
         let mut ext = NODE_NONE;
         let mid = self.mg.free_method(it.module, it.decl, &mut ext);
-        if mid == NODE_NONE || unsafe (*da).ext(mid).function.body == NODE_NONE {
+        if mid == NODE_NONE || da.ext(mid).function.body == NODE_NONE {
             return;
         }
         let mut snap = mbe::subs_copy(&self.mg.subs);
@@ -19572,21 +19495,21 @@ extend CEmit {
     // extend bounds a parameter with `Free` is covered only when that argument owns memory;
     // an uncovered instance drops through the derived glue, which frees its owning members.
     pub(package) fn user_free_covers(self: &mut Self, rm: ModuleId, rt: TypeId) bool {
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         if y.kind != TypeKind::TYPE_INSTANCE {
             return true;
         }
-        let it = *unsafe (*self.p().module_ast_const(rm)).instance(y.as_data.inst);
+        let it = *self.p().module_ast_const(rm).instance(y.as_data.inst);
         let mut ext = NODE_NONE;
         if self.mg.free_method(it.module, it.decl, &mut ext) == NODE_NONE {
             return true;
         }
         let da = self.p().module_ast_const(it.module);
-        let gens = unsafe (*da).ext(ext).extend_def.generics;
+        let gens = da.ext(ext).extend_def.generics;
         let mut k: u32 = 0;
         while k < gens.len && k < it.n as u32 {
-            let gid = unsafe (*da).list(gens)[k as usize];
-            if self.param_has_free_bound(it.module, gid) && !self.bound_destructible(rm, unsafe it.args[k as usize]) {
+            let gid = da.list(gens)[k as usize];
+            if self.param_has_free_bound(it.module, gid) && !self.bound_destructible(rm, it.args[k as usize]) {
                 return false;
             }
             k += 1;
@@ -19597,9 +19520,9 @@ extend CEmit {
     // Does generic parameter `gp` of module `m` carry a `Free` bound?
     fn param_has_free_bound(self: &Self, m: ModuleId, gp: NodeId) bool {
         let a = self.p().module_ast_const(m);
-        let bs = unsafe (*a).ext(gp).generic_param.bounds;
+        let bs = a.ext(gp).generic_param.bounds;
         for i in 0..bs.len {
-            let bd = unsafe (*a).resolution_def(unsafe (*a).list(bs)[i as usize]);
+            let bd = a.resolution_def(a.list(bs)[i as usize]);
             if bd.node == NODE_NONE {
                 continue;
             }
@@ -19617,10 +19540,10 @@ extend CEmit {
     /// (module, type), so a member type shared by many fields is judged once.
     pub(package) fn is_destructible(self: &mut Self, rm: ModuleId, rt: TypeId) bool {
         let a = self.p().module_ast_const(rm);
-        let y = *unsafe (*a).type_at(rt);
-        let mut memo = y.kind != TypeKind::TYPE_FUNCTION && unsafe (*a).type_concrete(rt);
+        let y = *a.type_at(rt);
+        let mut memo = y.kind != TypeKind::TYPE_FUNCTION && a.type_concrete(rt);
         if memo && (y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM) {
-            memo = unsafe (*self.p().module_ast_const(y.module)).ext(y.as_data.decl).aggregate.generics.len == 0;
+            memo = self.p().module_ast_const(y.module).ext(y.as_data.decl).aggregate.generics.len == 0;
         }
         let key = skey_mix(0, rm as u64 << 32 | rt as u64);
         if memo {
@@ -19658,7 +19581,7 @@ extend CEmit {
             // A closure is destructible when any non-mut capture owns memory (mirrors the borrowck
             // owner's rule); a plain function pointer never is.
             let fa = self.p().module_ast_const(y.module);
-            let cf = unsafe (*fa).closure_fact(y.as_data.decl);
+            let cf = fa.closure_fact(y.as_data.decl);
             if cf == null {
                 return false;
             }
@@ -19669,7 +19592,7 @@ extend CEmit {
                 if (by_ptr >> i as u64 & 1u64) != 0 {
                     continue;
                 }
-                let cty = unsafe (*fa).caps_of(cf)[i as usize].ty;
+                let cty = unsafe fa.caps_of(cf)[i as usize].ty;
                 if cty == TYPE_NONE {
                     continue;
                 }
@@ -19701,25 +19624,25 @@ extend CEmit {
         }
         let am = self.agg_module_res(rm, rt);
         let da = self.p().module_ast_const(am);
-        let ms2 = unsafe (*da).ext(decl).aggregate.members;
+        let ms2 = da.ext(decl).aggregate.members;
         // Bind the decl's generics for field resolution when this is an instance.
         let mut nb: usize = 0;
         if y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *unsafe (*a).instance(y.as_data.inst);
-            nb = self.mg.push_generics(am, unsafe (*da).ext(decl).aggregate.generics, rm, &it);
+            let it = *a.instance(y.as_data.inst);
+            nb = self.mg.push_generics(am, da.ext(decl).aggregate.generics, rm, &it);
         }
         let mut res = false;
-        let is_tuple = unsafe (*da).ext(decl).aggregate.is_tuple;
+        let is_tuple = da.ext_agg(decl).is_tuple;
         for i in 0..ms2.len {
-            let fid = unsafe (*da).list(ms2)[i as usize];
-            let fk = unsafe (*da).at_const(fid).kind;
+            let fid = da.list(ms2)[i as usize];
+            let fk = da.at_const(fid).kind;
             if fk == NodeKind::NODE_FIELD || is_tuple {
                 let type_node = if is_tuple {
                     fid
                 } else {
-                    unsafe (*da).at_const(fid).as_data.field.ty
+                    da.at_const(fid).as_data.field.ty
                 };
-                let fty = unsafe (*da).type_of(type_node);
+                let fty = da.type_of(type_node);
                 if fty != TYPE_NONE {
                     if self.bound_destructible(am, fty) {
                         res = true;
@@ -19727,10 +19650,10 @@ extend CEmit {
                     }
                 }
             } else if fk == NodeKind::NODE_VARIANT {
-                let pl = unsafe (*da).at_const(fid).as_data.variant.payload;
+                let pl = da.at_const(fid).as_data.variant.payload;
                 for k in 0..pl.len {
-                    let pid = unsafe (*da).list(pl)[k as usize];
-                    let pty = unsafe (*da).type_of(pid);
+                    let pid = da.list(pl)[k as usize];
+                    let pty = da.type_of(pid);
                     if pty != TYPE_NONE {
                         if self.bound_destructible(am, pty) {
                             res = true;
@@ -19765,7 +19688,7 @@ extend CEmit {
     /// Append a statement that frees `lv`, an lvalue of resolved type `(rm, rt)`. C has no array
     /// destructor, so an array frees element by element (a nested array nests the loop).
     fn free_stmt(self: &mut Self, rm: ModuleId, rt: TypeId, lv: &String, depth: u32, out: &mut String) bool {
-        if unsafe (*self.p().module_ast_const(rm)).type_at(rt).kind == TypeKind::TYPE_ARRAY {
+        if self.p().module_ast_const(rm).type_at(rt).kind == TypeKind::TYPE_ARRAY {
             return self.array_free(rm, rt, lv, depth, out);
         }
         if !self.free_expr(rm, rt, out) {
@@ -19787,7 +19710,7 @@ extend CEmit {
     /// `for (size_t __sc_iN = 0; __sc_iN < len; __sc_iN++) { <free lv[__sc_iN]> }` for array `lv`
     /// of resolved type `(rm, rt)`; `depth` names the index so nested loops do not shadow it.
     fn array_free(self: &mut Self, rm: ModuleId, rt: TypeId, lv: &String, depth: u32, out: &mut String) bool {
-        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let y = *self.p().module_ast_const(rm).type_at(rt);
         let mut em = rm;
         let mut et = y.as_data.arr.elem;
         if !self.mg.resolve(rm, y.as_data.arr.elem, &mut em, &mut et) {
@@ -19823,7 +19746,7 @@ extend CEmit {
     /// the demand/glue the call needs; false when the type is not destructible.
     pub(package) fn free_expr(self: &mut Self, rm: ModuleId, rt: TypeId, out: &mut String) bool {
         let mk = out.len(); // `out` may already hold text: only the symbol appended here is noted
-        let yd = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        let yd = *self.p().module_ast_const(rm).type_at(rt);
         if yd.kind == TypeKind::TYPE_DYN {
             // Owned dyn destroys through the stem's guarded inline helper.
             if !self.dyn_request(rm, rt) {
@@ -19885,7 +19808,7 @@ extend CEmit {
         }
         {
             let a9 = self.p().module_ast_const(rm);
-            let y9 = *unsafe (*a9).type_at(rt);
+            let y9 = *a9.type_at(rt);
             if y9.kind == TypeKind::TYPE_FUNCTION {
                 return self.emit_closure_glue(rm, &y9);
             }
@@ -19897,19 +19820,19 @@ extend CEmit {
         }
         let am = self.agg_module_res(rm, rt);
         let a = self.p().module_ast_const(rm);
-        let y = *unsafe (*a).type_at(rt);
+        let y = *a.type_at(rt);
         let da = self.p().module_ast_const(am);
         let mut nb: usize = 0;
         if y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *unsafe (*a).instance(y.as_data.inst);
-            nb = self.mg.push_generics(am, unsafe (*da).ext(decl).aggregate.generics, rm, &it);
+            let it = *a.instance(y.as_data.inst);
+            nb = self.mg.push_generics(am, da.ext(decl).aggregate.generics, rm, &it);
         }
-        let ms = unsafe (*da).ext(decl).aggregate.members;
-        let is_enum = unsafe (*da).at_const(decl).kind == NodeKind::NODE_ENUM;
+        let ms = da.ext(decl).aggregate.members;
+        let is_enum = da.at_const(decl).kind == NodeKind::NODE_ENUM;
         let mut body = String::new();
         let mut ok = true;
         if is_enum {
-            if unsafe (*self.p().module_ast_const(am)).enum_has_payload(decl) {
+            if self.p().module_ast_const(am).enum_has_payload(decl) {
                 let mut ns = NODE_NONE;
                 let mut nn = NODE_NONE;
                 let nk = self.mg.niche(am, decl, &mut ns, &mut nn);
@@ -19924,8 +19847,8 @@ extend CEmit {
                     if !ok {
                         break;
                     }
-                    let vid = unsafe (*da).list(ms)[i as usize];
-                    let vn = unsafe (*da).at_const(vid);
+                    let vid = da.list(ms)[i as usize];
+                    let vn = da.at_const(vid);
                     if vn.kind != NodeKind::NODE_VARIANT || vn.as_data.variant.payload.len == 0 {
                         continue;
                     }
@@ -19935,8 +19858,8 @@ extend CEmit {
                         if !ok {
                             break;
                         }
-                        let pid = unsafe (*da).list(pl)[k as usize];
-                        let pty = unsafe (*da).type_of(pid);
+                        let pid = da.list(pl)[k as usize];
+                        let pty = da.type_of(pid);
                         if pty == TYPE_NONE {
                             continue;
                         }
@@ -19946,13 +19869,13 @@ extend CEmit {
                             continue;
                         }
                         let mut lv = String::from_str("self->payload.");
-                        self.mg.ident(am, unsafe (*da).at_const(vn.as_data.variant.name).as_data.name.text, &mut lv);
-                        if unsafe (*da).at_const(pid).kind == NodeKind::NODE_FIELD {
+                        self.mg.ident(am, da.at_const(vn.as_data.variant.name).as_data.name.text, &mut lv);
+                        if da.at_const(pid).kind == NodeKind::NODE_FIELD {
                             // a struct variant's member carries its field name
                             lv.push_str(".");
                             self.mg.ident(
                                 am,
-                                unsafe (*da).at_const(unsafe (*da).at_const(pid).as_data.field.name).as_data.name.text,
+                                da.at_const(da.at_const(pid).as_data.field.name).as_data.name.text,
                                 &mut lv,
                             );
                         } else {
@@ -19976,22 +19899,22 @@ extend CEmit {
                 body.push_str("  default: break;\n  }\n");
             }
         } else {
-            let is_tuple = unsafe (*da).ext(decl).aggregate.is_tuple;
+            let is_tuple = da.ext_agg(decl).is_tuple;
             for i in 0..ms.len {
                 if !ok {
                     break;
                 }
-                let fid = unsafe (*da).list(ms)[i as usize];
+                let fid = da.list(ms)[i as usize];
                 // Tuple members are bare type nodes named `_i`; named members are NODE_FIELD.
-                if !is_tuple && unsafe (*da).at_const(fid).kind != NodeKind::NODE_FIELD {
+                if !is_tuple && da.at_const(fid).kind != NodeKind::NODE_FIELD {
                     continue;
                 }
                 let type_node = if is_tuple {
                     fid
                 } else {
-                    unsafe (*da).at_const(fid).as_data.field.ty
+                    da.at_const(fid).as_data.field.ty
                 };
-                let fty = unsafe (*da).type_of(type_node);
+                let fty = da.type_of(type_node);
                 if fty == TYPE_NONE {
                     continue;
                 }
@@ -20005,11 +19928,7 @@ extend CEmit {
                     lv.push_str("_");
                     lv.push_u64(i);
                 } else {
-                    self.mg.ident(
-                        am,
-                        unsafe (*da).at_const(unsafe (*da).at_const(fid).as_data.field.name).as_data.name.text,
-                        &mut lv,
-                    );
+                    self.mg.ident(am, da.at_const(da.at_const(fid).as_data.field.name).as_data.name.text, &mut lv);
                 }
                 body.push_str("  ");
                 ok = self.free_stmt(frm, frt, &lv, 0, &mut body);
@@ -20029,7 +19948,7 @@ extend CEmit {
     // env struct emission). The caller already opened `void <sym>(<env> *const self) {`.
     fn emit_closure_glue(self: &mut Self, rm: ModuleId, y: &Ty) bool {
         let fa = self.p().module_ast_const(y.module);
-        let cf = unsafe (*fa).closure_fact(y.as_data.decl);
+        let cf = fa.closure_fact(y.as_data.decl);
         if cf == null {
             return self.fail("closure-glue");
         }
@@ -20044,7 +19963,7 @@ extend CEmit {
             if (by_ptr >> i as u64 & 1u64) != 0 {
                 continue;
             }
-            let cty = unsafe (*fa).caps_of(cf)[i as usize].ty;
+            let cty = unsafe fa.caps_of(cf)[i as usize].ty;
             if cty == TYPE_NONE {
                 continue;
             }
@@ -20053,7 +19972,7 @@ extend CEmit {
             if !self.mg.resolve(y.module, cty, &mut crm, &mut crt) || !self.is_destructible(crm, crt) {
                 continue;
             }
-            let csp = unsafe (*fa).caps_of(cf)[i as usize].name;
+            let csp = unsafe fa.caps_of(cf)[i as usize].name;
             if csp.end <= csp.start {
                 ok = self.fail("closure-glue-name");
             } else {
@@ -20095,7 +20014,7 @@ extend CEmit {
         let mut om0 = b.module;
         let mut ot0 = b.operand(a0).ty;
         self.rty(b, b.operand(a0).ty, &mut om0, &mut ot0);
-        let mut y0 = *unsafe (*self.p().module_ast_const(om0)).type_at(ot0);
+        let mut y0 = *self.p().module_ast_const(om0).type_at(ot0);
         let mut n: u32 = 0;
         while (y0.kind == TypeKind::TYPE_REFERENCE || y0.kind == TypeKind::TYPE_POINTER) && n < 4 {
             let mut nm0 = om0;
@@ -20106,7 +20025,7 @@ extend CEmit {
             }
             om0 = nm0;
             ot0 = nt0;
-            y0 = *unsafe (*self.p().module_ast_const(om0)).type_at(ot0);
+            y0 = *self.p().module_ast_const(om0).type_at(ot0);
             n += 1;
         }
         if y0.kind != TypeKind::TYPE_DYN {
@@ -20150,7 +20069,7 @@ extend CEmit {
             let mut rm = b.module;
             let mut rt = pl.ty;
             self.rty(b, pl.ty, &mut rm, &mut rt);
-            let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+            let y = *self.p().module_ast_const(rm).type_at(rt);
             if y.kind == TypeKind::TYPE_DYN {
                 let mut pv = self.sget();
                 let ok = self.emit_place(b, t.a, &mut pv);
@@ -20172,7 +20091,7 @@ extend CEmit {
                 let mut em9 = rm;
                 let mut et9 = y.as_data.elem;
                 if self.mg.resolve(rm, y.as_data.elem, &mut em9, &mut et9) && self.is_destructible(em9, et9) {
-                    if unsafe (*self.p().module_ast_const(em9)).type_at(et9).kind == TypeKind::TYPE_ARRAY {
+                    if self.p().module_ast_const(em9).type_at(et9).kind == TypeKind::TYPE_ARRAY {
                         // A pointed-to array has no free symbol: its elements free in a loop.
                         let mut pv = self.sget();
                         let mut ok = self.emit_place(b, t.a, &mut pv);
@@ -20533,8 +20452,8 @@ extend CEmit {
                     // Untyped dest: the callee's declared return count decides, and results that
                     // are all zero-sized have no storage.
                     let ca9 = self.p().module_ast_const(t.callee.module);
-                    let fd9 = unsafe (*ca9).at_const(t.callee.node);
-                    want = fd9.kind == NodeKind::NODE_FUNCTION && unsafe (*ca9).ext(t.callee.node).function.returns.len != 0 && !self.pack_void(
+                    let fd9 = ca9.at_const(t.callee.node);
+                    want = fd9.kind == NodeKind::NODE_FUNCTION && ca9.ext(t.callee.node).function.returns.len != 0 && !self.pack_void(
                         b,
                         b.place(dp).base,
                     );
@@ -20638,7 +20557,7 @@ extend CEmit {
                         ctV = cop.ty;
                         envV = self.mg.subs.len();
                     }
-                    let cy = *unsafe (*self.p().module_ast_const(cmV)).type_at(ctV);
+                    let cy = *self.p().module_ast_const(cmV).type_at(ctV);
                     if cy.kind == TypeKind::TYPE_DYN {
                         ok = self.dyn_request(cmV, ctV);
                         if ok {
@@ -20647,7 +20566,7 @@ extend CEmit {
                         sink.push_str(".vt->call");
                         dyn_val = true;
                     } else if cy.kind == TypeKind::TYPE_FUNCTION {
-                        let cf = unsafe (*self.p().module_ast_const(cy.module)).closure_fact(cy.as_data.decl);
+                        let cf = self.p().module_ast_const(cy.module).closure_fact(cy.as_data.decl);
                         if cf != null && unsafe (&*cf).ncaps != 0 {
                             let h0 = self.mg.hide_from(envV, cmV, ctV);
                             ok = self.mg.closure_sym_ty(cmV, &cy, sink);
@@ -20662,7 +20581,7 @@ extend CEmit {
                     ok = self.emit_dyn_recv(b, dyn_recv, dyn_stars, sink);
                     sink.push_str(".vt->");
                     let ca0 = self.p().module_ast_const(t.callee.module);
-                    let mname = unsafe (*ca0).at_const(unsafe (*ca0).ext_name(t.callee.node)).as_data.name.text;
+                    let mname = ca0.at_const(ca0.ext_name(t.callee.node)).as_data.name.text;
                     if self.p().modules.at(t.callee.module as usize).source.as_str().slice(
                         mname.start as usize,
                         mname.end as usize,
@@ -20789,7 +20708,7 @@ extend CEmit {
             let mut rm0 = b.module;
             let mut rt0 = TYPE_NONE;
             if self.mg.resolve(b.module, aty0, &mut rm0, &mut rt0) {
-                let y0 = *unsafe (*self.p().module_ast_const(rm0)).type_at(rt0);
+                let y0 = *self.p().module_ast_const(rm0).type_at(rt0);
                 if y0.kind == TypeKind::TYPE_REFERENCE || y0.kind == TypeKind::TYPE_POINTER {
                     self.mg.need_ty(rm0, y0.as_data.elem);
                 } else {
@@ -20802,7 +20721,7 @@ extend CEmit {
             let mut rm0 = b.module;
             let mut rt0 = TYPE_NONE;
             if aty0 != TYPE_NONE && self.mg.resolve(b.module, aty0, &mut rm0, &mut rt0) {
-                let y0 = *unsafe (*self.p().module_ast_const(rm0)).type_at(rt0);
+                let y0 = *self.p().module_ast_const(rm0).type_at(rt0);
                 let arr_t = if y0.kind == TypeKind::TYPE_REFERENCE || y0.kind == TypeKind::TYPE_POINTER {
                     y0.as_data.elem
                 } else {
@@ -20894,7 +20813,7 @@ extend CEmit {
                     let mut rm = b.module;
                     let mut rt = TYPE_NONE;
                     if self.mg.resolve(b.module, dty, &mut rm, &mut rt) {
-                        let ry = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+                        let ry = *self.p().module_ast_const(rm).type_at(rt);
                         if ry.kind == TypeKind::TYPE_REFERENCE || ry.kind == TypeKind::TYPE_POINTER {
                             zst_elem = self.mg.is_zst(rm, ry.as_data.elem);
                         }
@@ -21004,9 +20923,9 @@ extend CEmit {
                 let mut rm = b.module;
                 let mut rt = TYPE_NONE;
                 if self.mg.resolve(b.module, dty, &mut rm, &mut rt) {
-                    let ry = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+                    let ry = *self.p().module_ast_const(rm).type_at(rt);
                     if ry.kind == TypeKind::TYPE_INSTANCE {
-                        let inst = unsafe (*self.p().module_ast_const(rm)).instance(ry.as_data.inst);
+                        let inst = self.p().module_ast_const(rm).instance(ry.as_data.inst);
                         if inst.n != 0 {
                             zst_elem = self.mg.is_zst(rm, inst.args[0]);
                         }

@@ -147,7 +147,7 @@ extend OrganizeImports as Refactoring {
         let mut spans = Vector::<(u32, u32)>::new(); // every import's whole lines
         let items = a.at_const(a.root).as_data.program.items;
         for i in 0..items.len {
-            let iid = unsafe a.list(items)[i as usize];
+            let iid = a.list(items)[i as usize];
             if a.at_const(iid).kind != NodeKind::NODE_IMPORT {
                 continue;
             }
@@ -445,7 +445,7 @@ extend ChangeSignature as Refactoring {
             let src = src_of(s, d.module as usize);
             let ps = a.ext(d.node).function.params;
             for i in 0..ps.len {
-                let pid = unsafe a.list(ps)[i as usize];
+                let pid = a.list(ps)[i as usize];
                 let sp = a.at_const(pid).span;
                 if i == 0 {
                     prange.start = sp.start;
@@ -571,7 +571,7 @@ fn conformance_at(p: &loader::Package, m: usize, off: u32) (NodeId, DefId) {
     let mut blen: u32 = 0xFFFFFFFF;
     let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
-        let iid = unsafe a.list(items)[i as usize];
+        let iid = a.list(items)[i as usize];
         let nd = a.at_const(iid);
         if nd.kind == NodeKind::NODE_EXTEND && nd.span.start <= off && off < nd.span.end && nd.span.end - nd.span.start < blen {
             ext = iid;
@@ -599,9 +599,9 @@ fn missing_methods(p: &loader::Package, m: usize, ext: NodeId, idf: DefId) Vecto
     let mut have = Vector::<String>::new();
     let es = a.ext(ext).extend_def.items;
     for i in 0..es.len {
-        let f = a.at_const(unsafe a.list(es)[i as usize]);
+        let f = a.at_const(a.list(es)[i as usize]);
         if f.kind == NodeKind::NODE_FUNCTION {
-            let sp = a.at_const(a.ext_name(unsafe a.list(es)[i as usize])).span;
+            let sp = a.at_const(a.ext_name(a.list(es)[i as usize])).span;
             have.push(String::from_str(src.slice(sp.start as usize, sp.end as usize)));
         }
     }
@@ -610,11 +610,11 @@ fn missing_methods(p: &loader::Package, m: usize, ext: NodeId, idf: DefId) Vecto
     let mut out = Vector::<String>::new();
     let ms = ia.ext(idf.node).interface_def.items;
     for i in 0..ms.len {
-        let f = ia.at_const(unsafe ia.list(ms)[i as usize]);
-        if f.kind != NodeKind::NODE_FUNCTION || ia.ext(unsafe ia.list(ms)[i as usize]).function.body != NODE_NONE {
+        let f = ia.at_const(ia.list(ms)[i as usize]);
+        if f.kind != NodeKind::NODE_FUNCTION || ia.ext(ia.list(ms)[i as usize]).function.body != NODE_NONE {
             continue;
         }
-        let sp = ia.at_const(ia.ext_name(unsafe ia.list(ms)[i as usize])).span;
+        let sp = ia.at_const(ia.ext_name(ia.list(ms)[i as usize])).span;
         let name = String::from_str(isrc.slice(sp.start as usize, sp.end as usize));
         if !have.contains(&name) {
             out.push(name);
@@ -720,7 +720,7 @@ fn imports_path(p: &loader::Package, m: usize, path: str) bool {
     let src = p.modules[m].source.as_str();
     let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
-        let iid = unsafe a.list(items)[i as usize];
+        let iid = a.list(items)[i as usize];
         if a.at_const(iid).kind == NodeKind::NODE_IMPORT && loader::join_parts(
             a,
             src,

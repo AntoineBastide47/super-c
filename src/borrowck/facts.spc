@@ -463,7 +463,7 @@ extend SharedMemos {
         for m in 0..nm {
             let mut w: usize = 0;
             if p.modules.at(m).has_ast {
-                let a = unsafe &*p.module_ast_const(m as ModuleId);
+                let a = p.module_ast_const(m as ModuleId);
                 if gw == 0 && a.gt.p != null {
                     gw = (unsafe (*a.gt.p).len() + 31) / 32;
                 }
@@ -873,9 +873,9 @@ extend Gen {
             binders.push(tyn);
             for i in 0..n.as_data.function_type.params.len + n.as_data.function_type.returns.len {
                 let sl = if i < n.as_data.function_type.params.len {
-                    unsafe a.list(n.as_data.function_type.params)[i as usize]
+                    a.list(n.as_data.function_type.params)[i as usize]
                 } else {
-                    unsafe a.list(n.as_data.function_type.returns)[(i - n.as_data.function_type.params.len) as usize]
+                    a.list(n.as_data.function_type.returns)[(i - n.as_data.function_type.params.len) as usize]
                 };
                 self.fn_type_names(m, a.slot_type_node(sl), binders, out, depth + 1);
             }
@@ -894,7 +894,7 @@ extend Gen {
             for b in 0..binders.len() {
                 let lts = a.lifetimes_of(binders[b]);
                 for i in 0..lts.len {
-                    bound = bound || self.name_eq(self.lt_name(m, unsafe a.list(lts)[i as usize]), nm);
+                    bound = bound || self.name_eq(self.lt_name(m, a.list(lts)[i as usize]), nm);
                 }
             }
             if !bound {
@@ -912,7 +912,7 @@ extend Gen {
                 a.at_const(tyn).as_data.type_path.args
             };
             for i in 0..es.len {
-                self.fn_type_names(m, unsafe a.list(es)[i as usize], binders, out, depth + 1);
+                self.fn_type_names(m, a.list(es)[i as usize], binders, out, depth + 1);
             }
         }
     }
@@ -969,7 +969,7 @@ extend Gen {
             }
             let mut nm = tok::Span::empty();
             if i < params.len {
-                let slot = unsafe self.owner().ast_of(bmod).list(params)[i as usize];
+                let slot = self.owner().ast_of(bmod).list(params)[i as usize];
                 nm = self.slot_lifetime(bmod, slot);
             }
             let u = self.universal_for(nm);
@@ -984,7 +984,7 @@ extend Gen {
             }
             let mut nm = tok::Span::empty();
             if r < rets.len {
-                let slot = unsafe self.owner().ast_of(bmod).list(rets)[r as usize];
+                let slot = self.owner().ast_of(bmod).list(rets)[r as usize];
                 nm = self.slot_lifetime(bmod, slot);
             }
             let u = self.universal_for(nm);
@@ -1444,7 +1444,7 @@ extend Gen {
         let args = self.owner().ast_of(cm).at_const(tn).as_data.type_path.args;
         let mut k: u64 = 0;
         for i in 0..args.len {
-            let aid = unsafe self.owner().ast_of(cm).list(args)[i as usize];
+            let aid = self.owner().ast_of(cm).list(args)[i as usize];
             if self.owner().ast_of(cm).at_const(aid).kind == NodeKind::NODE_LIFETIME {
                 continue;
             }
@@ -1472,7 +1472,7 @@ extend Gen {
         let mut tk = replace(&mut self.owner().sc_tok_c, Vector::<u64>::new());
         while n < 255 && cur != NODE_NONE {
             let pn = *self.owner().ast_of(cm).at_const(cur);
-            if pn.kind != NodeKind::NODE_REFERENCE_TYPE || unsafe pn.as_data.indirect_type.qualifier != TypeQualifier::TYPE_QUAL_MUT {
+            if pn.kind != NodeKind::NODE_REFERENCE_TYPE || pn.as_indirect_type().qualifier != TypeQualifier::TYPE_QUAL_MUT {
                 break;
             }
             tk.truncate(0);
@@ -1645,7 +1645,7 @@ extend Gen {
         if idx >= ms.len {
             return NODE_NONE;
         }
-        let e = unsafe a.list(ms)[idx as usize];
+        let e = a.list(ms)[idx as usize];
         if a.at_const(e).kind == NodeKind::NODE_FIELD {
             return a.at_const(e).as_data.field.ty;
         }
@@ -1685,7 +1685,7 @@ extend Gen {
             if a.at_const(d.node).kind != NodeKind::NODE_STRUCT || i >= a.ext(d.node).aggregate.members.len {
                 return;
             }
-            field = unsafe a.list(a.ext(d.node).aggregate.members)[i as usize];
+            field = a.list(a.ext(d.node).aggregate.members)[i as usize];
         }
         let ftn = self.member_type_node(d, var, i, field);
         if ftn == NODE_NONE {
@@ -2403,7 +2403,7 @@ extend Gen {
         let caps = self.owner().ast_of(m).ext(c).closure.captures;
         let mut r: u64 = 0;
         for k in 0..caps.len.min(64) {
-            let ty = self.owner().ast_of(m).type_of(unsafe self.owner().ast_of(m).list(caps)[k as usize]);
+            let ty = self.owner().ast_of(m).type_of(self.owner().ast_of(m).list(caps)[k as usize]);
             if (by_ptr >> k as u64 & 1u64) == 0 && self.owner().owns(self.body().owner, m, ty) {
                 r = r | 1u64 << k as u64;
             }
@@ -2452,7 +2452,7 @@ extend Gen {
             reach.push(mask != 0);
         }
         for i in 0..it.n {
-            let c = self.owner().p().lt_count(self.owner().ast_of(bm), unsafe it.args[i as usize]);
+            let c = self.owner().p().lt_count(self.owner().ast_of(bm), it.args[i as usize]);
             for _ in 0..c {
                 reach.push(i < 64 && (mask >> i as u64 & 1u64) != 0);
             }
@@ -2512,7 +2512,7 @@ extend Gen {
             }
             let ps = a.ext(callee.node).function.params;
             for i in 0..ps.len {
-                let pid = unsafe a.list(ps)[i as usize];
+                let pid = a.list(ps)[i as usize];
                 tys.push(a.type_of(pid));
             }
         }
@@ -2558,7 +2558,7 @@ extend Gen {
                 return true;
             }
             for k in 0..it.n {
-                let arg = unsafe it.args[k as usize];
+                let arg = it.args[k as usize];
                 if self.owner().carries(mid, arg) {
                     return true;
                 }
@@ -2607,7 +2607,7 @@ extend Gen {
     // not bind: a value of it may return what it holds there.
     fn bound_tokens(self: &mut Self, m: ModuleId, bs: NodeList, out: &mut Vector<u64>, depth: i32) {
         for i in 0..bs.len {
-            let b = unsafe self.owner().ast_of(m).list(bs)[i as usize];
+            let b = self.owner().ast_of(m).list(bs)[i as usize];
             if self.owner().ast_of(m).at_const(b).kind == NodeKind::NODE_FUNCTION_TYPE {
                 self.fn_type_tokens(m, b, out, depth, true);
                 continue;
@@ -2617,7 +2617,7 @@ extend Gen {
             }
             let args = self.owner().ast_of(m).at_const(b).as_data.type_path.args;
             for j in 0..args.len {
-                let aid = unsafe self.owner().ast_of(m).list(args)[j as usize];
+                let aid = self.owner().ast_of(m).list(args)[j as usize];
                 if self.owner().ast_of(m).at_const(aid).kind == NodeKind::NODE_LIFETIME {
                     self.lt_name_token(m, aid, out);
                 } else {
@@ -2630,7 +2630,7 @@ extend Gen {
     // The tokens function type node `fnn` (module `m`) names in its results, and in its parameters
     // when `params`, but for the lifetimes its own `for<..>` binds.
     fn fn_type_tokens(self: &mut Self, m: ModuleId, fnn: NodeId, out: &mut Vector<u64>, depth: i32, params: bool) {
-        let ft = unsafe self.owner().ast_of(m).at_const(fnn).as_data.function_type;
+        let ft = self.owner().ast_of(m).at_const(fnn).as_fn_type();
         let mark = out.len();
         let first = if params {
             0u32
@@ -2640,9 +2640,9 @@ extend Gen {
         for i in first..ft.params.len + ft.returns.len {
             let a = self.owner().ast_of(m);
             let sl = if i < ft.params.len {
-                unsafe a.list(ft.params)[i as usize]
+                a.list(ft.params)[i as usize]
             } else {
-                unsafe a.list(ft.returns)[(i - ft.params.len) as usize]
+                a.list(ft.returns)[(i - ft.params.len) as usize]
             };
             let tn = a.slot_type_node(sl);
             self.lt_tokens(m, tn, out, depth + 1);
@@ -2653,7 +2653,7 @@ extend Gen {
             let tv = out[j];
             let mut own = false;
             for q in 0..bound.len {
-                own = own || self.lt_token(m, unsafe self.owner().ast_of(m).list(bound)[q as usize]) == tv;
+                own = own || self.lt_token(m, self.owner().ast_of(m).list(bound)[q as usize]) == tv;
             }
             if !own {
                 out.set(k, tv);
@@ -2688,7 +2688,7 @@ extend Gen {
         }
         if k == NodeKind::NODE_TUPLE_TYPE {
             for i in 0..args.len {
-                self.lt_tokens(m, unsafe self.owner().ast_of(m).list(args)[i as usize], out, depth + 1);
+                self.lt_tokens(m, self.owner().ast_of(m).list(args)[i as usize], out, depth + 1);
             }
             return;
         }
@@ -2732,15 +2732,15 @@ extend Gen {
                 let ia = self.owner().ast_of(d.module);
                 let lts = ia.lifetimes_of(d.node);
                 for i in 0..lts.len {
-                    self.lt_name_token(d.module, unsafe self.owner().ast_of(d.module).list(lts)[i as usize], out);
+                    self.lt_name_token(d.module, self.owner().ast_of(d.module).list(lts)[i as usize], out);
                 }
                 let gs = self.owner().ast_of(d.module).ext(d.node).interface_def.generics;
                 for i in 0..gs.len {
-                    out.push(d.module as u64 << 32 | (unsafe self.owner().ast_of(d.module).list(gs)[i as usize]) as u64);
+                    out.push(d.module as u64 << 32 | self.owner().ast_of(d.module).list(gs)[i as usize] as u64);
                 }
             }
             for i in 0..args.len {
-                let aid = unsafe self.owner().ast_of(m).list(args)[i as usize];
+                let aid = self.owner().ast_of(m).list(args)[i as usize];
                 if self.owner().ast_of(m).at_const(aid).kind == NodeKind::NODE_LIFETIME {
                     self.lt_name_token(m, aid, out);
                 } else {
@@ -2769,7 +2769,7 @@ extend Gen {
             let rets = self.owner().ast_of(m).ext(tyn).function.returns;
             for r in 0..rets.len {
                 let a = self.owner().ast_of(m);
-                let rn = a.slot_type_node(unsafe a.list(rets)[r as usize]);
+                let rn = a.slot_type_node(a.list(rets)[r as usize]);
                 self.tok_walk(m, rn, false, 0, &mut pool, 0);
             }
         } else {
@@ -2806,11 +2806,7 @@ extend Gen {
     const fn is_self_path(self: &Self, m: ModuleId, tyn: NodeId) bool {
         let a = self.owner().ast_of(m);
         let parts = a.at_const(tyn).as_data.type_path.parts;
-        return parts.len == 1 && self.owner().span_text_is(
-            m,
-            a.at_const(unsafe a.list(parts)[0]).as_data.name.text,
-            "Self",
-        );
+        return parts.len == 1 && self.owner().span_text_is(m, a.at_const(a.list(parts)[0]).as_data.name.text, "Self");
     }
 
     // Shared lifetime-token walk for `behind_range` (`own == false`: `param != 0` is `behind`) and
@@ -2849,7 +2845,7 @@ extend Gen {
         if n.kind == NodeKind::NODE_TUPLE_TYPE {
             let es = n.as_data.array_literal.elements;
             for i in 0..es.len {
-                self.tok_walk(m, unsafe self.owner().ast_of(m).list(es)[i as usize], own, param, out, depth + 1);
+                self.tok_walk(m, self.owner().ast_of(m).list(es)[i as usize], own, param, out, depth + 1);
             }
             return;
         }
@@ -2880,7 +2876,7 @@ extend Gen {
         let inner = ast::pick(param != 0 || nlt != 0, 1u32, 0u32);
         let mut named: u32 = 0;
         for i in 0..args.len {
-            let aid = unsafe self.owner().ast_of(m).list(args)[i as usize];
+            let aid = self.owner().ast_of(m).list(args)[i as usize];
             if self.owner().ast_of(m).at_const(aid).kind == NodeKind::NODE_LIFETIME {
                 let tk = self.lt_token(m, aid);
                 if tk != 0 {
@@ -3070,7 +3066,7 @@ extend Gen {
             return false;
         }
         for i in 0..bs.len {
-            let b = unsafe self.owner().ast_of(d.module).list(bs)[i as usize];
+            let b = self.owner().ast_of(d.module).list(bs)[i as usize];
             if self.owner().ast_of(d.module).at_const(b).kind != NodeKind::NODE_FUNCTION_TYPE {
                 return false;
             }
@@ -3098,14 +3094,14 @@ extend Gen {
         }
         let ps = self.owner().ast_of(y.module).ext(y.as_data.decl).closure.params;
         for i in 0..ps.len {
-            let pt = self.owner().ast_of(y.module).type_of(unsafe self.owner().ast_of(y.module).list(ps)[i as usize]);
+            let pt = self.owner().ast_of(y.module).type_of(self.owner().ast_of(y.module).list(ps)[i as usize]);
             if pt == TYPE_NONE || self.takes_store(pt) {
                 return false;
             }
         }
         out.push(d.module as u64 << 32 | d.node as u64);
         for i in 0..bs.len {
-            let b = unsafe self.owner().ast_of(d.module).list(bs)[i as usize];
+            let b = self.owner().ast_of(d.module).list(bs)[i as usize];
             self.fn_type_tokens(d.module, b, out, 0, false);
         }
         return true;
@@ -3157,7 +3153,7 @@ extend Gen {
             return true;
         }
         for k in 0..it.n {
-            if self.reaches_cell(unsafe it.args[k as usize], depth + 1) {
+            if self.reaches_cell(it.args[k as usize], depth + 1) {
                 return true;
             }
         }
@@ -3344,7 +3340,7 @@ extend Gen {
         if n.kind == NodeKind::NODE_TUPLE_TYPE {
             let es = n.as_data.array_literal.elements;
             for i in 0..es.len {
-                if self.has_elided_lt(m, unsafe a.list(es)[i as usize], depth + 1) {
+                if self.has_elided_lt(m, a.list(es)[i as usize], depth + 1) {
                     return true;
                 }
             }
@@ -3359,7 +3355,7 @@ extend Gen {
         }
         let mut nlt: u32 = 0;
         for i in 0..tp.args.len {
-            let aid = unsafe a.list(tp.args)[i as usize];
+            let aid = a.list(tp.args)[i as usize];
             if a.at_const(aid).kind == NodeKind::NODE_LIFETIME {
                 let sp = self.lt_name(m, aid);
                 if sp.end > sp.start {
@@ -3437,18 +3433,18 @@ extend Gen {
                 isfn = true;
                 fn0 = a.at_const(a.ext_name(callee.node)).as_data.name.text;
                 if a.ext(callee.node).function.params.len != 0 {
-                    let p0 = unsafe a.list(a.ext(callee.node).function.params)[0];
+                    let p0 = a.list(a.ext(callee.node).function.params)[0];
                     pn = a.at_const(a.at_const(p0).as_data.parameter.name).as_data.name.text;
                 }
                 rets = a.ext(callee.node).function.returns;
                 for r in 0..rets.len {
-                    if self.has_elided_lt(callee.module, a.slot_type_node(unsafe a.list(rets)[r as usize]), 0) {
+                    if self.has_elided_lt(callee.module, a.slot_type_node(a.list(rets)[r as usize]), 0) {
                         cs.fl = cs.fl | 8;
                     }
                 }
                 ps = a.ext(callee.node).function.params;
                 for i in 0..ps.len.min(STATIC_PARAMS_MAX) {
-                    let ptn = a.at_const(unsafe a.list(ps)[i as usize]).as_data.parameter.ty;
+                    let ptn = a.at_const(a.list(ps)[i as usize]).as_data.parameter.ty;
                     cs.fl = cs.fl | self.static_kind(callee.module, ptn, &stat) as u64 << (8 + 2 * i) as u64;
                 }
             }
@@ -3467,7 +3463,7 @@ extend Gen {
         rt.truncate(0);
         for r in 0..rets.len {
             let ca = self.owner().ast_of(callee.module);
-            let rn = ca.slot_type_node(unsafe ca.list(rets)[r as usize]);
+            let rn = ca.slot_type_node(ca.list(rets)[r as usize]);
             self.lt_tokens(callee.module, rn, &mut rt, 0);
         }
         let start = self.owner().tok_pool.len();
@@ -3478,7 +3474,7 @@ extend Gen {
         self.owner().sc_tok_r = rt;
         for i in 0..ps.len.min(64) {
             let ptn = self.owner().ast_of(callee.module).at_const(
-                unsafe self.owner().ast_of(callee.module).list(ps)[i as usize],
+                self.owner().ast_of(callee.module).list(ps)[i as usize],
             ).as_data.parameter.ty;
             if self.sig_lt(callee.module, ptn) {
                 cs.lts = cs.lts | 1u64 << i as u64;
@@ -3556,7 +3552,7 @@ extend Gen {
         if n.kind == NodeKind::NODE_ARRAY_TYPE {
             return self.names_static(m, n.as_data.array_type.element, stat, depth + 1);
         }
-        if n.kind == NodeKind::NODE_DYN_TYPE && unsafe n.as_data.indirect_type.qualifier == TypeQualifier::TYPE_QUAL_NONE {
+        if n.kind == NodeKind::NODE_DYN_TYPE && n.as_indirect_type().qualifier == TypeQualifier::TYPE_QUAL_NONE {
             return true; // an owned `dyn I` is `dyn I + 'static`
         }
         let mut es = NodeList { start: 0, len: 0 };
@@ -3572,7 +3568,7 @@ extend Gen {
                 }
                 let bs = self.owner().ast_of(d.module).ext(d.node).generic_param.bounds;
                 for i in 0..bs.len {
-                    let b = unsafe self.owner().ast_of(d.module).list(bs)[i as usize];
+                    let b = self.owner().ast_of(d.module).list(bs)[i as usize];
                     if self.owner().ast_of(d.module).at_const(b).kind == NodeKind::NODE_LIFETIME && self.owner().span_text_is(
                         d.module,
                         self.lt_name(d.module, b),
@@ -3584,7 +3580,7 @@ extend Gen {
             }
         }
         for i in 0..es.len {
-            if self.names_static(m, unsafe a.list(es)[i as usize], stat, depth + 1) {
+            if self.names_static(m, a.list(es)[i as usize], stat, depth + 1) {
                 return true;
             }
         }
@@ -3742,7 +3738,7 @@ extend Gen {
             return true;
         }
         for k in 0..it.n {
-            if self.grants_write(unsafe it.args[k as usize], depth + 1) {
+            if self.grants_write(it.args[k as usize], depth + 1) {
                 return true;
             }
         }
@@ -3763,8 +3759,8 @@ extend Gen {
         }
         let bs = ga.ext(y.as_data.decl).generic_param.bounds;
         for i in 0..bs.len {
-            let b = ga.at_const(unsafe ga.list(bs)[i as usize]);
-            if b.kind != NodeKind::NODE_TYPE_PATH || ga.at_const(unsafe ga.list(bs)[i as usize]).as_data.type_path.args.len != 0 {
+            let b = ga.at_const(ga.list(bs)[i as usize]);
+            if b.kind != NodeKind::NODE_TYPE_PATH || ga.at_const(ga.list(bs)[i as usize]).as_data.type_path.args.len != 0 {
                 return true;
             }
         }
@@ -3798,7 +3794,7 @@ extend Gen {
         }
         let ms = a.ext(d.node).aggregate.members;
         for j in 0..ms.len {
-            let mn = unsafe a.list(ms)[j as usize];
+            let mn = a.list(ms)[j as usize];
             let m = a.at_const(mn);
             if m.kind == NodeKind::NODE_FIELD {
                 if self.node_holds_mut(d.module, m.as_data.field.ty, depth) {
@@ -3807,7 +3803,7 @@ extend Gen {
             } else if m.kind == NodeKind::NODE_VARIANT {
                 let ps = m.as_data.variant.payload;
                 for k in 0..ps.len {
-                    let pn = unsafe a.list(ps)[k as usize];
+                    let pn = a.list(ps)[k as usize];
                     let tn = if a.at_const(pn).kind == NodeKind::NODE_FIELD {
                         a.at_const(pn).as_data.field.ty
                     } else {
@@ -3830,7 +3826,7 @@ extend Gen {
         let a = self.owner().ast_of(m);
         let n = a.at_const(tn);
         if n.has_lt_slot() {
-            return unsafe n.as_data.indirect_type.qualifier == TypeQualifier::TYPE_QUAL_MUT;
+            return n.as_indirect_type().qualifier == TypeQualifier::TYPE_QUAL_MUT;
         }
         if n.kind == NodeKind::NODE_ARRAY_TYPE {
             return self.node_holds_mut(m, n.as_data.array_type.element, depth + 1);
@@ -3838,7 +3834,7 @@ extend Gen {
         if n.kind == NodeKind::NODE_TUPLE_TYPE {
             let es = n.as_data.array_literal.elements;
             for i in 0..es.len {
-                if self.node_holds_mut(m, unsafe a.list(es)[i as usize], depth + 1) {
+                if self.node_holds_mut(m, a.list(es)[i as usize], depth + 1) {
                     return true;
                 }
             }
@@ -4016,7 +4012,7 @@ extend Gen {
                     if nd.kind == NodeKind::NODE_FUNCTION {
                         let ps = a.ext(t.callee.node).function.params;
                         for i in 0..ps.len.min(t.args_len) {
-                            ptyn.push(a.at_const(unsafe a.list(ps)[i as usize]).as_data.parameter.ty);
+                            ptyn.push(a.at_const(a.list(ps)[i as usize]).as_data.parameter.ty);
                         }
                     }
                 }
@@ -5046,7 +5042,7 @@ extend Owner {
 
     /// Module `m`'s frozen AST (types are read through it).
     pub(package) const fn ast_of(self: &Self, m: ModuleId) &Ast {
-        return unsafe &*self.p().module_syntax(m);
+        return self.p().module_syntax(m);
     }
 
     const fn src_of(self: &Self, m: ModuleId) str<'static> {
@@ -5087,7 +5083,7 @@ extend Owner {
         if nd.kind == NodeKind::NODE_FUNCTION {
             let ps = a.ext(callee.node).function.params;
             for i in 0..ps.len {
-                let ptn = a.at_const(unsafe a.list(ps)[i as usize]).as_data.parameter.ty;
+                let ptn = a.at_const(a.list(ps)[i as usize]).as_data.parameter.ty;
                 if ptn != NODE_NONE && a.at_const(ptn).is_ref_type() && stat.contains(
                     &self.lt_tok(callee.module, a.at_const(ptn).as_data.indirect_type.lifetime),
                 ) {
@@ -5167,12 +5163,12 @@ extend Owner {
         self.rel_lts(m, a.lifetimes_of(callee.node), out);
         let wc = a.ext(callee.node).function.where_clause;
         for w in 0..wc.len {
-            let wp = a.at_const(unsafe a.list(wc)[w as usize]).as_data.where_predicate;
+            let wp = a.at_const(a.list(wc)[w as usize]).as_data.where_predicate;
             if a.at_const(wp.ty).kind != NodeKind::NODE_LIFETIME {
                 continue;
             }
             for b in 0..wp.bounds.len {
-                let bid = unsafe a.list(wp.bounds)[b as usize];
+                let bid = a.list(wp.bounds)[b as usize];
                 if a.at_const(bid).kind == NodeKind::NODE_LIFETIME {
                     rel_push(out, self.lt_tok(m, wp.ty), self.lt_tok(m, bid));
                 }
@@ -5185,7 +5181,7 @@ extend Owner {
         }
         let ps = a.ext(callee.node).function.params;
         for i in 0..ps.len {
-            self.rel_implied(m, a.at_const(unsafe a.list(ps)[i as usize]).as_data.parameter.ty, out, 0);
+            self.rel_implied(m, a.at_const(a.list(ps)[i as usize]).as_data.parameter.ty, out, 0);
         }
     }
 
@@ -5193,10 +5189,10 @@ extend Owner {
     fn rel_lts(self: &Self, m: ModuleId, lts: NodeList, out: &mut Vector<u64>) {
         let a = self.ast_of(m);
         for i in 0..lts.len {
-            let lp = unsafe a.list(lts)[i as usize];
+            let lp = a.list(lts)[i as usize];
             let bs = a.ext(lp).generic_param.bounds;
             for b in 0..bs.len {
-                rel_push(out, self.lt_tok(m, lp), self.lt_tok(m, unsafe a.list(bs)[b as usize]));
+                rel_push(out, self.lt_tok(m, lp), self.lt_tok(m, a.list(bs)[b as usize]));
             }
         }
     }
@@ -5225,7 +5221,7 @@ extend Owner {
             es = a.at_const(tyn).as_data.type_path.args;
         }
         for i in 0..es.len {
-            let e = unsafe a.list(es)[i as usize];
+            let e = a.list(es)[i as usize];
             if a.at_const(e).kind != NodeKind::NODE_LIFETIME {
                 self.rel_implied(m, e, out, depth + 1);
             }
@@ -5248,7 +5244,7 @@ extend Owner {
         toks.resize_default(lts.len as usize);
         let mut k: usize = 0;
         for i in 0..es.len {
-            let e = unsafe a.list(es)[i as usize];
+            let e = a.list(es)[i as usize];
             if a.at_const(e).kind == NodeKind::NODE_LIFETIME && k < toks.len() {
                 toks.set(k, self.lt_tok(m, e));
                 k += 1;
@@ -5256,15 +5252,15 @@ extend Owner {
         }
         let st = static_tok();
         for i in 0..lts.len {
-            let bs = da.ext(unsafe da.list(lts)[i as usize]).generic_param.bounds;
+            let bs = da.ext(da.list(lts)[i as usize]).generic_param.bounds;
             for b in 0..bs.len {
-                let bt = self.lt_tok(d.module, unsafe da.list(bs)[b as usize]);
+                let bt = self.lt_tok(d.module, da.list(bs)[b as usize]);
                 if bt == st {
                     rel_push(out, toks[i as usize], st);
                     continue;
                 }
                 for j in 0..lts.len {
-                    if self.lt_tok(d.module, unsafe da.list(lts)[j as usize]) == bt {
+                    if self.lt_tok(d.module, da.list(lts)[j as usize]) == bt {
                         rel_push(out, toks[i as usize], toks[j as usize]);
                     }
                 }
@@ -5365,7 +5361,7 @@ extend Owner {
             let a = self.ast_of(m as ModuleId);
             let items = a.at_const(a.root).as_data.program.items;
             for i in 0..items.len {
-                let iid = unsafe a.list(items)[i as usize];
+                let iid = a.list(items)[i as usize];
                 let it = a.at_const(iid);
                 if it.kind != NodeKind::NODE_EXTEND {
                     continue;
@@ -5415,9 +5411,9 @@ extend Owner {
         let a = self.ast_of(m);
         let bs = a.ext(gp).generic_param.bounds;
         for i in 0..bs.len {
-            let bid = unsafe a.list(bs)[i as usize];
+            let bid = a.list(bs)[i as usize];
             if a.at_const(bid).kind == NodeKind::NODE_FUNCTION_TYPE {
-                if unsafe a.at_const(bid).as_data.function_type.is_move {
+                if a.at_const(bid).as_fn_type().is_move {
                     return true;
                 }
                 continue;
@@ -5456,7 +5452,7 @@ extend Owner {
             }
             let bs = a.ext(cur.node).interface_def.bounds;
             for b in 0..bs.len {
-                let bd = a.resolution_def(unsafe a.list(bs)[b as usize]);
+                let bd = a.resolution_def(a.list(bs)[b as usize]);
                 if bd.node == NODE_NONE || self.ast_of(bd.module).at_const(bd.node).kind != NodeKind::NODE_INTERFACE {
                     continue;
                 }
@@ -5488,10 +5484,10 @@ extend Owner {
     fn bounds_own(self: &Self, m: ModuleId, bs: NodeList, is_fn: &mut bool) bool {
         let a = self.ast_of(m);
         for i in 0..bs.len {
-            let bid = unsafe a.list(bs)[i as usize];
+            let bid = a.list(bs)[i as usize];
             if a.at_const(bid).kind == NodeKind::NODE_FUNCTION_TYPE {
                 *is_fn = true;
-                return unsafe a.at_const(bid).as_data.function_type.is_move;
+                return a.at_const(bid).as_fn_type().is_move;
             }
             if self.iface_requires_copy(a.resolution_def(bid)) {
                 return false;
@@ -5654,14 +5650,8 @@ extend Owner {
         let gens = self.ast_of(ext.module).ext(ext.node).extend_def.generics;
         let mut i: u32 = 0;
         while i < gens.len && i as u8 < it.n {
-            let gid = unsafe self.ast_of(ext.module).list(gens)[i as usize];
-            if self.param_has_free_bound(ext.module, gid) && !self.owns_f(
-                mid,
-                unsafe it.args[i as usize],
-                f0,
-                f1,
-                depth + 1,
-            ) {
+            let gid = self.ast_of(ext.module).list(gens)[i as usize];
+            if self.param_has_free_bound(ext.module, gid) && !self.owns_f(mid, it.args[i as usize], f0, f1, depth + 1) {
                 // The extend does not cover this instance: it derives ownership from its members.
                 return self.derives(mid, y, f0, f1, depth);
             }
@@ -5686,13 +5676,13 @@ extend Owner {
             let gens = self.ast_of(om).ext(od).aggregate.generics;
             let mut k: u8 = 0;
             for g in 0..gens.len {
-                let gid = unsafe self.ast_of(om).list(gens)[g as usize];
-                if unsafe self.ast_of(om).ext(gid).generic_param.is_lifetime {
+                let gid = self.ast_of(om).list(gens)[g as usize];
+                if self.ast_of(om).ext_gparam(gid).is_lifetime {
                     continue;
                 }
                 if k < it.n {
                     self.subst.push(
-                        OwnSubst { pmod: om, pdecl: gid, amod: mid, aty: unsafe it.args[k as usize], f0: f0, f1: f1 },
+                        OwnSubst { pmod: om, pdecl: gid, amod: mid, aty: it.args[k as usize], f0: f0, f1: f1 },
                     );
                 }
                 k = k + 1;
@@ -5715,10 +5705,10 @@ extend Owner {
         if dn.kind != NodeKind::NODE_STRUCT && !is_enum {
             return false;
         }
-        if !is_enum && unsafe self.ast_of(om).ext(od).aggregate.is_union {
+        if !is_enum && self.ast_of(om).ext_agg(od).is_union {
             return false;
         }
-        if !is_enum && unsafe self.ast_of(om).ext(od).aggregate.is_generative {
+        if !is_enum && self.ast_of(om).ext_agg(od).is_generative {
             return true;
         }
         let base = self.tys.len();
@@ -5738,9 +5728,9 @@ extend Owner {
     fn push_member_types(self: &mut Self, om: ModuleId, od: NodeId) {
         let is_enum = self.ast_of(om).at_const(od).kind == NodeKind::NODE_ENUM;
         let ms = self.ast_of(om).ext(od).aggregate.members;
-        let is_tuple = unsafe self.ast_of(om).ext(od).aggregate.is_tuple;
+        let is_tuple = self.ast_of(om).ext_agg(od).is_tuple;
         for i in 0..ms.len {
-            let mid2 = unsafe self.ast_of(om).list(ms)[i as usize];
+            let mid2 = self.ast_of(om).list(ms)[i as usize];
             let mn = *self.ast_of(om).at_const(mid2);
             // Tuple members are bare type nodes; named members are NODE_FIELD.
             if !is_enum && (mn.kind == NodeKind::NODE_FIELD || is_tuple) {
@@ -5748,7 +5738,7 @@ extend Owner {
                 self.tys.push(self.ast_of(om).type_of(tn));
             } else if is_enum && mn.kind == NodeKind::NODE_VARIANT {
                 for k in 0..mn.as_data.variant.payload.len {
-                    let pid = unsafe self.ast_of(om).list(mn.as_data.variant.payload)[k as usize];
+                    let pid = self.ast_of(om).list(mn.as_data.variant.payload)[k as usize];
                     let tn = self.ast_of(om).member_type_node(pid, true);
                     self.tys.push(self.ast_of(om).type_of(tn));
                 }
@@ -5815,15 +5805,15 @@ extend Owner {
             return false;
         }
         let dn = *self.ast_of(om).at_const(od);
-        if dn.kind != NodeKind::NODE_STRUCT || unsafe self.ast_of(om).ext(od).aggregate.is_union {
+        if dn.kind != NodeKind::NODE_STRUCT || self.ast_of(om).ext_agg(od).is_union {
             return false;
         }
         {
             let oa = self.ast_of(om);
-            let is_tuple = unsafe self.ast_of(om).ext(od).aggregate.is_tuple;
+            let is_tuple = self.ast_of(om).ext_agg(od).is_tuple;
             let ms = self.ast_of(om).ext(od).aggregate.members;
             for i in 0..ms.len {
-                let mid2 = unsafe oa.list(ms)[i as usize];
+                let mid2 = oa.list(ms)[i as usize];
                 let mn = *oa.at_const(mid2);
                 // Tuple members are bare type nodes named `_i`; named members are NODE_FIELD.
                 if is_tuple {
@@ -5898,7 +5888,7 @@ extend Owner {
                 if k < 64 && (by_ptr >> k as u64 & 1u64) != 0 {
                     continue;
                 }
-                let ct = self.ast_of(y.module).type_of(unsafe self.ast_of(y.module).list(caps)[k as usize]);
+                let ct = self.ast_of(y.module).type_of(self.ast_of(y.module).list(caps)[k as usize]);
                 if self.observes_f(y.module, ct, depth + 1) {
                     return true;
                 }
@@ -5915,7 +5905,7 @@ extend Owner {
             om = it.module;
             od = it.decl;
             for k in 0..it.n {
-                if self.observes_f(mid, unsafe it.args[k as usize], depth + 1) {
+                if self.observes_f(mid, it.args[k as usize], depth + 1) {
                     return true;
                 }
             }
@@ -5967,14 +5957,14 @@ extend Owner {
                 continue;
             }
             let dn = *self.ast_of(om).at_const(od);
-            if dn.kind != NodeKind::NODE_STRUCT || unsafe self.ast_of(om).ext(od).aggregate.is_union {
+            if dn.kind != NodeKind::NODE_STRUCT || self.ast_of(om).ext_agg(od).is_union {
                 continue;
             }
             let ms = self.ast_of(om).ext(od).aggregate.members;
             let mut all = true;
             for i in 0..ms.len {
-                let m = unsafe self.ast_of(om).list(ms)[i as usize];
-                let c = if unsafe self.ast_of(om).ext(od).aggregate.is_tuple {
+                let m = self.ast_of(om).list(ms)[i as usize];
+                let c = if self.ast_of(om).ext_agg(od).is_tuple {
                     forest.tuple_child(p as u32, i)
                 } else if self.ast_of(om).at_const(m).kind == NodeKind::NODE_FIELD {
                     forest.field_child(p as u32, m)
@@ -6017,7 +6007,7 @@ extend Owner {
         let mut mask: u64 = 0;
         let ms = self.ast_of(m).ext(decl).aggregate.members;
         for j in 0..ms.len {
-            let fd = *self.ast_of(m).at_const(unsafe self.ast_of(m).list(ms)[j as usize]);
+            let fd = *self.ast_of(m).at_const(self.ast_of(m).list(ms)[j as usize]);
             if fd.kind == NodeKind::NODE_FIELD {
                 mask = mask | self.interior_in(m, decl, fd.as_data.field.ty, depth);
             }
@@ -6051,14 +6041,14 @@ extend Owner {
         let mut r = false;
         let ms = self.ast_of(m).ext(decl).aggregate.members;
         for j in 0..ms.len {
-            let mn = unsafe self.ast_of(m).list(ms)[j as usize];
+            let mn = self.ast_of(m).list(ms)[j as usize];
             let mk = self.ast_of(m).at_const(mn).kind;
             if mk == NodeKind::NODE_FIELD {
                 r = r || self.node_has_cell(m, self.ast_of(m).at_const(mn).as_data.field.ty, depth);
             } else if mk == NodeKind::NODE_VARIANT {
                 let ps = self.ast_of(m).at_const(mn).as_data.variant.payload;
                 for k in 0..ps.len {
-                    let pn = unsafe self.ast_of(m).list(ps)[k as usize];
+                    let pn = self.ast_of(m).list(ps)[k as usize];
                     let tn = if self.ast_of(m).at_const(pn).kind == NodeKind::NODE_FIELD {
                         self.ast_of(m).at_const(pn).as_data.field.ty
                     } else {
@@ -6090,7 +6080,7 @@ extend Owner {
         if n.kind == NodeKind::NODE_TUPLE_TYPE {
             let es = n.as_data.array_literal.elements;
             for i in 0..es.len {
-                if self.node_has_cell(m, unsafe self.ast_of(m).list(es)[i as usize], depth + 1) {
+                if self.node_has_cell(m, self.ast_of(m).list(es)[i as usize], depth + 1) {
                     return true;
                 }
             }
@@ -6104,7 +6094,7 @@ extend Owner {
         }
         let args = self.ast_of(m).at_const(tyn).as_data.type_path.args;
         for i in 0..args.len {
-            if self.node_has_cell(m, unsafe self.ast_of(m).list(args)[i as usize], depth + 1) {
+            if self.node_has_cell(m, self.ast_of(m).list(args)[i as usize], depth + 1) {
                 return true;
             }
         }
@@ -6128,7 +6118,7 @@ extend Owner {
         if n.kind == NodeKind::NODE_TUPLE_TYPE {
             let es = n.as_data.array_literal.elements;
             for i in 0..es.len {
-                r = r | self.interior_in(m, decl, unsafe self.ast_of(m).list(es)[i as usize], depth + 1);
+                r = r | self.interior_in(m, decl, self.ast_of(m).list(es)[i as usize], depth + 1);
             }
             return r;
         }
@@ -6144,7 +6134,7 @@ extend Owner {
         let args = self.ast_of(m).at_const(tyn).as_data.type_path.args;
         let mut k: u64 = 0;
         for i in 0..args.len {
-            let aid = unsafe self.ast_of(m).list(args)[i as usize];
+            let aid = self.ast_of(m).list(args)[i as usize];
             if self.ast_of(m).at_const(aid).kind == NodeKind::NODE_LIFETIME {
                 continue;
             }
@@ -6180,14 +6170,14 @@ extend Owner {
             if d.module == m && d.node != NODE_NONE {
                 let gs = a.ext(decl).aggregate.generics;
                 for i in 0..gs.len.min(64) {
-                    if unsafe a.list(gs)[i as usize] == d.node {
+                    if a.list(gs)[i as usize] == d.node {
                         r = r | 1u64 << i as u64;
                     }
                 }
             }
         }
         for i in 0..es.len {
-            r = r | self.params_named(m, decl, unsafe a.list(es)[i as usize], depth + 1);
+            r = r | self.params_named(m, decl, a.list(es)[i as usize], depth + 1);
         }
         return r;
     }
@@ -6299,7 +6289,7 @@ extend Owner {
             om = it.module;
             od = it.decl;
             for k in 0..it.n {
-                if self.carries_f(mid, unsafe it.args[k as usize], depth + 1) {
+                if self.carries_f(mid, it.args[k as usize], depth + 1) {
                     return true;
                 }
             }

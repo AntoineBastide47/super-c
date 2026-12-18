@@ -141,7 +141,7 @@ extend<'s> Symbol<'s> {
             NODE_FIELD => Field,
             NODE_INTERFACE => Interface,
             NODE_TYPE_ALIAS => TypeAlias,
-            NODE_CONST => if unsafe n.as_data.const_def.is_static_mut {
+            NODE_CONST => if n.as_const_def().is_static_mut {
                 Static
             } else {
                 Const
@@ -258,7 +258,7 @@ fn owner_text(p: &loader::Package, d: DefId) String {
         }
         let ms = a.ext(p.idx().items[j as usize].node).aggregate.members;
         for i in 0..ms.len {
-            if unsafe a.list(ms)[i as usize] == d.node {
+            if a.list(ms)[i as usize] == d.node {
                 return String::from_str(name_text(p, d.module, a.ext_name(p.idx().items[j as usize].node)));
             }
         }
@@ -293,7 +293,7 @@ pub fn resolve<'s>(s: &'s ses::Session, key: &SymbolKey) Option<Symbol<'s>> {
             if (n.kind == NodeKind::NODE_STRUCT || n.kind == NodeKind::NODE_ENUM) && sy.name() == key.owner.as_str() {
                 let ms = a.ext(node).aggregate.members;
                 for i in 0..ms.len {
-                    let md = Symbol { s: s, d: DefId { module: m as ModuleId, node: unsafe a.list(ms)[i as usize] } };
+                    let md = Symbol { s: s, d: DefId { module: m as ModuleId, node: a.list(ms)[i as usize] } };
                     if md.kind() == key.kind && md.name() == key.name.as_str() {
                         return Some(md);
                     }

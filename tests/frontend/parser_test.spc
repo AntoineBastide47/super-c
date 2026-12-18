@@ -10,20 +10,20 @@ import ast::parser as par;
 // Program item `i` (mirror of parser_test.c's `item`): the i-th node in the program's item list.
 const fn item_id(a: &Ast, i: u32) NodeId {
     let items = a.at_const(a.root).as_data.program.items;
-    return unsafe a.list(items)[i as usize];
+    return a.list(items)[i as usize];
 }
 
 const fn item(a: &Ast, i: u32) &Node {
     let items = a.at_const(a.root).as_data.program.items;
     let ids = a.list(items);
-    return a.at_const(unsafe ids[i as usize]);
+    return a.at_const(ids[i as usize]);
 }
 
 // The payload top-level item `i` keeps outside its node (`Ast::ext`).
 const fn item_ext(a: &Ast, i: u32) &NodeExt {
     let items = a.at_const(a.root).as_data.program.items;
     let ids = a.list(items);
-    return a.ext(unsafe ids[i as usize]);
+    return a.ext(ids[i as usize]);
 }
 
 @test
@@ -44,7 +44,7 @@ fn items_and_types() {
     );
     let cb_rets = c.ast.at_const(cb_id).as_data.function_type.returns;
     assert(
-        cb_rets.len == 1 && c.ast.at_const(unsafe c.ast.list(cb_rets)[0]).kind == NodeKind::NODE_TUPLE_TYPE,
+        cb_rets.len == 1 && c.ast.at_const(c.ast.list(cb_rets)[0]).kind == NodeKind::NODE_TUPLE_TYPE,
         "items and types: callback should return a tuple",
     );
     assert(item(&c.ast, 3).kind == NodeKind::NODE_CONST, "items and types: item 3 should be const");
@@ -59,7 +59,7 @@ fn associated_new_name() {
     assert(item(&c.ast, 1).kind == NodeKind::NODE_EXTEND, "associated new name: item 1 should be an extension");
     let ext_items = item_ext(&c.ast, 1).extend_def.items;
     let ids = c.ast.list(ext_items);
-    let method_id = unsafe ids[0];
+    let method_id = ids[0];
     assert(
         c.ast.at_const(method_id).kind == NodeKind::NODE_FUNCTION,
         "associated new name: extension item should be a function",
@@ -137,20 +137,20 @@ fn grouped_parameters_and_returns() {
     assert(item_ext(&c.ast, 1).function.params.len == 2, "grouped parameters and returns: expected 2 divmod parameters");
     let dm_rets = item_ext(&c.ast, 1).function.returns;
     assert(
-        dm_rets.len == 1 && c.ast.at_const(unsafe c.ast.list(dm_rets)[0]).kind == NodeKind::NODE_TUPLE_TYPE,
+        dm_rets.len == 1 && c.ast.at_const(c.ast.list(dm_rets)[0]).kind == NodeKind::NODE_TUPLE_TYPE,
         "grouped parameters and returns: divmod returns a tuple",
     );
     let divmod_body_id = item_ext(&c.ast, 1).function.body;
     let dbstmts = c.ast.at_const(divmod_body_id).as_data.block.statements;
     let dstmts = c.ast.list(dbstmts);
-    let ret_id = unsafe dstmts[0];
+    let ret_id = dstmts[0];
     assert(
         c.ast.at_const(ret_id).kind == NodeKind::NODE_RETURN,
         "grouped parameters and returns: expected return statement",
     );
     let rvals = c.ast.at_const(ret_id).as_data.return_stmt.values;
     assert(
-        rvals.len == 1 && c.ast.at_const(unsafe c.ast.list(rvals)[0]).as_data.array_literal.elements.len == 2,
+        rvals.len == 1 && c.ast.at_const(c.ast.list(rvals)[0]).as_data.array_literal.elements.len == 2,
         "grouped parameters and returns: expected the tuple of 2 return values",
     );
 
@@ -161,8 +161,8 @@ fn grouped_parameters_and_returns() {
     );
     let open_rets = item_ext(&c.ast, 2).function.named_returns;
     let open_returns = c.ast.list(open_rets);
-    let or0 = unsafe open_returns[0];
-    let or1 = unsafe open_returns[1];
+    let or0 = open_returns[0];
+    let or1 = open_returns[1];
     assert(c.ast.at_const(or0).kind == NodeKind::NODE_PARAMETER, "expected named return parameter");
     assert(c.ast.at_const(or1).kind == NodeKind::NODE_PARAMETER, "expected named return parameter");
 
@@ -184,10 +184,10 @@ fn precedence() {
         let body_id = item_ext(&c.ast, 0).function.body;
         let bstmts = c.ast.at_const(body_id).as_data.block.statements;
         let stmts = c.ast.list(bstmts);
-        let ret_id = unsafe stmts[0];
+        let ret_id = stmts[0];
         let rvals = c.ast.at_const(ret_id).as_data.return_stmt.values;
         let vals = c.ast.list(rvals);
-        let top_id = unsafe vals[0];
+        let top_id = vals[0];
         assert(
             c.ast.at_const(top_id).kind == NodeKind::NODE_BINARY && unsafe c.ast.at_const(top_id).as_data.binary.op == TokenType::Plus,
             "top operator is +",
@@ -206,10 +206,10 @@ fn precedence() {
         let body_id = item_ext(&c.ast, 0).function.body;
         let bstmts = c.ast.at_const(body_id).as_data.block.statements;
         let stmts = c.ast.list(bstmts);
-        let ret_id = unsafe stmts[0];
+        let ret_id = stmts[0];
         let rvals = c.ast.at_const(ret_id).as_data.return_stmt.values;
         let vals = c.ast.list(rvals);
-        let top_id = unsafe vals[0];
+        let top_id = vals[0];
         assert(
             c.ast.at_const(top_id).kind == NodeKind::NODE_BINARY && unsafe c.ast.at_const(top_id).as_data.binary.op == TokenType::Minus,
             "top operator is -",
@@ -234,7 +234,7 @@ fn nested_generic_closers() {
     );
     let outer_args = c.ast.at_const(outer_id).as_data.type_path.args;
     let args = c.ast.list(outer_args);
-    let inner_id = unsafe args[0];
+    let inner_id = args[0];
     assert(
         c.ast.at_const(inner_id).kind == NodeKind::NODE_TYPE_PATH && c.ast.at_const(inner_id).as_data.type_path.args.len == 1,
         "inner Vec<i32> parsed from individual '>' tokens",
@@ -249,15 +249,15 @@ fn bare_instance_constant_argument() {
     assert(c.errors == 0, "a bare instance constant argument parses");
     let tp = c.ast.at_const(item(&c.ast, 0).as_data.type_alias.ty).as_data.type_path;
     assert(tp.args.len == 2, "two arguments");
-    let k = c.ast.at_const(unsafe c.ast.list(tp.args)[0]);
+    let k = c.ast.at_const(c.ast.list(tp.args)[0]);
     assert(k.kind == NodeKind::NODE_MEMBER && unsafe k.as_data.member.path, "the constant is a member path");
     assert(
         c.ast.at_const(k.as_data.member.object).kind == NodeKind::NODE_GENERIC_SPECIALIZATION,
         "its qualifier is the written instance",
     );
-    let w = c.ast.at_const(unsafe c.ast.list(tp.args)[1]);
+    let w = c.ast.at_const(c.ast.list(tp.args)[1]);
     assert(
-        w.kind == NodeKind::NODE_TYPE_PATH && c.ast.at_const(unsafe c.ast.list(tp.args)[1]).as_data.type_path.args.len == 1,
+        w.kind == NodeKind::NODE_TYPE_PATH && c.ast.at_const(c.ast.list(tp.args)[1]).as_data.type_path.args.len == 1,
         "W<u8> stays a type",
     );
     h::expect_err_msg(
@@ -439,8 +439,8 @@ fn closures() {
         let bounds = c.ast.ext(gp_id).generic_param.bounds;
         assert(bounds.len == 2, "both bounds collected");
         let bids = c.ast.list(bounds);
-        let b0 = unsafe bids[0];
-        let b1 = unsafe bids[1];
+        let b0 = bids[0];
+        let b1 = bids[1];
         assert(c.ast.at_const(b0).kind == NodeKind::NODE_FUNCTION_TYPE, "`fn(..) ..` parses as a bound");
         assert(c.ast.at_const(b0).as_data.function_type.params.len == 1, "the bound keeps its signature");
         assert(c.ast.at_const(b1).kind == NodeKind::NODE_TYPE_PATH, "an interface bound still follows `+`");
@@ -452,7 +452,7 @@ fn closures() {
         let wp_id = h::nth_kind(&c.ast, NodeKind::NODE_WHERE_PREDICATE, 0);
         let wbounds = c.ast.at_const(wp_id).as_data.where_predicate.bounds;
         let wbids = c.ast.list(wbounds);
-        let wb0 = unsafe wbids[0];
+        let wb0 = wbids[0];
         assert(
             wbounds.len == 1 && c.ast.at_const(wb0).kind == NodeKind::NODE_FUNCTION_TYPE,
             "`where F: fn(..) ..` parses",
@@ -466,7 +466,7 @@ fn closures() {
         let gp_id = h::nth_kind(&c.ast, NodeKind::NODE_GENERIC_PARAM, 0);
         let gbounds = c.ast.ext(gp_id).generic_param.bounds;
         let gbids = c.ast.list(gbounds);
-        let gb0 = unsafe gbids[0];
+        let gb0 = gbids[0];
         assert(
             gbounds.len == 1 && c.ast.at_const(gb0).kind == NodeKind::NODE_FUNCTION_TYPE && unsafe c.ast.at_const(gb0).as_data.function_type.is_move,
             "`fn move(..) ..` parses with the move flag",
@@ -522,12 +522,12 @@ fn bare_conditions_and_ranges() {
     let bstmts = c.ast.at_const(body_id).as_data.block.statements;
     let stmts = c.ast.list(bstmts);
     assert(bstmts.len == 6, "bare conditions: expected 6 statements");
-    let s0 = unsafe stmts[0];
-    let s1 = unsafe stmts[1];
+    let s0 = stmts[0];
+    let s1 = stmts[1];
     assert(c.ast.at_const(s0).kind == NodeKind::NODE_IF, "bare 'if' parses to NODE_IF");
     assert(c.ast.at_const(s1).kind == NodeKind::NODE_WHILE, "bare 'while' parses to NODE_WHILE");
 
-    let s2 = unsafe stmts[2];
+    let s2 = stmts[2];
     let it2 = c.ast.ext(s2).for_stmt.iterable;
     assert(c.ast.at_const(it2).kind == NodeKind::NODE_RANGE, "0..10 iterable is NODE_RANGE");
     assert(
@@ -536,16 +536,16 @@ fn bare_conditions_and_ranges() {
         ).as_data.pattern_range.inclusive,
         "0..10 is an exclusive range with both bounds",
     );
-    let s3 = unsafe stmts[3];
+    let s3 = stmts[3];
     let it3 = c.ast.ext(s3).for_stmt.iterable;
     assert(unsafe c.ast.at_const(it3).as_data.pattern_range.inclusive, "1..=5 is inclusive");
-    let s4 = unsafe stmts[4];
+    let s4 = stmts[4];
     let it4 = c.ast.ext(s4).for_stmt.iterable;
     assert(
         c.ast.at_const(it4).as_data.pattern_range.start == NODE_NONE && c.ast.at_const(it4).as_data.pattern_range.end != NODE_NONE,
         "..4 has no start",
     );
-    let s5 = unsafe stmts[5];
+    let s5 = stmts[5];
     let it5 = c.ast.ext(s5).for_stmt.iterable;
     assert(
         c.ast.at_const(it5).as_data.pattern_range.start != NODE_NONE && c.ast.at_const(it5).as_data.pattern_range.end == NODE_NONE,
@@ -572,7 +572,7 @@ fn question_operator_parse() {
     let body_id = item_ext(&c.ast, 0).function.body;
     let bstmts = c.ast.at_const(body_id).as_data.block.statements;
     let stmts = c.ast.list(bstmts);
-    let let_id = unsafe stmts[0];
+    let let_id = stmts[0];
     let val_id = c.ast.at_const(let_id).as_data.let_stmt.value;
     assert(
         c.ast.at_const(val_id).kind == NodeKind::NODE_UNARY && unsafe c.ast.at_const(val_id).as_data.unary.op == TokenType::Question,
@@ -591,7 +591,7 @@ fn range_value_expression() {
     let body_id = item_ext(&c.ast, 0).function.body;
     let bstmts = c.ast.at_const(body_id).as_data.block.statements;
     let stmts = c.ast.list(bstmts);
-    let s0 = unsafe stmts[0];
+    let s0 = stmts[0];
     let av_id = c.ast.at_const(s0).as_data.let_stmt.value;
     assert(c.ast.at_const(av_id).kind == NodeKind::NODE_RANGE, "let a = 1..5 -> NODE_RANGE value");
     assert(
@@ -600,7 +600,7 @@ fn range_value_expression() {
         ).as_data.pattern_range.inclusive,
         "1..5 has both bounds, exclusive",
     );
-    let s1 = unsafe stmts[1];
+    let s1 = stmts[1];
     let bv_id = c.ast.at_const(s1).as_data.let_stmt.value;
     assert(
         c.ast.at_const(bv_id).kind == NodeKind::NODE_RANGE && unsafe c.ast.at_const(bv_id).as_data.pattern_range.inclusive,
@@ -616,15 +616,15 @@ fn switch_pattern_ranges() {
     let body_id = item_ext(&c.ast, 0).function.body;
     let bstmts = c.ast.at_const(body_id).as_data.block.statements;
     let bs = c.ast.list(bstmts);
-    let ret_id = unsafe bs[0];
+    let ret_id = bs[0];
     let rvals = c.ast.at_const(ret_id).as_data.return_stmt.values;
     let rv = c.ast.list(rvals);
-    let sw_id = unsafe rv[0];
+    let sw_id = rv[0];
     assert(c.ast.at_const(sw_id).kind == NodeKind::NODE_MATCH, "switch parses to NODE_MATCH");
     let arms_list = c.ast.at_const(sw_id).as_data.match_expr.arms;
     assert(arms_list.len == 5, "switch: expected 5 arms");
     let arms = c.ast.list(arms_list);
-    let a0 = unsafe arms[0];
+    let a0 = arms[0];
     let p0 = c.ast.at_const(a0).as_data.match_arm.pattern;
     assert(
         c.ast.at_const(p0).kind == NodeKind::NODE_PATTERN_RANGE && !unsafe c.ast.at_const(p0).as_data.pattern_range.inclusive,
@@ -634,25 +634,25 @@ fn switch_pattern_ranges() {
         c.ast.at_const(p0).as_data.pattern_range.start != NODE_NONE && c.ast.at_const(p0).as_data.pattern_range.end != NODE_NONE,
         "10..20 has both bounds",
     );
-    let a1 = unsafe arms[1];
+    let a1 = arms[1];
     let p1 = c.ast.at_const(a1).as_data.match_arm.pattern;
     assert(
         c.ast.at_const(p1).kind == NodeKind::NODE_PATTERN_RANGE && unsafe c.ast.at_const(p1).as_data.pattern_range.inclusive,
         "20..=30 is inclusive",
     );
-    let a2 = unsafe arms[2];
+    let a2 = arms[2];
     let p2 = c.ast.at_const(a2).as_data.match_arm.pattern;
     assert(
         c.ast.at_const(p2).as_data.pattern_range.start == NODE_NONE && c.ast.at_const(p2).as_data.pattern_range.end != NODE_NONE,
         "..5 has no start",
     );
-    let a3 = unsafe arms[3];
+    let a3 = arms[3];
     let p3 = c.ast.at_const(a3).as_data.match_arm.pattern;
     assert(
         c.ast.at_const(p3).as_data.pattern_range.start != NODE_NONE && c.ast.at_const(p3).as_data.pattern_range.end == NODE_NONE,
         "99.. has no end",
     );
-    let a4 = unsafe arms[4];
+    let a4 = arms[4];
     let p4 = c.ast.at_const(a4).as_data.match_arm.pattern;
     assert(c.ast.at_const(p4).kind == NodeKind::NODE_PATTERN_WILDCARD, "_ is a wildcard");
 
@@ -680,14 +680,14 @@ fn pub_modifiers() {
     );
     let members = item_ext(&c.ast, 0).aggregate.members;
     let fields = c.ast.list(members);
-    let f0 = unsafe fields[0];
-    let f1 = unsafe fields[1];
+    let f0 = fields[0];
+    let f1 = fields[1];
     assert(c.ast.at_const(f0).as_data.field.vis == VIS_PUB, "pub field x is public");
     assert(c.ast.at_const(f1).as_data.field.vis == VIS_PRIVATE, "non-pub field y is private");
     let ext_items = item_ext(&c.ast, 1).extend_def.items;
     let methods = c.ast.list(ext_items);
-    let m0 = unsafe methods[0];
-    let m1 = unsafe methods[1];
+    let m0 = methods[0];
+    let m1 = methods[1];
     assert(c.ast.ext(m0).function.vis == VIS_PUB, "pub method is public");
     assert(c.ast.ext(m1).function.vis == VIS_PRIVATE, "non-pub method is private");
     assert(item_ext(&c.ast, 2).function.vis == VIS_PUB, "pub fn is public");
@@ -727,8 +727,8 @@ fn visibility_levels() {
     assert(c.errors == 0, "visibility levels parse");
     assert(item_ext(&c.ast, 0).aggregate.vis == VIS_MODULE, "pub(module) struct");
     let fields = c.ast.list(item_ext(&c.ast, 0).aggregate.members);
-    assert(c.ast.at_const(unsafe fields[0]).as_data.field.vis == VIS_MODULE, "pub(module) field");
-    assert(c.ast.at_const(unsafe fields[1]).as_data.field.vis == VIS_PACKAGE, "pub(package) field");
+    assert(c.ast.at_const(fields[0]).as_data.field.vis == VIS_MODULE, "pub(module) field");
+    assert(c.ast.at_const(fields[1]).as_data.field.vis == VIS_PACKAGE, "pub(package) field");
     assert(item_ext(&c.ast, 1).function.vis == VIS_PACKAGE, "pub(package) fn");
     assert(item(&c.ast, 2).as_data.const_def.vis == VIS_MODULE, "pub(module) const");
     assert(item(&c.ast, 3).as_data.type_alias.vis == VIS_PACKAGE, "pub(package) type");
@@ -750,8 +750,8 @@ fn unions() {
         assert(item_ext(&c.ast, 0).aggregate.vis == VIS_PUB, "pub union is public");
         let members = item_ext(&c.ast, 0).aggregate.members;
         let fields = c.ast.list(members);
-        let f0 = unsafe fields[0];
-        let f1 = unsafe fields[1];
+        let f0 = fields[0];
+        let f1 = fields[1];
         assert(c.ast.at_const(f0).as_data.field.vis == VIS_PUB, "pub union field is public");
         assert(c.ast.at_const(f1).as_data.field.vis == VIS_PRIVATE, "non-pub union field is private");
     }
@@ -1245,11 +1245,11 @@ fn lifetimes() {
     let agg_lts = c.ast.lifetimes_of(item_id(&c.ast, 0));
     assert(agg_lts.len == 1, "struct lifetime param recorded");
     assert(agg.generics.len == 0, "struct lifetime is NOT a generic param (erasure is structural)");
-    assert(unsafe c.ast.ext(unsafe c.ast.list(agg_lts)[0]).generic_param.is_lifetime, "param flagged is_lifetime");
+    assert(unsafe c.ast.ext(c.ast.list(agg_lts)[0]).generic_param.is_lifetime, "param flagged is_lifetime");
 
     // The field's `&'a i32` carries the annotation on the reference type node.
     let fields = agg.members;
-    let fty = c.ast.at_const(unsafe c.ast.list(fields)[0]).as_data.field.ty;
+    let fty = c.ast.at_const(c.ast.list(fields)[0]).as_data.field.ty;
     assert(c.ast.at_const(fty).kind == NodeKind::NODE_REFERENCE_TYPE, "field is a reference type");
     assert(c.ast.at_const(fty).as_data.indirect_type.lifetime != NODE_NONE, "&'a T records its lifetime");
 
@@ -1263,12 +1263,12 @@ fn lifetimes() {
     let f2_lts = c.ast.lifetimes_of(item_id(&c.ast, 2));
     assert(f2_lts.len == 2, "two lifetime params");
     assert(f2.generics.len == 1, "T stays the only generic param");
-    assert(c.ast.ext(unsafe c.ast.list(f2_lts)[1]).generic_param.bounds.len == 1, "'b: 'a outlives bound recorded");
+    assert(c.ast.ext(c.ast.list(f2_lts)[1]).generic_param.bounds.len == 1, "'b: 'a outlives bound recorded");
     assert(f2.where_clause.len == 1, "where T: 'a recorded");
 
     // An elided reference keeps lifetime == NODE_NONE.
     let f3 = item_ext(&c.ast, 3).function;
-    let p0 = c.ast.at_const(unsafe c.ast.list(f3.params)[0]).as_data.parameter.ty;
+    let p0 = c.ast.at_const(c.ast.list(f3.params)[0]).as_data.parameter.ty;
     assert(c.ast.at_const(p0).as_data.indirect_type.lifetime == NODE_NONE, "elided reference has no lifetime");
 
     // Lifetime ARGUMENTS at a use site, and lifetimes-before-types is enforced.
@@ -1292,14 +1292,14 @@ fn slice_lifetimes() {
     let c = h::parse_ast("fn f<'a>(x: []'a u8, y: []'a mut u8, z: []u8) []'static str<'static> { return z; }\n");
     assert(c.errors == 0, "slice lifetimes parse");
     let fnd = item_ext(&c.ast, 0).function;
-    let x = c.ast.at_const(c.ast.at_const(unsafe c.ast.list(fnd.params)[0]).as_data.parameter.ty);
+    let x = c.ast.at_const(c.ast.at_const(c.ast.list(fnd.params)[0]).as_data.parameter.ty);
     assert(x.kind == NodeKind::NODE_SLICE_TYPE, "`[]'a T` is a slice type");
     assert(x.as_data.indirect_type.lifetime != NODE_NONE, "`[]'a T` records its lifetime");
     assert(unsafe x.as_data.indirect_type.qualifier == TypeQualifier::TYPE_QUAL_NONE, "`[]'a T` is shared");
-    let y = c.ast.at_const(c.ast.at_const(unsafe c.ast.list(fnd.params)[1]).as_data.parameter.ty);
+    let y = c.ast.at_const(c.ast.at_const(c.ast.list(fnd.params)[1]).as_data.parameter.ty);
     assert(y.as_data.indirect_type.lifetime != NODE_NONE, "`[]'a mut T` records its lifetime");
     assert(unsafe y.as_data.indirect_type.qualifier == TypeQualifier::TYPE_QUAL_MUT, "`[]'a mut T` is mutable");
-    let z = c.ast.at_const(c.ast.at_const(unsafe c.ast.list(fnd.params)[2]).as_data.parameter.ty);
+    let z = c.ast.at_const(c.ast.at_const(c.ast.list(fnd.params)[2]).as_data.parameter.ty);
     assert(z.as_data.indirect_type.lifetime == NODE_NONE, "`[]T` is elided");
     h::expect_err_msg("the lifetime precedes `mut`", "fn f(x: []mut 'a u8) {}\n", "expected type");
 }
@@ -1315,16 +1315,16 @@ fn hrtb_and_gat() {
 
     // The bound's lifetimes hang off the BOUND node, not the enclosing function.
     let fnd = item_ext(&c.ast, 0).function;
-    let gp = unsafe c.ast.ext(unsafe c.ast.list(fnd.generics)[0]).generic_param;
-    let bound = unsafe c.ast.list(gp.bounds)[0];
+    let gp = unsafe c.ast.ext(c.ast.list(fnd.generics)[0]).generic_param;
+    let bound = c.ast.list(gp.bounds)[0];
     let hr = c.ast.lifetimes_of(bound);
     assert(hr.len == 1, "higher-ranked lifetime recorded on the bound");
-    assert(unsafe c.ast.ext(unsafe c.ast.list(hr)[0]).generic_param.is_lifetime, "hrtb param flagged is_lifetime");
+    assert(unsafe c.ast.ext(c.ast.list(hr)[0]).generic_param.is_lifetime, "hrtb param flagged is_lifetime");
     assert(c.ast.lifetimes_of(item_id(&c.ast, 0)).len == 0, "the function itself declares no lifetime");
 
     // The associated type carries its own lifetime param.
     let items = item_ext(&c.ast, 1).interface_def.items;
-    let assoc = unsafe c.ast.list(items)[0];
+    let assoc = c.ast.list(items)[0];
     assert(c.ast.at_const(assoc).kind == NodeKind::NODE_TYPE_ALIAS, "assoc type is a type alias");
     assert(c.ast.lifetimes_of(assoc).len == 1, "GAT lifetime param recorded");
 }

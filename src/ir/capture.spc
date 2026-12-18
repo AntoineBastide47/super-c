@@ -83,28 +83,28 @@ extend CaptureStore {
 
     /// Whether call `t` keeps no pointer it reaches from its argument `i` past the call: each kept body
     /// it may run lets parameter `i` escape nowhere.
-    pub(package) fn keeps_none(self: &Self, pkg: *const loader::Package, t: &ir::Terminator, i: u32) bool {
+    pub(package) fn keeps_none(self: &Self, pkg: &loader::Package, t: &ir::Terminator, i: u32) bool {
         let x = self.entry(target(pkg, t));
         return x != ir::IR_NONE && i < 64 && (self.esc[x as usize] >> i as u64 & 1) == 0;
     }
 
     /// Whether any kept body call `t` may run can capture a pointer reached from argument `i` past
     /// the call (false when no kept body answers for `t`).
-    pub(package) fn may_keep(self: &Self, pkg: *const loader::Package, t: &ir::Terminator, i: u32) bool {
+    pub(package) fn may_keep(self: &Self, pkg: &loader::Package, t: &ir::Terminator, i: u32) bool {
         let x = self.entry(target(pkg, t));
         return x != ir::IR_NONE && (i >= 64 || (self.esc[x as usize] >> i as u64 & 1) != 0);
     }
 
     /// Whether no result of call `t` may point into what its argument `i` points into (each kept body it
     /// may run returns no pointer from parameter `i`).
-    pub(package) fn returns_none(self: &Self, pkg: *const loader::Package, t: &ir::Terminator, i: u32) bool {
+    pub(package) fn returns_none(self: &Self, pkg: &loader::Package, t: &ir::Terminator, i: u32) bool {
         let x = self.entry(target(pkg, t));
         return x != ir::IR_NONE && i < 64 && (self.ret[x as usize] >> i as u64 & 1) == 0;
     }
 
     /// The argument of call `t` that the length of the view it returns equals (each kept body it may run
     /// builds its result from that parameter, `view_len_param`), or IR_NONE.
-    pub(package) fn returns_len(self: &Self, pkg: *const loader::Package, t: &ir::Terminator) u32 {
+    pub(package) fn returns_len(self: &Self, pkg: &loader::Package, t: &ir::Terminator) u32 {
         let x = self.entry(target(pkg, t));
         return if x == ir::IR_NONE {
             ir::IR_NONE
@@ -116,7 +116,7 @@ extend CaptureStore {
     /// The facts a direct call of function `d` reads (`keeps_none`, `returns_none`, `returns_len`) as one
     /// hash; 0 when no kept body answers for it.
     pub(package) fn summary(self: &Self, p: &loader::Package, d: DefId) u64 {
-        let a = unsafe &*p.module_ast_const(d.module);
+        let a = p.module_ast_const(d.module);
         let c = a.container_of(d.node);
         let x = self.entry(
             if c != NODE_NONE && a.at_const(c).kind == NodeKind::NODE_INTERFACE {
@@ -133,7 +133,7 @@ extend CaptureStore {
     }
 
     /// The parameters of every kept function body of `keep` that may escape.
-    pub(package) fn build(self: &mut Self, pkg: *const loader::Package, keep: &irl::Keep) {
+    pub(package) fn build(self: &mut Self, pkg: &loader::Package, keep: &irl::Keep) {
         let nk = keep.kept.len();
         self.ix.reserve(nk);
         self.esc.reserve(nk);
@@ -358,9 +358,9 @@ extend CaptureStore {
 
 // The name of function `d` as a hash, when a call of an interface member may run its body: a member
 // of an interface (a default) or of a conformance; else 0.
-fn group_of(pkg: *const loader::Package, d: DefId) u64 {
-    let p = unsafe &*pkg;
-    let a = unsafe &*p.module_ast_const(d.module);
+fn group_of(pkg: &loader::Package, d: DefId) u64 {
+    let p = pkg;
+    let a = p.module_ast_const(d.module);
     let c = a.container_of(d.node);
     if c == NODE_NONE {
         return 0;
@@ -373,8 +373,8 @@ fn group_of(pkg: *const loader::Package, d: DefId) u64 {
 }
 
 // Whether every result of body `b` is a scalar: it returns no pointer into a parameter.
-fn scalar_result(pkg: *const loader::Package, b: &ir::CoreBody) bool {
-    let da = unsafe &*(&*pkg).module_ast_const(b.module);
+fn scalar_result(pkg: &loader::Package, b: &ir::CoreBody) bool {
+    let da = pkg.module_ast_const(b.module);
     for i in 0..b.returns {
         if i as usize < b.locals_len() && da.type_at(b.local(i).ty).kind != TypeKind::TYPE_BUILTIN {
             return false;
@@ -384,12 +384,12 @@ fn scalar_result(pkg: *const loader::Package, b: &ir::CoreBody) bool {
 }
 
 // Whether body `b` returns one value of a prelude struct (a view: a slice, a string).
-fn view_result(pkg: *const loader::Package, b: &ir::CoreBody) bool {
+fn view_result(pkg: &loader::Package, b: &ir::CoreBody) bool {
     if b.returns != 1 || b.locals_len() == 0 {
         return false;
     }
-    let p = unsafe &*pkg;
-    let da = unsafe &*p.module_ast_const(b.module);
+    let p = pkg;
+    let da = p.module_ast_const(b.module);
     let y = *da.type_at(b.local(0).ty);
     let m = if y.kind == TypeKind::TYPE_STRUCT {
         y.module
@@ -402,18 +402,12 @@ fn view_result(pkg: *const loader::Package, b: &ir::CoreBody) bool {
 }
 
 /// Whether member `sub` of a value of type `view_ty` (in `b`'s module) is the prelude struct field `name`.
-pub(package) const fn prelude_field(
-    pkg: *const loader::Package,
-    b: &ir::CoreBody,
-    view_ty: TypeId,
-    sub: NodeId,
-    name: str,
-) bool {
+pub(package) const fn prelude_field(pkg: &loader::Package, b: &ir::CoreBody, view_ty: TypeId, sub: NodeId, name: str) bool {
     if view_ty == TYPE_NONE || sub == NODE_NONE {
         return false;
     }
-    let pk = unsafe &*pkg;
-    let da = unsafe &*pk.module_ast_const(b.module);
+    let pk = pkg;
+    let da = pk.module_ast_const(b.module);
     let y = *da.type_at(view_ty);
     let mut m: ModuleId = 0;
     if y.kind == TypeKind::TYPE_STRUCT {
@@ -426,7 +420,7 @@ pub(package) const fn prelude_field(
     if m as usize >= pk.modules.len() || !pk.modules.at(m as usize).prelude {
         return false;
     }
-    let fa = unsafe &*pk.module_ast_const(m);
+    let fa = pk.module_ast_const(m);
     let fnode = fa.at_const(sub);
     if fnode.kind != NodeKind::NODE_FIELD {
         return false;
@@ -437,18 +431,18 @@ pub(package) const fn prelude_field(
 }
 
 /// The operand of the `len` member of struct literal `rv` of a prelude view, or IR_NONE.
-pub(package) fn view_len_operand(pkg: *const loader::Package, b: &ir::CoreBody, rv: &ir::Rvalue) u32 {
-    let pk = unsafe &*pkg;
+pub(package) fn view_len_operand(pkg: &loader::Package, b: &ir::CoreBody, rv: &ir::Rvalue) u32 {
+    let pk = pkg;
     if rv.kind != ir::RV_AGGREGATE || rv.c != ir::AGG_STRUCT || rv.item.node == NODE_NONE || !pk.modules.at(
         rv.item.module as usize,
     ).prelude {
         return ir::IR_NONE;
     }
-    let da = unsafe &*pk.module_ast_const(rv.item.module);
+    let da = pk.module_ast_const(rv.item.module);
     let members = da.ext(rv.item.node).aggregate.members;
     for j in 0..members.len {
         let opid = b.oper_arg((rv.a + j) as usize);
-        if opid != ir::IR_NONE && prelude_field(pkg, b, rv.target, unsafe da.list(members)[j as usize], "len") {
+        if opid != ir::IR_NONE && prelude_field(pkg, b, rv.target, da.list(members)[j as usize], "len") {
             return opid;
         }
     }
@@ -491,7 +485,7 @@ const fn whole_op_local(b: &ir::CoreBody, opid: u32) u32 {
 // destinations write locals; a source not defined yet counts at its definition); a local written in
 // part, borrowed or addressed is not tracked. `lv` is scratch: per local the value it holds (`n`), then the view length
 // it holds (`n + l`).
-fn view_len_param(pkg: *const loader::Package, st: &CaptureStore, b: &ir::CoreBody, lv: &mut Vector<u32>) u32 {
+fn view_len_param(pkg: &loader::Package, st: &CaptureStore, b: &ir::CoreBody, lv: &mut Vector<u32>) u32 {
     let n = b.locals_len();
     if b.has_reflect || b.has_lists {
         return ir::IR_NONE;
@@ -597,7 +591,7 @@ const fn lv_kill(lv: &mut Vector<u32>, n: usize, l: usize) bool {
 
 // The FNV-1a hash of function `d`'s name, never 0.
 fn name_key(p: &loader::Package, d: DefId) u64 {
-    let a = unsafe &*p.module_ast_const(d.module);
+    let a = p.module_ast_const(d.module);
     let s = a.at_const(a.ext_name(d.node)).as_data.name.text;
     let src = p.modules.at(d.module as usize).source.as_str();
     let mut h: u64 = 0xcbf29ce484222325u64;
@@ -610,15 +604,15 @@ fn name_key(p: &loader::Package, d: DefId) u64 {
 // What call `t` runs: the key of its callee's body; GROUP | the callee's name for an interface member
 // (any conformance's method of that name, or the default); 0 when unknown (a function value, a
 // variadic or verified intrinsic call, an inherited default dispatched by `iface` on no member).
-fn target(pkg: *const loader::Package, t: &ir::Terminator) u64 {
+fn target(pkg: &loader::Package, t: &ir::Terminator) u64 {
     if t.callee.node == NODE_NONE || t.is_variadic || t.intr != ir::CI_NONE {
         return 0;
     }
-    let p = unsafe &*pkg;
+    let p = pkg;
     if t.callee.module as usize >= p.modules.len() || !p.modules.at(t.callee.module as usize).has_ast {
         return 0;
     }
-    let a = unsafe &*p.module_ast_const(t.callee.module);
+    let a = p.module_ast_const(t.callee.module);
     let c = a.container_of(t.callee.node);
     if c != NODE_NONE && a.at_const(c).kind == NodeKind::NODE_INTERFACE {
         return GROUP | name_key(p, t.callee);
@@ -703,7 +697,7 @@ fn flow(b: &ir::CoreBody, da: &Ast, held: &mut Vector<u64>, o: &mut Scan, pl: u3
 // scratch. A parameter of no reference or pointer type (a generic one may bind either) escapes and
 // returns.
 fn scan(
-    pkg: *const loader::Package,
+    pkg: &loader::Package,
     st: &CaptureStore,
     b: &ir::CoreBody,
     at: u32,
@@ -711,7 +705,7 @@ fn scan(
     held: &mut Vector<u64>,
     collect: bool,
 ) Scan {
-    let da = unsafe &*(&*pkg).module_ast_const(b.module);
+    let da = pkg.module_ast_const(b.module);
     let nl = b.locals_len();
     held.truncate(0);
     held.resize_default(nl);

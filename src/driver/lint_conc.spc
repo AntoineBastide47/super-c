@@ -144,13 +144,13 @@ fn check_free_body(
             }
             check_free_body(p, a, src, cd.callee, in_within, errs);
             for i in 0..cd.args.len {
-                check_free_body(p, a, src, unsafe a.list(cd.args)[i as usize], now_within, errs);
+                check_free_body(p, a, src, a.list(cd.args)[i as usize], now_within, errs);
             }
         },
         NODE_BLOCK | NODE_SELECT | NODE_INTERP => {
             let list = n.as_data.block.statements;
             for i in 0..list.len {
-                check_free_body(p, a, src, unsafe a.list(list)[i as usize], in_within, errs);
+                check_free_body(p, a, src, a.list(list)[i as usize], in_within, errs);
             }
         },
         NODE_LET => {
@@ -162,7 +162,7 @@ fn check_free_body(
         NODE_RETURN => {
             let list = n.as_data.return_stmt.values;
             for i in 0..list.len {
-                check_free_body(p, a, src, unsafe a.list(list)[i as usize], in_within, errs);
+                check_free_body(p, a, src, a.list(list)[i as usize], in_within, errs);
             }
         },
         NODE_IF => {
@@ -172,22 +172,27 @@ fn check_free_body(
             check_free_body(p, a, src, d.else_branch, in_within, errs);
         },
         NODE_WHILE => {
-            let d = unsafe n.as_data.while_stmt;
+            let d = n.as_while();
             check_free_body(p, a, src, d.condition, in_within, errs);
             check_free_body(p, a, src, d.body, in_within, errs);
         },
         NODE_FOR | NODE_INLINE_FOR | NODE_PARALLEL_FOR => {
-            let d = unsafe a.ext(id).for_stmt;
+            let d = a.ext_for(id);
             check_free_body(p, a, src, d.iterable, in_within, errs);
             check_free_body(p, a, src, d.body, in_within, errs);
         },
         NODE_UNARY => {
             check_free_body(p, a, src, n.as_data.unary.operand, in_within, errs);
         },
-        NODE_BINARY | NODE_ASSIGNMENT | NODE_RANGE => {
-            let d = unsafe n.as_data.binary;
+        NODE_BINARY | NODE_ASSIGNMENT => {
+            let d = n.as_binary();
             check_free_body(p, a, src, d.left, in_within, errs);
             check_free_body(p, a, src, d.right, in_within, errs);
+        },
+        NODE_RANGE => {
+            let d = n.as_pattern_range();
+            check_free_body(p, a, src, d.start, in_within, errs);
+            check_free_body(p, a, src, d.end, in_within, errs);
         },
         NODE_CLOSURE => {
             // Only closures passed directly to `within(...)` run synchronously inside `free`.
@@ -210,7 +215,7 @@ fn check_free_body(
             let d = n.as_data.match_expr;
             check_free_body(p, a, src, d.value, in_within, errs);
             for i in 0..d.arms.len {
-                check_free_body(p, a, src, unsafe a.list(d.arms)[i as usize], in_within, errs);
+                check_free_body(p, a, src, a.list(d.arms)[i as usize], in_within, errs);
             }
         },
         NODE_MATCH_ARM => {
@@ -219,19 +224,19 @@ fn check_free_body(
             check_free_body(p, a, src, d.body, in_within, errs);
         },
         NODE_SELECT_ARM => {
-            let d = unsafe n.as_data.select_arm;
+            let d = n.as_select_arm();
             check_free_body(p, a, src, d.body, in_within, errs);
         },
         NODE_ARRAY_LITERAL | NODE_TUPLE => {
             let list = n.as_data.array_literal.elements;
             for i in 0..list.len {
-                check_free_body(p, a, src, unsafe a.list(list)[i as usize], in_within, errs);
+                check_free_body(p, a, src, a.list(list)[i as usize], in_within, errs);
             }
         },
         NODE_STRUCT_INITIALIZER => {
             let list = n.as_data.struct_initializer.fields;
             for i in 0..list.len {
-                check_free_body(p, a, src, unsafe a.list(list)[i as usize], in_within, errs);
+                check_free_body(p, a, src, a.list(list)[i as usize], in_within, errs);
             }
             if n.as_data.struct_initializer.base != ast::NODE_NONE {
                 check_free_body(p, a, src, n.as_data.struct_initializer.base, in_within, errs);
@@ -260,16 +265,21 @@ fn collect_cond_idents(a: &ast::Ast, src: str, id: ast::NodeId, out: &mut Vector
         NODE_UNARY => {
             collect_cond_idents(a, src, n.as_data.unary.operand, out);
         },
-        NODE_BINARY | NODE_RANGE => {
-            let d = unsafe n.as_data.binary;
+        NODE_BINARY => {
+            let d = n.as_binary();
             collect_cond_idents(a, src, d.left, out);
             collect_cond_idents(a, src, d.right, out);
+        },
+        NODE_RANGE => {
+            let d = n.as_pattern_range();
+            collect_cond_idents(a, src, d.start, out);
+            collect_cond_idents(a, src, d.end, out);
         },
         NODE_CALL => {
             let d = n.as_data.call;
             collect_cond_idents(a, src, d.callee, out);
             for i in 0..d.args.len {
-                collect_cond_idents(a, src, unsafe a.list(d.args)[i as usize], out);
+                collect_cond_idents(a, src, a.list(d.args)[i as usize], out);
             }
         },
         NODE_MEMBER => {
@@ -314,14 +324,14 @@ fn arm_exits_or_updates_cond(a: &ast::Ast, src: str, id: ast::NodeId, cond_vars:
                 return true;
             }
             for i in 0..cd.args.len {
-                if arm_exits_or_updates_cond(a, src, unsafe a.list(cd.args)[i as usize], cond_vars) {
+                if arm_exits_or_updates_cond(a, src, a.list(cd.args)[i as usize], cond_vars) {
                     return true;
                 }
             }
             return false;
         },
         NODE_ASSIGNMENT => {
-            let d = unsafe n.as_data.binary;
+            let d = n.as_binary();
             // Check target root identifier against `cond_vars`.
             let mut lhs = d.left;
             while id_valid(a, lhs) {
@@ -346,7 +356,7 @@ fn arm_exits_or_updates_cond(a: &ast::Ast, src: str, id: ast::NodeId, cond_vars:
         NODE_BLOCK => {
             let list = n.as_data.block.statements;
             for i in 0..list.len {
-                if arm_exits_or_updates_cond(a, src, unsafe a.list(list)[i as usize], cond_vars) {
+                if arm_exits_or_updates_cond(a, src, a.list(list)[i as usize], cond_vars) {
                     return true;
                 }
             }
@@ -370,7 +380,7 @@ fn arm_exits_or_updates_cond(a: &ast::Ast, src: str, id: ast::NodeId, cond_vars:
         NODE_MATCH => {
             let d = n.as_data.match_expr;
             for i in 0..d.arms.len {
-                if arm_exits_or_updates_cond(a, src, unsafe a.list(d.arms)[i as usize], cond_vars) {
+                if arm_exits_or_updates_cond(a, src, a.list(d.arms)[i as usize], cond_vars) {
                     return true;
                 }
             }
@@ -402,7 +412,7 @@ fn pattern_cancel_name<'a>(a: &ast::Ast, src: str<'a>, pat: ast::NodeId) str<'a>
     } else if n.kind == ast::NodeKind::NODE_PATTERN_OR {
         let kids = n.as_data.pattern.children;
         for i in 0..kids.len {
-            let nm = pattern_cancel_name(a, src, unsafe a.list(kids)[i as usize]);
+            let nm = pattern_cancel_name(a, src, a.list(kids)[i as usize]);
             if nm.len() != 0 {
                 return nm;
             }
@@ -435,7 +445,7 @@ fn is_cancel_check_cond(p: &loader::Package, a: &ast::Ast, src: str, cond: ast::
         let (nm, cnode) = callee_leaf(src, a, n.as_data.call.callee);
         return nm == "is_cancelled" && is_parallel_call(p, a, cond, cnode);
     }
-    if n.kind == ast::NodeKind::NODE_UNARY && unsafe n.as_data.unary.op == tt::TokenType::Bang {
+    if n.kind == ast::NodeKind::NODE_UNARY && n.as_unary().op == tt::TokenType::Bang {
         let opnd = n.as_data.unary.operand;
         if id_valid(a, opnd) && a.at_const(opnd).kind == ast::NodeKind::NODE_CALL {
             let (nm, cnode) = callee_leaf(src, a, a.at_const(opnd).as_data.call.callee);
@@ -463,12 +473,12 @@ fn check_loop_body(
             let saved = wait_vars.len();
             let list = n.as_data.block.statements;
             for i in 0..list.len {
-                check_loop_body(p, a, src, unsafe a.list(list)[i as usize], cond_vars, wait_vars, errs);
+                check_loop_body(p, a, src, a.list(list)[i as usize], cond_vars, wait_vars, errs);
             }
             wait_vars.truncate(saved);
         },
         NODE_LET => {
-            let ld = unsafe n.as_data.let_stmt;
+            let ld = n.as_let();
             if is_wait_scrutinee(p, a, src, ld.value, wait_vars) {
                 let nm = ident_name(src, a, ld.name);
                 if nm.len() != 0 {
@@ -484,7 +494,7 @@ fn check_loop_body(
             let md = n.as_data.match_expr;
             let is_wait = is_wait_scrutinee(p, a, src, md.value, wait_vars);
             for i in 0..md.arms.len {
-                let aid = unsafe a.list(md.arms)[i as usize];
+                let aid = a.list(md.arms)[i as usize];
                 if !id_valid(a, aid) {
                     continue;
                 }
@@ -540,14 +550,14 @@ fn check_loop_body(
         },
         NODE_WHILE => {
             // Nested loop starts its own condition-variable set.
-            let wd = unsafe n.as_data.while_stmt;
+            let wd = n.as_while();
             let mut inner_cond = Vector::<String>::new();
             collect_cond_idents(a, src, wd.condition, &mut inner_cond);
             let mut inner_waits = Vector::<String>::new();
             check_loop_body(p, a, src, wd.body, &inner_cond, &mut inner_waits, errs);
         },
         NODE_FOR => {
-            let fd = unsafe a.ext(id).for_stmt;
+            let fd = a.ext_for(id);
             let inner_cond = Vector::<String>::new();
             let mut inner_waits = Vector::<String>::new();
             check_loop_body(p, a, src, fd.body, &inner_cond, &mut inner_waits, errs);
@@ -563,7 +573,7 @@ fn check_fn_loops(p: &loader::Package, a: &ast::Ast, src: str, id: ast::NodeId, 
     let n = *a.at_const(id);
     switch n.kind {
         NODE_WHILE => {
-            let wd = unsafe n.as_data.while_stmt;
+            let wd = n.as_while();
             let mut cond_vars = Vector::<String>::new();
             collect_cond_idents(a, src, wd.condition, &mut cond_vars);
             let mut wait_vars = Vector::<String>::new();
@@ -572,7 +582,7 @@ fn check_fn_loops(p: &loader::Package, a: &ast::Ast, src: str, id: ast::NodeId, 
         NODE_BLOCK | NODE_SELECT => {
             let list = n.as_data.block.statements;
             for i in 0..list.len {
-                check_fn_loops(p, a, src, unsafe a.list(list)[i as usize], errs);
+                check_fn_loops(p, a, src, a.list(list)[i as usize], errs);
             }
         },
         NODE_IF => {
@@ -592,7 +602,7 @@ fn check_fn_loops(p: &loader::Package, a: &ast::Ast, src: str, id: ast::NodeId, 
         NODE_CALL => {
             let cd = n.as_data.call;
             for i in 0..cd.args.len {
-                check_fn_loops(p, a, src, unsafe a.list(cd.args)[i as usize], errs);
+                check_fn_loops(p, a, src, a.list(cd.args)[i as usize], errs);
             }
         },
         NODE_CLOSURE => {
@@ -601,7 +611,7 @@ fn check_fn_loops(p: &loader::Package, a: &ast::Ast, src: str, id: ast::NodeId, 
         NODE_MATCH => {
             let md = n.as_data.match_expr;
             for i in 0..md.arms.len {
-                let aid = unsafe a.list(md.arms)[i as usize];
+                let aid = a.list(md.arms)[i as usize];
                 if id_valid(a, aid) {
                     check_fn_loops(p, a, src, a.at_const(aid).as_data.match_arm.body, errs);
                 }
@@ -619,14 +629,14 @@ pub(package) fn check_module(p: &loader::Package, mi: usize, errs: &mut diag::Er
     if !p.modules[mi].has_ast {
         return;
     }
-    let a = unsafe &*p.module_ast_const(mi as ast::ModuleId);
+    let a = p.module_ast_const(mi as ast::ModuleId);
     let src = p.modules[mi].orig_source();
     if !id_valid(a, a.root) || a.at_const(a.root).kind != ast::NodeKind::NODE_PROGRAM {
         return;
     }
     let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
-        let id = unsafe a.list(items)[i as usize];
+        let id = a.list(items)[i as usize];
         if !id_valid(a, id) {
             continue;
         }
@@ -635,10 +645,10 @@ pub(package) fn check_module(p: &loader::Package, mi: usize, errs: &mut diag::Er
             let fd = a.ext(id).function;
             check_fn_loops(p, a, src, fd.body, errs);
         } else if n.kind == ast::NodeKind::NODE_EXTEND {
-            let ed = unsafe a.ext(id).extend_def;
+            let ed = a.ext_extend(id);
             let is_free = extend_is_free(src, a, ed.interface_type);
             for j in 0..ed.items.len {
-                let mid = unsafe a.list(ed.items)[j as usize];
+                let mid = a.list(ed.items)[j as usize];
                 if !id_valid(a, mid) || a.at_const(mid).kind != ast::NodeKind::NODE_FUNCTION {
                     continue;
                 }

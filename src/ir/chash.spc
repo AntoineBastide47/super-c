@@ -98,7 +98,7 @@ pub(package) fn build_sym_mod(a: &Ast, src: str, mh: u64, out_sids: &mut Vector<
                 oh = mix_span_text(oh, src, a.at_const(ex.interface_type).span);
             }
             for j in 0..ex.items.len {
-                let mid = unsafe a.list(ex.items)[j as usize];
+                let mid = a.list(ex.items)[j as usize];
                 if mid as usize < nb {
                     owner_h.set(mid as usize, oh);
                 }
@@ -111,7 +111,7 @@ pub(package) fn build_sym_mod(a: &Ast, src: str, mh: u64, out_sids: &mut Vector<
                 oh = mix_span_text(oh, src, a.at_const(inm).as_data.name.text);
             }
             for j in 0..it.items.len {
-                let mid = unsafe a.list(it.items)[j as usize];
+                let mid = a.list(it.items)[j as usize];
                 if mid as usize < nb {
                     owner_h.set(mid as usize, oh);
                 }
@@ -167,7 +167,7 @@ pub(package) fn build_sym_table(p: &loader::Package, mh_id: &Vector<u64>, pre_n:
             out.mod_len.push(0);
             continue;
         }
-        let a = unsafe &*p.module_ast_const(m as ModuleId);
+        let a = p.module_ast_const(m as ModuleId);
         let src = p.modules.at(m).source.as_str();
         let mh = if m < mh_id.len() {
             mh_id[m]
@@ -186,7 +186,7 @@ pub(package) fn nonfn_mod_hash(p: &loader::Package, m: usize) u64 {
     if m >= p.modules.len() || !p.modules.at(m).has_ast {
         return 0;
     }
-    let a = unsafe &*p.module_ast_const(m as ModuleId);
+    let a = p.module_ast_const(m as ModuleId);
     if a.root == NODE_NONE || !a.valid(a.root) || a.at_const(a.root).kind != NodeKind::NODE_PROGRAM {
         return 0;
     }
@@ -194,7 +194,7 @@ pub(package) fn nonfn_mod_hash(p: &loader::Package, m: usize) u64 {
     let items = a.at_const(a.root).as_data.program.items;
     let mut h = BASIS ^ 0x4E4F4E464E5F3031u64;
     for j in 0..items.len {
-        let id = unsafe a.list(items)[j as usize];
+        let id = a.list(items)[j as usize];
         if !a.valid(id) {
             continue;
         }
@@ -210,7 +210,7 @@ pub(package) fn nonfn_mod_hash(p: &loader::Package, m: usize) u64 {
             continue;
         }
         if nd.kind == NodeKind::NODE_EXTEND {
-            let ex = unsafe a.ext(id).extend_def;
+            let ex = a.ext_extend(id);
             h = mix(h, 0x4558545F484452u64 | ex.is_unsafe as u64 << 56);
             if ex.target_type != NODE_NONE {
                 h = mix_span_text(h, src, a.at_const(ex.target_type).span);
@@ -219,7 +219,7 @@ pub(package) fn nonfn_mod_hash(p: &loader::Package, m: usize) u64 {
                 h = mix_span_text(h, src, a.at_const(ex.interface_type).span);
             }
             for k in 0..ex.items.len {
-                let mid = unsafe a.list(ex.items)[k as usize];
+                let mid = a.list(ex.items)[k as usize];
                 if !a.valid(mid) {
                     continue;
                 }
@@ -279,7 +279,7 @@ fn ty_hash_rec(
     if m as usize >= p.modules.len() || !p.modules.at(m as usize).has_ast {
         return mix(0x54595F4348415348u64, t) | 1;
     }
-    let a = unsafe &*p.module_ast_const(m);
+    let a = p.module_ast_const(m);
     let ty = *a.type_at(t);
     let k = ty.kind;
     let mut h = mix(mix(0x54595F4348415348u64, k as u64), ty.qualifier);
@@ -309,10 +309,10 @@ fn ty_hash_rec(
         h = mix(h, def_key(mh_id, sym_map, DefId { module: inst.module, node: inst.decl }));
         h = mix(h, inst.n);
         for i in 0..inst.n {
-            h = mix(h, ty_hash_rec(p, m, unsafe inst.args[i as usize], mh_id, sym_map, cache, depth + 1));
+            h = mix(h, ty_hash_rec(p, m, inst.args[i as usize], mh_id, sym_map, cache, depth + 1));
         }
     } else if k == TypeKind::TYPE_BUILTIN {
-        h = mix(h, (unsafe ty.as_data.builtin) as u64);
+        h = mix(h, ty.builtin() as u64);
     } else if k == TypeKind::TYPE_CONST {
         h = mix(h, ty.as_data.value as u64);
     } else if k == TypeKind::TYPE_FIELD_PROJECTION {
@@ -373,7 +373,7 @@ fn hash_const(
             b.module
         };
         if sm as usize < p.modules.len() && p.modules.at(sm as usize).has_ast {
-            let lits = &(unsafe &*p.module_ast_const(sm)).wide_lits;
+            let lits = &p.module_ast_const(sm).wide_lits;
             if c.val >= 0 && c.val as usize < lits.len() {
                 let wl = *lits.at(c.val as usize);
                 for j in 0..16 {
@@ -428,7 +428,7 @@ pub(package) fn body_hash(
     if (b.owner.node & NODE_BODY) == 0 && b.owner.module as usize < p.modules.len() && p.modules.at(
         b.owner.module as usize,
     ).has_ast {
-        let a = unsafe &*p.module_ast_const(b.owner.module);
+        let a = p.module_ast_const(b.owner.module);
         if a.valid(b.owner.node) && a.at_const(b.owner.node).kind == NodeKind::NODE_FUNCTION {
             let fn_flags = a.ext(b.owner.node).function.flags as u64;
             let mut abits: u64 = fn_flags;
@@ -847,7 +847,7 @@ pub(package) fn contract_hash_reuse(
     let om = b.owner.module as usize;
     let mut is_spec = false;
     if om < p.modules.len() && p.modules.at(om).has_ast && (b.owner.node & NODE_BODY) == 0 {
-        let a = unsafe &*p.module_ast_const(b.owner.module);
+        let a = p.module_ast_const(b.owner.module);
         if a.valid(b.owner.node) && a.at_const(b.owner.node).kind == NodeKind::NODE_FUNCTION {
             is_spec = a.ext(b.owner.node).function.is_spec();
         }

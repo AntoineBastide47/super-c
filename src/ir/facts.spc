@@ -52,7 +52,7 @@ const fn effect(kind: u8, a: u32) Effect {
 
 const fn push_root(e: &mut Effect, l: u32) {
     for i in 0..e.n {
-        if unsafe e.roots[i as usize] == l {
+        if e.roots[i as usize] == l {
             return;
         }
     }
@@ -60,7 +60,7 @@ const fn push_root(e: &mut Effect, l: u32) {
         e.over = true;
         return;
     }
-    unsafe e.roots[e.n as usize] = l;
+    e.roots[e.n as usize] = l;
     e.n += 1;
 }
 
@@ -106,15 +106,15 @@ const fn relaxed(b: &ir::CoreBody, opid: u32) bool {
 
 /// True when `t` calls the borrow-pure prelude length getter `fn len(&self)` on a place: its shared
 /// receiver cannot mutate the collection.
-pub(package) const fn is_prelude_len_call(pkg: *const loader::Package, b: &ir::CoreBody, t: &ir::Terminator) bool {
+pub(package) const fn is_prelude_len_call(pkg: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator) bool {
     if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE || t.args_len != 1 || t.dests_len != 1 {
         return false;
     }
-    let pk = unsafe &*pkg;
+    let pk = pkg;
     if !pk.modules.at(t.callee.module as usize).prelude {
         return false;
     }
-    let da = unsafe &*pk.module_ast_const(t.callee.module);
+    let da = pk.module_ast_const(t.callee.module);
     let nd = da.at_const(t.callee.node);
     if nd.kind != NodeKind::NODE_FUNCTION {
         return false;
@@ -143,7 +143,7 @@ pub(package) const fn is_prelude_view_call(pkg: *const loader::Package, b: &ir::
     if !md.prelude {
         return VIEW_NONE;
     }
-    let da = unsafe &*pk.module_ast_const(t.callee.module);
+    let da = pk.module_ast_const(t.callee.module);
     let nd = da.at_const(t.callee.node);
     if nd.kind != NodeKind::NODE_FUNCTION {
         return VIEW_NONE;
@@ -178,17 +178,17 @@ pub(package) const fn is_prelude_view_call(pkg: *const loader::Package, b: &ir::
 
 /// Whether argument `i` of call `t` is an elided automatic borrow that the callee changes: a place of
 /// the value's type (`v` of `v.pop()`) for a parameter the callee declares `&mut`.
-pub(package) const fn elided_mut(pkg: *const loader::Package, b: &ir::CoreBody, t: &ir::Terminator, i: u32) bool {
+pub(package) const fn elided_mut(pkg: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator, i: u32) bool {
     let op = b.operand(b.oper_arg((t.args_start + i) as usize));
     if op.kind == ir::OP_CONST || op.ty == TYPE_NONE || t.callee.node == NODE_NONE || Ast::in_body(t.callee.node) {
         return false;
     }
-    let pk = unsafe &*pkg;
-    let ok = (unsafe &*pk.module_ast_const(b.module)).type_at(op.ty).kind;
+    let pk = pkg;
+    let ok = pk.module_ast_const(b.module).type_at(op.ty).kind;
     if ok == TypeKind::TYPE_REFERENCE || ok == TypeKind::TYPE_POINTER {
         return false;
     }
-    let a = unsafe &*pk.module_ast_const(t.callee.module);
+    let a = pk.module_ast_const(t.callee.module);
     if a.at_const(t.callee.node).kind != NodeKind::NODE_FUNCTION {
         return false;
     }
@@ -196,7 +196,7 @@ pub(package) const fn elided_mut(pkg: *const loader::Package, b: &ir::CoreBody, 
     if i >= ps.len {
         return false;
     }
-    let pt = a.type_of(unsafe a.list(ps)[i as usize]);
+    let pt = a.type_of(a.list(ps)[i as usize]);
     if pt == TYPE_NONE {
         return false;
     }
@@ -205,9 +205,9 @@ pub(package) const fn elided_mut(pkg: *const loader::Package, b: &ir::CoreBody, 
 }
 
 /// The effect of terminator `t`. A call's destinations are written after its effect.
-pub(package) fn term_effect(pkg: *const loader::Package, b: &ir::CoreBody, t: &ir::Terminator) Effect {
+pub(package) fn term_effect(pkg: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator) Effect {
     if t.kind == ir::TM_DROP {
-        let k = (unsafe &*(&*pkg).module_ast_const(b.module)).type_at(b.place(t.a).ty).kind;
+        let k = pkg.module_ast_const(b.module).type_at(b.place(t.a).ty).kind;
         if k == TypeKind::TYPE_BUILTIN || k == TypeKind::TYPE_POINTER || k == TypeKind::TYPE_REFERENCE {
             return effect(EF_NONE, ir::IR_NONE); // no drop glue runs
         }
@@ -245,7 +245,7 @@ pub(package) fn term_effect(pkg: *const loader::Package, b: &ir::CoreBody, t: &i
         return effect(EF_PTR, ma.arg);
     }
     let mut e = effect(EF_CALL, ir::IR_NONE);
-    let da = unsafe &*(&*pkg).module_ast_const(b.module);
+    let da = pkg.module_ast_const(b.module);
     for i in 0..t.args_len {
         let op = b.operand(b.oper_arg((t.args_start + i) as usize));
         if op.kind == ir::OP_CONST {
@@ -283,12 +283,12 @@ pub(package) struct MemAccess {
 }
 
 /// The memory access call `t` states through its callee's annotation; MA_NONE without one.
-pub(package) fn call_access(pkg: *const loader::Package, b: &ir::CoreBody, t: &ir::Terminator) MemAccess {
+pub(package) fn call_access(pkg: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator) MemAccess {
     let mut ma = MemAccess { kind: MA_NONE, arg: ir::IR_NONE, bytes: 0, bytes_node: NODE_NONE, module: t.callee.module };
     if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE || Ast::in_body(t.callee.node) {
         return ma;
     }
-    let a = unsafe &*(&*pkg).module_ast_const(t.callee.module);
+    let a = pkg.module_ast_const(t.callee.module);
     if a.at_const(t.callee.node).kind != NodeKind::NODE_FUNCTION {
         return ma;
     }
@@ -312,7 +312,7 @@ pub(package) fn call_access(pkg: *const loader::Package, b: &ir::CoreBody, t: &i
         ma.bytes = v.w[0];
         if v.w[1] != 0 {
             let es = a.at_const(unsafe (*at).arg).as_data.array_literal.elements;
-            ma.bytes_node = unsafe a.list(es)[1];
+            ma.bytes_node = a.list(es)[1];
         }
         return ma;
     }
@@ -968,13 +968,17 @@ extend Facts {
     }
 
     /// Reset every per-body table for body `b`; capacity persists across bodies.
-    pub(package) fn begin(self: &mut Self, b: &ir::CoreBody, pkg: *const loader::Package) {
+    const fn p<'a>(self: &Self) &'a loader::Package {
+        return unsafe &*self.pkg;
+    }
+
+    pub(package) fn begin(self: &mut Self, b: &ir::CoreBody, pkg: &loader::Package) {
         self.reads.clear();
         self.rd_next = 0;
         self.casts.clear();
         self.cs_next = 0;
         self.pkg = pkg;
-        self.pw = lay::target_for(unsafe (&*pkg).arch).ptr as u32 * 8;
+        self.pw = lay::target_for(pkg.arch).ptr as u32 * 8;
         let nl = b.locals_len();
         let nb = b.blocks_len();
         self.build_cfg(b);
@@ -1272,7 +1276,7 @@ extend Facts {
         self.holds.resize_default(nl);
         self.bufexp.clear();
         self.bufexp.resize_default(nl);
-        let da = unsafe &*(&*self.pkg).module_ast_const(b.module);
+        let da = self.p().module_ast_const(b.module);
         self.explist.clear();
         self.expover = false;
         for i in 0..nl {
@@ -1561,17 +1565,17 @@ extend Facts {
 
     // Can item `d` change: anything but a constant or a non-extern immutable static?
     const fn item_mutable(self: &Self, d: DefId) bool {
-        let pk = unsafe &*self.pkg;
+        let pk = self.p();
         if d.node == NODE_NONE || Ast::in_body(d.node) || d.module as usize >= pk.modules.len() || !pk.modules.at(
             d.module as usize,
         ).has_ast {
             return true; // a body's syntax may be released by now
         }
-        let n = (unsafe &*pk.module_ast_const(d.module)).at_const(d.node);
+        let n = pk.module_ast_const(d.module).at_const(d.node);
         if n.kind == NodeKind::NODE_FUNCTION {
             return false;
         }
-        return n.kind != NodeKind::NODE_CONST || unsafe n.as_data.const_def.is_static_mut || unsafe n.as_data.const_def.is_extern;
+        return n.kind != NodeKind::NODE_CONST || n.as_const_def().is_static_mut || n.as_const_def().is_extern;
     }
 
     fn expose(self: &mut Self, da: &Ast, b: &ir::CoreBody, l: u32) {
@@ -1599,7 +1603,7 @@ extend Facts {
         if y.kind != TypeKind::TYPE_BUILTIN {
             return false;
         }
-        let bt = unsafe y.as_data.builtin;
+        let bt = y.builtin();
         *sg = bt == BuiltinType::BT_I8 || bt == BuiltinType::BT_I16 || bt == BuiltinType::BT_I32 || bt == BuiltinType::BT_I64 || bt == BuiltinType::BT_ISIZE;
         *w = (switch bt {
             BT_I8 | BT_U8 => 8,
@@ -1771,8 +1775,8 @@ extend Facts {
         if t == TYPE_NONE {
             return false;
         }
-        let y = *(unsafe &*(&*self.pkg).module_ast_const(b.module)).type_at(t);
-        return y.kind == TypeKind::TYPE_BUILTIN && bt_int_width(unsafe y.as_data.builtin, false) != 0;
+        let y = *self.p().module_ast_const(b.module).type_at(t);
+        return y.kind == TypeKind::TYPE_BUILTIN && bt_int_width(y.builtin(), false) != 0;
     }
 
     /// `dest = copy pl` (written through `dpl`) of an integer field: a copy of an earlier read of the
@@ -1924,7 +1928,7 @@ extend Facts {
 
     /// Is `sub` the field named `name` of the prelude view `view_ty` (a type of `b`'s module)?
     pub(package) const fn is_prelude_field(self: &Self, b: &ir::CoreBody, view_ty: TypeId, sub: NodeId, name: str) bool {
-        return cap::prelude_field(self.pkg, b, view_ty, sub, name);
+        return cap::prelude_field(self.p(), b, view_ty, sub, name);
     }
 
     /// Does place `pl` reach into a prelude view's element buffer (its `ptr` field, then an index or
@@ -2029,7 +2033,7 @@ extend Facts {
                 return ir::IR_NONE;
             }
         }
-        let da = unsafe &*(&*self.pkg).module_ast_const(b.module);
+        let da = self.p().module_ast_const(b.module);
         let bk = da.type_at(b.local(p.base).ty).kind;
         if bk != TypeKind::TYPE_REFERENCE && (!allow_ptr || bk != TypeKind::TYPE_POINTER) {
             return ir::IR_NONE;
@@ -2074,7 +2078,7 @@ extend Facts {
             }
         }
         let ld = b.local(root);
-        let da = unsafe &*(&*self.pkg).module_ast_const(b.module);
+        let da = self.p().module_ast_const(b.module);
         if ld.storage != ir::LS_ARG || da.type_at(ld.ty).kind != TypeKind::TYPE_REFERENCE || self.ndef[root as usize] != 0 {
             return false;
         }
@@ -2123,7 +2127,7 @@ extend Facts {
             return;
         }
         for i in 0..e.n {
-            self.kill_root(unsafe e.roots[i as usize]);
+            self.kill_root(e.roots[i as usize]);
         }
     }
 
@@ -2311,8 +2315,8 @@ extend Facts {
 
     fn lsum_one(self: &mut Self, b: &ir::CoreBody, blk: usize) {
         let bb = b.block(blk as u32);
-        let pkg = self.pkg;
-        let da = unsafe &*(&*pkg).module_ast_const(b.module);
+        let pkg = self.p();
+        let da = pkg.module_ast_const(b.module);
         for si in 0..bb.stmt_len {
             let s = b.stmt(bb.stmt_start + si);
             if s.kind == ir::ST_STORAGE_DEAD {
@@ -2327,7 +2331,7 @@ extend Facts {
                     return;
                 }
                 for k in 0..e.n {
-                    self.lop(1, unsafe e.roots[k as usize], 0);
+                    self.lop(1, e.roots[k as usize], 0);
                 }
                 self.lwrite(b, s.place);
             } else if e.kind == EF_PTR {
@@ -2408,7 +2412,7 @@ extend Facts {
                     return;
                 }
                 for k in 0..e.n {
-                    let l = unsafe e.roots[k as usize];
+                    let l = e.roots[k as usize];
                     self.lop(1, l, 0);
                     let rt = self.def_root(b, l);
                     if rt == ir::IR_NONE {
@@ -2679,7 +2683,7 @@ extend Facts {
 
     // Does call `t` return nothing a reference could hide in (no destination, or scalar ones)?
     const fn scalar_dests(self: &Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
-        let da = unsafe &*(&*self.pkg).module_ast_const(b.module);
+        let da = self.p().module_ast_const(b.module);
         for i in 0..t.dests_len {
             let ty = b.place(b.dest_arg((t.dests_start + i) as usize)).ty;
             if ty != TYPE_NONE && da.type_at(ty).kind != TypeKind::TYPE_BUILTIN {
@@ -2707,15 +2711,15 @@ extend Facts {
     // Does call `t` keep no pointer from its argument `i` past the call (`ir::capture`)? False when the
     // emission built no summary.
     const fn callee_keeps(self: &Self, t: &ir::Terminator, i: u32) bool {
-        let cs = unsafe (&*self.pkg).cap_store;
-        return cs != null && unsafe (*(cs as *const cap::CaptureStore)).keeps_none(self.pkg, t, i);
+        let cs = self.p().cap_store;
+        return cs != null && unsafe (*(cs as *const cap::CaptureStore)).keeps_none(self.p(), t, i);
     }
 
     // Does no result of call `t` point into what its argument `i` points into (`ir::capture`)? False
     // when the emission built no summary.
     const fn callee_returns_none(self: &Self, t: &ir::Terminator, i: u32) bool {
-        let cs = unsafe (&*self.pkg).cap_store;
-        return cs != null && unsafe (*(cs as *const cap::CaptureStore)).returns_none(self.pkg, t, i);
+        let cs = self.p().cap_store;
+        return cs != null && unsafe (*(cs as *const cap::CaptureStore)).returns_none(self.p(), t, i);
     }
 
     // Is operand `opid` a raw pointer local?
@@ -2727,7 +2731,7 @@ extend Facts {
         if op.kind == ir::OP_CONST || self.whole_local(b, op.data) == ir::IR_NONE {
             return false;
         }
-        let y = unsafe &*(&*self.pkg).module_ast_const(b.module);
+        let y = self.p().module_ast_const(b.module);
         return y.type_at(op.ty).kind == TypeKind::TYPE_POINTER;
     }
 
@@ -2748,18 +2752,18 @@ extend Facts {
         if op.kind == ir::OP_CONST {
             return false;
         }
-        let y = unsafe &*(&*self.pkg).module_ast_const(b.module);
+        let y = self.p().module_ast_const(b.module);
         let ty = y.type_at(op.ty);
         return ty.kind == TypeKind::TYPE_REFERENCE && ty.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8;
     }
 
     /// True when the callee is a local Super-C function body (not extern, not a fn value).
     pub(package) const fn callee_defined(self: &Self, d: DefId) bool {
-        let pk = unsafe &*self.pkg;
+        let pk = self.p();
         if d.node == NODE_NONE || d.module as usize >= pk.modules.len() || !pk.modules.at(d.module as usize).has_ast {
             return false;
         }
-        let a = unsafe &*pk.module_ast_const(d.module);
+        let a = pk.module_ast_const(d.module);
         let n = a.at_const(d.node);
         if n.kind != NodeKind::NODE_FUNCTION {
             return false;
@@ -2773,8 +2777,8 @@ extend Facts {
         if op.kind == ir::OP_CONST {
             return false;
         }
-        let pk = unsafe &*self.pkg;
-        let da = unsafe &*pk.module_ast_const(b.module);
+        let pk = self.p();
+        let da = pk.module_ast_const(b.module);
         if da.type_at(op.ty).kind != TypeKind::TYPE_REFERENCE {
             return false;
         }
@@ -2790,8 +2794,8 @@ extend Facts {
         if self.off_sig || self.escall || t.is_variadic || !self.callee_defined(t.callee) {
             return false;
         }
-        let pk = unsafe &*self.pkg;
-        let da = unsafe &*pk.module_ast_const(b.module);
+        let pk = self.p();
+        let da = pk.module_ast_const(b.module);
         let mut kills: [u32; 16] = [[0] = 0u32];
         let mut kpl: [u32; 16] = [[0] = ir::IR_NONE]; // the subtree a kill reaches, IR_NONE: the root
         let mut nk: usize = 0;
@@ -2808,7 +2812,7 @@ extend Facts {
             let mut victim = ir::IR_NONE;
             let mut victim2 = ir::IR_NONE;
             let mut vpl = ir::IR_NONE;
-            if elided_mut(self.pkg, b, t, i) {
+            if elided_mut(self.p(), b, t, i) {
                 // An elided `&mut` borrow: the callee changes the place's subtree (through a deref,
                 // anything).
                 if b.place_has_deref(op.data) {
@@ -2876,20 +2880,20 @@ extend Facts {
                 if nk >= 15 {
                     return false;
                 }
-                unsafe kills[nk] = victim;
-                unsafe kpl[nk] = vpl;
+                kills[nk] = victim;
+                kpl[nk] = vpl;
                 nk += 1;
                 if victim2 != ir::IR_NONE && victim2 != victim {
-                    unsafe kills[nk] = victim2;
+                    kills[nk] = victim2;
                     nk += 1;
                 }
             }
         }
         for i in 0..nk {
-            if unsafe kpl[i] == ir::IR_NONE {
-                self.kill_root(unsafe kills[i]);
+            if kpl[i] == ir::IR_NONE {
+                self.kill_root(kills[i]);
             } else {
-                self.kill_path(b, unsafe kills[i], unsafe kpl[i]);
+                self.kill_path(b, kills[i], kpl[i]);
             }
         }
         if bufk {
@@ -2936,7 +2940,7 @@ extend Facts {
         if !b.place_has_deref(pl) {
             return false;
         }
-        let da = unsafe &*(&*self.pkg).module_ast_const(b.module);
+        let da = self.p().module_ast_const(b.module);
         return da.type_at(b.local(r).ty).kind == TypeKind::TYPE_POINTER;
     }
 
@@ -2954,7 +2958,7 @@ extend Facts {
             self.bind_view_len(b, t, &vk);
             return !pure;
         }
-        let e = term_effect(self.pkg, b, t);
+        let e = term_effect(self.p(), b, t);
         if e.kind == EF_CALL {
             self.heap();
             self.kill_call_roots(b, &e);
@@ -2981,11 +2985,11 @@ extend Facts {
     // The value, read before the call, of the argument of call `t` whose callee returns a view of that
     // argument's length (`ir::capture` `returns_len`), else none.
     const fn call_view_len(self: &Self, b: &ir::CoreBody, t: &ir::Terminator) VKey {
-        let cs = unsafe (&*self.pkg).cap_store;
+        let cs = self.p().cap_store;
         if t.kind != ir::TM_CALL || t.dests_len != 1 || t.intr != ir::CI_NONE || cs == null {
             return vkey_none();
         }
-        let j = unsafe (*(cs as *const cap::CaptureStore)).returns_len(self.pkg, t);
+        let j = unsafe (*(cs as *const cap::CaptureStore)).returns_len(self.p(), t);
         if j >= t.args_len {
             return vkey_none();
         }
@@ -3012,7 +3016,7 @@ extend Facts {
     fn kill_call_roots(self: &mut Self, b: &ir::CoreBody, e: &Effect) {
         self.kill_roots(e);
         for i in 0..e.n {
-            let l = unsafe e.roots[i as usize];
+            let l = e.roots[i as usize];
             let r = self.copy_root(l);
             let rb = *self.refof.at(r as usize);
             let mut rt: u32 = 0;
@@ -3232,7 +3236,7 @@ extend Facts {
 
     // The value key of the `len` operand of a struct literal of a prelude view, else none.
     fn view_len_key(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue) VKey {
-        let opid = cap::view_len_operand(self.pkg, b, rv);
+        let opid = cap::view_len_operand(self.p(), b, rv);
         return if opid == ir::IR_NONE {
             vkey_none()
         } else {
@@ -3249,16 +3253,16 @@ extend Facts {
         if op.kind == ir::OP_CONST || self.whole_local(b, op.data) == ir::IR_NONE || op.ty == TYPE_NONE || rv.target == TYPE_NONE {
             return false;
         }
-        let da = unsafe &*(&*self.pkg).module_ast_const(b.module);
+        let da = self.p().module_ast_const(b.module);
         let y1 = *da.type_at(op.ty);
         let y2 = *da.type_at(rv.target);
-        if y1.kind != TypeKind::TYPE_BUILTIN || y2.kind != TypeKind::TYPE_BUILTIN || !bt_is_unsigned(
-            unsafe y1.as_data.builtin,
-        ) || !bt_is_unsigned(unsafe y2.as_data.builtin) {
+        if y1.kind != TypeKind::TYPE_BUILTIN || y2.kind != TypeKind::TYPE_BUILTIN || !bt_is_unsigned(y1.builtin()) || !bt_is_unsigned(
+            y2.builtin(),
+        ) {
             return false;
         }
-        let w1 = bt_int_width(unsafe y1.as_data.builtin, self.pw == 32);
-        return w1 != 0 && w1 <= bt_int_width(unsafe y2.as_data.builtin, self.pw == 32);
+        let w1 = bt_int_width(y1.builtin(), self.pw == 32);
+        return w1 != 0 && w1 <= bt_int_width(y2.builtin(), self.pw == 32);
     }
 
     // A numeric cast of a whole-local reference or pointer to a reference or pointer type.
@@ -3270,7 +3274,7 @@ extend Facts {
         if op.kind == ir::OP_CONST || self.whole_local(b, op.data) == ir::IR_NONE {
             return false;
         }
-        let da = unsafe &*(&*self.pkg).module_ast_const(b.module);
+        let da = self.p().module_ast_const(b.module);
         let k1 = da.type_at(op.ty).kind;
         let k2 = da.type_at(rv.target).kind;
         return (k1 == TypeKind::TYPE_POINTER || k1 == TypeKind::TYPE_REFERENCE) && (k2 == TypeKind::TYPE_POINTER || k2 == TypeKind::TYPE_REFERENCE);
@@ -3286,7 +3290,7 @@ extend Facts {
     /// zero-width unknown for a non-integer operand). `w`/`sg` receive the operand's kind.
     pub(package) fn ival(self: &Self, b: &ir::CoreBody, opid: u32, w: &mut u32, sg: &mut bool) IFact {
         let op = b.operand(opid);
-        let da = unsafe &*(&*self.pkg).module_ast_const(b.module);
+        let da = self.p().module_ast_const(b.module);
         if !self.int_kind(da, op.ty, w, sg) {
             *w = 0;
             return itop(64, false);
@@ -3301,7 +3305,7 @@ extend Facts {
             }
             let m = pick(c.item.node != NODE_NONE, c.item.module, b.module);
             let mut v: i64 = 0;
-            if !c.int_value(unsafe (&*self.pkg).modules.at(m as usize).source.as_str(), &mut v) {
+            if !c.int_value(&self.p().modules.at(m as usize).source, &mut v) {
                 return itop(*w, *sg);
             }
             let z = if *sg && v < 0 {
@@ -3390,7 +3394,7 @@ extend Facts {
             return;
         }
         for i in 0..e.n {
-            let l = unsafe e.roots[i as usize];
+            let l = e.roots[i as usize];
             self.itop_local(l);
             self.iwrote(l);
         }
@@ -3528,7 +3532,7 @@ extend Facts {
     // nothing is tracked.
     fn islice(self: &mut Self, b: &ir::CoreBody) bool {
         let nl = b.locals_len();
-        let da = unsafe &*(&*self.pkg).module_ast_const(b.module);
+        let da = self.p().module_ast_const(b.module);
         self.cmpt.clear();
         self.cmpt.resize_default(nl);
         self.irel.clear();
@@ -3681,7 +3685,7 @@ extend Facts {
             if t.kind != ir::TM_CALL && t.kind != ir::TM_DROP {
                 continue;
             }
-            if exp && term_effect(self.pkg, b, &t).kind != EF_NONE {
+            if exp && term_effect(self.p(), b, &t).kind != EF_NONE {
                 for k in 0..self.explist.len() {
                     if self.iw[self.explist[k] as usize] != 0 {
                         self.tkill.push(self.explist[k]);
@@ -3726,7 +3730,7 @@ extend Facts {
         }
         let m = pick(c.item.node != NODE_NONE, c.item.module, b.module);
         let mut v: i64 = 0;
-        return c.int_value(unsafe (&*self.pkg).modules.at(m as usize).source.as_str(), &mut v) && v >= 2;
+        return c.int_value(&self.p().modules.at(m as usize).source, &mut v) && v >= 2;
     }
 
     // Is operand `opid` a whole local whose single definition is the length of a fixed array?
@@ -3740,7 +3744,7 @@ extend Facts {
         if ty == TYPE_NONE {
             return false;
         }
-        let y = (unsafe &*(&*self.pkg).module_ast_const(b.module)).type_at(ty);
+        let y = self.p().module_ast_const(b.module).type_at(ty);
         return y.kind == TypeKind::TYPE_ARRAY && !y.arr_sym();
     }
 
@@ -3798,7 +3802,7 @@ extend Facts {
         }
         if rv.kind == ir::RV_LEN {
             // a raw array's fixed extent
-            let da = unsafe &*(&*self.pkg).module_ast_const(b.module);
+            let da = self.p().module_ast_const(b.module);
             let ty = b.place(rv.a).ty;
             if ty != TYPE_NONE {
                 let y = *da.type_at(ty);

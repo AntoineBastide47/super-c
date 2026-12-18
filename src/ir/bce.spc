@@ -496,7 +496,7 @@ extend Bce {
         if self.rep_fn.len() == 0 {
             let om = b.owner.module as usize;
             if b.owner.node != NODE_NONE && om < pk.modules.len() && pk.modules[om].has_ast {
-                let oa = unsafe &*pk.module_ast_const(b.owner.module);
+                let oa = pk.module_ast_const(b.owner.module);
                 let mp = pk.modules[om].path.as_str();
                 if mp.len() != 0 {
                     self.rep_fn.push_str(mp);
@@ -580,7 +580,7 @@ extend Bce {
             return 0 - 1;
         }
         let pk = unsafe &*self.fx.pkg;
-        let y = *(unsafe &*pk.module_ast_const(b.module)).type_at(ty);
+        let y = *pk.module_ast_const(b.module).type_at(ty);
         if y.kind == TypeKind::TYPE_ARRAY && !y.arr_sym() && y.as_data.arr.len != 0 {
             return y.as_data.arr.len;
         }
@@ -712,8 +712,8 @@ extend Bce {
         if need_le && ik.is_const && ik.c == 0 && lk.is_local && lk.off == 0 {
             let t = b.local(lk.l).ty;
             if t != TYPE_NONE {
-                let y = *(unsafe &*(&*self.fx.pkg).module_ast_const(b.module)).type_at(t);
-                if y.kind == TypeKind::TYPE_BUILTIN && bt_is_unsigned(unsafe y.as_data.builtin) {
+                let y = *(unsafe (*self.fx.pkg).module_ast_const(b.module)).type_at(t);
+                if y.kind == TypeKind::TYPE_BUILTIN && bt_is_unsigned(y.builtin()) {
                     return true;
                 }
             }
@@ -972,7 +972,7 @@ extend Bce {
             return false;
         }
         let pk = unsafe &*self.fx.pkg;
-        let da = unsafe &*pk.module_ast_const(b.module);
+        let da = pk.module_ast_const(b.module);
         let mut y = *da.type_at(t);
         if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER {
             t = y.as_data.elem;
@@ -998,7 +998,7 @@ extend Bce {
             if dn == NODE_NONE || m9 as usize >= pk.modules.len() || !pk.modules.at(m9 as usize).prelude {
                 return false;
             }
-            let fa = unsafe &*pk.module_ast_const(m9);
+            let fa = pk.module_ast_const(m9);
             let sp = fa.at_const(fa.ext_name(dn)).as_data.name.text;
             let nm = pk.modules.at(m9 as usize).source.as_str().slice(sp.start as usize, sp.end as usize);
             if et == TYPE_NONE {
@@ -1012,7 +1012,7 @@ extend Bce {
             return false;
         }
         let ey = *da.type_at(et);
-        return ey.kind == TypeKind::TYPE_BUILTIN && unsafe ey.as_data.builtin != BuiltinType::BT_VOID && unsafe ey.as_data.builtin != BuiltinType::BT_VALIST || ey.kind == TypeKind::TYPE_POINTER || ey.kind == TypeKind::TYPE_REFERENCE;
+        return ey.kind == TypeKind::TYPE_BUILTIN && ey.builtin() != BuiltinType::BT_VOID && ey.builtin() != BuiltinType::BT_VALIST || ey.kind == TypeKind::TYPE_POINTER || ey.kind == TypeKind::TYPE_REFERENCE;
     }
 
     /// The least value `(l, v)` holds here: 0 for an unsigned type, raised by the facts `c <= x`,
@@ -1058,7 +1058,7 @@ extend Bce {
         if d.node == NODE_NONE || d.module as usize >= pk.modules.len() || !pk.modules.at(d.module as usize).has_ast {
             return false;
         }
-        return unsafe (*pk.module_ast_const(d.module)).attr_of(d.node, AttrKind::ATTR_NORETURN) != null;
+        return pk.module_ast_const(d.module).attr_of(d.node, AttrKind::ATTR_NORETURN) != null;
     }
 
     /// The panic-guard shape: from `blk0`, through at most four effect-free goto hops, every path
@@ -1382,18 +1382,16 @@ extend Bce {
         if t == TYPE_NONE {
             return false;
         }
-        let y = *(unsafe &*(&*self.fx.pkg).module_ast_const(b.module)).type_at(t);
-        return y.kind == TypeKind::TYPE_BUILTIN && bt_int_width(unsafe y.as_data.builtin, false) != 0 && bt_is_unsigned(
-            unsafe y.as_data.builtin,
-        );
+        let y = *(unsafe (*self.fx.pkg).module_ast_const(b.module)).type_at(t);
+        return y.kind == TypeKind::TYPE_BUILTIN && bt_int_width(y.builtin(), false) != 0 && bt_is_unsigned(y.builtin());
     }
 
     const fn int_ty(self: &Self, b: &ir::CoreBody, t: TypeId) bool {
         if t == TYPE_NONE {
             return false;
         }
-        let y = *(unsafe &*(&*self.fx.pkg).module_ast_const(b.module)).type_at(t);
-        return y.kind == TypeKind::TYPE_BUILTIN && bt_int_width(unsafe y.as_data.builtin, false) != 0;
+        let y = *(unsafe (*self.fx.pkg).module_ast_const(b.module)).type_at(t);
+        return y.kind == TypeKind::TYPE_BUILTIN && bt_int_width(y.builtin(), false) != 0;
     }
 
     /// Prove `index < length` for one IN_BOUNDS site. Returns true when removable; fills the
@@ -1519,9 +1517,9 @@ extend Bce {
         // the key's own narrower unsigned type (a widening cast keys as its source)
         let t0 = b.local(ik.l).ty;
         if t0 != TYPE_NONE {
-            let y0 = *(unsafe &*(&*self.fx.pkg).module_ast_const(b.module)).type_at(t0);
-            if y0.kind == TypeKind::TYPE_BUILTIN && bt_is_unsigned(unsafe y0.as_data.builtin) {
-                let w0 = bt_int_width(unsafe y0.as_data.builtin, false);
+            let y0 = *(unsafe (*self.fx.pkg).module_ast_const(b.module)).type_at(t0);
+            if y0.kind == TypeKind::TYPE_BUILTIN && bt_is_unsigned(y0.builtin()) {
+                let w0 = bt_int_width(y0.builtin(), false);
                 if w0 != 0 && w0 < 40 && 1i64 << w0 as i64 <= len {
                     return true;
                 }
@@ -1538,11 +1536,11 @@ extend Bce {
         if o.ty == TYPE_NONE {
             return false;
         }
-        let y = *(unsafe &*(&*self.fx.pkg).module_ast_const(b.module)).type_at(o.ty);
+        let y = *(unsafe (*self.fx.pkg).module_ast_const(b.module)).type_at(o.ty);
         if y.kind != TypeKind::TYPE_BUILTIN {
             return false;
         }
-        let bt = unsafe y.as_data.builtin;
+        let bt = y.builtin();
         let w = bt_int_width(bt, false);
         return (bt == BuiltinType::BT_U8 || bt == BuiltinType::BT_U16 || bt == BuiltinType::BT_U32) && w < 63 && 1i64 << w as i64 <= len;
     }
@@ -1809,22 +1807,22 @@ extend Bce {
     }
 
     /// Populate the per-package stdlib bounds module table once per worker.
-    fn init_sbk(self: &mut Self, pkg: *const loader::Package) {
-        if self.sbk_pkg == pkg {
+    fn init_sbk(self: &mut Self, pkg: &loader::Package) {
+        if self.sbk_pkg == pkg as *const loader::Package {
             return;
         }
         self.sbk_pkg = pkg;
         self.sbk_mod_off.clear();
         self.sbk_mod_len.clear();
         self.sbk_flat.clear();
-        let pk = unsafe &*pkg;
+        let pk = pkg;
         for m in 0..pk.modules.len() {
             let mut off = u32::MAX;
             let mut n: u32 = 0;
             if pk.modules.at(m).has_ast {
                 let mp = pk.modules.at(m).path.as_str();
                 if mp == "__std::vector" || mp == "std::vector" || mp == "__std::slice" || mp == "std::slice" || mp == "__std::str" || mp == "std::str" || mp == "__std::array" || mp == "std::array" {
-                    let a = unsafe &*pk.module_ast_const(m as ModuleId);
+                    let a = pk.module_ast_const(m as ModuleId);
                     off = self.sbk_flat.len() as u32;
                     n = a.nodes.len() as u32;
                     for _ in 0..n {
@@ -1855,7 +1853,7 @@ extend Bce {
         let mut k = inl::std_bounds_kind(pk, d, args_len);
         if k == ir::SBK_NONE && args_len == 1 {
             let md = pk.modules.at(d.module as usize);
-            let a = unsafe &*pk.module_ast_const(d.module);
+            let a = pk.module_ast_const(d.module);
             if a.at_const(d.node).kind == NodeKind::NODE_FUNCTION {
                 let sp = a.at_const(a.ext_name(d.node)).span;
                 let nm = md.source.as_str().slice(sp.start as usize, sp.end as usize);
@@ -1884,8 +1882,8 @@ extend Bce {
         if ty == TYPE_NONE {
             return false;
         }
-        let y = *(unsafe &*(&*self.fx.pkg).module_ast_const(b.module)).type_at(ty);
-        return y.kind == TypeKind::TYPE_BUILTIN && bt_is_unsigned(unsafe y.as_data.builtin);
+        let y = *(unsafe (*self.fx.pkg).module_ast_const(b.module)).type_at(ty);
+        return y.kind == TypeKind::TYPE_BUILTIN && bt_is_unsigned(y.builtin());
     }
 
     /// Compile-time length `N` of an `Array<T, N>` receiver operand (`SBK_ARR_*`), or -1 when unknown.
@@ -1895,7 +1893,7 @@ extend Bce {
             return 0 - 1;
         }
         let pk = unsafe &*self.fx.pkg;
-        let a = unsafe &*pk.module_ast_const(b.module);
+        let a = pk.module_ast_const(b.module);
         let mut y = *a.type_at(ty);
         if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER {
             ty = y.as_data.elem;
@@ -2756,7 +2754,7 @@ extend Bce {
                 if pt.kind != ir::TM_GOTO || pt.t0 != cur {
                     return ir::IR_NONE;
                 }
-                unsafe chain[nc] = cur;
+                chain[nc] = cur;
                 nc += 1;
                 cur = pb;
                 continue;
@@ -2784,7 +2782,7 @@ extend Bce {
                 return ir::IR_NONE;
             }
             for c in 0..nc {
-                let cb = b.block(unsafe chain[c]);
+                let cb = b.block(chain[c]);
                 if !self.no_write_since(b, cb.stmt_start, cb.stmt_start + cb.stmt_len, &pr) {
                     return ir::IR_NONE;
                 }
@@ -3811,7 +3809,7 @@ extend Bce {
         let mut cur = j;
         let mut found = false;
         for _h in 0..4 {
-            unsafe chain[nc] = cur;
+            chain[nc] = cur;
             nc += 1;
             let ct = b.block(cur).term;
             if ct.kind != ir::TM_GOTO {
@@ -3843,7 +3841,7 @@ extend Bce {
         let mut ci = nc;
         while ci > 0 {
             ci -= 1;
-            let jb = b.block(unsafe chain[ci]);
+            let jb = b.block(chain[ci]);
             let mut si = jb.stmt_len;
             while si > 0 {
                 si -= 1;
@@ -3870,7 +3868,7 @@ extend Bce {
         }
         // the chain must not write the branched-on local `u` itself
         for c2 in 0..nc {
-            let jb = b.block(unsafe chain[c2]);
+            let jb = b.block(chain[c2]);
             for k in 0..jb.stmt_len {
                 let st = b.stmt(jb.stmt_start + k);
                 if st.kind == ir::ST_ASSIGN && b.place(st.place).base == u {
@@ -3910,7 +3908,7 @@ extend Bce {
 
     /// Reset every per-body table for a fresh body; capacity persists across the bodies one
     /// DropCtx emits.
-    fn begin_body(self: &mut Self, b: &ir::CoreBody, pkg: *const loader::Package, scan_doom: bool) {
+    fn begin_body(self: &mut Self, b: &ir::CoreBody, pkg: &loader::Package, scan_doom: bool) {
         let nl = b.locals_len();
         let nb = b.blocks_len();
         self.fx.begin(b, pkg);
@@ -4159,9 +4157,7 @@ extend Bce {
                             self.report_check(b, stm.span, optr::ST_ELIMINATED, "group", "");
                         }
                     } else {
-                        unsafe {
-                            st.reasons[reason as usize] = st.reasons[reason as usize] + 1;
-                        }
+                        st.reasons[reason as usize] = st.reasons[reason as usize] + 1;
                         if self.rep != null {
                             self.report_check(b, stm.span, optr::ST_KEPT, "group", optr::bce_reason(reason));
                         }
@@ -4215,9 +4211,7 @@ extend Bce {
                             self.report_check(b, stm.span, optr::ST_COALESCED, "element", "");
                         }
                     } else {
-                        unsafe {
-                            st.reasons[reason as usize] = st.reasons[reason as usize] + 1;
-                        }
+                        st.reasons[reason as usize] = st.reasons[reason as usize] + 1;
                         if self.rep != null {
                             self.report_check(b, stm.span, optr::ST_KEPT, "element", optr::bce_reason(reason));
                         }
@@ -4246,9 +4240,7 @@ extend Bce {
                         self.report_check(b, stm.span, optr::ST_ELIMINATED, "range", "");
                     }
                 } else {
-                    unsafe {
-                        st.reasons[reason as usize] = st.reasons[reason as usize] + 1;
-                    }
+                    st.reasons[reason as usize] = st.reasons[reason as usize] + 1;
                     if self.rep != null {
                         self.report_check(b, stm.span, optr::ST_KEPT, "range", optr::bce_reason(reason));
                     }
@@ -4406,7 +4398,7 @@ extend Bce {
             } else if rv.kind == ir::RV_AGGREGATE && rv.c == ir::AGG_STRUCT {
                 // An inlined prelude view getter (`as_slice`/`as_mut_slice`/`as_str`) lowers to a
                 // struct literal whose `.len` field reads the receiver's length.
-                let lop = cap::view_len_operand(self.fx.pkg, b, &rv);
+                let lop = cap::view_len_operand(unsafe &*self.fx.pkg, b, &rv);
                 if lop != ir::IR_NONE {
                     vlp = self.oper_len_lp(b, lop);
                 }
@@ -4575,7 +4567,7 @@ pub(package) fn stats_line(st: &BceStats, out: &mut String) {
     out.push_str(" reasons");
     for i in 0..BR_COUNT {
         out.push_str(" ");
-        out.push_u64(unsafe st.reasons[i]);
+        out.push_u64(st.reasons[i]);
     }
 }
 
@@ -4583,7 +4575,7 @@ pub(package) fn stats_line(st: &BceStats, out: &mut String) {
 /// `z` is the emission-lifetime state pooled in the caller's DropCtx; every per-body table is
 /// reset here. `check_only` re-proves instead: a PROVEN operation this pass cannot re-prove is
 /// a compiler error (the SC_CORE_IR development verification), returned as a non-empty reason.
-pub(package) fn run(b: &mut ir::CoreBody, pkg: *const loader::Package, z: &mut Bce, st: &mut BceStats, check_only: bool) str<
+pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st: &mut BceStats, check_only: bool) str<
     'static
 > {
     if z.off {
@@ -4597,7 +4589,7 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: *const loader::Package, z: &mut B
     z.lay.pkg = pkg;
     z.lay_used = false;
     z.init_sbk(pkg);
-    z.traps = unsafe (&*pkg).bc_value(BC_OVERFLOW_CHECKS) != 0;
+    z.traps = pkg.bc_value(BC_OVERFLOW_CHECKS) != 0;
     // most bodies carry no provable checks at all: skip every allocation for them
     let mut checks = false;
     let mut has_len = b.entry_ranges.len() != 0 || b.entry_rels.len() != 0;
