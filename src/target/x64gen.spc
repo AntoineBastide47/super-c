@@ -2287,11 +2287,14 @@ extend Gen {
                 iclob |= self.intrin_clob(t, self.cr.intrinsic(t.a));
             }
         }
-        // An xmm home: Microsoft x64's caller-saved xmm0..xmm3 (`vscr`, call-free regions) and callee-saved
-        // xmm6..xmm15 (`vfix`); System V's caller-saved ones, xmm4..xmm7 too in a body where no call that
-        // returns writes the vector homes (`quiet`). None that an intrinsic writes.
-        self.vscr = if self.win {
+        // An xmm home: Microsoft x64's callee-saved xmm6..xmm15 (`vfix`), plus caller-saved xmm0..xmm3 in a
+        // body that calls nothing that returns (`bare`, since a call's result arrives in xmm0 where
+        // `restore_scratch` skips reloading); System V's caller-saved ones, xmm4..xmm7 too in a body where no
+        // call that returns writes the vector homes (`quiet`). None that an intrinsic writes.
+        self.vscr = if self.win && bare {
             VSCR_WIN_BARE
+        } else if self.win {
+            0
         } else if quiet {
             VSCR_SYSV_BARE
         } else {
@@ -2300,7 +2303,13 @@ extend Gen {
         self.vec_homes();
         self.upper_marks(n);
         self.cr.want.truncate(0);
-        let vw = lv::WANT_V | ast::pick(self.win, lv::WANT_SCRATCH | lv::WANT_CALLEE, lv::WANT_SCRATCH);
+        let vw = lv::WANT_V | if !self.win {
+            lv::WANT_SCRATCH
+        } else if bare {
+            lv::WANT_SCRATCH | lv::WANT_CALLEE
+        } else {
+            lv::WANT_CALLEE
+        };
         for x in 0..n {
             let t = self.cr.xty(x as u32);
             let d = self.cr.lv.def_blk[x];
@@ -2360,7 +2369,7 @@ extend Gen {
         self.needs();
         let mut nd: u32 = NEED_MIN;
         let mut vd: u32 = 3;
-        let vtotal = (self.valloc | self.vfix).count_ones() as u32;
+        let vtotal = self.valloc.count_ones() as u32;
         self.cr.lv.vjcap.truncate(0);
         for p in 0..self.cr.lv.order.len() {
             let bk = b.blocks[self.cr.lv.order[p] as usize];
@@ -2505,8 +2514,8 @@ extend Gen {
                 xj: most,
                 vc: vc,
                 vs: vs,
-                // The upper registers hold only homes: the cap leaves `vd` of the others for operands.
-                vj: (vc + vs).min((self.valloc | self.vfix).count_ones() as u32 - vd) + vu,
+                // The upper registers hold only homes: the cap leaves `vd` of `valloc` for operands.
+                vj: (vc + vs).min(vtotal - vd.min(vtotal)) + vu,
                 vu: vu,
             },
             sets,
@@ -2946,11 +2955,7 @@ extend Gen {
     // Whether call `t` (preserve-most or IPRA) clobbers no scratch home register (or Windows ymm home).
     fn preserves_homes(self: &mut Self, t: Inst) bool {
         let clob = self.call_clob(t);
-        let homes = ast::pick(
-            self.win,
-            XSCR_WIN | VSCR_WIN_BARE | ast::pick(self.ymm, VSAVE_WIN, 0u64),
-            XSCR_SYSV | VSCR_SYSV,
-        );
+        let homes = ast::pick(self.win, XSCR_WIN | ast::pick(self.ymm, VSAVE_WIN, 0u64), XSCR_SYSV | VSCR_SYSV);
         return clob != ~0u64 && (clob & homes) == 0;
     }
 

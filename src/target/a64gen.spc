@@ -10747,7 +10747,10 @@ extend Gen {
             let at = r.at as usize;
             if at < n && r.kind == a::R_BRANCH26 {
                 let nm = self.cr.obj().name_of(r.sym);
-                if nm.starts_with("__sc_tk.") {
+                if nm == place::TK_PRE_GP_SYM || nm == place::TK_BOTH_GP_SYM {
+                    self.mir_buf.call_rd[at] = 0x60000000u64;
+                    self.mir_buf.call_clob[at] = 0x30000u64 | 0xFFFFFFFFu64 << 32;
+                } else if nm.starts_with("__sc_tk.") {
                     self.mir_buf.call_rd[at] = 0x60000000u64;
                     self.mir_buf.call_clob[at] = 0x30000u64;
                 } else if nm.starts_with("__sc_pk.") {
@@ -14437,7 +14440,7 @@ extend Gen {
                 },
             );
         } else if self.elf && leaf {
-            leaf_rules(o, k2, size, xs, vs, pl, local);
+            leaf_rules(o, k2, size, xs, vs, pl, local + pm_bytes);
         } else if self.elf {
             frame_rules(o, k2, size, xs, vs);
         } else {
@@ -14571,7 +14574,8 @@ fn tick_thunk(o: &mut ob::Obj, elf: bool, cold: str, nm: str, callees: []str, gp
     let k = o.sym(nm);
     let both = callees.len() > 1;
     let save_bytes: u32 = ast::pick(gp_only, 128u32, 640u32);
-    let room = save_bytes + ast::pick(both, 16u32, 0u32);
+    let room = save_bytes + ast::pick(both || elf, 16u32, 0u32);
+    let r0_off = save_bytes + ast::pick(elf, 8u32, 0u32);
     let mut ws = Vector::<u32>::new();
     let mut rl = Vector::<CRel>::new();
     ws.push(a::ldstp(a::M_X, false, 3, a::FP, a::LR, a::SP, -16));
@@ -14579,6 +14583,9 @@ fn tick_thunk(o: &mut ob::Obj, elf: bool, cold: str, nm: str, callees: []str, gp
     ws.push(a::sub_imm(true, a::SP, a::SP, room));
     for q in 0..8u32 {
         ws.push(a::ldstp(a::M_X, false, 2, 2 * q, 2 * q + 1, a::SP, 16 * q as i32));
+    }
+    if elf {
+        ws.push(a::ldst_uimm(a::M_X, false, 18, a::SP, save_bytes));
     }
     if !gp_only {
         for q in 0..16u32 {
@@ -14589,17 +14596,20 @@ fn tick_thunk(o: &mut ob::Obj, elf: bool, cold: str, nm: str, callees: []str, gp
         rl.push(CRel { at: ws.len() as u32, kind: a::R_BRANCH26, sym: o.sym(callees[c]), addend: 0 });
         ws.push(a::bl(0));
         if both && c == 0 {
-            ws.push(a::ldst_uimm(a::M_W, false, 0, a::SP, save_bytes));
+            ws.push(a::ldst_uimm(a::M_W, false, 0, a::SP, r0_off));
         }
     }
     ws.push(a::mov_reg(false, a::IP0, 0));
     if both {
-        ws.push(a::ldst_uimm(a::M_W, true, a::IP1, a::SP, save_bytes));
+        ws.push(a::ldst_uimm(a::M_W, true, a::IP1, a::SP, r0_off));
     }
     if !gp_only {
         for q in 0..16u32 {
             ws.push(a::ldstp(a::M_VQ, true, 2, 2 * q, 2 * q + 1, a::SP, 128 + 32 * q as i32));
         }
+    }
+    if elf {
+        ws.push(a::ldst_uimm(a::M_X, true, 18, a::SP, save_bytes));
     }
     for q in 0..8u32 {
         ws.push(a::ldstp(a::M_X, true, 2, 2 * q, 2 * q + 1, a::SP, 16 * q as i32));

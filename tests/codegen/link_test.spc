@@ -1285,3 +1285,44 @@ fn wasm_peephole_folds_constants_and_prunes_dead_locals() {
     let want: [u8; 11] = [1, 1, tw::I32, tw::I32_CONST, 42, tw::LOCAL_TEE, 1, tw::LOCAL_GET, 0, tw::I32_GE_S, tw::END];
     assert_eq(body.as_slice(), want[0..11]);
 }
+
+@test
+fn elf_splits_text_hot_and_unlikely_per_function() {
+    let mut o = ob::Obj::new();
+    let s_hot = o.named(".text.hot", true);
+    let s_cold = o.named(".text.unlikely", true);
+    let ha = o.sym("hot_a");
+    let hb = o.sym("hot_b");
+    let ca = o.sym("cold_a");
+    let cb = o.sym("cold_b");
+    o.define(ha, s_hot, 2, 4, ob::SF_GLOBAL | ob::SF_FUNC);
+    o.put(s_hot, [0xC0u8, 0x03, 0x5F, 0xD6]);
+    o.define(hb, s_hot, 2, 4, ob::SF_GLOBAL | ob::SF_FUNC);
+    o.put(s_hot, [0xC0u8, 0x03, 0x5F, 0xD6]);
+    o.define(ca, s_cold, 2, 4, ob::SF_GLOBAL | ob::SF_FUNC);
+    o.put(s_cold, [0xC0u8, 0x03, 0x5F, 0xD6]);
+    o.define(cb, s_cold, 2, 4, ob::SF_GLOBAL | ob::SF_FUNC);
+    o.put(s_cold, [0xC0u8, 0x03, 0x5F, 0xD6]);
+    let mut elf = Vector::<u8>::new();
+    telf::write(&o, true, ob::SPLIT_FUNCS, &mut elf);
+    let bs = elf.as_slice();
+    for want in [".text.hot.hot_a", ".text.hot.hot_b", ".text.unlikely.cold_a", ".text.unlikely.cold_b"] {
+        let mut found = false;
+        if bs.len() >= want.len() {
+            for i in 0..bs.len() - want.len() + 1 {
+                let mut eq = true;
+                for j in 0..want.len() {
+                    if bs[i + j] != want.byte_at(j) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if eq {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        assert(found, want);
+    }
+}

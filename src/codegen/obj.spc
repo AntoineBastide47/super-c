@@ -422,11 +422,16 @@ pub(package) struct Part {
 
 extend Part as Copy {}
 
-// Whether section `k` splits at its symbols under `split` (`SPLIT_*`): the code with the functions, the
-// variables' kinds with the data; not the merged strings nor a named section.
-const fn splits(k: u8, split: u8) bool {
+// Whether section `k` splits at its symbols under `split` (`SPLIT_*`): the code with the functions
+// (including compiler-generated ELF `.text.hot` and `.text.unlikely` sections), the variables' kinds with
+// the data; not the merged strings nor a user named section.
+const fn splits(o: &Obj, k: u8, split: u8) bool {
     if k == S_TEXT {
         return (split & SPLIT_FUNCS) != 0;
+    }
+    if k >= S_COUNT && o.secs[k as usize].code {
+        let nm = o.secs[k as usize].name.as_str();
+        return (split & SPLIT_FUNCS) != 0 && (nm == ".text.hot" || nm == ".text.unlikely");
     }
     return (split & SPLIT_DATA) != 0 && k != S_CSTR && k < S_COUNT;
 }
@@ -447,7 +452,7 @@ pub(package) fn parts_of(o: &Obj, split: u8, parts: &mut Vector<Part>, first: &m
         // A code section's parts start at their symbols' lead bytes and take their symbols' alignments.
         let code = k == S_TEXT as usize || o.secs[k].code;
         let mut has_alt = false;
-        if splits(k as u8, split) {
+        if splits(o, k as u8, split) {
             for y in 0..o.syms.len() {
                 let sy = o.syms[y];
                 if sy.sec as usize == k && sy.off < size {
@@ -503,7 +508,7 @@ pub(package) fn parts_of(o: &Obj, split: u8, parts: &mut Vector<Part>, first: &m
         }
         // Drop inter-function alignment padding appended for the next function so identical functions
         // keep equal section sizes regardless of what follows them.
-        if code && !has_alt && splits(k as u8, split) {
+        if code && !has_alt && splits(o, k as u8, split) {
             let p0 = first[k] as usize;
             for q in 0..ends.len() {
                 if ends[q] != 0 && ends[q] < parts[p0 + q].hi {

@@ -3500,7 +3500,7 @@ const fn reg_bool_before(insts: &Vector<MInst>, flags: []u8, p: usize, reg: u32)
         }
         let bit = gbit(cur, false);
         if (mk.wr & bit) == 0 {
-            if (mk.fl & MF_CALL) != 0 && cur < 18 || mk.op == MO_BR {
+            if (mk.fl & MF_CALL) != 0 && cur < 19 || mk.op == MO_BR {
                 return false;
             }
             continue;

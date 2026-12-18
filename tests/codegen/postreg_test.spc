@@ -1462,3 +1462,165 @@ b2:
         k += 1;
     }
 }
+
+@test
+fn linux_a64_tick_thunk_saves_x18() {
+    let src = M"(lir ptr 8
+sym @dummy fn global
+fn @dummy
+  sig () -> void
+b0:
+  ret
+)";
+    let p = parse_pkg(src);
+    let mut obj = ob::Obj::new();
+    let mut g = a64gen::Gen::new(&p, &mut obj, false, true);
+    g.tick_thunks();
+    // Every Linux ARM64 tick thunk must save and restore x18 so loops holding values in x18 survive ticks.
+    let names: [str; 4] = ["__sc_tk.pre", "__sc_tk.both", "__sc_tk.pre_gp", "__sc_tk.both_gp"];
+    for ni in 0..4usize {
+        let mut found = false;
+        for si in 0..obj.syms.len() {
+            if obj.name_of(si as u32) == names[ni] {
+                let sy = obj.syms[si];
+                let bs = &obj.secs[sy.sec as usize].bytes;
+                let lo = sy.off as usize;
+                let hi = (sy.off + sy.size) as usize;
+                let mut has_str = false;
+                let mut has_ldr = false;
+                let mut at = lo;
+                while at + 4 <= hi {
+                    let w = bs[at] as u32 | bs[at + 1] as u32 << 8 | bs[at + 2] as u32 << 16 | bs[at + 3] as u32 << 24;
+                    // `str x18, [sp, #uimm]` (`0xF90003F2`) / `ldr x18, [sp, #uimm]` (`0xF94003F2`).
+                    if (w & 0xFFC003FF) == 0xF90003F2 {
+                        has_str = true;
+                    }
+                    if (w & 0xFFC003FF) == 0xF94003F2 {
+                        has_ldr = true;
+                    }
+                    at += 4;
+                }
+                assert(has_str && has_ldr, "Linux ARM64 tick thunk must save and restore x18");
+                found = true;
+            }
+        }
+        assert(found, "tick thunk symbol must be defined");
+    }
+}
+
+@test
+fn linux_a64_reg_bool_before_stops_at_call_for_x18() {
+    let mut buf = a64mir::MirBuf::new();
+    buf.is_linux_x18 = true;
+    buf.dead_at_ret = (0x3FFFFu64 | 1u64 << 18) & ~1u64;
+    // `cset w18, eq; bl +0; and w0, w18, #1; ret`
+    // On Linux ARM64, `bl` clobbers x18, so `and w0, w18, #1` must NOT fold into `mov w0, w18`.
+    let code: [u32; 4] = [
+        0x1A9F17F2u32, // cset w18, eq (csinc w18, wzr, wzr, ne)
+        0x94000000u32, // bl +0
+        0x12000240u32, // and w0, w18, #1
+        0xD65F03C0u32, // ret
+    ];
+    let flags: [u8; 4] = [0, 2, 0, 0];
+    for _ in 0..4usize {
+        buf.call_rd.push(0x600701FFu64);
+        buf.call_clob.push(0x7FFFFu64);
+    }
+    let mut out = Vector::<u32>::new();
+    let mut remap = Vector::<u32>::new();
+    let changed = a64mir::optimize(&mut buf, code[0..4], flags[0..4], &mut out, &mut remap);
+    let final_code: []u32 = if changed {
+        out.as_slice()
+    } else {
+        code[0..4]
+    };
+    let mut saw_and = false;
+    for i in 0..final_code.len() {
+        if final_code[i] == 0x12000240u32 {
+            saw_and = true;
+        }
+    }
+    assert(saw_and, "and w0, w18, #1 must survive across a call that clobbers x18");
+}
+
+@test
+fn win64_non_bare_does_not_home_xmm0_and_valloc_cap_holds() {
+    // 1. Non-bare Win64 shrink-wrapped body with an f32 live across a call returning f32 in xmm0:
+    //    must never home any value in xmm0..xmm3 (16..19) because `restore_scratch` skips reloading
+    //    a call's return register.
+    let call_src = M"(lir ptr 8
+sym @ext_f fn global ext
+sym @win_call_f32 fn global
+fn @win_call_f32
+  sig (f32, f32) -> f32
+b0(v0: f32, v1: f32):
+  v2 = fadd.f32 v0, v1
+  v3 = fcmp.olt v0, v1
+  br v3, b1, b2
+b1:
+  v4 = call.f32 @ext_f(v0) : (f32) -> f32
+  v5 = fsub.f32 v2, v4
+  ret v5
+b2:
+  ret v2
+)";
+    let p1 = parse_pkg(call_src);
+    let mut o1 = ob::Obj::new();
+    let mut g1 = x64gen::Gen::new(&p1, &mut o1, true);
+    let sy1 = p1.find_symbol("win_call_f32");
+    assert(g1.func(sy1, false), "win_call_f32 compile failed");
+    for p in 0..g1.cr.lv.bmask.len() {
+        assert((g1.cr.lv.bmask[p] & 0xF0000u64) == 0, "non-bare Win64 must not home values in xmm0..xmm3");
+    }
+    for s in 0..g1.cr.lv.seg_r.len() {
+        let r = g1.cr.lv.seg_r[s];
+        assert(r < 16 || r > 19, "non-bare Win64 segment must not use xmm0..xmm3");
+    }
+
+    // 2. Bare Win64 body with 12 live f64 values: `vjcap` must stay within `valloc` (12 regs minus `bvn`).
+    let bare_src = M"(lir ptr 8
+sym @win_bare_pressure fn global
+fn @win_bare_pressure
+  sig (f64, f64, f64, f64) -> f64
+b0(v0: f64, v1: f64, v2: f64, v3: f64):
+  v4 = fadd.f64 v0, v1
+  v5 = fsub.f64 v1, v2
+  v6 = fmul.f64 v2, v3
+  v7 = fadd.f64 v3, v0
+  v8 = fmul.f64 v4, v5
+  v9 = fadd.f64 v5, v6
+  v10 = fsub.f64 v6, v7
+  v11 = fmul.f64 v7, v4
+  v12 = fadd.f64 v8, v9
+  v13 = fsub.f64 v9, v10
+  v14 = fmul.f64 v10, v11
+  v15 = fadd.f64 v11, v8
+  v16 = fcmp.olt v12, v13
+  br v16, b1, b2
+b1:
+  v17 = fadd.f64 v4, v5
+  v18 = fadd.f64 v6, v7
+  v19 = fadd.f64 v8, v9
+  v20 = fadd.f64 v10, v11
+  v21 = fadd.f64 v12, v13
+  v22 = fadd.f64 v14, v15
+  v23 = fadd.f64 v17, v18
+  v24 = fadd.f64 v19, v20
+  v25 = fadd.f64 v21, v22
+  v26 = fadd.f64 v23, v24
+  v27 = fadd.f64 v26, v25
+  ret v27
+b2:
+  v28 = fsub.f64 v14, v4
+  v29 = fadd.f64 v28, v15
+  ret v29
+)";
+    let p2 = parse_pkg(bare_src);
+    let mut o2 = ob::Obj::new();
+    let mut g2 = x64gen::Gen::new(&p2, &mut o2, true);
+    let sy2 = p2.find_symbol("win_bare_pressure");
+    assert(g2.func(sy2, false), "win_bare_pressure compile failed");
+    for p in 0..g2.cr.lv.vjcap.len() {
+        assert(g2.cr.lv.vjcap[p] <= 9, "Win64 vjcap must count only valloc registers (12 - bvn <= 9)");
+    }
+}
