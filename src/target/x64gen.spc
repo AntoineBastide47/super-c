@@ -1214,7 +1214,7 @@ extend Gen {
                 let rscc = if ow != NONE && nmods + ow as usize + 1 < self.ipra_nmods {
                     unsafe self.ipra_scc[nmods + ow as usize]
                 } else {
-                    let u = (unsafe &*self.cr.pkg).syms[s as usize].unit;
+                    let u = self.cr.p().syms[s as usize].unit;
                     if u == NONE || u as usize >= nmods {
                         return ~0u64;
                     }
@@ -1222,7 +1222,7 @@ extend Gen {
                 };
                 let rmod = rscc >> 16;
                 let mmod = self.ipra_my_scc >> 16;
-                let pk = unsafe &*self.cr.pkg;
+                let pk = self.cr.p();
                 let sy = pk.syms[self.self_sym as usize];
                 let ry = pk.syms[s as usize];
                 let same_part = sy.unit != NONE && ry.unit == sy.unit && ry.own == sy.own;
@@ -1298,7 +1298,7 @@ extend Gen {
         if self.base || self.cr.copy_k != 0 || b.naked || (self.cr.opf & (lv::OP_ASM | lv::OP_VASTART)) != 0 {
             return ~0u64;
         }
-        let p = unsafe &*self.cr.pkg;
+        let p = self.cr.p();
         let y = p.syms[s as usize];
         if !y.pkg_internal && !(self.ipra_piece == NONE && y.linkage == SL_LOCAL) {
             return ~0u64;
@@ -1404,7 +1404,7 @@ extend Gen {
     // Whether thread-local body symbol `s` is at a fixed offset from the thread pointer the link sets
     // (local-exec): one the package defines, in an executable.
     const fn tls_local(self: &Self, s: u32) bool {
-        let p = unsafe &*self.cr.pkg;
+        let p = self.cr.p();
         return !p.pic && !p.syms[self.cr.b().syms[s as usize] as usize].ext;
     }
 
@@ -2517,9 +2517,9 @@ extend Gen {
             // Each callee-saved register has a push or a store of its own.
             pair: 0,
         };
-        self.cr.lv.greedy = unsafe (*self.cr.pkg).tail;
-        self.cr.lv.avoid = if self.ipra_clob != null && self.self_sym as usize < unsafe (*self.cr.pkg).ipra_avoid.len() {
-            unsafe (*self.cr.pkg).ipra_avoid[self.self_sym as usize]
+        self.cr.lv.greedy = self.cr.p().tail;
+        self.cr.lv.avoid = if self.ipra_clob != null && self.self_sym as usize < self.cr.p().ipra_avoid.len() {
+            self.cr.p().ipra_avoid[self.self_sym as usize]
         } else {
             0u64
         };
@@ -3005,7 +3005,7 @@ extend Gen {
             return false;
         }
         let b = self.cr.b();
-        return place::preserve_most(unsafe &*self.cr.pkg, b.syms[t.a as usize], b.pool[t.b as usize + 1]);
+        return place::preserve_most(self.cr.p(), b.syms[t.a as usize], b.pool[t.b as usize + 1]);
     }
 
     // Registers clobbered by a preserve-most call whose layout is in `self.cr.lay`: return registers
@@ -3064,7 +3064,7 @@ extend Gen {
             let d = self.cr.lv.def_blk[i];
             let intr = t.op == O_CALL && self.cr.intrinsic(t.a).len() != 0;
             let c = self.cr.lv.pos[d as usize] != NONE && self.calls(t) && !lv::dead_end(
-                unsafe &*self.cr.pkg,
+                self.cr.p(),
                 b,
                 &self.cr.lv,
                 i,
@@ -3485,7 +3485,7 @@ extend Gen {
     // Register `r` = the address of body symbol `s` plus `addend`.
     fn sym_addr(self: &mut Self, r: u8, s: u32, addend: i64) {
         let os = self.cr.osym_of(s);
-        let p = unsafe &*self.cr.pkg;
+        let p = self.cr.p();
         let ps = p.syms[self.cr.b().syms[s as usize] as usize];
         if ps.kind == SK_TLS && self.win {
             self.win_tls_addr(r, os, addend);
@@ -3962,11 +3962,7 @@ extend Gen as gc::NativeGen {
     fn lay_index(self: &mut Self, t: Inst) usize {
         let b = self.cr.b();
         let sc = t.op == O_CALL && self.sc_conv(b.syms[t.a as usize]);
-        let sc_wide = t.op == O_CALL && place::sc_wide_ret(
-            unsafe &*self.cr.pkg,
-            b.syms[t.a as usize],
-            b.pool[t.b as usize + 1],
-        );
+        let sc_wide = t.op == O_CALL && place::sc_wide_ret(self.cr.p(), b.syms[t.a as usize], b.pool[t.b as usize + 1]);
         let key = (4 * t.b + sc as u32 + 2 * sc_wide as u32) as usize;
         if self.cr.lay_at[key] != NONE {
             return self.cr.lay_at[key] as usize;
@@ -4328,7 +4324,7 @@ extend Gen as gc::NativeGen {
     }
 
     fn remat_inst(self: &Self, v: Value) bool {
-        if lv::remat_inst(unsafe &*self.cr.pkg, self.cr.b(), v) {
+        if lv::remat_inst(self.cr.p(), self.cr.b(), v) {
             return true;
         }
         if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
@@ -5035,7 +5031,7 @@ extend Gen {
     /// then without them as `<name>.base`, under the same check.
     pub(package) fn func(self: &mut Self, s: u32, local: bool) bool {
         self.last_ipra = ~0u64;
-        let p = unsafe &*self.cr.pkg;
+        let p = self.cr.p();
         let b = &p.bodies[p.syms[s as usize].def as usize];
         self.disp_lv = inl::dispatch_of(p, b, true, &mut self.disp);
         self.disp_os.truncate(0);
@@ -5091,7 +5087,7 @@ extend Gen {
     fn dispatcher(self: &mut Self, s: u32, local: bool, lo: u32, direct: bool) bool {
         self.c.clear();
         self.cr.rels.truncate(0);
-        let p = unsafe &*self.cr.pkg;
+        let p = self.cr.p();
         if !direct {
             if self.win {
                 let rp = self.refptr(lo);
@@ -5156,7 +5152,7 @@ extend Gen {
         self.const_argm.truncate(0);
         self.cr.local = local;
         self.sc_self = self.sc_conv(s);
-        let p = unsafe &*self.cr.pkg;
+        let p = self.cr.p();
         let ps = p.syms[s as usize];
         self.cr.bp = if self.base {
             &self.disp_body
@@ -5222,14 +5218,14 @@ extend Gen {
                 self.cr.lv.relayout(b);
             }
         } else {
-            intrin::of_symbols(unsafe &*self.cr.pkg, b, "x86_64", &mut self.cr.itpl);
+            intrin::of_symbols(self.cr.p(), b, "x86_64", &mut self.cr.itpl);
             if self.cpu.sse41 {
-                intrin::x64_sse41(unsafe &*self.cr.pkg, b, &mut self.cr.itpl);
+                intrin::x64_sse41(self.cr.p(), b, &mut self.cr.itpl);
             }
             fill(&mut self.cr.lay_at, 4 * b.pool.len(), NONE);
             self.cr.nlay = 0;
             arg_relays(self);
-            self.cr.prot = lver::protected(unsafe (*self.cr.pkg).protect, b);
+            self.cr.prot = lver::protected(self.cr.p().protect, b);
             self.cr.opf = lv::op_flags(b);
             self.cr.lv.after.truncate(0);
             self.cr.lv.run(b);
@@ -5285,7 +5281,7 @@ extend Gen {
             }
         }
         if b.naked {
-            if b.sig != NONE && place::preserve_most(unsafe &*self.cr.pkg, s, b.pool[b.sig as usize + 1]) {
+            if b.sig != NONE && place::preserve_most(self.cr.p(), s, b.pool[b.sig as usize + 1]) {
                 return self.cr.refuse("a naked function cannot be cold preserve-most");
             }
             return gc::naked(self, s);
@@ -5735,7 +5731,7 @@ extend Gen {
         if (v & (VPARAM | VFLAG)) == 0 && self.cr.va[v as usize].home == H_REMAT && self.cr.va[v as usize].reg == NOREG {
             let it = self.cr.b().insts[v as usize];
             if it.op == O_SYMADDR {
-                let p = unsafe &*self.cr.pkg;
+                let p = self.cr.p();
                 let ps = p.syms[self.cr.b().syms[it.a as usize] as usize];
                 if ps.kind == SK_DATA && !ps.ext && p.defines(self.cr.b().syms[it.a as usize]) && !(p.pic && ps.linkage == SL_GLOBAL) {
                     *rs = self.cr.osym_of(it.a);
@@ -5758,7 +5754,7 @@ extend Gen {
         if it.op != O_SYMADDR {
             return 0;
         }
-        let p = unsafe &*self.cr.pkg;
+        let p = self.cr.p();
         let ps = p.syms[self.cr.b().syms[it.a as usize] as usize];
         if ps.kind != SK_TLS {
             return 0;
@@ -9254,13 +9250,13 @@ extend Gen {
     // `sc`): under Microsoft x64, a function of the program no C code reaches by name (not an extern
     // binding, not `@export` or `@used`). C reaches the others through `w64::thunks`.
     const fn sc_conv(self: &Self, s: u32) bool {
-        return self.win && place::sc_conv(unsafe &*self.cr.pkg, s);
+        return self.win && place::sc_conv(self.cr.p(), s);
     }
 
     // The float function intrinsic body symbol `s` is (`FF_*`) and its float's bytes: `fabs` and `round` 8,
     // `fabsf` and `roundf` 4; FF_NONE for another.
     const fn float_fn(self: &Self, s: u32) (u8, u32) {
-        let p = unsafe &*self.cr.pkg;
+        let p = self.cr.p();
         let nm = p.spell(p.syms[self.cr.b().syms[s as usize] as usize].name);
         let n = if nm.starts_with("__sc_x_") {
             nm.slice(7, nm.len())
@@ -9382,7 +9378,7 @@ extend Gen {
                 let v = b.pool[(t.c + k) as usize];
                 ok = ok && self.cr.vx(v) != x;
                 if (v & (VPARAM | VFLAG)) == 0 && v != VNONE && b.insts[v as usize].op == O_SYMADDR {
-                    ok = ok && unsafe (*self.cr.pkg).syms[b.syms[b.insts[v as usize].a as usize] as usize].kind != SK_TLS;
+                    ok = ok && self.cr.p().syms[b.syms[b.insts[v as usize].a as usize] as usize].kind != SK_TLS;
                 }
             }
             for k in 0..np {
@@ -9572,7 +9568,7 @@ extend Gen {
             return true;
         } else if t.op == O_CALL {
             let os = self.cr.osym_of(t.a);
-            let p = unsafe &*self.cr.pkg;
+            let p = self.cr.p();
             if p.no_plt && !self.win && p.syms[b.syms[t.a as usize] as usize].ext {
                 self.has_ind_call = true;
                 self.call_clear();
@@ -9647,7 +9643,7 @@ extend Gen {
         let pt = b.pool[(t.b + 3 + k) as usize];
         let kd = self.cr.lay.locs[k as usize].kind;
         let l = (pt & ~AGG) as usize;
-        if (pt & AGG) == 0 || kd != ab::L_REF_REG && kd != ab::L_REF_STACK || b.pool[l] <= unsafe (*self.cr.pkg).arg_copy {
+        if (pt & AGG) == 0 || kd != ab::L_REF_REG && kd != ab::L_REF_STACK || b.pool[l] <= self.cr.p().arg_copy {
             return false;
         }
         // A 128-bit integer from a slot that `frame_layout` aligns (`a16`); another's copy is `ref_copy`'s.
@@ -10370,7 +10366,7 @@ extend Gen {
     // arguments (`const_thunk`), as `panic_text`; the callee returns, if it does, to the site. Whether it
     // did.
     fn const_call(self: &mut Self, i: u32, t: Inst) bool {
-        let p = unsafe &*self.cr.pkg;
+        let p = self.cr.p();
         let regs: u32 = ast::pick(self.win, 4u32, 6u32);
         let mut key = String::new();
         if !place::const_call_key(&mut self.cr, i, t, regs, p.pic, &mut key) {
@@ -12224,7 +12220,7 @@ extend Gen {
         }
         self.c.unreached(&f.cands, &f.jto);
         self.calls.truncate(0);
-        if (unsafe (*self.cr.pkg).split & ob::SPLIT_FUNCS) != 0 {
+        if (self.cr.p().split & ob::SPLIT_FUNCS) != 0 {
             place::calls_of(
                 &mut self.calls,
                 &self.cr.lv,
@@ -12253,7 +12249,7 @@ extend Gen {
         // Each loop that holds a call, in a block that is not rare: its first byte and the end of its last
         // such block of the body, for `line_fit`.
         let lp0 = f.ats.len();
-        if unsafe (*self.cr.pkg).fit_lines {
+        if self.cr.p().fit_lines {
             let lv = &self.cr.lv;
             for q in 0..self.cr.blk_at.len() {
                 if self.cr.blk_at[q] != NONE && self.cr.blk_at[q] < body_n {
@@ -12314,8 +12310,8 @@ extend Gen {
         f.ats.push(body_n);
         // Innermost hot loops start at 16-byte boundaries (`Package.align_loops`); skip cold functions and
         // outer loops enclosing an inner loop to avoid multi-byte NOP padding bloat.
-        let is_cold = unsafe (*self.cr.pkg).syms[s as usize].cold;
-        if unsafe (*self.cr.pkg).align_loops && !is_cold {
+        let is_cold = self.cr.p().syms[s as usize].cold;
+        if self.cr.p().align_loops && !is_cold {
             let lv = &self.cr.lv;
             for q in 1..lv.order.len() {
                 let k = lv.order[q] as usize;
@@ -12430,7 +12426,7 @@ extend Gen {
             f.stubs[q] = f.ats[f.ats.len() - 5 - ns + q];
         }
         // Into the object.
-        let p = unsafe &*self.cr.pkg;
+        let p = self.cr.p();
         let ps = p.syms[s as usize];
         let o = self.cr.obj();
         let bn = if self.base {
@@ -12464,7 +12460,7 @@ extend Gen {
         }
         let (fal, fill) = if ps.cold {
             (0u8, 0u8)
-        } else if unsafe (*self.cr.pkg).fit_lines {
+        } else if self.cr.p().fit_lines {
             line_fit(size, &f.loops)
         } else {
             (4u8, 0u8)
@@ -12764,7 +12760,7 @@ extend Gen {
 
     /// Define package data symbol `s` in the object.
     pub(package) fn data(self: &mut Self, s: u32, local: bool) bool {
-        return self.cr.data(unsafe &*self.cr.pkg, s, local, self.win, x::R_ABS64);
+        return self.cr.data(self.cr.p(), s, local, self.win, x::R_ABS64);
     }
 }
 

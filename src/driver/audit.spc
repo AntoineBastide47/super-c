@@ -31,11 +31,11 @@ struct AuditWalker<'a> {
     a: &'a ast::Ast,
     src: str<'a>,
     file: str<'a>,
-    pkg: str<'a>,
+    pkg: String,
     pkg_kind: u8,
     module_idx: usize,
     line_starts: Vector<u32>,
-    out: *mut Vector<AuditEntry>,
+    out: Vector<AuditEntry>,
 }
 
 const fn pkg_info(p: &loader::Package, pkg: u32) (String, u8) {
@@ -118,7 +118,7 @@ extend AuditWalker<'_> {
         let line = diag::line_in(&self.line_starts, off);
         let lstart = self.line_starts[(line - 1) as usize];
         let col = off - lstart + 1;
-        unsafe (*self.out).push(
+        self.out.push(
             AuditEntry {
                 file: String::from_str(self.file),
                 line: line,
@@ -126,7 +126,7 @@ extend AuditWalker<'_> {
                 offset: off,
                 len: slen,
                 kind: kind,
-                pkg: String::from_str(self.pkg),
+                pkg: self.pkg.clone(),
                 pkg_kind: self.pkg_kind,
                 detail: detail,
                 module_idx: self.module_idx,
@@ -145,9 +145,8 @@ extend AuditWalker<'_> {
             };
             self.record(sp, "trusted-attr", det);
         }
-        let ua = self.a.attr_of(id, ast::AttrKind::ATTR_UNSAFE);
-        if ua != null {
-            let claims = unsafe (*ua).arg;
+        if let Some(ua) = self.a.attr_ref(id, ast::AttrKind::ATTR_UNSAFE) {
+            let claims = ua.arg;
             let mut det = unsafe_claims_text(claims);
             if name.len() != 0 {
                 det.push_byte(b' ');
@@ -433,13 +432,14 @@ pub(package) fn collect_module(p: &loader::Package, mi: usize, out: &mut Vector<
         a: a,
         src: src,
         file: m.file.as_str(),
-        pkg: pkg_name.as_str(),
+        pkg: pkg_name,
         pkg_kind: pkg_kind,
         module_idx: mi,
         line_starts: diag::line_starts_of(src),
-        out: out,
+        out: replace(out, Vector::<AuditEntry>::new()),
     };
     w.walk(a.root, "", false);
+    *out = replace(&mut w.out, Vector::<AuditEntry>::new());
 }
 
 const fn entry_cmp(a: &AuditEntry, b: &AuditEntry) i32 {

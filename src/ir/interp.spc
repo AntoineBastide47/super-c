@@ -2217,11 +2217,11 @@ extend Interp {
             *out = if y.fn_sig() {
                 da.intern_sig_rec(&it, y.qualifier)
             } else if y.fn_inst() {
-                da.intern_closure_inst(y.module, y.as_data.fnp.decl, it.decl, &it.args[0], it.n)
+                da.intern_closure_inst(y.module, y.as_data.fnp.decl, it.decl, it.args[0..it.n as usize])
             } else if y.kind == TypeKind::TYPE_DYN {
-                da.intern_dyn(it.module, it.decl, &it.args[0], it.n, y.qualifier)
+                da.intern_dyn(it.module, it.decl, it.args[0..it.n as usize], y.qualifier)
             } else {
-                let r0 = da.intern_instance(it.module, it.decl, &it.args[0], it.n);
+                let r0 = da.intern_instance(it.module, it.decl, it.args[0..it.n as usize]);
                 if self.p().has_gen_syntax {
                     let gm0 = self.p().gen_ty_of(r0);
                     pick(gm0 != TYPE_NONE, gm0, r0)
@@ -2751,7 +2751,7 @@ extend Interp {
                 }
             }
         }
-        return self.p().ext_bounds_concrete(em, ext, &lp[0], &la[0], gens.len, dm, 0);
+        return self.p().ext_bounds_concrete(em, ext, &lp, &la, gens.len, dm, 0);
     }
 
     // The receiver decl behind Self's static type at a call site (refs/pointers peeled).
@@ -4287,7 +4287,7 @@ extend Interp {
             if cy.fn_inst() {
                 let it = *self.p().module_ast_const(ctm).instance(cy.as_data.fnp.sig);
                 let mut pbuf: [NodeId; 8] = [[0] = NODE_NONE];
-                let np = self.p().module_ast_const(it.module).fn_enclosing_generics(it.decl, &mut pbuf[0]);
+                let np = self.p().module_ast_const(it.module).fn_enclosing_generics(it.decl, &mut pbuf);
                 let mut k: u32 = 0;
                 while k < np && k < it.n as u32 {
                     binds.push(ISub { pmod: it.module, pnode: pbuf[k as usize], am: ctm, at: it.args[k as usize] });
@@ -10122,7 +10122,7 @@ extend Interp {
         for i in 0..tns.len() {
             let ft = self.tof(it.module, da, *tns.at(i));
             let mut g = TYPE_NONE;
-            if ft == TYPE_NONE || !self.p().ground_local(it.module, ft, m, &gp[0], &it.args[0], gn, &mut g, 0) {
+            if ft == TYPE_NONE || !self.p().ground_local(it.module, ft, m, &gp, &it.args, gn, &mut g, 0) {
                 return false;
             }
             out.push(g);
@@ -13279,9 +13279,9 @@ extend Interp {
             while e != null && !found {
                 let er = unsafe &*e;
                 for i in 0..er.n {
-                    if er.pmod == ymod && unsafe er.params[i as usize] == ydecl {
+                    if er.pmod == ymod && er.params[i as usize] == ydecl {
                         m = er.argm;
-                        t = unsafe er.args[i as usize];
+                        t = er.args[i as usize];
                         found = true;
                         break;
                     }
@@ -13652,7 +13652,7 @@ extend Interp {
             let dm2 = yd.module;
             let dn2 = yd.node;
             let mut envp: *const lay::LayoutEnv = null;
-            let mut frame = lay::LayoutEnv { parent: null, pmod: 0, params: null, argm: tm, n: 0 };
+            let mut frame = lay::LayoutEnv { parent: null, pmod: 0, argm: tm, n: 0 };
             if y.kind == TypeKind::TYPE_INSTANCE {
                 let it = *self.p().module_ast_const(tm).instance(y.as_data.inst);
                 frame = lay::inst_frame(self.p().module_ast_const(dm2), &it, tm, null);

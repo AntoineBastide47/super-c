@@ -2,15 +2,15 @@
 // credits are the requested --jobs worker count, bounded further by the process-tree jobserver.
 // Compute tasks and C-compiler processes never overlap, so no second in-process credit pool exists.
 import stdlib;
-import atomic;
+import std::parallel::atomics as atm;
 import std::parallel::sync as psy;
 
 /// Weighted memory gate: `acquire` parks the SUBMITTER until the live estimate fits the budget, so
 /// a frontier never puts more estimated bytes in flight than the build allows. A task larger than
 /// the whole budget runs alone (the gate admits it when nothing else is live). Budget 0 = off.
 pub(package) struct Ctl {
-    live: UnsafeCell<u64>,
-    waiters: UnsafeCell<u32>,
+    live: atm::Atomic<u64>,
+    waiters: atm::Atomic<u32>,
     mu: psy::Mutex<u32>,
     cv: psy::Condvar,
     budget: u64,
@@ -20,8 +20,8 @@ extend Ctl {
     /// A gate with `budget` bytes; 0 disables it.
     pub(package) fn new(budget: u64) Ctl {
         return Ctl {
-            live: UnsafeCell::new(0u64),
-            waiters: UnsafeCell::new(0u32),
+            live: atm::Atomic::<u64>::new(0u64),
+            waiters: atm::Atomic::<u32>::new(0u32),
             mu: psy::Mutex::<u32>::new(0),
             cv: psy::Condvar::new(),
             budget: budget,
@@ -33,28 +33,26 @@ extend Ctl {
         if self.budget == 0 || bytes == 0 {
             return;
         }
-        let lp = self.live.get();
-        let mut cur = unsafe atomic::load_u64(lp, 0);
+        let mut cur = self.live.load(atm::MemoryOrder::Relaxed);
         while cur == 0 || bytes <= self.budget && cur <= self.budget - bytes {
-            if unsafe atomic::cas_u64(lp, cur, cur + bytes, true, 3, 0) {
+            if self.live.compare_exchange_weak(cur, cur + bytes, atm::MemoryOrder::AcqRel, atm::MemoryOrder::Relaxed) {
                 return;
             }
-            cur = unsafe atomic::load_u64(lp, 0);
+            cur = self.live.load(atm::MemoryOrder::Relaxed);
         }
-        let wp = self.waiters.get();
-        let _ = unsafe atomic::add_u32(wp, 1, 4);
+        let _ = self.waiters.fetch_add(1, atm::MemoryOrder::SeqCst);
         let g = self.mu.lock();
         loop {
-            let c = unsafe atomic::load_u64(lp, 4);
+            let c = self.live.load(atm::MemoryOrder::SeqCst);
             if c == 0 || bytes <= self.budget && c <= self.budget - bytes {
-                if unsafe atomic::cas_u64(lp, c, c + bytes, false, 4, 0) {
+                if self.live.compare_exchange(c, c + bytes, atm::MemoryOrder::SeqCst, atm::MemoryOrder::Relaxed) {
                     break;
                 }
                 continue;
             }
             self.cv.wait_masked(&g);
         }
-        let _ = unsafe atomic::sub_u32(wp, 1, 4);
+        let _ = self.waiters.fetch_sub(1, atm::MemoryOrder::SeqCst);
     }
 
     /// Return `bytes` taken by `acquire` and wake parked submitters.
@@ -62,8 +60,8 @@ extend Ctl {
         if self.budget == 0 || bytes == 0 {
             return;
         }
-        let _ = unsafe atomic::sub_u64(self.live.get(), bytes, 4);
-        if unsafe atomic::load_u32(self.waiters.get(), 4) != 0 {
+        let _ = self.live.fetch_sub(bytes, atm::MemoryOrder::SeqCst);
+        if self.waiters.load(atm::MemoryOrder::SeqCst) != 0 {
             let _g = self.mu.lock();
             self.cv.notify_all();
         }

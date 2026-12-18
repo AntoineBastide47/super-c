@@ -861,7 +861,7 @@ fn bc_validate_facts(ctx: &BorrowCtx, body: &ir::CoreBody, lv_need: bool, mv_nee
 /// the elaborated body.
 pub(package) fn bc_elaborate(ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &mut ir::CoreBody, verify: bool) {
     let te = ctx.st.pr.start();
-    body.inline_size_ok = inl::callee_size_ok(body, unsafe &*ow.pkg);
+    body.inline_size_ok = inl::callee_size_ok(body, ow.p());
     body.elaborated = true;
     let want = (ctx.ft & FT_OWNED) != 0 || ird::assign_may_schedule(ow, body);
     if !want && !ctx.validate {
@@ -900,7 +900,7 @@ pub(package) fn bc_validate_elaborated(ow: &mut bfx::Owner, body: &ir::CoreBody)
         v = ird::verify_drops(ow, body);
     }
     if v.len() != 0 {
-        let file = unsafe (&*ow.pkg).modules.at(body.module as usize).file.as_str();
+        let file = ow.p().modules.at(body.module as usize).file.as_str();
         let text = irp::print_body(body);
         eprintln(
             "SC_BC_VALIDATE: elaborated body {}:{} ({}) fails `{}`\n{}",
@@ -1115,9 +1115,10 @@ extend tc::TypeChecker {
                     ) {
                         let old = self.ast_mut().ext_mut(c).closure.mut_caps as u64;
                         self.ast_mut().ext_mut(c).closure.mut_caps = (old | 1u64 << idx as u64) as u32;
-                        let cf = self.ast_ref().closure_fact(c);
-                        assert(cf != null, "every checked closure has recorded facts");
-                        let rc = unsafe (*cf).ref_caps;
+                        let rc = switch self.ast_ref().closure_fact_ref(c) {
+                            Some(cf) => cf.ref_caps,
+                            None => panic("every checked closure has recorded facts"),
+                        };
                         let _ = self.ast_mut().set_closure_caps(c, old | 1u64 << idx as u64, rc);
                     }
                     let mut p = NODE_NONE;
@@ -1278,7 +1279,7 @@ extend tc::TypeChecker {
             // the checks: a copy without them answers.
             if tagged || tc_tagged {
                 let mut conv = ir::CoreBody::compact_from(body);
-                ir_ct::skip_contracts(&mut conv, false, unsafe (&*ow.pkg).pat_checks_run(), null, false);
+                ir_ct::skip_contracts(&mut conv, false, ow.p().pat_checks_run(), null, false);
                 let mut cm = Vector::<irt::TailMiss>::new();
                 let done = irt::convert(&mut conv, ow, &mut cm);
                 if tagged {
@@ -1514,9 +1515,8 @@ extend tc::TypeChecker {
                     // A capture taken by pointer (mutated or borrowed) is not a move.
                     let mut by_ptr: u64 = 0;
                     if k == ir::RV_CLOSURE && rv.item.node != NODE_NONE {
-                        let cf = self.mod_ast_ref(body.module).closure_fact(rv.item.node);
-                        if cf != null {
-                            by_ptr = unsafe (&*cf).mut_caps | unsafe (&*cf).ref_caps;
+                        if let Some(cf) = self.mod_ast_ref(body.module).closure_fact_ref(rv.item.node) {
+                            by_ptr = cf.mut_caps | cf.ref_caps;
                         }
                     }
                     for i in 0..rv.b {
@@ -2023,11 +2023,9 @@ extend tc::TypeChecker {
         if body.args - np > 64 {
             return false;
         }
-        let cf = self.mod_ast_ref(body.owner.module).closure_fact(body.owner.node);
-        let by_ptr = if cf != null {
-            unsafe (&*cf).mut_caps | unsafe (&*cf).ref_caps
-        } else {
-            0u64
+        let by_ptr = switch self.mod_ast_ref(body.owner.module).closure_fact_ref(body.owner.node) {
+            Some(cf) => cf.mut_caps | cf.ref_caps,
+            None => 0u64,
         };
         // The origins that reach a return slot, found backward from the slots.
         let mut into = Vector::<bool>::new();
@@ -2114,11 +2112,9 @@ extend tc::TypeChecker {
     // loan on it reaches one of those through the body's flows (past the 64th capture, all).
     fn bc_closure_keep(self: &Self, ow: &mut bfx::Owner, body: &ir::CoreBody, f: &bfx::BodyFacts, np: u32) u64 {
         let no = f.norigins as usize;
-        let cf = self.mod_ast_ref(body.owner.module).closure_fact(body.owner.node);
-        let by_ptr = if cf != null {
-            unsafe (&*cf).mut_caps | unsafe (&*cf).ref_caps
-        } else {
-            0u64
+        let by_ptr = switch self.mod_ast_ref(body.owner.module).closure_fact_ref(body.owner.node) {
+            Some(cf) => cf.mut_caps | cf.ref_caps,
+            None => 0u64,
         };
         let mut keep: u64 = 0;
         // The origins that reach an observing owned capture, found backward from those captures.

@@ -926,7 +926,7 @@ extend Cache {
             c.nonce = new_nonce();
             let mut w = Writer::new();
             c.head(&mut w, c.nonce);
-            if !lku::write(&path, unsafe Slice::<u8> { ptr: w.buf.as_str().ptr(), len: w.buf.len() }, 0o644) {
+            if !lku::write(&path, w.as_bytes(), 0o644) {
                 return c;
             }
             if let Ok(f) = fs::open(&path, fs::OpenOptions { read: true }) {
@@ -1162,12 +1162,13 @@ extend Cache {
     // Entry `p[0..n]` under `key` for body `j` at the end of the pack: into the buffer, which goes to the file
     // once it holds `FLUSH` bytes. The full buffer takes the file's lock before the next one can fill, so the
     // buffers reach the file in the order of their places.
-    fn append(self: &Self, j: u32, key: u128, p: *const u8, n: usize) {
+    fn append(self: &Self, j: u32, key: u128, bytes: []u8) {
+        let n = bytes.len();
         unsafe sc_runtime::sc_rt_spin_lock(self.nextl.get());
         let pk = unsafe &mut *self.next.get();
         let off = pk.len;
         pk.len += n as u64;
-        pk.buf.extend_from_slice(unsafe Slice::<u8> { ptr: p, len: n });
+        pk.buf.extend_from_slice(bytes);
         let full = pk.buf.len() >= FLUSH;
         let mut out = Vector::<u8>::new();
         if full {
@@ -1205,7 +1206,7 @@ extend Cache {
     fn write_out(self: &Self, b: &Vector<u8>) {
         let o = unsafe &mut *self.file.get();
         let ok = !o.failed && (switch &mut o.f {
-            Some(f) => f.write_all(unsafe Slice::<u8> { ptr: b.as_ptr(), len: b.len() }).is_ok(),
+            Some(f) => f.write_all(b.as_slice()).is_ok(),
             None => false,
         });
         o.failed = !ok;
@@ -1244,14 +1245,7 @@ extend Cache {
         for q in 0..reads.len() {
             sc.rs.push(self.pk_to_pool[pk.syms[reads[q] as usize].name as usize]);
         }
-        let fp: *mut Body = switch fin {
-            Some(f) => f,
-            None => null,
-        };
         pool_ids_into(pk, main, &self.pk_to_pool, &mut sc.om_syms, &mut sc.om_msgs, &mut sc.om_files);
-        if fp != null {
-            pool_ids_into(pk, unsafe &mut *fp, &self.pk_to_pool, &mut sc.of_syms, &mut sc.of_msgs, &mut sc.of_files);
-        }
         sc.w.buf.clear();
         ((key >> 64) as u64).save(&mut sc.w);
         (key as u64).save(&mut sc.w);
@@ -1265,14 +1259,19 @@ extend Cache {
         save_pvec(&sc.cs, &mut sc.w);
         save_pvec(&sc.rs, &mut sc.w);
         main.save(&mut sc.w);
-        let hf = (fp != null) as u8;
-        hf.save(&mut sc.w);
-        if fp != null {
-            (unsafe &*fp).save(&mut sc.w);
-            unspell_from(unsafe &mut *fp, &mut sc.of_syms, &mut sc.of_msgs, &sc.of_files);
+        switch fin {
+            Some(f) => {
+                pool_ids_into(pk, f, &self.pk_to_pool, &mut sc.of_syms, &mut sc.of_msgs, &mut sc.of_files);
+                1u8.save(&mut sc.w);
+                f.save(&mut sc.w);
+                unspell_from(f, &mut sc.of_syms, &mut sc.of_msgs, &sc.of_files);
+            },
+            None => {
+                0u8.save(&mut sc.w);
+            },
         }
         unspell_from(main, &mut sc.om_syms, &mut sc.om_msgs, &sc.om_files);
-        self.append(j, key, sc.w.buf.as_str().ptr(), sc.w.buf.len());
+        self.append(j, key, sc.w.as_bytes());
         if sc.w.buf.capacity() > 524288 {
             sc.w.buf = String::new();
         }
@@ -1324,10 +1323,7 @@ extend Cache {
         }
         save_strings(&self.strs, &mut w);
         let itmp = self.tmp("index");
-        if !lku::write(&itmp, unsafe Slice::<u8> { ptr: w.buf.as_str().ptr(), len: w.buf.len() }, 0o644) || !fs::rename(
-            &itmp,
-            self.file("index").as_str(),
-        ).is_ok() {
+        if !lku::write(&itmp, w.as_bytes(), 0o644) || !fs::rename(&itmp, self.file("index").as_str()).is_ok() {
             let _ = fs::unlink(&itmp);
         }
     }
@@ -1345,7 +1341,7 @@ extend Cache {
         let nonce = new_nonce();
         let mut w = Writer::new();
         self.head(&mut w, nonce);
-        let mut ok = out.write_all(unsafe Slice::<u8> { ptr: w.buf.as_str().ptr(), len: w.buf.len() }).is_ok();
+        let mut ok = out.write_all(w.as_bytes()).is_ok();
         let mut at = HEAD as u64;
         let mut buf = Vector::<u8>::new();
         let mut new_strs = nm::Names::with_capacity(self.strs.raw_bytes().len(), self.strs.count().max(16));
@@ -1374,7 +1370,7 @@ extend Cache {
             ew.buf.truncate(0);
             e.save(&mut ew);
             let nlen = ew.buf.len() as u64;
-            ok = ok && out.write_all(unsafe Slice::<u8> { ptr: ew.buf.as_str().ptr(), len: ew.buf.len() }).is_ok();
+            ok = ok && out.write_all(ew.as_bytes()).is_ok();
             list.index_mut(q).off = at;
             list.index_mut(q).len = nlen;
             at += nlen;
@@ -1441,7 +1437,7 @@ fn read_all(f: &mut fs::File, buf: &mut Vector<u8>) bool {
     let n = buf.len();
     // Bounded by the buffer: each step reads at least one byte or stops.
     while at < n {
-        let got = switch f.read(unsafe SliceMut::<u8> { ptr: buf.as_mut_ptr() + at, len: n - at }) {
+        let got = switch f.read(buf.as_mut_slice()[at..n]) {
             Ok(k) => k,
             Err(_) => 0,
         };

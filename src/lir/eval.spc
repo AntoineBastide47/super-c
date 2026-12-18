@@ -72,6 +72,7 @@ struct Words {
 /// The evaluator over one package.
 pub(package) struct Eval {
     pkg: *const Package,
+    ptr_bytes: u32,
     pub(package) max_steps: u64,
     pub(package) max_bytes: u64,
     pub(package) max_depth: u32,
@@ -104,6 +105,7 @@ extend Eval {
     pub(package) fn new(pkg: &Package) Eval {
         let mut e = Eval {
             pkg: pkg,
+            ptr_bytes: pkg.ptr_bytes,
             max_steps: 50000000,
             max_bytes: 1u64 << 30,
             max_depth: 4096,
@@ -151,23 +153,29 @@ extend Eval {
         for k in 0..self.sym_obj.len() {
             self.sym_obj[k] = 0;
         }
-        if sym as usize >= (unsafe &*self.pkg).syms.len() {
+        let pk_ptr = self.pkg;
+        let pk = unsafe &*pk_ptr;
+        if sym as usize >= pk.syms.len() {
             self.stop(EV_ERROR, "no such symbol");
             return self.result();
         }
-        let s = (unsafe &*self.pkg).syms[sym as usize];
+        let s = pk.syms[sym as usize];
         if s.kind != SK_FUNC || s.def == NONE {
-            self.stop(EV_FFI, (unsafe &*self.pkg).spell(s.name));
+            self.stop(EV_FFI, pk.spell(s.name));
             return self.result();
         }
         self.tmp.truncate(0);
         for i in 0..args.len() {
             self.tmp.push(args[i]);
         }
-        if self.enter(s.def, NONE, T_NONE, 0) {
-            self.exec();
+        if self.enter(pk, s.def, NONE, T_NONE, 0) {
+            self.exec(pk);
         }
         return self.result();
+    }
+
+    const fn pk(self: &Self) &Package {
+        return unsafe &*self.pkg;
     }
 
     fn result(self: &mut Self) Outcome {
@@ -195,7 +203,7 @@ extend Eval {
     // The location of frame `fi`'s current instruction.
     const fn frame_loc(self: &Self, fi: usize) Loc {
         let f = self.frames[fi];
-        let b = &(unsafe &*self.pkg).bodies[f.body as usize];
+        let b = &self.pk().bodies[f.body as usize];
         let mut i: u32 = 0;
         if f.pc != 0 {
             i = f.pc - 1;
@@ -210,7 +218,7 @@ extend Eval {
     // inlined from.
     const fn frame_site(self: &Self, fi: usize) Loc {
         let f = self.frames[fi];
-        let b = &(unsafe &*self.pkg).bodies[f.body as usize];
+        let b = &self.pk().bodies[f.body as usize];
         let i = if f.pc != 0 {
             f.pc - 1
         } else {
@@ -223,12 +231,12 @@ extend Eval {
     }
 
     // The value words of body `bi`.
-    fn words_of(self: &mut Self, bi: u32) {
+    fn words_of(self: &mut Self, pk: &Package, bi: u32) {
         if self.words[bi as usize].total != NONE {
             return;
         }
-        let b = &(unsafe &*self.pkg).bodies[bi as usize];
-        let ptr = (unsafe &*self.pkg).ptr_bytes;
+        let b = &pk.bodies[bi as usize];
+        let ptr = self.ptr_bytes;
         let mut off = Vector::<u32>::with_capacity(b.insts.len() + b.params.len());
         let mut n: u32 = 0;
         for i in 0..b.insts.len() {
@@ -245,13 +253,12 @@ extend Eval {
 
     // Push a frame for body `bi` with the arguments in `tmp` (one word each, wide values in order) as its
     // entry parameters; its result goes to the caller's word `ret_word`.
-    fn enter(self: &mut Self, bi: u32, ret_word: u32, ret_ty: u8, nfixed_words: u32) bool {
+    fn enter(self: &mut Self, pk: &Package, bi: u32, ret_word: u32, ret_ty: u8, nfixed_words: u32) bool {
         if self.frames.len() as u32 >= self.max_depth {
             return self.stop(iri::IT_TRAP_BUDGET_DEPTH, "call depth exceeded");
         }
-        self.words_of(bi);
+        self.words_of(pk, bi);
         if self.trace {
-            let pk = unsafe &*self.pkg;
             for q in 0..pk.syms.len() {
                 if pk.syms[q].def == bi && pk.syms[q].kind == SK_FUNC {
                     eprint("lir-trace {} {}", self.frames.len(), pk.spell(pk.syms[q].name));
@@ -265,7 +272,7 @@ extend Eval {
         let vbase = self.vals.len() as u32;
         let total = self.words[bi as usize].total;
         self.vals.resize_default(self.vals.len() + total as usize);
-        let b = &(unsafe &*self.pkg).bodies[bi as usize];
+        let b = &pk.bodies[bi as usize];
         let obj0 = self.objs.len() as u32;
         let mark = self.stack.len() as u64;
         for k in 0..b.slots.len() {
@@ -284,7 +291,7 @@ extend Eval {
         for k in 0..entry.param_len as u32 {
             let pi = entry.param_start + k;
             let at = vbase + words.off[b.insts.len() + pi as usize];
-            let nw = value_words(b.params[pi as usize], (unsafe &*self.pkg).ptr_bytes);
+            let nw = value_words(b.params[pi as usize], self.ptr_bytes);
             for j in 0..nw {
                 if w >= self.tmp.len() {
                     return self.stop(EV_ERROR, "a call passes fewer arguments than its callee takes");
@@ -319,9 +326,9 @@ extend Eval {
 
     // Leave the top frame: its slots die, its values and variadic words go, and its result (in `tmp`)
     // reaches the caller.
-    fn leave(self: &mut Self) {
+    fn leave(self: &mut Self, pk: &Package) {
         let f = self.frames[self.frames.len() - 1];
-        let b = &(unsafe &*self.pkg).bodies[f.body as usize];
+        let b = &pk.bodies[f.body as usize];
         for k in 0..b.slots.len() {
             self.objs.index_mut((f.obj0 + k as u32) as usize).live = false;
         }
@@ -362,22 +369,22 @@ extend Eval {
         return self.vals[self.word(f, b, v) as usize];
     }
 
-    fn exec(self: &mut Self) {
+    fn exec(self: &mut Self, pk: &Package) {
         // Each step runs one instruction; the step budget bounds the loop (`step`).
         while self.frames.len() != 0 && self.out.kind == EV_OK {
-            let _ = self.step();
+            let _ = self.step(pk);
         }
     }
 
-    fn step(self: &mut Self) bool {
+    fn step(self: &mut Self, pk: &Package) bool {
         let fi = self.frames.len() - 1;
         let f = self.frames[fi];
-        let b = &(unsafe &*self.pkg).bodies[f.body as usize];
+        let b = &pk.bodies[f.body as usize];
         let t = b.insts[f.pc as usize];
         // The budget counts the instructions the native code runs: a constant or an address the code
         // generators compute at each use (`codegen::live::remat_inst`), which the lowering defines in the
         // entry block, runs in none.
-        let tls = t.op == O_SYMADDR && (unsafe &*self.pkg).syms[b.syms[t.a as usize] as usize].kind == SK_TLS;
+        let tls = t.op == O_SYMADDR && pk.syms[b.syms[t.a as usize] as usize].kind == SK_TLS;
         if t.op != O_ICONST && t.op != O_FCONST && t.op != O_SLOTADDR && (t.op != O_SYMADDR || tls) {
             self.steps += 1;
             if self.steps > self.max_steps {
@@ -385,7 +392,7 @@ extend Eval {
             }
         }
         self.frames.index_mut(fi).pc = f.pc + 1;
-        let ptr = (unsafe &*self.pkg).ptr_bytes;
+        let ptr = self.ptr_bytes;
         let dst = if t.ty != T_NONE {
             self.word(&f, b, f.pc)
         } else {
@@ -403,7 +410,7 @@ extend Eval {
             return true;
         }
         if op == O_SYMADDR {
-            let o = self.sym_object(b.syms[t.a as usize]);
+            let o = self.sym_object(pk, b.syms[t.a as usize]);
             if o == 0 {
                 return false;
             }
@@ -764,14 +771,13 @@ extend Eval {
         if op == O_ASM {
             // An empty template without outputs runs nothing (a compiler barrier); other machine code the
             // evaluator does not model, as an extern call.
-            let pk = unsafe &*self.pkg;
             if asm_nout(b, t.c) == 0 && pk.spell(pk.msgs[b.msgs[asm_template(b, t.c) as usize] as usize]).trim().len() == 0 {
                 return true;
             }
             return self.stop(EV_FFI, "inline assembly");
         }
         if op == O_CALL || op == O_CALLIND {
-            return self.call(&f, b, t, dst);
+            return self.call(pk, &f, b, t, dst);
         }
         if op == O_VOP {
             return self.vop(&f, b, t, dst);
@@ -821,11 +827,11 @@ extend Eval {
                     self.tmp.push(self.vals[(w + k) as usize]);
                 }
             }
-            self.leave();
+            self.leave(pk);
             return true;
         }
         if op == O_PANIC {
-            let m = (unsafe &*self.pkg).spell((unsafe &*self.pkg).msgs[b.msgs[t.a as usize] as usize]);
+            let m = pk.spell(pk.msgs[b.msgs[t.a as usize] as usize]);
             if t.b == VNONE {
                 return self.stop(iri::IT_TRAP_PANIC, m);
             }
@@ -842,7 +848,7 @@ extend Eval {
     fn take(self: &mut Self, f: &Frame, b: &Body, e: u32) bool {
         let tb = b.edge_target(e);
         let blk = b.blocks[tb as usize];
-        let ptr = (unsafe &*self.pkg).ptr_bytes;
+        let ptr = self.ptr_bytes;
         self.tmp.truncate(0);
         for k in 0..b.edge_nargs(e) {
             let v = b.edge_arg(e, k);
@@ -894,7 +900,7 @@ extend Eval {
 
     fn int_op(self: &mut Self, op: u8, ty: u8, x: u64, y: u64, dst: u32) bool {
         let mut r: u64 = 0;
-        let trap = int_fold(op, ty, (unsafe &*self.pkg).ptr_bytes, x, y, &mut r);
+        let trap = int_fold(op, ty, self.ptr_bytes, x, y, &mut r);
         if trap == FOLD_DIV_ZERO {
             return self.stop(iri::IT_TRAP_UB_DIV_ZERO, "division by zero");
         }
@@ -909,7 +915,7 @@ extend Eval {
     }
 
     fn convert(self: &mut Self, f: &Frame, b: &Body, t: Inst, dst: u32) bool {
-        let ptr = (unsafe &*self.pkg).ptr_bytes;
+        let ptr = self.ptr_bytes;
         let from = b.type_of(t.a);
         if is_vec(from) && t.op != O_BITCAST {
             return self.vec_convert(f, b, t, dst);
@@ -981,13 +987,13 @@ extend Eval {
 
     // Read a value of type `ty` at `p` into the words from `dst`.
     fn load(self: &mut Self, p: u64, ty: u8, dst: u32) bool {
-        let n = type_bytes(ty, (unsafe &*self.pkg).ptr_bytes) as u64;
+        let n = type_bytes(ty, self.ptr_bytes) as u64;
         return self.load_bytes(p, ty, dst, n);
     }
 
     // `load` of a MEM_BLOCK vector: the bytes of the object of its first byte, 0 for those past its end.
     fn load_block(self: &mut Self, p: u64, ty: u8, dst: u32) bool {
-        let n = type_bytes(ty, (unsafe &*self.pkg).ptr_bytes) as u64;
+        let n = type_bytes(ty, self.ptr_bytes) as u64;
         let o = (p >> 32) as usize;
         let off = p & 0xFFFFFFFF;
         let have = if o != 0 && o < self.objs.len() && off < self.objs[o].size {
@@ -1000,7 +1006,7 @@ extend Eval {
 
     // `load` of the first `have` bytes of the value, the rest 0.
     fn load_bytes(self: &mut Self, p: u64, ty: u8, dst: u32, have: u64) bool {
-        let ptr = (unsafe &*self.pkg).ptr_bytes;
+        let ptr = self.ptr_bytes;
         let n = type_bytes(ty, ptr) as u64;
         let mut base: u64 = 0;
         let mut heap = false;
@@ -1067,7 +1073,7 @@ extend Eval {
 
     // Write the value of type `ty` in the words from `src` at `p`.
     fn store(self: &mut Self, p: u64, ty: u8, src: u32) bool {
-        let nw = value_words(ty, (unsafe &*self.pkg).ptr_bytes);
+        let nw = value_words(ty, self.ptr_bytes);
         self.tmp.truncate(0);
         for k in 0..nw {
             self.tmp.push(self.vals[(src + k) as usize]);
@@ -1077,7 +1083,7 @@ extend Eval {
 
     // Write the value of type `ty` in `tmp` at `p`.
     fn store_words(self: &mut Self, p: u64, ty: u8) bool {
-        let n = type_bytes(ty, (unsafe &*self.pkg).ptr_bytes) as u64;
+        let n = type_bytes(ty, self.ptr_bytes) as u64;
         let mut base: u64 = 0;
         let mut heap = false;
         if !self.locate(p, n, &mut base, &mut heap) {
@@ -1151,21 +1157,21 @@ extend Eval {
 
     // The object of symbol `s`, made on first use: a function's (no bytes), or a data symbol's with its
     // initial bytes and relocations; 0 after an error stop (an extern data symbol).
-    fn sym_object(self: &mut Self, s: u32) u32 {
+    fn sym_object(self: &mut Self, pk: &Package, s: u32) u32 {
         if self.sym_obj[s as usize] != 0 {
             return self.sym_obj[s as usize];
         }
-        let sy = (unsafe &*self.pkg).syms[s as usize];
+        let sy = pk.syms[s as usize];
         if sy.kind == SK_FUNC {
             self.objs.push(Obj { base: 0, size: 0, kind: OB_FUNC, live: true, sym: s });
             self.sym_obj[s as usize] = self.objs.len() as u32 - 1;
             return self.sym_obj[s as usize];
         }
         if sy.def == NONE {
-            let _ = self.stop(EV_FFI, (unsafe &*self.pkg).spell(sy.name));
+            let _ = self.stop(EV_FFI, pk.spell(sy.name));
             return 0;
         }
-        let d = (unsafe &*self.pkg).data[sy.def as usize];
+        let d = pk.data[sy.def as usize];
         let p = self.heap_new(d.size, OB_DATA, s);
         if p == 0 {
             return 0;
@@ -1174,11 +1180,11 @@ extend Eval {
         self.sym_obj[s as usize] = o;
         let base = self.objs[o as usize].base;
         for j in 0..d.nbytes {
-            self.heap[(base + j as u64) as usize] = (unsafe &*self.pkg).bytes[(d.bytes + j) as usize];
+            self.heap[(base + j as u64) as usize] = pk.bytes[(d.bytes + j) as usize];
         }
         for k in 0..d.nrelocs {
-            let r = (unsafe &*self.pkg).relocs[(d.relocs + k) as usize];
-            let to = self.sym_object(r.sym);
+            let r = pk.relocs[(d.relocs + k) as usize];
+            let to = self.sym_object(pk, r.sym);
             if to == 0 {
                 return 0;
             }
@@ -1197,8 +1203,8 @@ extend Eval {
 
     // ---- Calls ----
 
-    fn call(self: &mut Self, f: &Frame, b: &Body, t: Inst, dst: u32) bool {
-        let ptr = (unsafe &*self.pkg).ptr_bytes;
+    fn call(self: &mut Self, pk: &Package, f: &Frame, b: &Body, t: Inst, dst: u32) bool {
+        let ptr = self.ptr_bytes;
         let mut s: u32 = NONE;
         if t.op == O_CALL {
             s = b.syms[t.a as usize];
@@ -1220,15 +1226,15 @@ extend Eval {
         }
         // A routine the interpreter models runs as modeled, even where the package defines it (the
         // runtime's allocator and traps are Super-C).
-        let sy = (unsafe &*self.pkg).syms[s as usize];
+        let sy = pk.syms[s as usize];
         let ic = self.icode[s as usize];
         if ic != Ic::NONE {
-            return self.intercept(ic, (unsafe &*self.pkg).spell(sy.name), t.ty, dst);
+            return self.intercept(ic, pk.spell(sy.name), t.ty, dst);
         }
         if sy.def != NONE && sy.kind == SK_FUNC {
-            return self.enter(sy.def, dst, t.ty, 0);
+            return self.enter(pk, sy.def, dst, t.ty, 0);
         }
-        return self.stop(EV_FFI, (unsafe &*self.pkg).spell(sy.name));
+        return self.stop(EV_FFI, pk.spell(sy.name));
     }
 
     // The routines the interpreter models (`icode_of`): the C heap and memory routines, the traps, the
@@ -1575,7 +1581,7 @@ extend Eval {
     // ---- Vectors ----
 
     fn vec_int(self: &mut Self, f: &Frame, b: &Body, t: Inst, dst: u32) bool {
-        let ptr = (unsafe &*self.pkg).ptr_bytes;
+        let ptr = self.ptr_bytes;
         let lt = lane_type(t.ty);
         let n = lanes(t.ty);
         let lb = type_bits(lt, ptr);
@@ -2938,7 +2944,7 @@ extend Eval {
     // `load`, `store` and their raw forms: N elements from the slice's pointer at the checked start,
     // or through the pointer.
     fn vmem(self: &mut Self, t: Inst, c: u8, w: &[u32; 4], ty: &[u8; 4], dst: u32) bool {
-        let ptr = (unsafe &*self.pkg).ptr_bytes;
+        let ptr = self.ptr_bytes;
         let raw = c == core::SIMD_LOAD_RAW || c == core::SIMD_STORE_RAW;
         let load = c == core::SIMD_LOAD || c == core::SIMD_LOAD_RAW;
         let mut p = self.vals[w[0] as usize];
@@ -2963,7 +2969,7 @@ extend Eval {
     // The masked, partial and gather forms: every active lane is checked before the first access,
     // and the lowest failing one traps; an inactive lane never touches its element.
     fn vmem_masked(self: &mut Self, t: Inst, c: u8, w: &[u32; 4], ty: &[u8; 4], dst: u32) bool {
-        let ptr = (unsafe &*self.pkg).ptr_bytes;
+        let ptr = self.ptr_bytes;
         let op = core::simd_op(c);
         let ar = op.arity as usize;
         let store = op.rule == core::SR_MSTORE;

@@ -1590,7 +1590,7 @@ fn decl_is_mut_binding(ast: &Ast, decl: NodeId) bool {
     }
     if n.kind == NodeKind::NODE_PARAMETER {
         let nm = n.as_data.parameter.name;
-        return nm != NODE_NONE && unsafe ast.at_const(nm).as_data.name.is_mutable;
+        return nm != NODE_NONE && ast.at_const(nm).as_name().is_mutable;
     }
     return false;
 }

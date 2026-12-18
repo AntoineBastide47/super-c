@@ -98,15 +98,12 @@ const fn big_hash(x: &BigInt) u64 {
 
 @always_inline
 const fn big_eq_ref(a: &BigInt, b: &BigInt) bool {
-    static_assert(sizeof(BigInt) == NUM_LIMBS * sizeof(u64), "BigInt layout");
-    let pa = (a as *const BigInt) as *const u64;
-    let pb = (b as *const BigInt) as *const u64;
-    let d0 = unsafe simd::load_unaligned::<u64, 2>(pa) ^ unsafe simd::load_unaligned::<u64, 2>(pb);
-    let d1 = unsafe simd::load_unaligned::<u64, 2>(pa + 2) ^ unsafe simd::load_unaligned::<u64, 2>(pb + 2);
-    let d2 = unsafe simd::load_unaligned::<u64, 2>(pa + 4) ^ unsafe simd::load_unaligned::<u64, 2>(pb + 4);
-    let d3 = unsafe simd::load_unaligned::<u64, 2>(pa + 6) ^ unsafe simd::load_unaligned::<u64, 2>(pb + 6);
+    let d0 = Simd::<u64, 2>::from_array([a.limb(0), a.limb(1)]) ^ Simd::<u64, 2>::from_array([b.limb(0), b.limb(1)]);
+    let d1 = Simd::<u64, 2>::from_array([a.limb(2), a.limb(3)]) ^ Simd::<u64, 2>::from_array([b.limb(2), b.limb(3)]);
+    let d2 = Simd::<u64, 2>::from_array([a.limb(4), a.limb(5)]) ^ Simd::<u64, 2>::from_array([b.limb(4), b.limb(5)]);
+    let d3 = Simd::<u64, 2>::from_array([a.limb(6), a.limb(7)]) ^ Simd::<u64, 2>::from_array([b.limb(6), b.limb(7)]);
     let d = d0 | d1 | (d2 | d3);
-    let tail = unsafe pa[8] ^ unsafe pb[8];
+    let tail = a.limb(8) ^ b.limb(8);
     return (simd::reduce_or(d) | tail) == 0;
 }
 
@@ -513,7 +510,7 @@ fn big_clear_all() {
             unsafe G_BIG_SHARDS[s].cap = 0;
         } else if ta != 0 {
             let tp = ptr::from_addr_mut::<u32>(ta);
-            simd_fill_u32(tp, cap, 0);
+            unsafe ptr::write_bytes(tp, 0, cap);
         }
         unsafe sc_runtime::sc_rt_spin_unlock(&mut G_BIG_SHARDS[s].lock);
     }
@@ -802,11 +799,16 @@ extend Num {
     }
 
     // Whether `self + other == 0` without allocating or interning a `BigInt`.
-    @inline
+    @always_inline
     pub(package) fn is_opposite(self: &Self, other: &Self) bool {
-        if ((self.raw | other.raw) & 1) == 0 {
+        if likely(((self.raw | other.raw) & 1) == 0) {
             return (self.raw as i64 >> 1) + (other.raw as i64 >> 1) == 0;
         }
+        return self.is_opposite_slow(other);
+    }
+
+    @noinline
+    fn is_opposite_slow(self: &Self, other: &Self) bool {
         if self.raw == 0 || other.raw == 0 || self.is_negative() == other.is_negative() {
             return false;
         }
@@ -1606,6 +1608,7 @@ pub(package) struct Terms {
     // Whether a constant of at least 2^120 in magnitude or a >=128-bit variable was created since `clear`:
     // selects 576-bit simplex rationals immediately instead of capping at 256 bits.
     pub(package) big_seen: bool,
+    pub(package) gen: u64,
     // Each integer `choose` made, by its term: its condition and its two values.
     choices: Map<u32, (u32, u32, u32)>,
     // Each value a float rewrite's model made of an IEEE operation, by its term: that operation's term.
@@ -1689,6 +1692,7 @@ extend Terms {
             nvars: 0,
             bitty: Vector::<u8>::new(),
             big_seen: false,
+            gen: 1,
             choices: Map::<u32, (u32, u32, u32)>::new(),
             shapes: HashU32U32::new(),
             lf: Vector::<u64>::new(),
@@ -1705,6 +1709,7 @@ extend Terms {
     }
 
     pub(package) fn clear(self: &mut Self) {
+        self.gen = self.gen.wrapping_add(1);
         const KEEP_BYTES: usize = 65536;
         const VA_CAP: usize = 32 * 1024 * 1024;
         vec_decommit_keep(&mut self.ts, KEEP_BYTES, VA_CAP);
@@ -1731,10 +1736,8 @@ extend Terms {
             fill_u8(&mut self.ix_ctrl, CTRL_EMPTY);
         } else if self.ix_ctrl.len() != 0 {
             if !self.ix_dirty_full && self.ix_dirty.len() * 8 < self.ix_ctrl.len() {
-                let cp = self.ix_ctrl.as_mut_ptr();
-                let dp = self.ix_dirty.as_ptr();
                 for i in 0..self.ix_dirty.len() {
-                    unsafe cp[dp[i] as usize] = CTRL_EMPTY;
+                    self.ix_ctrl[self.ix_dirty[i] as usize] = CTRL_EMPTY;
                 }
             } else {
                 fill_u8(&mut self.ix_ctrl, CTRL_EMPTY);
@@ -1783,10 +1786,8 @@ extend Terms {
             self.clear();
             return;
         }
-        let cp = self.ix_ctrl.as_mut_ptr();
-        let dp = self.ix_dirty.as_ptr();
         for i in 0..self.ix_dirty.len() {
-            unsafe cp[dp[i] as usize] = CTRL_EMPTY;
+            self.ix_ctrl[self.ix_dirty[i] as usize] = CTRL_EMPTY;
         }
         self.ix_dirty.clear_copy();
         self.ix_len = 0;
@@ -1808,37 +1809,37 @@ extend Terms {
 
     @always_inline
     pub(package) const fn at(self: &Self, t: u32) Term {
-        return unsafe self.ts.as_ptr()[t as usize];
+        return self.ts[t as usize];
     }
 
     @always_inline
     pub(package) const fn ref_at(self: &Self, t: u32) &Term {
-        return unsafe &*(self.ts.as_ptr() + t as usize);
+        return self.ts.at(t as usize);
     }
 
     @always_inline
     pub(package) const fn num(self: &Self, x: &Term) Num {
-        return unsafe self.nums.as_ptr()[x.k_ix as usize];
+        return self.nums[x.k_ix as usize];
     }
 
     @always_inline
     pub(package) const fn num_ref(self: &Self, x: &Term) &Num {
-        return unsafe &*(self.nums.as_ptr() + x.k_ix as usize);
+        return self.nums.at(x.k_ix as usize);
     }
 
     @always_inline
     pub(package) const fn num_at(self: &Self, t: u32) Num {
-        return unsafe self.nums.as_ptr()[(unsafe self.ts.as_ptr()[t as usize]).k_ix as usize];
+        return self.nums[self.ts[t as usize].k_ix as usize];
     }
 
     @always_inline
     pub(package) const fn k0(self: &Self, x: &Term) u64 {
-        return (unsafe self.nums.as_ptr()[x.k_ix as usize]).limb(0);
+        return self.nums[x.k_ix as usize].limb(0);
     }
 
     @always_inline
     pub(package) const fn k0_at(self: &Self, t: u32) u64 {
-        return (unsafe self.nums.as_ptr()[(unsafe self.ts.as_ptr()[t as usize]).k_ix as usize]).limb(0);
+        return self.nums[self.ts[t as usize].k_ix as usize].limb(0);
     }
 
     @cold
@@ -1913,9 +1914,9 @@ extend Terms {
             if !has_k(op) || x.k_ix == k_ix {
                 return true;
             }
-            return k_ix > 1 && x.k_ix > 1 && *self.num_ref(x) == unsafe self.nums.as_ptr()[k_ix as usize];
+            return k_ix > 1 && x.k_ix > 1 && *self.num_ref(x) == self.nums[k_ix as usize];
         }
-        if has_k(op) && x.k_ix != k_ix && (k_ix <= 1 || x.k_ix <= 1 || *self.num_ref(x) != unsafe self.nums.as_ptr()[k_ix as usize]) {
+        if has_k(op) && x.k_ix != k_ix && (k_ix <= 1 || x.k_ix <= 1 || *self.num_ref(x) != self.nums[k_ix as usize]) {
             return false;
         }
         let ap = self.args.as_slice();
@@ -1956,8 +1957,6 @@ extend Terms {
         let ng = new_cap >> 4;
         let gmask = ng.wrapping_sub(1);
         let empty_v = Simd::<u8, 16>::splat(CTRL_EMPTY);
-        let ncp = self.ix_ctrl.as_mut_ptr();
-        let nvp = self.ix_vals.as_mut_ptr();
         let nt = self.ts.len();
         for id in 0..nt {
             let h = self.key(self.ref_at(id as u32));
@@ -1966,12 +1965,12 @@ extend Terms {
             let mut step: usize = 0;
             for _p in 0..ng {
                 let base = g << 4;
-                let grp = unsafe simd::load_unaligned::<u8, 16>(ncp + base);
+                let grp = simd::load::<u8, 16>(&self.ix_ctrl, base);
                 let emp = grp.equal(empty_v).to_bits();
                 if emp != 0 {
                     let slot = base + emp.trailing_zeros();
-                    unsafe ncp[slot] = tag;
-                    unsafe nvp[slot] = id as u32;
+                    self.ix_ctrl[slot] = tag;
+                    self.ix_vals[slot] = id as u32;
                     break;
                 }
                 step += 1;
@@ -1992,13 +1991,12 @@ extend Terms {
         let tag = (h >> 57) as u8;
         let tag_v = Simd::<u8, 16>::splat(tag);
         let empty_v = Simd::<u8, 16>::splat(CTRL_EMPTY);
-        let cp = self.ix_ctrl.as_ptr();
+        let cp = self.ix_ctrl.as_slice();
         let vp = self.ix_vals.as_slice();
-        let tp = self.ts.as_ptr();
         let mut step: usize = 0;
         for _p in 0..ng {
             let base = g << 4;
-            let grp = unsafe simd::load_unaligned::<u8, 16>(cp + base);
+            let grp = simd::load::<u8, 16>(cp, base);
             let mut m = grp.equal(tag_v).to_bits();
             for _k in 0..16 {
                 if m == 0 {
@@ -2006,7 +2004,7 @@ extend Terms {
                 }
                 let slot = base + m.trailing_zeros();
                 let id = vp[slot];
-                if self.same_parts(unsafe &*(tp + id as usize), op, a, b, w, sg, k) {
+                if self.same_parts(self.ts.at(id as usize), op, a, b, w, sg, k) {
                     return id, slot;
                 }
                 m &= m - 1;
@@ -2033,13 +2031,12 @@ extend Terms {
         let tag = (h >> 57) as u8;
         let tag_v = Simd::<u8, 16>::splat(tag);
         let empty_v = Simd::<u8, 16>::splat(CTRL_EMPTY);
-        let cp = self.ix_ctrl.as_ptr();
+        let cp = self.ix_ctrl.as_slice();
         let vp = self.ix_vals.as_slice();
-        let tp = self.ts.as_ptr();
         let mut step: usize = 0;
         for _p in 0..ng {
             let base = g << 4;
-            let grp = unsafe simd::load_unaligned::<u8, 16>(cp + base);
+            let grp = simd::load::<u8, 16>(cp, base);
             let mut m = grp.equal(tag_v).to_bits();
             for _k in 0..16 {
                 if m == 0 {
@@ -2047,7 +2044,7 @@ extend Terms {
                 }
                 let slot = base + m.trailing_zeros();
                 let id = vp[slot];
-                if self.same_kix(unsafe &*(tp + id as usize), op, a, b, w, sg, k_ix) {
+                if self.same_kix(self.ts.at(id as usize), op, a, b, w, sg, k_ix) {
                     return id, slot;
                 }
                 m &= m - 1;
@@ -2140,8 +2137,8 @@ extend Terms {
         }
         self.bitty.push(fl);
         self.ts.push(t);
-        unsafe self.ix_ctrl.as_mut_ptr()[slot] = (h >> 57) as u8;
-        unsafe self.ix_vals.as_mut_ptr()[slot] = n;
+        self.ix_ctrl[slot] = (h >> 57) as u8;
+        self.ix_vals[slot] = n;
         if !self.ix_dirty_full {
             if self.ix_dirty.len() < 512 {
                 self.ix_dirty.push(slot as u32);
@@ -3626,7 +3623,7 @@ extend Terms {
         if unlikely(self.ix_ctrl.len() == 0) {
             return NONE;
         }
-        let h = self.key_parts(T_SEL, v, key, w, sg, unsafe &*self.nums.as_ptr());
+        let h = self.key_parts(T_SEL, v, key, w, sg, self.nums.at(0));
         let (hit, _) = self.probe_ix_kix(T_SEL, v, key, w, sg, 0, h);
         return hit;
     }
@@ -3924,10 +3921,13 @@ extend Terms {
             let nb = x.b as usize;
             if nb != 0 {
                 out.reserve(nb);
-                let ap = self.args.as_ptr();
+                let ap = self.args.as_slice();
                 let s = x.a as usize;
-                for j in s..s + nb {
-                    out.push(unsafe ap[j]);
+                if likely(s <= ap.len() && ap.len() - s >= nb) {
+                    let sub = ap[s..s + nb];
+                    for j in 0..nb {
+                        out.push(sub[j]);
+                    }
                 }
             }
             return;
@@ -3943,85 +3943,89 @@ extend Terms {
 }
 
 // Portable 128-bit SIMD bulk memory fill and copy helpers used across the prover modules.
-@inline
-pub(package) const fn simd_fill_u32(p: *mut u32, n: usize, val: u32) {
+@always_inline
+pub(package) const fn simd_fill_u32(p: []mut u32, val: u32) {
+    let n = p.len();
     let v = Simd::<u32, 4>::splat(val);
     let mut i: usize = 0;
     while n - i >= 16 {
-        unsafe simd::store_unaligned::<u32, 4>(p + i, v);
-        unsafe simd::store_unaligned::<u32, 4>(p + i + 4, v);
-        unsafe simd::store_unaligned::<u32, 4>(p + i + 8, v);
-        unsafe simd::store_unaligned::<u32, 4>(p + i + 12, v);
+        simd::store::<u32, 4>(p, i, v);
+        simd::store::<u32, 4>(p, i + 4, v);
+        simd::store::<u32, 4>(p, i + 8, v);
+        simd::store::<u32, 4>(p, i + 12, v);
         i += 16;
     }
     while n - i >= 4 {
-        unsafe simd::store_unaligned::<u32, 4>(p + i, v);
+        simd::store::<u32, 4>(p, i, v);
         i += 4;
     }
     while i < n {
-        unsafe p[i] = val;
+        p[i] = val;
         i += 1;
     }
 }
 
-@inline
-pub(package) const fn simd_fill_u64(p: *mut u64, n: usize, val: u64) {
+@always_inline
+pub(package) const fn simd_fill_u64(p: []mut u64, val: u64) {
+    let n = p.len();
     let v = Simd::<u64, 2>::splat(val);
     let mut i: usize = 0;
     while n - i >= 8 {
-        unsafe simd::store_unaligned::<u64, 2>(p + i, v);
-        unsafe simd::store_unaligned::<u64, 2>(p + i + 2, v);
-        unsafe simd::store_unaligned::<u64, 2>(p + i + 4, v);
-        unsafe simd::store_unaligned::<u64, 2>(p + i + 6, v);
+        simd::store::<u64, 2>(p, i, v);
+        simd::store::<u64, 2>(p, i + 2, v);
+        simd::store::<u64, 2>(p, i + 4, v);
+        simd::store::<u64, 2>(p, i + 6, v);
         i += 8;
     }
     while n - i >= 2 {
-        unsafe simd::store_unaligned::<u64, 2>(p + i, v);
+        simd::store::<u64, 2>(p, i, v);
         i += 2;
     }
     if i < n {
-        unsafe p[i] = val;
+        p[i] = val;
     }
 }
 
-@inline
-pub(package) const fn simd_copy_u32(dst: *mut u32, src: *const u32, n: usize) {
+@always_inline
+pub(package) const fn simd_copy_u32(dst: []mut u32, src: []u32) {
+    let n = dst.len().min(src.len());
     let mut i: usize = 0;
-    while i + 8 <= n {
-        let v0 = unsafe simd::load_unaligned::<u32, 4>(src + i);
-        let v1 = unsafe simd::load_unaligned::<u32, 4>(src + i + 4);
-        unsafe simd::store_unaligned::<u32, 4>(dst + i, v0);
-        unsafe simd::store_unaligned::<u32, 4>(dst + i + 4, v1);
+    while n - i >= 8 {
+        let v0 = simd::load::<u32, 4>(src, i);
+        let v1 = simd::load::<u32, 4>(src, i + 4);
+        simd::store::<u32, 4>(dst, i, v0);
+        simd::store::<u32, 4>(dst, i + 4, v1);
         i += 8;
     }
-    while i + 4 <= n {
-        let v = unsafe simd::load_unaligned::<u32, 4>(src + i);
-        unsafe simd::store_unaligned::<u32, 4>(dst + i, v);
+    while n - i >= 4 {
+        let v = simd::load::<u32, 4>(src, i);
+        simd::store::<u32, 4>(dst, i, v);
         i += 4;
     }
     while i < n {
-        unsafe dst[i] = unsafe src[i];
+        dst[i] = src[i];
         i += 1;
     }
 }
 
 @inline
-pub(package) const fn simd_copy_u64(dst: *mut u64, src: *const u64, n: usize) {
+pub(package) const fn simd_copy_u64(dst: []mut u64, src: []u64) {
+    let n = dst.len().min(src.len());
     let mut i: usize = 0;
-    while i + 4 <= n {
-        let v0 = unsafe simd::load_unaligned::<u64, 2>(src + i);
-        let v1 = unsafe simd::load_unaligned::<u64, 2>(src + i + 2);
-        unsafe simd::store_unaligned::<u64, 2>(dst + i, v0);
-        unsafe simd::store_unaligned::<u64, 2>(dst + i + 2, v1);
+    while n - i >= 4 {
+        let v0 = simd::load::<u64, 2>(src, i);
+        let v1 = simd::load::<u64, 2>(src, i + 2);
+        simd::store::<u64, 2>(dst, i, v0);
+        simd::store::<u64, 2>(dst, i + 2, v1);
         i += 4;
     }
-    while i + 2 <= n {
-        let v = unsafe simd::load_unaligned::<u64, 2>(src + i);
-        unsafe simd::store_unaligned::<u64, 2>(dst + i, v);
+    while n - i >= 2 {
+        let v = simd::load::<u64, 2>(src, i);
+        simd::store::<u64, 2>(dst, i, v);
         i += 2;
     }
     if i < n {
-        unsafe dst[i] = unsafe src[i];
+        dst[i] = src[i];
     }
 }
 
@@ -4074,7 +4078,7 @@ pub(package) fn vec_simd_fill_u32(v: &mut Vector<u32>, n: usize, val: u32) {
     } else {
         v.truncate_copy(n);
     }
-    simd_fill_u32(v.as_mut_ptr(), n, val);
+    simd_fill_u32(v.as_mut_slice(), val);
 }
 
 @inline
@@ -4089,7 +4093,7 @@ pub(package) fn vec_simd_fill_u64(v: &mut Vector<u64>, n: usize, val: u64) {
     } else {
         v.truncate_copy(n);
     }
-    simd_fill_u64(v.as_mut_ptr(), n, val);
+    simd_fill_u64(v.as_mut_slice(), val);
 }
 
 @inline
@@ -4107,17 +4111,18 @@ pub(package) fn vec_simd_fill_num_zero(v: &mut Vector<Num>, n: usize) {
 @inline
 pub(package) fn vec_simd_iota_u32(v: &mut Vector<u32>, n: usize) {
     vec_prep_u32(v, n);
-    let p = v.as_mut_ptr();
+    let p = v.as_mut_slice();
+    let m = p.len();
     let mut iv = Simd::<u32, 4>::from_array([0u32, 1u32, 2u32, 3u32]);
     let step4 = Simd::<u32, 4>::splat(4u32);
     let mut i: usize = 0;
-    while i + 4 <= n {
-        unsafe simd::store_unaligned::<u32, 4>(p + i, iv);
+    while m - i >= 4 {
+        simd::store::<u32, 4>(p, i, iv);
         iv = iv.wrapping_add(step4);
         i += 4;
     }
-    while i < n {
-        unsafe p[i] = i as u32;
+    while i < m {
+        p[i] = i as u32;
         i += 1;
     }
 }
@@ -4158,9 +4163,8 @@ extend HashU32U32 {
         }
         self.now = self.now.wrapping_add(1);
         if unlikely(self.now == 0) {
-            let p = self.slots.as_mut_ptr();
             for i in 0..self.slots.len() {
-                unsafe p[i].stamp = 0;
+                self.slots.index_mut(i).stamp = 0;
             }
             self.now = 1;
         }
@@ -4205,14 +4209,13 @@ extend HashU32U32 {
         let key = *k;
         let now = self.now;
         let mut i = HashU32U32::slot_of(key, mask);
-        let sp = self.slots.as_ptr();
         for _ in 0..cap {
-            let p = unsafe (sp + i);
-            if unsafe (*p).stamp != now {
+            let p = self.slots.at(i);
+            if p.stamp != now {
                 return None;
             }
-            if unsafe (*p).key == key {
-                return Some(unsafe &(*p).val);
+            if p.key == key {
+                return Some(&p.val);
             }
             i = i + 1 & mask;
         }
@@ -4236,22 +4239,20 @@ extend HashU32U32 {
         let mut nslots = Vector::<HashU32Slot>::with_capacity(new_cap);
         nslots.resize_default(new_cap);
         let now = self.now;
-        let osp = self.slots.as_ptr();
-        let nsp = nslots.as_mut_ptr();
         for j in 0..old_cap {
-            let oe = unsafe (osp + j);
-            if unsafe (*oe).stamp != now {
+            let oe = self.slots.at(j);
+            if oe.stamp != now {
                 continue;
             }
-            let key = unsafe (*oe).key;
-            let val = unsafe (*oe).val;
+            let key = oe.key;
+            let val = oe.val;
             let mut i = HashU32U32::slot_of(key, mask);
             for _ in 0..new_cap {
-                let ne = unsafe (nsp + i);
-                if unsafe (*ne).stamp == 0 {
-                    unsafe (*ne).stamp = 1;
-                    unsafe (*ne).key = key;
-                    unsafe (*ne).val = val;
+                let ne = nslots.index_mut(i);
+                if ne.stamp == 0 {
+                    ne.stamp = 1;
+                    ne.key = key;
+                    ne.val = val;
                     break;
                 }
                 i = i + 1 & mask;
@@ -4270,18 +4271,17 @@ extend HashU32U32 {
         let mask = cap - 1;
         let now = self.now;
         let mut i = HashU32U32::slot_of(k, mask);
-        let sp = self.slots.as_mut_ptr();
         for _ in 0..cap {
-            let p = unsafe (sp + i);
-            if unsafe (*p).stamp != now {
-                unsafe (*p).stamp = now;
-                unsafe (*p).key = k;
-                unsafe (*p).val = v;
+            let p = self.slots.index_mut(i);
+            if p.stamp != now {
+                p.stamp = now;
+                p.key = k;
+                p.val = v;
                 self.len += 1;
                 return;
             }
-            if unsafe (*p).key == k {
-                unsafe (*p).val = v;
+            if p.key == k {
+                p.val = v;
                 return;
             }
             i = i + 1 & mask;
@@ -4297,18 +4297,17 @@ extend HashU32U32 {
         let mask = cap - 1;
         let now = self.now;
         let mut i = HashU32U32::slot_of(k, mask);
-        let sp = self.slots.as_mut_ptr();
         for _ in 0..cap {
-            let p = unsafe (sp + i);
-            if unsafe (*p).stamp != now {
-                unsafe (*p).stamp = now;
-                unsafe (*p).key = k;
-                unsafe (*p).val = v;
+            let p = self.slots.index_mut(i);
+            if p.stamp != now {
+                p.stamp = now;
+                p.key = k;
+                p.val = v;
                 self.len += 1;
                 return v, true;
             }
-            if unsafe (*p).key == k {
-                return unsafe (*p).val, false;
+            if p.key == k {
+                return p.val, false;
             }
             i = i + 1 & mask;
         }
@@ -4378,9 +4377,8 @@ extend HybridU32Map {
         if self.fast.len() != 0 {
             self.now = self.now.wrapping_add(1);
             if unlikely(self.now == 0) {
-                let p = self.fast.as_mut_ptr();
                 for i in 0..self.fast.len() {
-                    unsafe p[i].stamp = 0;
+                    self.fast.index_mut(i).stamp = 0;
                 }
                 self.now = 1;
             }
@@ -4475,9 +4473,9 @@ extend HybridU32Map {
     pub(package) const fn get(self: &Self, k: &u32) Option<&u32> {
         let key = (*k) as usize;
         if likely(key < self.fast.len()) {
-            let p = unsafe (self.fast.as_ptr() + key);
-            if unsafe (*p).stamp == self.now {
-                return Some(unsafe &(*p).val);
+            let p = self.fast.at(key);
+            if p.stamp == self.now {
+                return Some(&p.val);
             }
             return None;
         }
@@ -4499,12 +4497,12 @@ extend HybridU32Map {
             if unlikely(ku >= self.fast.len()) {
                 self.grow_fast(ku);
             }
-            let p = unsafe (self.fast.as_mut_ptr() + ku);
-            if unsafe (*p).stamp != self.now {
-                unsafe (*p).stamp = self.now;
+            let p = self.fast.index_mut(ku);
+            if p.stamp != self.now {
+                p.stamp = self.now;
                 self.len += 1;
             }
-            unsafe (*p).val = v;
+            p.val = v;
             return;
         }
         self.insert_ovf(k, v);
@@ -4517,12 +4515,12 @@ extend HybridU32Map {
             if unlikely(ku >= self.fast.len()) {
                 self.grow_fast(ku);
             }
-            let p = unsafe (self.fast.as_mut_ptr() + ku);
-            if unsafe (*p).stamp == self.now {
-                return unsafe (*p).val, false;
+            let p = self.fast.index_mut(ku);
+            if p.stamp == self.now {
+                return p.val, false;
             }
-            unsafe (*p).stamp = self.now;
-            unsafe (*p).val = v;
+            p.stamp = self.now;
+            p.val = v;
             self.len += 1;
             return v, true;
         }
@@ -4566,9 +4564,8 @@ extend HashU32Set {
         }
         self.now = self.now.wrapping_add(1);
         if unlikely(self.now == 0) {
-            let p = self.slots.as_mut_ptr();
             for i in 0..self.slots.len() {
-                unsafe p[i].stamp = 0;
+                self.slots.index_mut(i).stamp = 0;
             }
             self.now = 1;
         }
@@ -4607,13 +4604,12 @@ extend HashU32Set {
         let key = *k;
         let now = self.now;
         let mut i = HashU32U32::slot_of(key, mask);
-        let sp = self.slots.as_ptr();
         for _ in 0..cap {
-            let p = unsafe (sp + i);
-            if unsafe (*p).stamp != now {
+            let p = self.slots.at(i);
+            if p.stamp != now {
                 return false;
             }
-            if unsafe (*p).key == key {
+            if p.key == key {
                 return true;
             }
             i = i + 1 & mask;
@@ -4633,20 +4629,18 @@ extend HashU32Set {
         let mut nslots = Vector::<HashU32SetSlot>::with_capacity(new_cap);
         nslots.resize_default(new_cap);
         let now = self.now;
-        let osp = self.slots.as_ptr();
-        let nsp = nslots.as_mut_ptr();
         for j in 0..old_cap {
-            let oe = unsafe (osp + j);
-            if unsafe (*oe).stamp != now {
+            let oe = self.slots.at(j);
+            if oe.stamp != now {
                 continue;
             }
-            let key = unsafe (*oe).key;
+            let key = oe.key;
             let mut i = HashU32U32::slot_of(key, mask);
             for _ in 0..new_cap {
-                let ne = unsafe (nsp + i);
-                if unsafe (*ne).stamp == 0 {
-                    unsafe (*ne).stamp = 1;
-                    unsafe (*ne).key = key;
+                let ne = nslots.index_mut(i);
+                if ne.stamp == 0 {
+                    ne.stamp = 1;
+                    ne.key = key;
                     break;
                 }
                 i = i + 1 & mask;
@@ -4665,16 +4659,15 @@ extend HashU32Set {
         let mask = cap - 1;
         let now = self.now;
         let mut i = HashU32U32::slot_of(k, mask);
-        let sp = self.slots.as_mut_ptr();
         for _ in 0..cap {
-            let p = unsafe (sp + i);
-            if unsafe (*p).stamp != now {
-                unsafe (*p).stamp = now;
-                unsafe (*p).key = k;
+            let p = self.slots.index_mut(i);
+            if p.stamp != now {
+                p.stamp = now;
+                p.key = k;
                 self.len += 1;
                 return;
             }
-            if unsafe (*p).key == k {
+            if p.key == k {
                 return;
             }
             i = i + 1 & mask;
@@ -4724,9 +4717,8 @@ extend HashU64U32 {
         }
         self.now = self.now.wrapping_add(1);
         if unlikely(self.now == 0) {
-            let p = self.slots.as_mut_ptr();
             for i in 0..self.slots.len() {
-                unsafe p[i].stamp = 0;
+                self.slots.index_mut(i).stamp = 0;
             }
             self.now = 1;
         }
@@ -4789,14 +4781,13 @@ extend HashU64U32 {
         let key = *k;
         let now = self.now;
         let mut i = HashU64U32::slot_of(key, mask);
-        let sp = self.slots.as_ptr();
         for _ in 0..cap {
-            let p = unsafe (sp + i);
-            if unsafe (*p).stamp != now {
+            let p = self.slots.at(i);
+            if p.stamp != now {
                 return None;
             }
-            if unsafe (*p).key == key {
-                return Some(unsafe &(*p).val);
+            if p.key == key {
+                return Some(&p.val);
             }
             i = i + 1 & mask;
         }
@@ -4815,22 +4806,20 @@ extend HashU64U32 {
         let mut nslots = Vector::<HashU64Slot>::with_capacity(new_cap);
         nslots.resize_default(new_cap);
         let now = self.now;
-        let osp = self.slots.as_ptr();
-        let nsp = nslots.as_mut_ptr();
         for j in 0..old_cap {
-            let oe = unsafe (osp + j);
-            if unsafe (*oe).stamp != now {
+            let oe = self.slots.at(j);
+            if oe.stamp != now {
                 continue;
             }
-            let key = unsafe (*oe).key;
-            let val = unsafe (*oe).val;
+            let key = oe.key;
+            let val = oe.val;
             let mut i = HashU64U32::slot_of(key, mask);
             for _ in 0..new_cap {
-                let ne = unsafe (nsp + i);
-                if unsafe (*ne).stamp == 0 {
-                    unsafe (*ne).stamp = 1;
-                    unsafe (*ne).key = key;
-                    unsafe (*ne).val = val;
+                let ne = nslots.index_mut(i);
+                if ne.stamp == 0 {
+                    ne.stamp = 1;
+                    ne.key = key;
+                    ne.val = val;
                     break;
                 }
                 i = i + 1 & mask;
@@ -4860,18 +4849,17 @@ extend HashU64U32 {
         let mask = cap - 1;
         let now = self.now;
         let mut i = HashU64U32::slot_of(k, mask);
-        let sp = self.slots.as_mut_ptr();
         for _ in 0..cap {
-            let p = unsafe (sp + i);
-            if unsafe (*p).stamp != now {
-                unsafe (*p).stamp = now;
-                unsafe (*p).key = k;
-                unsafe (*p).val = v;
+            let p = self.slots.index_mut(i);
+            if p.stamp != now {
+                p.stamp = now;
+                p.key = k;
+                p.val = v;
                 self.len += 1;
                 return;
             }
-            if unsafe (*p).key == k {
-                unsafe (*p).val = v;
+            if p.key == k {
+                p.val = v;
                 return;
             }
             i = i + 1 & mask;
@@ -4887,17 +4875,16 @@ extend HashU64U32 {
         let mask = cap - 1;
         let now = self.now;
         let mut i = HashU64U32::slot_of(k, mask);
-        let sp = self.slots.as_mut_ptr();
         for _ in 0..cap {
-            let p = unsafe (sp + i);
-            if unsafe (*p).stamp != now {
-                unsafe (*p).stamp = now;
-                unsafe (*p).key = k;
-                unsafe (*p).val = v;
+            let p = self.slots.index_mut(i);
+            if p.stamp != now {
+                p.stamp = now;
+                p.key = k;
+                p.val = v;
                 self.len += 1;
                 return true;
             }
-            if unsafe (*p).key == k {
+            if p.key == k {
                 return false;
             }
             i = i + 1 & mask;
@@ -4914,18 +4901,17 @@ extend HashU64U32 {
         let mask = cap - 1;
         let now = self.now;
         let mut i = HashU64U32::slot_of(k, mask);
-        let sp = self.slots.as_mut_ptr();
         for _ in 0..cap {
-            let p = unsafe (sp + i);
-            if unsafe (*p).stamp != now {
-                unsafe (*p).stamp = now;
-                unsafe (*p).key = k;
-                unsafe (*p).val = v;
+            let p = self.slots.index_mut(i);
+            if p.stamp != now {
+                p.stamp = now;
+                p.key = k;
+                p.val = v;
                 self.len += 1;
                 return v, true;
             }
-            if unsafe (*p).key == k {
-                return unsafe (*p).val, false;
+            if p.key == k {
+                return p.val, false;
             }
             i = i + 1 & mask;
         }
@@ -4966,18 +4952,18 @@ pub(package) const fn gcd_u64(a0: u64, b0: u64) u64 {
 }
 
 @inline
-pub(package) const fn fill_u8(v: &mut Vector<u8>, byte: u8) {
+pub(package) fn fill_u8(v: &mut Vector<u8>, byte: u8) {
     let n = v.len();
     if n != 0 {
-        unsafe ptr::write_bytes(v.as_mut_ptr(), byte, n);
+        v.assign_fill(n, byte);
     }
 }
 
 @inline
-pub(package) const fn zero_vec<T: Copy>(v: &mut Vector<T>) {
+pub(package) fn zero_vec<T: Copy + Default>(v: &mut Vector<T>) {
     let n = v.len();
     if n != 0 {
-        unsafe ptr::write_bytes(v.as_mut_ptr(), 0, n);
+        v.assign_fill(n, T::default());
     }
 }
 
@@ -5397,16 +5383,16 @@ pub(package) fn merge_terms(v: &mut Vector<LinTerm>, s: usize, e: usize) Option<
     if n == 0 {
         return Some(s);
     }
-    let vp = v.as_mut_slice();
+    let vp = v.index_range_mut(s..e);
     if n == 1 {
-        if vp[s].c.is_zero() {
+        if vp[0].c.is_zero() {
             return Some(s);
         }
         return Some(e);
     }
     if n == 2 {
-        let mut a = vp[s];
-        let b = vp[s + 1];
+        let mut a = vp[0];
+        let b = vp[1];
         if a.atom == b.atom {
             if ((a.c.raw | b.c.raw) & 1) == 0 {
                 let sum = (a.c.raw as i64 >> 1) + (b.c.raw as i64 >> 1);
@@ -5415,7 +5401,7 @@ pub(package) fn merge_terms(v: &mut Vector<LinTerm>, s: usize, e: usize) Option<
                         return Some(s);
                     }
                     a.c = Num { raw: sum as u64 << 1 };
-                    vp[s] = a;
+                    vp[0] = a;
                     return Some(s + 1);
                 }
             }
@@ -5428,30 +5414,36 @@ pub(package) fn merge_terms(v: &mut Vector<LinTerm>, s: usize, e: usize) Option<
             if a.c.is_zero() {
                 return Some(s);
             }
-            vp[s] = a;
+            vp[0] = a;
             return Some(s + 1);
         }
         if a.atom > b.atom {
-            vp[s] = b;
-            vp[s + 1] = a;
+            vp[0] = b;
+            vp[1] = a;
         }
-        let mut o = s;
-        if !vp[s].c.is_zero() {
+        let mut o: usize = 0;
+        if !vp[0].c.is_zero() {
             o += 1;
         }
-        if !vp[s + 1].c.is_zero() {
-            if o != s + 1 {
-                vp[o] = vp[s + 1];
+        if !vp[1].c.is_zero() {
+            if o != 1 {
+                vp[o] = vp[1];
             }
             o += 1;
         }
-        return Some(o);
+        return Some(s + o);
     }
+    return merge_terms_many(vp, s);
+}
+
+@noinline
+fn merge_terms_many(vp: []mut LinTerm, s: usize) Option<usize> {
+    let n = vp.len();
     if n <= 32 {
-        for j in s + 1..e {
+        for j in 1..n {
             let x = vp[j];
             let mut q = j;
-            while q > s && vp[q - 1].atom > x.atom {
+            while q > 0 && vp[q - 1].atom > x.atom {
                 vp[q] = vp[q - 1];
                 q -= 1;
             }
@@ -5459,7 +5451,7 @@ pub(package) fn merge_terms(v: &mut Vector<LinTerm>, s: usize, e: usize) Option<
         }
     } else {
         let mut sorted = true;
-        for j in s + 1..e {
+        for j in 1..n {
             if vp[j - 1].atom > vp[j].atom {
                 sorted = false;
                 break;
@@ -5467,20 +5459,19 @@ pub(package) fn merge_terms(v: &mut Vector<LinTerm>, s: usize, e: usize) Option<
         }
         if !sorted {
             // In-place heapsort by `atom` (zero heap allocations).
-            let bp = &mut vp[s..e];
             let mut start = n / 2;
             while start > 0 {
                 start -= 1;
                 let mut root = start;
                 while root * 2 + 1 < n {
                     let mut child = root * 2 + 1;
-                    if child + 1 < n && bp[child].atom < bp[child + 1].atom {
+                    if child + 1 < n && vp[child].atom < vp[child + 1].atom {
                         child += 1;
                     }
-                    if bp[root].atom < bp[child].atom {
-                        let tmp = bp[root];
-                        bp[root] = bp[child];
-                        bp[child] = tmp;
+                    if vp[root].atom < vp[child].atom {
+                        let tmp = vp[root];
+                        vp[root] = vp[child];
+                        vp[child] = tmp;
                         root = child;
                     } else {
                         break;
@@ -5490,19 +5481,19 @@ pub(package) fn merge_terms(v: &mut Vector<LinTerm>, s: usize, e: usize) Option<
             let mut end = n;
             while end > 1 {
                 end -= 1;
-                let tmp = bp[end];
-                bp[end] = bp[0];
-                bp[0] = tmp;
+                let tmp = vp[end];
+                vp[end] = vp[0];
+                vp[0] = tmp;
                 let mut root = 0usize;
                 while root * 2 + 1 < end {
                     let mut child = root * 2 + 1;
-                    if child + 1 < end && bp[child].atom < bp[child + 1].atom {
+                    if child + 1 < end && vp[child].atom < vp[child + 1].atom {
                         child += 1;
                     }
-                    if bp[root].atom < bp[child].atom {
-                        let t2 = bp[root];
-                        bp[root] = bp[child];
-                        bp[child] = t2;
+                    if vp[root].atom < vp[child].atom {
+                        let t2 = vp[root];
+                        vp[root] = vp[child];
+                        vp[child] = t2;
                         root = child;
                     } else {
                         break;
@@ -5511,12 +5502,12 @@ pub(package) fn merge_terms(v: &mut Vector<LinTerm>, s: usize, e: usize) Option<
             }
         }
     }
-    let mut o = s;
-    let mut j = s;
-    while j < e {
+    let mut o: usize = 0;
+    let mut j: usize = 0;
+    while j < n {
         let mut x = vp[j];
         j += 1;
-        while j < e && vp[j].atom == x.atom {
+        while j < n && vp[j].atom == x.atom {
             let c2 = vp[j].c;
             if ((x.c.raw | c2.raw) & 1) == 0 {
                 let sum = (x.c.raw as i64 >> 1) + (c2.raw as i64 >> 1);
@@ -5539,7 +5530,7 @@ pub(package) fn merge_terms(v: &mut Vector<LinTerm>, s: usize, e: usize) Option<
             o += 1;
         }
     }
-    return Some(o);
+    return Some(s + o);
 }
 
 // `sum(c * atom) + k <= 0`, its terms [start, start + len) of a pool, sorted by atom.
@@ -5701,11 +5692,12 @@ const fn sort_u64_small(p: []mut u64) {
     if n <= 8 {
         for i in 4..n {
             let mut j = i;
-            for _k in 0..8 {
-                if j == 0 {
-                    break;
-                }
-                cswap_u64_slice(p, j - 1, j);
+            while j > 0 {
+                let a = p[j - 1];
+                let b = p[j];
+                let lt = b < a;
+                p[j - 1] = pick(lt, b, a);
+                p[j] = pick(lt, a, b);
                 j -= 1;
             }
         }
@@ -5715,10 +5707,7 @@ const fn sort_u64_small(p: []mut u64) {
         let key = p[i];
         if key < p[i - 1] {
             let mut j = i;
-            for _k in 0..48 {
-                if j == 0 || p[j - 1] <= key {
-                    break;
-                }
+            while j > 0 && p[j - 1] > key {
                 p[j] = p[j - 1];
                 j -= 1;
             }
@@ -5753,15 +5742,12 @@ const fn prefix_sum_256_u32(p: &mut [u32; 256]) {
 const fn radix_pass_u64(src: []u64, dst: []mut u64, sh: u64, c: &mut [u32; 256]) {
     let n = src.len();
     let mut i: usize = 0;
-    while i + 4 <= n {
-        let v0 = src[i];
-        let v1 = src[i + 1];
-        let v2 = src[i + 2];
-        let v3 = src[i + 3];
-        c[(v0 >> sh & 0xFF) as usize] += 1;
-        c[(v1 >> sh & 0xFF) as usize] += 1;
-        c[(v2 >> sh & 0xFF) as usize] += 1;
-        c[(v3 >> sh & 0xFF) as usize] += 1;
+    while n - i >= 4 {
+        let s = src[i..i + 4];
+        c[(s[0] >> sh & 0xFF) as usize] += 1;
+        c[(s[1] >> sh & 0xFF) as usize] += 1;
+        c[(s[2] >> sh & 0xFF) as usize] += 1;
+        c[(s[3] >> sh & 0xFF) as usize] += 1;
         i += 4;
     }
     while i < n {
@@ -5770,24 +5756,25 @@ const fn radix_pass_u64(src: []u64, dst: []mut u64, sh: u64, c: &mut [u32; 256])
     }
     prefix_sum_256_u32(c);
     i = 0;
-    while i + 2 <= n {
-        let v0 = src[i];
-        let v1 = src[i + 1];
-        let d0 = (v0 >> sh & 0xFF) as usize;
-        let pos0 = c[d0] as usize;
-        c[d0] = (pos0 + 1) as u32;
+    while n - i >= 2 {
+        let s = src[i..i + 2];
+        let v0 = s[0];
+        let v1 = s[1];
+        let p0 = &mut c[(v0 >> sh & 0xFF) as usize];
+        let pos0 = (*p0) as usize;
+        *p0 = p0.wrapping_add(1);
         dst[pos0] = v0;
-        let d1 = (v1 >> sh & 0xFF) as usize;
-        let pos1 = c[d1] as usize;
-        c[d1] = (pos1 + 1) as u32;
+        let p1 = &mut c[(v1 >> sh & 0xFF) as usize];
+        let pos1 = (*p1) as usize;
+        *p1 = p1.wrapping_add(1);
         dst[pos1] = v1;
         i += 2;
     }
     if i < n {
         let v = src[i];
-        let d = (v >> sh & 0xFF) as usize;
-        let pos = c[d] as usize;
-        c[d] = (pos + 1) as u32;
+        let p = &mut c[(v >> sh & 0xFF) as usize];
+        let pos = (*p) as usize;
+        *p = p.wrapping_add(1);
         dst[pos] = v;
     }
 }
@@ -5806,7 +5793,7 @@ const fn radix_sort_u64_into(p: []mut u64, diff: u64, buf: []mut u64) {
             continue;
         }
         if !first_pass {
-            simd_fill_u32(&mut cnt[0], 256, 0);
+            simd_fill_u32(&mut cnt[0..256], 0);
         }
         first_pass = false;
         if !flipped {
@@ -5817,7 +5804,7 @@ const fn radix_sort_u64_into(p: []mut u64, diff: u64, buf: []mut u64) {
         flipped = !flipped;
     }
     if flipped {
-        simd_copy_u64(p.as_mut_ptr(), buf.as_ptr(), n);
+        simd_copy_u64(p, buf[0..n].as_slice());
     }
 }
 
@@ -6129,16 +6116,16 @@ const fn block_partition_u64(p: []mut u64, lo: usize, hi: usize) usize {
     let pivot2 = Simd::<u64, 2>::splat(pivot);
     let mut l = lo;
     let mut r = hi;
-    let ptr = p.as_ptr();
     for _blk in 0..len {
         if r - l < 128 {
             break;
         }
         if num_l == 0 {
             start_l = 0;
+            let ps = p.as_slice();
             let mut k: usize = 0;
             while k < 64 {
-                let v = unsafe simd::load_unaligned::<u64, 2>(ptr + l + k);
+                let v = simd::load::<u64, 2>(ps, l + k);
                 let m = v.greater_equal(pivot2).to_bits() as usize;
                 off_l[num_l] = k as u8;
                 num_l += m & 1;
@@ -6149,9 +6136,10 @@ const fn block_partition_u64(p: []mut u64, lo: usize, hi: usize) usize {
         }
         if num_r == 0 {
             start_r = 0;
+            let ps = p.as_slice();
             let mut k: usize = 0;
             while k < 64 {
-                let v = unsafe simd::load_unaligned::<u64, 2>(ptr + r - 2 - k);
+                let v = simd::load::<u64, 2>(ps, r - 2 - k);
                 let m = v.less_equal(pivot2).to_bits() as usize;
                 off_r[num_r] = k as u8;
                 num_r += m >> 1 & 1;

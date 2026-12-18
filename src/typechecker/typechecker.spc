@@ -196,8 +196,10 @@ pub(package) struct PStep {
 pub(package) struct BoundIface {
     pub(package) iface: DefId,
     pub(package) n: u8,
-    pub(package) args: [TypeId; 8],
+    pub(package) args: Tys8,
 }
+
+const EMPTY_TYS: Tys8 = Tys8 {};
 
 /// One enclosing loop of the statement under check: its label, node, and `break <value>` type.
 pub(package) struct LoopEntry {
@@ -808,10 +810,9 @@ pub(package) struct TypeChecker<'a> {
     // in borrow_dead_after; answers are identical by construction.
     pub(package) last_use: Vector<NodeId>,
     pub(package) last_use_built: bool,
-    /// The module's shared table (`Ast.last_use`) when it is there: read in place of `last_use`,
-    /// never written (no resolution is added after the type check).
-    pub(package) last_use_view: *const NodeId,
-    pub(package) last_use_vn: usize,
+    /// Whether to read the module's shared table (`Ast.last_use`) in place of `last_use`
+    /// (never written: no resolution is added after the type check).
+    pub(package) last_use_shared: bool,
     // Presence bitset mirroring moved[0..nmoved] (bit index = decl NodeId), so is_moved is
     // O(1) per identifier. Kept in sync at every moved[] mutation site.
     pub(package) moved_bits: Vector<u64>,
@@ -840,16 +841,16 @@ pub(package) struct TypeChecker<'a> {
     pub(package) loop_stack: [LoopEntry; 32],
 }
 
-fn ph_lookup(package: *mut loader::Package, name: str) loader::LookupHit {
-    return unsafe (*package).prelude_lookup(name, true);
+fn ph_lookup(pkg: &loader::Package, name: str) loader::LookupHit {
+    return pkg.prelude_lookup(name, true);
 }
 
 // The prelude `TupleN` of every arity N, at index N.
-fn ph_tuples(package: *mut loader::Package) [loader::LookupHit; TUPLE_MAX + 1] {
+fn ph_tuples(pkg: &loader::Package) [loader::LookupHit; TUPLE_MAX + 1] {
     let mut hs = [loader::LookupHit { node: NODE_NONE, mid: 0 }; TUPLE_MAX + 1];
     for n in 2..TUPLE_MAX + 1 {
         let name = format("Tuple{}", n);
-        hs[n as usize] = ph_lookup(package, &name);
+        hs[n as usize] = ph_lookup(pkg, &name);
     }
     return hs;
 }
@@ -1429,8 +1430,9 @@ const fn it_conv_join(a: *mut Ast, from: TypeId, to: TypeId) bool {
     if from == TYPE_NONE || to == TYPE_NONE {
         return false;
     }
-    let f = *unsafe (&*a).type_at(from);
-    let t = *unsafe (&*a).type_at(to);
+    let ar = unsafe &*a;
+    let f = *ar.type_at(from);
+    let t = *ar.type_at(to);
     if f.kind == TypeKind::TYPE_NEVER {
         return true;
     }
@@ -1446,9 +1448,9 @@ const fn it_conv_join(a: *mut Ast, from: TypeId, to: TypeId) bool {
 }
 
 // Shared integer-literal base-prefix detection: returns (base, prefix chars consumed).
-const fn lit_base_prefix(p: *const u8, len: usize) (u64, usize) {
-    if len >= 2 && unsafe p[0] == b'0' {
-        let c1 = unsafe p[1] | 0x20u8;
+const fn lit_base_prefix(s: str) (u64, usize) {
+    if s.len() >= 2 && s[0] == b'0' {
+        let c1 = s[1] | 0x20u8;
         if c1 == b'x' {
             return (16u64, 2);
         }
@@ -1469,12 +1471,12 @@ const fn hex_digit(c: u8) u32 {
     return (c | 0x20u8) - b'a' + 10u8;
 }
 
-// The value of the integer-literal digits `p[0..len)` in `base`, underscores skipped. False when a
+// The value of the integer-literal digits `s` in `base`, underscores skipped. False when a
 // character is not a digit of `base` or the value exceeds `max`.
-const fn lit_digits(p: *const u8, len: usize, base: u64, max: u64, out: &mut u64) bool {
+const fn lit_digits(s: str, base: u64, max: u64, out: &mut u64) bool {
     let mut acc: u64 = 0;
-    for i in 0..len {
-        let ch = unsafe p[i];
+    for i in 0..s.len() {
+        let ch = s[i];
         if ch == b'_' {
             continue;
         }
@@ -1625,6 +1627,8 @@ extend<'a> TypeChecker<'a> {
     /// Ownership: borrows `ast` (the module keeps it); `package` is a borrowed raw pointer.
     pub(package) fn new(ast: *mut Ast, source: str, package: *mut loader::Package) TypeChecker {
         assert(package != null, "a type checker reads through its package");
+        let pkg = unsafe &*package;
+        let a = unsafe &*ast;
         let mut t = TypeChecker {
             ast: ast,
             source: source,
@@ -1661,39 +1665,38 @@ extend<'a> TypeChecker<'a> {
             dfr_let: NODE_NONE,
             dfr_wild: NODE_NONE,
             mark_n: cell::Cell::<u32>::new(0),
-            ph_str: ph_lookup(package, "str"),
-            ph_string: ph_lookup(package, "String"),
-            ph_unsafecell: ph_lookup(package, "UnsafeCell"),
-            ph_hash: ph_lookup(package, "Hash"),
-            ph_bhash: ph_lookup(package, "BuildHasher"),
-            ph_ord: ph_lookup(package, "Ord"),
-            ph_send: ph_lookup(package, "Send"),
-            ph_sync: ph_lookup(package, "Sync"),
-            ph_copy: ph_lookup(package, "Copy"),
-            ph_free: ph_lookup(package, "Free"),
-            ph_fnptr: ph_lookup(package, "FnPtr"),
-            ph_zeroable: ph_lookup(package, "Zeroable"),
-            ph_allocator: ph_lookup(package, "Allocator"),
-            ph_slice: ph_lookup(package, "Slice"),
-            ph_slicemut: ph_lookup(package, "SliceMut"),
-            ph_range: ph_lookup(package, "Range"),
-            ph_box: ph_lookup(package, "Box"),
-            ph_global: ph_lookup(package, "Global"),
-            ph_tuple: ph_tuples(package),
-            ph_option: ph_lookup(package, "Option"),
-            ph_result: ph_lookup(package, "Result"),
-            ph_uint: ph_lookup(package, "UInt"),
-            ph_int: ph_lookup(package, "Int"),
-            has_gen_syntax: unsafe (&*package).has_gen_syntax,
+            ph_str: ph_lookup(pkg, "str"),
+            ph_string: ph_lookup(pkg, "String"),
+            ph_unsafecell: ph_lookup(pkg, "UnsafeCell"),
+            ph_hash: ph_lookup(pkg, "Hash"),
+            ph_bhash: ph_lookup(pkg, "BuildHasher"),
+            ph_ord: ph_lookup(pkg, "Ord"),
+            ph_send: ph_lookup(pkg, "Send"),
+            ph_sync: ph_lookup(pkg, "Sync"),
+            ph_copy: ph_lookup(pkg, "Copy"),
+            ph_free: ph_lookup(pkg, "Free"),
+            ph_fnptr: ph_lookup(pkg, "FnPtr"),
+            ph_zeroable: ph_lookup(pkg, "Zeroable"),
+            ph_allocator: ph_lookup(pkg, "Allocator"),
+            ph_slice: ph_lookup(pkg, "Slice"),
+            ph_slicemut: ph_lookup(pkg, "SliceMut"),
+            ph_range: ph_lookup(pkg, "Range"),
+            ph_box: ph_lookup(pkg, "Box"),
+            ph_global: ph_lookup(pkg, "Global"),
+            ph_tuple: ph_tuples(pkg),
+            ph_option: ph_lookup(pkg, "Option"),
+            ph_result: ph_lookup(pkg, "Result"),
+            ph_uint: ph_lookup(pkg, "UInt"),
+            ph_int: ph_lookup(pkg, "Int"),
+            has_gen_syntax: pkg.has_gen_syntax,
             gen_origin_mod: 0xFFFF,
         };
         t.icx.sv.ast = ast;
-        for i in 0..unsafe (&*package).modules.len() {
-            t.has_reg = t.has_reg || unsafe (&*package).modules[i].ast.get_ref().has_c_value;
+        for i in 0..pkg.modules.len() {
+            t.has_reg = t.has_reg || pkg.modules[i].ast.get_ref().has_c_value;
         }
-        if unsafe (&*ast).last_use.len() != 0 {
-            t.last_use_view = unsafe (&*ast).last_use.as_ptr();
-            t.last_use_vn = unsafe (&*ast).last_use.len();
+        if a.last_use.len() != 0 {
+            t.last_use_shared = true;
             t.last_use_built = true;
         }
         return t;
@@ -1717,6 +1720,11 @@ extend<'a> TypeChecker<'a> {
     @always_inline
     pub(package) const fn pkg(self: &Self) &loader::Package {
         return unsafe &*self.package;
+    }
+    /// Borrow the owning package mutably.
+    @always_inline
+    pub(package) const fn pkg_mut(self: &mut Self) &mut loader::Package {
+        return unsafe &mut *self.package;
     }
     /// Borrow module `m`'s Ast immutably (read-only syntax/resolutions for foreign modules).
     @always_inline
@@ -1953,12 +1961,9 @@ extend<'a> TypeChecker<'a> {
         let lr = n.as_data.literal.raw;
         let mut endd = lr.end;
         ast_numeric_suffix(src, lr.start, lr.end, &mut endd);
-        let mut p = unsafe (src.ptr() + lr.start as usize);
-        let mut len = (endd - lr.start) as usize;
-        let (base, skip) = lit_base_prefix(p, len);
-        p = unsafe (p + skip);
-        len = len - skip;
-        return lit_digits(p, len, base, 0xFFFFFFFFFFFFFFFFu64, out);
+        let b = src.slice(lr.start as usize, endd as usize);
+        let (base, skip) = lit_base_prefix(b);
+        return lit_digits(b.slice(skip, b.len()), base, 0xFFFFFFFFFFFFFFFFu64, out);
     }
 
     // An operation that requires 'unsafe': counts against the innermost active marker (for the
@@ -2491,10 +2496,15 @@ extend<'a> TypeChecker<'a> {
     fn tc_attr(self: &Self, m: ModuleId, owner: NodeId, kind: AttrKind) *const Attr {
         return self.mod_ast_ref(m).attr_of(owner, kind);
     }
+    fn tc_attr_ref(self: &Self, m: ModuleId, owner: NodeId, kind: AttrKind) Option<&Attr> {
+        return self.mod_ast_ref(m).attr_ref(owner, kind);
+    }
     // Whether `owner`'s `@unsafe(...)` lists `claim` (UNSAFE_SAFE or UNSAFE_CONST).
     fn tc_unsafe_claim(self: &Self, m: ModuleId, owner: NodeId, claim: u32) bool {
-        let at = self.tc_attr(m, owner, AttrKind::ATTR_UNSAFE);
-        return at != null && (unsafe (*at).arg & claim) != 0;
+        if let Some(at) = self.tc_attr_ref(m, owner, AttrKind::ATTR_UNSAFE) {
+            return (at.arg & claim) != 0;
+        }
+        return false;
     }
     // Walk `t` (through pointer/ref/slice/array/instance args) for one of five properties:
     // mode 0: mentions `@no_const`; mode 1: contains a raw pointer; mode 2: is or holds a borrow;
@@ -2761,11 +2771,14 @@ extend<'a> TypeChecker<'a> {
     // (and '+' in a Mach-O attribute list), so it is one token for every assembler. WebAssembly puts
     // every function in its code section: only a `static mut` takes one there.
     fn tc_check_link_section(self: &mut Self, owner: NodeId, is_fn: bool) {
-        let at = self.tc_attr(self.cur_module(), owner, AttrKind::ATTR_UNSAFE);
-        if at == null || (unsafe (*at).arg & UNSAFE_LINK_SECTION) == 0 {
+        let sp = if let Some(at) = self.tc_attr_ref(self.cur_module(), owner, AttrKind::ATTR_UNSAFE) {
+            if (at.arg & UNSAFE_LINK_SECTION) == 0 {
+                return;
+            }
+            at.str_span
+        } else {
             return;
-        }
-        let sp = unsafe (*at).str_span;
+        };
         let name = diag::span_str(self.source, sp.start, sp.end);
         let sections = tgt::obj_of(self.pkg().build_target).sections;
         let macho = sections == tgt::SEC_MACHO;
@@ -2883,16 +2896,16 @@ extend<'a> TypeChecker<'a> {
         ext: NodeId,
         ea: &Tys8,
         g: i32,
-        ps: *mut DefId,
-        ts: *mut TypeId,
+        ps: &mut Defs8,
+        ts: &mut Tys8,
         k: &mut i32,
     ) {
         let a = self.mod_ast_ref(m);
         let ig = a.ext(ext).extend_def.generics;
         for i in 0..g {
             if ea[i as usize] != TYPE_NONE && *k < 8 {
-                unsafe ps[(*k) as usize] = DefId { module: m, node: a.list(ig)[i as usize] };
-                unsafe ts[(*k) as usize] = ea[i as usize];
+                ps[(*k) as usize] = DefId { module: m, node: a.list(ig)[i as usize] };
+                ts[(*k) as usize] = ea[i as usize];
                 *k = *k + 1;
             }
         }
@@ -2905,14 +2918,14 @@ extend<'a> TypeChecker<'a> {
         self: &mut Self,
         m: ModuleId,
         ext: NodeId,
-        args: *const TypeId,
+        args: &Tys8,
         n: i32,
-        ps: *mut DefId,
-        ts: *mut TypeId,
+        ps: &mut Defs8,
+        ts: &mut Tys8,
         k: &mut i32,
     ) {
         let mut ea = Tys8 {};
-        let g = self.tc_ext_args(m, ext, args, n, &mut ea[0]);
+        let g = self.tc_ext_args(m, ext, args, n, &mut ea);
         self.frame_ext_push(m, ext, &ea, g, ps, ts, k);
     }
 
@@ -2954,7 +2967,7 @@ extend<'a> TypeChecker<'a> {
                 np += 1;
             }
             let before = *ka;
-            self.tc_solve_open(md.module, ext, ka, kn, &pats[0], &vals[0], np);
+            self.tc_solve_open(md.module, ext, ka, kn, pats.as_slice()[0..np as usize], vals.as_slice()[0..np as usize]);
             for i in 0..kn {
                 let gid = self.mod_ast_ref(md.module).list(gens)[i as usize];
                 if before[i as usize] != TYPE_NONE {
@@ -2990,7 +3003,7 @@ extend<'a> TypeChecker<'a> {
                 n += 1;
             }
         }
-        self.ast_mut().set_type_args(id, &all[0], n as u8);
+        self.ast_mut().set_type_args(id, all.as_slice()[0..n as usize]);
     }
 
     // `frame_ext` for receiver type `recv` (`tc_ext_bind`): a generic extend binds its target
@@ -3000,12 +3013,12 @@ extend<'a> TypeChecker<'a> {
         m: ModuleId,
         ext: NodeId,
         recv: TypeId,
-        ps: *mut DefId,
-        ts: *mut TypeId,
+        ps: &mut Defs8,
+        ts: &mut Tys8,
         k: &mut i32,
     ) {
         let mut ea = Tys8 {};
-        let g = self.tc_ext_bind(m, ext, recv, &mut ea[0]);
+        let g = self.tc_ext_bind(m, ext, recv, &mut ea);
         self.frame_ext_push(m, ext, &ea, g, ps, ts, k);
     }
 
@@ -3035,7 +3048,7 @@ extend<'a> TypeChecker<'a> {
     // Each argument the target constrains binds by its kind (`xarg_of`): a bare parameter takes the
     // instance's argument, a form `{c * N + k}` gives N the value that makes it equal the instance's
     // (`tc_ext_solve`), and an argument that names no parameter must equal the instance's.
-    fn tc_ext_args(self: &mut Self, m: ModuleId, ext: NodeId, ta: *const TypeId, tn: i32, out: *mut TypeId) i32 {
+    fn tc_ext_args(self: &mut Self, m: ModuleId, ext: NodeId, ta: &Tys8, tn: i32, out: &mut Tys8) i32 {
         let gens = self.mod_ast_ref(m).ext(ext).extend_def.generics;
         let g = pick(gens.len < 8, gens.len, 8) as i32;
         let pat = self.tc_ext_pattern(m, ext);
@@ -3046,7 +3059,7 @@ extend<'a> TypeChecker<'a> {
         if self.tc_ext_identity(m, ext) {
             let mut i: i32 = 0;
             while i < g && i < tn {
-                unsafe out[i as usize] = unsafe ta[i as usize];
+                out[i as usize] = ta[i as usize];
                 i += 1;
             }
             if free == 0 {
@@ -3054,7 +3067,7 @@ extend<'a> TypeChecker<'a> {
             }
             // A target without arguments: the interface's arguments solve every parameter.
             while i < g {
-                unsafe out[i as usize] = TYPE_NONE;
+                out[i as usize] = TYPE_NONE;
                 i += 1;
             }
             return g;
@@ -3063,14 +3076,14 @@ extend<'a> TypeChecker<'a> {
         let _ = self.ast_ref().targs_of(pat, &mut it);
         let np = ext_arity(self.mod_ast_ref(m), ext, it.n);
         for i in 0..g {
-            unsafe out[i as usize] = TYPE_NONE;
+            out[i as usize] = TYPE_NONE;
         }
         for j in 0..np {
             if j as i32 >= tn {
                 return -1;
             }
-            let pj = unsafe it.args[j as usize];
-            let r = unsafe ta[j as usize];
+            let pj = it.args[j as usize];
+            let r = ta[j as usize];
             let x = xarg_of(self.ast_ref(), pj, self.mod_ast_ref(m), m, gens);
             if x.kind == XA_FIXED {
                 if pj != r {
@@ -3088,14 +3101,14 @@ extend<'a> TypeChecker<'a> {
             if v == TYPE_NONE || x.par as i32 >= g {
                 return -1;
             }
-            let prev = unsafe out[x.par as usize];
+            let prev = out[x.par as usize];
             if prev != TYPE_NONE && prev != v {
                 return -1;
             }
-            unsafe out[x.par as usize] = v;
+            out[x.par as usize] = v;
         }
         for i in 0..g {
-            if unsafe out[i as usize] == TYPE_NONE && (free >> i as u64 & 1u64) == 0 {
+            if out[i as usize] == TYPE_NONE && (free >> i as u64 & 1u64) == 0 {
                 return -1;
             }
         }
@@ -3107,7 +3120,7 @@ extend<'a> TypeChecker<'a> {
     // generic extend binds its target parameter to `recv` and applies when the parameter's bounds hold
     // for it; another binds what its target solves from `recv`'s instance (`tc_ext_args`). The
     // parameters only the interface's arguments name stay TYPE_NONE.
-    fn tc_ext_bind(self: &mut Self, m: ModuleId, ext: NodeId, recv: TypeId, out: *mut TypeId) i32 {
+    fn tc_ext_bind(self: &mut Self, m: ModuleId, ext: NodeId, recv: TypeId, out: &mut Tys8) i32 {
         let gens = self.mod_ast_ref(m).ext(ext).extend_def.generics;
         let g = pick(gens.len < 8, gens.len, 8) as i32;
         let r = self.tc_strip_refs(recv);
@@ -3115,12 +3128,12 @@ extend<'a> TypeChecker<'a> {
         let b = ext_blanket(self.ast_ref(), pat, self.mod_ast_ref(m), m, ext);
         if b >= 0 {
             for i in 0..g {
-                unsafe out[i as usize] = TYPE_NONE;
+                out[i as usize] = TYPE_NONE;
             }
             if r == TYPE_NONE || b >= g {
                 return -1;
             }
-            unsafe out[b as usize] = r;
+            out[b as usize] = r;
             return pick(self.ext_bounds_hold(m, ext, out, g, 0), g, -1);
         }
         let mut tm: ModuleId = 0;
@@ -3130,9 +3143,9 @@ extend<'a> TypeChecker<'a> {
         let mut gn: i32 = 0;
         if r == TYPE_NONE || !self.aggregate_of(r, &mut tm, &mut td, &mut gp, &mut ga, &mut gn) {
             // No instance: only a target without arguments applies.
-            return self.tc_ext_args(m, ext, &ga[0], 0, out);
+            return self.tc_ext_args(m, ext, &ga, 0, out);
         }
-        return self.tc_ext_args(m, ext, &ga[0], gn, out);
+        return self.tc_ext_args(m, ext, &ga, gn, out);
     }
 
     // `ext_keyed` for extend `ext` of module `m`, its target read from the syntax: the module of
@@ -3156,15 +3169,7 @@ extend<'a> TypeChecker<'a> {
 
     // `tc_ext_args` for a receiver of type `ty` whose instance arguments are `ta[0..tn]`: a generic
     // extend binds from the type itself (`tc_ext_bind`), and applies to none when `ty` is TYPE_NONE.
-    fn tc_ext_args_for(
-        self: &mut Self,
-        m: ModuleId,
-        ext: NodeId,
-        ty: TypeId,
-        ta: *const TypeId,
-        tn: i32,
-        out: *mut TypeId,
-    ) i32 {
+    fn tc_ext_args_for(self: &mut Self, m: ModuleId, ext: NodeId, ty: TypeId, ta: &Tys8, tn: i32, out: &mut Tys8) i32 {
         if self.tc_ext_is_blanket(m, ext) {
             return pick(ty == TYPE_NONE, -1, self.tc_ext_bind(m, ext, ty, out));
         }
@@ -3172,18 +3177,9 @@ extend<'a> TypeChecker<'a> {
     }
 
     // Solve the parameters of extend `ext` (module `m`) that `ea[0..g]` leaves open (TYPE_NONE) by
-    // inferring them from types `pats[k]` (over the extend's parameters) against `vals[k]`, k < `n`;
+    // inferring them from types `pats[k]` (over the extend's parameters) against `vals[k]`;
     // a parameter no pair determines stays open.
-    fn tc_solve_open(
-        self: &mut Self,
-        m: ModuleId,
-        ext: NodeId,
-        ea: &mut Tys8,
-        g: i32,
-        pats: *const TypeId,
-        vals: *const TypeId,
-        n: i32,
-    ) {
+    fn tc_solve_open(self: &mut Self, m: ModuleId, ext: NodeId, ea: &mut Tys8, g: i32, pats: []TypeId, vals: []TypeId) {
         let gens = self.mod_ast_ref(m).ext(ext).extend_def.generics;
         let mark = self.icx.sv.probe_begin();
         let mut slot = [0u32; 8];
@@ -3196,10 +3192,11 @@ extend<'a> TypeChecker<'a> {
                 );
             }
         }
+        let n = pick(pats.len() < vals.len(), pats.len(), vals.len());
         for k in 0..n {
-            let v = unsafe vals[k as usize];
+            let v = vals[k];
             if v != TYPE_NONE && v != TYPE_ERROR {
-                self.tc_infer_ev(unsafe pats[k as usize], v, true);
+                self.tc_infer_ev(pats[k], v, true);
             }
         }
         for i in 0..g {
@@ -3325,7 +3322,7 @@ extend<'a> TypeChecker<'a> {
         }
         let mut ea = Tys8 {};
         if self.tc_ext_is_blanket(md.module, ext) {
-            return self.tc_ext_bind(md.module, ext, self.strip(recv), &mut ea[0]) >= 0;
+            return self.tc_ext_bind(md.module, ext, self.strip(recv), &mut ea) >= 0;
         }
         let mut tm: ModuleId = 0;
         let mut td = NODE_NONE;
@@ -3335,7 +3332,7 @@ extend<'a> TypeChecker<'a> {
         if !self.aggregate_of(self.strip(recv), &mut tm, &mut td, &mut gp, &mut ga, &mut gn) {
             return true;
         }
-        return self.tc_ext_args(md.module, ext, &ga[0], gn, &mut ea[0]) >= 0;
+        return self.tc_ext_args(md.module, ext, &ga, gn, &mut ea) >= 0;
     }
 
     // Whether extends `e1` and `e2` of one peeled target apply to a common instance, as the method
@@ -4637,10 +4634,10 @@ extend<'a> TypeChecker<'a> {
         return false;
     }
 
-    // `tc_borrow_owned_caps(ty)` when bound list `bounds` (of module ast `fa`) has a plain `fn(..)`.
-    fn tc_plain_fn_borrows(self: &mut Self, fa: *mut Ast, bounds: NodeList, ty: TypeId) {
+    // `tc_borrow_owned_caps(ty)` when bound list `bounds` (of module `fmod`) has a plain `fn(..)`.
+    fn tc_plain_fn_borrows(self: &mut Self, fmod: ModuleId, bounds: NodeList, ty: TypeId) {
         for b in 0..bounds.len {
-            let bn = unsafe (*fa).at_const(unsafe (*fa).list(bounds)[b as usize]);
+            let bn = self.mod_ast_ref(fmod).at_const(self.mod_ast_ref(fmod).list(bounds)[b as usize]);
             if bn.kind == NodeKind::NODE_FUNCTION_TYPE && !bn.as_fn_type().is_move {
                 self.tc_borrow_owned_caps(ty);
                 return;
@@ -5127,7 +5124,7 @@ extend<'a> TypeChecker<'a> {
         }
         self.check_generic_bounds(node, d.module, d.node, gens, &gp[0], &ga[0], g, &gp[0], &ga[0], 0);
         self.ast_mut().set_type(node, expected);
-        self.ast_mut().set_type_args(node, &ga[0], g as u8);
+        self.ast_mut().set_type_args(node, ga.as_slice()[0..g as usize]);
         return true;
     }
 
@@ -5162,7 +5159,7 @@ extend<'a> TypeChecker<'a> {
             let pid = self.mod_ast_ref(d.module).list(f.params)[i as usize];
             slots.push(self.subst_type(self.decl_type_in(d.module, pid), gp, ga, g));
         }
-        let sig = self.ast_mut().intern_fn_sig(slots.as_ptr(), f.returns.len, f.params.len, false, 0);
+        let sig = self.ast_mut().intern_fn_sig(&slots, f.returns.len, f.params.len, false, 0);
         let sy = *self.type_at(sig);
         let mut cls = Vector::<u8>::new();
         let mut c0 = Vector::<u8>::new();
@@ -5177,7 +5174,7 @@ extend<'a> TypeChecker<'a> {
         if lts == 0 {
             return sig;
         }
-        return self.ast_mut().intern_fn_sig(slots.as_ptr(), f.returns.len, f.params.len, false, lts);
+        return self.ast_mut().intern_fn_sig(&slots, f.returns.len, f.params.len, false, lts);
     }
 
     // Function `d`, named as a value at `node`, relates lifetimes no function type can show.
@@ -5263,7 +5260,7 @@ extend<'a> TypeChecker<'a> {
             if !changed {
                 return t;
             }
-            return self.ast_mut().intern_fn_sig(sl.as_ptr(), it.module, it.decl, (y.qualifier & FN_MOVE) != 0, 0);
+            return self.ast_mut().intern_fn_sig(&sl, it.module, it.decl, (y.qualifier & FN_MOVE) != 0, 0);
         }
         if y.kind == TypeKind::TYPE_DYN && self.ast_ref().dyn_fn_sig(&y) != TYPE_NONE {
             let sig = self.ast_ref().dyn_fn_sig(&y);
@@ -5291,7 +5288,7 @@ extend<'a> TypeChecker<'a> {
                 changed = changed || na[i as usize] != src.args[i as usize];
             }
             if changed {
-                return self.ast_mut().intern_instance(src.module, src.decl, &na[0], src.n);
+                return self.ast_mut().intern_instance(src.module, src.decl, na.as_slice()[0..src.n as usize]);
             }
         }
         return t;
@@ -6821,7 +6818,7 @@ extend<'a> TypeChecker<'a> {
         for i in 0..es.np {
             slots.push(self.fn_param(&es, i));
         }
-        return self.ast_mut().intern_fn_sig(slots.as_ptr(), nr, es.np, false, 0);
+        return self.ast_mut().intern_fn_sig(&slots, nr, es.np, false, 0);
     }
 
     // The tokens of the lifetimes function-pointer type `exid` (classes `c2`) takes from outside it,
@@ -8089,7 +8086,7 @@ extend<'a> TypeChecker<'a> {
                 }
             }
             let r = if changed {
-                self.ast_mut().intern_instance(src.module, src.decl, &na[0], src.n)
+                self.ast_mut().intern_instance(src.module, src.decl, na.as_slice()[0..src.n as usize])
             } else {
                 ty
             };
@@ -8110,7 +8107,7 @@ extend<'a> TypeChecker<'a> {
             if !changed {
                 return ty;
             }
-            return self.tc_assoc_make(src.module, src.decl, &na[0], src.n);
+            return self.tc_assoc_make(src.module, src.decl, na.as_slice()[0..src.n as usize]);
         }
         if y.fn_inst() {
             let src = *self.ast_ref().instance(y.as_data.fnp.sig);
@@ -8123,7 +8120,12 @@ extend<'a> TypeChecker<'a> {
             if !changed {
                 return ty;
             }
-            return self.ast_mut().intern_closure_inst(y.module, y.as_data.fnp.decl, src.decl, &na[0], src.n);
+            return self.ast_mut().intern_closure_inst(
+                y.module,
+                y.as_data.fnp.decl,
+                src.decl,
+                na.as_slice()[0..src.n as usize],
+            );
         }
         if y.fn_sig() || y.kind == TypeKind::TYPE_DYN && self.ast_ref().dyn_fn_sig(&y) != TYPE_NONE {
             // A function-pointer type substitutes its signature record, a `dyn fn` its signature.
@@ -8147,7 +8149,7 @@ extend<'a> TypeChecker<'a> {
                 sl.push(self.ast_ref().rec_slot(&it, i));
             }
             let lts = self.tc_lts_subst(&y, &it, &mut sl);
-            return self.ast_mut().intern_fn_sig(sl.as_ptr(), it.module, it.decl, (y.qualifier & FN_MOVE) != 0, lts);
+            return self.ast_mut().intern_fn_sig(&sl, it.module, it.decl, (y.qualifier & FN_MOVE) != 0, lts);
         }
         return ty;
     }
@@ -8219,7 +8221,7 @@ extend<'a> TypeChecker<'a> {
             return none;
         }
         let mut ea = Tys8 {};
-        let en = self.tc_ext_args(c.module, ext, &ga[0], gn, &mut ea[0]);
+        let en = self.tc_ext_args(c.module, ext, &ga, gn, &mut ea);
         if en <= 0 {
             return none;
         }
@@ -9074,7 +9076,7 @@ extend<'a> TypeChecker<'a> {
         return da.ext(gid).generic_param.default_type != NODE_NONE;
     }
 
-    fn apply_default_args(self: &mut Self, dmod: ModuleId, dn: NodeId, ta: *mut TypeId, tn: *mut u8) {
+    fn apply_default_args(self: &mut Self, dmod: ModuleId, dn: NodeId, ta: &mut Tys8, tn: &mut u8) {
         let dk = self.mod_ast_ref(dmod).at_const(dn).kind;
         let gens = if dk == NodeKind::NODE_TYPE_ALIAS {
             self.mod_ast_ref(dmod).at_const(dn).as_data.type_alias.generics
@@ -9083,23 +9085,23 @@ extend<'a> TypeChecker<'a> {
         } else {
             self.mod_ast_ref(dmod).ext(dn).aggregate.generics
         };
-        if unsafe *tn >= gens.len as u8 {
+        if *tn >= gens.len as u8 {
             return;
         }
-        while unsafe *tn < 8 {
-            let d = self.tc_default_arg(dmod, gens, unsafe *tn, ta);
+        while *tn < 8 {
+            let d = self.tc_default_arg(dmod, gens, *tn, ta);
             if d == TYPE_NONE {
                 break;
             }
-            let k = unsafe *tn;
-            unsafe ta[k as usize] = d;
-            unsafe *tn = k + 1;
+            let k = *tn;
+            ta[k as usize] = d;
+            *tn = k + 1;
         }
     }
 
     // The declared default of generic parameter `i` in list `gens` of module `dmod`, with the
     // parameters before it bound to `ta[0..i]`; TYPE_NONE past the list or without a default.
-    fn tc_default_arg(self: &mut Self, dmod: ModuleId, gens: NodeList, i: u8, ta: *const TypeId) TypeId {
+    fn tc_default_arg(self: &mut Self, dmod: ModuleId, gens: NodeList, i: u8, ta: &Tys8) TypeId {
         if i as u32 >= gens.len {
             return TYPE_NONE;
         }
@@ -9121,7 +9123,7 @@ extend<'a> TypeChecker<'a> {
         for j in 0..i {
             prm[j as usize] = DefId { module: dmod, node: self.mod_ast_ref(dmod).list(gens)[j as usize] };
         }
-        return self.subst_type(d, &prm[0], ta, i);
+        return self.subst_type(d, &prm[0], &ta[0], i);
     }
 
     fn prelude_str_type(self: &mut Self) TypeId {
@@ -9133,7 +9135,8 @@ extend<'a> TypeChecker<'a> {
     fn prelude_slice_type(self: &mut Self, elem: TypeId, mut2: bool) TypeId {
         let hit = pick(mut2, self.ph_slicemut, self.ph_slice);
         if hit.node != NODE_NONE {
-            return self.ast_mut().intern_instance(hit.mid, hit.node, &elem, 1);
+            let a1 = [elem];
+            return self.ast_mut().intern_instance(hit.mid, hit.node, a1[0..1]);
         }
         return TYPE_ERROR;
     }
@@ -9141,17 +9144,19 @@ extend<'a> TypeChecker<'a> {
         if self.ph_range.node != NODE_NONE {
             let rmid = self.ph_range.mid;
             let rnode = self.ph_range.node;
-            return self.ast_mut().intern_instance(rmid, rnode, &elem, 1);
+            let a1 = [elem];
+            return self.ast_mut().intern_instance(rmid, rnode, a1[0..1]);
         }
         return TYPE_ERROR;
     }
-    fn prelude_tuple_type(self: &mut Self, args: *const TypeId, n: u32) TypeId {
+    fn prelude_tuple_type(self: &mut Self, args: []TypeId) TypeId {
+        let n = args.len() as u32;
         if n < 2 || n > TUPLE_MAX {
             return TYPE_ERROR;
         }
         let hit = self.ph_tuple[n as usize];
         if hit.node != NODE_NONE {
-            return self.ast_mut().intern_instance(hit.mid, hit.node, args, n as u8);
+            return self.ast_mut().intern_instance(hit.mid, hit.node, args);
         }
         return TYPE_ERROR;
     }
@@ -9399,8 +9404,8 @@ extend<'a> TypeChecker<'a> {
             ) {
                 let mut ta = Tys8 {};
                 let mut tn: u8 = 0;
-                self.apply_default_args(d.module, d.node, &mut ta[0], &mut tn);
-                let it = self.ast_mut().intern_instance(d.module, d.node, &ta[0], tn);
+                self.apply_default_args(d.module, d.node, &mut ta, &mut tn);
+                let it = self.ast_mut().intern_instance(d.module, d.node, ta.as_slice()[0..tn as usize]);
                 // Codegen renders the literal's type from this node.
                 self.ast_mut().set_type(id, it);
                 return it;
@@ -9449,7 +9454,7 @@ extend<'a> TypeChecker<'a> {
                 Ty { kind: TYPE_GENERIC, module: d.module, as_data: TyAs { decl: gid } },
             );
         }
-        self.ast_mut().set_type_args(id, &ga[0], n as u8);
+        self.ast_mut().set_type_args(id, ga.as_slice()[0..n as usize]);
     }
 
     // A local constant's initializer reads `id`, resolved to `d`: a variable bound outside the
@@ -9817,8 +9822,8 @@ extend<'a> TypeChecker<'a> {
             ta[tn as usize] = k;
             tn += 1;
         }
-        self.apply_default_args(d.module, d.node, &mut ta[0], &mut tn);
-        return self.ast_mut().intern_instance(d.module, d.node, &ta[0], tn);
+        self.apply_default_args(d.module, d.node, &mut ta, &mut tn);
+        return self.ast_mut().intern_instance(d.module, d.node, ta.as_slice()[0..tn as usize]);
     }
 
     // The variant or associated constant named `ms` (module `m`'s source) of the type the head segment
@@ -9894,7 +9899,7 @@ extend<'a> TypeChecker<'a> {
             for i in 0..n {
                 let ext = self.enclosing(cs[i].module, cs[i].node, NodeKind::NODE_EXTEND);
                 let mut ea = Tys8 {};
-                if self.tc_ext_args(cs[i].module, ext, &ga[0], gn, &mut ea[0]) >= 0 {
+                if self.tc_ext_args(cs[i].module, ext, &ga, gn, &mut ea) >= 0 {
                     return cs[i];
                 }
             }
@@ -10909,8 +10914,8 @@ extend<'a> TypeChecker<'a> {
             return TYPE_ERROR;
         }
         let mut ta = Tys8 {};
-        let tn = self.tc_path_args(m, id, d, &mut ta[0]);
-        let t = self.ast_mut().intern_instance(d.module, d.node, &ta[0], tn);
+        let tn = self.tc_path_args(m, id, d, &mut ta);
+        let t = self.ast_mut().intern_instance(d.module, d.node, ta.as_slice()[0..tn as usize]);
         if m == self.cur_module() {
             self.tc_vec_valid(id, t);
         }
@@ -11011,8 +11016,10 @@ extend<'a> TypeChecker<'a> {
         for i in 0..rets.len {
             let _ = self.resolve_type(self.ast_ref().slot_type_node(self.ast_ref().list(rets)[i as usize]));
         }
-        let at = self.tc_attr(self.cur_module(), id, AttrKind::ATTR_INTRINSIC);
-        let sp = unsafe (*at).str_span;
+        let sp = switch self.tc_attr_ref(self.cur_module(), id, AttrKind::ATTR_INTRINSIC) {
+            Some(at) => at.str_span,
+            None => panic("missing @intrinsic attr"),
+        };
         if !self.tc_in_std() {
             self.errors.emit_span(
                 dc::INTRINSIC_RESERVED_STANDARD_LIBRARY,
@@ -11133,10 +11140,10 @@ extend<'a> TypeChecker<'a> {
         if n.kind != NodeKind::NODE_FUNCTION || !self.mod_ast_ref(fm).ext(f).function.is_intrinsic() {
             return false;
         }
-        let at = self.tc_attr(fm, f, AttrKind::ATTR_INTRINSIC);
-        return at != null && ir::simd_intrinsic(
-            diag::span_str(self.mod_src(fm), unsafe (*at).str_span.start, unsafe (*at).str_span.end),
-        ) == 0;
+        if let Some(at) = self.tc_attr_ref(fm, f, AttrKind::ATTR_INTRINSIC) {
+            return ir::simd_intrinsic(diag::span_str(self.mod_src(fm), at.str_span.start, at.str_span.end)) == 0;
+        }
+        return false;
     }
 
     // The `ir::simd_intrinsic` lowering of function `f` when it is a vector operation with a constant
@@ -11146,13 +11153,12 @@ extend<'a> TypeChecker<'a> {
         if n.kind != NodeKind::NODE_FUNCTION || !self.mod_ast_ref(fm).ext(f).function.is_intrinsic() {
             return 0;
         }
-        let at = self.tc_attr(fm, f, AttrKind::ATTR_INTRINSIC);
-        if at == null {
+        let sp = if let Some(at) = self.tc_attr_ref(fm, f, AttrKind::ATTR_INTRINSIC) {
+            at.str_span
+        } else {
             return 0;
-        }
-        let k = ir::simd_intrinsic(
-            diag::span_str(self.mod_src(fm), unsafe (*at).str_span.start, unsafe (*at).str_span.end),
-        );
+        };
+        let k = ir::simd_intrinsic(diag::span_str(self.mod_src(fm), sp.start, sp.end));
         return pick(k >> 8 == ir::SI_SIMD && ir::simd_op(k as u8).rule == ir::SR_INDEX, k, 0u32);
     }
 
@@ -11218,7 +11224,7 @@ extend<'a> TypeChecker<'a> {
             return TYPE_ERROR;
         }
         let mut ta = Tys8 {};
-        let tn = self.tc_path_args(m, id, d, &mut ta[0]);
+        let tn = self.tc_path_args(m, id, d, &mut ta);
         return self.tc_alias_expand(m, id, d, &ta[0], tn);
     }
     // Generic alias `d` named at node `id` without arguments: only its declared defaults apply.
@@ -11228,7 +11234,7 @@ extend<'a> TypeChecker<'a> {
         }
         let mut ta = Tys8 {};
         let mut tn: u8 = 0;
-        self.apply_default_args(d.module, d.node, &mut ta[0], &mut tn);
+        self.apply_default_args(d.module, d.node, &mut ta, &mut tn);
         return self.tc_alias_expand(self.cur_module(), id, d, &ta[0], tn);
     }
     // Generic alias `d` expanded with the `tn` arguments `ta` that node `id` of module `m` spells.
@@ -11474,7 +11480,7 @@ extend<'a> TypeChecker<'a> {
     }
 
     // The type arguments type path `id` of module `m` gives generic declaration `d`, into `ta`.
-    fn tc_path_args(self: &mut Self, m: ModuleId, id: NodeId, d: DefId, ta: *mut TypeId) u8 {
+    fn tc_path_args(self: &mut Self, m: ModuleId, id: NodeId, d: DefId, ta: &mut Tys8) u8 {
         let args = self.mod_ast_ref(m).at_const(id).as_data.type_path.args;
         if args.len > 8 {
             let sp = self.mod_ast_ref(m).at_const(id).span;
@@ -11500,16 +11506,10 @@ extend<'a> TypeChecker<'a> {
             } else {
                 self.tc_const_pos(self.tc_arg_type(m, aid, d, tn), want, m, aid)
             };
-            unsafe ta[tn as usize] = self.tc_const_enum_arg(
-                self.tc_arg_kind(t, m, aid, d, tn, is_c),
-                m,
-                aid,
-                d.module,
-                gid,
-            );
+            ta[tn as usize] = self.tc_const_enum_arg(self.tc_arg_kind(t, m, aid, d, tn, is_c), m, aid, d.module, gid);
             if m == self.cur_module() {
-                self.tc_no_reg(aid, unsafe ta[tn as usize]);
-                self.tc_check_aosoa_width(d, tn, unsafe ta[tn as usize], m, aid);
+                self.tc_no_reg(aid, ta[tn as usize]);
+                self.tc_check_aosoa_width(d, tn, ta[tn as usize], m, aid);
             }
             tn = tn + 1;
         }
@@ -11620,7 +11620,7 @@ extend<'a> TypeChecker<'a> {
             for i in 0..elems.len {
                 targs[i as usize] = self.lower_type_in(m, self.mod_ast_ref(m).list(elems)[i as usize]);
             }
-            return self.prelude_tuple_type(&targs[0], elems.len);
+            return self.prelude_tuple_type(targs.as_slice()[0..elems.len as usize]);
         }
         if nk == NodeKind::NODE_POINTER_TYPE || nk == NodeKind::NODE_REFERENCE_TYPE {
             let it = self.mod_ast_ref(m).at_const(id).as_indirect_type();
@@ -11654,8 +11654,8 @@ extend<'a> TypeChecker<'a> {
                 return TYPE_ERROR;
             }
             let mut na = Tys8 {};
-            let nn = self.tc_path_args(m, inner, d, &mut na[0]);
-            return self.ast_mut().intern_dyn(d.module, d.node, &na[0], nn, it.qualifier as u8);
+            let nn = self.tc_path_args(m, inner, d, &mut na);
+            return self.ast_mut().intern_dyn(d.module, d.node, na.as_slice()[0..nn as usize], it.qualifier as u8);
         }
         return TYPE_ERROR;
     }
@@ -11840,7 +11840,7 @@ extend<'a> TypeChecker<'a> {
                         targs[i as usize] = self.resolve_type(self.ast_ref().list(elems)[i as usize]);
                         self.tc_no_reg(self.ast_ref().list(elems)[i as usize], targs[i as usize]);
                     }
-                    result = self.prelude_tuple_type(&targs[0], elems.len);
+                    result = self.prelude_tuple_type(targs.as_slice()[0..elems.len as usize]);
                 }
             },
             NODE_POINTER_TYPE | NODE_REFERENCE_TYPE => {
@@ -11969,7 +11969,7 @@ extend<'a> TypeChecker<'a> {
             slots.push(self.lower_type_in(m, anchor));
         }
         let lts = self.tc_fn_type_lts(m, id, &mut slots, ft.returns.len);
-        return self.ast_mut().intern_fn_sig(slots.as_ptr(), ft.returns.len, ft.params.len, ft.is_move, lts);
+        return self.ast_mut().intern_fn_sig(&slots, ft.returns.len, ft.params.len, ft.is_move, lts);
     }
 
     fn tc_intern_dynfn(self: &mut Self, m: ModuleId, sig: NodeId, qual: TypeQualifier) TypeId {
@@ -12008,7 +12008,7 @@ extend<'a> TypeChecker<'a> {
             let targs = self.ast_ref().at_const(inner).as_data.type_path.args;
             let ig = self.mod_ast_ref(d.module).ext(d.node).interface_def.generics;
             let mut na = Tys8 {};
-            let nn = self.tc_path_args(self.cur_module(), inner, d, &mut na[0]);
+            let nn = self.tc_path_args(self.cur_module(), inner, d, &mut na);
             if targs.len != ig.len {
                 self.errors.emit_span(
                     dc::INTERFACE_EXPECTS_TYPE_ARGUMENT_S_GOT,
@@ -12016,7 +12016,7 @@ extend<'a> TypeChecker<'a> {
                     format("interface expects {} type argument(s), got {}", ig.len, targs.len),
                 );
             } else if self.dyn_compatible(d, sp) {
-                result = self.ast_mut().intern_dyn(d.module, d.node, &na[0], nn, qual as u8);
+                result = self.ast_mut().intern_dyn(d.module, d.node, na.as_slice()[0..nn as usize], qual as u8);
             }
         }
         self.ast_mut().set_type(id, result);
@@ -12101,7 +12101,7 @@ extend<'a> TypeChecker<'a> {
     // The parameters of the interface that declares method `md`, called on dyn receiver `dy`, bound to
     // that interface's arguments: the dyn type's own, or the ones the hierarchy gives a
     // superinterface. Appended to `sp`/`sv` from `n`; the new count.
-    fn tc_dyn_method_args(self: &mut Self, dy: &Ty, md: DefId, sp: *mut DefId, sv: *mut TypeId, n: i32) i32 {
+    fn tc_dyn_method_args(self: &mut Self, dy: &Ty, md: DefId, sp: &mut Defs8, sv: &mut Tys8, n: i32) i32 {
         let di = *self.ast_ref().instance(dy.as_data.inst);
         let mi = self.enclosing(md.module, md.node, NodeKind::NODE_INTERFACE);
         let mut it = di;
@@ -12109,11 +12109,9 @@ extend<'a> TypeChecker<'a> {
             let mut clo = Tys8 {};
             let nc = self.tc_dyn_supers(
                 DefId { module: di.module, node: di.decl },
-                &di.args[0],
-                di.n,
+                di.args[0..di.n as usize],
                 TypeQualifier::TYPE_QUAL_NONE as u8,
-                &mut clo[0],
-                8,
+                &mut clo,
             );
             it.n = 0;
             for k in 1..nc {
@@ -12127,8 +12125,8 @@ extend<'a> TypeChecker<'a> {
         let mut ns = n;
         let mut k: u8 = 0;
         while k < it.n && ns < 8 {
-            unsafe sp[ns as usize] = DefId { module: it.module, node: self.tc_gen_slot(d, k) };
-            unsafe sv[ns as usize] = unsafe it.args[k as usize];
+            sp[ns as usize] = DefId { module: it.module, node: self.tc_gen_slot(d, k) };
+            sv[ns as usize] = it.args[k as usize];
             ns += 1;
             k += 1;
         }
@@ -12147,12 +12145,11 @@ extend<'a> TypeChecker<'a> {
                 continue;
             }
             let mut ba = Tys8 {};
-            let bn = self.tc_bound_args(m, bid, bd, TYPE_NONE, &mut ba[0]);
+            let bn = self.tc_bound_args(m, bid, bd, TYPE_NONE, &mut ba);
             let dt = self.ast_mut().intern_dyn(
                 bd.module,
                 bd.node,
-                &ba[0],
-                bn as u8,
+                ba.as_slice()[0..bn as usize],
                 TypeQualifier::TYPE_QUAL_NONE as u8,
             );
             self.ast_mut().set_type(bid, dt);
@@ -12161,14 +12158,14 @@ extend<'a> TypeChecker<'a> {
 
     // The superinterface closure of `iface` with arguments `args[0..n]` (itself first, breadth first,
     // each interface once) into `out`, each as the dyn type (qualifier `qual`) of the arguments its
-    // bound gives it. The count; -1 past `cap` interfaces, -2 when an interface is reached with two
+    // bound gives it. The count; -1 past 8 interfaces, -2 when an interface is reached with two
     // different argument lists.
-    fn tc_dyn_supers(self: &mut Self, iface: DefId, args: *const TypeId, n: i32, qual: u8, out: *mut TypeId, cap: i32) i32 {
-        unsafe out[0] = self.ast_mut().intern_dyn(iface.module, iface.node, args, n as u8, qual);
+    fn tc_dyn_supers(self: &mut Self, iface: DefId, args: []TypeId, qual: u8, out: &mut Tys8) i32 {
+        out[0] = self.ast_mut().intern_dyn(iface.module, iface.node, args, qual);
         let mut cnt: i32 = 1;
         let mut scan: i32 = 0;
         while scan < cnt {
-            let cy = *self.type_at(unsafe out[scan as usize]);
+            let cy = *self.type_at(out[scan as usize]);
             let ci = *self.ast_ref().instance(cy.as_data.inst);
             let cur = DefId { module: ci.module, node: ci.decl };
             let mut sp = Defs8 {};
@@ -12187,26 +12184,26 @@ extend<'a> TypeChecker<'a> {
                     continue;
                 }
                 let mut ba = Tys8 {};
-                let bn = self.tc_bound_args(cur.module, bid, bd, TYPE_NONE, &mut ba[0]);
+                let bn = self.tc_bound_args(cur.module, bid, bd, TYPE_NONE, &mut ba);
                 for k in 0..bn {
                     ba[k as usize] = self.subst_type(ba[k as usize], &sp[0], &sv[0], ns);
                 }
-                let st = self.ast_mut().intern_dyn(bd.module, bd.node, &ba[0], bn as u8, qual);
+                let st = self.ast_mut().intern_dyn(bd.module, bd.node, ba.as_slice()[0..bn as usize], qual);
                 let mut dup = false;
                 for k in 0..cnt {
-                    let ky = *self.type_at(unsafe out[k as usize]);
+                    let ky = *self.type_at(out[k as usize]);
                     if ky.module == bd.module && self.ast_ref().dyn_decl_of(&ky) == bd.node {
-                        if unsafe out[k as usize] != st {
+                        if out[k as usize] != st {
                             return -2;
                         }
                         dup = true;
                     }
                 }
                 if !dup {
-                    if cnt == cap {
+                    if cnt == 8 {
                         return -1;
                     }
-                    unsafe out[cnt as usize] = st;
+                    out[cnt as usize] = st;
                     cnt += 1;
                 }
             }
@@ -12216,15 +12213,18 @@ extend<'a> TypeChecker<'a> {
     }
 
     // The transitive superinterface closure of `iface` (itself first), deduped; -1 when it holds
-    // more than `cap` interfaces. dyn_compatible rejects such an interface, so the closure of every
-    // interned dyn type fits.
-    fn dyn_super_closure(self: &mut Self, iface: DefId, out: *mut DefId, cap: i32) i32 {
-        let mut n: i32 = 0;
-        unsafe out[0] = iface;
-        n = 1;
+    // more than `out.len()` interfaces. dyn_compatible rejects such an interface, so the closure of
+    // every interned dyn type fits.
+    fn dyn_super_closure(self: &mut Self, iface: DefId, out: []mut DefId) i32 {
+        let cap = out.len() as i32;
+        if cap == 0 {
+            return -1;
+        }
+        out[0] = iface;
+        let mut n: i32 = 1;
         let mut scan: i32 = 0;
         while scan < n {
-            let cur = unsafe out[scan as usize];
+            let cur = out[scan as usize];
             let bs = self.mod_ast_ref(cur.module).ext(cur.node).interface_def.bounds;
             for b in 0..bs.len {
                 let bd = self.mod_ast_ref(cur.module).resolution_def(self.mod_ast_ref(cur.module).list(bs)[b as usize]);
@@ -12233,7 +12233,7 @@ extend<'a> TypeChecker<'a> {
                 }
                 let mut dup = false;
                 for k in 0..n {
-                    if unsafe out[k as usize].module == bd.module && unsafe out[k as usize].node == bd.node {
+                    if out[k as usize].module == bd.module && out[k as usize].node == bd.node {
                         dup = true;
                     }
                 }
@@ -12241,7 +12241,7 @@ extend<'a> TypeChecker<'a> {
                     if n == cap {
                         return -1;
                     }
-                    unsafe out[n as usize] = bd;
+                    out[n as usize] = bd;
                     n = n + 1;
                 }
             }
@@ -12271,7 +12271,12 @@ extend<'a> TypeChecker<'a> {
             rn += 1;
         }
         let mut cty = Tys8 {};
-        let nclo = self.tc_dyn_supers(iface, &ra[0], rn, TypeQualifier::TYPE_QUAL_NONE as u8, &mut cty[0], 8);
+        let nclo = self.tc_dyn_supers(
+            iface,
+            ra.as_slice()[0..rn as usize],
+            TypeQualifier::TYPE_QUAL_NONE as u8,
+            &mut cty,
+        );
         let mut clo = Defs8 {};
         if nclo == -1 {
             why = "its superinterface hierarchy has more than 8 interfaces";
@@ -12573,13 +12578,12 @@ extend<'a> TypeChecker<'a> {
     fn find_member(self: &mut Self, m: ModuleId, decl: NodeId, name: tok::Span) NodeId {
         let qname = self.source.slice(name.start as usize, name.end as usize);
         let mq = MQKey { m: m, decl: decl, kind: 0, name: qname };
-        return switch self.member_memo.entry(mq) {
-            Occupied(o) => *o.get(),
-            Vacant(v) => {
-                let r = TypeChecker::find_member_raw(self.ast, self.source, self.package, m, decl, qname);
-                *v.insert(r)
-            },
-        };
+        if let Some(hit) = self.member_memo.get(&mq) {
+            return *hit;
+        }
+        let r = self.find_member_cstr(m, decl, qname);
+        self.member_memo.insert(mq, r);
+        return r;
     }
     // The ghost field of struct `decl` (in module `m`) spelled `name`; NODE_NONE when none.
     fn find_ghost_field(self: &Self, m: ModuleId, decl: NodeId, name: tok::Span) NodeId {
@@ -12598,45 +12602,24 @@ extend<'a> TypeChecker<'a> {
     }
 
     // The field or variant of aggregate `decl` (in module `m`) spelled `name`; NODE_NONE when none.
-    fn find_member_raw(
-        cur_ast: *mut Ast,
-        cur_src: str<'a>,
-        package: *mut loader::Package,
-        m: ModuleId,
-        decl: NodeId,
-        name: str,
-    ) NodeId {
-        let cur_m = unsafe (*cur_ast).module;
-        let a = if m != cur_m {
-            unsafe (*package).modules[m as usize].ast.get()
-        } else {
-            cur_ast
-        };
-        let src = if m != cur_m {
-            unsafe (*package).modules[m as usize].source.as_str()
-        } else {
-            cur_src
-        };
-        let d = unsafe (*a).at_const(decl);
+    fn find_member_cstr(self: &Self, m: ModuleId, decl: NodeId, name: str) NodeId {
+        let a = self.mod_ast_ref(m);
+        let src = self.mod_src(m);
+        let d = a.at_const(decl);
         if d.kind != NodeKind::NODE_STRUCT && d.kind != NodeKind::NODE_ENUM {
             return NODE_NONE;
         }
-        let members = unsafe (*a).ext(decl).aggregate.members;
+        let members = a.ext(decl).aggregate.members;
         for i in 0..members.len {
-            let mid = unsafe (*a).list(members)[i as usize];
-            let mem = unsafe (*a).at_const(mid);
+            let mid = a.list(members)[i as usize];
+            let mem = a.at_const(mid);
             let mname = pick(mem.kind == NodeKind::NODE_FIELD, mem.as_data.field.name, mem.as_data.variant.name);
-            let sp = unsafe (*a).at_const(mname).as_data.name.text;
+            let sp = a.at_const(mname).as_data.name.text;
             if src.slice(sp.start as usize, sp.end as usize) == name {
                 return mid;
             }
         }
         return NODE_NONE;
-    }
-
-    // The field or variant of aggregate `decl` (in module `m`) spelled `name`; NODE_NONE when none.
-    fn find_member_cstr(self: &Self, m: ModuleId, decl: NodeId, name: str) NodeId {
-        return TypeChecker::find_member_raw(self.ast, self.source, self.package, m, decl, name);
     }
 
     // The extend whose `Self` a bare reference to generic aggregate `agg` at type node `id` names:
@@ -12732,7 +12715,7 @@ extend<'a> TypeChecker<'a> {
                     lg.kinds.push(1);
                     lg.a.push(d.module as u64 << 32 | d.node as u64);
                 } else {
-                    unsafe (*self.package).always_methods.insert(d.module as u64 << 32 | d.node as u64);
+                    self.pkg_mut().always_methods.insert(d.module as u64 << 32 | d.node as u64);
                 }
             } else {
                 let cf = self.icx.current_fn;
@@ -12772,7 +12755,7 @@ extend<'a> TypeChecker<'a> {
             lg.a.push(d.module as u64 << 32 | d.node as u64);
             lg.used.insert(d.module as u64 << 32 | d.node as u64);
         } else {
-            unsafe (*self.package).mark_method_used(d);
+            self.pkg_mut().mark_method_used(d);
         }
     }
 
@@ -12838,7 +12821,7 @@ extend<'a> TypeChecker<'a> {
                 lg.kinds.push(3);
                 lg.a.push(key);
             } else {
-                unsafe (*self.package).c_reads.push(key);
+                self.pkg_mut().c_reads.push(key);
             }
         }
     }
@@ -12912,7 +12895,7 @@ extend<'a> TypeChecker<'a> {
             return true;
         }
         let mut ea = Tys8 {};
-        return self.tc_ext_bind(md.module, ext, ty, &mut ea[0]) >= 0;
+        return self.tc_ext_bind(md.module, ext, ty, &mut ea) >= 0;
     }
 
     // Every method named `name` on (m, decl) across the extend scopes: the memoized collector
@@ -13029,7 +13012,7 @@ extend<'a> TypeChecker<'a> {
     // Literal-default evidence: when value `v` is an unsuffixed literal (also under `&`) and the
     // declared type `pty` reaches, through as many references, a generic parameter still unbound in
     // `bound`, the literal's own type becomes that parameter's lower bound. True when it did.
-    fn tc_lit_default(self: &mut Self, v: NodeId, pty: TypeId, bound: *const TypeId) bool {
+    fn tc_lit_default(self: &mut Self, v: NodeId, pty: TypeId, bound: &Tys8) bool {
         let mut lit = v;
         let mut rd: u32 = 0;
         if self.tc_peek_lit_class(v) == 0 {
@@ -13050,7 +13033,7 @@ extend<'a> TypeChecker<'a> {
         }
         let py = *self.type_at(pt);
         let slot = self.icx.sv.slot_of(DefId { module: py.module, node: py.as_data.decl });
-        if slot < 0 || unsafe bound[slot as usize] != TYPE_NONE {
+        if slot < 0 || bound[slot as usize] != TYPE_NONE {
             return false;
         }
         let lt = self.tc_lit_by_bounds(py.module, py.as_data.decl, self.ast_ref().type_of(lit), bound);
@@ -13062,7 +13045,7 @@ extend<'a> TypeChecker<'a> {
     // `pm`): `lt` when it satisfies the parameter's interface bounds whose arguments the call's
     // bindings `bound` fix, else the one other type of the literal's class that does (`X: Get<f64>`
     // through `extend<T: Scalar> T as Get<T>` makes `2.0` an `f64`), else `lt`.
-    fn tc_lit_by_bounds(self: &mut Self, pm: ModuleId, pdecl: NodeId, lt: TypeId, bound: *const TypeId) TypeId {
+    fn tc_lit_by_bounds(self: &mut Self, pm: ModuleId, pdecl: NodeId, lt: TypeId, bound: &Tys8) TypeId {
         let lb = self.bt_of(lt);
         let float = lb == BuiltinType::BT_F32 || lb == BuiltinType::BT_F64;
         if !float && !bt_is_int(lb) {
@@ -13071,20 +13054,13 @@ extend<'a> TypeChecker<'a> {
         let gty = self.named_type_of(pm, pdecl);
         let mut bs = BoundArr8 {};
         let mut nb: i32 = 0;
-        self.add_bound_ifaces_full(
-            pm,
-            self.mod_ast_ref(pm).ext(pdecl).generic_param.bounds,
-            gty,
-            &mut bs[0],
-            &mut nb,
-            8,
-        );
+        self.add_bound_ifaces_full(pm, self.mod_ast_ref(pm).ext(pdecl).generic_param.bounds, gty, &mut bs, &mut nb);
         let mut cp = Defs8 {};
         let mut ca = Tys8 {};
         let mut cn: i32 = 0;
         let ns = self.icx.sv.slot_count();
         for k in 0..ns {
-            let t = unsafe bound[k as usize];
+            let t = bound[k as usize];
             if t != TYPE_NONE && t != TYPE_ERROR && cn < 8 {
                 cp[cn as usize] = self.icx.sv.slot_def(k);
                 ca[cn as usize] = t;
@@ -13148,7 +13124,12 @@ extend<'a> TypeChecker<'a> {
     // Whether builtin `t` satisfies each bound `ck[0..nk]` with its arguments.
     fn tc_lit_fits_bounds(self: &mut Self, t: TypeId, ck: &BoundArr8, nk: i32) bool {
         for b in 0..nk {
-            if !self.type_satisfies_in(t, ck[b as usize].iface, &ck[b as usize].args[0], ck[b as usize].n, 0) {
+            if !self.type_satisfies_in(
+                t,
+                ck[b as usize].iface,
+                ck[b as usize].args.as_slice()[0..ck[b as usize].n as usize],
+                0,
+            ) {
                 return false;
             }
         }
@@ -13271,7 +13252,7 @@ extend<'a> TypeChecker<'a> {
             let mut ea = Tys8 {};
             let mut eg: i32 = 0;
             if agg || self.tc_ext_is_blanket(e.module, e.node) {
-                eg = self.tc_ext_args_for(e.module, e.node, rs, &sa[0], sn, &mut ea[0]);
+                eg = self.tc_ext_args_for(e.module, e.node, rs, &sa, sn, &mut ea);
                 if eg < 0 {
                     continue;
                 }
@@ -13582,7 +13563,7 @@ extend<'a> TypeChecker<'a> {
         for i in 0..f.params.len {
             slots[(f.returns.len + i) as usize] = self.tc_method_sig(recv, c, conf, i as i32);
         }
-        return self.ast_mut().intern_fn_sig(&slots[0], f.returns.len, f.params.len, false, 0);
+        return self.ast_mut().intern_fn_sig(&slots, f.returns.len, f.params.len, false, 0);
     }
 
     // Candidates `first` and `second` of `tc_pick_conf_method` fit a use of `name` on `recv` equally.
@@ -13746,7 +13727,7 @@ extend<'a> TypeChecker<'a> {
             let tr = self.mod_ast_ref(e.module).resolution_def(itn);
             let mut ea = Tys8 {};
             let en = if tr.module == iface.module && tr.node == iface.node {
-                self.tc_ext_args_for(e.module, e.node, rt, &ta[0], tn, &mut ea[0])
+                self.tc_ext_args_for(e.module, e.node, rt, &ta, tn, &mut ea)
             } else {
                 -1
             };
@@ -13841,7 +13822,7 @@ extend<'a> TypeChecker<'a> {
         }
         let ed = self.mod_ast_ref(e.module).ext_extend(e.node);
         let mut ita = Tys8 {};
-        if self.tc_path_args(e.module, ed.interface_type, iface, &mut ita[0]) as u32 < ig {
+        if self.tc_path_args(e.module, ed.interface_type, iface, &mut ita) as u32 < ig {
             return TYPE_NONE;
         }
         let mut sp = Defs8 {};
@@ -13854,8 +13835,7 @@ extend<'a> TypeChecker<'a> {
         return self.ast_mut().intern_dyn(
             iface.module,
             iface.node,
-            &ita[0],
-            ig as u8,
+            ita.as_slice()[0..ig as usize],
             TypeQualifier::TYPE_QUAL_NONE as u8,
         );
     }
@@ -14444,7 +14424,7 @@ extend<'a> TypeChecker<'a> {
             for i in 0..n {
                 let ext = self.enclosing(cs[i].module, cs[i].node, NodeKind::NODE_EXTEND);
                 let mut ea = Tys8 {};
-                if self.tc_ext_args(cs[i].module, ext, &ga[0], gn, &mut ea[0]) >= 0 {
+                if self.tc_ext_args(cs[i].module, ext, &ga, gn, &mut ea) >= 0 {
                     return cs[i];
                 }
             }
@@ -14517,7 +14497,7 @@ extend<'a> TypeChecker<'a> {
         return a.resolution_def(itn);
     }
 
-    fn find_extend_as(self: &mut Self, tmod: ModuleId, tdecl: NodeId, iface: DefId, imod: *mut ModuleId) NodeId {
+    fn find_extend_as(self: &mut Self, tmod: ModuleId, tdecl: NodeId, iface: DefId, imod: &mut ModuleId) NodeId {
         let mut c = self.ext_begin(tmod, tdecl);
         for _ in 0..self.ext_bound() {
             let e = self.ext_next(&mut c);
@@ -14526,7 +14506,7 @@ extend<'a> TypeChecker<'a> {
             }
             let tr = self.tc_ext_iface(e.module, e.node);
             if tr.node != NODE_NONE && tr.module == iface.module && tr.node == iface.node {
-                unsafe *imod = e.module;
+                *imod = e.module;
                 return e.node;
             }
         }
@@ -14542,28 +14522,39 @@ extend<'a> TypeChecker<'a> {
         tdecl: NodeId,
         iface: DefId,
         self_ty: TypeId,
-        ta: *const TypeId,
+        ta: &Tys8,
         tn: i32,
         imod: &mut ModuleId,
         ea: &mut Tys8,
         en: &mut i32,
     ) NodeId {
-        return self.tc_conform_ext_args(tmod, tdecl, iface, ta, tn, self_ty, null, 0, 0, imod, ea, en);
+        return self.tc_conform_ext_args(
+            tmod,
+            tdecl,
+            iface,
+            ta,
+            tn,
+            self_ty,
+            EMPTY_TYS.as_slice()[0..0],
+            0,
+            imod,
+            ea,
+            en,
+        );
     }
 
     // `tc_conform_ext` restricted to a conformance whose interface arguments, read for `self_ty`, are
-    // `wa[0..wn]` (`tc_conf_args_match`); any conformance when `wn` is zero. `skip` passes over that
+    // `wa` (`tc_conf_args_match`); any conformance when `wa` is empty. `skip` passes over that
     // many such conformances first.
     fn tc_conform_ext_args(
         self: &mut Self,
         tmod: ModuleId,
         tdecl: NodeId,
         iface: DefId,
-        ta: *const TypeId,
+        ta: &Tys8,
         tn: i32,
         self_ty: TypeId,
-        wa: *const TypeId,
-        wn: i32,
+        wa: []TypeId,
         skip: i32,
         imod: &mut ModuleId,
         ea: &mut Tys8,
@@ -14580,8 +14571,8 @@ extend<'a> TypeChecker<'a> {
             if tr.node == NODE_NONE || tr.module != iface.module || tr.node != iface.node {
                 continue;
             }
-            let g = self.tc_ext_args_for(e.module, e.node, self_ty, ta, tn, &mut ea[0]);
-            if g >= 0 && (wn == 0 || self.tc_conf_args_match(e.module, e.node, iface, ea, g, self_ty, wa, wn)) {
+            let g = self.tc_ext_args_for(e.module, e.node, self_ty, ta, tn, ea);
+            if g >= 0 && (wa.len() == 0 || self.tc_conf_args_match(e.module, e.node, iface, ea, g, self_ty, wa)) {
                 if left > 0 {
                     left -= 1;
                     continue;
@@ -14671,9 +14662,9 @@ extend<'a> TypeChecker<'a> {
                 e.module,
                 e.node,
                 self.strip(recv),
-                &ga[0],
+                &ga,
                 gn,
-                &mut ea[0],
+                &mut ea,
             ) >= 0 {
                 return true;
             }
@@ -14722,19 +14713,18 @@ extend<'a> TypeChecker<'a> {
         m: ModuleId,
         bounds: NodeList,
         self_ty: TypeId,
-        out: *mut BoundIface,
+        out: &mut BoundArr8,
         n: &mut i32,
-        cap: i32,
     ) {
         let mut i: u32 = 0;
-        while i < bounds.len && *n < cap {
+        while i < bounds.len && *n < 8 {
             let bid = self.mod_ast_ref(m).list(bounds)[i as usize];
             let d = self.mod_ast_ref(m).resolution_def(bid);
             if d.node != NODE_NONE {
                 let mut b = BoundIface { iface: d, n: 0 };
-                b.n = self.tc_bound_args(m, bid, d, self_ty, &mut b.args[0]) as u8;
+                b.n = self.tc_bound_args(m, bid, d, self_ty, &mut b.args) as u8;
                 let idx = *n;
-                unsafe out[idx as usize] = b;
+                out[idx as usize] = b;
                 *n = idx + 1;
             }
             i = i + 1;
@@ -14744,7 +14734,7 @@ extend<'a> TypeChecker<'a> {
     // The arguments bound node `bid` (module `m`) gives interface `iface`, into `out`: declared
     // defaults filled in, `Self` read as `self_ty` (kept when TYPE_NONE). Zero for an interface
     // without parameters or a bound that is not a type path.
-    fn tc_bound_args(self: &mut Self, m: ModuleId, bid: NodeId, iface: DefId, self_ty: TypeId, out: *mut TypeId) i32 {
+    fn tc_bound_args(self: &mut Self, m: ModuleId, bid: NodeId, iface: DefId, self_ty: TypeId, out: &mut Tys8) i32 {
         if self.mod_ast_ref(m).at_const(bid).kind != NodeKind::NODE_TYPE_PATH {
             return 0;
         }
@@ -14755,7 +14745,7 @@ extend<'a> TypeChecker<'a> {
         let n = self.tc_path_args(m, bid, iface, out) as i32;
         if self_ty != TYPE_NONE {
             for k in 0..n {
-                unsafe out[k as usize] = self.subst_type(unsafe out[k as usize], &iface, &self_ty, 1);
+                out[k as usize] = self.subst_type(out[k as usize], &iface, &self_ty, 1);
             }
         }
         return n;
@@ -14764,13 +14754,10 @@ extend<'a> TypeChecker<'a> {
     // The interface bounds known for generic parameter `pdecl` of module `pmod` (its own list and each
     // `where` predicate on it that holds here), with their arguments (`add_bound_ifaces_full`). An
     // interface's `Self` is bounded by the interface itself, its own parameters as the arguments.
-    fn collect_param_bounds_full(self: &mut Self, pmod: ModuleId, pdecl: NodeId, out: *mut BoundIface, cap: i32) i32 {
+    fn collect_param_bounds_full(self: &mut Self, pmod: ModuleId, pdecl: NodeId, out: &mut BoundArr8) i32 {
         let pk = self.mod_ast_ref(pmod).at_const(pdecl).kind;
         let self_ty = self.named_type_of(pmod, pdecl);
         if pk == NodeKind::NODE_INTERFACE {
-            if cap == 0 {
-                return 0;
-            }
             let d = DefId { module: pmod, node: pdecl };
             let mut b = BoundIface { iface: d, n: 0 };
             for _ in 0..self.tc_gen_list(d).len {
@@ -14781,21 +14768,14 @@ extend<'a> TypeChecker<'a> {
                 b.args[b.n as usize] = self.named_type_of(pmod, gid);
                 b.n += 1;
             }
-            unsafe out[0] = b;
+            out[0] = b;
             return 1;
         }
         if pk != NodeKind::NODE_GENERIC_PARAM {
             return 0;
         }
         let mut n: i32 = 0;
-        self.add_bound_ifaces_full(
-            pmod,
-            self.mod_ast_ref(pmod).ext(pdecl).generic_param.bounds,
-            self_ty,
-            out,
-            &mut n,
-            cap,
-        );
+        self.add_bound_ifaces_full(pmod, self.mod_ast_ref(pmod).ext(pdecl).generic_param.bounds, self_ty, out, &mut n);
         let at = if pmod == self.cur_module() {
             self.icx.current_fn
         } else {
@@ -14805,29 +14785,21 @@ extend<'a> TypeChecker<'a> {
             let sc = self.mod_ast_ref(pmod).where_scope(w, pdecl, at);
             if sc == WHERE_OWN || sc == WHERE_IN {
                 let pred = self.mod_ast_ref(pmod).at_const(self.mod_ast_ref(pmod).where_bounds.at(w).pred).as_data.where_predicate;
-                self.add_bound_ifaces_full(pmod, pred.bounds, self_ty, out, &mut n, cap);
+                self.add_bound_ifaces_full(pmod, pred.bounds, self_ty, out, &mut n);
             }
         }
         return n;
     }
 
-    // The arguments interface `to` takes where interface `from` holds with arguments `fa[0..fnum]` for
+    // The arguments interface `to` takes where interface `from` holds with arguments `fa` for
     // type `self_ty`: `from`'s own when `to` is `from`, else those the superinterface chain gives it,
     // each hop's bound arguments read under the previous hop's parameters (and `Self` as `self_ty`).
     // Written to `out`; their count, or -1 when `to` is neither `from` nor one of its superinterfaces.
-    fn tc_super_args(
-        self: &mut Self,
-        from: DefId,
-        fa: *const TypeId,
-        fnum: i32,
-        self_ty: TypeId,
-        to: DefId,
-        out: *mut TypeId,
-        depth: i32,
-    ) i32 {
+    fn tc_super_args(self: &mut Self, from: DefId, fa: []TypeId, self_ty: TypeId, to: DefId, out: &mut Tys8, depth: i32) i32 {
+        let fnum = fa.len() as i32;
         if from.module == to.module && from.node == to.node {
             for k in 0..fnum {
-                unsafe out[k as usize] = unsafe fa[k as usize];
+                out[k as usize] = fa[k as usize];
             }
             return fnum;
         }
@@ -14848,7 +14820,7 @@ extend<'a> TypeChecker<'a> {
                 break;
             }
             sp[ns as usize] = DefId { module: from.module, node: gid };
-            sa[ns as usize] = unsafe fa[k as usize];
+            sa[ns as usize] = fa[k as usize];
             ns += 1;
             k += 1;
         }
@@ -14860,12 +14832,12 @@ extend<'a> TypeChecker<'a> {
                 continue;
             }
             let mut ba = Tys8 {};
-            let bn = self.tc_bound_args(from.module, bid, sb, self_ty, &mut ba[0]);
+            let bn = self.tc_bound_args(from.module, bid, sb, self_ty, &mut ba);
             for j in 0..bn {
                 let t = self.subst_type(ba[j as usize], &sp[0], &sa[0], ns);
                 ba[j as usize] = pick(self_ty != TYPE_NONE, self.subst_type(t, &from, &self_ty, 1), t);
             }
-            let r = self.tc_super_args(sb, &ba[0], bn, self_ty, to, out, depth + 1);
+            let r = self.tc_super_args(sb, ba.as_slice()[0..bn as usize], self_ty, to, out, depth + 1);
             if r >= 0 {
                 return r;
             }
@@ -14873,18 +14845,18 @@ extend<'a> TypeChecker<'a> {
         return -1;
     }
 
-    // Whether arguments `have[0..hn]` satisfy the wanted `want[0..wn]`: no wanted arguments, no known
+    // Whether arguments `have` satisfy the wanted `want`: no wanted arguments, no known
     // ones, or equal counts and each wanted argument equal (TYPE_NONE and the error type match any).
-    const fn tc_args_match(self: &Self, have: *const TypeId, hn: i32, want: *const TypeId, wn: i32) bool {
-        if wn == 0 || hn == 0 {
+    const fn tc_args_match(self: &Self, have: []TypeId, want: []TypeId) bool {
+        if want.len() == 0 || have.len() == 0 {
             return true;
         }
-        if hn != wn {
+        if have.len() != want.len() {
             return false;
         }
-        for k in 0..wn {
-            let w = unsafe want[k as usize];
-            let h = unsafe have[k as usize];
+        for k in 0..want.len() {
+            let w = want[k];
+            let h = have[k];
             if w != h && w != TYPE_NONE && w != TYPE_ERROR && h != TYPE_ERROR {
                 return false;
             }
@@ -14893,24 +14865,23 @@ extend<'a> TypeChecker<'a> {
     }
 
     // Whether generic parameter (or interface `Self`) `pdecl` of module `pmod` conforms to `iface`,
-    // with arguments `wa[0..wn]` when `wn` is not zero: one of its bounds is `iface` or has it as a
+    // with arguments `wa` when non-empty: one of its bounds is `iface` or has it as a
     // superinterface, with those arguments.
-    fn tc_param_entails(self: &mut Self, pmod: ModuleId, pdecl: NodeId, iface: DefId, wa: *const TypeId, wn: i32) bool {
+    fn tc_param_entails(self: &mut Self, pmod: ModuleId, pdecl: NodeId, iface: DefId, wa: []TypeId) bool {
         let mut bs = BoundArr8 {};
-        let nb = self.collect_param_bounds_full(pmod, pdecl, &mut bs[0], 8);
+        let nb = self.collect_param_bounds_full(pmod, pdecl, &mut bs);
         let pty = self.named_type_of(pmod, pdecl);
         for b in 0..nb {
             let mut ga = Tys8 {};
             let gn = self.tc_super_args(
                 bs[b as usize].iface,
-                &bs[b as usize].args[0],
-                bs[b as usize].n,
+                bs[b as usize].args.as_slice()[0..bs[b as usize].n as usize],
                 pty,
                 iface,
-                &mut ga[0],
+                &mut ga,
                 0,
             );
-            if gn >= 0 && self.tc_args_match(&ga[0], gn, wa, wn) {
+            if gn >= 0 && self.tc_args_match(ga.as_slice()[0..gn as usize], wa) {
                 return true;
             }
         }
@@ -14927,10 +14898,10 @@ extend<'a> TypeChecker<'a> {
         pmod: ModuleId,
         pdecl: NodeId,
         method: DefId,
-        outp: *mut DefId,
-        outa: *mut TypeId,
-        cap: i32,
-        disp: *mut TypeId,
+        outp: []mut DefId,
+        outa: []mut TypeId,
+        want_disp: bool,
+        disp: &mut TypeId,
     ) i32 {
         let mi = self.enclosing(method.module, method.node, NodeKind::NODE_INTERFACE);
         if mi == NODE_NONE {
@@ -14938,17 +14909,17 @@ extend<'a> TypeChecker<'a> {
         }
         let md = DefId { module: method.module, node: mi };
         let mut ifaces = BoundArr8 {};
-        let ni = self.collect_param_bounds_full(pmod, pdecl, &mut ifaces[0], 8);
+        let ni = self.collect_param_bounds_full(pmod, pdecl, &mut ifaces);
         let pty = self.named_type_of(pmod, pdecl);
+        let cap = pick(outp.len() < outa.len(), outp.len(), outa.len()) as i32;
         for i in 0..ni {
             let mut ga = Tys8 {};
             let gn = self.tc_super_args(
                 ifaces[i as usize].iface,
-                &ifaces[i as usize].args[0],
-                ifaces[i as usize].n,
+                ifaces[i as usize].args.as_slice()[0..ifaces[i as usize].n as usize],
                 pty,
                 md,
-                &mut ga[0],
+                &mut ga,
                 0,
             );
             if gn < 0 {
@@ -14960,16 +14931,15 @@ extend<'a> TypeChecker<'a> {
                 if gid == NODE_NONE {
                     break;
                 }
-                unsafe outp[n as usize] = DefId { module: md.module, node: gid };
-                unsafe outa[n as usize] = ga[n as usize];
+                outp[n as usize] = DefId { module: md.module, node: gid };
+                outa[n as usize] = ga[n as usize];
                 n += 1;
             }
-            if disp != null && gn > 0 {
-                unsafe *disp = self.ast_mut().intern_dyn(
+            if want_disp && gn > 0 {
+                *disp = self.ast_mut().intern_dyn(
                     md.module,
                     md.node,
-                    &ga[0],
-                    gn as u8,
+                    ga.as_slice()[0..gn as usize],
                     TypeQualifier::TYPE_QUAL_NONE as u8,
                 );
             }
@@ -14977,9 +14947,9 @@ extend<'a> TypeChecker<'a> {
         }
         return 0;
     }
-    fn find_bound_method(self: &mut Self, pmod: ModuleId, pdecl: NodeId, name: tok::Span, iface: *mut DefId) DefId {
+    fn find_bound_method(self: &mut Self, pmod: ModuleId, pdecl: NodeId, name: tok::Span, iface: &mut DefId) DefId {
         let mut ifaces = BoundArr8 {};
-        let ni = self.collect_param_bounds_full(pmod, pdecl, &mut ifaces[0], 8);
+        let ni = self.collect_param_bounds_full(pmod, pdecl, &mut ifaces);
         for b in 0..ni {
             let id = ifaces[b as usize].iface;
             let m = self.find_interface_method(
@@ -14989,9 +14959,7 @@ extend<'a> TypeChecker<'a> {
                 0,
             );
             if m.node != NODE_NONE {
-                if iface != null {
-                    unsafe *iface = id;
-                }
+                *iface = id;
                 return m;
             }
         }
@@ -15008,7 +14976,7 @@ extend<'a> TypeChecker<'a> {
             return TYPE_NONE;
         }
         let mut bs = BoundArr8 {};
-        let nb = self.collect_param_bounds_full(pmod, pdecl, &mut bs[0], 8);
+        let nb = self.collect_param_bounds_full(pmod, pdecl, &mut bs);
         let pty = self.named_type_of(pmod, pdecl);
         let mut cm = Cands {};
         let mut cc = CandTys {};
@@ -15017,11 +14985,10 @@ extend<'a> TypeChecker<'a> {
             let mut ga = Tys8 {};
             let gn = self.tc_super_args(
                 bs[b as usize].iface,
-                &bs[b as usize].args[0],
-                bs[b as usize].n,
+                bs[b as usize].args.as_slice()[0..bs[b as usize].n as usize],
                 pty,
                 iface,
-                &mut ga[0],
+                &mut ga,
                 0,
             );
             if gn <= 0 {
@@ -15030,8 +14997,7 @@ extend<'a> TypeChecker<'a> {
             let conf = self.ast_mut().intern_dyn(
                 iface.module,
                 iface.node,
-                &ga[0],
-                gn as u8,
+                ga.as_slice()[0..gn as usize],
                 TypeQualifier::TYPE_QUAL_NONE as u8,
             );
             let mut dup = false;
@@ -15067,7 +15033,7 @@ extend<'a> TypeChecker<'a> {
     // several bounds declaring it differently the error is reported at `sp` and TYPE_ERROR returned.
     fn tc_param_assoc(self: &mut Self, pmod: ModuleId, pdecl: NodeId, name: str, sp: tok::Span) TypeId {
         let mut bs = BoundArr8 {};
-        let nb = self.collect_param_bounds_full(pmod, pdecl, &mut bs[0], 8);
+        let nb = self.collect_param_bounds_full(pmod, pdecl, &mut bs);
         let pty = self.named_type_of(pmod, pdecl);
         let mut found = TYPE_NONE;
         for b in 0..nb {
@@ -15079,11 +15045,10 @@ extend<'a> TypeChecker<'a> {
             let mut ga = Tys8 {};
             let gn = self.tc_super_args(
                 bs[b as usize].iface,
-                &bs[b as usize].args[0],
-                bs[b as usize].n,
+                bs[b as usize].args.as_slice()[0..bs[b as usize].n as usize],
                 pty,
                 di,
-                &mut ga[0],
+                &mut ga,
                 0,
             );
             if gn < 0 || gn > 7 {
@@ -15094,7 +15059,7 @@ extend<'a> TypeChecker<'a> {
             for k in 0..gn {
                 args[(k + 1) as usize] = ga[k as usize];
             }
-            let t = self.tc_assoc_make(ad.module, ad.node, &args[0], (gn + 1) as u8);
+            let t = self.tc_assoc_make(ad.module, ad.node, args.as_slice()[0..(gn + 1) as usize]);
             if found != TYPE_NONE && found != t {
                 let pb = self.type_str(pty);
                 self.errors.emit_span(
@@ -15235,11 +15200,11 @@ extend<'a> TypeChecker<'a> {
     // The type a bound of generic parameter `pdecl` (module `pmod`) binds associated type `ad` to
     // (`T: Add<i32, Output = T>`), for the interface arguments `wa[0..wn]` of the interface declaring
     // `ad`; TYPE_NONE when no bound in scope binds it with those arguments.
-    fn tc_param_binding(self: &mut Self, pmod: ModuleId, pdecl: NodeId, ad: DefId, wa: *const TypeId, wn: i32) TypeId {
+    fn tc_param_binding(self: &mut Self, pmod: ModuleId, pdecl: NodeId, ad: DefId, wa: []TypeId) TypeId {
         if self.mod_ast_ref(pmod).at_const(pdecl).kind != NodeKind::NODE_GENERIC_PARAM {
             return TYPE_NONE;
         }
-        let r = self.tc_bounds_binding(pmod, pdecl, self.mod_ast_ref(pmod).ext(pdecl).generic_param.bounds, ad, wa, wn);
+        let r = self.tc_bounds_binding(pmod, pdecl, self.mod_ast_ref(pmod).ext(pdecl).generic_param.bounds, ad, wa);
         if r != TYPE_NONE {
             return r;
         }
@@ -15248,7 +15213,7 @@ extend<'a> TypeChecker<'a> {
             let sc = self.mod_ast_ref(pmod).where_scope(w, pdecl, at);
             if sc == WHERE_OWN || sc == WHERE_IN {
                 let pred = self.mod_ast_ref(pmod).at_const(self.mod_ast_ref(pmod).where_bounds.at(w).pred).as_data.where_predicate;
-                let r2 = self.tc_bounds_binding(pmod, pdecl, pred.bounds, ad, wa, wn);
+                let r2 = self.tc_bounds_binding(pmod, pdecl, pred.bounds, ad, wa);
                 if r2 != TYPE_NONE {
                     return r2;
                 }
@@ -15258,15 +15223,7 @@ extend<'a> TypeChecker<'a> {
     }
 
     // `tc_param_binding` over one bound list `bounds` of module `m`.
-    fn tc_bounds_binding(
-        self: &mut Self,
-        m: ModuleId,
-        pdecl: NodeId,
-        bounds: NodeList,
-        ad: DefId,
-        wa: *const TypeId,
-        wn: i32,
-    ) TypeId {
+    fn tc_bounds_binding(self: &mut Self, m: ModuleId, pdecl: NodeId, bounds: NodeList, ad: DefId, wa: []TypeId) TypeId {
         let an = self.mod_ast_ref(ad.module).at_const(
             self.mod_ast_ref(ad.module).at_const(ad.node).as_data.type_alias.name,
         ).as_data.name.text;
@@ -15299,15 +15256,15 @@ extend<'a> TypeChecker<'a> {
                 }
                 let pty = self.named_type_of(m, pdecl);
                 let mut ba = Tys8 {};
-                let bnum = self.tc_bound_args(m, bid, bi, pty, &mut ba[0]);
+                let bnum = self.tc_bound_args(m, bid, bi, pty, &mut ba);
                 let mut ga = Tys8 {};
-                let gn = self.tc_super_args(bi, &ba[0], bnum, pty, di, &mut ga[0], 0);
-                if gn != wn {
+                let gn = self.tc_super_args(bi, ba.as_slice()[0..bnum as usize], pty, di, &mut ga, 0);
+                if gn != wa.len() as i32 {
                     continue;
                 }
                 let mut same = true;
                 for k in 0..gn {
-                    same = same && ga[k as usize] == unsafe wa[k as usize];
+                    same = same && ga[k as usize] == wa[k as usize];
                 }
                 if same {
                     return self.lower_type_in(m, al.ty);
@@ -15322,17 +15279,17 @@ extend<'a> TypeChecker<'a> {
     // conformance whose interface arguments are these), with the extend's parameters bound from
     // `args[0]`; otherwise, or without such a conformance (reported where the bound is checked), the
     // symbolic TYPE_ASSOC.
-    fn tc_assoc_make(self: &mut Self, am: ModuleId, ad: NodeId, args: *const TypeId, n: u8) TypeId {
-        let r = self.tc_assoc_norm(am, ad, args, n);
+    fn tc_assoc_make(self: &mut Self, am: ModuleId, ad: NodeId, args: []TypeId) TypeId {
+        let r = self.tc_assoc_norm(am, ad, args);
         if r != TYPE_NONE {
             return r;
         }
-        return self.ast_mut().intern_assoc(am, ad, args, n);
+        return self.ast_mut().intern_assoc(am, ad, args);
     }
 
     // `tc_assoc_make`'s resolved type, or TYPE_NONE when it stays symbolic.
-    fn tc_assoc_norm(self: &mut Self, am: ModuleId, ad: NodeId, args: *const TypeId, n: u8) TypeId {
-        let st = unsafe args[0];
+    fn tc_assoc_norm(self: &mut Self, am: ModuleId, ad: NodeId, args: []TypeId) TypeId {
+        let st = args[0];
         if st == TYPE_NONE || st == TYPE_ERROR {
             return TYPE_NONE;
         }
@@ -15363,24 +15320,13 @@ extend<'a> TypeChecker<'a> {
         let mut ea = Tys8 {};
         let mut en: i32 = 0;
         let mut ext = NODE_NONE;
+        let tail = args[1..];
         if y.kind == TypeKind::TYPE_GENERIC {
             // A type parameter whose bound binds it: `U::Output` is `U` under `U: Add<Output = U>`.
-            let pb = self.tc_param_binding(
-                y.module,
-                y.as_data.decl,
-                DefId { module: am, node: ad },
-                unsafe (args + 1),
-                n as i32 - 1,
-            );
+            let pb = self.tc_param_binding(y.module, y.as_data.decl, DefId { module: am, node: ad }, tail);
             // A bound to the interface keeps its projection; otherwise a generic conformance whose
             // bounds the parameter's own entail (`extend<T: Num> T as Small<T>`) names the type.
-            if pb != TYPE_NONE || self.tc_param_entails(
-                y.module,
-                y.as_data.decl,
-                iface,
-                unsafe (args + 1),
-                n as i32 - 1,
-            ) {
+            if pb != TYPE_NONE || self.tc_param_entails(y.module, y.as_data.decl, iface, tail) {
                 return pb;
             }
             let _ = self.ext_begin(self.cur_module(), NODE_NONE);
@@ -15392,17 +15338,8 @@ extend<'a> TypeChecker<'a> {
                 if hr.module != iface.module || hr.node != iface.node {
                     continue;
                 }
-                let kn = self.tc_ext_bind(h.m, h.node, st, &mut ea[0]);
-                if kn >= 0 && (n == 1 || self.tc_conf_args_match(
-                    h.m,
-                    h.node,
-                    iface,
-                    &mut ea,
-                    kn,
-                    st,
-                    unsafe (args + 1),
-                    n as i32 - 1,
-                )) {
+                let kn = self.tc_ext_bind(h.m, h.node, st, &mut ea);
+                if kn >= 0 && (tail.len() == 0 || self.tc_conf_args_match(h.m, h.node, iface, &mut ea, kn, st, tail)) {
                     ext = h.node;
                     imod = h.m;
                     en = kn;
@@ -15420,11 +15357,10 @@ extend<'a> TypeChecker<'a> {
                     tmod,
                     tdecl,
                     iface,
-                    &iargs[0],
+                    &iargs,
                     in2,
                     st,
-                    unsafe (args + 1),
-                    n as i32 - 1,
+                    tail,
                     k,
                     &mut m2,
                     &mut ea2,
@@ -15433,7 +15369,7 @@ extend<'a> TypeChecker<'a> {
                 if nx == NODE_NONE {
                     break;
                 }
-                let holds = self.ext_bounds_hold(m2, nx, &ea2[0], en2, 1);
+                let holds = self.ext_bounds_hold(m2, nx, &ea2, en2, 1);
                 if ext == NODE_NONE || holds {
                     ext = nx;
                     imod = m2;
@@ -15553,7 +15489,7 @@ extend<'a> TypeChecker<'a> {
 
     fn tc_param_bound_provides(self: &mut Self, pmod: ModuleId, pdecl: NodeId, m: str) bool {
         let mut ifaces = BoundArr8 {};
-        let ni = self.collect_param_bounds_full(pmod, pdecl, &mut ifaces[0], 8);
+        let ni = self.collect_param_bounds_full(pmod, pdecl, &mut ifaces);
         for b in 0..ni {
             if self.interface_declares_cstr(ifaces[b as usize].iface, m, 0) {
                 return true;
@@ -16886,7 +16822,7 @@ extend<'a> TypeChecker<'a> {
         smod: ModuleId,
         decl: NodeId,
         gp: *const DefId,
-        ga: *const TypeId,
+        ga: &Tys8,
         gn: i32,
         is_gen: bool,
         has_ff: bool,
@@ -16899,7 +16835,7 @@ extend<'a> TypeChecker<'a> {
             return sty;
         }
         let mut targets = Vector::<GenFieldInfo>::new();
-        if !self.tc_gen_struct_fields_of(sty, smod, decl, gp, ga, gn, is_gen, sp, &mut targets) {
+        if !self.tc_gen_struct_fields_of(sty, smod, decl, gp, &ga[0], gn, is_gen, sp, &mut targets) {
             return sty;
         }
         let mut seen = Vector::<bool>::new();
@@ -17601,7 +17537,7 @@ extend<'a> TypeChecker<'a> {
     /// processed for callee module m in earlier passes; a still-symbolic owner re-defers into THIS
     /// module's list, and the driver iterates passes until no list grows: multi-hop chains resolve
     /// hop per pass.
-    pub(package) fn discharge_foreign_obligations(self: &mut Self, starts: *const u32) bool {
+    pub(package) fn discharge_foreign_obligations(self: &mut Self, starts: []u32) bool {
         let mut grew = false;
         let nmu = self.ast_ref().mono.len();
         for i in 0..nmu {
@@ -17619,7 +17555,7 @@ extend<'a> TypeChecker<'a> {
             if cd.node == NODE_NONE || cd.module as usize >= self.pkg_count() {
                 continue;
             }
-            let ostart0 = (unsafe starts[cd.module as usize]) as usize;
+            let ostart0 = starts[cd.module as usize] as usize;
             if self.mod_ast_ref(cd.module).at_const(cd.node).kind != NodeKind::NODE_FUNCTION || self.mod_ast_ref(
                 cd.module,
             ).proj_obs.len() <= ostart0 {
@@ -17641,7 +17577,7 @@ extend<'a> TypeChecker<'a> {
                 ga[i2 as usize] = mu.args[i2 as usize];
                 i2 = i2 + 1;
             }
-            let mut ostart = (unsafe starts[cd.module as usize]) as usize;
+            let mut ostart = starts[cd.module as usize] as usize;
             if cd.module == self.cur_module() {
                 // The inline discharge ran the obligations the callee held when the call was checked.
                 switch self.ast_ref().ob_seen.get(&mu.node) {
@@ -17669,7 +17605,7 @@ extend<'a> TypeChecker<'a> {
                 continue;
             }
             let is_dflt = self.mod_ast_ref(cd.module).at_const(self.mod_ast_ref(cd.module).container_of(cd.node)).kind == NodeKind::NODE_INTERFACE;
-            let ostart = (unsafe starts[cd.module as usize]) as usize;
+            let ostart = starts[cd.module as usize] as usize;
             if !is_dflt && self.mod_ast_ref(cd.module).proj_obs.len() <= ostart {
                 continue;
             }
@@ -17677,15 +17613,16 @@ extend<'a> TypeChecker<'a> {
             let mut ps = Array::<DefId, 16> {};
             let np = self.dmd_params(cd, &mut ps);
             let mut d = ProjOb { iface: cd, demand: true, n: np as u8 };
-            let mu = self.ast_ref().type_args(fu.node);
+            let mu = self.ast_ref().type_args_ref(fu.node);
             let nf = fu.n as i32;
             for k in 0..np {
                 d.args[k as usize] = if k < nf {
                     fu.args[k as usize]
-                } else if mu != null && k - nf < (unsafe (*mu).n) as i32 {
-                    unsafe (*mu).args[(k - nf) as usize]
                 } else {
-                    TYPE_NONE
+                    switch mu {
+                        Some(m) => pick(k - nf < m.n as i32, m.args[(k - nf) as usize], TYPE_NONE),
+                        None => TYPE_NONE,
+                    }
                 };
             }
             let s0 = d.args[0];
@@ -17719,15 +17656,7 @@ extend<'a> TypeChecker<'a> {
                     pn += 1;
                 }
             }
-            let r = self.tc_bind_callee_obs(
-                fu.node,
-                cd,
-                &pp[0],
-                &pa[0],
-                pn,
-                (unsafe starts[cd.module as usize]) as usize,
-                true,
-            );
+            let r = self.tc_bind_callee_obs(fu.node, cd, &pp[0], &pa[0], pn, starts[cd.module as usize] as usize, true);
             if r < 0 {
                 return false;
             }
@@ -17756,11 +17685,10 @@ extend<'a> TypeChecker<'a> {
                 tmod,
                 tdecl,
                 iface,
-                &iargs[0],
+                &iargs,
                 in2,
                 ty,
-                null,
-                0,
+                EMPTY_TYS.as_slice()[0..0],
                 k,
                 &mut imod,
                 &mut ea,
@@ -17769,7 +17697,7 @@ extend<'a> TypeChecker<'a> {
             if ext == NODE_NONE {
                 return false;
             }
-            if self.ext_bounds_hold(imod, ext, &ea[0], en, 0) && self.tc_ext_item_named(
+            if self.ext_bounds_hold(imod, ext, &ea, en, 0) && self.tc_ext_item_named(
                 DefId { module: imod, node: ext },
                 self.mod_src(f.module),
                 name,
@@ -17944,7 +17872,7 @@ extend<'a> TypeChecker<'a> {
                     for k in 0..na {
                         all[k as usize] = self.reintern_from(j as ModuleId, it2.args[k as usize]);
                     }
-                    let ity = self.ast_mut().intern_instance(tgt.module, tgt.node, &all[0], na);
+                    let ity = self.ast_mut().intern_instance(tgt.module, tgt.node, all.as_slice()[0..na as usize]);
                     usable = self.ext_bounds_hold_for(ity, DefId { module: self.cur_module(), node: id });
                 }
                 let mut dup = !usable;
@@ -17972,7 +17900,7 @@ extend<'a> TypeChecker<'a> {
     /// twice across passes. A conformance whose target is still generic runs against every concrete
     /// instantiation of the target the package recorded. A generic default is not proved here: its
     /// instances are demanded by their calls (`ProjOb.demand`).
-    pub(package) fn discharge_conformance_obligations(self: &mut Self, starts: *const u32, ends: *const u32) {
+    pub(package) fn discharge_conformance_obligations(self: &mut Self, starts: []u32, ends: []u32) {
         let items = self.ast_ref().at_const(self.ast_ref().root).as_data.program.items;
         for i in 0..items.len {
             let id = self.ast_ref().list(items)[i as usize];
@@ -17987,8 +17915,8 @@ extend<'a> TypeChecker<'a> {
             if iface.node == NODE_NONE || iface.module as usize >= self.pkg_count() {
                 continue;
             }
-            let ostart = (unsafe starts[iface.module as usize]) as usize;
-            let oend = (unsafe ends[iface.module as usize]) as usize;
+            let ostart = starts[iface.module as usize] as usize;
+            let oend = ends[iface.module as usize] as usize;
             if ostart >= oend {
                 continue;
             }
@@ -18096,13 +18024,13 @@ extend<'a> TypeChecker<'a> {
     }
 
     fn type_satisfies(self: &mut Self, ty: TypeId, iface: DefId, depth: i32) bool {
-        return self.type_satisfies_in(ty, iface, null, 0, depth);
+        return self.type_satisfies_in(ty, iface, EMPTY_TYS.as_slice()[0..0], depth);
     }
 
-    // Whether `ty` conforms to `iface`, with interface arguments `wa[0..wn]` when `wn` is not zero
+    // Whether `ty` conforms to `iface`, with interface arguments `wa` when non-empty
     // (`tc_args_match`): a type parameter through its bounds (`tc_param_entails`), an aggregate through
     // a conformance with those arguments.
-    fn type_satisfies_in(self: &mut Self, ty: TypeId, iface: DefId, wa: *const TypeId, wn: i32, depth: i32) bool {
+    fn type_satisfies_in(self: &mut Self, ty: TypeId, iface: DefId, wa: []TypeId, depth: i32) bool {
         // A field projection: with the owner concrete, the proof IS the per-field proof, made here
         // with the offending field named; a symbolic owner defers the obligation to this fn's call
         // sites (check_generic_bounds), where the owner gets bound.
@@ -18139,11 +18067,10 @@ extend<'a> TypeChecker<'a> {
             if gk.kind == NodeKind::NODE_GENERIC_PARAM && self.mod_ast_ref(y.module).ext_gparam(y.as_data.decl).is_const {
                 return true;
             }
-            return self.tc_param_entails(y.module, y.as_data.decl, iface, wa, wn) || self.tc_blanket_satisfies(
+            return self.tc_param_entails(y.module, y.as_data.decl, iface, wa) || self.tc_blanket_satisfies(
                 ty,
                 iface,
                 wa,
-                wn,
             );
         }
         if y.kind == TypeKind::TYPE_DYN {
@@ -18154,14 +18081,13 @@ extend<'a> TypeChecker<'a> {
             let mut ga = Tys8 {};
             let gn = self.tc_super_args(
                 DefId { module: di.module, node: di.decl },
-                &di.args[0],
-                di.n,
+                di.args[0..di.n as usize],
                 ty,
                 iface,
-                &mut ga[0],
+                &mut ga,
                 0,
             );
-            return gn >= 0 && self.tc_args_match(&ga[0], gn, wa, wn);
+            return gn >= 0 && self.tc_args_match(ga.as_slice()[0..gn as usize], wa);
         }
         // Send / Sync are STRUCTURAL markers: no explicit `extend` is required (an explicit one is honored
         // below as an unsafe override). Answer them from the type's shape: this handles pointers /
@@ -18185,20 +18111,7 @@ extend<'a> TypeChecker<'a> {
         let mut imod: ModuleId = 0;
         let mut ea = Tys8 {};
         let mut en: i32 = 0;
-        let extnode = self.tc_conform_ext_args(
-            tmod,
-            tdecl,
-            iface,
-            &iargs[0],
-            in2,
-            ty,
-            wa,
-            wn,
-            0,
-            &mut imod,
-            &mut ea,
-            &mut en,
-        );
+        let extnode = self.tc_conform_ext_args(tmod, tdecl, iface, &iargs, in2, ty, wa, 0, &mut imod, &mut ea, &mut en);
         if extnode == NODE_NONE {
             return false;
         }
@@ -18206,13 +18119,13 @@ extend<'a> TypeChecker<'a> {
         // arguments as one `dyn I<..>` id; a query with an unknown one is not memoized).
         let mut memo = in2 != 0;
         let mut wid = TYPE_NONE;
-        if memo && wn != 0 {
-            for k in 0..wn {
-                let w = unsafe wa[k as usize];
+        if memo && wa.len() != 0 {
+            for k in 0..wa.len() {
+                let w = wa[k];
                 memo = memo && w != TYPE_NONE && w != TYPE_ERROR;
             }
             if memo {
-                wid = self.ast_mut().intern_dyn(iface.module, iface.node, wa, wn as u8, 0);
+                wid = self.ast_mut().intern_dyn(iface.module, iface.node, wa, 0);
             }
         }
         let key = SatKey { ty: ty, depth: depth, kind: 0, iface: iface, args: wid };
@@ -18223,28 +18136,15 @@ extend<'a> TypeChecker<'a> {
                 return hit != 0;
             }
         }
-        let mut r = self.ext_bounds_hold(imod, extnode, &ea[0], en, depth + 1);
+        let mut r = self.ext_bounds_hold(imod, extnode, &ea, en, depth + 1);
         // Another conformance with these arguments may be the one whose bounds hold.
         let mut k: i32 = 1;
         while !r && k < TC_MAX_CANDIDATES as i32 {
-            let nx = self.tc_conform_ext_args(
-                tmod,
-                tdecl,
-                iface,
-                &iargs[0],
-                in2,
-                ty,
-                wa,
-                wn,
-                k,
-                &mut imod,
-                &mut ea,
-                &mut en,
-            );
+            let nx = self.tc_conform_ext_args(tmod, tdecl, iface, &iargs, in2, ty, wa, k, &mut imod, &mut ea, &mut en);
             if nx == NODE_NONE {
                 break;
             }
-            r = self.ext_bounds_hold(imod, nx, &ea[0], en, depth + 1);
+            r = self.ext_bounds_hold(imod, nx, &ea, en, depth + 1);
             k += 1;
         }
         self.sat_close(key, &f, r);
@@ -18341,7 +18241,7 @@ extend<'a> TypeChecker<'a> {
 
     // Whether `args[g]` satisfies every bound of generic g of extend `ext` (in module `m`), for each g
     // below both the extend's generic count and `n`.
-    fn ext_bounds_hold(self: &mut Self, m: ModuleId, ext: NodeId, args: *const TypeId, n: i32, depth: i32) bool {
+    fn ext_bounds_hold(self: &mut Self, m: ModuleId, ext: NodeId, args: &Tys8, n: i32, depth: i32) bool {
         let gens = self.mod_ast_ref(m).ext(ext).extend_def.generics;
         let mut ps = Defs8 {};
         let np = pick(n < 8, n, 8);
@@ -18352,7 +18252,7 @@ extend<'a> TypeChecker<'a> {
         }
         let mut g: u32 = 0;
         while g < gens.len && g as i32 < n {
-            if unsafe args[g as usize] == TYPE_NONE {
+            if args[g as usize] == TYPE_NONE {
                 // A parameter the interface's arguments solve: its use checks it.
                 g = g + 1;
                 continue;
@@ -18365,20 +18265,8 @@ extend<'a> TypeChecker<'a> {
                     continue;
                 }
                 let mut wa = Tys8 {};
-                let wn = self.tc_bound_want(
-                    m,
-                    bid,
-                    bi,
-                    unsafe args[g as usize],
-                    &ps[0],
-                    args,
-                    np,
-                    null,
-                    null,
-                    0,
-                    &mut wa,
-                );
-                if !self.type_satisfies_in(unsafe args[g as usize], bi, &wa[0], wn, depth) {
+                let wn = self.tc_bound_want(m, bid, bi, args[g as usize], &ps[0], &args[0], np, null, null, 0, &mut wa);
+                if !self.type_satisfies_in(args[g as usize], bi, wa.as_slice()[0..wn as usize], depth) {
                     return false;
                 }
             }
@@ -18745,11 +18633,11 @@ extend<'a> TypeChecker<'a> {
             let mut imod: ModuleId = 0;
             let mut ea = Tys8 {};
             let mut en: i32 = 0;
-            let extnode = self.tc_conform_ext(om, od, ci, TYPE_NONE, &ga[0], gn, &mut imod, &mut ea, &mut en);
+            let extnode = self.tc_conform_ext(om, od, ci, TYPE_NONE, &ga, gn, &mut imod, &mut ea, &mut en);
             if extnode != NODE_NONE {
                 // Explicit `extend T as Send/Sync {}`: an unsafe override, but its own bounds still hold
                 // (e.g. `extend<T: Send + Sync> Arc<T> as Send` is Send only for a Send + Sync payload).
-                return self.ext_bounds_hold(imod, extnode, &ea[0], en, depth + 1);
+                return self.ext_bounds_hold(imod, extnode, &ea, en, depth + 1);
             }
         }
         if self.tc_is_gen_struct(om, od) {
@@ -19427,7 +19315,7 @@ extend<'a> TypeChecker<'a> {
             return false;
         }
         let mut clo = Array::<DefId, 16> {};
-        let n = self.dyn_super_closure(d, &mut clo[0], 16);
+        let n = self.dyn_super_closure(d, &mut clo);
         for i in 0..n {
             if self.is_copy_iface(clo[i as usize]) {
                 return true;
@@ -19682,7 +19570,7 @@ extend<'a> TypeChecker<'a> {
         }
         let mut ea = Tys8 {};
         if self.tc_ext_is_blanket(e.module, extnode) {
-            return self.tc_ext_bind(e.module, extnode, self.strip(target), &mut ea[0]) >= 0;
+            return self.tc_ext_bind(e.module, extnode, self.strip(target), &mut ea) >= 0;
         }
         let mut tm: ModuleId = 0;
         let mut td = NODE_NONE;
@@ -19692,8 +19580,8 @@ extend<'a> TypeChecker<'a> {
         if !self.aggregate_of(self.strip(target), &mut tm, &mut td, &mut gp, &mut ga, &mut gn) {
             return true;
         }
-        let en = self.tc_ext_args(e.module, extnode, &ga[0], gn, &mut ea[0]);
-        return en < 0 || en == gens.len as i32 && self.ext_bounds_hold(e.module, extnode, &ea[0], en, 0);
+        let en = self.tc_ext_args(e.module, extnode, &ga, gn, &mut ea);
+        return en < 0 || en == gens.len as i32 && self.ext_bounds_hold(e.module, extnode, &ea, en, 0);
     }
     fn err_method_extend_bounds(self: &mut Self, at: tok::Span, target: TypeId, md: DefId) {
         let ty = self.type_str(self.strip(target));
@@ -19875,7 +19763,7 @@ extend<'a> TypeChecker<'a> {
                 continue;
             }
             let mut ea = Tys8 {};
-            let g = self.tc_ext_args_for(e.module, e.node, src, &ta[0], tn, &mut ea[0]);
+            let g = self.tc_ext_args_for(e.module, e.node, src, &ta, tn, &mut ea);
             if g < 0 {
                 continue;
             }
@@ -19885,7 +19773,7 @@ extend<'a> TypeChecker<'a> {
                 }
                 continue;
             }
-            if !self.ext_bounds_hold(e.module, e.node, &ea[0], g, 1) {
+            if !self.ext_bounds_hold(e.module, e.node, &ea, g, 1) {
                 return DYN_CONF_NONE;
             }
             *conf = e;
@@ -19922,11 +19810,11 @@ extend<'a> TypeChecker<'a> {
     // Whether extend `ext` of module `m`, its own parameters bound to `ea[0..g]`, conforms to `iface`
     // with exactly the arguments of `di` (type and const arguments, declared defaults filled in).
     fn tc_conf_args_eq(self: &mut Self, m: ModuleId, ext: NodeId, iface: DefId, ea: &mut Tys8, g: i32, di: &TyInstance) bool {
-        return self.tc_conf_args_match(m, ext, iface, ea, g, TYPE_NONE, &di.args[0], di.n);
+        return self.tc_conf_args_match(m, ext, iface, ea, g, TYPE_NONE, di.args[0..di.n as usize]);
     }
 
     // Whether extend `ext` of module `m`, its own parameters bound to `ea[0..g]`, conforms to `iface`
-    // with the arguments `wa[0..wn]` (declared defaults filled in, the interface's `Self` read as
+    // with the arguments `wa` (declared defaults filled in, the interface's `Self` read as
     // `self_ty` unless TYPE_NONE; a wanted TYPE_NONE or error type matches any).
     fn tc_conf_args_match(
         self: &mut Self,
@@ -19936,16 +19824,15 @@ extend<'a> TypeChecker<'a> {
         ea: &mut Tys8,
         g: i32,
         self_ty: TypeId,
-        wa: *const TypeId,
-        wn: i32,
+        wa: []TypeId,
     ) bool {
         let itn = self.mod_ast_ref(m).ext(ext).extend_def.interface_type;
         if self.mod_ast_ref(m).at_const(itn).kind != NodeKind::NODE_TYPE_PATH {
             return false;
         }
         let mut ca = Tys8 {};
-        let cn = self.tc_path_args(m, itn, iface, &mut ca[0]) as i32;
-        if cn != wn {
+        let cn = self.tc_path_args(m, itn, iface, &mut ca) as i32;
+        if cn != wa.len() as i32 {
             return false;
         }
         let gens = self.mod_ast_ref(m).ext(ext).extend_def.generics;
@@ -19977,10 +19864,10 @@ extend<'a> TypeChecker<'a> {
             for k in 0..cn {
                 pats[k as usize] = self.subst_type(ca[k as usize], &ps[0], &pa[0], np);
             }
-            self.tc_solve_open(m, ext, ea, g, &pats[0], wa, cn);
+            self.tc_solve_open(m, ext, ea, g, pats.as_slice()[0..cn as usize], wa);
         }
         for k in 0..cn {
-            let w = unsafe wa[k as usize];
+            let w = wa[k as usize];
             if w != TYPE_NONE && w != TYPE_ERROR && self.subst_type(ca[k as usize], &ps[0], &pa[0], np) != w {
                 return false;
             }
@@ -20096,7 +19983,7 @@ extend<'a> TypeChecker<'a> {
         // Synthesize (superinterface, src) uses FIRST so codegen emits their vtables (the root
         // vtable's __super_* fields point at them); the real use goes last so dyn_at[node] wins.
         let mut sclo = Tys8 {};
-        let nsc = self.tc_dyn_supers(iface, &di.args[0], di.n, dy.qualifier, &mut sclo[0], 8);
+        let nsc = self.tc_dyn_supers(iface, di.args[0..di.n as usize], dy.qualifier, &mut sclo);
         let mut si: i32 = 1;
         while si < nsc {
             self.ast_mut().add_dyn_use_alloc(node, src, sclo[si as usize], balloc);
@@ -20136,9 +20023,9 @@ extend<'a> TypeChecker<'a> {
     fn tc_lint_redundant_coalesce(self: &mut Self, expected: TypeId, node: NodeId) {
         // Peel `move`/`unsafe` wrappers: `unsafe (E as P)` is as redundant as the bare cast.
         let mut nid = node;
-        while self.ast_ref().at_const(nid).kind == NodeKind::NODE_UNARY && (self.ast_ref().at_const(nid).as_unary().op == TokenType::Move || unsafe self.ast_ref().at_const(
+        while self.ast_ref().at_const(nid).kind == NodeKind::NODE_UNARY && (self.ast_ref().at_const(nid).as_unary().op == TokenType::Move || self.ast_ref().at_const(
             nid,
-        ).as_data.unary.op == TokenType::Unsafe) {
+        ).as_unary().op == TokenType::Unsafe) {
             nid = self.ast_ref().at_const(nid).as_data.unary.operand;
         }
         if self.ast_ref().at_const(nid).kind != NodeKind::NODE_CAST {
@@ -20319,7 +20206,8 @@ extend<'a> TypeChecker<'a> {
         }
         let omid = self.ph_option.mid;
         let onode = self.ph_option.node;
-        return self.ast_mut().intern_instance(omid, onode, &dst, 1);
+        let a1 = [dst];
+        return self.ast_mut().intern_instance(omid, onode, a1[0..1]);
     }
 
     // Whether every value of pattern `inner` matches pattern `outer` (both TYPE_PATTERN of one base):
@@ -20822,11 +20710,12 @@ extend<'a> TypeChecker<'a> {
                     self.ast_mut().set_type(pn, actual);
                 }
                 // `s[a..b]` where `SoASliceMut<T>` is expected upgrades `index_range` to `index_range_mut`.
+                let mut sw_unused = TYPE_NONE;
                 if pd.kind == NodeKind::NODE_INDEX && self.ast_ref().at_const(pd.as_data.index.index).kind == NodeKind::NODE_RANGE && self.tc_soa_of(
                     actual,
                     &mut se,
-                    null,
-                ) == loader::SOA_SLICE && self.tc_soa_of(expected, &mut me, null) == loader::SOA_SLICE_MUT && se == me {
+                    &mut sw_unused,
+                ) == loader::SOA_SLICE && self.tc_soa_of(expected, &mut me, &mut sw_unused) == loader::SOA_SLICE_MUT && se == me {
                     if probe || self.is_assignable(pn) {
                         return true;
                     }
@@ -20880,11 +20769,9 @@ extend<'a> TypeChecker<'a> {
                     let mut uclo = Tys8 {};
                     let nu = self.tc_dyn_supers(
                         DefId { module: ac.module, node: self.ast_ref().dyn_decl_of(&ac) },
-                        &adi.args[0],
-                        adi.n,
+                        adi.args[0..adi.n as usize],
                         TypeQualifier::TYPE_QUAL_NONE as u8,
-                        &mut uclo[0],
-                        8,
+                        &mut uclo,
                     );
                     let mut ui: i32 = 1;
                     while ui < nu {
@@ -21388,7 +21275,7 @@ extend<'a> TypeChecker<'a> {
                 return false;
             }
             if dn.kind == NodeKind::NODE_PATTERN_NAME {
-                if unsafe self.ast_ref().at_const(dn.as_data.pattern.name).as_data.name.is_mutable {
+                if self.ast_ref().at_const(dn.as_data.pattern.name).as_name().is_mutable {
                     self.tc_mark_mut_used(d);
                     return true;
                 }
@@ -21396,14 +21283,14 @@ extend<'a> TypeChecker<'a> {
             }
             if dn.kind == NodeKind::NODE_IDENTIFIER {
                 // A tuple-let element: `mut` on the element or on the whole `let`.
-                if unsafe dn.as_data.name.is_mutable {
+                if dn.as_name().is_mutable {
                     self.tc_mark_mut_used(d);
                     return true;
                 }
                 let letn = self.ast_ref().resolution(d);
-                if letn != NODE_NONE && self.ast_ref().at_const(letn).kind == NodeKind::NODE_LET && unsafe self.ast_ref().at_const(
+                if letn != NODE_NONE && self.ast_ref().at_const(letn).kind == NodeKind::NODE_LET && self.ast_ref().at_const(
                     letn,
-                ).as_data.let_stmt.is_mutable {
+                ).as_let().is_mutable {
                     self.tc_mark_mut_used(letn);
                     return true;
                 }
@@ -21559,10 +21446,12 @@ extend<'a> TypeChecker<'a> {
             }
             // A `SliceMut` or `SoASliceMut` writes through its pointer, as a `&mut` does: its element is
             // writable through any binding of it (the `index_mut`/`index_range_mut` call reborrows the view).
+            let mut soa_e_u = TYPE_NONE;
+            let mut soa_w_u = TYPE_NONE;
             if nk == NodeKind::NODE_INDEX && (self.slice_kind(oty, null) == 2 || self.has_gen_syntax && self.tc_soa_of(
                 oty,
-                null,
-                null,
+                &mut soa_e_u,
+                &mut soa_w_u,
             ) == loader::SOA_SLICE_MUT) {
                 via_ref = true;
                 ref_mut = true;
@@ -21739,13 +21628,10 @@ extend<'a> TypeChecker<'a> {
             return false;
         }
         let lr = n.as_data.literal.raw;
-        let mut p = unsafe (self.source.ptr() + lr.start as usize);
-        let mut len = (lr.end - lr.start) as usize;
-        let (base, skip) = lit_base_prefix(p, len);
-        p = unsafe (p + skip);
-        len = len - skip;
+        let b = self.source.slice(lr.start as usize, lr.end as usize);
+        let (base, skip) = lit_base_prefix(b);
         let mut acc: u64 = 0;
-        if !lit_digits(p, len, base, 0x7FFFFFFFFFFFFFFFu64, &mut acc) {
+        if !lit_digits(b.slice(skip, b.len()), base, 0x7FFFFFFFFFFFFFFFu64, &mut acc) {
             return false;
         }
         *out = acc as i64;
@@ -21800,7 +21686,7 @@ extend<'a> TypeChecker<'a> {
     /// root local decl, or NODE_NONE when the chain crosses a raw pointer, indexes through a
     /// reference, or does not end at a local binding. A union member access drops the steps below it
     /// (all members overlap).
-    pub(package) fn place_decompose(self: &mut Self, place0: NodeId, steps: *mut PStep, nsteps: &mut i32, cap: i32) NodeId {
+    pub(package) fn place_decompose(self: &mut Self, place0: NodeId, steps: &mut Steps16, nsteps: &mut i32) NodeId {
         *nsteps = 0;
         let mut place = place0;
         // Each step goes down to an operand: a walk down the tree visits each node once at most.
@@ -21816,9 +21702,9 @@ extend<'a> TypeChecker<'a> {
                 if ot == TYPE_NONE || self.type_at(ot).kind != TypeKind::TYPE_REFERENCE {
                     return NODE_NONE;
                 }
-                if *nsteps < cap {
+                if *nsteps < PLACE_MAX_STEPS {
                     let k = *nsteps;
-                    unsafe steps[k as usize] = PStep { kind: PS_DEREF };
+                    steps[k as usize] = PStep { kind: PS_DEREF };
                     *nsteps = k + 1;
                 }
                 place = op;
@@ -21858,14 +21744,14 @@ extend<'a> TypeChecker<'a> {
                 if pn.kind == NodeKind::NODE_INDEX {
                     return NODE_NONE;
                 }
-                if !base_union && *nsteps < cap {
+                if !base_union && *nsteps < PLACE_MAX_STEPS {
                     let k = *nsteps;
-                    unsafe steps[k as usize] = step;
+                    steps[k as usize] = step;
                     *nsteps = k + 1;
                 }
-                if *nsteps < cap {
+                if *nsteps < PLACE_MAX_STEPS {
                     let k = *nsteps;
-                    unsafe steps[k as usize] = PStep { kind: PS_DEREF };
+                    steps[k as usize] = PStep { kind: PS_DEREF };
                     *nsteps = k + 1;
                 }
                 place = base;
@@ -21880,9 +21766,9 @@ extend<'a> TypeChecker<'a> {
                 // about distinct storage, so they must keep overlapping.
                 step.index_const = false;
             }
-            if !base_union && *nsteps < cap {
+            if !base_union && *nsteps < PLACE_MAX_STEPS {
                 let k = *nsteps;
-                unsafe steps[k as usize] = step;
+                steps[k as usize] = step;
                 *nsteps = k + 1;
             }
             place = base;
@@ -21908,8 +21794,8 @@ extend<'a> TypeChecker<'a> {
         let mut sb = Steps16 {};
         let mut na: i32 = 0;
         let mut nb: i32 = 0;
-        let ra = self.place_decompose(aN, &mut sa[0], &mut na, PLACE_MAX_STEPS);
-        let rb = self.place_decompose(bN, &mut sb[0], &mut nb, PLACE_MAX_STEPS);
+        let ra = self.place_decompose(aN, &mut sa, &mut na);
+        let rb = self.place_decompose(bN, &mut sb, &mut nb);
         if ra == NODE_NONE || rb == NODE_NONE || ra != rb {
             return false;
         }
@@ -21972,7 +21858,7 @@ extend<'a> TypeChecker<'a> {
     /// its loop binding), which tc_note_resolution folds in at the set site.
     pub(package) fn tc_build_last_use(self: &mut Self) {
         self.last_use_built = true;
-        if self.last_use_view != null {
+        if self.last_use_shared {
             return;
         }
         let n = self.ast_ref().nnodes();
@@ -21990,9 +21876,10 @@ extend<'a> TypeChecker<'a> {
     /// The last node resolving to declaration index `dk`, from the shared table or this
     /// checker's own; NODE_NONE past either.
     pub(package) const fn last_use_at(self: &Self, dk: usize) NodeId {
-        if self.last_use_view != null {
-            if dk < self.last_use_vn {
-                return unsafe self.last_use_view[dk];
+        if self.last_use_shared {
+            let lu = &self.ast_ref().last_use;
+            if dk < lu.len() {
+                return lu[dk];
             }
             return NODE_NONE;
         }
@@ -22005,7 +21892,7 @@ extend<'a> TypeChecker<'a> {
     /// Hand the module its shared last-use table (the type check's close): built here when no
     /// item needed it yet.
     pub(package) fn share_last_use(self: &mut Self) {
-        if self.last_use_view != null {
+        if self.last_use_shared {
             return;
         }
         if !self.last_use_built {
@@ -22016,7 +21903,7 @@ extend<'a> TypeChecker<'a> {
     }
 
     const fn tc_note_resolution(self: &mut Self, ref_id: NodeId, decl: NodeId) {
-        if !self.last_use_built || self.last_use_view != null {
+        if !self.last_use_built || self.last_use_shared {
             return;
         }
         let dk = self.ast_ref().dense(decl);
@@ -22401,7 +22288,7 @@ extend<'a> TypeChecker<'a> {
             return none;
         }
         let mut clo = Array::<DefId, 32> {};
-        let nclo = self.dyn_super_closure(iface, &mut clo[0], 32);
+        let nclo = self.dyn_super_closure(iface, &mut clo);
         let lim = pick(nclo < 0, 32, nclo);
         for i in 1..lim {
             let sb = clo[i as usize];
@@ -22760,8 +22647,8 @@ extend<'a> TypeChecker<'a> {
         let mut hx = Tys8 {};
         let rself = self.named_type_of(rm, rg);
         let hself = self.named_type_of(hm, hg);
-        let rc = self.tc_bound_args(rm, rb, ri, rself, &mut rx[0]);
-        let hc = self.tc_bound_args(hm, hb, hi, hself, &mut hx[0]);
+        let rc = self.tc_bound_args(rm, rb, ri, rself, &mut rx);
+        let hc = self.tc_bound_args(hm, hb, hi, hself, &mut hx);
         if rc != hc {
             return false;
         }
@@ -23034,7 +22921,7 @@ extend<'a> TypeChecker<'a> {
             // The superinterface with the arguments this conformance gives it.
             let mut wa = Tys8 {};
             let wn = self.tc_bound_want(iface.module, sbid, sb, self_ty, subp, suba, nsub, null, null, 0, &mut wa);
-            if !self.type_satisfies_in(self_ty, sb, &wa[0], wn, 0) {
+            if !self.type_satisfies_in(self_ty, sb, wa.as_slice()[0..wn as usize], 0) {
                 let at = self.ast_ref().at_const(self.ast_ref().ext(extnode).extend_def.interface_type).span;
                 self.errors.emit_span(
                     dc::TYPE_DOES_NOT_SATISFY_REQUIRED_SUPERINTERFACE,
@@ -23094,7 +22981,7 @@ extend<'a> TypeChecker<'a> {
     // `Ord` bound (direct or transitive superinterface) says so (`check_hash_conformance`).
     fn tc_param_cell_free(self: &mut Self, pmod: ModuleId, pdecl: NodeId) bool {
         let mut bs = BoundArr8 {};
-        let nb = self.collect_param_bounds_full(pmod, pdecl, &mut bs[0], 8);
+        let nb = self.collect_param_bounds_full(pmod, pdecl, &mut bs);
         for i in 0..nb {
             let d = bs[i as usize].iface;
             if is_ph(d, self.ph_hash) || is_ph(d, self.ph_bhash) || is_ph(d, self.ph_ord) {
@@ -23104,7 +22991,7 @@ extend<'a> TypeChecker<'a> {
                 continue;
             }
             let mut clo = Array::<DefId, 32> {};
-            let n = self.dyn_super_closure(d, &mut clo[0], 32);
+            let n = self.dyn_super_closure(d, &mut clo);
             let lim = pick(n < 0, 32, n);
             for k in 1..lim {
                 let s = clo[k as usize];
@@ -23714,8 +23601,7 @@ extend<'a> TypeChecker<'a> {
             let dt = self.ast_mut().intern_dyn(
                 iface.module,
                 iface.node,
-                &suba[1],
-                (nsub - 1) as u8,
+                suba.as_slice()[1..nsub as usize],
                 TypeQualifier::TYPE_QUAL_NONE as u8,
             );
             self.ast_mut().set_type(itn, dt);
@@ -23838,10 +23724,18 @@ extend<'a> TypeChecker<'a> {
                 ka[ext_blanket(self.ast_ref(), pat, self.mod_ast_ref(h.m), h.m, h.node) as usize] = suba[0];
                 g
             } else {
-                self.tc_ext_bind(h.m, h.node, suba[0], &mut ka[0])
+                self.tc_ext_bind(h.m, h.node, suba[0], &mut ka)
             };
             let wn = pick(nsub > 0, nsub - 1, 0);
-            if kn < 0 || !self.tc_conf_args_match(h.m, h.node, iface, &mut ka, kn, suba[0], &suba[1], wn) {
+            if kn < 0 || !self.tc_conf_args_match(
+                h.m,
+                h.node,
+                iface,
+                &mut ka,
+                kn,
+                suba[0],
+                suba.as_slice()[1..(1 + wn) as usize],
+            ) {
                 continue;
             }
             // A parameter the interface arguments solve must satisfy its bounds too: `T as Mix<U>`
@@ -23851,7 +23745,7 @@ extend<'a> TypeChecker<'a> {
                 let pat = self.tc_ext_pattern(h.m, h.node);
                 kb[ext_blanket(self.ast_ref(), pat, self.mod_ast_ref(h.m), h.m, h.node) as usize] = TYPE_NONE;
             }
-            if !self.ext_bounds_hold(h.m, h.node, &kb[0], kn, 0) {
+            if !self.ext_bounds_hold(h.m, h.node, &kb, kn, 0) {
                 continue;
             }
             let sp = self.ast_ref().at_const(self.ast_ref().ext(id).extend_def.interface_type).span;
@@ -23869,7 +23763,7 @@ extend<'a> TypeChecker<'a> {
         return true;
     }
 
-    fn method_recv_subst(self: &mut Self, recv: TypeId, md: DefId, rsubp: *mut DefId, rsuba: *mut TypeId) i32 {
+    fn method_recv_subst(self: &mut Self, recv: TypeId, md: DefId, rsubp: &mut Defs8, rsuba: &mut Tys8) i32 {
         let mut nrsub: i32 = 0;
         let rvy = *self.type_at(self.strip(recv));
         if rvy.kind == TypeKind::TYPE_DYN {
@@ -23887,20 +23781,21 @@ extend<'a> TypeChecker<'a> {
         // substitutes to the receiver.
         let ienc = self.enclosing(md.module, md.node, NodeKind::NODE_INTERFACE);
         if ienc != NODE_NONE && nrsub < 8 {
-            unsafe rsubp[nrsub as usize] = DefId { module: md.module, node: ienc };
-            unsafe rsuba[nrsub as usize] = self.strip(recv);
+            rsubp[nrsub as usize] = DefId { module: md.module, node: ienc };
+            rsuba[nrsub as usize] = self.strip(recv);
             nrsub = nrsub + 1;
             // Through a type parameter's bound: the interface's parameters are the bound's arguments.
             let ry = *self.type_at(self.strip(recv));
             if ry.kind == TypeKind::TYPE_GENERIC && nrsub < 8 {
+                let mut disp = TYPE_NONE;
                 nrsub = nrsub + self.bound_method_subst(
                     ry.module,
                     ry.as_data.decl,
                     md,
-                    unsafe (rsubp + nrsub as usize),
-                    unsafe (rsuba + nrsub as usize),
-                    8 - nrsub,
-                    null,
+                    rsubp.as_mut_slice()[nrsub as usize..],
+                    rsuba.as_mut_slice()[nrsub as usize..],
+                    false,
+                    &mut disp,
                 );
             }
         }
@@ -23955,7 +23850,7 @@ extend<'a> TypeChecker<'a> {
         );
         let mut rsubp = Defs8 {};
         let mut rsuba = Tys8 {};
-        let nrsub = self.method_recv_subst(recv, md, &mut rsubp[0], &mut rsuba[0]);
+        let nrsub = self.method_recv_subst(recv, md, &mut rsubp, &mut rsuba);
         return self.subst_type(t, &rsubp[0], &rsuba[0], nrsub);
     }
     fn method_self_kind(self: &mut Self, md: DefId) i32 {
@@ -24078,9 +23973,9 @@ extend TypeChecker {
         // A negative literal past i64, where the context expects Int<N>: the sign belongs to the
         // literal, so the pair becomes one wide value here: checking the operand alone would only
         // reject it.
-        if op == TokenType::Minus && self.ast_ref().at_const(operand).kind == NodeKind::NODE_LITERAL && unsafe self.ast_ref().at_const(
+        if op == TokenType::Minus && self.ast_ref().at_const(operand).kind == NodeKind::NODE_LITERAL && self.ast_ref().at_const(
             operand,
-        ).as_data.literal.token_type == TokenType::IntegerLiteral {
+        ).as_literal().token_type == TokenType::IntegerLiteral {
             if self.tc_wide_literal(operand, id, true, expected) {
                 return self.ast_ref().type_of(id);
             }
@@ -24285,9 +24180,9 @@ extend TypeChecker {
             }
             // Lint: `&*r` on a shared reference re-produces r; both tokens cancel. (`&mut *r`
             // reborrows and `&*p` on a raw pointer materializes a reference: both meaningful.)
-            if self.lint && !mut2 && self.ast_ref().at_const(operand).kind == NodeKind::NODE_UNARY && unsafe self.ast_ref().at_const(
+            if self.lint && !mut2 && self.ast_ref().at_const(operand).kind == NodeKind::NODE_UNARY && self.ast_ref().at_const(
                 operand,
-            ).as_data.unary.op == TokenType::Star {
+            ).as_unary().op == TokenType::Star {
                 let inner = self.ast_ref().at_const(operand).as_data.unary.operand;
                 let it = self.ast_ref().type_of(inner);
                 if it != TYPE_NONE && self.type_at(it).kind == TypeKind::TYPE_REFERENCE && self.type_at(it).qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 {
@@ -24735,7 +24630,7 @@ extend TypeChecker {
         if ext == NODE_NONE || !self.tc_ext_keyed(md.module, ext) {
             return -1;
         }
-        let kn = self.tc_ext_bind(md.module, ext, recv, &mut ka[0]);
+        let kn = self.tc_ext_bind(md.module, ext, recv, ka);
         if kn < 0 || right == NODE_NONE {
             return kn;
         }
@@ -24744,7 +24639,11 @@ extend TypeChecker {
         if p1 != TYPE_NONE && self.type_at(p1).kind == TypeKind::TYPE_REFERENCE && v != TYPE_NONE && self.type_at(v).kind != TypeKind::TYPE_REFERENCE {
             p1 = self.type_at(p1).as_data.elem;
         }
-        self.tc_solve_open(md.module, ext, ka, kn, &p1, &v, 1);
+        let mut pa = Tys8 {};
+        let mut va = Tys8 {};
+        pa[0] = p1;
+        va[0] = v;
+        self.tc_solve_open(md.module, ext, ka, kn, pa.as_slice()[0..1], va.as_slice()[0..1]);
         return kn;
     }
 
@@ -24785,7 +24684,7 @@ extend TypeChecker {
                 ka[i as usize] = TYPE_ERROR;
             }
         }
-        self.ast_mut().set_type_args(id, &ka[0], kn as u8);
+        self.ast_mut().set_type_args(id, ka.as_slice()[0..kn as usize]);
     }
 
     // The method named `name` of the first generic conformance of the scope (`ext_blanket`) that
@@ -24808,7 +24707,7 @@ extend TypeChecker {
             }
             let md = self.tc_ext_method(DefId { module: h.m, node: h.node }, name);
             let mut ka = Tys8 {};
-            if md.node != NODE_NONE && self.tc_ext_bind(h.m, h.node, recv, &mut ka[0]) >= 0 {
+            if md.node != NODE_NONE && self.tc_ext_bind(h.m, h.node, recv, &mut ka) >= 0 {
                 self.tc_mark_method_used(md);
                 return md;
             }
@@ -24817,8 +24716,8 @@ extend TypeChecker {
     }
 
     // Whether a generic conformance of the scope conforms type `ty` to `iface` with arguments
-    // `wa[0..wn]` (any when `wn` is zero): its bounds hold for `ty`.
-    fn tc_blanket_satisfies(self: &mut Self, ty: TypeId, iface: DefId, wa: *const TypeId, wn: i32) bool {
+    // `wa` (any when `wa` is empty): its bounds hold for `ty`.
+    fn tc_blanket_satisfies(self: &mut Self, ty: TypeId, iface: DefId, wa: []TypeId) bool {
         let _ = self.ext_begin(self.cur_module(), NODE_NONE);
         for i in 0..self.ext_blankets.len() {
             let h = self.ext_blankets[i];
@@ -24827,11 +24726,11 @@ extend TypeChecker {
                 continue;
             }
             let mut ka = Tys8 {};
-            let kn = self.tc_ext_bind(h.m, h.node, ty, &mut ka[0]);
-            if kn >= 0 && (wn == 0 || self.tc_conf_args_match(h.m, h.node, iface, &mut ka, kn, ty, wa, wn) && self.ext_bounds_hold(
+            let kn = self.tc_ext_bind(h.m, h.node, ty, &mut ka);
+            if kn >= 0 && (wa.len() == 0 || self.tc_conf_args_match(h.m, h.node, iface, &mut ka, kn, ty, wa) && self.ext_bounds_hold(
                 h.m,
                 h.node,
-                &ka[0],
+                &ka,
                 kn,
                 0,
             )) {
@@ -24957,7 +24856,7 @@ extend TypeChecker {
     fn tc_bound_op_in(self: &mut Self, id: NodeId, ls: TypeId, m: str, right: NodeId, need_fit: bool, out: &mut TypeId) bool {
         let lt = *self.type_at(ls);
         let mut bs = BoundArr8 {};
-        let nb = self.collect_param_bounds_full(lt.module, lt.as_data.decl, &mut bs[0], 8);
+        let nb = self.collect_param_bounds_full(lt.module, lt.as_data.decl, &mut bs);
         let mut md = DefId { module: 0, node: NODE_NONE };
         let mut disp = TYPE_NONE;
         let mut sp = Defs8 {};
@@ -24973,11 +24872,10 @@ extend TypeChecker {
             let mut ga = Tys8 {};
             let gn = self.tc_super_args(
                 bs[b as usize].iface,
-                &bs[b as usize].args[0],
-                bs[b as usize].n,
+                bs[b as usize].args.as_slice()[0..bs[b as usize].n as usize],
                 ls,
                 mi,
-                &mut ga[0],
+                &mut ga,
                 0,
             );
             if gn < 0 || gn > 7 {
@@ -25022,7 +24920,12 @@ extend TypeChecker {
                 ns = cn;
                 disp = pick(
                     gn > 0,
-                    self.ast_mut().intern_dyn(mi.module, mi.node, &ga[0], gn as u8, TypeQualifier::TYPE_QUAL_NONE as u8),
+                    self.ast_mut().intern_dyn(
+                        mi.module,
+                        mi.node,
+                        ga.as_slice()[0..gn as usize],
+                        TypeQualifier::TYPE_QUAL_NONE as u8,
+                    ),
                     TYPE_NONE,
                 );
             }
@@ -25193,7 +25096,7 @@ extend TypeChecker {
             return false;
         }
         for j in base..self.bin_spine.len() {
-            let bd = unsafe self.ast_ref().at_const(*self.bin_spine.at(j)).as_data.binary;
+            let bd = self.ast_ref().at_const(*self.bin_spine.at(j)).as_binary();
             if lit_arith_op(bd.op) == 0 || self.tc_lit_kind(bd.right) == 0 && !self.tc_lits_adopt(
                 bd.right,
                 TYPE_NONE,
@@ -25633,10 +25536,10 @@ extend TypeChecker {
         let et = *self.type_at(ety);
         let gens = self.mod_ast_ref(et.module).ext(et.as_data.decl).aggregate.generics;
         let mut ta = Tys8 {};
-        if !self.tc_infer_gen_args(sp, et.module, gens, ptys, vals, call, false, &mut ta[0]) {
+        if !self.tc_infer_gen_args(sp, et.module, gens, ptys, vals, call, false, &mut ta) {
             return TYPE_NONE;
         }
-        return self.ast_mut().intern_instance(et.module, et.as_data.decl, &ta[0], gens.len as u8);
+        return self.ast_mut().intern_instance(et.module, et.as_data.decl, ta.as_slice()[0..gens.len as usize]);
     }
 
     // The arguments `ta` of the generic parameters `gens` (of module `em`) that the checked values
@@ -25652,7 +25555,7 @@ extend TypeChecker {
         vals: &Vector<NodeId>,
         call: bool,
         want_err: bool,
-        ta: *mut TypeId,
+        ta: &mut Tys8,
     ) bool {
         for k in 0..vals.len() {
             if self.ast_ref().type_of(*vals.at(k)) == TYPE_NONE {
@@ -25675,9 +25578,9 @@ extend TypeChecker {
             }
         }
         for k in 0..gens.len {
-            unsafe ta[k as usize] = self.icx.sv.s_resolve(k, it_conv_join);
-            if unsafe ta[k as usize] == TYPE_NONE {
-                unsafe ta[k as usize] = self.tc_default_arg(em, gens, k as u8, ta);
+            ta[k as usize] = self.icx.sv.s_resolve(k, it_conv_join);
+            if ta[k as usize] == TYPE_NONE {
+                ta[k as usize] = self.tc_default_arg(em, gens, k as u8, ta);
             }
         }
         let mut lits = false;
@@ -25687,24 +25590,24 @@ extend TypeChecker {
             }
         }
         for k in 0..gens.len {
-            if unsafe ta[k as usize] == TYPE_NONE && lits {
-                unsafe ta[k as usize] = self.icx.sv.s_resolve(k, it_conv_join);
+            if ta[k as usize] == TYPE_NONE && lits {
+                ta[k as usize] = self.icx.sv.s_resolve(k, it_conv_join);
             }
         }
         self.tc_report_const_conflicts(sp);
         self.tc_report_type_conflicts(sp);
         let mut all = true;
         for k in 0..gens.len {
-            if unsafe ta[k as usize] != TYPE_NONE {
+            if ta[k as usize] != TYPE_NONE {
                 continue;
             }
             if want_err {
-                unsafe ta[k as usize] = TYPE_ERROR;
+                ta[k as usize] = TYPE_ERROR;
                 continue;
             }
             let gid = self.mod_ast_ref(em).list(gens)[k as usize];
             if self.dfr_here {
-                unsafe ta[k as usize] = self.tc_dfr_hole(self.dfr_let, DefId { module: em, node: gid });
+                ta[k as usize] = self.tc_dfr_hole(self.dfr_let, DefId { module: em, node: gid });
                 continue;
             }
             all = false;
@@ -25728,7 +25631,7 @@ extend TypeChecker {
 
     // The arguments `ta` of generic alias `d` whose body `body` the expected type `want` gives;
     // false when one stays open.
-    fn tc_alias_args_from(self: &mut Self, d: DefId, body: TypeId, want: TypeId, ta: *mut TypeId) bool {
+    fn tc_alias_args_from(self: &mut Self, d: DefId, body: TypeId, want: TypeId, ta: &mut Tys8) bool {
         let gens = self.mod_ast_ref(d.module).at_const(d.node).as_data.type_alias.generics;
         let outer = self.icx.sv.session_open();
         for k in 0..gens.len {
@@ -25741,8 +25644,8 @@ extend TypeChecker {
         self.tc_infer_ev(body, want, false);
         let mut all = true;
         for k in 0..gens.len {
-            unsafe ta[k as usize] = self.icx.sv.s_resolve(k, it_conv_join);
-            all = all && unsafe ta[k as usize] != TYPE_NONE;
+            ta[k as usize] = self.icx.sv.s_resolve(k, it_conv_join);
+            all = all && ta[k as usize] != TYPE_NONE;
         }
         self.icx.sv.session_close(&outer);
         return all;
@@ -25883,7 +25786,7 @@ extend TypeChecker {
                 let mut sp2 = Defs8 {};
                 let mut sa = Tys8 {};
                 let mut ns: i32 = 0;
-                self.frame_ext(md.module, extnode, &ga[0], gn, &mut sp2[0], &mut sa[0], &mut ns);
+                self.frame_ext(md.module, extnode, &ga, gn, &mut sp2, &mut sa, &mut ns);
                 pt = self.subst_type(pt, &sp2[0], &sa[0], ns);
             }
             // An interface method through a type parameter's bound: the interface's parameters are
@@ -25892,7 +25795,8 @@ extend TypeChecker {
             if extnode == NODE_NONE && md.node != NODE_NONE && skip != 0 && ry.kind == TypeKind::TYPE_GENERIC {
                 let mut bp = Defs8 {};
                 let mut ba = Tys8 {};
-                let nb = self.bound_method_subst(ry.module, ry.as_data.decl, md, &mut bp[0], &mut ba[0], 8, null);
+                let mut disp = TYPE_NONE;
+                let nb = self.bound_method_subst(ry.module, ry.as_data.decl, md, &mut bp, &mut ba, false, &mut disp);
                 pt = self.subst_type(pt, &bp[0], &ba[0], nb);
             }
         }
@@ -26004,7 +25908,7 @@ extend TypeChecker {
             let mut ip = Defs8 {};
             let mut ia = Tys8 {};
             let mut in2: i32 = 0;
-            self.frame_ext(nx.module, extnode, &ga[0], gn, &mut ip[0], &mut ia[0], &mut in2);
+            self.frame_ext(nx.module, extnode, &ga, gn, &mut ip, &mut ia, &mut in2);
             ret = self.subst_type(ret, &ip[0], &ia[0], in2);
         }
         let rt = self.type_at(ret);
@@ -26012,8 +25916,8 @@ extend TypeChecker {
             let oi = *self.ast_ref().instance(rt.as_data.inst);
             if oi.n >= 1 {
                 self.ast_mut().set_call_info(forid, nx.module as u64 << 40 | nx.node as u64 << 8);
-                let tt = ret;
-                self.ast_mut().set_type_args(forid, &tt, 1);
+                let tt = [ret];
+                self.ast_mut().set_type_args(forid, tt[0..1]);
                 return oi.args[0];
             }
         }
@@ -26390,7 +26294,7 @@ extend TypeChecker {
         let gh = self.ph_global;
         let mut sa = Tys8 {};
         sa[0] = self.named_type_of(gh.mid, gh.node);
-        let sret = self.ast_mut().intern_instance(sh.mid, sh.node, &sa[0], 1);
+        let sret = self.ast_mut().intern_instance(sh.mid, sh.node, sa.as_slice()[0..1]);
         self.ast_mut().set_type(id, sret);
         let sp = self.ast_ref().at_const(id).span;
         let args = self.ast_ref().at_const(id).as_data.call.args;
@@ -26614,7 +26518,7 @@ extend TypeChecker {
         let gh = self.ph_global;
         let mut sa = Tys8 {};
         sa[0] = self.named_type_of(gh.mid, gh.node);
-        let sret = self.ast_mut().intern_instance(sh.mid, sh.node, &sa[0], 1);
+        let sret = self.ast_mut().intern_instance(sh.mid, sh.node, sa.as_slice()[0..1]);
         self.ast_mut().set_type(id, sret);
         let kids = self.ast_ref().at_const(id).as_data.block.statements;
         // The rewrite's identifiers render from their span text, so use only the leading `M`.
@@ -26927,20 +26831,13 @@ extend TypeChecker {
         let mut bs = BoundArr8 {};
         let mut nb: i32 = 0;
         let gty = self.named_type_of(fmod, gid);
-        self.add_bound_ifaces_full(
-            fmod,
-            self.mod_ast_ref(fmod).ext(gid).generic_param.bounds,
-            gty,
-            &mut bs[0],
-            &mut nb,
-            8,
-        );
+        self.add_bound_ifaces_full(fmod, self.mod_ast_ref(fmod).ext(gid).generic_param.bounds, gty, &mut bs, &mut nb);
         let wc = self.mod_ast_ref(fmod).ext(fdecl).function.where_clause;
         for w in 0..wc.len {
             let wid = self.mod_ast_ref(fmod).list(wc)[w as usize];
             let wp = self.mod_ast_ref(fmod).at_const(wid).as_data.where_predicate;
             if self.mod_ast_ref(fmod).resolution(wp.ty) == gid {
-                self.add_bound_ifaces_full(fmod, wp.bounds, gty, &mut bs[0], &mut nb, 8);
+                self.add_bound_ifaces_full(fmod, wp.bounds, gty, &mut bs, &mut nb);
             }
         }
         // The call's current substitution: a resolved parameter reads its binding, an open one stays.
@@ -26988,16 +26885,15 @@ extend TypeChecker {
             let sy = *self.type_at(self.strip(self_ty));
             if sy.kind == TypeKind::TYPE_GENERIC {
                 let mut pb = BoundArr8 {};
-                let pn = self.collect_param_bounds_full(sy.module, sy.as_data.decl, &mut pb[0], 8);
+                let pn = self.collect_param_bounds_full(sy.module, sy.as_data.decl, &mut pb);
                 for q in 0..pn {
                     let mut ga = Tys8 {};
                     let gnum = self.tc_super_args(
                         pb[q as usize].iface,
-                        &pb[q as usize].args[0],
-                        pb[q as usize].n,
+                        pb[q as usize].args.as_slice()[0..pb[q as usize].n as usize],
                         self.strip(self_ty),
                         iface,
-                        &mut ga[0],
+                        &mut ga,
                         0,
                     );
                     if gnum >= n {
@@ -27015,7 +26911,7 @@ extend TypeChecker {
                         continue;
                     }
                     let mut ka = Tys8 {};
-                    let kn = self.tc_ext_bind(h.m, h.node, self.strip(self_ty), &mut ka[0]);
+                    let kn = self.tc_ext_bind(h.m, h.node, self.strip(self_ty), &mut ka);
                     let mut ita = Tys8 {};
                     let cr = if kn >= 0 {
                         self.tc_conf_cand(h.m, h.node, itn, iface, &mut ka, kn, &known, n, &mut ita)
@@ -27055,7 +26951,7 @@ extend TypeChecker {
                             continue;
                         }
                         let mut ega = Tys8 {};
-                        let egn = self.tc_ext_args_for(e.module, e.node, self.strip(self_ty), &sa[0], sn, &mut ega[0]);
+                        let egn = self.tc_ext_args_for(e.module, e.node, self.strip(self_ty), &sa, sn, &mut ega);
                         let mut ita = Tys8 {};
                         let cr = if egn >= 0 {
                             self.tc_conf_cand(e.module, e.node, itn, iface, &mut ega, egn, &known, n, &mut ita)
@@ -27133,7 +27029,7 @@ extend TypeChecker {
         n: i32,
         out: &mut Tys8,
     ) i32 {
-        if self.tc_path_args(m, itn, iface, &mut out[0]) as i32 < n {
+        if self.tc_path_args(m, itn, iface, out) as i32 < n {
             return 0;
         }
         let mut open = false;
@@ -27141,7 +27037,7 @@ extend TypeChecker {
             open = open || ea[k as usize] == TYPE_NONE;
         }
         if open {
-            self.tc_solve_open(m, ext, ea, g, &out[0], &known[0], n);
+            self.tc_solve_open(m, ext, ea, g, out.as_slice()[0..n as usize], known.as_slice()[0..n as usize]);
         }
         let gids = self.mod_ast_ref(m).ext(ext).extend_def.generics;
         let mut gp = Defs8 {};
@@ -28041,7 +27937,10 @@ extend TypeChecker {
                             format("'Reflect::zeroed' cannot build a value that holds a Box: a Box is never null"),
                         );
                     }
-                    self.ast_mut().set_type_args(id, &tt, 1);
+                    {
+                        let a1 = [tt];
+                        self.ast_mut().set_type_args(id, a1[0..1]);
+                    }
                     self.ast_mut().set_type(id, tt);
                     return tt;
                 }
@@ -28074,7 +27973,10 @@ extend TypeChecker {
                         );
                         return TYPE_NONE;
                     }
-                    self.ast_mut().set_type_args(id, &tt, 1);
+                    {
+                        let a1 = [tt];
+                        self.ast_mut().set_type_args(id, a1[0..1]);
+                    }
                     let rt3 = self.named_type_of(th.mid, th.node);
                     self.ast_mut().set_type(id, rt3);
                     return rt3;
@@ -28267,7 +28169,7 @@ extend TypeChecker {
                 let oh = self.ph_option;
                 let mut oa = Tys8 {};
                 oa[0] = rt2;
-                let ot = self.ast_mut().intern_instance(oh.mid, oh.node, &oa[0], 1);
+                let ot = self.ast_mut().intern_instance(oh.mid, oh.node, oa.as_slice()[0..1]);
                 self.ast_mut().set_type(id, ot);
                 return ot;
             }
@@ -28298,7 +28200,10 @@ extend TypeChecker {
                         format("'zeroed' cannot build a value that holds a Box: a Box is never null"),
                     );
                 }
-                self.ast_mut().set_type_args(id, &tt, 1);
+                {
+                    let a1 = [tt];
+                    self.ast_mut().set_type_args(id, a1[0..1]);
+                }
                 self.ast_mut().set_type(id, tt);
                 return tt;
             }
@@ -28337,7 +28242,10 @@ extend TypeChecker {
                     );
                     return TYPE_NONE;
                 }
-                self.ast_mut().set_type_args(id, &tt, 1);
+                {
+                    let a1 = [tt];
+                    self.ast_mut().set_type_args(id, a1[0..1]);
+                }
                 let rt3 = self.named_type_of(th.mid, th.node);
                 self.ast_mut().set_type(id, rt3);
                 return rt3;
@@ -28350,7 +28258,10 @@ extend TypeChecker {
                 if untyped(tt) {
                     return TYPE_NONE;
                 }
-                self.ast_mut().set_type_args(id, &tt, 1);
+                {
+                    let a1 = [tt];
+                    self.ast_mut().set_type_args(id, a1[0..1]);
+                }
                 let rt3 = self.ast_mut().intern_type(
                     Ty { kind: TYPE_POINTER, qualifier: TypeQualifier::TYPE_QUAL_MUT as u8, as_data: TyAs { elem: tt } },
                 );
@@ -28907,9 +28818,11 @@ extend TypeChecker {
         // A generic argument reported unresolved: the call's value has the error type, so nothing that
         // uses it reports again.
         let mut unresolved = false;
-        let mut cdu: *const DerefUse = null;
+        let mut cdu_target = TYPE_NONE;
         if cn_kind == NodeKind::NODE_MEMBER && !cn_path {
-            cdu = self.ast_ref().deref_use_at(self.ast_ref().at_const(callee_id).as_data.member.member);
+            if let Some(d) = self.ast_ref().deref_use_ref(self.ast_ref().at_const(callee_id).as_data.member.member) {
+                cdu_target = d.target;
+            }
         }
         let mut rsubp = Defs8 {};
         let mut rsuba = Tys8 {};
@@ -28937,7 +28850,7 @@ extend TypeChecker {
                 ) && sn > 0 {
                     let extnode = self.enclosing(md.module, md.node, NodeKind::NODE_EXTEND);
                     if extnode != NODE_NONE {
-                        self.frame_ext(md.module, extnode, &ga[0], sn, &mut rsubp[0], &mut rsuba[0], &mut nrsub);
+                        self.frame_ext(md.module, extnode, &ga, sn, &mut rsubp, &mut rsuba, &mut nrsub);
                     }
                 }
             }
@@ -28947,8 +28860,8 @@ extend TypeChecker {
             let mut recvbase = self.strip(
                 self.ast_ref().type_of(self.ast_ref().at_const(callee_id).as_data.member.object),
             );
-            if cdu != null {
-                recvbase = unsafe (*cdu).target;
+            if cdu_target != TYPE_NONE {
+                recvbase = cdu_target;
             }
             // `x.into()` calls `Target::from(x)`, so the generics to bind are the TARGET's, taken from
             // the expected type: the object is the argument here, not the receiver. Without this a
@@ -28970,7 +28883,7 @@ extend TypeChecker {
                 NODE_NONE
             };
             if extnode != NODE_NONE && (agok && sn > 0 || self.tc_ext_keyed(md.module, extnode)) {
-                self.frame_ext_recv(md.module, extnode, recvbase, &mut rsubp[0], &mut rsuba[0], &mut nrsub);
+                self.frame_ext_recv(md.module, extnode, recvbase, &mut rsubp, &mut rsuba, &mut nrsub);
             }
             // Dyn receiver over an instantiated generic interface: interface generics -> dyn args.
             if nrsub == 0 {
@@ -28978,7 +28891,7 @@ extend TypeChecker {
                 if rvy2.kind == TypeKind::TYPE_DYN {
                     let dinst = *self.ast_ref().instance(rvy2.as_data.inst);
                     if dinst.decl != NODE_NONE && self.mod_ast_ref(dinst.module).at_const(dinst.decl).kind == NodeKind::NODE_INTERFACE {
-                        nrsub = self.tc_dyn_method_args(&rvy2, md, &mut rsubp[0], &mut rsuba[0], nrsub);
+                        nrsub = self.tc_dyn_method_args(&rvy2, md, &mut rsubp, &mut rsuba, nrsub);
                     }
                 }
             }
@@ -29044,8 +28957,8 @@ extend TypeChecker {
                 let mut target = self.strip(
                     self.ast_ref().type_of(self.ast_ref().at_const(callee_id).as_data.member.object),
                 );
-                if cdu != null {
-                    target = unsafe (*cdu).target;
+                if cdu_target != TYPE_NONE {
+                    target = cdu_target;
                 }
                 rsubp[nrsub as usize] = DefId { module: md.module, node: tr };
                 rsuba[nrsub as usize] = target;
@@ -29061,9 +28974,9 @@ extend TypeChecker {
                         ro.module,
                         ro.as_data.decl,
                         md,
-                        unsafe ((&mut rsubp[0]) as *mut DefId + nrsub as usize),
-                        unsafe ((&mut rsuba[0]) as *mut TypeId + nrsub as usize),
-                        8 - nrsub,
+                        rsubp.as_mut_slice()[nrsub as usize..],
+                        rsuba.as_mut_slice()[nrsub as usize..],
+                        true,
                         &mut disp,
                     );
                     if disp != TYPE_NONE {
@@ -29119,9 +29032,9 @@ extend TypeChecker {
                         ob.module,
                         ob.node,
                         md,
-                        unsafe ((&mut rsubp[0]) as *mut DefId + nrsub as usize),
-                        unsafe ((&mut rsuba[0]) as *mut TypeId + nrsub as usize),
-                        8 - nrsub,
+                        rsubp.as_mut_slice()[nrsub as usize..],
+                        rsuba.as_mut_slice()[nrsub as usize..],
+                        true,
                         &mut disp,
                     );
                     if disp != TYPE_NONE {
@@ -29145,7 +29058,7 @@ extend TypeChecker {
                 if agg && egn2 > 0 {
                     let ext = self.enclosing(md.module, md.node, NodeKind::NODE_EXTEND);
                     if ext != NODE_NONE {
-                        self.frame_ext(md.module, ext, &ega2[0], egn2, &mut rsubp[0], &mut rsuba[0], &mut nrsub);
+                        self.frame_ext(md.module, ext, &ega2, egn2, &mut rsubp, &mut rsuba, &mut nrsub);
                     }
                 }
             }
@@ -29164,8 +29077,8 @@ extend TypeChecker {
             if ext != NODE_NONE && self.tc_ext_keyed(md.module, ext) {
                 let pobj = self.ast_ref().at_const(pcal).as_data.member.object;
                 let mut recv = self.strip(self.ast_ref().type_of(pobj));
-                if cdu != null && !p_path {
-                    recv = unsafe (*cdu).target;
+                if cdu_target != TYPE_NONE && !p_path {
+                    recv = cdu_target;
                 }
                 if p_path && recv == TYPE_NONE {
                     // `Type::f(..)`: the qualifying type, else the receiver argument's.
@@ -29191,7 +29104,7 @@ extend TypeChecker {
                         recv = self.strip(self.ast_ref().type_of(self.ast_ref().list(args)[0]));
                     }
                 }
-                kn = self.tc_ext_bind(md.module, ext, recv, &mut ka[0]);
+                kn = self.tc_ext_bind(md.module, ext, recv, &mut ka);
                 if kn >= 0 {
                     // The parameters the receiver binds substitute the signature too (a generic
                     // extend's target parameter: `i64::m()` for `extend<T: Num> T as Q`).
@@ -29218,8 +29131,8 @@ extend TypeChecker {
             if md.node != NODE_NONE && self.mod_ast_ref(md.module).at_const(md.node).kind == NodeKind::NODE_FUNCTION {
                 let mut mt = TYPE_NONE;
                 if !p_path {
-                    if cdu != null {
-                        mt = unsafe (*cdu).target;
+                    if cdu_target != TYPE_NONE {
+                        mt = cdu_target;
                     } else {
                         mt = self.strip(self.ast_ref().type_of(self.ast_ref().at_const(pcal).as_data.member.object));
                     }
@@ -29371,7 +29284,7 @@ extend TypeChecker {
                     let pid9 = self.mod_ast_ref(fmod).list(params)[(i + skip) as usize];
                     let arg_id9 = self.ast_ref().list(args)[i as usize];
                     let pty9 = self.decl_type_in(fmod, pid9);
-                    if self.tc_lit_default(arg_id9, pty9, &bound[0]) {
+                    if self.tc_lit_default(arg_id9, pty9, &bound) {
                         used_literal_default = true;
                     }
                 }
@@ -29420,7 +29333,7 @@ extend TypeChecker {
             // carries those parameters in its FN_INST type; only an enclosing generic with more
             // than 8 parameters cannot record them in a TyInstance record.
             let mut pbuf8: [NodeId; 8] = [[0] = NODE_NONE];
-            if self.ast_ref().fn_enclosing_generics(self.icx.current_fn, &mut pbuf8[0]) > 8 {
+            if self.ast_ref().fn_enclosing_generics(self.icx.current_fn, &mut pbuf8) > 8 {
                 let mut bad = false;
                 for i in 0..gn {
                     if self.tc_is_local_closure(gargs[i as usize]) && !self.type_at(gargs[i as usize]).fn_inst() {
@@ -29439,7 +29352,7 @@ extend TypeChecker {
             }
             if gn == g {
                 if kn < 0 {
-                    self.ast_mut().set_type_args(id, &gargs[0], gn as u8);
+                    self.ast_mut().set_type_args(id, gargs.as_slice()[0..gn as usize]);
                 }
                 // Enforce bounds (best-effort; diagnostics).
                 self.check_generic_bounds(
@@ -29563,7 +29476,7 @@ extend TypeChecker {
                     // callee's type object the concrete instance type (`Box<W2, Global>`), exactly as an
                     // explicit `Box::<W2>` turbofish would, so the static method is mangled and emitted.
                     if ic > 0 && cn_kind == NodeKind::NODE_MEMBER && cn_path && sdef.node != NODE_NONE {
-                        let inst = self.ast_mut().intern_instance(sdef.module, sdef.node, &ia[0], ic);
+                        let inst = self.ast_mut().intern_instance(sdef.module, sdef.node, ia.as_slice()[0..ic as usize]);
                         let mobj = self.ast_ref().at_const(callee_id).as_data.member.object;
                         self.ast_mut().set_type(mobj, inst);
                     }
@@ -29833,7 +29746,7 @@ extend TypeChecker {
         self.bind_miss.clear();
         let mut wa = Tys8 {};
         let wn = self.tc_bound_want(fmod, bid, bi, ty, gparams, gargs, gn, rsubp, rsuba, nrsub, &mut wa);
-        if !self.type_satisfies_in(ty, bi, &wa[0], wn, 0) {
+        if !self.type_satisfies_in(ty, bi, wa.as_slice()[0..wn as usize], 0) {
             return false;
         }
         // Each associated type binding (`Output = T`) must be the type's own, under the call's
@@ -29852,7 +29765,7 @@ extend TypeChecker {
             }
             let di = DefId { module: ad.module, node: self.enclosing(ad.module, ad.node, NodeKind::NODE_INTERFACE) };
             let mut ga = Tys8 {};
-            let gnum = self.tc_super_args(bi, &wa[0], wn, ty, di, &mut ga[0], 0);
+            let gnum = self.tc_super_args(bi, wa.as_slice()[0..wn as usize], ty, di, &mut ga, 0);
             if gnum < 0 || gnum > 7 {
                 continue;
             }
@@ -29861,7 +29774,7 @@ extend TypeChecker {
             for k in 0..gnum {
                 args[(k + 1) as usize] = ga[k as usize];
             }
-            let have = self.tc_assoc_make(ad.module, ad.node, &args[0], (gnum + 1) as u8);
+            let have = self.tc_assoc_make(ad.module, ad.node, args.as_slice()[0..(gnum + 1) as usize]);
             let want = self.subst_type(
                 self.subst_type(self.lower_type_in(fmod, al.ty), gparams, gargs, gn),
                 rsubp,
@@ -29897,7 +29810,7 @@ extend TypeChecker {
         nrsub: i32,
         wa: &mut Tys8,
     ) i32 {
-        let wn = self.tc_bound_args(fmod, bid, bi, ty, &mut wa[0]);
+        let wn = self.tc_bound_args(fmod, bid, bi, ty, wa);
         for k in 0..wn {
             wa[k as usize] = self.subst_type(self.subst_type(wa[k as usize], gparams, gargs, gn), rsubp, rsuba, nrsub);
         }
@@ -29926,7 +29839,7 @@ extend TypeChecker {
             let gid = self.mod_ast_ref(fmod).list(gens)[i as usize];
             let pb = self.mod_ast_ref(fmod).ext(gid).generic_param.bounds;
             // Before any bound reads the closure's captures (Send, Sync, the fn bound itself).
-            self.tc_plain_fn_borrows(self.mod_ast(fmod), pb, unsafe gargs[i as usize]);
+            self.tc_plain_fn_borrows(fmod, pb, unsafe gargs[i as usize]);
             for b in 0..pb.len {
                 let bid = self.mod_ast_ref(fmod).list(pb)[b as usize];
                 let garg = unsafe gargs[i as usize];
@@ -30012,7 +29925,7 @@ extend TypeChecker {
         for w in 0..wc.len {
             let wp = self.mod_ast_ref(fmod).at_const(self.mod_ast_ref(fmod).list(wc)[w as usize]).as_data.where_predicate;
             let wt = self.subst_type(self.lower_type_in(fmod, wp.ty), gparams, gargs, gn);
-            self.tc_plain_fn_borrows(self.mod_ast(fmod), wp.bounds, wt);
+            self.tc_plain_fn_borrows(fmod, wp.bounds, wt);
             for b in 0..wp.bounds.len {
                 let wbid = self.mod_ast_ref(fmod).list(wp.bounds)[b as usize];
                 if !self.bound_holds(fmod, wbid, wt, gparams, gargs, gn, rsubp, rsuba, nrsub, sp, fdecl) {
@@ -30375,9 +30288,8 @@ extend TypeChecker {
                 for i in 0..lists[l].len {
                     let bid = self.mod_ast_ref(y.module).list(lists[l])[i as usize];
                     let bd = self.mod_ast_ref(y.module).resolution_def(bid);
-                    let none = Tys8 {};
                     let mut ga = Tys8 {};
-                    if bd.node != NODE_NONE && self.tc_super_args(bd, &none[0], 0, ty, iface, &mut ga[0], 0) >= 0 {
+                    if bd.node != NODE_NONE && self.tc_super_args(bd, EMPTY_TYS.as_slice()[0..0], ty, iface, &mut ga, 0) >= 0 {
                         *m = y.module;
                         *sp = self.mod_ast_ref(y.module).at_const(bid).span;
                         return true;
@@ -30489,16 +30401,18 @@ extend TypeChecker {
     // shared `deref`. Returns TYPE_NONE on success (or when no chain is recorded), else the first
     // hop type that has `deref` but no `deref_mut`: that place stays read-only.
     fn tc_deref_hops_mut(self: &mut Self, node: NodeId) TypeId {
-        let du = self.ast_mut().deref_use_mut(node);
-        if du == null {
-            return TYPE_NONE;
-        }
-        for hi in 0..unsafe (*du).n {
-            if unsafe (*du).method[hi as usize].node == NODE_NONE {
+        let mut du = switch self.ast_ref().deref_use_ref(node) {
+            Some(d) => *d,
+            None => {
+                return TYPE_NONE;
+            },
+        };
+        for hi in 0..du.n {
+            if du.method[hi as usize].node == NODE_NONE {
                 // A raw pointer/reference hop has no method to swap.
                 continue;
             }
-            let recv = unsafe (*du).recv[hi as usize];
+            let recv = du.recv[hi as usize];
             let mut hm: ModuleId = 0;
             let mut hd = NODE_NONE;
             if !self.aggregate_decl(recv, &mut hm, &mut hd) {
@@ -30508,7 +30422,10 @@ extend TypeChecker {
             if dmm.node == NODE_NONE {
                 return recv;
             }
-            unsafe (*du).method[hi as usize] = dmm;
+            du.method[hi as usize] = dmm;
+        }
+        if let Some(slot) = self.ast_mut().deref_use_mut_ref(node) {
+            *slot = du;
         }
         return TYPE_NONE;
     }
@@ -31045,7 +30962,7 @@ extend TypeChecker {
         } else if sk != 2 || !mutable {
             return none;
         }
-        let ih = ph_lookup(self.package, iname);
+        let ih = ph_lookup(self.pkg(), iname);
         let mut xm: ModuleId = 0;
         let mut xd = NODE_NONE;
         if ih.node == NODE_NONE || !self.aggregate_decl(x, &mut xm, &mut xd) {
@@ -31055,7 +30972,9 @@ extend TypeChecker {
         let conforms = if is_str {
             self.type_satisfies(x, iface, 0)
         } else {
-            self.type_satisfies_in(x, iface, &elem, 1, 0)
+            let mut ea = Tys8 {};
+            ea[0] = elem;
+            self.type_satisfies_in(x, iface, ea.as_slice()[0..1], 0)
         };
         let md = self.find_method_cstr(xm, xd, mname);
         if !conforms || md.node == NODE_NONE || self.tc_method_ret(x, md) != want {
@@ -31183,8 +31102,11 @@ extend TypeChecker {
         let mut mt = TYPE_NONE;
         if (is_range || is_soa_col) && self.slice_kind(obj, &mut se) == 1 {
             mt = self.prelude_slice_type(se, true);
-        } else if self.has_gen_syntax && is_range && self.tc_soa_of(obj, &mut se, null) == loader::SOA_SLICE {
-            mt = self.tc_soa_slice_mut_type(se);
+        } else if self.has_gen_syntax && is_range {
+            let mut sw_u = TYPE_NONE;
+            if self.tc_soa_of(obj, &mut se, &mut sw_u) == loader::SOA_SLICE {
+                mt = self.tc_soa_slice_mut_type(se);
+            }
         }
         if mt == TYPE_NONE {
             return obj;
@@ -32092,9 +32014,9 @@ extend TypeChecker {
                 } else if generic && self.agg_has_default_at(bmod, bdecl, 0) {
                     let mut ta = Tys8 {};
                     let mut tn: u8 = 0;
-                    self.apply_default_args(bmod, bdecl, &mut ta[0], &mut tn);
+                    self.apply_default_args(bmod, bdecl, &mut ta, &mut tn);
                     if tn == self.mod_ast_ref(bmod).ext(bdecl).aggregate.generics.len as u8 {
-                        inst_ty = self.ast_mut().intern_instance(bmod, bdecl, &ta[0], tn);
+                        inst_ty = self.ast_mut().intern_instance(bmod, bdecl, ta.as_slice()[0..tn as usize]);
                         self.ast_mut().set_type(obj, inst_ty);
                     }
                 }
@@ -32233,7 +32155,7 @@ extend TypeChecker {
                                 DefId { module: bmod, node: self.mod_ast_ref(bmod).list(bgens)[k as usize] },
                             );
                         }
-                        return self.ast_mut().intern_instance(bmod, bdecl, &hs[0], bgens.len as u8);
+                        return self.ast_mut().intern_instance(bmod, bdecl, hs.as_slice()[0..bgens.len as usize]);
                     }
                     let gnm = self.mod_ast_ref(bmod).ext(self.mod_ast_ref(bmod).list(bgens)[0]).generic_param.name;
                     let gsp = self.mod_ast_ref(bmod).at_const(gnm).as_data.name.text;
@@ -32341,8 +32263,8 @@ extend TypeChecker {
                 let mut ps = Defs8 {};
                 let mut ts = Tys8 {};
                 let mut k: i32 = 0;
-                self.frame_ext(method.module, mext, &ga[0], gn, &mut ps[0], &mut ts[0], &mut k);
-                self.ast_mut().set_type_args(id, &ga[0], gn as u8);
+                self.frame_ext(method.module, mext, &ga, gn, &mut ps, &mut ts, &mut k);
+                self.ast_mut().set_type_args(id, ga.as_slice()[0..gn as usize]);
                 return self.tc_sig_subst(id, method, &ps[0], &ts[0], k);
             }
             return self.decl_type_in(method.module, method.node);
@@ -32370,7 +32292,7 @@ extend TypeChecker {
                 return TYPE_NONE;
             }
             let mut ea = Tys8 {};
-            let en = self.tc_ext_args(ac.module, ext, &ga[0], gn, &mut ea[0]);
+            let en = self.tc_ext_args(ac.module, ext, &ga, gn, &mut ea);
             if en < 0 {
                 self.errors.emit_span(
                     dc::NO_ASSOCIATED_METHOD_CONSTANT_TYPE,
@@ -32382,7 +32304,7 @@ extend TypeChecker {
                 );
                 return TYPE_NONE;
             }
-            if !self.ext_bounds_hold(ac.module, ext, &ea[0], en, 0) {
+            if !self.ext_bounds_hold(ac.module, ext, &ea, en, 0) {
                 let ty = self.type_str(inst_ty);
                 self.errors.emit_span(
                     dc::CANNOT_USE_UNSATISFIED_INTERFACE_BOUNDS,
@@ -32396,11 +32318,11 @@ extend TypeChecker {
                 self.errors.note(format("these bounds come from the extend block that defines the constant"));
                 return TYPE_NONE;
             }
-            self.ast_mut().set_type_args(id, &ga[0], gn as u8);
+            self.ast_mut().set_type_args(id, ga.as_slice()[0..gn as usize]);
             let mut ps = Defs8 {};
             let mut ts = Tys8 {};
             let mut k: i32 = 0;
-            self.frame_ext(ac.module, ext, &ga[0], gn, &mut ps[0], &mut ts[0], &mut k);
+            self.frame_ext(ac.module, ext, &ga, gn, &mut ps, &mut ts, &mut k);
             return self.subst_type(self.decl_type_in(ac.module, ac.node), &ps[0], &ts[0], k);
         }
         let mut kindw = "associated method or constant";
@@ -32432,9 +32354,9 @@ extend TypeChecker {
         if ad.node != NODE_NONE {
             let gens = self.mod_ast_ref(ad.module).at_const(ad.node).as_data.type_alias.generics;
             let mut ta = Tys8 {};
-            if expected == TYPE_NONE || !self.tc_alias_args_from(ad, sty, self.strip(expected), &mut ta[0]) {
+            if expected == TYPE_NONE || !self.tc_alias_args_from(ad, sty, self.strip(expected), &mut ta) {
                 inferred = true;
-                if !self.tc_infer_struct_init(id, sty, NODE_NONE, ad.module, gens, expected == TYPE_ERROR, &mut ta[0]) {
+                if !self.tc_infer_struct_init(id, sty, NODE_NONE, ad.module, gens, expected == TYPE_ERROR, &mut ta) {
                     return TYPE_NONE;
                 }
             }
@@ -32456,10 +32378,10 @@ extend TypeChecker {
                 let y = *self.type_at(sty);
                 let gens = self.mod_ast_ref(y.module).ext(y.as_data.decl).aggregate.generics;
                 let mut ta = Tys8 {};
-                if !self.tc_infer_struct_init(id, sty, NODE_NONE, y.module, gens, expected == TYPE_ERROR, &mut ta[0]) {
+                if !self.tc_infer_struct_init(id, sty, NODE_NONE, y.module, gens, expected == TYPE_ERROR, &mut ta) {
                     return TYPE_NONE;
                 }
-                sty = self.ast_mut().intern_instance(y.module, y.as_data.decl, &ta[0], gens.len as u8);
+                sty = self.ast_mut().intern_instance(y.module, y.as_data.decl, ta.as_slice()[0..gens.len as usize]);
             }
             // Codegen renders the literal's type from this node.
             self.ast_mut().set_type(stn, sty);
@@ -32532,11 +32454,11 @@ extend TypeChecker {
                         smod,
                         gens,
                         expected == TYPE_ERROR,
-                        &mut ta[0],
+                        &mut ta,
                     ) {
                         return TYPE_NONE;
                     }
-                    sty = self.ast_mut().intern_instance(smod, decl, &ta[0], gens.len as u8);
+                    sty = self.ast_mut().intern_instance(smod, decl, ta.as_slice()[0..gens.len as usize]);
                 }
                 // Codegen renders the literal's type from this node.
                 self.ast_mut().set_type(stn, sty);
@@ -32558,7 +32480,7 @@ extend TypeChecker {
                 }
             }
             if is_gen || has_ff {
-                return self.check_gen_struct_init(id, sty, smod, decl, &gp[0], &ga[0], gn, is_gen, has_ff, inferred);
+                return self.check_gen_struct_init(id, sty, smod, decl, &gp[0], &ga, gn, is_gen, has_ff, inferred);
             }
         }
         // The written type of the literal: its context's, else its own path's arguments.
@@ -32661,9 +32583,9 @@ extend TypeChecker {
         if base != NODE_NONE {
             let mut is_plain_struct = decl != NODE_NONE && variant == NODE_NONE;
             if is_plain_struct {
-                is_plain_struct = self.mod_ast_ref(smod).at_const(decl).kind == NodeKind::NODE_STRUCT && !unsafe self.mod_ast_ref(
+                is_plain_struct = self.mod_ast_ref(smod).at_const(decl).kind == NodeKind::NODE_STRUCT && !self.mod_ast_ref(
                     smod,
-                ).ext(decl).aggregate.is_union;
+                ).ext_agg(decl).is_union;
             }
             if !is_plain_struct && sty != TYPE_ERROR && sty != TYPE_NONE {
                 self.errors.emit_span(
@@ -32688,7 +32610,7 @@ extend TypeChecker {
             }
         }
         if decl != NODE_NONE && sty != TYPE_ERROR {
-            self.tc_omitted_fields(id, smod, decl, variant, &gp[0], &ga[0], gn);
+            self.tc_omitted_fields(id, smod, decl, variant, &gp[0], &ga, gn);
         }
         return sty;
     }
@@ -32702,7 +32624,7 @@ extend TypeChecker {
         decl: NodeId,
         variant: NodeId,
         gp: *const DefId,
-        ga: *const TypeId,
+        ga: &Tys8,
         gn: i32,
     ) {
         if variant == NODE_NONE && (self.mod_ast_ref(m).at_const(decl).kind != NodeKind::NODE_STRUCT || self.mod_ast_ref(
@@ -32735,7 +32657,7 @@ extend TypeChecker {
             if given {
                 continue;
             }
-            let ft = self.subst_type(self.decl_type_in(m, mid), gp, ga, gn);
+            let ft = self.subst_type(self.decl_type_in(m, mid), gp, &ga[0], gn);
             let writable = m == self.cur_module() || mn.as_data.field.vis != VIS_PUB_READ && self.vis_seen(
                 m,
                 mn.as_data.field.vis,
@@ -32818,7 +32740,7 @@ extend TypeChecker {
         }
         // A type asserting `Zeroable` (std's views and containers) is empty when zero: its private
         // fields hold no other invariant, and each field's type is still checked below.
-        let zeroable = self.tc_zeroable(m, decl, &ga[0], gn);
+        let zeroable = self.tc_zeroable(m, decl, &ga, gn);
         if self.tc_is_gen_struct(m, decl) {
             let gi = self.tc_gen_expand(ty, tok::Span::empty(), false);
             if gi < 0 {
@@ -32876,7 +32798,7 @@ extend TypeChecker {
     // Does an `unsafe extend` of `Zeroable` apply to aggregate (m, d) with arguments `ga[0..gn]`: its
     // private fields hold no invariant at zero, so an omitted one may be zero-filled where its type is
     // valid as zero?
-    fn tc_zeroable(self: &mut Self, m: ModuleId, d: NodeId, ga: *const TypeId, gn: i32) bool {
+    fn tc_zeroable(self: &mut Self, m: ModuleId, d: NodeId, ga: &Tys8, gn: i32) bool {
         let h = self.ph_zeroable;
         if d == NODE_NONE || h.node == NODE_NONE {
             return false;
@@ -32995,7 +32917,7 @@ extend TypeChecker {
         em: ModuleId,
         gens: NodeList,
         want_err: bool,
-        ta: *mut TypeId,
+        ta: &mut Tys8,
     ) bool {
         let mut smod: ModuleId = 0;
         let mut sdecl = NODE_NONE;
@@ -33592,7 +33514,7 @@ extend TypeChecker {
         let cm = self.cur_module();
         let owner = self.icx.current_fn;
         let mut pbuf: [NodeId; 8] = [[0] = NODE_NONE];
-        let np = self.ast_ref().fn_enclosing_generics(owner, &mut pbuf[0]);
+        let np = self.ast_ref().fn_enclosing_generics(owner, &mut pbuf);
         if np > 0 && np <= 8 {
             let mut gargs = Tys8 {};
             for i in 0..np {
@@ -33600,7 +33522,7 @@ extend TypeChecker {
                     Ty { kind: TYPE_GENERIC, module: cm, as_data: TyAs { decl: pbuf[i as usize] } },
                 );
             }
-            return self.ast_mut().intern_closure_inst(cm, id, owner, &gargs[0], np as u8);
+            return self.ast_mut().intern_closure_inst(cm, id, owner, gargs.as_slice()[0..np as usize]);
         }
         return self.ast_mut().intern_type(Ty { kind: TYPE_FUNCTION, module: cm, as_data: TyAs { decl: id } });
     }
@@ -34779,11 +34701,11 @@ extend TypeChecker {
                         };
                         tn = tn + 1;
                     }
-                    self.apply_default_args(d.module, d.node, &mut ta[0], &mut tn);
+                    self.apply_default_args(d.module, d.node, &mut ta, &mut tn);
                     result = if is_alias {
                         self.tc_alias_expand(self.cur_module(), id, d, &ta[0], tn)
                     } else {
-                        self.ast_mut().intern_instance(d.module, d.node, &ta[0], tn)
+                        self.ast_mut().intern_instance(d.module, d.node, ta.as_slice()[0..tn as usize])
                     };
                 } else if self.tc_variant_path(inner) {
                     let en = self.ast_ref().at_const(self.ast_ref().at_const(inner).as_data.member.object).span;
@@ -34811,7 +34733,7 @@ extend TypeChecker {
                                 ta[tn as usize] = self.ast_ref().type_of(tj);
                                 tn = tn + 1;
                             }
-                            self.ast_mut().set_type_args(id, &ta[0], tn);
+                            self.ast_mut().set_type_args(id, ta.as_slice()[0..tn as usize]);
                             if tn as u32 == self.mod_ast_ref(d.module).ext(d.node).function.generics.len && id != self.icx.callee_node {
                                 fsig = self.tc_fn_value_sig(id, d, &ta[0], tn);
                             }
@@ -34925,11 +34847,9 @@ extend TypeChecker {
             self.err_exprs += 1;
         }
         // An operation on a value of a pattern type gives the base: `-x`, `!x`, `x + 1`.
-        if (nk == NodeKind::NODE_BINARY || nk == NodeKind::NODE_UNARY && self.ast_ref().at_const(id).as_unary().op != TokenType::Star && unsafe self.ast_ref().at_const(
+        if (nk == NodeKind::NODE_BINARY || nk == NodeKind::NODE_UNARY && self.ast_ref().at_const(id).as_unary().op != TokenType::Star && self.ast_ref().at_const(
             id,
-        ).as_data.unary.op != TokenType::Ampersand) && result != TYPE_NONE && result != TYPE_ERROR && self.type_at(
-            result,
-        ).has_pat() {
+        ).as_unary().op != TokenType::Ampersand) && result != TYPE_NONE && result != TYPE_ERROR && self.type_at(result).has_pat() {
             result = self.ast_mut().pat_base(result);
         }
         self.ast_mut().set_type(id, result);
@@ -35005,8 +34925,8 @@ extend TypeChecker {
             return TYPE_NONE;
         }
         *sfx = i - 1;
-        let arg = self.ast_mut().const_value(w, BuiltinType::BT_USIZE);
-        return self.ast_mut().intern_instance(hit.mid, hit.node, &arg, 1);
+        let arg = [self.ast_mut().const_value(w, BuiltinType::BT_USIZE)];
+        return self.ast_mut().intern_instance(hit.mid, hit.node, arg[0..1]);
     }
 
     // Whether `t` is `int` or `nat`, whose literals may pass 64 bits (`tc_wide_literal_at`).
@@ -35053,17 +34973,15 @@ extend TypeChecker {
                 return false;
             }
         }
-        let mut p = unsafe (self.source.ptr() + lr.start as usize);
-        let mut len = (sfx - lr.start) as usize;
-        let (base, skip) = lit_base_prefix(p, len);
-        p = unsafe (p + skip);
-        len = len - skip;
+        let b0 = self.source.slice(lr.start as usize, sfx as usize);
+        let (base, skip) = lit_base_prefix(b0);
+        let b = b0.slice(skip, b0.len());
         let mut limbs: [u64; 16] = [0; 16];
         let mut nl: usize = 1; // live limbs; grows as carries land
         let mut i: usize = 0;
         let sp = self.ast_ref().at_const(outer).span;
-        while i < len {
-            let ch = unsafe p[i];
+        while i < b.len() {
+            let ch = b[i];
             i = i + 1;
             if ch == b'_' {
                 continue;
@@ -35230,14 +35148,11 @@ extend TypeChecker {
                     return result;
                 }
             }
-            let mut p = unsafe (self.source.ptr() + lr.start as usize);
-            let mut len = (sfx - lr.start) as usize;
-            let (base, skip) = lit_base_prefix(p, len);
-            p = unsafe (p + skip);
-            len = len - skip;
+            let b = self.source.slice(lr.start as usize, sfx as usize);
+            let (base, skip) = lit_base_prefix(b);
             // The lexer admits only digits of `base`, so a false result means overflow.
             let mut acc: u64 = 0;
-            let overflow = !lit_digits(p, len, base, 0xFFFFFFFFFFFFFFFFu64, &mut acc);
+            let overflow = !lit_digits(b.slice(skip, b.len()), base, 0xFFFFFFFFFFFFFFFFu64, &mut acc);
             let sp = self.ast_ref().at_const(id).span;
             if overflow || sb == BuiltinType::BT_COUNT && acc > 0x7FFFFFFFFFFFFFFFu64 {
                 // Wider than a 64-bit carrier (or past i64 with a signed wide expectation): where the
@@ -36086,7 +36001,7 @@ extend TypeChecker {
         if elems.len == 2 {
             self.tc_feature_row(self.ast_ref().list(elems)[0], self.ast_ref().list(elems)[1], targs[0], own);
         }
-        return self.prelude_tuple_type(&targs[0], elems.len);
+        return self.prelude_tuple_type(targs.as_slice()[0..elems.len as usize]);
     }
 
     // A tuple `(feature, f)` of a constant `cpu::Feature` of type `ft` and a function `f` (of its own type
@@ -36094,11 +36009,15 @@ extend TypeChecker {
     // features, however `f` is spelled (`unsafe f`): a `detect::dispatch` row, which runs `f` where the
     // machine has `feature` (`FeatureRow`, checked with the build's features by `check_feature_calls`).
     fn tc_feature_row(self: &mut Self, e0: NodeId, e1: NodeId, ft: TypeId, t1: TypeId) {
-        let gt = self.ast_ref().gt.p;
-        if gt == null || ft == TYPE_NONE || t1 == TYPE_NONE {
+        if ft == TYPE_NONE || t1 == TYPE_NONE {
             return;
         }
-        let fd = unsafe (*gt).cpu_feature;
+        let fd = switch self.ast_ref().gt_ref() {
+            Some(g) => g.cpu_feature,
+            None => {
+                return;
+            },
+        };
         let y0 = *self.type_at(ft);
         let y1 = *self.type_at(t1);
         if y0.kind != TypeKind::TYPE_ENUM || y0.module != fd.module || y0.as_data.decl != fd.node || y1.kind != TypeKind::TYPE_FUNCTION || y1.fn_sig() {
@@ -36151,7 +36070,7 @@ extend TypeChecker {
             let dn = self.tuple_args_of(self.strip(declared), &mut dargs[0], TUPLE_MAX as i32);
             let mut same = dn == self.icx.mret_total as i32 && dn <= self.icx.mret_n as i32;
             for i in 0..pick(same, dn as usize, 0) {
-                same = same && unsafe (dargs[i] == self.icx.mret_types[i]);
+                same = same && dargs[i] == self.icx.mret_types[i];
             }
             if !same {
                 let sp = self.ast_ref().at_const(tyn).span;
@@ -36520,11 +36439,11 @@ extend TypeChecker {
     fn tc_attr_exprs(self: &mut Self, owner: NodeId) {
         let ks: Slice<'static, AttrKind> = ATTR_EXPR_KINDS;
         for i in 0..ks.len() {
-            let at = self.ast_ref().attr_expr_at(owner, i);
-            if at == null {
+            let arg = if let Some(at) = self.ast_ref().attr_expr_at(owner, i) {
+                at.arg
+            } else {
                 continue;
-            }
-            let arg = unsafe (*at).arg;
+            };
             let args = attr_expr_args(ks[i] as u8);
             let n = attr_arity(args);
             let mut v: u64 = 0;
@@ -36625,14 +36544,18 @@ extend TypeChecker {
             return self.errors.errors.len() == ne;
         }
         if ak == AA_FEATURES {
-            let gt = self.ast_ref().gt.p;
             let ne = self.errors.errors.len();
             let t = self.check_expr(e);
-            if self.errors.errors.len() != ne || gt == null {
+            if self.errors.errors.len() != ne {
                 return false;
             }
+            let fd = switch self.ast_ref().gt_ref() {
+                Some(g) => g.cpu_feature,
+                None => {
+                    return false;
+                },
+            };
             let y = *self.type_at(t);
-            let fd = unsafe (*gt).cpu_feature;
             let ok = y.kind == TypeKind::TYPE_ARRAY && !y.arr_sym() && y.as_data.arr.len != 0 && self.type_at(
                 y.as_data.arr.elem,
             ).kind == TypeKind::TYPE_ENUM && self.type_at(y.as_data.arr.elem).module == fd.module && self.type_at(
@@ -36669,11 +36592,13 @@ extend TypeChecker {
             return true;
         }
         let want = if ak == AA_OP {
-            let gt = self.ast_ref().gt.p;
-            if gt == null {
-                return false;
-            }
-            self.named_type_of(unsafe (*gt).simd_op.module, unsafe (*gt).simd_op.node)
+            let sop = switch self.ast_ref().gt_ref() {
+                Some(g) => g.simd_op,
+                None => {
+                    return false;
+                },
+            };
+            self.named_type_of(sop.module, sop.node)
         } else {
             Ast::builtin(pick(ak == AA_U32, BuiltinType::BT_U32, BuiltinType::BT_USIZE))
         };
@@ -36777,11 +36702,14 @@ extend TypeChecker {
             ).has_ast {
                 break;
             }
-            let at = self.mod_ast_ref(cur.module).attr_of(cur.node, AttrKind::ATTR_REFINES);
-            if at == null || !unsafe (*at).expr {
+            let nxt = if let Some(at) = self.mod_ast_ref(cur.module).attr_ref(cur.node, AttrKind::ATTR_REFINES) {
+                if !at.expr {
+                    break;
+                }
+                self.mod_ast_ref(cur.module).resolution_def(at.arg)
+            } else {
                 break;
-            }
-            let nxt = self.mod_ast_ref(cur.module).resolution_def(unsafe (*at).arg);
+            };
             if nxt.module == self.cur_module() && nxt.node == owner {
                 self.errors.emit_span(dc::INVALID_REFINES_TARGET, sp, String::from_str("cyclic '@refines' chain"));
                 return false;
@@ -37035,9 +36963,8 @@ extend TypeChecker {
         let mut mask: u32 = 0;
         let mut gated = false;
         for g in [owner, pick(in_ext, ext, owner)] {
-            let gate = self.tc_attr(self.cur_module(), g, AttrKind::ATTR_ARCH);
-            if gate != null {
-                mask = pick(gated, mask & unsafe (*gate).arg, unsafe (*gate).arg);
+            if let Some(gate) = self.tc_attr_ref(self.cur_module(), g, AttrKind::ATTR_ARCH) {
+                mask = pick(gated, mask & gate.arg, gate.arg);
                 gated = true;
             }
         }
@@ -37703,7 +37630,7 @@ extend TypeChecker {
         return if rets.len == 1 {
             targs[0]
         } else {
-            self.prelude_tuple_type(&targs[0], rets.len)
+            self.prelude_tuple_type(targs.as_slice()[0..rets.len as usize])
         };
     }
 
@@ -38707,11 +38634,10 @@ extend TypeChecker {
                 tmod,
                 tdecl,
                 iface,
-                &iargs[0],
+                &iargs,
                 in2,
                 base,
-                null,
-                0,
+                EMPTY_TYS.as_slice()[0..0],
                 k,
                 &mut m2,
                 &mut ea2,
@@ -38720,7 +38646,7 @@ extend TypeChecker {
             if nx == NODE_NONE {
                 break;
             }
-            if self.ext_bounds_hold(m2, nx, &ea2[0], en2, 1) {
+            if self.ext_bounds_hold(m2, nx, &ea2, en2, 1) {
                 *imod = m2;
                 *ea = ea2;
                 *en = en2;
@@ -38747,7 +38673,7 @@ extend TypeChecker {
         let by = *self.type_at(base);
         if by.kind == TypeKind::TYPE_GENERIC {
             let mut bs = BoundArr8 {};
-            let nb = self.collect_param_bounds_full(by.module, by.as_data.decl, &mut bs[0], 8);
+            let nb = self.collect_param_bounds_full(by.module, by.as_data.decl, &mut bs);
             let mut len_md = DefId { module: 0, node: NODE_NONE };
             let mut index_md = DefId { module: 0, node: NODE_NONE };
             let mut range_md = DefId { module: 0, node: NODE_NONE };
@@ -38778,11 +38704,10 @@ extend TypeChecker {
                         if ii.module == idx_iface.module && ii.node == idx_iface.node {
                             let n2 = self.tc_super_args(
                                 bi,
-                                &bs[b as usize].args[0],
-                                bs[b as usize].n,
+                                bs[b as usize].args.as_slice()[0..bs[b as usize].n as usize],
                                 base,
                                 idx_iface,
-                                &mut ga[0],
+                                &mut ga,
                                 0,
                             );
                             if n2 == 2 {
@@ -38800,8 +38725,7 @@ extend TypeChecker {
             let bc = self.ast_mut().intern_dyn(
                 idx_iface.module,
                 idx_iface.node,
-                &ga[0],
-                2,
+                ga.as_slice()[0..2],
                 TypeQualifier::TYPE_QUAL_NONE as u8,
             );
             *out = SeqPatUse {
@@ -38843,7 +38767,7 @@ extend TypeChecker {
         }
         let itn = self.mod_ast_ref(imod).ext(iext).extend_def.interface_type;
         let mut ca = Tys8 {};
-        let cn = self.tc_path_args(imod, itn, idx_iface, &mut ca[0]) as i32;
+        let cn = self.tc_path_args(imod, itn, idx_iface, &mut ca) as i32;
         if cn != 2 {
             return false;
         }
@@ -38898,10 +38822,12 @@ extend TypeChecker {
         }
         let by = *self.type_at(base);
         if by.kind == TypeKind::TYPE_GENERIC {
-            if !self.tc_param_entails(by.module, by.as_data.decl, mv_iface, null, 0) {
+            if !self.tc_param_entails(by.module, by.as_data.decl, mv_iface, EMPTY_TYS.as_slice()[0..0]) {
                 return false;
             }
-            let view_ty = self.tc_assoc_make(ad.module, ad.node, &base, 1);
+            let mut ba = Tys8 {};
+            ba[0] = base;
+            let view_ty = self.tc_assoc_make(ad.module, ad.node, ba.as_slice()[0..1]);
             if untyped(view_ty) {
                 return false;
             }
@@ -38916,7 +38842,9 @@ extend TypeChecker {
             return false;
         }
         let view_md = self.tc_ext_method(DefId { module: mmod, node: mext }, "view");
-        let view_ty = self.tc_assoc_norm(ad.module, ad.node, &base, 1);
+        let mut ba2 = Tys8 {};
+        ba2[0] = base;
+        let view_ty = self.tc_assoc_norm(ad.module, ad.node, ba2.as_slice()[0..1]);
         if view_md.node == NODE_NONE || untyped(view_ty) {
             return false;
         }
@@ -39712,7 +39640,7 @@ extend TypeChecker {
                     }
                 }
                 if concrete {
-                    gty = self.ast_mut().intern_instance(m, d, &ga[0], ng as u8);
+                    gty = self.ast_mut().intern_instance(m, d, ga.as_slice()[0..ng as usize]);
                 }
             }
             if gty == TYPE_NONE {
@@ -40108,10 +40036,13 @@ extend TypeChecker {
                             }
                         }
                         let mut why: str = "cannot be evaluated at compile time";
+                        let mut rsite = NODE_NONE;
                         let cm = self.cur_module();
                         let r = self.cir_mut().fx_no_reason(cm, id);
                         if r != null {
-                            why = unsafe (*r).why;
+                            let rr = unsafe &*r;
+                            why = rr.why;
+                            rsite = rr.site;
                         }
                         self.errors.emit(
                             dc::FUNCTION_DECLARED_BUT,
@@ -40128,8 +40059,8 @@ extend TypeChecker {
                                 why,
                             ),
                         );
-                        if r != null && unsafe (*r).site != NODE_NONE {
-                            let ss = self.ast_ref().at_const(unsafe (*r).site).span;
+                        if rsite != NODE_NONE {
+                            let ss = self.ast_ref().at_const(rsite).span;
                             let line = diag::line_of(self.source, ss.start);
                             self.errors.note(
                                 format(
@@ -40756,11 +40687,11 @@ extend TypeChecker {
                 nn = nd.as_data.let_stmt.name;
             } else if nd.kind == NodeKind::NODE_PARAMETER && nd.as_parameter().is_mutable {
                 nn = nd.as_data.parameter.name;
-            } else if nd.kind == NodeKind::NODE_PATTERN_NAME && nd.as_data.pattern.name != NODE_NONE && unsafe self.ast_ref().at_const(
+            } else if nd.kind == NodeKind::NODE_PATTERN_NAME && nd.as_data.pattern.name != NODE_NONE && self.ast_ref().at_const(
                 nd.as_data.pattern.name,
-            ).as_data.name.is_mutable {
+            ).as_name().is_mutable {
                 nn = nd.as_data.pattern.name;
-            } else if nd.kind == NodeKind::NODE_IDENTIFIER && unsafe nd.as_data.name.is_mutable {
+            } else if nd.kind == NodeKind::NODE_IDENTIFIER && nd.as_name().is_mutable {
                 nn = i; // a tuple-let element (a parameter's name node is never a use target)
             }
             if nn != NODE_NONE {
@@ -40841,7 +40772,7 @@ extend TypeChecker {
     /// the item records) and the type side tables.
     pub(package) fn check_open(self: &mut Self) {
         if !self.pkg().sched.built {
-            gitems::open(unsafe &mut *self.package);
+            gitems::open(self.pkg_mut());
         }
         self.ast_mut().init_types();
         self.ast_mut().clear_steps();
@@ -40858,7 +40789,7 @@ extend TypeChecker {
         self.cur_lo = lo;
         let rec9 = self.pkg().item_of(self.cur_module(), it9);
         if rec9 != loader::ITEM_NONE {
-            unsafe (*self.package).set_item_state_deep(rec9, loader::IS_CHECKING);
+            self.pkg_mut().set_item_state_deep(rec9, loader::IS_CHECKING);
         }
         if self.pkg().icost_on {
             t0 = std::parallel::platform::now_ns();
@@ -40871,11 +40802,12 @@ extend TypeChecker {
             self.tc_publish_steps(rec9);
         }
         if t0 != 0 {
-            unsafe (*self.package).icost_tc.push(self.cur_module() as u64 << 32 | it9 as u64);
-            unsafe (*self.package).icost_tc.push(std::parallel::platform::now_ns() - t0);
+            let cm = self.cur_module();
+            self.pkg_mut().icost_tc.push(cm as u64 << 32 | it9 as u64);
+            self.pkg_mut().icost_tc.push(std::parallel::platform::now_ns() - t0);
         }
         if rec9 != loader::ITEM_NONE {
-            unsafe (*self.package).set_item_state_deep(rec9, loader::IS_CHECKED);
+            self.pkg_mut().set_item_state_deep(rec9, loader::IS_CHECKED);
         }
         self.cur_item = loader::ITEM_NONE;
         self.cur_top = NODE_NONE;
@@ -40982,19 +40914,22 @@ extend TypeChecker {
     // Take (`on`) or release the constant engine's lock; no-op without an engine.
     fn eng_hold(self: &Self, on: bool) {
         let ce = self.cir();
-        if ce != null && on {
-            unsafe (*ce).eng_lock();
-        } else if ce != null {
-            unsafe (*ce).eng_unlock();
+        if ce != null {
+            let c = unsafe &mut *ce;
+            if on {
+                c.eng_lock();
+            } else {
+                c.eng_unlock();
+            }
         }
     }
 
     // Take the engine's lock and read as the item under check (`on`), or stop reading and release it.
     fn eng_read(self: &mut Self, on: bool) {
         if on {
-            let ce = self.cir();
-            unsafe (*ce).eng_lock();
-            unsafe (*ce).set_reader(self.cur_item, &mut self.reach);
+            let ce = unsafe &mut *self.cir();
+            ce.eng_lock();
+            ce.set_reader(self.cur_item, &mut self.reach);
         } else {
             self.cir_mut().set_reader(loader::ITEM_NONE, null);
             self.cir_mut().eng_unlock();
@@ -41045,7 +40980,7 @@ extend TypeChecker {
 
     /// Recognizes a stripped `std::collections::soa` container instance type; returns `SOA_NONE`
     /// immediately when no generative syntax is present in the package.
-    fn tc_soa_of(self: &Self, ty: TypeId, elem_ty: *mut TypeId, w_ty: *mut TypeId) u8 {
+    fn tc_soa_of(self: &Self, ty: TypeId, elem_ty: &mut TypeId, w_ty: &mut TypeId) u8 {
         if !self.has_gen_syntax || ty == TYPE_NONE || ty == TYPE_ERROR {
             return loader::SOA_NONE;
         }
@@ -41058,15 +40993,11 @@ extend TypeChecker {
         if sk == loader::SOA_NONE || ti.n == 0 {
             return loader::SOA_NONE;
         }
-        if elem_ty != null {
-            unsafe *elem_ty = ti.args[0];
-        }
-        if w_ty != null {
-            if (sk == loader::SOA_AOSOA || sk == loader::SOA_ARRAY) && ti.n >= 2 {
-                unsafe *w_ty = ti.args[1];
-            } else {
-                unsafe *w_ty = TYPE_NONE;
-            }
+        *elem_ty = ti.args[0];
+        if (sk == loader::SOA_AOSOA || sk == loader::SOA_ARRAY) && ti.n >= 2 {
+            *w_ty = ti.args[1];
+        } else {
+            *w_ty = TYPE_NONE;
         }
         return sk;
     }
@@ -41088,7 +41019,7 @@ extend TypeChecker {
                     if src.slice(sp.start as usize, sp.end as usize) == "SoASliceMut" {
                         let mut ta = Tys8 {};
                         ta[0] = elem;
-                        return self.ast_mut().intern_instance(sm, it, &ta[0], 1);
+                        return self.ast_mut().intern_instance(sm, it, ta.as_slice()[0..1]);
                     }
                 }
             }

@@ -1540,7 +1540,7 @@ extend Parser {
                 let name = self.ast.list(names)[i as usize];
                 let span_start = self.node_span(name).start;
                 let span_end = self.node_span(ty).end;
-                let is_mutable = unsafe self.ast.at_const(name).as_data.name.is_mutable;
+                let is_mutable = self.ast.at_const(name).as_name().is_mutable;
                 let param = self.mk(
                     NodeKind::NODE_PARAMETER,
                     Span::new(span_start, span_end),
@@ -1921,8 +1921,9 @@ extend Parser {
         let iterable = self.parse_range_mode(RangeContext::RANGE_FOR, ExpressionGrammar::EXPR_CONDITION);
         let bstart = self.raw_peek().start();
         self.expect(TokenType::LeftBrace, "'{'");
+        let mut dummy_base = NODE_NONE;
         let items = if is_init {
-            self.parse_init_field_items(true, null)
+            self.parse_init_field_items(true, &mut dummy_base)
         } else {
             self.parse_struct_field_items(true, is_gen)
         };
@@ -1942,8 +1943,9 @@ extend Parser {
         let cond = self.parse_condition_expression();
         let tstart = self.raw_peek().start();
         self.expect(TokenType::LeftBrace, "'{'");
+        let mut dummy_base = NODE_NONE;
         let titems = if is_init {
-            self.parse_init_field_items(true, null)
+            self.parse_init_field_items(true, &mut dummy_base)
         } else {
             self.parse_struct_field_items(true, is_gen)
         };
@@ -1956,8 +1958,9 @@ extend Parser {
             } else {
                 let estart = self.raw_peek().start();
                 self.expect(TokenType::LeftBrace, "'{'");
+                let mut dummy_base2 = NODE_NONE;
                 let eitems = if is_init {
-                    self.parse_init_field_items(true, null)
+                    self.parse_init_field_items(true, &mut dummy_base2)
                 } else {
                     self.parse_struct_field_items(true, is_gen)
                 };
@@ -3133,15 +3136,13 @@ extend Parser {
         return self.ast.commit(mark);
     }
 
-    fn parse_init_field_items(self: &mut Self, in_for: bool, base_out: *mut NodeId) NodeList {
+    fn parse_init_field_items(self: &mut Self, in_for: bool, base_out: &mut NodeId) NodeList {
         let mark = self.ast.mark();
         let mut dummy_gen = false;
         while !self.check(TokenType::RightBrace) && !self.at_end() {
             if !in_for && self.match(TokenType::Range) {
                 let bexpr = self.parse_expression();
-                if base_out != null {
-                    unsafe *base_out = bexpr;
-                }
+                *base_out = bexpr;
                 let _ = self.match(TokenType::Comma);
                 if !self.check(TokenType::RightBrace) {
                     self.error_here("struct update '..base' must be the last item in a struct literal");
@@ -3356,7 +3357,7 @@ extend Parser {
         if pn.kind != NodeKind::NODE_PATTERN_NAME || pn.as_data.pattern.children.len != 0 {
             return false;
         }
-        let nm = unsafe self.ast.at_const(pn.as_data.pattern.name).as_data.name;
+        let nm = self.ast.at_const(pn.as_data.pattern.name).as_name();
         let first = self.source[nm.text.start as usize];
         if nm.is_mutable || first < b'A' || first > b'Z' {
             return false;
@@ -3492,7 +3493,7 @@ extend Parser {
                 return NODE_NONE;
             }
             if !self.check(TokenType::LeftParen) && !self.check(TokenType::LeftBrace) && !self.check(TokenType::At) {
-                if unsafe self.ast.at_const(name).as_data.name.is_mutable {
+                if self.ast.at_const(name).as_name().is_mutable {
                     self.errors.emit(
                         dc::CONSTANT_PATTERN_CANNOT_MUT,
                         start,
@@ -4298,7 +4299,7 @@ extend Parser {
             return;
         }
         let pd = n.as_data.pattern;
-        if n.kind == NodeKind::NODE_PATTERN_NAME && pd.children.len == 0 && !unsafe self.ast.at_const(pd.name).as_data.name.is_mutable {
+        if n.kind == NodeKind::NODE_PATTERN_NAME && pd.children.len == 0 && !self.ast.at_const(pd.name).as_name().is_mutable {
             self.ast.at(b).kind = NODE_PATTERN_LITERAL;
             self.ast.at(b).as_data = NodeAs { single: SingleData { value: pd.name } };
             return;
@@ -4910,9 +4911,7 @@ extend Parser {
         let mut expr = self.parse_expression();
         let mut binding = NODE_NONE;
         let mut bad = false;
-        if expr != NODE_NONE && self.ast.at_const(expr).kind == NodeKind::NODE_ASSIGNMENT && unsafe self.ast.at_const(
-            expr,
-        ).as_data.binary.op == TokenType::Equal {
+        if expr != NODE_NONE && self.ast.at_const(expr).kind == NodeKind::NODE_ASSIGNMENT && self.ast.at_const(expr).as_binary().op == TokenType::Equal {
             let name = self.ast.at_const(expr).as_data.binary.left;
             if self.ast.at_const(name).kind != NodeKind::NODE_IDENTIFIER {
                 self.error_here("a 'select' arm binds a plain name");
@@ -6176,12 +6175,14 @@ extend Parser {
         if fnk {
             self.check_feature_gate(owner, ~0u32);
         } else if okind == NodeKind::NODE_EXTEND {
-            let g = self.ast.attr_of(owner, AttrKind::ATTR_ARCH);
-            let its = self.ast.ext(owner).extend_def.items;
-            for i in 0..pick(g != null, its.len, 0) {
-                let f = self.ast.list(its)[i as usize];
-                if self.ast.at_const(f).kind == NodeKind::NODE_FUNCTION {
-                    self.check_feature_gate(f, unsafe (*g).arg);
+            if let Some(g) = self.ast.attr_ref(owner, AttrKind::ATTR_ARCH) {
+                let mask = g.arg;
+                let its = self.ast.ext(owner).extend_def.items;
+                for i in 0..its.len {
+                    let f = self.ast.list(its)[i as usize];
+                    if self.ast.at_const(f).kind == NodeKind::NODE_FUNCTION {
+                        self.check_feature_gate(f, mask);
+                    }
                 }
             }
         }
@@ -6193,21 +6194,21 @@ extend Parser {
     // the parse, so a gated item the build removes reports as one it keeps does. A function without
     // a gate, or a list that is not variant paths, the type checker checks.
     fn check_feature_gate(self: &mut Self, f: NodeId, ext: u32) {
-        let g = self.ast.attr_of(f, AttrKind::ATTR_ARCH);
-        if g == null && ext == ~0u32 {
+        let g = self.ast.attr_ref(f, AttrKind::ATTR_ARCH);
+        if g.is_none() && ext == ~0u32 {
             return;
         }
         let mut mask = ext;
-        if g != null {
-            mask &= unsafe (*g).arg;
+        if let Some(ga) = g {
+            mask &= ga.arg;
         }
         let ks: [AttrKind; 2] = [AttrKind::ATTR_TARGET_FEATURE, AttrKind::ATTR_SIMD_IMPL];
         for k in ks {
-            let at = self.ast.attr_of(f, k);
-            if at == null || unsafe (*at).arg == NODE_NONE {
+            let at = self.ast.attr_ref(f, k);
+            if at.is_none() || at.unwrap().arg == NODE_NONE {
                 continue;
             }
-            let mut list = unsafe (*at).arg;
+            let mut list = at.unwrap().arg;
             if k == AttrKind::ATTR_SIMD_IMPL {
                 let es = self.ast.at_const(list).as_data.array_literal.elements;
                 list = if self.ast.at_const(list).kind == NodeKind::NODE_TUPLE && es.len == 2 {

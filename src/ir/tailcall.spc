@@ -66,7 +66,7 @@ pub(package) fn convert(b: &mut ir::CoreBody, ow: &mut bfx::Owner, misses: &mut 
             sites.push(bi as u32);
         }
     }
-    if sites.len() == 0 || !candidate(unsafe &*ow.pkg, b) {
+    if sites.len() == 0 || !candidate(ow.p(), b) {
         return 0;
     }
     let tn = taint(b, ow);
@@ -124,7 +124,7 @@ const fn reaches_return_cleanup(b: &ir::CoreBody, start: u32) bool {
 /// Calls that fail a tail-call precondition append a `TailMiss` to `misses`.
 /// Returns the number of returning tail-call sites found (valid or missed).
 pub(package) fn check_tail_calls(b: &ir::CoreBody, ow: &mut bfx::Owner, misses: &mut Vector<TailMiss>) u32 {
-    let p = unsafe &*ow.pkg;
+    let p = ow.p();
     let a = p.module_ast_const(b.owner.module);
     let n = a.at_const(b.owner.node);
     if n.kind != NodeKind::NODE_FUNCTION {
@@ -155,7 +155,9 @@ pub(package) fn check_tail_calls(b: &ir::CoreBody, ow: &mut bfx::Owner, misses: 
         let mut m = TailMiss { span: t.span, at: t.span, local: LOCAL_UNKNOWN, arg: 0, reason: 0 };
         let mut wrote_ret = false;
         let mut diverged = false;
-        path_after_ex(p, b, &t, &mut m, null, null, &mut wrote_ret, &mut diverged);
+        let mut no_deads = Vector::<ir::Statement>::new();
+        let mut no_blocks = Vector::<u32>::new();
+        path_after_ex(p, b, &t, &mut m, false, &mut no_deads, &mut no_blocks, &mut wrote_ret, &mut diverged);
         if diverged {
             continue;
         }
@@ -245,7 +247,7 @@ fn check_site(b: &ir::CoreBody, ow: &mut bfx::Owner, tn: &Taint, bi: u32) TailMi
             return m;
         }
     }
-    if !same_instance(unsafe &*ow.pkg, b, &t) {
+    if !same_instance(ow.p(), b, &t) {
         m.reason = TR_INSTANCE;
         return m;
     }
@@ -253,7 +255,9 @@ fn check_site(b: &ir::CoreBody, ow: &mut bfx::Owner, tn: &Taint, bi: u32) TailMi
         m.reason = TR_NOT_TAIL;
         return m;
     }
-    path_after(unsafe &*ow.pkg, b, &t, &mut m, null, null);
+    let mut no_deads = Vector::<ir::Statement>::new();
+    let mut no_blocks = Vector::<u32>::new();
+    path_after(ow.p(), b, &t, &mut m, false, &mut no_deads, &mut no_blocks);
     if m.reason != 0 {
         return m;
     }
@@ -472,12 +476,13 @@ fn path_after(
     b: &ir::CoreBody,
     t: &ir::Terminator,
     m: &mut TailMiss,
-    deads: *mut Vector<ir::Statement>,
-    blocks: *mut Vector<u32>,
+    collect: bool,
+    deads: &mut Vector<ir::Statement>,
+    blocks: &mut Vector<u32>,
 ) {
     let mut wrote_ret = false;
     let mut diverged = false;
-    path_after_ex(p, b, t, m, deads, blocks, &mut wrote_ret, &mut diverged);
+    path_after_ex(p, b, t, m, collect, deads, blocks, &mut wrote_ret, &mut diverged);
 }
 
 fn path_after_ex(
@@ -485,8 +490,9 @@ fn path_after_ex(
     b: &ir::CoreBody,
     t: &ir::Terminator,
     m: &mut TailMiss,
-    deads: *mut Vector<ir::Statement>,
-    blocks: *mut Vector<u32>,
+    collect: bool,
+    deads: &mut Vector<ir::Statement>,
+    blocks: &mut Vector<u32>,
     wrote_ret: &mut bool,
     diverged: &mut bool,
 ) {
@@ -514,15 +520,15 @@ fn path_after_ex(
     // A path visits each block at most once on its way to the return.
     for _ in 0..b.blocks_len() + 1 {
         let blk = b.block(cur);
-        if blocks != null && !seen_cancel {
-            unsafe (*blocks).push(cur);
+        if collect && !seen_cancel {
+            blocks.push(cur);
         }
         for si in 0..blk.stmt_len {
             let st = b.stmt(blk.stmt_start + si);
             if st.kind == ir::ST_STORAGE_DEAD {
                 let sk = b.local(st.a).storage;
-                if deads != null && !seen_cancel && sk != ir::LS_ARG && sk != ir::LS_RET {
-                    unsafe (*deads).push(st);
+                if collect && !seen_cancel && sk != ir::LS_ARG && sk != ir::LS_RET {
+                    deads.push(st);
                 }
                 continue;
             }
@@ -637,7 +643,7 @@ fn path_after_ex(
                 seen_cancel = true;
             }
             let nxt = b.block(tm.t0).term;
-            if blocks == null && nxt.kind == ir::TM_SWITCH {
+            if !collect && nxt.kind == ir::TM_SWITCH {
                 cur = nxt.t0;
                 continue;
             }
@@ -1219,7 +1225,7 @@ fn rewrite(b: &mut ir::CoreBody, ow: &bfx::Owner, tn: &Taint, sites: &Vector<u32
         let mut m = TailMiss { span: t.span, at: t.span, local: LOCAL_UNKNOWN, arg: 0, reason: 0 };
         let mut deads = Vector::<ir::Statement>::new();
         b.seal(bt);
-        path_after(unsafe &*ow.pkg, b, &t, &mut m, &mut deads, &mut paths);
+        path_after(ow.p(), b, &t, &mut m, true, &mut deads, &mut paths);
         bt = b.unseal();
         assert(m.reason == 0 && tn.raw == ir::IR_NONE, "a converted call passed its checks");
         for i in 0..deads.len() {

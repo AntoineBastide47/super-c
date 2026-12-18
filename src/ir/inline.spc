@@ -563,7 +563,7 @@ fn xty_ty(pkg: &loader::Package, km: ModuleId, kt: TypeId, y: Ty, cm: ModuleId, 
                     it.args[i as usize] = ai;
                 }
                 if ok {
-                    r = ca.intern_closure_inst(y.module, y.as_data.fnp.decl, it.decl, &it.args[0], it.n);
+                    r = ca.intern_closure_inst(y.module, y.as_data.fnp.decl, it.decl, it.args[0..it.n as usize]);
                 }
             } else if binds.len() == 0 {
                 r = kt;
@@ -598,9 +598,9 @@ fn xty_ty(pkg: &loader::Package, km: ModuleId, kt: TypeId, y: Ty, cm: ModuleId, 
             }
             let mut r = TYPE_NONE;
             if ok && y.kind == TypeKind::TYPE_DYN {
-                r = ca.intern_dyn(inst.module, inst.decl, &na[0], inst.n, y.qualifier);
+                r = ca.intern_dyn(inst.module, inst.decl, na[0..inst.n as usize], y.qualifier);
             } else if ok {
-                r = ca.intern_instance(inst.module, inst.decl, &na[0], inst.n);
+                r = ca.intern_instance(inst.module, inst.decl, na[0..inst.n as usize]);
             }
             r
         },
@@ -710,17 +710,16 @@ extend InlineCtx {
         };
     }
 
-    /// Callee `d` (kept as `ki`) re-lowered under the call's bindings `binds` (types of caller module
-    /// `cm`), its index lists resolved; null when they do not resolve, or when the kept body drops
-    /// something (a fresh lowering carries no elaborated drops).
-    fn relowered(
-        self: &mut Self,
-        pkg: &loader::Package,
-        ki: *const CalleeInfo,
-        d: DefId,
-        cm: ModuleId,
-        binds: &Vector<GBind>,
-    ) *const CalleeInfo {
+    const fn st(self: &Self) &InlineStore {
+        return unsafe &*self.store;
+    }
+
+    /// Callee `d` (at `slot` in `store.kept`) re-lowered under the call's bindings `binds` (types of
+    /// caller module `cm`), its index lists resolved; `None` when they do not resolve, or when the
+    /// kept body drops something (a fresh lowering carries no elaborated drops).
+    fn relowered(self: &mut Self, pkg: &loader::Package, slot: usize, d: DefId, cm: ModuleId, binds: &Vector<GBind>) Option<
+        usize
+    > {
         let mut key = callee_key(d) ^ (cm as u64).wrapping_mul(1099511628211u64);
         for i in 0..binds.len() {
             let g = binds.at(i);
@@ -730,16 +729,18 @@ extend InlineCtx {
         switch self.rl_ix.get(&key) {
             Some(v) => {
                 if *v == REJ_BASE {
-                    return null;
+                    return None;
                 }
-                return self.rl.at((*v) as usize);
+                return Some((*v) as usize);
             },
             None => {},
         }
-        let k = unsafe &(*ki).body;
         let mut drops = false;
-        for i in 0..k.blocks_len() {
-            drops = drops || k.block_ref(i as u32).term.kind == ir::TM_DROP;
+        {
+            let k = &self.st().kept.at(slot).body;
+            for i in 0..k.blocks_len() {
+                drops = drops || k.block_ref(i as u32).term.kind == ir::TM_DROP;
+            }
         }
         let mut lw = irl::Lowerer::new(pkg, d.module, d.node);
         for i in 0..binds.len() {
@@ -748,7 +749,7 @@ extend InlineCtx {
         }
         if drops || !lw.lower_fn(d.node) || lw.body.has_lists || lw.body.has_reflect || lw.user_err != NODE_NONE {
             self.rl_ix.insert(key, REJ_BASE);
-            return null;
+            return None;
         }
         let pk = pkg;
         ir_ct::skip_contracts(
@@ -760,24 +761,23 @@ extend InlineCtx {
         );
         let mut body = ir::CoreBody::compact_from(&lw.body);
         body.elaborated = true; // nothing to elaborate: the kept body drops nothing
+        let gp = self.st().kept.at(slot).gp.clone();
+        let fg = self.st().kept.at(slot).fg;
+        let demand = self.st().kept.at(slot).demand;
+        let big = self.st().kept.at(slot).big;
+        let vec_only = self.st().kept.at(slot).vec_only;
+        let always = self.st().kept.at(slot).always;
         self.rl.push(
-            CalleeInfo {
-                body: body,
-                gp: unsafe (*ki).gp.clone(),
-                fg: unsafe (*ki).fg,
-                demand: unsafe (*ki).demand,
-                big: unsafe (*ki).big,
-                vec_only: unsafe (*ki).vec_only,
-                always: unsafe (*ki).always,
-            },
+            CalleeInfo { body: body, gp: gp, fg: fg, demand: demand, big: big, vec_only: vec_only, always: always },
         );
-        self.rl_ix.insert(key, self.rl.len() as u64 - 1);
-        return self.rl.at(self.rl.len() - 1);
+        let ri = self.rl.len() - 1;
+        self.rl_ix.insert(key, ri as u64);
+        return Some(ri);
     }
 
     /// Whether the shared store keeps callee `d` as a candidate.
     pub(package) fn kept(self: &Self, d: DefId) bool {
-        return unsafe (*self.store).keeps(d);
+        return self.st().keeps(d);
     }
 
     /// Whether kept callee `d` (package `pkg`) computes its result from the instance's arguments
@@ -788,7 +788,7 @@ extend InlineCtx {
         if slot >= REJ_BASE {
             return false;
         }
-        let k = &(unsafe &*self.store).kept.at(slot as usize).body;
+        let k = &self.st().kept.at(slot as usize).body;
         if k.args != 0 {
             return false;
         }
@@ -809,7 +809,7 @@ extend InlineCtx {
     /// keep never held is no candidate).
     fn callee_slot(self: &Self, d: DefId) u64 {
         let key = callee_key(d);
-        switch unsafe (&*self.store).keep_ix.get(&key) {
+        switch self.st().keep_ix.get(&key) {
             Some(v) => {
                 return *v;
             },
@@ -1341,6 +1341,13 @@ extend InlineStore {
             None => null,
         };
     }
+
+    pub(package) fn vec_body_ref(self: &Self, d: DefId) Option<&ir::CoreBody> {
+        return switch self.vec_ix.get(&callee_key(d)) {
+            Some(v) => Some(self.vec_bodies.at((*v) as usize)),
+            None => None,
+        };
+    }
 }
 
 struct InlineCalledCtx {
@@ -1652,9 +1659,15 @@ extend InlineStore {
             if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE || t.targs_len != 0 {
                 continue;
             }
-            let vb = self.vec_body(t.callee);
-            if vb == null || !size_within(unsafe &*vb, VEC_SCALE) {
-                continue;
+            switch self.vec_body_ref(t.callee) {
+                Some(vb) => {
+                    if !size_within(vb, VEC_SCALE) {
+                        continue;
+                    }
+                },
+                None => {
+                    continue;
+                },
             }
             if in_cycle(b, k as u32, seen, work) {
                 return true;
@@ -1875,7 +1888,7 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
     let mut wr_on = false;
     let mut pf = replace(&mut cx.sc_pf, Vector::<u8>::new());
     // A closure's captures live in its environment, which the closure value owns.
-    let cl = pkg.module_ast_const(lw.body.owner.module).closure_fact(lw.body.owner.node) != null;
+    let cl = pkg.module_ast_const(lw.body.owner.module).closure_fact_ref(lw.body.owner.node).is_some();
     let budget = MAX_ADDED_STMTS * pick(vec_caller, VEC_SCALE, 1usize);
     let mut reserved = false;
     let mut bi: usize = 0;
@@ -1936,7 +1949,7 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
             st.reasons[rr] = st.reasons[rr] + 1;
             continue;
         }
-        let ki0 = unsafe (&*cx.store).kept.at(slot as usize);
+        let ki0 = cx.st().kept.at(slot as usize);
         let k0 = &ki0.body;
         // A void callee has no return slot, but its call keeps the one void destination the
         // lowering gives every call; the splice leaves that destination unwritten.
@@ -1992,15 +2005,24 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
             }
         }
         // A callee whose index lists name its parameters runs as re-lowered under these bindings.
-        let mut kp = ki0 as *const CalleeInfo;
-        if k0.has_lists {
-            kp = cx.relowered(pkg, kp, t.callee, cm, &binds);
-            if kp == null {
-                st.reasons[IJ_GENERIC as usize] = st.reasons[IJ_GENERIC as usize] + 1;
-                continue;
+        let has_lists = k0.has_lists;
+        let mut rl_idx: usize = usize::MAX;
+        if has_lists {
+            switch cx.relowered(pkg, slot as usize, t.callee, cm, &binds) {
+                Some(ri) => {
+                    rl_idx = ri;
+                },
+                None => {
+                    st.reasons[IJ_GENERIC as usize] = st.reasons[IJ_GENERIC as usize] + 1;
+                    continue;
+                },
             }
         }
-        let ki = unsafe &*kp;
+        let ki = if rl_idx != usize::MAX {
+            cx.rl.at(rl_idx)
+        } else {
+            cx.st().kept.at(slot as usize)
+        };
         let k = &ki.body;
         // A callee past the size gate inlines when the arms its bindings take fit it.
         let mut kstmts = k.stmts_len();
@@ -2121,9 +2143,9 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
                 let py0 = *ca.type_at(pt);
                 let sy0 = *ca.type_at(sty);
                 let ptr_like = py0.kind == sy0.kind && (py0.kind == TypeKind::TYPE_REFERENCE || py0.kind == TypeKind::TYPE_POINTER) || py0.kind == TypeKind::TYPE_POINTER && sy0.kind == TypeKind::TYPE_REFERENCE;
-                let to_void = py0.kind == TypeKind::TYPE_POINTER && ca.type_at(py0.as_data.elem).kind == TypeKind::TYPE_BUILTIN && unsafe ca.type_at(
+                let to_void = py0.kind == TypeKind::TYPE_POINTER && ca.type_at(py0.as_data.elem).kind == TypeKind::TYPE_BUILTIN && ca.type_at(
                     py0.as_data.elem,
-                ).as_data.builtin == BuiltinType::BT_VOID;
+                ).builtin() == BuiltinType::BT_VOID;
                 if ptr_like && (py0.as_data.elem == sy0.as_data.elem || to_void) {
                     mode = W_PTR;
                 } else if py0.kind == TypeKind::TYPE_FUNCTION && py0.fn_sig() && sy0.kind == TypeKind::TYPE_FUNCTION && !sy0.fn_sig() {
@@ -2296,7 +2318,7 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
 /// each kept callee it calls other than itself and `owner`, until the statement `budget` is spent.
 fn expect_growth(cx: &InlineCtx, b: &ir::CoreBody, from: usize, live: &Vector<bool>, owner: u64, budget: usize) Growth {
     let mut g = Growth {};
-    let kept = unsafe &(&*cx.store).kept;
+    let kept = &cx.st().kept;
     for i in from..b.blocks_len() {
         let t = &b.block_ref(i as u32).term;
         if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE || !live[i] || callee_key(t.callee) == owner {
@@ -3221,12 +3243,13 @@ fn splice(
     cl: bool,
 ) {
     let k = &ki.body;
-    let pkg9 = lw.pkg;
+    let pkg_ptr = lw.pkg;
+    let pkg9 = unsafe &*pkg_ptr;
     let b = &mut lw.body;
     let sp = t.span;
     // How each parameter reads its argument, decided over the caller as the call left it.
     {
-        let ca = unsafe (*pkg9).module_ast_const(b.module);
+        let ca = pkg9.module_ast_const(b.module);
         for j in 0..k.args {
             let op = b.operand(b.oper_arg((t.args_start + j) as usize));
             let f = pf[j as usize];
@@ -3239,7 +3262,7 @@ fn splice(
                 }
             } else if w == W_AUTOREF {
                 if (f & (PF_BARE | PF_WRITE)) == 0 && !maybe_array(ca, eff_pty(b, op.data)) && addr_kept(
-                    unsafe &*pkg9,
+                    pkg9,
                     b,
                     ca,
                     op.data,
@@ -3251,7 +3274,7 @@ fn splice(
                 }
             } else if w != W_FN && (f & (PF_WRITE | PF_ADDR)) == 0 {
                 let x = b.place(op.data).base;
-                if wfree || w != W_DEREF && resident(b, ca, op.data) && !exposed(unsafe &*pkg9, b, ca, x, expo, cl) && !receives(
+                if wfree || w != W_DEREF && resident(b, ca, op.data) && !exposed(pkg9, b, ca, x, expo, cl) && !receives(
                     b,
                     t,
                     wire,
@@ -3295,11 +3318,11 @@ fn splice(
         // consumer that asks (`decl` must clear: it names a node in the CALLEE module's Ast).
         // Return slots become plain temps: the join moves them out.
         let mut v: i64 = 0;
-        if d.storage == ir::LS_STATIC_REF && !is_param(unsafe &*pkg9, d.item) {
+        if d.storage == ir::LS_STATIC_REF && !is_param(pkg9, d.item) {
             // a const or static (`is_plain_item`): the caller spells it by its item
-        } else if d.storage == ir::LS_STATIC_REF && !param_value(unsafe &*pkg9, d.item, b.module, binds, &mut v) {
+        } else if d.storage == ir::LS_STATIC_REF && !param_value(pkg9, d.item, b.module, binds, &mut v) {
             // a const-generic parameter bound to the caller's own (`param_param`): read as that one
-            d.item = param_param(unsafe &*pkg9, d.item, b.module, binds);
+            d.item = param_param(pkg9, d.item, b.module, binds);
         } else if d.storage == ir::LS_RET || d.storage == ir::LS_STATIC_REF {
             // a const-generic parameter's reads became its constant: the local stays unused
             d.storage = ir::LS_TEMP;
@@ -3416,7 +3439,7 @@ fn splice(
         ).proj_len == 1 {
             let pj = k.proj(k.place(o.data).proj_start);
             if pj.kind == ir::PJ_FIELD {
-                fo = agg_field(unsafe &*pkg9, b.module, &bt, wr, agg[(px - k.returns) as usize], &pj);
+                fo = agg_field(pkg9, b.module, &bt, wr, agg[(px - k.returns) as usize], &pj);
             }
         }
         if px >= k.returns && px < k.returns + k.args && pf[(px - k.returns) as usize] >> SUB_SHIFT == SUB_CONST {
@@ -3433,7 +3456,7 @@ fn splice(
             };
             o.data = f.data;
         } else if (o.kind == ir::OP_COPY || o.kind == ir::OP_MOVE) && k.place(o.data).proj_len == 0 && param_value(
-            unsafe &*pkg9,
+            pkg9,
             k.local(k.place(o.data).base).item,
             b.module,
             binds,
@@ -3566,7 +3589,7 @@ fn splice(
                     tm.args_start += op0;
                 }
                 tm.t0 += b0;
-            } else if tm.kind == ir::TM_DROP && drop_of_borrow(unsafe &*pkg9, b.module, k.place(tm.a).ty, tymap) {
+            } else if tm.kind == ir::TM_DROP && drop_of_borrow(pkg9, b.module, k.place(tm.a).ty, tymap) {
                 // The scheduled drop of a value of a parameter the call binds to a reference or a
                 // pointer owns nothing; as a drop of a reference-typed place it would read as an
                 // explicit free of the referent (`p.free()`).
@@ -3578,10 +3601,7 @@ fn splice(
                 }
                 tm.t0 += b0;
             } else if tm.kind == ir::TM_CALL {
-                if t.proved == ir::CP_NO_PANIC && tm.callee.node != NODE_NONE && is_panic_callee(
-                    unsafe &*pkg9,
-                    tm.callee,
-                ) {
+                if t.proved == ir::CP_NO_PANIC && tm.callee.node != NODE_NONE && is_panic_callee(pkg9, tm.callee) {
                     tm = ir::term0(ir::TM_UNREACHABLE, sp);
                 } else {
                     if tm.a != ir::IR_NONE {
@@ -3594,7 +3614,7 @@ fn splice(
                     tm.recv = mty(tymap, tm.recv);
                     tm.t0 += b0;
                     if t.proved == ir::CP_NO_PANIC && tm.proved == ir::CP_NONE && tm.callee.node != NODE_NONE {
-                        if std_bounds_kind(unsafe &*pkg9, tm.callee, tm.args_len) != ir::SBK_NONE {
+                        if std_bounds_kind(pkg9, tm.callee, tm.args_len) != ir::SBK_NONE {
                             tm.proved = ir::CP_BOUNDS;
                         } else {
                             tm.proved = ir::CP_NO_PANIC;
@@ -3624,7 +3644,7 @@ fn splice(
                 // the callee's reference parameter takes the caller's place directly
                 let aty = bt.locals.at(al as usize).ty;
                 let src9 = bt.operands.at(opid as usize).data;
-                let a9 = unsafe (*pkg9).module_ast_const(b.module);
+                let a9 = pkg9.module_ast_const(b.module);
                 let mut mf: u32 = 0;
                 if a9.type_at(aty).qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
                     mf = 1;
@@ -3727,8 +3747,8 @@ fn splice(
         if tm.kind != ir::TM_SWITCH || b.operand(tm.a).kind == ir::OP_CONST {
             continue;
         }
-        let o = scrutinee(unsafe &*pkg9, b, tm.a, s0 as usize, l0, b0 as usize);
-        if switch_on_const(unsafe &*pkg9, b, o) {
+        let o = scrutinee(pkg9, b, tm.a, s0 as usize, l0, b0 as usize);
+        if switch_on_const(pkg9, b, o) {
             b.set_term_a(i, o);
         }
     }
@@ -3753,7 +3773,7 @@ fn splice(
             continue;
         }
         let mut ord: i64 = 0;
-        let en = unsafe (&*pkg9).variant_enum(vd, &mut ord);
+        let en = pkg9.variant_enum(vd, &mut ord);
         let tag = lw.tag_of_decl(vd.module, en, ord);
         lw.body.replace_operand_const(
             tm.a,

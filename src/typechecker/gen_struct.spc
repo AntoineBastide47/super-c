@@ -117,8 +117,7 @@ fn sanitize_ident(s: str) String {
     for i in 0..s.len() {
         let c = s[i];
         if c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z' || c >= b'0' && c <= b'9' {
-            let buf: [u8; 1] = [c];
-            out.push_str(unsafe str::from_raw(&buf[0], 1));
+            out.push_byte(c);
             prev_us = false;
         } else if !prev_us {
             out.push_str("_");
@@ -882,7 +881,7 @@ extend GenCloner {
                 let nid = self.add(
                     NodeKind::NODE_IDENTIFIER,
                     sp,
-                    NodeAs { name: NameData { text: nsp, is_mutable: unsafe nd.as_data.name.is_mutable } },
+                    NodeAs { name: NameData { text: nsp, is_mutable: nd.as_name().is_mutable } },
                 );
                 self.copy_res(id, nid);
                 return nid;
@@ -1549,12 +1548,12 @@ fn subst_pub_ty(p: &mut loader::Package, t: TypeId, gp: *const DefId, ga: *const
         }
         let g = p.tt.deref_mut().get_mut();
         if y.kind == TypeKind::TYPE_INSTANCE {
-            return g.intern_instance_g(it.module, it.decl, &na[0], it.n);
+            return g.intern_instance_g(it.module, it.decl, na[0..it.n as usize]);
         }
         if y.kind == TypeKind::TYPE_DYN {
-            return g.intern_dyn_g(it.module, it.decl, &na[0], it.n, y.qualifier);
+            return g.intern_dyn_g(it.module, it.decl, na[0..it.n as usize], y.qualifier);
         }
-        return g.intern_assoc_g(it.module, it.decl, &na[0], it.n);
+        return g.intern_assoc_g(it.module, it.decl, na[0..it.n as usize]);
     }
     if y.kind == TypeKind::TYPE_FUNCTION && y.fn_sig() {
         let mut nit = tt_inst(p, y.as_data.inst);
@@ -1630,11 +1629,11 @@ fn deep_remap_ty(p: &mut loader::Package, t: TypeId, memo: &mut Vector<TypeId>) 
         if chg {
             let g = p.tt.deref_mut().get_mut();
             res = if y.kind == TypeKind::TYPE_INSTANCE {
-                g.intern_instance_g(it.module, it.decl, &na[0], it.n)
+                g.intern_instance_g(it.module, it.decl, na[0..it.n as usize])
             } else if y.kind == TypeKind::TYPE_DYN {
-                g.intern_dyn_g(it.module, it.decl, &na[0], it.n, y.qualifier)
+                g.intern_dyn_g(it.module, it.decl, na[0..it.n as usize], y.qualifier)
             } else {
-                g.intern_assoc_g(it.module, it.decl, &na[0], it.n)
+                g.intern_assoc_g(it.module, it.decl, na[0..it.n as usize])
             };
             let direct2 = p.gen_ty_of(res);
             if direct2 != TYPE_NONE {
@@ -1739,8 +1738,11 @@ fn flush_errs(p: &loader::Package, m: ModuleId, errs: &mut diag::Errors, first_e
     }
     errs.finalize(&p.modules[m as usize].source, &p.modules[m as usize].file);
     errs.log();
-    if first_err != null && unsafe (*first_err).len() == 0 && errs.rendered_errors.len() != 0 {
-        unsafe *first_err = errs.rendered_errors.at(0).clone();
+    if first_err != null && errs.rendered_errors.len() != 0 {
+        let fe = unsafe &mut *first_err;
+        if fe.len() == 0 {
+            *fe = errs.rendered_errors.at(0).clone();
+        }
     }
     return false;
 }
@@ -1852,7 +1854,7 @@ fn call_info_mono_use(
     if ms != 0 {
         let own = *a.mono.at((ms - 1) as usize);
         let mut gp_tmp: [NodeId; 8] = [NODE_NONE; 8];
-        let ng_tot = p.modules[tgt.module as usize].ast.get_ref().fn_enclosing_generics(tgt.node, &mut gp_tmp[0]);
+        let ng_tot = p.modules[tgt.module as usize].ast.get_ref().fn_enclosing_generics(tgt.node, &mut gp_tmp);
         if u.n as u32 + own.n as u32 == ng_tot {
             for k in 0..own.n {
                 if u.n < 8 {
@@ -2378,7 +2380,7 @@ fn discover_transitive(
             continue;
         }
         let mut gp_nodes: [NodeId; 8] = [NODE_NONE; 8];
-        let ng = p.modules[tgt.module as usize].ast.get_ref().fn_enclosing_generics(tgt.node, &mut gp_nodes[0]);
+        let ng = p.modules[tgt.module as usize].ast.get_ref().fn_enclosing_generics(tgt.node, &mut gp_nodes);
         if ng == 0 {
             continue;
         }
@@ -2627,7 +2629,7 @@ fn orig_ty_from_mu(p: &mut loader::Package, td: DefId, mu_p: *const MonoUse) Typ
             }
             ta[ai as usize] = arg;
         }
-        return p.tt.deref_mut().get_mut().intern_instance_g(td.module, td.node, &ta[0], ng as u8);
+        return p.tt.deref_mut().get_mut().intern_instance_g(td.module, td.node, ta[0..ng as usize]);
     }
     return TYPE_NONE;
 }

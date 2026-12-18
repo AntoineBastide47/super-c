@@ -345,7 +345,7 @@ extend Lower {
     }
 
     const fn ast(c: &cbe::CEmit, m: ModuleId) &'static Ast {
-        return unsafe (*c.pkg).module_syntax(m);
+        return Lower::p(c).module_syntax(m);
     }
 
     // The file id of module `m`'s source, added once.
@@ -1167,14 +1167,17 @@ extend Lower {
         let y = *Lower::ast(c, rm).type_at(rt);
         if y.kind == TypeKind::TYPE_FUNCTION {
             let a = Lower::ast(c, y.module);
-            let cf = a.closure_fact(y.as_data.decl);
-            if cf == null {
-                return false;
-            }
+            let cf = switch a.closure_fact_ref(y.as_data.decl) {
+                Some(cf) => *cf,
+                None => {
+                    return false;
+                },
+            };
+            let caps = a.caps_slice(&cf);
             let cn = c.mg.push_closure_subs(rm, &y);
             let mut off: u32 = 0;
-            for k in 0..unsafe (&*cf).ncaps {
-                let ct = unsafe a.caps_of(cf)[k as usize].ty;
+            for k in 0..cf.ncaps {
+                let ct = caps[k as usize].ty;
                 let mut ti = TyI { cls: 0 };
                 if !self.ty(c, y.module, ct, &mut ti) {
                     if cn != 0 {
@@ -1185,7 +1188,7 @@ extend Lower {
                 if ti.cls == VC_ZST {
                     continue;
                 }
-                let byref = ((unsafe (&*cf).mut_caps | unsafe (&*cf).ref_caps) >> k as u64 & 1) != 0;
+                let byref = ((cf.mut_caps | cf.ref_caps) >> k as u64 & 1) != 0;
                 let mut fm = y.module;
                 let mut ft = TYPE_NONE;
                 if !byref {
@@ -1877,7 +1880,7 @@ extend Lower {
         let mut rt = t;
         let y = Lower::resolved(c, m, t, &mut rm, &mut rt);
         if y.kind == TypeKind::TYPE_ENUM {
-            return !unsafe Lower::ast(c, y.module).ext(y.as_data.decl).aggregate.is_extern;
+            return !Lower::ast(c, y.module).ext_agg(y.as_data.decl).is_extern;
         }
         if y.kind != TypeKind::TYPE_INSTANCE {
             return false;
@@ -2612,13 +2615,15 @@ extend Lower {
         let mut nparams = b.args;
         let mut byref_caps: u64 = 0;
         if cnode != NODE_NONE {
-            let cf = Lower::ast(c, cm).closure_fact(cnode);
-            if cf == null {
-                return self.fail("closure-fact");
-            }
-            ncaps = unsafe (&*cf).ncaps;
-            nparams = unsafe (&*cf).nparams;
-            byref_caps = unsafe (&*cf).mut_caps | unsafe (&*cf).ref_caps;
+            let cf = switch Lower::ast(c, cm).closure_fact_ref(cnode) {
+                Some(cf) => *cf,
+                None => {
+                    return self.fail("closure-fact");
+                },
+            };
+            ncaps = cf.ncaps;
+            nparams = cf.nparams;
+            byref_caps = cf.mut_caps | cf.ref_caps;
             if b.args != nparams + ncaps {
                 return self.fail("closure-args");
             }
@@ -2896,11 +2901,13 @@ extend Lower {
             if rv.kind == irc::RV_REF || rv.kind == irc::RV_ADDR || rv.kind == irc::RV_SLICE {
                 self.take_addr(b, rv.a, mem);
             } else if rv.kind == irc::RV_CLOSURE && rv.b != 0 {
-                let cf = Lower::ast(c, rv.item.module).closure_fact(rv.item.node);
-                if cf == null {
-                    return self.fail("closure-fact");
-                }
-                let by = unsafe (&*cf).mut_caps | unsafe (&*cf).ref_caps;
+                let cf = switch Lower::ast(c, rv.item.module).closure_fact_ref(rv.item.node) {
+                    Some(cf) => *cf,
+                    None => {
+                        return self.fail("closure-fact");
+                    },
+                };
+                let by = cf.mut_caps | cf.ref_caps;
                 for i in 0..rv.b {
                     let op = b.operand(b.oper_arg((rv.a + i) as usize));
                     if (by >> i as u64 & 1) != 0 && op.kind != irc::OP_CONST {
@@ -3403,7 +3410,7 @@ extend Lower {
         } else {
             return;
         };
-        if Lower::ast(c, dm).at_const(dn).kind != NodeKind::NODE_STRUCT || unsafe Lower::ast(c, dm).ext(dn).aggregate.is_union {
+        if Lower::ast(c, dm).at_const(dn).kind != NodeKind::NODE_STRUCT || Lower::ast(c, dm).ext_agg(dn).is_union {
             return;
         }
         let mut fl = self.take_fields();
@@ -5372,14 +5379,7 @@ extend Lower {
         let s = self.pkg.symbol(&self.sbuf, SK_DATA);
         if self.pkg.syms[s as usize].def == NONE {
             let nr: []Reloc = [];
-            let _ = self.pkg.add_data(
-                s,
-                bytes.len() as u32,
-                0,
-                true,
-                unsafe Slice::<u8> { ptr: bytes.as_ptr(), len: bytes.len() },
-                nr,
-            );
+            let _ = self.pkg.add_data(s, bytes.len() as u32, 0, true, ast::str_bytes(bytes.as_str()), nr);
         }
         return s;
     }
@@ -7912,11 +7912,16 @@ extend Lower {
     // mutates or borrows.
     fn closure_env(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, rv: irc::Rvalue, dst: Value) bool {
         let a = Lower::ast(c, rv.item.module);
-        let cf = a.closure_fact(rv.item.node);
-        if cf == null || unsafe (&*cf).ncaps != rv.b {
+        let cf = switch a.closure_fact_ref(rv.item.node) {
+            Some(cf) => *cf,
+            None => {
+                return self.fail("closure-caps");
+            },
+        };
+        if cf.ncaps != rv.b {
             return self.fail("closure-caps");
         }
-        let by = unsafe (&*cf).mut_caps | unsafe (&*cf).ref_caps;
+        let by = cf.mut_caps | cf.ref_caps;
         let mut off: u32 = 0;
         let mut any = false;
         for i in 0..rv.b {
@@ -8123,23 +8128,25 @@ extend Lower {
                 // A closure: its declaration's facts hold its parameter types; a named function's value:
                 // its declaration's parameters, as a direct call reads them.
                 let da = Lower::ast(c, iy.module);
-                let cf = da.closure_fact(iy.as_data.decl);
-                if cf != null {
-                    if i >= unsafe (*cf).nparams {
-                        return AM_VAL;
-                    }
-                    pty = da.cap_facts[(unsafe (*cf).cap_start + unsafe (*cf).ncaps + i) as usize].ty;
-                    clos_n = c.mg.push_closure_subs(self.ind_m, &iy);
-                } else {
-                    let fnn = da.at_const(iy.as_data.decl);
-                    if fnn.kind != NodeKind::NODE_FUNCTION || i >= da.ext(iy.as_data.decl).function.params.len {
-                        return AM_VAL;
-                    }
-                    let pn = da.at_const(da.list(da.ext(iy.as_data.decl).function.params)[i as usize]);
-                    if pn.kind != NodeKind::NODE_PARAMETER || pn.as_data.parameter.ty == NODE_NONE {
-                        return AM_VAL;
-                    }
-                    pty = da.type_of(pn.as_data.parameter.ty);
+                switch da.closure_fact_ref(iy.as_data.decl) {
+                    Some(cf) => {
+                        if i >= cf.nparams {
+                            return AM_VAL;
+                        }
+                        pty = da.cap_facts[(cf.cap_start + cf.ncaps + i) as usize].ty;
+                        clos_n = c.mg.push_closure_subs(self.ind_m, &iy);
+                    },
+                    None => {
+                        let fnn = da.at_const(iy.as_data.decl);
+                        if fnn.kind != NodeKind::NODE_FUNCTION || i >= da.ext(iy.as_data.decl).function.params.len {
+                            return AM_VAL;
+                        }
+                        let pn = da.at_const(da.list(da.ext(iy.as_data.decl).function.params)[i as usize]);
+                        if pn.kind != NodeKind::NODE_PARAMETER || pn.as_data.parameter.ty == NODE_NONE {
+                            return AM_VAL;
+                        }
+                        pty = da.type_of(pn.as_data.parameter.ty);
+                    },
                 }
                 pm = iy.module;
             } else {
@@ -9636,9 +9643,9 @@ extend Lower {
                 fv = self.load(T_PTR, vt, pb, false);
                 args.push(d);
                 tys.push(T_PTR);
-            } else if cy.kind == TypeKind::TYPE_FUNCTION && !cy.fn_sig() && Lower::ast(c, cy.module).closure_fact(
+            } else if cy.kind == TypeKind::TYPE_FUNCTION && !cy.fn_sig() && Lower::ast(c, cy.module).closure_fact_ref(
                 cy.as_data.decl,
-            ) != null {
+            ).is_some() {
                 // A closure's type names its body: a direct call, which the optimizer may inline.
                 if !c.mg.closure_sym_ty(cm, &cy, name) {
                     return self.fail("closure-sym");
@@ -10441,7 +10448,8 @@ extend Lower {
     // `@noreturn` callee, whose returns abort).
     fn after_call(self: &mut Self, c: &cbe::CEmit, t: irc::Terminator) {
         let m = t.callee.module as usize;
-        let nr = t.callee.node != NODE_NONE && m < unsafe (*c.pkg).modules.len() && unsafe (*c.pkg).modules.at(m).has_ast && Lower::ast(
+        let pk = Lower::p(c);
+        let nr = t.callee.node != NODE_NONE && m < pk.modules.len() && pk.modules.at(m).has_ast && Lower::ast(
             c,
             t.callee.module,
         ).attr_of(t.callee.node, AttrKind::ATTR_NORETURN) != null;
@@ -10465,11 +10473,10 @@ extend Lower {
 
     // The capture count of closure type `y`.
     fn closure_caps(c: &cbe::CEmit, y: Ty) u32 {
-        let cf = Lower::ast(c, y.module).closure_fact(y.as_data.decl);
-        if cf == null {
-            return 0;
-        }
-        return unsafe (&*cf).ncaps;
+        return switch Lower::ast(c, y.module).closure_fact_ref(y.as_data.decl) {
+            Some(cf) => cf.ncaps,
+            None => 0,
+        };
     }
 
     // Record a prover-eliminated bounds check for `--opt-report`.
@@ -11313,12 +11320,16 @@ extend Lower {
             return;
         }
         let a = Lower::ast(c, m);
-        let ua = a.attr_of(n, AttrKind::ATTR_UNSAFE);
-        if ua != null && (unsafe (*ua).arg & UNSAFE_LINK_SECTION) != 0 {
-            let ss = unsafe (*ua).str_span;
-            let spec = Lower::p(c).modules.at(m as usize).source.as_str().slice(ss.start as usize, ss.end as usize);
-            self.pkg.set_section(s, spec);
-        } else if a.attr_of(n, AttrKind::ATTR_USED) != null {
+        let mut has_ls = false;
+        if let Some(ua) = a.attr_ref(n, AttrKind::ATTR_UNSAFE) {
+            if (ua.arg & UNSAFE_LINK_SECTION) != 0 {
+                let ss = ua.str_span;
+                let spec = Lower::p(c).modules.at(m as usize).source.as_str().slice(ss.start as usize, ss.end as usize);
+                self.pkg.set_section(s, spec);
+                has_ls = true;
+            }
+        }
+        if !has_ls && a.attr_of(n, AttrKind::ATTR_USED) != null {
             self.pkg.syms.index_mut(s as usize).used = true;
             self.pkg.syms.index_mut(s as usize).no_retain = false;
         } else if a.attr_of(n, AttrKind::ATTR_EXPORT) != null {
@@ -11644,20 +11655,20 @@ extend Lower {
                 }
                 let item = y.kind == TypeKind::TYPE_FUNCTION && !y.fn_sig();
                 let da = Lower::ast(c, y.module);
-                let cf = if item {
-                    da.closure_fact(y.as_data.decl)
-                } else {
-                    null
-                };
-                if cf != null {
-                    // A closure: the result types its facts record after the captures and parameters.
-                    let at = unsafe (*cf).cap_start + unsafe (*cf).ncaps + unsafe (*cf).nparams;
-                    for r in 0..unsafe (*cf).nrets {
-                        tys.push(da.cap_facts[(at + r) as usize].ty);
+                let mut is_clos = false;
+                if item {
+                    if let Some(cf) = da.closure_fact_ref(y.as_data.decl) {
+                        // A closure: the result types its facts record after the captures and parameters.
+                        let at = cf.cap_start + cf.ncaps + cf.nparams;
+                        for r in 0..cf.nrets {
+                            tys.push(da.cap_facts[(at + r) as usize].ty);
+                        }
+                        nb = c.mg.push_closure_subs(rm, &y);
+                        tm = y.module;
+                        is_clos = true;
                     }
-                    nb = c.mg.push_closure_subs(rm, &y);
-                    tm = y.module;
-                } else if item {
+                }
+                if is_clos {} else if item {
                     // A function item: its declaration's results.
                     let rs = da.ext(y.as_data.decl).function.returns;
                     for k in 0..rs.len {
@@ -12371,10 +12382,9 @@ extend Lower {
                 al = ti.align;
             }
         }
-        let at = a.attr_of(dn, AttrKind::ATTR_ALIGN);
-        if at != null {
-            let mut v = (unsafe (*at).arg) as u64;
-            if unsafe (*at).expr {
+        if let Some(at) = a.attr_ref(dn, AttrKind::ATTR_ALIGN) {
+            let mut v = at.arg as u64;
+            if at.expr {
                 let av = a.attr_value(dn, AttrKind::ATTR_ALIGN);
                 if !av.ok {
                     return self.fail("align");

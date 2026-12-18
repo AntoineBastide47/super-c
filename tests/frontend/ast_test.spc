@@ -102,7 +102,8 @@ fn node_side_tables_grow_to_the_node_count() {
         for _ in 0..g {
             let _ = a.add(Node { kind: NODE_IDENTIFIER });
         }
-        a.set_type_args(first, &t, 1);
+        let a1 = [t];
+        a.set_type_args(first, a1[0..1]);
         a.add_dyn_use(first, t, t);
         a.add_deref_use(&DerefUse { node: first, target: t, n: 0 });
         let n = a.nodes.len();

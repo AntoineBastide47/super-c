@@ -1649,11 +1649,11 @@ fn simp_records(
 }
 
 // Whether node `id` of `a` is an identifier that names a type.
-fn simp_type_name(p: &loader::Package, a: *const Ast, id: NodeId) bool {
-    if unsafe (*a).at_const(id).kind != NODE_IDENTIFIER {
+fn simp_type_name(p: &loader::Package, a: &Ast, id: NodeId) bool {
+    if a.at_const(id).kind != NODE_IDENTIFIER {
         return false;
     }
-    let d = unsafe (*a).resolution_def(id);
+    let d = a.resolution_def(id);
     if d.node == NODE_NONE {
         return false;
     }
@@ -1717,9 +1717,9 @@ fn simp_probe(
     let mut any = false;
     for m in 0..p.modules.len() {
         if p.modules[m].has_ast && m < p.lint_set.len() && p.lint_set[m] {
-            let a = p.module_ast_ptr(m as ModuleId);
-            unsafe (*a).simp_cands = simp_cands(unsafe &*a, &p.modules[m].source);
-            any = any || unsafe (*a).simp_cands.len() != 0;
+            let cs = simp_cands(p.modules[m].ast.get_ref(), &p.modules[m].source);
+            any = any || cs.len() != 0;
+            p.modules[m].ast.get_mut().simp_cands = cs;
         }
     }
     if !any {
@@ -1736,9 +1736,9 @@ fn simp_probe(
         if !p.modules[m].has_ast || m >= p.lint_set.len() || !p.lint_set[m] {
             continue;
         }
-        let a = p.module_ast_ptr(m as ModuleId);
-        let cs = replace(unsafe &mut (*a).simp_cands, Vector::<SimpCand>::new());
-        let spans = simp_fn_spans(unsafe &*a);
+        let a = p.modules[m].ast.get_mut();
+        let cs = replace(&mut a.simp_cands, Vector::<SimpCand>::new());
+        let spans = simp_fn_spans(a);
         let mut fns = Vector::<u32>::new();
         let mut cfn = Vector::<u32>::new();
         for i in 0..cs.len() {

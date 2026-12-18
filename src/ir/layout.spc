@@ -40,7 +40,7 @@ pub(package) struct LayoutEnv {
     pub(package) parent: *const LayoutEnv,
     pub(package) penv: *const LayoutEnv,
     pub(package) pmod: ModuleId,
-    pub(package) params: *const NodeId,
+    pub(package) params: [NodeId; 8],
     pub(package) argm: ModuleId,
     pub(package) args: [TypeId; 8],
     pub(package) n: u8,
@@ -490,16 +490,19 @@ lemma pow2_divides(i: u32, j: u32)
 /// parameters of its declaration in `da`, below `parent`.
 pub(package) fn inst_frame(da: &Ast, it: &TyInstance, argm: ModuleId, parent: *const LayoutEnv) LayoutEnv {
     let gens = da.ext(it.decl).aggregate.generics;
+    let gl = da.list(gens);
     let mut frame = LayoutEnv {
         parent: parent,
         penv: parent,
         pmod: it.module,
-        params: da.list(gens).as_ptr(),
+        params: [NODE_NONE; 8],
         argm: argm,
+        args: [TYPE_NONE; 8],
         n: 0,
     };
     let mut i: u32 = 0;
     while i < gens.len && i as u8 < it.n && frame.n < 8 {
+        frame.params[frame.n as usize] = gl[i as usize];
         frame.args[frame.n as usize] = it.args[i as usize];
         frame.n = frame.n + 1;
         i = i + 1;
@@ -507,9 +510,17 @@ pub(package) fn inst_frame(da: &Ast, it: &TyInstance, argm: ModuleId, parent: *c
     return frame;
 }
 
-fn closure_inst_frame(da: &Ast, it: &TyInstance, argm: ModuleId, parent: *const LayoutEnv, pbuf: *mut NodeId) LayoutEnv {
-    let np = da.fn_enclosing_generics(it.decl, pbuf);
-    let mut frame = LayoutEnv { parent: parent, penv: parent, pmod: it.module, params: pbuf, argm: argm, n: 0 };
+fn closure_inst_frame(da: &Ast, it: &TyInstance, argm: ModuleId, parent: *const LayoutEnv) LayoutEnv {
+    let mut frame = LayoutEnv {
+        parent: parent,
+        penv: parent,
+        pmod: it.module,
+        params: [NODE_NONE; 8],
+        argm: argm,
+        args: [TYPE_NONE; 8],
+        n: 0,
+    };
+    let np = da.fn_enclosing_generics(it.decl, &mut frame.params);
     let mut i: u32 = 0;
     while i < np && i as u8 < it.n && frame.n < 8 {
         frame.args[frame.n as usize] = it.args[i as usize];
@@ -799,22 +810,15 @@ extend Svc {
         }
         let mut e = env;
         while e != null {
-            for i in 0..unsafe (*e).n {
-                if unsafe (*e).pmod == y.module && unsafe (*e).params[i as usize] == y.as_data.decl {
-                    if self.ground(
-                        unsafe (*e).argm,
-                        unsafe (*e).args[i as usize],
-                        unsafe (*e).penv,
-                        depth + 1,
-                        rm,
-                        rt,
-                        renv,
-                    ) {
+            let ev = unsafe &*e;
+            for i in 0..ev.n {
+                if ev.pmod == y.module && ev.params[i as usize] == y.as_data.decl {
+                    if self.ground(ev.argm, ev.args[i as usize], ev.penv, depth + 1, rm, rt, renv) {
                         return true;
                     }
                 }
             }
-            e = unsafe (*e).parent;
+            e = ev.parent;
         }
         return false;
     }
@@ -877,7 +881,7 @@ extend Svc {
         let v = self.a(m).type_at(self.a(m).type_at(y.pat()).as_data.arr.elem).as_data.value;
         let mut dm = y.module;
         let mut dn = y.as_data.decl;
-        let mut frame = LayoutEnv { parent: env, penv: env, pmod: 0, params: null, argm: m, n: 0 };
+        let mut frame = LayoutEnv { parent: env, penv: env, pmod: 0, argm: m, n: 0 };
         let mut fp: *const LayoutEnv = null;
         if y.kind == TypeKind::TYPE_INSTANCE {
             let it = *self.a(m).instance(y.as_data.inst);
@@ -1027,18 +1031,19 @@ extend Svc {
     fn param_val(self: &Self, pm: ModuleId, pd: NodeId, env: *const LayoutEnv, depth: i32, out: &mut i128) bool {
         let mut e = env;
         while e != null {
-            for i in 0..unsafe (*e).n {
-                if unsafe (*e).pmod == pm && unsafe (*e).params[i as usize] == pd && self.cval_of(
-                    unsafe (*e).argm,
-                    unsafe (*e).args[i as usize],
-                    unsafe (*e).penv,
+            let ev = unsafe &*e;
+            for i in 0..ev.n {
+                if ev.pmod == pm && ev.params[i as usize] == pd && self.cval_of(
+                    ev.argm,
+                    ev.args[i as usize],
+                    ev.penv,
                     depth + 1,
                     out,
                 ) {
                     return true;
                 }
             }
-            e = unsafe (*e).parent;
+            e = ev.parent;
         }
         return false;
     }
@@ -1131,8 +1136,7 @@ extend Svc {
             if self.a(y.module).closure_env(y.as_data.decl, &mut tys, &mut by_ref) {
                 if y.fn_inst() {
                     let it = *self.a(m).instance(y.as_data.fnp.sig);
-                    let mut pbuf: [NodeId; 8] = [[0] = NODE_NONE];
-                    let frame = closure_inst_frame(self.a(y.module), &it, m, env, &mut pbuf[0]);
+                    let frame = closure_inst_frame(self.a(y.module), &it, m, env);
                     return self.env_layout(y.module, &tys, by_ref, &frame, depth);
                 }
                 return self.env_layout(y.module, &tys, by_ref, env, depth);
@@ -1216,22 +1220,18 @@ extend Svc {
         if y.kind == TypeKind::TYPE_GENERIC {
             let mut e = env;
             while e != null {
-                for i in 0..unsafe (*e).n {
-                    if unsafe (*e).pmod == y.module && unsafe (*e).params[i as usize] == y.as_data.decl {
+                let ev = unsafe &*e;
+                for i in 0..ev.n {
+                    if ev.pmod == y.module && ev.params[i as usize] == y.as_data.decl {
                         // An argument unbound in its own env falls back to the next-outer binding
                         // of the same parameter, as the emitter's substitution lookup does.
-                        let r = self.layout_of(
-                            unsafe (*e).argm,
-                            unsafe (*e).args[i as usize],
-                            unsafe (*e).penv,
-                            depth + 1,
-                        );
+                        let r = self.layout_of(ev.argm, ev.args[i as usize], ev.penv, depth + 1);
                         if r.ok || !r.unbound {
                             return r;
                         }
                     }
                 }
-                e = unsafe (*e).parent;
+                e = ev.parent;
             }
             if self.defaults {
                 let dft = self.a(y.module).ext(y.as_data.decl).generic_param.default_type;
@@ -1332,7 +1332,7 @@ extend Svc {
         packed: bool,
         env: *const LayoutEnv,
         depth: i32,
-        acc: *mut LayoutAcc,
+        acc: &mut LayoutAcc,
     ) u32 {
         let base = self.ms.len();
         for i in 0..list.len {
@@ -1343,8 +1343,8 @@ extend Svc {
             // A member's own query stacks its members above these and truncates back before returning.
             let fl = self.member_layout(dm, mid, env, depth);
             if !fl.ok {
-                unsafe (*acc).unbound = fl.unbound;
-                unsafe (*acc).big = fl.big;
+                acc.unbound = fl.unbound;
+                acc.big = fl.big;
                 self.ms.truncate(base);
                 return NONE;
             }
@@ -1379,9 +1379,10 @@ extend Svc {
         // is no cycle. A repeated argument list re-entered under the same declaration is one.
         let mut key = skey_mix(0, dm as u64 << 32 | dn as u64);
         if env != null {
-            key = skey_mix(key, unsafe (*env).argm);
-            for i in 0..unsafe (*env).n {
-                key = skey_mix(key, unsafe (*env).args[i as usize]);
+            let ev = unsafe &*env;
+            key = skey_mix(key, ev.argm);
+            for i in 0..ev.n {
+                key = skey_mix(key, ev.args[i as usize]);
             }
         }
         for i in 0..self.active.len() {
@@ -1427,10 +1428,9 @@ extend Svc {
         if !ok {
             return Layout { ok: false, unbound: acc.unbound, big: acc.big };
         }
-        let al = self.attr(dm, dn, AttrKind::ATTR_ALIGN);
-        if al != null {
-            let mut v = (unsafe (*al).arg) as u64;
-            if unsafe (*al).expr {
+        if let Some(al) = ast.attr_ref(dn, AttrKind::ATTR_ALIGN) {
+            let mut v = al.arg as u64;
+            if al.expr {
                 // Evaluated by the declaration's own check: before it, the layout is not known yet.
                 let av = ast.attr_value(dn, AttrKind::ATTR_ALIGN);
                 if !av.ok {
@@ -1526,7 +1526,7 @@ extend Svc {
         let y = *self.a(m).type_at(t);
         let mut dm: ModuleId = 0;
         let mut dn = NODE_NONE;
-        let mut frame = LayoutEnv { parent: null, pmod: 0, params: null, argm: m, n: 0 };
+        let mut frame = LayoutEnv { parent: null, pmod: 0, argm: m, n: 0 };
         let mut env: *const LayoutEnv = null;
         if y.kind == TypeKind::TYPE_STRUCT {
             dm = y.module;
@@ -1665,7 +1665,7 @@ extend Svc {
     /// and for an enum without payloads; -1 when `(m, t)` has no layout.
     pub(package) fn variant_extent(self: &mut Self, m: ModuleId, t: TypeId, vdecl: NodeId) i64 {
         let y = *self.a(m).type_at(t);
-        let mut frame = LayoutEnv { parent: null, pmod: 0, params: null, argm: m, n: 0 };
+        let mut frame = LayoutEnv { parent: null, pmod: 0, argm: m, n: 0 };
         let mut env: *const LayoutEnv = null;
         let mut dm: ModuleId = y.module;
         let mut dn = NODE_NONE;

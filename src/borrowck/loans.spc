@@ -40,7 +40,6 @@ pub(package) struct Solver {
     pub(package) b: *const ir::CoreBody,
     pub(package) f: *const bf::BodyFacts,
     pub(package) c: *const df::Cfg,
-    pub(package) lv: *const df::Liveness,
     pub(package) errs: Vector<BorrowErr>,
     pub(package) flow_pushes: u32, // scope_flow queue pushes, seeds included (asserted within the monotone bound)
     pub(package) point_block: Vector<u32>, // per point: its block
@@ -183,18 +182,17 @@ extend Solver {
         s.b = b;
         s.f = f;
         s.c = c;
-        s.lv = lv;
         // Zero loans: conflict, scope, and escape analysis have nothing to feed (each of their
         // errors names a loan).
         if f.loans.len() == 0 {
             return;
         }
-        s.index_points();
-        s.origin_live_points();
-        s.prepass();
-        s.scope_flow();
-        s.conflicts();
-        s.escapes();
+        s.index_points(b, f, c);
+        s.origin_live_points(b, f, c, lv);
+        s.prepass(b, f);
+        s.scope_flow(f, c);
+        s.conflicts(b, f);
+        s.escapes(b, f);
     }
 
     const fn body(self: &Self) &ir::CoreBody {
@@ -209,9 +207,7 @@ extend Solver {
         return unsafe &*self.c;
     }
 
-    fn index_points(self: &mut Self) {
-        let f = unsafe &*self.f;
-        let c = unsafe &*self.c;
+    fn index_points(self: &mut Self, bd: &ir::CoreBody, f: &bf::BodyFacts, c: &df::Cfg) {
         for bi in 0..c.nblocks {
             let base = f.block_base[bi as usize];
             let mut end = f.npoints;
@@ -298,7 +294,6 @@ extend Solver {
             self.kill_keys.sort();
         }
         // Return points, found once for every escape candidate.
-        let bd = unsafe &*self.b;
         for bi in 0..nb {
             let blk = bd.block(bi);
             if blk.term.kind == ir::TM_RETURN {
@@ -309,8 +304,7 @@ extend Solver {
 
     // Statement-exact liveness points for every inference origin, from one backward replay of each
     // block against the boundary liveness solution.
-    fn origin_live_points(self: &mut Self) {
-        let f = unsafe &*self.f;
+    fn origin_live_points(self: &mut Self, bd: &ir::CoreBody, f: &bf::BodyFacts, c: &df::Cfg, lvr: &df::Liveness) {
         let lw = f.lwords as usize;
         // Invert origin_local into a per-local CSR: each statement pair then touches only the
         // origins whose local is live there (found by scanning the live-word bits), instead of
@@ -435,18 +429,14 @@ extend Solver {
         }
         self.s_uses = uses;
         if self.sparse {
-            self.live_intervals();
+            self.live_intervals(bd, f, c, lvr);
         } else {
-            self.live_dense();
+            self.live_dense(bd, f, c, lvr);
         }
     }
 
     // Dense rows: one bit per (inference origin, point).
-    fn live_dense(self: &mut Self) {
-        let bd = unsafe &*self.b;
-        let f = unsafe &*self.f;
-        let c = unsafe &*self.c;
-        let lvr = unsafe &*self.lv;
+    fn live_dense(self: &mut Self, bd: &ir::CoreBody, f: &bf::BodyFacts, c: &df::Cfg, lvr: &df::Liveness) {
         self.pwords = (f.npoints + 63) / 64;
         if self.pwords == 0 {
             self.pwords = 1;
@@ -575,11 +565,7 @@ extend Solver {
     // backward pair replay as live_dense, driven by the records: a pair touches only the locals it
     // records, an interval opens where its local turns live and closes where it dies or at the
     // block's base, so the work follows the records and the intervals instead of the local count.
-    fn live_intervals(self: &mut Self) {
-        let bd = unsafe &*self.b;
-        let f = unsafe &*self.f;
-        let c = unsafe &*self.c;
-        let lvr = unsafe &*self.lv;
+    fn live_intervals(self: &mut Self, bd: &ir::CoreBody, f: &bf::BodyFacts, c: &df::Cfg, lvr: &df::Liveness) {
         let lw = f.lwords as usize;
         let nl = f.nlive as usize;
         let uses = replace(&mut self.s_uses, Vector::<u64>::new());
@@ -757,14 +743,13 @@ extend Solver {
     // Point-stripped origin reachability: the conservative candidate filter. A subset edge makes
     // `from` reach everything `to` reaches, so a worklist re-joins only the sources of an origin
     // whose row grew. Rows only gain bits, so an origin is queued at most norigins + 1 times.
-    fn prepass(self: &mut Self) {
-        self.subset_sources();
-        self.reach_targets();
+    fn prepass(self: &mut Self, bd: &ir::CoreBody, f: &bf::BodyFacts) {
+        self.subset_sources(f);
+        self.reach_targets(bd, f);
     }
 
     // Subset sources grouped by target origin (counting sort) into s_lb_start / s_lb_flat.
-    fn subset_sources(self: &mut Self) {
-        let f = unsafe &*self.f;
+    fn subset_sources(self: &mut Self, f: &bf::BodyFacts) {
         let no = f.norigins as usize;
         self.s_lb_start.truncate(0);
         self.s_lb_start.resize_default(no + 1);
@@ -790,9 +775,7 @@ extend Solver {
     // placeholders (escapes) and the return slots' origins (escape wording), one column each. Each
     // column is a backward search from its target over the subset sources, so an origin enters a
     // column's queue at most once.
-    fn reach_targets(self: &mut Self) {
-        let f = unsafe &*self.f;
-        let bd = unsafe &*self.b;
+    fn reach_targets(self: &mut Self, bd: &ir::CoreBody, f: &bf::BodyFacts) {
         let no = f.norigins as usize;
         self.tgt_col.truncate(0);
         self.tgt_col.resize_default(no);
@@ -868,9 +851,7 @@ extend Solver {
         };
     }
 
-    fn scope_flow(self: &mut Self) {
-        let f = unsafe &*self.f;
-        let c = unsafe &*self.c;
+    fn scope_flow(self: &mut Self, f: &bf::BodyFacts, c: &df::Cfg) {
         let nb = c.nblocks;
         self.scope.reset_to(f.loans.len() as u32, nb);
         // Reused scratch, swapped out of the Solver slots and back at the end.
@@ -1243,8 +1224,7 @@ extend Solver {
         return self.scope.get(bi, li) && !self.killed_in(li, base, p);
     }
 
-    fn conflicts(self: &mut Self) {
-        let f = unsafe &*self.f;
+    fn conflicts(self: &mut Self, bd: &ir::CoreBody, f: &bf::BodyFacts) {
         let mut scratch = replace(&mut self.s_flow, Vector::<u64>::new());
         let na = f.accesses.len();
         let nl = f.loans.len();
@@ -1254,13 +1234,7 @@ extend Solver {
         // Bucket order is ascending loan id: the exact subsequence the full sweep visited.
         let bucketed = na * nl >= 1024;
         if bucketed {
-            bf::bucket_loans_by_base(
-                unsafe &*self.b,
-                &f.loans,
-                &mut self.s_lb_start,
-                &mut self.s_lb_flat,
-                &mut self.s_ic,
-            );
+            bf::bucket_loans_by_base(bd, &f.loans, &mut self.s_lb_start, &mut self.s_lb_flat, &mut self.s_ic);
         }
         for a in 0..na {
             let ac = *f.accesses.at(a);
@@ -1389,9 +1363,7 @@ extend Solver {
     }
 
     // A loan of storage this body owns must never reach a placeholder that is live at a return.
-    fn escapes(self: &mut Self) {
-        let f = unsafe &*self.f;
-        let bd = unsafe &*self.b;
+    fn escapes(self: &mut Self, bd: &ir::CoreBody, f: &bf::BodyFacts) {
         for li in 0..f.loans.len() {
             let lo = *f.loans.at(li);
             if lo.through {

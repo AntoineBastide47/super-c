@@ -3,10 +3,8 @@
 // runner (build/__test_main.c; the runner is std/rt/test.spc), and compiles + runs the emitted build tree
 // with $CC. test_build_and_run doubles as the `build`
 // subcommand's link step when `out_bin` is set.
-import stdio;
 import target::table as tgt;
 import time;
-import string as cstring;
 import lexer::token as tok;
 import lexer::lexer as lex;
 import ast::ast as *;
@@ -124,7 +122,7 @@ const fn test_fn_ret_node(p: &loader::Package, am: ModuleId, fnode: NodeId) Node
     return a.slot_type_node(a.list(rets)[0]);
 }
 
-const fn test_fn_returns_nothing(p: &loader::Package, am: ModuleId, src: *const char, fnode: NodeId) bool {
+const fn test_fn_returns_nothing(p: &loader::Package, am: ModuleId, _src: *const char, fnode: NodeId) bool {
     let a = p.module_ast_const(am);
     let rets = a.ext(fnode).function.returns;
     if rets.len == 0 {
@@ -142,7 +140,7 @@ const fn test_fn_returns_nothing(p: &loader::Package, am: ModuleId, src: *const 
     if t.end - t.start != 4 {
         return false;
     }
-    return unsafe cstring::memcmp(src + t.start as usize, "void".ptr(), 4) == 0;
+    return p.modules[am as usize].source.as_str().slice(t.start as usize, t.end as usize) == "void";
 }
 
 // Classify one @test parameter: 1 = fixture/receiver, 2 = global env, 0 with an error emitted.
@@ -721,60 +719,52 @@ pub(package) fn native_link_and_run(
 /// Releases this process's jobserver slot first so the runner's test pool inherits it. Returns the
 /// runner's exit code, or 1 when it could not be spawned.
 pub(package) fn test_run_runner(topts: *const TestOpts, bin: str) i32 {
+    let to = unsafe &*topts;
     let mut run = Vector::<String>::new();
     run.push(String::from_str(bin));
-    if unsafe (*topts).jobs > 0 {
-        let mut jb = Buf64 {};
-        unsafe stdio::snprintf(&mut jb[0], 64, "--jobs=%d".ptr() as *const char, unsafe (*topts).jobs);
-        run.push(String::from_str(str::from_cbuf(&jb)));
+    if to.jobs > 0 {
+        run.push(format("--jobs={}", to.jobs));
     }
-    if unsafe (*topts).no_fork {
+    if to.no_fork {
         run.push(String::from_str("--no-fork"));
     }
-    if unsafe (*topts).quiet {
+    if to.quiet {
         run.push(String::from_str("--quiet"));
     }
-    if unsafe (*topts).filter != null {
+    if to.filter != null {
         let mut fs = String::from_str("--filter=");
-        fs.push_str(unsafe str::from_cstr((*topts).filter));
+        fs.push_str(unsafe str::from_cstr(to.filter));
         run.push(fs);
     }
-    let mut tb = Buf64 {};
-    let tsec = if unsafe (*topts).timeout < 0 {
+    let tsec = if to.timeout < 0 {
         DEFAULT_TEST_TIMEOUT
     } else {
-        unsafe (*topts).timeout
+        to.timeout
     };
-    unsafe stdio::snprintf(&mut tb[0], 64, "--timeout=%d".ptr() as *const char, tsec);
-    run.push(String::from_str(str::from_cbuf(&tb)));
-    let dur = unsafe (*topts).durations;
+    run.push(format("--timeout={}", tsec));
+    let dur = to.durations;
     // The shards balance by the recorded durations when the file exists.
-    if dur != null && file_mtime(unsafe str::from_cstr(dur)) != 0 {
-        let mut w = String::from_str("--weights=");
-        w.push_str(unsafe str::from_cstr(dur));
-        run.push(w);
+    if dur != null {
+        let ds = unsafe str::from_cstr(dur);
+        if file_mtime(ds) != 0 {
+            let mut w = String::from_str("--weights=");
+            w.push_str(ds);
+            run.push(w);
+        }
     }
     // A recording run merges its times into its own file when given one, else into the durations file.
-    let rec = if unsafe (*topts).record_to != null {
-        unsafe (*topts).record_to
+    let rec = if to.record_to != null {
+        to.record_to
     } else {
         dur
     };
-    if unsafe (*topts).record && rec != null {
+    if to.record && rec != null {
         let mut r = String::from_str("--record=");
         r.push_str(unsafe str::from_cstr(rec));
         run.push(r);
     }
-    if unsafe (*topts).shards > 0 {
-        let mut sb = Buf64 {};
-        unsafe stdio::snprintf(
-            &mut sb[0],
-            64,
-            "--shard=%d/%d".ptr() as *const char,
-            unsafe (*topts).shard,
-            unsafe (*topts).shards,
-        );
-        run.push(String::from_str(str::from_cbuf(&sb)));
+    if to.shards > 0 {
+        run.push(format("--shard={}/{}", to.shard, to.shards));
     }
     unsafe shim::sc_jobserver_release_claim();
     // The LIR check covers the bundle this build lowered; a compile a test runs is a build of its own.

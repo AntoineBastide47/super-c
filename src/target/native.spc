@@ -311,9 +311,8 @@ pub(package) fn object_with_scratch(
         return false;
     }
     sc.obj.clear();
-    let op: *mut ob::Obj = &mut sc.obj;
     if x64 {
-        unsafe (*op).code_fill = 0xCC;
+        sc.obj.code_fill = 0xCC;
     }
     let fmt = if apple {
         asmr::FMT_MACHO
@@ -326,10 +325,11 @@ pub(package) fn object_with_scratch(
     // module-level assembly, as the runtime held them.
     let mut all = String::from_str(text);
     if x64 {
+        let op: *const ob::Obj = &sc.obj;
         if sc.x64.is_none() {
-            sc.x64 = Some(Box::new(xgen::Gen::new(p, unsafe &mut *op, win)));
+            sc.x64 = Some(Box::new(xgen::Gen::new(p, &mut sc.obj, win)));
         } else {
-            sc.x64.as_mut().unwrap().rebind(p, unsafe &mut *op, win);
+            sc.x64.as_mut().unwrap().rebind(p, &mut sc.obj, win);
         }
         let gx = sc.x64.as_mut().unwrap();
         if ipra_ptr != null {
@@ -337,17 +337,18 @@ pub(package) fn object_with_scratch(
             let sc_p = ast::pick(p.ipra_scc.len() != 0, p.ipra_scc.as_ptr(), null);
             gx.set_ipra(ipra_ptr, ipra_len, ow, sc_p, p.ipra_scc.len(), piece, my_scc);
         }
-        let mut g = Backend { a: null, x: gx.deref_mut(), x64: true };
-        let ok = emit_items(p, unsafe &*op, &mut g, funcs, datas, isa, fmt, &mut all, err, ipra_ptr, ipra_len, piece);
+        let mut g = Backend::X64(gx.deref_mut());
+        let ok = emit_items(p, op, &mut g, funcs, datas, isa, fmt, &mut all, err, ipra_ptr, ipra_len, piece);
         gx.unbind();
         if !ok {
             return false;
         }
     } else {
+        let op: *const ob::Obj = &sc.obj;
         if sc.a64.is_none() {
-            sc.a64 = Some(Box::new(gen::Gen::new(p, unsafe &mut *op, apple, !apple)));
+            sc.a64 = Some(Box::new(gen::Gen::new(p, &mut sc.obj, apple, !apple)));
         } else {
-            sc.a64.as_mut().unwrap().rebind(p, unsafe &mut *op, apple, !apple);
+            sc.a64.as_mut().unwrap().rebind(p, &mut sc.obj, apple, !apple);
         }
         let ga = sc.a64.as_mut().unwrap();
         if ipra_ptr != null {
@@ -355,8 +356,8 @@ pub(package) fn object_with_scratch(
             let sc_p = ast::pick(p.ipra_scc.len() != 0, p.ipra_scc.as_ptr(), null);
             ga.set_ipra(ipra_ptr, ipra_len, ow, sc_p, p.ipra_scc.len(), piece, my_scc);
         }
-        let mut g = Backend { a: ga.deref_mut(), x: null, x64: false };
-        let ok = emit_items(p, unsafe &*op, &mut g, funcs, datas, isa, fmt, &mut all, err, ipra_ptr, ipra_len, piece);
+        let mut g = Backend::A64(ga.deref_mut());
+        let ok = emit_items(p, op, &mut g, funcs, datas, isa, fmt, &mut all, err, ipra_ptr, ipra_len, piece);
         ga.unbind();
         if !ok {
             return false;
@@ -364,13 +365,13 @@ pub(package) fn object_with_scratch(
     }
     if all.len() != 0 {
         let mut asr = asmr::Asm::new(ast::pick(x64, asmr::ISA_X64, asmr::ISA_A64), fmt);
-        if !asr.module(unsafe &mut *op, &all) {
+        if !asr.module(&mut sc.obj, &all) {
             err.format_into("module-level assembly: {}", asr.err.as_str());
             return false;
         }
     }
-    if p.debug && (unsafe &*op).funcs.len() != 0 {
-        let d = dw::Dwarf::of_obj(unsafe &*op, p, &p.comp_dir, p.ptr_bytes);
+    if p.debug && sc.obj.funcs.len() != 0 {
+        let d = dw::Dwarf::of_obj(&sc.obj, p, &p.comp_dir, p.ptr_bytes);
         let fmt = if apple {
             dw::F_MACHO
         } else if win {
@@ -378,29 +379,29 @@ pub(package) fn object_with_scratch(
         } else {
             dw::F_ELF
         };
-        dw::attach(unsafe &mut *op, &d, fmt, ast::pick(x64, x::R_ABS64, a::R_ABS64));
+        dw::attach(&mut sc.obj, &d, fmt, ast::pick(x64, x::R_ABS64, a::R_ABS64));
     }
     if win {
-        coff::write_with(unsafe &*op, p.split, out, &mut sc.coff);
+        coff::write_with(&sc.obj, p.split, out, &mut sc.coff);
         return true;
     }
     if !apple {
-        elf::write_with(unsafe &*op, !x64, p.split, out, &mut sc.elf);
+        elf::write_with(&sc.obj, !x64, p.split, out, &mut sc.elf);
         return true;
     }
     // A named section the format does not know is an error.
-    for k in ob::S_COUNT as usize..(unsafe &*op).secs.len() {
+    for k in ob::S_COUNT as usize..sc.obj.secs.len() {
         let mut sect: str = "";
         let mut seg: str = "";
-        if mo::named_flags(&(unsafe &*op).secs[k].name, (unsafe &*op).secs[k].code, &mut sect, &mut seg) == mo::NONE32 {
+        if mo::named_flags(&sc.obj.secs[k].name, sc.obj.secs[k].code, &mut sect, &mut seg) == mo::NONE32 {
             err.format_into(
                 "the section '{}' is not a Mach-O section this backend writes",
-                (unsafe &*op).secs[k].name.as_str(),
+                sc.obj.secs[k].name.as_str(),
             );
             return false;
         }
     }
-    mo::write_with(unsafe &mut *op, out, &mut sc.macho);
+    mo::write_with(&mut sc.obj, out, &mut sc.macho);
     return true;
 }
 
@@ -570,49 +571,51 @@ fn emit_items(
     return true;
 }
 
-// The generator of the target: the arm64 one, or the x86-64 one (`x64`). Both share the object.
-struct Backend {
-    pub(package) a: *mut gen::Gen,
-    pub(package) x: *mut xgen::Gen,
-    pub(package) x64: bool,
+// The generator of the target: the arm64 one, or the x86-64 one. Both share the object.
+enum Backend<'a> {
+    X64(&'a mut xgen::Gen),
+    A64(&'a mut gen::Gen),
 }
 
 extend Backend {
     fn func(self: &mut Self, s: u32, local: bool) bool {
-        if self.x64 {
-            return unsafe (*self.x).func(s, local);
-        }
-        return unsafe (*self.a).func(s, local);
+        return switch self {
+            Backend::X64(x) => x.func(s, local),
+            Backend::A64(a) => a.func(s, local),
+        };
     }
 
     fn data(self: &mut Self, s: u32, local: bool) bool {
-        if self.x64 {
-            return unsafe (*self.x).data(s, local);
-        }
-        return unsafe (*self.a).data(s, local);
+        return switch self {
+            Backend::X64(x) => x.data(s, local),
+            Backend::A64(a) => a.data(s, local),
+        };
     }
 
     fn tick_thunks(self: &mut Self) {
-        if self.x64 {
-            unsafe (*self.x).tick_thunks();
-        } else {
-            unsafe (*self.a).tick_thunks();
+        switch self {
+            Backend::X64(x) => {
+                x.tick_thunks();
+            },
+            Backend::A64(a) => {
+                a.tick_thunks();
+            },
         }
     }
 
     // The first refusal's reason.
     const fn why(self: &Self) str {
-        if self.x64 {
-            return unsafe (*self.x).cr.err.as_str();
-        }
-        return unsafe (*self.a).cr.err.as_str();
+        return switch self {
+            Backend::X64(x) => x.cr.err.as_str(),
+            Backend::A64(a) => a.cr.err.as_str(),
+        };
     }
 
     const fn last_clob(self: &Self) u64 {
-        if self.x64 {
-            return unsafe (*self.x).last_clob();
-        }
-        return unsafe (*self.a).last_clob();
+        return switch self {
+            Backend::X64(x) => x.last_clob(),
+            Backend::A64(a) => a.last_clob(),
+        };
     }
 }
 

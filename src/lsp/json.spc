@@ -6,7 +6,6 @@
 // positions and ids are integers).
 import string as cstring;
 import lsp::text as text;
-import std::mem::ptr;
 
 const MAX_NESTING_DEPTH: usize = 1024;
 
@@ -414,9 +413,16 @@ const fn is_ws(b: u8) bool {
     return b == b' ' || b == b'\t' || b == b'\r' || b == b'\n';
 }
 
+struct OpenFrame {
+    pub(package) val: JSON,
+    pub(package) key: String,
+    pub(package) has_key: bool,
+}
+
 struct JSONParser<'a> {
     pub(package) src: str<'a>,
-    pub(package) stack: Vector<usize>, // *mut JSON slots as usize
+    pub(package) stack: Vector<OpenFrame>,
+    pub(package) root: JSON,
     pub(package) pending_key: String, // the key waiting to be assigned
     pub(package) candidate_key: String, // a parsed string that may become a key at the next ':'
     pub(package) candidate_key_set: bool,
@@ -466,52 +472,95 @@ extend JSONParser {
         self.fail_s(m);
     }
 
-    const fn top(self: &Self) *mut JSON {
-        return ptr::from_addr_mut::<JSON>(*self.stack.at(self.stack.len() - 1));
+    const fn top(self: &Self) &JSON {
+        return &self.stack.at(self.stack.len() - 1).val;
     }
 
-    // Attach `json` under the pending key of the open object; returns the inserted value's slot (as
-    // usize), 0 on error. The slot stays valid while it is the open top of stack: nothing is appended to
-    // this object until the child closes.
-    fn set_object_value(self: &mut Self, json: JSON) usize {
-        let o = unsafe (*self.top()).members_mut();
-        if !self.comma_detected && o.len() != 0 {
+    const fn top_mut(self: &mut Self) &mut JSON {
+        let idx = self.stack.len() - 1;
+        return &mut self.stack.index_mut(idx).val;
+    }
+
+    // Attach `json` under the pending key of the open object; false on error.
+    fn set_object_value(self: &mut Self, json: JSON) bool {
+        if !self.comma_detected && self.top().count() != 0 {
             self.fail("Missing ',' between object members");
-            return 0;
+            return false;
         }
         if !self.pending_key_set {
             self.fail("Expected a key before adding an inner value");
-            return 0;
+            return false;
         }
         let k = replace(&mut self.pending_key, String::new());
         self.candidate_key.clear();
-        o.push(JSONPair { key: k, value: json });
+        self.top_mut().members_mut().push(JSONPair { key: k, value: json });
         self.pending_key_set = false;
         self.comma_detected = false;
-        let idx = o.len() - 1;
-        return ((&mut o[idx].value) as *mut JSON) as usize;
+        return true;
     }
 
-    // Add `json` to the open object or array; its slot (as usize), or 0 on an error.
-    fn add_value(self: &mut Self, json: JSON) usize {
-        if unsafe (*self.top()).is_object() {
+    // Add `json` to the open object or array; false on an error.
+    fn add_value(self: &mut Self, json: JSON) bool {
+        if self.top().is_object() {
             return self.set_object_value(json);
         }
         return self.set_array_value(json);
     }
 
-    // Append `json` to the open array and return its slot (as usize), 0 on a comma error (which frees
-    // `json`). The slot stays valid while it is the open top of stack.
-    fn set_array_value(self: &mut Self, json: JSON) usize {
-        let a = unsafe (*self.top()).items_mut();
-        if !self.comma_detected && a.len() != 0 {
+    // Append `json` to the open array; false on a comma error.
+    fn set_array_value(self: &mut Self, json: JSON) bool {
+        if !self.comma_detected && self.top().count() != 0 {
             self.fail("Missing ',' between array members");
-            return 0;
+            return false;
         }
-        a.push(json);
+        self.top_mut().items_mut().push(json);
         self.comma_detected = false;
-        let idx = a.len() - 1;
-        return ((&mut a[idx]) as *mut JSON) as usize;
+        return true;
+    }
+
+    // Open a child container inside the current open object or array; false on error.
+    fn open_child(self: &mut Self, child: JSON) bool {
+        if self.top().is_object() {
+            if !self.comma_detected && self.top().count() != 0 {
+                self.fail("Missing ',' between object members");
+                return false;
+            }
+            if !self.pending_key_set {
+                self.fail("Expected a key before adding an inner value");
+                return false;
+            }
+            let k = replace(&mut self.pending_key, String::new());
+            self.candidate_key.clear();
+            self.pending_key_set = false;
+            self.comma_detected = false;
+            self.stack.push(OpenFrame { val: child, key: k, has_key: true });
+            return true;
+        }
+        if !self.comma_detected && self.top().count() != 0 {
+            self.fail("Missing ',' between array members");
+            return false;
+        }
+        self.comma_detected = false;
+        self.stack.push(OpenFrame { val: child, key: String::new(), has_key: false });
+        return true;
+    }
+
+    // Close the top container frame and attach it to its parent (or `self.root` when outermost).
+    // Returns true when the root value finished.
+    fn close_top(self: &mut Self) bool {
+        let mut frame = self.stack.pop().unwrap();
+        let val = replace(&mut frame.val, JSON::Null);
+        if self.stack.len() == 0 {
+            self.root = val;
+            return true;
+        }
+        if frame.has_key {
+            let key = replace(&mut frame.key, String::new());
+            self.top_mut().members_mut().push(JSONPair { key: key, value: val });
+        } else {
+            self.top_mut().items_mut().push(val);
+        }
+        return false;
     }
 
     // Decode the escaped content between src[from..to] (exclusive of the quotes): copy backslash-free
@@ -527,7 +576,7 @@ extend JSONParser {
                 stop = hit as usize - base;
             }
             if stop > p {
-                out.push_str(unsafe str::from_raw((base + p) as *const u8, stop - p));
+                out.push_str(self.src.slice(p, stop));
             }
             p = stop;
             if p >= to {
@@ -697,21 +746,17 @@ extend JSONParser {
                     self.fail("Nesting depth limit exceeded");
                     return i;
                 }
-                let t = self.top();
                 let child = JSON::Obj(Vector::<JSONPair>::with_capacity(8));
-                if unsafe (*t).is_object() || unsafe (*t).is_array() {
-                    let slot = self.add_value(child);
-                    if slot == 0 {
+                if self.top().is_object() || self.top().is_array() {
+                    if !self.open_child(child) {
                         return i;
                     }
-                    self.stack.push(slot);
                 } else if self.stack.len() == 1 {
-                    unsafe *t = child;
+                    *self.top_mut() = child;
                 }
                 self.found_data = true;
             } else if c == b'}' {
-                let t = self.top();
-                if unsafe (*t).is_object() {
+                if self.top().is_object() {
                     if self.pending_key_set {
                         self.fail_s(format("Missing value for key '{}' in object", self.pending_key.as_str()));
                         return i;
@@ -720,15 +765,14 @@ extend JSONParser {
                         self.fail("Missing a colon after a key");
                         return i;
                     }
-                    if self.comma_detected && unsafe (*t).count() != 0 {
+                    if self.comma_detected && self.top().count() != 0 {
                         self.fail("Trailing ',' before closing '}'");
                         return i;
                     }
-                    self.stack.pop();
-                    if self.stack.len() == 0 {
+                    if self.close_top() {
                         return i + 1;
                     }
-                } else if unsafe (*t).is_array() {
+                } else if self.top().is_array() {
                     self.fail("Expected ']' but found '}'");
                     return i;
                 } else {
@@ -741,34 +785,29 @@ extend JSONParser {
                     self.fail("Nesting depth limit exceeded");
                     return i;
                 }
-                let t = self.top();
-                if unsafe (*t).is_object() || unsafe (*t).is_array() {
-                    let slot = self.add_value(JSON::Arr(Vector::<JSON>::with_capacity(8)));
-                    if slot == 0 {
+                if self.top().is_object() || self.top().is_array() {
+                    if !self.open_child(JSON::Arr(Vector::<JSON>::with_capacity(8))) {
                         return i;
                     }
-                    self.stack.push(slot);
                 } else if self.stack.len() == 1 {
                     // Root arrays reserve by input size (max(16, n/512)) like the original.
                     let mut cap: usize = 16;
                     if n / 512 > cap {
                         cap = n / 512;
                     }
-                    unsafe *t = Arr(Vector::<JSON>::with_capacity(cap));
+                    *self.top_mut() = Arr(Vector::<JSON>::with_capacity(cap));
                 }
                 self.found_data = true;
             } else if c == b']' {
-                let t = self.top();
-                if unsafe (*t).is_array() {
-                    if self.comma_detected && unsafe (*t).count() != 0 {
+                if self.top().is_array() {
+                    if self.comma_detected && self.top().count() != 0 {
                         self.fail("Trailing ',' before closing ']'");
                         return i;
                     }
-                    self.stack.pop();
-                    if self.stack.len() == 0 {
+                    if self.close_top() {
                         return i + 1;
                     }
-                } else if unsafe (*t).is_object() {
+                } else if self.top().is_object() {
                     self.fail("Expected '}' but found ']'");
                     return i;
                 } else {
@@ -777,7 +816,7 @@ extend JSONParser {
                 }
                 self.found_data = true;
             } else if c == b':' {
-                if unsafe (*self.top()).is_array() {
+                if self.top().is_array() {
                     self.fail("Unexpected ':' in an array, did you mean ','?");
                     return i;
                 }
@@ -804,7 +843,7 @@ extend JSONParser {
                     return i;
                 }
                 // The open container holds no member yet, or no container is open.
-                if unsafe (*self.top()).count() == 0 {
+                if self.top().count() == 0 {
                     self.fail("Unexpected ','");
                     return i;
                 }
@@ -831,8 +870,7 @@ extend JSONParser {
                             text = String::from_str(self.src.slice(i + 1, q));
                         }
                         self.found_data = true;
-                        let t = self.top();
-                        if unsafe (*t).is_object() {
+                        if self.top().is_object() {
                             if !self.pending_key_set {
                                 if !self.candidate_key_set {
                                     self.candidate_key = text;
@@ -842,13 +880,13 @@ extend JSONParser {
                                     return i;
                                 }
                             } else {
-                                self.set_object_value(JSON::string(text));
+                                let _ = self.set_object_value(JSON::string(text));
                             }
-                        } else if unsafe (*t).is_array() {
-                            self.set_array_value(JSON::string(text));
+                        } else if self.top().is_array() {
+                            let _ = self.set_array_value(JSON::string(text));
                         } else if self.stack.len() == 1 {
-                            unsafe *t = JSON::string(text);
-                            self.stack.pop();
+                            self.root = JSON::string(text);
+                            let _ = self.stack.pop();
                             return q + 1;
                         }
 
@@ -876,8 +914,7 @@ extend JSONParser {
                     return i;
                 }
             } else if c == b'-' || c >= b'0' && c <= b'9' {
-                let t = self.top();
-                if unsafe (*t).is_object() && !self.pending_key_set {
+                if self.top().is_object() && !self.pending_key_set {
                     self.fail("Expected a key before adding a number");
                     return i;
                 }
@@ -890,17 +927,16 @@ extend JSONParser {
                     return i;
                 }
                 self.found_data = true;
-                if unsafe (*t).is_object() || unsafe (*t).is_array() {
+                if self.top().is_object() || self.top().is_array() {
                     let _ = self.add_value(JSON::Num(num));
                 } else if self.stack.len() == 1 {
-                    unsafe *t = Num(num);
-                    self.stack.pop();
+                    self.root = Num(num);
+                    let _ = self.stack.pop();
                     return q;
                 }
                 i = q - 1;
             } else if c == b't' || c == b'f' || c == b'n' {
-                let t = self.top();
-                if unsafe (*t).is_object() && !self.pending_key_set {
+                if self.top().is_object() && !self.pending_key_set {
                     self.fail("Expected a key before adding a boolean or null value");
                     return i;
                 }
@@ -927,10 +963,11 @@ extend JSONParser {
                     val = Bool(false);
                 }
                 self.found_data = true;
-                if unsafe (*t).is_object() || unsafe (*t).is_array() {
+                if self.top().is_object() || self.top().is_array() {
                     let _ = self.add_value(val);
                 } else if self.stack.len() == 1 {
-                    unsafe *t = val;
+                    self.root = val;
+                    let _ = self.stack.pop();
                     return i + lit.len();
                 }
                 i += lit.len() - 1;
@@ -947,10 +984,10 @@ extend JSONParser {
 /// Parse one JSON document from memory (JSONParser::Parse, string_view path). The whole input must be
 /// one value plus optional trailing whitespace.
 pub(package) fn parse(src: str) Result<JSON, String> {
-    let mut root = JSON::default();
     let mut p = JSONParser {
         src: src,
-        stack: Vector::<usize>::new(),
+        stack: Vector::<OpenFrame>::new(),
+        root: JSON::default(),
         pending_key: String::new(),
         candidate_key: String::new(),
         candidate_key_set: false,
@@ -959,7 +996,7 @@ pub(package) fn parse(src: str) Result<JSON, String> {
         found_data: false,
         err: String::new(),
     };
-    p.stack.push(((&mut root) as *mut JSON) as usize);
+    p.stack.push(OpenFrame { val: JSON::default(), key: String::new(), has_key: false });
     let consumed = p.parse_buffer();
     if p.err.len() != 0 {
         return Err(p.take_err());
@@ -968,11 +1005,10 @@ pub(package) fn parse(src: str) Result<JSON, String> {
         return Err(String::from_str("Empty input is not valid JSON"));
     }
     if p.stack.len() != 0 {
-        let t = p.top();
-        if unsafe (*t).is_object() {
+        if p.top().is_object() {
             return Err(String::from_str("Missing closing '}' for object"));
         }
-        if unsafe (*t).is_array() {
+        if p.top().is_array() {
             return Err(String::from_str("Missing closing ']' for array"));
         }
     }
@@ -984,5 +1020,5 @@ pub(package) fn parse(src: str) Result<JSON, String> {
         p.eof_junk(src[tail]);
         return Err(p.take_err());
     }
-    return Ok(root);
+    return Ok(replace(&mut p.root, JSON::Null));
 }

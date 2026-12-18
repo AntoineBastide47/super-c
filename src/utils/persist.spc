@@ -46,6 +46,11 @@ extend Writer {
         };
     }
 
+    /// The bytes written so far in `buf` as a byte slice.
+    pub(package) const fn as_bytes(self: &Writer) []u8 {
+        return unsafe Slice::<u8> { ptr: self.buf.as_str().ptr(), len: self.buf.len() };
+    }
+
     /// The bytes written (counted, for a sizing writer).
     pub(package) const fn len(self: &Writer) usize {
         if self.sizing {

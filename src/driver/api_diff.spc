@@ -1586,12 +1586,12 @@ pub(package) fn read_text_file(path: str) Option<String> {
             let mut buf = Vector::<u8>::with_capacity(4096);
             buf.resize_default(4096);
             loop {
-                switch f.read(unsafe SliceMut::<u8> { ptr: buf.as_mut_ptr(), len: buf.len() }) {
+                switch f.read(&mut buf) {
                     Ok(n) => {
                         if n == 0 {
                             break;
                         }
-                        txt.push_str(unsafe str::from_raw(buf.as_ptr(), n));
+                        txt.push_bytes(buf.as_slice()[0..n]);
                     },
                     Err(_) => {
                         return None;
@@ -1615,7 +1615,7 @@ pub(package) fn write_text_file(path: str, content: str) bool {
         mode: 0o644,
     };
     return switch pfs::open(path, opts) {
-        Ok(mut f) => f.write_all(unsafe Slice::<u8> { ptr: content.ptr(), len: content.len() }).is_ok() && f.close().is_ok(),
+        Ok(mut f) => f.write_all(ast::str_bytes(content)).is_ok() && f.close().is_ok(),
         Err(_) => false,
     };
 }

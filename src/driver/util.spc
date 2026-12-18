@@ -156,36 +156,49 @@ const fn lanes_end(l: &[u64; 4], tot: u64) u64 {
 /// A content hash of the file at `path`: `str_id` of its bytes (a regular file reads in whole 64 KiB
 /// blocks, a multiple of the 32-byte groups); 0 when it cannot be read.
 pub(package) fn file_id(path: str) u64 {
-    let f = stdio::fopen(path, "rb");
-    if f == null {
+    let rf = fs::open(path, fs::OpenOptions { read: true });
+    if rf.is_err() {
         return 0;
     }
-    // Words, so the loads below are aligned.
-    let mut buf = Array::<u64, 8192>::new();
-    let bp = (&mut buf[0]) as *mut u64;
+    let mut f = rf.unwrap();
+    let mut buf = Vector::<u8>::new();
+    buf.resize_default(65536);
     let mut l = LANES0;
     let mut tot: u64 = 0;
     loop {
-        let n = unsafe stdio::fread(bp, 1, 65536, f);
-        if n == 0 {
+        let mut got: usize = 0;
+        let mut eof = false;
+        while got < 65536 {
+            switch f.read(buf.as_mut_slice()[got..65536]) {
+                Ok(n) => {
+                    if n == 0 {
+                        eof = true;
+                        break;
+                    }
+                    got += n;
+                },
+                Err(_) => {
+                    return 0;
+                },
+            }
+        }
+        if got == 0 {
             break;
         }
-        tot += n as u64;
-        // Zero the bytes past the data up to a whole group of four words.
-        let e = (n + 31) / 32 * 32;
-        for k in n..e {
-            unsafe (bp as *mut u8)[k] = 0;
+        tot += got as u64;
+        let e = (got + 31) / 32 * 32;
+        for k in got..e {
+            buf[k] = 0;
         }
+        let bs = buf.as_slice();
         let mut i: usize = 0;
-        while i < e / 8 {
-            lanes_mix(&mut l, buf[i], buf[i + 1], buf[i + 2], buf[i + 3]);
-            i += 4;
+        while i < e {
+            lanes_mix(&mut l, le64(bs, i), le64(bs, i + 8), le64(bs, i + 16), le64(bs, i + 24));
+            i += 32;
         }
-    }
-    let bad = unsafe stdio::ferror(f) != 0;
-    unsafe stdio::fclose(f);
-    if bad {
-        return 0;
+        if eof {
+            break;
+        }
     }
     return lanes_end(&l, tot);
 }
@@ -197,15 +210,27 @@ const EXE_HEAD: usize = 8192;
 /// first EXE_HEAD bytes (`image_id`); else the content hash of the whole file (`file_id`). 0 when it
 /// cannot be read.
 pub(package) fn exe_id(path: str) u64 {
-    let f = stdio::fopen(path, "rb");
-    if f == null {
+    let rf = fs::open(path, fs::OpenOptions { read: true });
+    if rf.is_err() {
         return 0;
     }
-    let mut buf = Array::<u64, 1024>::new();
-    let bp = (&mut buf[0]) as *mut u64;
-    let n = unsafe stdio::fread(bp, 1, EXE_HEAD, f);
-    unsafe stdio::fclose(f);
-    let h = image_id(unsafe Slice::<u8> { ptr: bp as *const u8, len: n });
+    let mut f = rf.unwrap();
+    let mut buf = Array::<u8, 8192>::new();
+    let mut got: usize = 0;
+    while got < EXE_HEAD {
+        switch f.read(buf.as_mut_slice()[got..EXE_HEAD]) {
+            Ok(n) => {
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            },
+            Err(_) => {
+                break;
+            },
+        }
+    }
+    let h = image_id(buf.as_slice()[0..got]);
     if h != 0 {
         return h;
     }
@@ -319,19 +344,21 @@ const fn le64(b: []u8, at: usize) u64 {
 /// A content hash of `s` in the scheme of `file_id`, about 1 ms per 10 MB; never 0.
 pub(package) fn str_id(s: str) u64 {
     let mut l = LANES0;
-    let mut w = Array::<u64, 4>::new();
-    let n = s.len();
+    let b = str_bytes(s);
+    let n = b.len();
     let mut i: usize = 0;
     while i + 32 <= n {
-        unsafe cstring::memcpy((&mut w[0]) as *mut u64, s.ptr() + i, 32);
-        lanes_mix(&mut l, w[0], w[1], w[2], w[3]);
+        lanes_mix(&mut l, le64(b, i), le64(b, i + 8), le64(b, i + 16), le64(b, i + 24));
         i += 32;
     }
     if i < n {
         // The tail, zero-padded to a whole group.
-        w = Array::<u64, 4>::new();
-        unsafe cstring::memcpy((&mut w[0]) as *mut u64, s.ptr() + i, n - i);
-        lanes_mix(&mut l, w[0], w[1], w[2], w[3]);
+        let mut tail = Array::<u8, 32>::new();
+        for k in 0..n - i {
+            tail[k] = b[i + k];
+        }
+        let ts = tail.as_slice();
+        lanes_mix(&mut l, le64(ts, 0), le64(ts, 8), le64(ts, 16), le64(ts, 24));
     }
     return lanes_end(&l, n as u64);
 }
@@ -522,50 +549,57 @@ pub(package) fn write_file(path: str, body: str) bool {
     return write_file_parts(path, body, "");
 }
 
-/// `write_file` of `head` followed by `body`, which stay apart in memory.
-pub(package) fn write_file_parts(path: str, head: str, body: str) bool {
-    let f = stdio::fopen(path, "wb");
-    if f == null {
+/// Write raw byte slices `head` then `body` to `path` (created or truncated).
+pub(package) fn write_file_bytes(path: str, head: []u8, body: []u8) bool {
+    let rf = fs::open(path, fs::OpenOptions { write: true, create: true, truncate: true });
+    if rf.is_err() {
         return false;
     }
-    let n = unsafe stdio::fwrite(head.ptr(), 1, head.len(), f) + unsafe stdio::fwrite(body.ptr(), 1, body.len(), f);
-    let rc = unsafe stdio::fclose(f);
-    return n == head.len() + body.len() && rc == 0;
+    let mut f = rf.unwrap();
+    if head.len() != 0 && f.write_all(head).is_err() {
+        return false;
+    }
+    if body.len() != 0 && f.write_all(body).is_err() {
+        return false;
+    }
+    return true;
+}
+
+/// `write_file` of `head` followed by `body`, which stay apart in memory.
+pub(package) fn write_file_parts(path: str, head: str, body: str) bool {
+    return write_file_bytes(path, str_bytes(head), str_bytes(body));
 }
 
 /// Copy file `srcp` to `dstp` (created or truncated); false when either cannot be opened or any read,
 /// write or close fails.
 pub(package) fn copy_file(srcp: str, dstp: str) bool {
-    let fi = stdio::fopen(srcp, "rb");
-    if fi == null {
+    let ri = fs::open(srcp, fs::OpenOptions { read: true });
+    if ri.is_err() {
         return false;
     }
-    let fo = stdio::fopen(dstp, "wb");
-    if fo == null {
-        unsafe stdio::fclose(fi);
+    let ro = fs::open(dstp, fs::OpenOptions { write: true, create: true, truncate: true });
+    if ro.is_err() {
         return false;
     }
-    let mut buf = Array::<char, 4096>::new();
-    let mut ok = true;
+    let mut fi = ri.unwrap();
+    let mut fo = ro.unwrap();
+    let mut buf = Array::<u8, 4096>::new();
     loop {
-        let n = unsafe stdio::fread(&mut buf[0], 1, 4096, fi);
-        if n == 0 {
-            break;
+        switch fi.read(&mut buf) {
+            Ok(n) => {
+                if n == 0 {
+                    break;
+                }
+                if fo.write_all(buf.as_slice()[0..n]).is_err() {
+                    return false;
+                }
+            },
+            Err(_) => {
+                return false;
+            },
         }
-        if unsafe stdio::fwrite(&buf[0], 1, n, fo) != n {
-            ok = false;
-            break;
-        }
     }
-    // A read error also ends the loop, and would otherwise pass for end of file.
-    if unsafe stdio::ferror(fi) != 0 {
-        ok = false;
-    }
-    unsafe stdio::fclose(fi);
-    if unsafe stdio::fclose(fo) != 0 {
-        ok = false;
-    }
-    return ok;
+    return true;
 }
 
 /// The units of emitted tree `root` that its packs include, as paths relative to `root`: they compile
@@ -639,6 +673,12 @@ pub(package) fn write_file_atomic(path: str, body: str) bool {
     return write_file_atomic_parts(path, body, "");
 }
 
+/// `write_file_atomic` of raw byte slice `body`.
+pub(package) fn write_file_atomic_bytes(path: str, body: []u8) bool {
+    let tmp = tmp_of(path);
+    return settle(&tmp, path, write_file_bytes(&tmp, body, str_bytes("")));
+}
+
 /// `write_file_atomic` of `head` followed by `body` (`write_file_parts`).
 pub(package) fn write_file_atomic_parts(path: str, head: str, body: str) bool {
     let tmp = tmp_of(path);
@@ -688,15 +728,20 @@ pub(package) fn mkdir_p(path: str) {
     let _ = fs::mkdir_all(path);
 }
 
-/// Make file `path` hold exactly `body`, creating missing parent directories: a file that already holds
-/// it is not written, so it keeps its mtime (the build's staleness anchor). 1 when the file was written,
-/// 0 when it already held `body`, -1 when it could not be opened, written or closed in full.
-pub(package) fn publish_file(path: str, body: str) i32 {
-    let r = fs::publish(path, unsafe Slice::<u8> { ptr: body.ptr(), len: body.len() });
+/// Make file `path` hold exactly `body` bytes, creating missing parent directories (`publish_file`).
+pub(package) fn publish_bytes(path: str, body: []u8) i32 {
+    let r = fs::publish(path, body);
     if r.is_err() {
         return -1;
     }
     return r.unwrap() as i32;
+}
+
+/// Make file `path` hold exactly `body`, creating missing parent directories: a file that already holds
+/// it is not written, so it keeps its mtime (the build's staleness anchor). 1 when the file was written,
+/// 0 when it already held `body`, -1 when it could not be opened, written or closed in full.
+pub(package) fn publish_file(path: str, body: str) i32 {
+    return publish_bytes(path, str_bytes(body));
 }
 
 /// Recursively delete every .c/.h/.o under `dir` that is NOT in the keep-list (the files this run wrote), then

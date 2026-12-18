@@ -1421,7 +1421,7 @@ extend Gen {
                 let rscc = if ow != NONE && nmods + ow as usize + 1 < self.ipra_nmods {
                     unsafe self.ipra_scc[nmods + ow as usize]
                 } else {
-                    let u = (unsafe &*self.cr.pkg).syms[s as usize].unit;
+                    let u = self.cr.p().syms[s as usize].unit;
                     if u == NONE || u as usize >= nmods {
                         return ~0u64;
                     }
@@ -1429,7 +1429,7 @@ extend Gen {
                 };
                 let rmod = rscc >> 16;
                 let mmod = self.ipra_my_scc >> 16;
-                let pk = unsafe &*self.cr.pkg;
+                let pk = self.cr.p();
                 let sy = pk.syms[self.self_sym as usize];
                 let ry = pk.syms[s as usize];
                 let same_part = sy.unit != NONE && ry.unit == sy.unit && ry.own == sy.own;
@@ -1503,7 +1503,7 @@ extend Gen {
         if self.stub || self.cr.copy_k != 0 || b.naked || (self.cr.opf & (lv::OP_ASM | lv::OP_VASTART)) != 0 {
             return ~0u64;
         }
-        let p = unsafe &*self.cr.pkg;
+        let p = self.cr.p();
         if !p.syms[s as usize].pkg_internal {
             return ~0u64;
         }
@@ -1959,7 +1959,7 @@ extend Gen {
         // the shrink try fail).
         let mut leaf = true;
         let mut rare = true;
-        let tail = unsafe (*self.cr.pkg).tail;
+        let tail = self.cr.p().tail;
         for x in 0..ni {
             let t = b.insts[x];
             let calls = self.cr.cret[x];
@@ -2113,9 +2113,9 @@ extend Gen {
             first: 0,
             pair: PAIRS,
         };
-        self.cr.lv.greedy = unsafe (*self.cr.pkg).tail;
-        self.cr.lv.avoid = if self.ipra_clob != null && self.self_sym as usize < unsafe (*self.cr.pkg).ipra_avoid.len() {
-            unsafe (*self.cr.pkg).ipra_avoid[self.self_sym as usize]
+        self.cr.lv.greedy = self.cr.p().tail;
+        self.cr.lv.avoid = if self.ipra_clob != null && self.self_sym as usize < self.cr.p().ipra_avoid.len() {
+            self.cr.p().ipra_avoid[self.self_sym as usize]
         } else {
             0u64
         };
@@ -2404,7 +2404,7 @@ extend Gen {
             return false;
         }
         let b = self.cr.b();
-        return place::preserve_most(unsafe &*self.cr.pkg, b.syms[t.a as usize], b.pool[t.b as usize + 1]);
+        return place::preserve_most(self.cr.p(), b.syms[t.a as usize], b.pool[t.b as usize + 1]);
     }
 
     // Registers clobbered by a preserve-most call whose layout is in `self.cr.lay`: x0, x1, x16, x17,
@@ -2455,7 +2455,7 @@ extend Gen {
             }
             let intr = t.op == O_CALL && self.cr.intrinsic(t.a).len() != 0;
             // A sibling call does not come back: the body around it may be a leaf.
-            let c = !lv::dead_end(unsafe &*self.cr.pkg, b, &self.cr.lv, i, &mut self.cr.uses) && !(t.op == O_CALL && !intr && gc::sib_shape(
+            let c = !lv::dead_end(self.cr.p(), b, &self.cr.lv, i, &mut self.cr.uses) && !(t.op == O_CALL && !intr && gc::sib_shape(
                 self,
                 i as u32,
                 t,
@@ -2714,7 +2714,7 @@ extend Gen {
         if it.op != O_SYMADDR {
             return false;
         }
-        let p = unsafe &*self.cr.pkg;
+        let p = self.cr.p();
         let sy = self.cr.b().syms[it.a as usize];
         let ps = p.syms[sy as usize];
         if ps.kind != SK_DATA || ps.ext || self.got_global(ps) || bytes > 1 && !p.defines(sy) {
@@ -2858,7 +2858,7 @@ extend Gen {
     // Register `r` = the address of body symbol `s` plus `addend`.
     fn sym_addr(self: &mut Self, r: u8, s: u32, addend: i64) {
         let os = self.cr.osym_of(s);
-        let p = unsafe &*self.cr.pkg;
+        let p = self.cr.p();
         let ps = p.syms[self.cr.b().syms[s as usize] as usize];
         if ps.kind == SK_TLS && self.elf {
             // The TLS descriptor's function returns the variable's offset from the thread pointer in x0
@@ -2951,7 +2951,7 @@ extend Gen {
     // Whether package symbol `ps` is a global one an ELF shared object reaches through the GOT: another
     // object may interpose it.
     const fn got_global(self: &Self, ps: Sym) bool {
-        return self.elf && unsafe (*self.cr.pkg).pic && ps.linkage == SL_GLOBAL;
+        return self.elf && self.cr.p().pic && ps.linkage == SL_GLOBAL;
     }
 
     // `r` += `k` (any constant).
@@ -3286,11 +3286,7 @@ extend Gen as gc::NativeGen {
 
     fn lay_index(self: &mut Self, t: Inst) usize {
         let b = self.cr.b();
-        let sc_ret = t.op == O_CALL && place::sc_wide_ret(
-            unsafe &*self.cr.pkg,
-            b.syms[t.a as usize],
-            b.pool[t.b as usize + 1],
-        );
+        let sc_ret = t.op == O_CALL && place::sc_wide_ret(self.cr.p(), b.syms[t.a as usize], b.pool[t.b as usize + 1]);
         let key = (2 * t.b + sc_ret as u32) as usize;
         if self.cr.lay_at[key] != NONE {
             return self.cr.lay_at[key] as usize;
@@ -3705,7 +3701,7 @@ extend Gen as gc::NativeGen {
     }
 
     fn remat_inst(self: &Self, v: Value) bool {
-        return lv::remat_inst(unsafe &*self.cr.pkg, self.cr.b(), v);
+        return lv::remat_inst(self.cr.p(), self.cr.b(), v);
     }
 
     fn keeps_saved(self: &mut Self, i: u32) bool {
@@ -4399,7 +4395,7 @@ extend Gen {
     /// function's own name branches to the copy of the highest level the CPU has (`level_entry`), the
     /// arguments as the caller left them.
     pub(package) fn func(self: &mut Self, s: u32, local: bool) bool {
-        let p = unsafe &*self.cr.pkg;
+        let p = self.cr.p();
         let b = &p.bodies[p.syms[s as usize].def as usize];
         let mut lv = replace(&mut self.stub_levels, Vector::<u32>::new());
         place::copy_levels(p, b, copy_differs, &mut lv);
@@ -4426,7 +4422,7 @@ extend Gen {
 
     // The processor facts of the body compiling: its own, with a run-time copy's level flags.
     const fn cpu(self: &Self) Cpu {
-        let p = unsafe &*self.cr.pkg;
+        let p = self.cr.p();
         let c = p.cpu_of(self.cr.b());
         if self.cr.copy_k == 0 {
             return c;
@@ -4438,7 +4434,7 @@ extend Gen {
         self.self_sym = s;
         self.last_ipra = ~0u64;
         self.cr.local = local;
-        let p = unsafe &*self.cr.pkg;
+        let p = self.cr.p();
         let ps = p.syms[s as usize];
         self.cold_fn = place::cold_abi(ps, p.spell(ps.name));
         self.cr.bp = &p.bodies[ps.def as usize];
@@ -4460,21 +4456,17 @@ extend Gen {
         } else {
             self.shrink_preset = false;
             self.shrink_tries = 0;
-            intrin::of_symbols(unsafe &*self.cr.pkg, b, "aarch64", &mut self.cr.itpl);
+            intrin::of_symbols(self.cr.p(), b, "aarch64", &mut self.cr.itpl);
             fill(&mut self.cr.lay_at, 2 * b.pool.len(), NONE);
             self.cr.nlay = 0;
             arg_relays(self);
-            self.cr.prot = lver::protected(unsafe (*self.cr.pkg).protect, b);
+            self.cr.prot = lver::protected(self.cr.p().protect, b);
             self.cr.opf = lv::op_flags(b);
             self.cr.lv.after.truncate(0);
             self.cr.lv.analyze(b);
         }
-        self.pm = !b.naked && b.sig != NONE && place::preserve_most(unsafe &*self.cr.pkg, s, b.pool[b.sig as usize + 1]);
-        self.sc_wide_self = !b.naked && b.sig != NONE && place::sc_wide_ret(
-            unsafe &*self.cr.pkg,
-            s,
-            b.pool[b.sig as usize + 1],
-        );
+        self.pm = !b.naked && b.sig != NONE && place::preserve_most(self.cr.p(), s, b.pool[b.sig as usize + 1]);
+        self.sc_wide_self = !b.naked && b.sig != NONE && place::sc_wide_ret(self.cr.p(), s, b.pool[b.sig as usize + 1]);
         if !b.naked {
             cc::classify(b, b.sig, self.cr.ptr, self.apple, self.cr.vregs, self.sc_wide_self, &mut self.cr.self_lay);
             if self.cr.self_lay.unknown {
@@ -4484,10 +4476,10 @@ extend Gen {
             // the address of a slot or of an aggregate parameter that arrives in registers that may outlive
             // it. `shrinkable` reads it: a call that stays one needs the frame.
             place::held_params(b, &self.cr.self_lay, &mut self.cr.pheld);
-            let allow_tail = unsafe (*self.cr.pkg).tail || b.tail_call;
+            let allow_tail = self.cr.p().tail || b.tail_call;
             self.cr.tail_ok = !self.pm && allow_tail && !self.cr.prot && !self.dit_on() && (self.cr.opf & lv::OP_VASTART) == 0 && place::tail_candidate(
                 b,
-            ) && !lver::frame_escapes(unsafe &*self.cr.pkg, b, &self.cr.pheld);
+            ) && !lver::frame_escapes(self.cr.p(), b, &self.cr.pheld);
         }
         // The layout once shrink-wrapping chose the blocks it puts last (`shrinkable`, `after`), which made
         // it when it read the live ranges and chose none (`laid`).
@@ -4526,7 +4518,7 @@ extend Gen {
         fill(&mut self.cr.arrived, 9, NONE);
         self.vcs_tmp = 0;
         if b.naked {
-            if b.sig != NONE && place::preserve_most(unsafe &*self.cr.pkg, s, b.pool[b.sig as usize + 1]) {
+            if b.sig != NONE && place::preserve_most(self.cr.p(), s, b.pool[b.sig as usize + 1]) {
                 return self.cr.refuse("a naked function cannot be cold preserve-most");
             }
             return gc::naked(self, s);
@@ -4551,7 +4543,7 @@ extend Gen {
         // Variadic arguments and an over-aligned frame are reached through x29; inline assembly may name it.
         // `O_RETADDR` reads `x30` directly when in the entry block before any call, and only forces a frame
         // when it falls back to `[x29, #8]` (`used_fp_retaddr`).
-        self.frameless = unsafe (*self.cr.pkg).omit_fp && self.cr.max_align <= 16 && (self.cr.opf & (lv::OP_VASTART | lv::OP_ASM)) == 0;
+        self.frameless = self.cr.p().omit_fp && self.cr.max_align <= 16 && (self.cr.opf & (lv::OP_VASTART | lv::OP_ASM)) == 0;
         let mut stacked = false;
         for k in 0..self.cr.self_lay.locs.len() {
             let kd = self.cr.self_lay.locs[k].kind;
@@ -4580,7 +4572,7 @@ extend Gen {
             return self.fp_args(s, local);
         }
         self.peephole();
-        if unsafe (*self.cr.pkg).tail {
+        if self.cr.p().tail {
             self.mir_opt();
         }
         let was_wide = self.wide_jt;
@@ -6912,7 +6904,7 @@ extend Gen {
                     self.emit(a::sxt(true, a::IP1, rw, 32));
                 }
                 self.emit(a::addsub_reg(true, 0, false, rd, rb, a::IP1, 0, scale.trailing_zeros() as u32));
-            } else if (unsafe &*self.cr.pkg).tail && scale <= 24 && scale.count_ones() == 2 {
+            } else if self.cr.p().tail && scale <= 24 && scale.count_ones() == 2 {
                 // `scale = (1 << s1) + (1 << s2)` (`s2 <= 4`, e.g. 3, 5, 6, 9, 10, 12, 17, 18, 20, 24):
                 // two 1-cycle extended-register adds, no multiplier and no upper-bit cleanliness required.
                 let s1 = scale.trailing_zeros() as u32;
@@ -9001,7 +8993,7 @@ extend Gen {
                     return false;
                 }
                 assert(rels.len() == 0, "a64: an intrinsic's instructions name no symbol");
-            } else if self.elf && unsafe (*self.cr.pkg).no_plt && unsafe (*self.cr.pkg).syms[b.syms[t.a as usize] as usize].ext {
+            } else if self.elf && self.cr.p().no_plt && self.cr.p().syms[b.syms[t.a as usize] as usize].ext {
                 let os = self.cr.osym_of(t.a);
                 self.reloc(a::R_GOT_PAGE21, os, 0);
                 self.emit(a::adr(true, a::IP0 as u8, 0));
@@ -9064,7 +9056,7 @@ extend Gen {
         if t.op == O_CALL && tpl.len() == 0 && stepped == NONE && !chained && (t.ty == T_I8 || t.ty == T_I16) {
             let rt = b.pool[t.b as usize + 2];
             let cs = b.syms[t.a as usize];
-            let pk = unsafe &*self.cr.pkg;
+            let pk = self.cr.p();
             let sy = pk.syms[cs as usize];
             let my = pk.syms[self.self_sym as usize];
             let same_piece = if self.ipra_owner != null {
@@ -9837,13 +9829,13 @@ extend Gen {
     // target whose CPUs may have FEAT_DIT (`Package.dit`).
     const fn dit_on(self: &Self) bool {
         let b = self.cr.b();
-        return unsafe (*self.cr.pkg).dit != tgt::DIT_NONE && b.ct && !b.naked;
+        return self.cr.p().dit != tgt::DIT_NONE && b.ct && !b.naked;
     }
 
     // Where only some CPUs have FEAT_DIT (`tgt::DIT_HWCAP`), the start-up's byte `__sc_dit` into IP0 and a
     // branch past the DIT code when it is 0, whose word `dit_patch` sets; NONE elsewhere.
     fn dit_supported(self: &mut Self) u32 {
-        if unsafe (*self.cr.pkg).dit != tgt::DIT_HWCAP {
+        if self.cr.p().dit != tgt::DIT_HWCAP {
             return NONE;
         }
         let os = self.cr.obj().sym("__sc_dit");
@@ -9887,7 +9879,7 @@ extend Gen {
     // object's thunk of the callee and those arguments (`const_thunk`), as `panic_text`; the callee
     // returns, if it does, to the site. Whether it did.
     fn const_call(self: &mut Self, i: u32, t: Inst) bool {
-        let p = unsafe &*self.cr.pkg;
+        let p = self.cr.p();
         let mut key = String::new();
         if !place::const_call_key(&mut self.cr, i, t, 8, self.elf && p.pic, &mut key) {
             return false;
@@ -10040,7 +10032,7 @@ extend Gen {
     // symbol `base`; the writer may give each function its own section, so branches and not the next
     // bytes).
     fn level_entry(self: &mut Self, o: &mut ob::Obj, sec: u8, nm: str, fl: u8, base: u32) {
-        let p = unsafe &*self.cr.pkg;
+        let p = self.cr.p();
         let lv = o.sym("__sc_simd_lv");
         let mut w = Vector::<u32>::new();
         let mut rl = Vector::<CRel>::new();
@@ -10923,7 +10915,7 @@ extend Gen {
     // Relocate loop-inline cold safepoint tick blocks (`bl __sc_out.tk.* / __sc_tk.*; ...; b ...`)
     // out of warm loops to the function tail so latch->exit fallthrough is contiguous and `b exit` elides.
     fn relocate_tick_blocks(self: &mut Self) {
-        let p_rt = unsafe &*self.cr.pkg;
+        let p_rt = self.cr.p();
         let n = self.code.len();
         if !p_rt.tail || p_rt.debug || n < 8 || n > 200000 || self.vol_ranges.len() != 0 || self.cr.rels.len() == 0 {
             return;
@@ -11095,7 +11087,7 @@ extend Gen {
     // and keeping jump-table dispatch vectors contiguous, then greedily chain `b T` and `b.cc T1; b T2`
     // exits from head chains (`in_deg == 0`) first so `cleanup_branches` deletes `b T` / inverts `b.cc`.
     fn reorder_blocks(self: &mut Self) bool {
-        let p_rl = unsafe &*self.cr.pkg;
+        let p_rl = self.cr.p();
         let n = self.code.len();
         if !p_rl.tail || p_rl.debug || n < 4 || n > 128000 || self.vol_ranges.len() != 0 || self.far {
             return false;
@@ -11498,7 +11490,7 @@ extend Gen {
     // Post-RA loop latch rotation: move small multi-predecessor latches ending in a conditional back-edge
     // immediately before their loop header and invert the back-edge to exit, turning 2 taken branches/iter into 1.
     fn rotate_latches(self: &mut Self) bool {
-        let p_rl = unsafe &*self.cr.pkg;
+        let p_rl = self.cr.p();
         let n = self.code.len();
         if !p_rl.tail || p_rl.debug || n < 8 || n > 7000 || self.vol_ranges.len() != 0 || self.far {
             return false;
@@ -11800,14 +11792,18 @@ extend Gen {
     // Post-MIR branch cleanup: thread branch-to-branch trampolines, invert `b.cc/cbz/tbz +8; b T`
     // when `T` fits range, delete fallthrough `b next_insn`, and remove unreachable `b` after `b`/`ret`/`br`.
     fn cleanup_branches(self: &mut Self) {
+        const BF_REL_TAIL: u8 = 1;
+        const BF_VOL: u8 = 2;
+        const BF_PROT: u8 = BF_REL_TAIL | BF_VOL;
+        const BF_JT: u8 = 4;
+        const BF_FIX: u8 = 8;
+        const BF_IBR: u8 = 16;
+        const BF_EPI: u8 = 32;
         let mut fix_at = replace(&mut self.tk_u3, Vector::<u32>::new());
         let mut epi_at = replace(&mut self.tk_u4, Vector::<u32>::new());
         let mut ibr_at = replace(&mut self.tk_u5, Vector::<u32>::new());
+        let mut bflags = replace(&mut self.tk_u8_0, Vector::<u8>::new());
         let mut epi_dead = replace(&mut self.tk_b3, Vector::<bool>::new());
-        let mut has_rel = replace(&mut self.tk_b4, Vector::<bool>::new());
-        let mut has_tail = replace(&mut self.tk_b5, Vector::<bool>::new());
-        let mut in_vol = replace(&mut self.tk_b6, Vector::<bool>::new());
-        let mut is_jt = replace(&mut self.tk_b7, Vector::<bool>::new());
         let mut fix_dead = replace(&mut self.tk_b8, Vector::<bool>::new());
         let mut ibr_dead = replace(&mut self.tk_b9, Vector::<bool>::new());
         for _ in 0..2u32 {
@@ -11820,65 +11816,78 @@ extend Gen {
                 break;
             }
             let ra = self.cr.fat;
-            fill(&mut fix_at, n, NONE);
-            fill(&mut epi_at, n, NONE);
-            fill(&mut ibr_at, n, NONE);
-            fill(&mut has_rel, n, false);
-            fill(&mut has_tail, n, false);
-            fill(&mut in_vol, n, false);
-            fill(&mut is_jt, n, false);
+            if fix_at.len() < n {
+                fix_at.resize_default(n);
+            }
+            if epi_at.len() < n {
+                epi_at.resize_default(n);
+            }
+            if ibr_at.len() < n {
+                ibr_at.resize_default(n);
+            }
+            fill(&mut bflags, n, 0u8);
 
-            for q in 0..self.cr.rels.len() {
-                let at = self.cr.rels[q].at as usize;
-                if at < n {
-                    has_rel[at] = true;
-                }
-            }
-            for q in 0..self.cr.tails.len() {
-                let at = (self.cr.tails[q] >> 32) as usize;
-                if at < n {
-                    has_tail[at] = true;
-                }
-            }
-            for q in 0..self.vol_ranges.len() {
-                let r = self.vol_ranges[q];
-                let mut j = (r >> 32) as usize;
-                let hi = (r & 0xFFFFFFFF) as usize;
-                while j < hi && j < n {
-                    in_vol[j] = true;
-                    j += 1;
-                }
-            }
-            for q in 0..self.cr.fix.len() {
-                let w = (self.cr.fix[q] >> 32) as usize;
-                if w < n {
-                    fix_at[w] = q as u32;
-                }
-            }
-            for q in 0..self.cr.epi.len() {
-                let w = self.cr.epi[q] as usize;
-                if w < n {
-                    epi_at[w] = q as u32;
-                }
-            }
-            for q in 0..self.p_ibr.len() {
-                let w = self.p_ibr[q].0 as usize;
-                if w < n {
-                    ibr_at[w] = q as u32;
-                }
-            }
-            // Protect jump-table dispatch `b` vectors targeted by internal `adr`.
-            for q in 0..self.p_iadr.len() {
-                let (ai, tgt, _) = self.p_iadr[q];
-                if tgt >= 0 && tgt < n as i64 {
-                    let mut k = tgt as usize;
-                    while k < n && (self.code[k] & 0xFC000000) == 0x14000000 && !has_rel[k] && !has_tail[k] {
-                        is_jt[k] = true;
-                        k += 1;
+            {
+                let bf = bflags.index_range_mut(0..n);
+                let fixp = fix_at.index_range_mut(0..n);
+                let epip = epi_at.index_range_mut(0..n);
+                let ibrp = ibr_at.index_range_mut(0..n);
+                let code = self.code[0..n];
+                for q in 0..self.cr.rels.len() {
+                    let at = self.cr.rels[q].at as usize;
+                    if at < n {
+                        bf[at] |= BF_REL_TAIL;
                     }
                 }
-                if ai as usize < n {
-                    is_jt[ai as usize] = true;
+                for q in 0..self.cr.tails.len() {
+                    let at = (self.cr.tails[q] >> 32) as usize;
+                    if at < n {
+                        bf[at] |= BF_REL_TAIL;
+                    }
+                }
+                for q in 0..self.vol_ranges.len() {
+                    let r = self.vol_ranges[q];
+                    let mut j = (r >> 32) as usize;
+                    let hi = ((r & 0xFFFFFFFF) as usize).min(n);
+                    while j < hi {
+                        bf[j] |= BF_VOL;
+                        j += 1;
+                    }
+                }
+                for q in 0..self.cr.fix.len() {
+                    let w = (self.cr.fix[q] >> 32) as usize;
+                    if w < n {
+                        fixp[w] = q as u32;
+                        bf[w] |= BF_FIX;
+                    }
+                }
+                for q in 0..self.cr.epi.len() {
+                    let w = self.cr.epi[q] as usize;
+                    if w < n {
+                        epip[w] = q as u32;
+                        bf[w] |= BF_EPI;
+                    }
+                }
+                for q in 0..self.p_ibr.len() {
+                    let w = self.p_ibr[q].0 as usize;
+                    if w < n {
+                        ibrp[w] = q as u32;
+                        bf[w] |= BF_IBR;
+                    }
+                }
+                // Protect jump-table dispatch `b` vectors targeted by internal `adr`.
+                for q in 0..self.p_iadr.len() {
+                    let (ai, tgt, _) = self.p_iadr[q];
+                    if tgt >= 0 && tgt < n as i64 {
+                        let mut k = tgt as usize;
+                        while k < n && (code[k] & 0xFC000000) == 0x14000000 && (bf[k] & BF_REL_TAIL) == 0 {
+                            bf[k] |= BF_JT;
+                            k += 1;
+                        }
+                    }
+                    if ai as usize < n {
+                        bf[ai as usize] |= BF_JT;
+                    }
                 }
             }
 
@@ -11891,7 +11900,8 @@ extend Gen {
 
             // 1. Branch-to-branch threading (`b/b.cc/cbz/tbz -> b T2`).
             for i in 0..n {
-                if has_rel[i] || has_tail[i] || in_vol[i] || epi_at[i] != NONE {
+                let bfi = bflags[i];
+                if (bfi & (BF_FIX | BF_IBR)) == 0 || (bfi & (BF_PROT | BF_EPI)) != 0 {
                     continue;
                 }
                 let w = self.code[i];
@@ -11901,9 +11911,9 @@ extend Gen {
                     continue;
                 }
                 let mut mid: u32 = NONE;
-                if fix_at[i] != NONE {
+                if (bfi & BF_FIX) != 0 {
                     mid = self.mir_buf.fix_tgt[i];
-                } else if ibr_at[i] != NONE {
+                } else {
                     let t = self.p_ibr[ibr_at[i] as usize].1;
                     if t >= 0 && t <= n as i64 {
                         mid = t as u32;
@@ -11920,14 +11930,15 @@ extend Gen {
                     if cur as usize >= n {
                         break;
                     }
+                    let cbf = bflags[cur as usize];
                     let cw = self.code[cur as usize];
-                    if (cw & 0xFC000000) != 0x14000000 || has_rel[cur as usize] || has_tail[cur as usize] || in_vol[cur as usize] {
+                    if (cw & 0xFC000000) != 0x14000000 || (cbf & BF_PROT) != 0 {
                         break;
                     }
                     if ra != NONE && i as u32 < ra != cur < ra {
                         break;
                     }
-                    if epi_at[cur as usize] != NONE {
+                    if (cbf & BF_EPI) != 0 {
                         if (uncond || allow_cond_epi) && (ra == NONE || cur < ra == n as u32 < ra) {
                             best_tgt = n as u32;
                             best_fix_k = NONE;
@@ -11937,10 +11948,10 @@ extend Gen {
                     }
                     let mut nxt: u32 = NONE;
                     let mut nxt_k: u32 = NONE;
-                    if fix_at[cur as usize] != NONE && !fix_dead[fix_at[cur as usize] as usize] {
+                    if (cbf & BF_FIX) != 0 && !fix_dead[fix_at[cur as usize] as usize] {
                         nxt = self.mir_buf.fix_tgt[cur as usize];
                         nxt_k = (self.cr.fix[fix_at[cur as usize] as usize] & 0xFFFFFFFF) as u32;
-                    } else if ibr_at[cur as usize] != NONE && !ibr_dead[ibr_at[cur as usize] as usize] {
+                    } else if (cbf & BF_IBR) != 0 && !ibr_dead[ibr_at[cur as usize] as usize] {
                         let t = self.p_ibr[ibr_at[cur as usize] as usize].1;
                         if t >= 0 && t <= n as i64 {
                             nxt = t as u32;
@@ -11959,13 +11970,13 @@ extend Gen {
                 }
                 if best_tgt == NONE {
                     // Direct `b T` where `T` is a bare `ret`: replace `b T` with `ret` (zero size cost).
-                    if uncond && !is_jt[i] && self.code[mid as usize] == a::RET && !has_rel[mid as usize] && !has_tail[mid as usize] && !in_vol[mid as usize] {
-                        if fix_at[i] != NONE {
+                    if uncond && (bfi & BF_JT) == 0 && self.code[mid as usize] == a::RET && (bflags[mid as usize] & BF_PROT) == 0 {
+                        if (bfi & BF_FIX) != 0 {
                             fix_dead[fix_at[i] as usize] = true;
-                            fix_at[i] = NONE;
-                        } else if ibr_at[i] != NONE {
+                            bflags[i] &= ~BF_FIX;
+                        } else if (bfi & BF_IBR) != 0 {
                             ibr_dead[ibr_at[i] as usize] = true;
-                            ibr_at[i] = NONE;
+                            bflags[i] &= ~BF_IBR;
                         }
                         self.code[i] = a::RET;
                         pass_changed = true;
@@ -11983,31 +11994,32 @@ extend Gen {
                     continue;
                 }
                 if best_to_epi {
-                    if fix_at[i] != NONE {
+                    if (bfi & BF_FIX) != 0 {
                         fix_dead[fix_at[i] as usize] = true;
-                        fix_at[i] = NONE;
-                    } else if ibr_at[i] != NONE {
+                        bflags[i] &= ~BF_FIX;
+                    } else if (bfi & BF_IBR) != 0 {
                         ibr_dead[ibr_at[i] as usize] = true;
-                        ibr_at[i] = NONE;
+                        bflags[i] &= ~BF_IBR;
                     }
                     epi_at[i] = self.cr.epi.len() as u32;
+                    bflags[i] |= BF_EPI;
                     self.cr.epi.push(i as u32);
                     epi_dead.push(false);
                     self.code[i] = a::repatch(w, 0);
                     pass_changed = true;
-                } else if best_fix_k != NONE && fix_at[i] != NONE {
+                } else if best_fix_k != NONE && (bfi & BF_FIX) != 0 {
                     let fq = fix_at[i] as usize;
                     self.cr.fix[fq] = i as u64 << 32 | best_fix_k as u64;
                     self.mir_buf.fix_tgt[i] = best_tgt;
                     pass_changed = true;
-                } else if ibr_at[i] != NONE && best_tgt < n as u32 {
+                } else if (bfi & BF_IBR) != 0 && best_tgt < n as u32 {
                     let iq = ibr_at[i] as usize;
                     self.p_ibr[iq] = (i as u32, best_tgt as i64);
                     self.code[i] = a::repatch(w, (dist_w * 4) as i32);
                     pass_changed = true;
-                } else if fix_at[i] != NONE && best_fix_k == NONE && best_tgt < n as u32 && ra == NONE {
+                } else if (bfi & BF_FIX) != 0 && best_fix_k == NONE && best_tgt < n as u32 && ra == NONE {
                     fix_dead[fix_at[i] as usize] = true;
-                    fix_at[i] = NONE;
+                    bflags[i] = bflags[i] & ~BF_FIX | BF_IBR;
                     ibr_at[i] = self.p_ibr.len() as u32;
                     self.p_ibr.push((i as u32, best_tgt as i64));
                     ibr_dead.push(false);
@@ -12018,13 +12030,15 @@ extend Gen {
 
             // 2. Invert `b.cc/cbz/cbnz/tbz/tbnz +8; b T` -> `b.!cc T` when `i + 1` is not a target and `T` fits range.
             for i in 0..n - 1 {
-                if (self.p_flags[i] & 16) != 0 || (self.p_flags[i + 1] & 16) != 0 {
+                let bf0 = bflags[i];
+                if (bf0 & (BF_FIX | BF_IBR)) == 0 || (bf0 & (BF_PROT | BF_JT | BF_EPI)) != 0 {
                     continue;
                 }
-                if is_jt[i] || is_jt[i + 1] || has_rel[i] || has_rel[i + 1] || has_tail[i] || has_tail[i + 1] || in_vol[i] || in_vol[i + 1] {
+                let bf1 = bflags[i + 1];
+                if (bf1 & (BF_FIX | BF_IBR | BF_EPI)) == 0 || (bf1 & (BF_PROT | BF_JT)) != 0 {
                     continue;
                 }
-                if (self.p_flags[i + 1] & PF_TARGET) != 0 || epi_at[i] != NONE || epi_at[i + 1] != NONE && !allow_cond_epi {
+                if (self.p_flags[i] & 16) != 0 || (self.p_flags[i + 1] & (16 | PF_TARGET)) != 0 || (bf1 & BF_EPI) != 0 && !allow_cond_epi {
                     continue;
                 }
                 let w0 = self.code[i];
@@ -12034,9 +12048,9 @@ extend Gen {
                     continue;
                 }
                 let mut t0: u32 = NONE;
-                if fix_at[i] != NONE && !fix_dead[fix_at[i] as usize] {
+                if (bf0 & BF_FIX) != 0 && !fix_dead[fix_at[i] as usize] {
                     t0 = self.mir_buf.fix_tgt[i];
-                } else if ibr_at[i] != NONE && !ibr_dead[ibr_at[i] as usize] {
+                } else if (bf0 & BF_IBR) != 0 && !ibr_dead[ibr_at[i] as usize] {
                     let t = self.p_ibr[ibr_at[i] as usize].1;
                     if t >= 0 && t <= n as i64 {
                         t0 = t as u32;
@@ -12045,15 +12059,15 @@ extend Gen {
                 if t0 != (i + 2) as u32 {
                     continue;
                 }
-                let is_epi1 = epi_at[i + 1] != NONE && !epi_dead[epi_at[i + 1] as usize];
+                let is_epi1 = (bf1 & BF_EPI) != 0 && !epi_dead[epi_at[i + 1] as usize];
                 let mut t1: u32 = NONE;
                 let mut k1: u32 = NONE;
                 if is_epi1 {
                     t1 = n as u32;
-                } else if fix_at[i + 1] != NONE && !fix_dead[fix_at[i + 1] as usize] {
+                } else if (bf1 & BF_FIX) != 0 && !fix_dead[fix_at[i + 1] as usize] {
                     t1 = self.mir_buf.fix_tgt[i + 1];
                     k1 = (self.cr.fix[fix_at[i + 1] as usize] & 0xFFFFFFFF) as u32;
-                } else if ibr_at[i + 1] != NONE && !ibr_dead[ibr_at[i + 1] as usize] {
+                } else if (bf1 & BF_IBR) != 0 && !ibr_dead[ibr_at[i + 1] as usize] {
                     let t = self.p_ibr[ibr_at[i + 1] as usize].1;
                     if t >= 0 && t <= n as i64 {
                         t1 = t as u32;
@@ -12078,31 +12092,34 @@ extend Gen {
                     continue;
                 }
                 // Drop `i`'s old branch record and transfer `i + 1`'s target to `i`.
-                if fix_at[i] != NONE {
+                if (bf0 & BF_FIX) != 0 {
                     fix_dead[fix_at[i] as usize] = true;
-                    fix_at[i] = NONE;
-                } else if ibr_at[i] != NONE {
+                    bflags[i] &= ~BF_FIX;
+                } else if (bf0 & BF_IBR) != 0 {
                     ibr_dead[ibr_at[i] as usize] = true;
-                    ibr_at[i] = NONE;
+                    bflags[i] &= ~BF_IBR;
                 }
                 if is_epi1 {
                     let eq = epi_at[i + 1] as usize;
                     self.cr.epi[eq] = i as u32;
                     epi_at[i] = eq as u32;
-                    epi_at[i + 1] = NONE;
+                    bflags[i] |= BF_EPI;
+                    bflags[i + 1] &= ~BF_EPI;
                     self.code[i] = a::repatch(inv, 0);
                 } else if k1 != NONE {
                     let fq = fix_at[i + 1] as usize;
                     self.cr.fix[fq] = i as u64 << 32 | k1 as u64;
                     fix_at[i] = fq as u32;
-                    fix_at[i + 1] = NONE;
+                    bflags[i] |= BF_FIX;
+                    bflags[i + 1] &= ~BF_FIX;
                     self.mir_buf.fix_tgt[i] = t1;
                     self.code[i] = a::repatch(inv, 0);
                 } else {
                     let iq = ibr_at[i + 1] as usize;
                     self.p_ibr[iq] = (i as u32, t1 as i64);
                     ibr_at[i] = iq as u32;
-                    ibr_at[i + 1] = NONE;
+                    bflags[i] |= BF_IBR;
+                    bflags[i + 1] &= ~BF_IBR;
                     self.code[i] = a::repatch(inv, (dist_w * 4) as i32);
                 }
                 self.p_flags[i + 1] |= 16;
@@ -12112,61 +12129,71 @@ extend Gen {
 
             // 3. Delete `b` to next live instruction and unreachable `b` immediately after `b`/`ret`/`br`/`brk`.
             let mut prev_uncond = false;
-            for i in 0..n {
-                if (self.p_flags[i] & 16) != 0 {
-                    continue;
+            {
+                let code = self.code[0..n];
+                let pflags = self.p_flags.index_range_mut(0..n);
+                let bf = bflags.index_range_mut(0..n);
+                let fixp = fix_at[0..n];
+                let epip = epi_at[0..n];
+                let ibrp = ibr_at[0..n];
+                for i in 0..n {
+                    let pfi = pflags[i];
+                    if (pfi & 16) != 0 {
+                        continue;
+                    }
+                    let w = code[i];
+                    let uncond_b = (w & 0xFC000000) == 0x14000000;
+                    let bfi = bf[i];
+                    if uncond_b && (bfi & (BF_PROT | BF_JT)) == 0 {
+                        if prev_uncond && (pfi & PF_TARGET) == 0 {
+                            if (bfi & BF_EPI) != 0 {
+                                epi_dead[epip[i] as usize] = true;
+                                bf[i] &= ~BF_EPI;
+                            } else if (bfi & BF_FIX) != 0 {
+                                fix_dead[fixp[i] as usize] = true;
+                                bf[i] &= ~BF_FIX;
+                            } else if (bfi & BF_IBR) != 0 {
+                                ibr_dead[ibrp[i] as usize] = true;
+                                bf[i] &= ~BF_IBR;
+                            }
+                            pflags[i] = pfi | 16;
+                            pass_changed = true;
+                            any_dead = true;
+                            continue;
+                        }
+                        if (bfi & BF_EPI) != 0 {
+                            prev_uncond = true;
+                            continue;
+                        }
+                        let mut nxt_live = i + 1;
+                        while nxt_live < n && (pflags[nxt_live] & 16) != 0 {
+                            nxt_live += 1;
+                        }
+                        let mut tgt: u32 = NONE;
+                        if (bfi & BF_FIX) != 0 && !fix_dead[fixp[i] as usize] {
+                            tgt = self.mir_buf.fix_tgt[i];
+                        } else if (bfi & BF_IBR) != 0 && !ibr_dead[ibrp[i] as usize] {
+                            let t = self.p_ibr[ibrp[i] as usize].1;
+                            if t >= 0 && t <= n as i64 {
+                                tgt = t as u32;
+                            }
+                        }
+                        if nxt_live < n && tgt == nxt_live as u32 && (ra == NONE || i as u32 < ra == tgt < ra) {
+                            if (bfi & BF_FIX) != 0 {
+                                fix_dead[fixp[i] as usize] = true;
+                                bf[i] &= ~BF_FIX;
+                            } else if (bfi & BF_IBR) != 0 {
+                                ibr_dead[ibrp[i] as usize] = true;
+                                bf[i] &= ~BF_IBR;
+                            }
+                            pflags[i] = pfi | 16;
+                            pass_changed = true;
+                            any_dead = true;
+                            continue;
+                        }
+                    }
+                    prev_uncond = uncond_b || w == a::RET || (w & 0xFFFFFC1F) == 0xD61F0000 || (w & 0xFFE0001F) == 0xD4200000;
                 }
-                let w = self.code[i];
-                let uncond_b = (w & 0xFC000000) == 0x14000000;
-                if uncond_b && !is_jt[i] && !has_rel[i] && !has_tail[i] && !in_vol[i] {
-                    if prev_uncond && (self.p_flags[i] & PF_TARGET) == 0 {
-                        if epi_at[i] != NONE {
-                            epi_dead[epi_at[i] as usize] = true;
-                            epi_at[i] = NONE;
-                        } else if fix_at[i] != NONE {
-                            fix_dead[fix_at[i] as usize] = true;
-                            fix_at[i] = NONE;
-                        } else if ibr_at[i] != NONE {
-                            ibr_dead[ibr_at[i] as usize] = true;
-                            ibr_at[i] = NONE;
-                        }
-                        self.p_flags[i] |= 16;
-                        pass_changed = true;
-                        any_dead = true;
-                        continue;
-                    }
-                    if epi_at[i] != NONE {
-                        prev_uncond = true;
-                        continue;
-                    }
-                    let mut nxt_live = i + 1;
-                    while nxt_live < n && (self.p_flags[nxt_live] & 16) != 0 {
-                        nxt_live += 1;
-                    }
-                    let mut tgt: u32 = NONE;
-                    if fix_at[i] != NONE && !fix_dead[fix_at[i] as usize] {
-                        tgt = self.mir_buf.fix_tgt[i];
-                    } else if ibr_at[i] != NONE && !ibr_dead[ibr_at[i] as usize] {
-                        let t = self.p_ibr[ibr_at[i] as usize].1;
-                        if t >= 0 && t <= n as i64 {
-                            tgt = t as u32;
-                        }
-                    }
-                    if nxt_live < n && tgt == nxt_live as u32 && (ra == NONE || i as u32 < ra == tgt < ra) {
-                        if fix_at[i] != NONE {
-                            fix_dead[fix_at[i] as usize] = true;
-                            fix_at[i] = NONE;
-                        } else if ibr_at[i] != NONE {
-                            ibr_dead[ibr_at[i] as usize] = true;
-                            ibr_at[i] = NONE;
-                        }
-                        self.p_flags[i] |= 16;
-                        pass_changed = true;
-                        any_dead = true;
-                        continue;
-                    }
-                }
-                prev_uncond = uncond_b || w == a::RET || (w & 0xFFFFFC1F) == 0xD61F0000 || (w & 0xFFE0001F) == 0xD4200000;
             }
 
             if !pass_changed {
@@ -12213,11 +12240,8 @@ extend Gen {
         self.tk_u3 = fix_at;
         self.tk_u4 = epi_at;
         self.tk_u5 = ibr_at;
+        self.tk_u8_0 = bflags;
         self.tk_b3 = epi_dead;
-        self.tk_b4 = has_rel;
-        self.tk_b5 = has_tail;
-        self.tk_b6 = in_vol;
-        self.tk_b7 = is_jt;
         self.tk_b8 = fix_dead;
         self.tk_b9 = ibr_dead;
     }
@@ -12282,7 +12306,7 @@ extend Gen {
     // (zero extra branches for `L >= 1`); uses `L >= 2` for non-fallthrough `b` targets (`L >= 1` for cold
     // noreturn calls). Runs before a final `cleanup_branches` pass that threads incoming branches directly.
     fn merge_tails(self: &mut Self) bool {
-        let p_rl = unsafe &*self.cr.pkg;
+        let p_rl = self.cr.p();
         let n = self.code.len();
         if !p_rl.tail || p_rl.debug || n < 6 || self.vol_ranges.len() != 0 || self.far {
             return false;
@@ -12719,7 +12743,7 @@ extend Gen {
                         } else if osym.sec != ob::NOSEC {
                             osym.lead == 0 && 1u32 << osym.al >= sz
                         } else {
-                            let pkg = unsafe &*self.cr.pkg;
+                            let pkg = self.cr.p();
                             let psy = pkg.find_symbol(o_fp.name_of(r.sym));
                             psy != NONE && pkg.defines(psy) && pkg.syms[psy as usize].kind == SK_DATA && 1u32 << pkg.data_align(
                                 psy,
@@ -12861,7 +12885,7 @@ extend Gen {
     // (`bl __sc_tk.<kind>; mov wR0, w17/w16 [; mov wR1, w16]`) into shared `__sc_out.tk.<id>` cold
     // helpers, shrinking warm `__text` by 4-8 bytes per loop tick stub.
     fn outline_tick_stubs(self: &mut Self) {
-        let p_outl = unsafe &*self.cr.pkg;
+        let p_outl = self.cr.p();
         let n = self.code.len();
         if !p_outl.tail || p_outl.debug || n < 2 || self.pm || self.stub || self.cr.copy_k != 0 || (self.cr.opf & lv::OP_ASM) != 0 || self.cr.rels.len() == 0 {
             return;
@@ -13016,7 +13040,7 @@ extend Gen {
     // Release-only (`opt >= 2`, `!debug`) cross-function outlining of repeated 4..16 word cold
     // straight-line sequences in framed functions into shared `__sc_out.seq.<id>` helpers (`bl` + `ret`).
     fn outline_cold_seqs(self: &mut Self) {
-        let p_outl = unsafe &*self.cr.pkg;
+        let p_outl = self.cr.p();
         let n = self.code.len();
         if !p_outl.tail || p_outl.debug || n < 4 || self.cr.shrink || self.pm || self.stub || self.cr.copy_k != 0 || (self.cr.opf & (lv::OP_ASM | lv::OP_RETADDR)) != 0 {
             return;
@@ -13765,7 +13789,7 @@ extend Gen {
             used = used || self.cr.epi[q] >= ra;
         }
         let mut epi_out_sym = NONE;
-        let p_fin = unsafe &*self.cr.pkg;
+        let p_fin = self.cr.p();
         // Release-only per-CSR shrink-wrap for framed functions with an early-return fast path whose
         // warm prefix uses a strict prefix of the function's CSR pairs.
         let mut per_csr_sw = false;
@@ -14386,7 +14410,7 @@ extend Gen {
         }
         // Into the object.
         self.last_ipra = self.compute_ipra(s, ind_tail);
-        let p = unsafe &*self.cr.pkg;
+        let p = self.cr.p();
         let ps = p.syms[s as usize];
         let o = self.cr.obj();
         let nm = p.spell(ps.name);
@@ -14522,7 +14546,7 @@ extend Gen {
 
     /// Define package data symbol `s` in the object.
     pub(package) fn data(self: &mut Self, s: u32, local: bool) bool {
-        return self.cr.data(unsafe &*self.cr.pkg, s, local, false, a::R_ABS64);
+        return self.cr.data(self.cr.p(), s, local, false, a::R_ABS64);
     }
 }
 
@@ -17074,7 +17098,7 @@ extend Gen {
             // it (`got_global`), else at its page offset.
             let rd = self.def(i) as u32;
             let os = self.cr.obj().sym("__sc_sve");
-            let got = self.elf && unsafe (*self.cr.pkg).pic;
+            let got = self.elf && self.cr.p().pic;
             self.reloc(ast::pick(got, a::R_GOT_PAGE21, a::R_PAGE21), os, 0);
             self.emit(a::adr(true, rd, 0));
             if got {

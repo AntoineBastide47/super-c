@@ -86,8 +86,8 @@ fn wstr(o: &mut String, s: str) {
 
 /// Bounds-checked little-endian cursor over the loaded cache image. Any overrun latches `ok=false`
 /// and every later read returns zero, so a truncated or corrupt file degrades to a cache miss.
-pub(package) struct Rd {
-    pub(package) sp: *const u8,
+pub(package) struct Rd<'a> {
+    pub(package) sp: Slice<'a, u8>,
     pub(package) at: usize,
     pub(package) end: usize,
     pub(package) ok: bool,
@@ -361,7 +361,7 @@ pub(package) fn shapes_early(p: &loader::Package, gen_root: str) Shapes {
         head.resize_default(need);
         let mut got: usize = 0;
         while got < need {
-            let k = switch f.read(unsafe SliceMut::<u8> { ptr: head.as_mut_ptr() + got, len: need - got }) {
+            let k = switch f.read(head.as_mut_slice()[got..need]) {
                 Ok(x) => x,
                 Err(_) => 0,
             };
@@ -375,7 +375,7 @@ pub(package) fn shapes_early(p: &loader::Package, gen_root: str) Shapes {
         }
         let _ = f.close();
     }
-    let mut r = Rd { sp: head.as_ptr(), at: 0, end: head.len(), ok: true };
+    let mut r = Rd { sp: head.as_slice(), at: 0, end: head.len(), ok: true };
     let mut oraw = Vector::<u64>::new();
     let mut otok = Vector::<u64>::new();
     if head.len() == need && r.r32() == TUC_MAGIC && r.r32() == TUC_VER {
@@ -662,8 +662,13 @@ pub(package) fn dep_hash(p: &loader::Package, s: &Shapes, d: DefId) u64 {
     let st = (bs >> 32) as usize;
     let en = (bs & 0xFFFFFFFF) as usize;
     let ist = p.inl_store as *const inl::InlineStore;
-    let clone = ist != null && (unsafe &*ist).vec_body(d) != null;
-    let copied = clone || ist != null && (unsafe &*ist).keeps(d);
+    let mut clone = false;
+    let mut copied = false;
+    if ist != null {
+        let isr = unsafe &*ist;
+        clone = isr.vec_body_ref(d).is_some();
+        copied = clone || isr.keeps(d);
+    }
     // A feature clone compiles the body with its own locations (an assertion's line, the debug rows): its
     // line counts. A splice spells none: its statements take the call's (`ir::inline`).
     if clone {
@@ -998,6 +1003,8 @@ fn unit_chunk(ctx: *mut void, c: usize) {
     let x = unsafe &*(ctx as *const UnitCtx);
     let p = unsafe &*x.p;
     let g = unsafe &*x.g;
+    let sk = unsafe &*x.sk;
+    let mk = unsafe &*x.mk;
     let keys = g.units();
     for u in c * UNIT_CHUNK..(c * UNIT_CHUNK + UNIT_CHUNK).min(keys.len()) {
         let k = keys[u];
@@ -1006,13 +1013,10 @@ fn unit_chunk(ctx: *mut void, c: usize) {
         // has no text of its own here, its name key and offset spell symbols (`closure_s<key>_<offset>`),
         // and its line the locations an inlined copy spells.
         let h = if kind == ig::UK_FN || kind == ig::UK_TY || kind == ig::UK_CALL {
-            fnv_mix(unit_hash(p, unsafe &*x.sk, unsafe &*x.mk, k & 0x1FFFFFFFFFFFFFFFu64), kind)
+            fnv_mix(unit_hash(p, sk, mk, k & 0x1FFFFFFFFFFFFFFFu64), kind)
         } else if kind == ig::UK_REC && k as usize < g.recs.len() {
             let r = g.recs.at(k as usize);
-            fnv_mix(
-                unit_hash(p, unsafe &*x.sk, unsafe &*x.mk, r.def.module as u64 << 32 | r.def.node as u64),
-                r.args_len,
-            )
+            fnv_mix(unit_hash(p, sk, mk, r.def.module as u64 << 32 | r.def.node as u64), r.args_len)
         } else {
             kind
         };
@@ -1447,7 +1451,7 @@ pub(package) fn tuc_setup(
         Some(s) => s,
         None => String::new(),
     });
-    let mut r = Rd { sp: t.raw.as_str().ptr(), at: 0, end: t.raw.len(), ok: true };
+    let mut r = Rd { sp: ast::str_bytes(&t.raw), at: 0, end: t.raw.len(), ok: true };
     // A stale image (another header) misses every module; the new image still gets written.
     let same = t.raw.len() != 0 && r.r32() == TUC_MAGIC && r.r32() == TUC_VER && r.r64() == t.hdr && r.r32() as usize == n;
     let mut oraw = Vector::<u64>::new();
@@ -1896,7 +1900,7 @@ pub(package) fn tt_id(p: &loader::Package, tab: &Vector<TtEnt>, cache: &mut Map<
         let mut ty = Ty { kind: TypeKind::TYPE_ERROR, concrete: false };
         let tp = ((&mut ty) as *mut Ty) as *mut u8;
         for b in 0..sizeof(Ty) {
-            unsafe tp[b] = unsafe e.raw[b];
+            unsafe tp[b] = e.raw[b];
         }
         id = a.intern_type(ty);
     } else if e.tag == TT_WRAP {
@@ -1932,11 +1936,11 @@ pub(package) fn tt_id(p: &loader::Package, tab: &Vector<TtEnt>, cache: &mut Map<
             ar[i as usize] = tt_id(p, tab, cache, e.argr[i as usize], am);
         }
         id = if e.kind as TypeKind == TypeKind::TYPE_DYN {
-            a.intern_dyn(e.im as ModuleId, e.idecl, &ar[0], e.n, e.qual)
+            a.intern_dyn(e.im as ModuleId, e.idecl, ar.as_slice()[0..e.n as usize], e.qual)
         } else if e.kind as TypeKind == TypeKind::TYPE_ASSOC {
-            a.intern_assoc(e.im as ModuleId, e.idecl, &ar[0], e.n)
+            a.intern_assoc(e.im as ModuleId, e.idecl, ar.as_slice()[0..e.n as usize])
         } else if e.kind as TypeKind == TypeKind::TYPE_FUNCTION && (e.qual & FN_INST) != 0 {
-            a.intern_closure_inst(e.module as ModuleId, e.lts as NodeId, e.idecl, &ar[0], e.n)
+            a.intern_closure_inst(e.module as ModuleId, e.lts as NodeId, e.idecl, ar.as_slice()[0..e.n as usize])
         } else if e.kind as TypeKind == TypeKind::TYPE_FUNCTION {
             let mut it = TyInstance { module: e.im as ModuleId, decl: e.idecl, n: e.n, lts: e.lts };
             for i in 0..e.n {
@@ -1944,7 +1948,7 @@ pub(package) fn tt_id(p: &loader::Package, tab: &Vector<TtEnt>, cache: &mut Map<
             }
             a.intern_sig_rec(&it, e.qual)
         } else {
-            a.intern_instance(e.im as ModuleId, e.idecl, &ar[0], e.n)
+            a.intern_instance(e.im as ModuleId, e.idecl, ar.as_slice()[0..e.n as usize])
         };
     } else if e.tag == TT_PAT {
         let bt = tt_id(p, tab, cache, e.r0, am);
@@ -2143,13 +2147,13 @@ fn ser_ev_tr(
     }
 }
 
-extend Rd {
+extend<'a> Rd<'a> {
     const fn r8(self: &mut Self) u8 {
         if !self.ok || self.at >= self.end {
             self.ok = false;
             return 0;
         }
-        let v = unsafe self.sp[self.at];
+        let v = self.sp[self.at];
         self.at += 1;
         return v;
     }
@@ -2159,7 +2163,7 @@ extend Rd {
             self.ok = false;
             return 0;
         }
-        let v = (unsafe self.sp[self.at]) as u32 | (unsafe self.sp[self.at + 1]) as u32 << 8 | (unsafe self.sp[self.at + 2]) as u32 << 16 | (unsafe self.sp[self.at + 3]) as u32 << 24;
+        let v = self.sp[self.at] as u32 | self.sp[self.at + 1] as u32 << 8 | self.sp[self.at + 2] as u32 << 16 | self.sp[self.at + 3] as u32 << 24;
         self.at += 4;
         return v;
     }
@@ -2183,7 +2187,7 @@ extend Rd {
             self.ok = false;
             return;
         }
-        out.push_str(unsafe str::from_raw(self.sp + self.at, n));
+        out.push_bytes(self.sp[self.at..self.at + n]);
         self.at += n;
     }
 
@@ -2343,12 +2347,12 @@ extend Rd {
                 let mut ty = Ty { kind: TypeKind::TYPE_ERROR, concrete: false };
                 let tp = ((&mut ty) as *mut Ty) as *mut u8;
                 for b in 0..sizeof(Ty) {
-                    unsafe tp[b] = unsafe e.raw[b];
+                    unsafe tp[b] = e.raw[b];
                 }
                 if decl_kind(ty.kind) {
                     ty.as_data.decl = dnode(dn, ty.as_data.decl);
                     for b in 0..sizeof(Ty) {
-                        unsafe e.raw[b] = unsafe tp[b];
+                        e.raw[b] = unsafe tp[b];
                     }
                 }
             } else if e.tag == TT_INST {
@@ -2411,9 +2415,9 @@ extend Tuc {
     }
 
     /// A reader over module `m`'s section of the previous image; the caller checked `hit[m]`.
-    pub(package) const fn open(self: &Self, m: usize) Rd {
+    pub(package) const fn open<'a>(self: &'a Self, m: usize) Rd<'a> {
         return Rd {
-            sp: self.raw.as_str().ptr(),
+            sp: ast::str_bytes(&self.raw),
             at: self.soff[m] as usize,
             end: (self.soff[m] + self.slen[m]) as usize,
             ok: true,
@@ -2582,11 +2586,15 @@ extend<'a> CanonHasher<'a> {
         self.mix(ord);
     }
 
+    const fn ast(self: &Self) &'static Ast {
+        return unsafe &*self.a;
+    }
+
     const fn node_ok(self: &Self, id: NodeId) bool {
         if id == NODE_NONE {
             return false;
         }
-        let a = unsafe &*self.a;
+        let a = self.ast();
         if Ast::in_body(id) {
             return (id & ~NODE_BODY) as usize < a.b.nodes.len();
         }
@@ -2594,7 +2602,7 @@ extend<'a> CanonHasher<'a> {
     }
 
     fn mix_attrs(self: &mut Self, owner: NodeId) {
-        let a = unsafe &*self.a;
+        let a = self.ast();
         self.mix(0x41545452535F3031u64);
         for i in 0..a.attrs.len() {
             let at = *a.attrs.at(i);
@@ -2613,7 +2621,7 @@ extend<'a> CanonHasher<'a> {
     }
 
     fn mix_lifetimes(self: &mut Self, owner: NodeId) {
-        let a = unsafe &*self.a;
+        let a = self.ast();
         let lts = a.lifetimes_of(owner);
         self.mix(lts.len);
         for i in 0..lts.len {
@@ -2625,7 +2633,7 @@ extend<'a> CanonHasher<'a> {
     }
 
     fn mix_contracts(self: &mut Self, owner: NodeId) {
-        let a = unsafe &*self.a;
+        let a = self.ast();
         let (cs, ce) = a.contracts_of(owner);
         self.mix(ce - cs);
         for i in cs..ce {
@@ -2642,7 +2650,7 @@ extend<'a> CanonHasher<'a> {
         if !self.node_ok(callee) {
             return false;
         }
-        let a = unsafe &*self.a;
+        let a = self.ast();
         let n = a.at_const(callee);
         if n.kind != NodeKind::NODE_IDENTIFIER {
             return false;
@@ -2656,7 +2664,7 @@ extend<'a> CanonHasher<'a> {
     }
 
     fn hash_list(self: &mut Self, list: NodeList, depth: u32) {
-        let a = unsafe &*self.a;
+        let a = self.ast();
         self.mix(list.len);
         for i in 0..list.len {
             self.hash_node(a.list(list)[i as usize], depth + 1);
@@ -2668,7 +2676,7 @@ extend<'a> CanonHasher<'a> {
             self.mix(0);
             return;
         }
-        let a = unsafe &*self.a;
+        let a = self.ast();
         let fd = a.ext(fn_node).function;
         self.locals.clear();
         self.next_local = 1;
@@ -2740,7 +2748,7 @@ extend<'a> CanonHasher<'a> {
             self.mix(0);
             return;
         }
-        let a = unsafe &*self.a;
+        let a = self.ast();
         let n = *a.at_const(id);
         self.mix(n.kind as u64 + 1);
         switch n.kind {
@@ -3058,7 +3066,7 @@ extend<'a> CanonHasher<'a> {
     }
 
     fn hash_module_ast(self: &mut Self) {
-        let a = unsafe &*self.a;
+        let a = self.ast();
         if a.nodes.len() == 0 {
             self.mix_tokens_of(tok::Span::new(0, self.src.len() as u32));
             return;

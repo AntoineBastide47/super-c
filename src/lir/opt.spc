@@ -632,6 +632,13 @@ pub(package) struct Opt {
     frz_ptr: Vector<bool>, // `frozen`'s per instruction, whether its value points into a read-only referent
     frz_par: Vector<u32>, // `frozen`'s per instruction, entry parameter index behind nested `O_PTRADD` (NONE)
     frz_off: Vector<i64>, // `frozen`'s per instruction, constant offset from `frz_par` (OFF_ANY)
+    frz_pp: Vector<bool>, // `frozen` scratch: non-entry pointer param read-only flags
+    frz_reach: Vector<bool>, // `frozen` scratch: reachable blocks from entry
+    frz_seen: Vector<bool>, // `frozen` scratch: blocks with an incoming reachable edge
+    frz_qblk: Vector<u32>, // `frozen` scratch: BFS queue
+    ra_dep: Vector<u64>, // `reassoc` scratch: per-block dependency bitsets
+    ra_idepth: Vector<u32>, // `reassoc` scratch: per-block instruction depths
+    ra_ldepth: Vector<u32>, // `reassoc` scratch: chain leaf depths
     pub(package) mark: Vector<u32>,
     hdr: Vector<bool>, // per block, whether it heads a loop (`thread`)
     preader: Vector<u32>, // per block parameter, the block outside its own that reads it (`thread`)
@@ -2158,8 +2165,7 @@ extend Opt {
         // dominators stand for the walk that follows it, and for `thread` when it promotes nothing.
         self.tables(pk, b, K_DOM);
         let own = if self.shares(b) {
-            let r = unsafe &*self.shared;
-            Some(replace(&mut self.prom, r.proms.take().unwrap_or(pr::Promoter::new())))
+            Some(replace(&mut self.prom, self.shared_ref().proms.take().unwrap_or(pr::Promoter::new())))
         } else {
             Option::<pr::Promoter>::None
         };
@@ -2186,8 +2192,8 @@ extend Opt {
             &mut self.pbody,
         );
         if let Some(x) = own {
-            let r = unsafe &*self.shared;
-            r.proms.give(replace(&mut self.prom, x));
+            let prev = replace(&mut self.prom, x);
+            self.shared_ref().proms.give(prev);
         }
         if !promoted {
             self.cl_prom = self.ep;
@@ -2230,8 +2236,7 @@ extend Opt {
         if b.slots.len() != 0 && self.promote && self.cl_prom != self.ep {
             self.tables(pk, b, K_DOM);
             let own = if self.shares(b) {
-                let r = unsafe &*self.shared;
-                Some(replace(&mut self.prom, r.proms.take().unwrap_or(pr::Promoter::new())))
+                Some(replace(&mut self.prom, self.shared_ref().proms.take().unwrap_or(pr::Promoter::new())))
             } else {
                 Option::<pr::Promoter>::None
             };
@@ -2258,8 +2263,8 @@ extend Opt {
                 &mut self.pbody,
             );
             if let Some(x) = own {
-                let r = unsafe &*self.shared;
-                r.proms.give(replace(&mut self.prom, x));
+                let prev = replace(&mut self.prom, x);
+                self.shared_ref().proms.give(prev);
             }
             if promoted {
                 let nb = replace(&mut self.pbody, Body::empty());
@@ -2420,8 +2425,7 @@ extend Opt {
         }
         let before = self.weigh(pk, b);
         let own = if self.shares(b) {
-            let r = unsafe &*self.shared;
-            Some(replace(&mut self.slp, r.slps.take().unwrap_or(sl::Slp::new())))
+            Some(replace(&mut self.slp, self.shared_ref().slps.take().unwrap_or(sl::Slp::new())))
         } else {
             Option::<sl::Slp>::None
         };
@@ -2496,11 +2500,15 @@ extend Opt {
         return Some(saved);
     }
 
+    const fn shared_ref(self: &Self) &Pools {
+        return unsafe &*self.shared;
+    }
+
     // The packing's scratch back to the run that lent it (`Pools::slps`), the scratch's own (`own`) in its place.
     fn slp_done(self: &mut Self, own: Option<sl::Slp>) {
         if let Some(x) = own {
-            let r = unsafe &*self.shared;
-            r.slps.give(replace(&mut self.slp, x));
+            let prev = replace(&mut self.slp, x);
+            self.shared_ref().slps.give(prev);
         }
     }
 
@@ -5187,9 +5195,9 @@ extend Opt {
             }
         }
         let mut changed = false;
-        let mut dep = Vector::<u64>::new();
-        let mut idepth = Vector::<u32>::new();
-        let mut ldepth = Vector::<u32>::new();
+        let mut dep = replace(&mut self.ra_dep, Vector::<u64>::new());
+        let mut idepth = replace(&mut self.ra_idepth, Vector::<u32>::new());
+        let mut ldepth = replace(&mut self.ra_ldepth, Vector::<u32>::new());
         let mut cand_pv: [Value; 64] = [VNONE; 64];
         let mut cand_arg: [Value; 64] = [VNONE; 64];
         let nb = b.blocks.len();
@@ -5550,6 +5558,9 @@ extend Opt {
                 let _ = self.regroup_chain(b, k as u32, r, kind, bits, &ldepth, true);
             }
         }
+        self.ra_dep = dep;
+        self.ra_idepth = idepth;
+        self.ra_ldepth = ldepth;
         if changed {
             self.rebuild(pk, b);
         }
@@ -9035,7 +9046,17 @@ extend Opt {
             fill(&mut self.aobj, b.insts.len(), NONE);
             let has_load = (self.body_ops & OF_LOAD) != 0;
             if has_load {
-                frozen(b, &mut self.frz, &mut self.frz_ptr, &mut self.frz_par, &mut self.frz_off);
+                frozen(
+                    b,
+                    &mut self.frz,
+                    &mut self.frz_ptr,
+                    &mut self.frz_par,
+                    &mut self.frz_off,
+                    &mut self.frz_pp,
+                    &mut self.frz_reach,
+                    &mut self.frz_seen,
+                    &mut self.frz_qblk,
+                );
             } else {
                 self.frz.truncate(0);
             }
@@ -17000,14 +17021,6 @@ extend Opt {
         fill(&mut self.puser, b.params.len(), NONE);
         fill(&mut self.preader, b.params.len(), NONE);
         fill(&mut self.ireader, b.insts.len(), NONE);
-        let ops_p = self.ops.as_ptr();
-        let ic_p = self.icount.as_mut_ptr();
-        let pc_p = self.pcount.as_mut_ptr();
-        let pu_p = self.puser.as_mut_ptr();
-        let pr_p = self.preader.as_mut_ptr();
-        let ir_p = self.ireader.as_mut_ptr();
-        let pb_p = self.pblock.as_ptr();
-        let bo_p = self.blk_of.as_ptr();
         for k in 0..nb {
             let bk = b.blocks[k];
             let k32 = k as u32;
@@ -17016,19 +17029,19 @@ extend Opt {
                 let u0 = self.ops_at[i as usize];
                 let u1 = self.ops_at[i as usize + 1];
                 for u in u0..u1 {
-                    let v = unsafe ops_p[u as usize];
+                    let v = self.ops[u as usize];
                     if unlikely(v == VNONE) {
                         continue;
                     }
                     if (v & VPARAM) != 0 {
                         let q = (v & ~VPARAM) as usize;
-                        let pc = unsafe pc_p[q];
-                        unsafe pc_p[q] = pc + (pc < 2) as u8;
-                        unsafe pu_p[q] = i;
-                        if unsafe pb_p[q] != k32 {
-                            let old = unsafe pr_p[q];
+                        let pc = self.pcount[q];
+                        self.pcount[q] = pc + (pc < 2) as u8;
+                        self.puser[q] = i;
+                        if self.pblock[q] != k32 {
+                            let old = self.preader[q];
                             if old != k32 && old != MULTI {
-                                unsafe pr_p[q] = if !k_reach {
+                                self.preader[q] = if !k_reach {
                                     MULTI
                                 } else if old == NONE {
                                     k32
@@ -17040,13 +17053,13 @@ extend Opt {
                     } else {
                         let x = (v & ~VFLAG) as usize;
                         if count {
-                            let ic = unsafe ic_p[x];
-                            unsafe ic_p[x] = ic + (ic < 2) as u8;
+                            let ic = self.icount[x];
+                            self.icount[x] = ic + (ic < 2) as u8;
                         }
-                        if unsafe bo_p[x] != k32 {
-                            let old = unsafe ir_p[x];
+                        if self.blk_of[x] != k32 {
+                            let old = self.ireader[x];
                             if old != k32 && old != MULTI {
-                                unsafe ir_p[x] = if !k_reach {
+                                self.ireader[x] = if !k_reach {
                                     MULTI
                                 } else if old == NONE {
                                     k32
@@ -17060,7 +17073,6 @@ extend Opt {
             }
         }
         if count_or {
-            let or_p = self.in_or.as_mut_ptr();
             for k in 0..nb {
                 if (self.blk_ops[k] & OF_OR) == 0 {
                     continue;
@@ -17071,9 +17083,9 @@ extend Opt {
                         continue;
                     }
                     for u in self.ops_at[i as usize]..self.ops_at[i as usize + 1] {
-                        let v = unsafe ops_p[u as usize];
+                        let v = self.ops[u as usize];
                         if (v & VPARAM) == 0 {
-                            unsafe or_p[(v & ~VFLAG) as usize] = true;
+                            self.in_or[(v & ~VFLAG) as usize] = true;
                         }
                     }
                 }
@@ -31201,7 +31213,7 @@ extend Opt {
             return v;
         }
         let idx = ast::pick((v & VPARAM) != 0, ni + (v & ~VPARAM) as usize, (v & ~VFLAG) as usize);
-        return unsafe self.newidx.as_ptr()[idx] | v & VFLAG;
+        return self.newidx[idx] | v & VFLAG;
     }
 
     fn emit(self: &mut Self, b: &mut Body, i: u32) {
@@ -37591,7 +37603,17 @@ const fn field_range_of(b: &Body, t: Inst) Option<(bool, u64, u64)> {
 // (`REF_READONLY`): through the parameter, or a view's (`REF_INNER`) pointer at its offset 0, then
 // offsets of either (`ptradd`, a `select` of two). One pass in order: a pointer defined after its use
 // counts as none. `fp` holds, per instruction, whether its value points into such a referent.
-fn frozen(b: &Body, out: &mut Vector<bool>, fp: &mut Vector<bool>, fpar: &mut Vector<u32>, foff: &mut Vector<i64>) {
+fn frozen(
+    b: &Body,
+    out: &mut Vector<bool>,
+    fp: &mut Vector<bool>,
+    fpar: &mut Vector<u32>,
+    foff: &mut Vector<i64>,
+    pp: &mut Vector<bool>,
+    reach: &mut Vector<bool>,
+    seen_blk: &mut Vector<bool>,
+    qblk: &mut Vector<u32>,
+) {
     let ni = b.insts.len();
     out.truncate(0);
     out.resize_default(ni);
@@ -37605,7 +37627,6 @@ fn frozen(b: &Body, out: &mut Vector<bool>, fp: &mut Vector<bool>, fpar: &mut Ve
     }
     let np = b.params.len();
     let nb = b.blocks.len();
-    let mut pp = Vector::<bool>::new();
     let mut has_nonentry_ptr = false;
     if np > e.param_len as usize {
         for k in 1..nb {
@@ -37621,13 +37642,11 @@ fn frozen(b: &Body, out: &mut Vector<bool>, fp: &mut Vector<bool>, fpar: &mut Ve
             }
         }
     }
-    let mut reach = Vector::<bool>::new();
-    let mut seen_blk = Vector::<bool>::new();
     if has_nonentry_ptr {
-        pp.resize_default(np);
-        reach.resize_default(nb);
-        seen_blk.resize_default(nb);
-        let mut qblk = Vector::<u32>::new();
+        fill(pp, np, false);
+        fill(reach, nb, false);
+        fill(seen_blk, nb, false);
+        qblk.truncate(0);
         reach[0] = true;
         qblk.push(0);
         let mut qi: usize = 0;
@@ -46107,7 +46126,7 @@ pub(package) fn outline_cold_args(pk: &mut Package) {
         return;
     }
     let owner = pk.body_owners();
-    let mut sites = Vector::<ColdArgSite>::new();
+    let mut sites = Vector::<ColdArgSite>::with_capacity(nb.min(2048));
     for bi in 0..nb {
         let cs = if bi < owner.len() {
             owner[bi]
@@ -46243,6 +46262,12 @@ pub(package) fn outline_cold_args(pk: &mut Package) {
     let mut done = Vector::<bool>::new();
     fill(&mut done, sites.len(), false);
     let mut added = Vector::<Body>::new();
+    let mut grp = Vector::<usize>::new();
+    let mut wps = Vector::<u32>::new();
+    let mut wptys = Vector::<u8>::new();
+    let mut cargs = Vector::<Value>::with_capacity(8);
+    let mut cps = Vector::<u32>::with_capacity(8);
+    let mut nargs = Vector::<Value>::with_capacity(8);
     let base_nb = pk.bodies.len();
     let mut gs: usize = 0;
     while gs < sites.len() {
@@ -46259,7 +46284,7 @@ pub(package) fn outline_cold_args(pk: &mut Package) {
                     continue;
                 }
                 let rep = sites[si];
-                let mut grp = Vector::<usize>::new();
+                grp.truncate(0);
                 grp.push(si);
                 for sj in si + 1..ge {
                     if !done[sj] && same_cold_arg_key(&rep, &sites[sj]) {
@@ -46284,8 +46309,8 @@ pub(package) fn outline_cold_args(pk: &mut Package) {
                 let mut wb = Body::empty();
                 wb.lines.push(Loc { file: 0, line: 0, col: 0 });
                 wb.cpu = pk.cpu;
-                let mut wps = Vector::<u32>::new();
-                let mut wptys = Vector::<u8>::new();
+                wps.truncate(0);
+                wptys.truncate(0);
                 for q in 0..rep.nargs as usize {
                     if rep.ckind[q] == 0 {
                         wps.push(rep.psig[q]);
@@ -46296,8 +46321,8 @@ pub(package) fn outline_cold_args(pk: &mut Package) {
                 wb.sig = wsig;
                 let b0 = wb.add_block(&wptys);
                 wb.begin(b0);
-                let mut cargs = Vector::<Value>::with_capacity(rep.nargs as usize);
-                let mut cps = Vector::<u32>::with_capacity(rep.nargs as usize);
+                cargs.truncate(0);
+                cps.truncate(0);
                 let mut vpi: u32 = 0;
                 for q in 0..rep.nargs as usize {
                     cps.push(rep.psig[q]);
@@ -46347,7 +46372,7 @@ pub(package) fn outline_cold_args(pk: &mut Package) {
                     let st = sites[grp[gi]];
                     let cb = pk.bodies.index_mut(st.body as usize);
                     let ct = cb.insts[st.inst as usize];
-                    let mut nargs = Vector::<Value>::with_capacity(wps.len());
+                    nargs.truncate(0);
                     for q in 0..st.nargs as usize {
                         if st.ckind[q] == 0 {
                             nargs.push(cb.pool[(ct.c + q as u32) as usize]);

@@ -140,7 +140,7 @@ const FW_TRUE: u8 = 2;
 
 // A tuple member's fdecl is a bare type node (not NODE_FIELD); its move path is keyed positionally.
 fn tuple_member_child(ow: &bf::Owner, forest: &mp::MoveForest, root: u32, m: ModuleId, fdecl: NodeId, idx: u32) u32 {
-    if fdecl != NODE_NONE && unsafe (*ow.pkg).module_ast_const(m).at_const(fdecl).kind != NodeKind::NODE_FIELD {
+    if fdecl != NODE_NONE && ow.p().module_ast_const(m).at_const(fdecl).kind != NodeKind::NODE_FIELD {
         return forest.tuple_child(root, idx);
     }
     return forest.field_child(root, fdecl);
@@ -205,7 +205,7 @@ extend ElabCtx {
 /// the local's type is skipped; the storage class is tested before the ownership oracle, whose
 /// answer for a generic type is not memoized.
 pub(package) fn assign_may_schedule(ow: &mut bf::Owner, b: &ir::CoreBody) bool {
-    let a = unsafe (*ow.pkg).module_ast_const(b.module);
+    let a = ow.p().module_ast_const(b.module);
     for si in 0..b.stmts_len() {
         let s = b.stmt(si as u32);
         if s.kind == ir::ST_ASSIGN {
@@ -301,7 +301,7 @@ pub(package) fn elaborate_into(
                 // stores through raw pointers are unsafe storage and never auto-free
                 let pl0 = b.place(s.place);
                 if pl0.ty != TYPE_NONE && ow.owns(b.owner, b.module, pl0.ty) {
-                    let a0 = unsafe (*ow.pkg).module_ast_const(b.module);
+                    let a0 = ow.p().module_ast_const(b.module);
                     let cls0 = place_over_class(a0, b, &pl0);
                     if cls0 != 0 {
                         // fully tracked places answer from their own path; cut chains (through a
@@ -1675,7 +1675,7 @@ pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> 
     // every call (see `Lowerer::lower_closure_body`).
     let mut cap_lo: u32 = 0xFFFFFFFFu32;
     let mut cap_hi: u32 = 0;
-    let oa = unsafe (*ow.pkg).module_ast_const(b.owner.module);
+    let oa = ow.p().module_ast_const(b.owner.module);
     if b.owner.node != NODE_NONE && oa.at_const(b.owner.node).kind == NodeKind::NODE_CLOSURE {
         cap_lo = b.returns + oa.ext(b.owner.node).closure.params.len;
         cap_hi = b.returns + b.args;

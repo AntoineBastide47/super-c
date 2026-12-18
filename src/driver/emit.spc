@@ -99,9 +99,9 @@ const DEMAND_CAP: usize = 200000;
 
 // Dead-module pruning of the emit set: a live module reaches its own decls + everything it references.
 // `row` is one module's edge bit row.
-const fn mark_live(row: *mut u64, n: usize, m: ModuleId) {
+const fn mark_live(row: []mut u64, n: usize, m: ModuleId) {
     if m as usize < n {
-        unsafe row[m as usize / 64] |= 1u64 << (m as u64 & 63);
+        row[m as usize / 64] |= 1u64 << (m as u64 & 63);
     }
 }
 
@@ -128,7 +128,7 @@ fn ast_type_mentions_builtin(p: &loader::Package, am: ModuleId, t: TypeId) bool 
     return false;
 }
 
-fn mark_type_modules(p: &loader::Package, am: ModuleId, t: TypeId, row: *mut u64) {
+fn mark_type_modules(p: &loader::Package, am: ModuleId, t: TypeId, row: []mut u64) {
     if t == TYPE_NONE {
         return;
     }
@@ -172,12 +172,13 @@ extend TypeMarks {
         if t == TYPE_NONE || (t & TYPE_PROV) != 0 || self.state[t as usize] != TM_UNSET {
             return;
         }
-        mark_type_modules(p, am, t, unsafe (self.rows.as_mut_ptr() + t as usize * self.w));
+        let r0 = t as usize * self.w;
+        mark_type_modules(p, am, t, self.rows.as_mut_slice()[r0..r0 + self.w]);
         self.state.set(t as usize, pick(ast_type_mentions_builtin(p, am, t), TM_CORE, TM_SET));
     }
 
     // Mark what type `t` of module `am` keeps live in `row`.
-    fn mark(self: &Self, p: &loader::Package, am: ModuleId, t: TypeId, core: bool, row: *mut u64) {
+    fn mark(self: &Self, p: &loader::Package, am: ModuleId, t: TypeId, core: bool, row: []mut u64) {
         if t == TYPE_NONE {
             return;
         }
@@ -191,7 +192,7 @@ extend TypeMarks {
         }
         let r0 = t as usize * self.w;
         for k in 0..self.w {
-            unsafe row[k] |= self.rows[r0 + k];
+            row[k] |= self.rows[r0 + k];
         }
         if core && p.core_seeded && self.state[t as usize] == TM_CORE {
             mark_live(row, p.modules.len(), p.core_module);
@@ -225,7 +226,7 @@ fn type_marks_fill(p: &loader::Package, m: usize, tm: &mut TypeMarks) {
 // One module's outgoing liveness edges, written as a bit row. Pure reads of frozen pools and of the
 // filled type rows, so the rows compute in parallel; the closure walk over them is order-insensitive
 // (a set union).
-fn emit_live_row(p: &loader::Package, tm: &TypeMarks, m: usize, row: *mut u64) {
+fn emit_live_row(p: &loader::Package, tm: &TypeMarks, m: usize, row: []mut u64) {
     let n = p.modules.len();
     let a = p.module_ast_const(m as ModuleId);
     // The module arena's resolutions (declarations, signatures, constants, pinned bodies, import
@@ -278,7 +279,7 @@ fn emit_live_row(p: &loader::Package, tm: &TypeMarks, m: usize, row: *mut u64) {
 }
 
 // The modules type argument `t` of a recorded instantiation in module `m` keeps live.
-fn mono_live_arg(p: &loader::Package, m: usize, t: TypeId, row: *mut u64) {
+fn mono_live_arg(p: &loader::Package, m: usize, t: TypeId, row: []mut u64) {
     mark_type_modules(p, m as ModuleId, t, row);
     if p.core_seeded && ast_type_mentions_builtin(p, m as ModuleId, t) {
         mark_live(row, p.modules.len(), p.core_module);
@@ -300,7 +301,7 @@ fn live_job(raw: *mut void, j: u32) {
         unsafe &*(c.p as *const loader::Package),
         unsafe &*(c.tm as *const TypeMarks),
         m,
-        unsafe (c.rows + m * c.w),
+        unsafe SliceMut::<u64> { ptr: c.rows + m * c.w, len: c.w },
     );
 }
 
@@ -401,7 +402,7 @@ fn compute_emit_live(p: &loader::Package) Vector<bool> {
     } else {
         for m in 0..n {
             if p.modules[m].has_ast {
-                emit_live_row(p, &tm, m, unsafe (rows.as_mut_ptr() + m * w));
+                emit_live_row(p, &tm, m, rows.as_mut_slice()[m * w..(m + 1) * w]);
             }
         }
     }
@@ -512,11 +513,11 @@ fn discharge_obligations(p: &mut loader::Package, n: usize, dup_done: bool, dup_
             let pkg = p as *mut loader::Package;
             let m = &mut p.modules[i];
             let mut t = tc::TypeChecker::new(m.ast.get_mut(), &m.source, pkg);
-            if t.discharge_foreign_obligations(starts.as_ptr()) {
+            if t.discharge_foreign_obligations(&starts) {
                 grew = true;
             }
             if any_obs {
-                t.discharge_conformance_obligations(starts.as_ptr(), ends.as_ptr());
+                t.discharge_conformance_obligations(&starts, &ends);
             }
             if t.has_errors() {
                 t.errors.finalize(&m.source, &m.file);
@@ -757,7 +758,7 @@ fn tc_item(st: &TcStage, it: loader::ItemId, meta: loader::ItemMeta) {
     *unsafe &mut *(st.tail + m) = replace(&mut tck.errors, diag::Errors::new());
     *unsafe &mut *(st.orphans + m) = replace(&mut tck.orphan_errs, Vector::<diag::Errors>::new());
     tck.bc_record_ret_attr();
-    gitems::module_edges(unsafe &*st.p, m, unsafe &*st.spans, unsafe &mut *(st.edges + m), gitems::BODY_EDGE);
+    gitems::module_edges(p, m, unsafe &*st.spans, unsafe &mut *(st.edges + m), gitems::BODY_EDGE);
     chk.clear();
 }
 
@@ -2564,7 +2565,9 @@ fn cemit_layout_asserts(
             let it = *p.modules[(recs.rec[k] >> 32) as usize].ast.get_ref().used_instance(
                 (recs.rec[k] & 0xFFFFFFFF) as usize,
             );
-            tids.push(p.modules[m as usize].ast.get_mut().intern_instance(it.module, it.decl, &it.args[0], it.n));
+            tids.push(
+                p.modules[m as usize].ast.get_mut().intern_instance(it.module, it.decl, it.args[0..it.n as usize]),
+            );
         }
         tids.sort();
         tids.dedup();
@@ -2817,13 +2820,17 @@ fn cemit_take_body(
         return true;
     }
     // A feature clone's body, its kept lowering taken by its own emission: the inline store's copy.
-    if !closure && unsafe (&*p).inl_store != null {
-        let vb = unsafe (*((&*p).inl_store as *const inl::InlineStore)).vec_body(DefId { module: m, node: nid });
-        if vb != null {
-            lw_out.body = irc::CoreBody::compact_from(unsafe &*vb);
-            pr.count(prb::C_TAKEN, 1);
-            pr.stop(prb::P_ACQUIRE, am);
-            return true;
+    if !closure {
+        let pk = unsafe &*p;
+        if pk.inl_store != null {
+            if let Some(vb) = (unsafe &*(pk.inl_store as *const inl::InlineStore)).vec_body_ref(
+                DefId { module: m, node: nid },
+            ) {
+                lw_out.body = irc::CoreBody::compact_from(vb);
+                pr.count(prb::C_TAKEN, 1);
+                pr.stop(prb::P_ACQUIRE, am);
+                return true;
+            }
         }
     }
     let ok = if closure {
@@ -3539,7 +3546,7 @@ fn bound_variant_in(cem: &mut cbe::CEmit, dow: &mut DropCtx, base: &irl::Lowerer
 > {
     let mut sites = Vector::<BoundSite>::new();
     dow.inl.only_fixed = !inl::holds_vector(&base.body, base.p());
-    bound_calls(cem, dow, base.pkg, &base.body, &mut sites);
+    bound_calls(cem, dow, base.p(), &base.body, &mut sites);
     dow.inl.only_fixed = false;
     if sites.len() == 0 {
         return None;
@@ -3588,7 +3595,7 @@ fn bind_calls(
 
 fn bind_rounds(cem: &mut cbe::CEmit, dow: &mut DropCtx, lw: &mut irl::Lowerer, sites: &mut Vector<BoundSite>) {
     for r in 0..inl::MAX_DEPTH {
-        bound_calls(cem, dow, lw.pkg, &lw.body, sites);
+        bound_calls(cem, dow, lw.p(), &lw.body, sites);
         if r == 0 && sites.len() == 0 {
             return;
         }
@@ -3635,7 +3642,7 @@ struct BoundSite {
 fn bound_calls(
     cem: &mut cbe::CEmit,
     dow: &DropCtx,
-    pkg: *const loader::Package,
+    pkg: &loader::Package,
     b: &irc::CoreBody,
     sites: &mut Vector<BoundSite>,
 ) {
@@ -3644,13 +3651,13 @@ fn bound_calls(
         let t = b.block(i as u32).term;
         let mut rv = TYPE_NONE;
         let md = cem.bound_target(b, &t, &mut rv);
-        if md.node == NODE_NONE || !dow.inl.kept(md) || dow.inl.only_fixed && !dow.inl.fixed_result(unsafe &*pkg, md) && !inl::always_native(
-            unsafe &*pkg,
+        if md.node == NODE_NONE || !dow.inl.kept(md) || dow.inl.only_fixed && !dow.inl.fixed_result(pkg, md) && !inl::always_native(
+            pkg,
             md,
         ) {
             continue;
         }
-        let own = (unsafe (*pkg).module_ast_const(md.module)).ext(md.node).function.generics.len;
+        let own = pkg.module_ast_const(md.module).ext(md.node).function.generics.len;
         if t.targs_len >= own {
             sites.push(BoundSite { blk: i as u32, md: md, recv: rv, own: own });
         }
@@ -5752,8 +5759,9 @@ pub(package) fn cemit_package(
     cdit.breads = p.ce_breads.get();
     if cdit.parent != null {
         // the type check's budgets: a constant it accepted must evaluate here too
-        cdit.build_steps = unsafe (*cdit.parent).build_steps;
-        cdit.build_mem = unsafe (*cdit.parent).build_mem;
+        let par = unsafe &*cdit.parent;
+        cdit.build_steps = par.build_steps;
+        cdit.build_mem = par.build_mem;
     }
     // A native build reads the entries alone (`native_assemble`).
     let mut cdefs = Segs::keeping(!p.native);
@@ -5797,12 +5805,15 @@ pub(package) fn cemit_package(
             // `@unsafe(link_section = "s")` names (as for a function), and for a section entry no
             // sanitizer padding (`SC_SECTION_DATA`).
             let mut csec = String::new();
-            let cua = cda.attr_of(cdef.node, AttrKind::ATTR_UNSAFE);
-            let sec = cua != null && (unsafe (*cua).arg & UNSAFE_LINK_SECTION) != 0;
-            if sec || cda.attr_of(cdef.node, AttrKind::ATTR_USED) != null {
+            let cua = cda.attr_ref(cdef.node, AttrKind::ATTR_UNSAFE);
+            let sec = switch cua {
+                Some(a) => (a.arg & UNSAFE_LINK_SECTION) != 0,
+                None => false,
+            };
+            if sec || cda.attr_ref(cdef.node, AttrKind::ATTR_USED).is_some() {
                 csec.push_str("__attribute__((used");
                 if sec {
-                    let ss = unsafe (*cua).str_span;
+                    let ss = cua.unwrap().str_span;
                     csec.push_str(", section(\"");
                     csec.push_str(
                         p.modules[cdef.module as usize].source.as_str().slice(ss.start as usize, ss.end as usize),
@@ -5895,13 +5906,12 @@ pub(package) fn cemit_package(
             let mut lal: u64 = 0;
             if cem.lir.is_some() {
                 lro = cem.stat_ro(cdef, em2, cty);
-                ltls = cda.attr_of(cdef.node, AttrKind::ATTR_THREAD_LOCAL) != null;
-                let at = cda.attr_of(cdef.node, AttrKind::ATTR_ALIGN);
-                if at != null {
-                    lal = if unsafe (*at).expr {
+                ltls = cda.attr_ref(cdef.node, AttrKind::ATTR_THREAD_LOCAL).is_some();
+                if let Some(at) = cda.attr_ref(cdef.node, AttrKind::ATTR_ALIGN) {
+                    lal = if at.expr {
                         cda.attr_value(cdef.node, AttrKind::ATTR_ALIGN).v
                     } else {
-                        unsafe (*at).arg
+                        at.arg
                     };
                 }
             }
@@ -6765,13 +6775,14 @@ pub(package) fn publish_checkpoint(p: &mut loader::Package, keep: *mut irl::Keep
     }
     if keep != null {
         let t0 = std::parallel::platform::now_ns();
-        let n9 = unsafe (&mut *keep).remap_types(p);
+        let kp = unsafe &mut *keep;
+        let n9 = kp.remap_types(p);
         if stdlib::getenv("SC_TYPE_STATS") != null {
             eprintln(
                 "type-stats: publication {} remapped {} of {} kept bodies in {} us",
                 p.publications,
                 n9,
-                unsafe (&*keep).kept.len(),
+                kp.kept.len(),
                 (std::parallel::platform::now_ns() - t0) / 1000,
             );
         }
@@ -8211,9 +8222,9 @@ fn extern_block_aliases(
         let id = a.list(items)[j as usize];
         let k = a.at_const(id).kind;
         c.clear();
-        if k == NodeKind::NODE_FUNCTION || k == NodeKind::NODE_CONST && a.at_const(id).as_const_def().is_extern && !unsafe a.at_const(
+        if k == NodeKind::NODE_FUNCTION || k == NodeKind::NODE_CONST && a.at_const(id).as_const_def().is_extern && !a.at_const(
             id,
-        ).as_data.const_def.c_macro {
+        ).as_const_def().c_macro {
             // `Mangler::fn_sym` and `Mangler::const_sym`: the pin, else the name.
             let mut pin = a.attr_ref(id, AttrKind::ATTR_IMPORT);
             if pin.is_none() {
@@ -8636,8 +8647,9 @@ struct DropCtx {
 
 extend DropCtx {
     fn new(p: *const loader::Package) DropCtx {
+        let pk = unsafe &*p;
         let mut bce = bce::Bce::new();
-        bce.rep = unsafe (&*p).opt_rep;
+        bce.rep = pk.opt_rep;
         return DropCtx {
             ow: bfx::Owner::new(p),
             forest: bmp::MoveForest::empty(),
@@ -8645,13 +8657,13 @@ extend DropCtx {
             cfg: bdf::Cfg::empty(),
             mv: bdf::MoveFlow::empty(),
             el: ird::ElabCtx::empty(),
-            inl: inl::InlineCtx::new((unsafe (&*p).inl_store) as *const inl::InlineStore),
-            lir_inlines: unsafe (&*p).native && unsafe (&*p).lir_opt,
+            inl: inl::InlineCtx::new(pk.inl_store as *const inl::InlineStore),
+            lir_inlines: pk.native && pk.lir_opt,
             bce: bce,
             core_ir: stdlib::getenv("SC_CORE_IR") != null,
             bce_stats: stdlib::getenv("SC_BCE_STATS") != null,
             validate: stdlib::getenv("SC_BC_VALIDATE") != null,
-            proved: (unsafe (&*p).cg & bman::CG_NO_PROVE) == 0,
+            proved: (pk.cg & bman::CG_NO_PROVE) == 0,
             pr: prb::Probe::new(stdlib::getenv("SC_CEMIT_STATS") != null, stdlib::getenv("SC_BUILD_MEM") != null),
             lay: lay::Svc::new(p),
             lc: lw::LCaches::new(),
@@ -8720,7 +8732,8 @@ extend DropCtx {
         // a call of the function to itself that an `ensures` check kept from the tail becomes a jump then
         // (the borrow pass left such a body as it is).
         if lw.body.contracts.len() != 0 {
-            let checks = unsafe (&*lw.pkg).contract_checks_run(lw.body.module);
+            let pk = lw.p();
+            let checks = pk.contract_checks_run(lw.body.module);
             if checks && self.proved {
                 // A proved `ensures` check after a tail call of the function to itself leaves with
                 // the jump, so the checked build recurses in constant stack too.
@@ -8735,7 +8748,6 @@ extend DropCtx {
                     ir_ct::skip_tail_ensures(&mut lw.body, &conv);
                 }
             }
-            let pk = unsafe &*lw.pkg;
             let ra = req_ast(pk, &lw.body);
             if ra != null && lw.body.contracts.len() != 0 {
                 note_kept_owns_disjoint(pk, &mut lw.body);
@@ -8755,7 +8767,7 @@ extend DropCtx {
                 eprint("{} owner {}:{}\n", iline.as_str(), lw.body.module, lw.body.owner.node);
             }
             if ist.inlined != 0 && self.core_ir {
-                let tp9 = unsafe (*lw.pkg).module_ast_const(lw.body.module).type_bound();
+                let tp9 = lw.p().module_ast_const(lw.body.module).type_bound();
                 let iv9 = irv::verify(&lw.body, tp9, lw.pkg);
                 if iv9.len() != 0 {
                     eprintln("SC_CORE_IR: inline verify: {}", iv9);
@@ -9801,17 +9813,17 @@ const ANY_HOME: u32 = 0xFFFFFFFE;
 /// no file depends on the declarations of types it does not spell.
 // Scan forward in `text` from `*i` for the next declared identifier key in `keys`,
 // updating paren nesting `*depth` when non-null; returns `0xFFFFFFFF` at end of text.
-fn c_next_key(filt: &Vector<u64>, keys: &Map<u64, u32>, text: str, i: &mut usize, depth: *mut u32) u32 {
+fn c_next_key(filt: &Vector<u64>, keys: &Map<u64, u32>, text: str, i: &mut usize, track_depth: bool, depth: &mut u32) u32 {
     let n = text.len();
     while *i < n {
         let c = text.byte_at(*i);
         let cls = c_class(c);
         if cls != C_IDENT {
-            if depth != null {
+            if track_depth {
                 if c == b'(' {
-                    unsafe *depth += 1;
-                } else if c == b')' && unsafe *depth > 0 {
-                    unsafe *depth -= 1;
+                    *depth += 1;
+                } else if c == b')' && *depth > 0 {
+                    *depth -= 1;
                 }
             }
             *i = if cls == C_OPEN {
@@ -9903,8 +9915,9 @@ extend FwdDecls {
         self.serial += 1;
         self.hits.clear();
         let mut i: usize = 0;
+        let mut dummy: u32 = 0;
         loop {
-            let k = c_next_key(&self.filt, &self.keys, text, &mut i, null);
+            let k = c_next_key(&self.filt, &self.keys, text, &mut i, false, &mut dummy);
             if k == 0xFFFFFFFF {
                 break;
             }
@@ -9937,7 +9950,7 @@ extend FwdDecls {
         let mut i: usize = 0;
         let mut depth: u32 = 0;
         loop {
-            let k = c_next_key(&self.filt, &self.keys, text, &mut i, &mut depth);
+            let k = c_next_key(&self.filt, &self.keys, text, &mut i, true, &mut depth);
             if k == 0xFFFFFFFF {
                 break;
             }
@@ -10343,8 +10356,9 @@ extend XDecls {
     // with `serial` yet, and mark it.
     fn spells(self: &Self, text: str, stamp: &mut Vector<u32>, serial: u32, out: &mut Vector<u32>) {
         let mut i: usize = 0;
+        let mut dummy: u32 = 0;
         loop {
-            let k = c_next_key(&self.filt, &self.keys, text, &mut i, null);
+            let k = c_next_key(&self.filt, &self.keys, text, &mut i, false, &mut dummy);
             if k == 0xFFFFFFFF {
                 break;
             }
@@ -13558,8 +13572,7 @@ fn nat_shared_obj_write(
         buf.extend_from_slice(obj[0..obj.len()]);
     }
     let tmp = format("{}.{}.{}.tmp", path, process::pid().unwrap_or(0), wid);
-    let body = unsafe str::from_raw(buf.as_ptr(), buf.len());
-    let _ = settle(&tmp, path, write_file_parts(&tmp, body, ""));
+    let _ = settle(&tmp, path, write_file_bytes(&tmp, &buf, str_bytes("")));
 }
 
 // Codegen-only base hash for `nat_piece_key`: covers every compiler/target/package setting that
@@ -13590,18 +13603,23 @@ struct NatSyms {
 }
 
 fn nat_task(t: NatTask, syms: &NatSyms, wid: usize) {
+    let pk = unsafe &*t.pk;
     let fs = unsafe &*t.fs;
     let ds = unsafe &*t.ds;
+    let text = unsafe (*t.text).as_str();
+    let bytes = unsafe &mut *t.bytes;
+    let chash = unsafe &mut *t.chash;
+    let ok = unsafe &mut *t.ok;
     prt::preempt_mask_enter();
-    let key = nat_piece_key(unsafe &*t.pk, t.os, t.isa, fs, ds, unsafe (*t.text).as_str(), t.base, t.my_scc, t.my_part);
+    let key = nat_piece_key(pk, t.os, t.isa, fs, ds, text, t.base, t.my_scc, t.my_part);
     unsafe *t.key = key;
     if key != 0 && key == t.want {
         if let Some(b) = lku::read(unsafe (*t.path).as_str()) {
             if nat_bytes_hash(&b) == t.want_h {
-                unsafe *t.bytes = b;
-                unsafe *t.chash = t.want_h;
+                *bytes = b;
+                *chash = t.want_h;
                 unsafe *t.reuse = 1;
-                unsafe *t.ok = true;
+                *ok = true;
                 prt::preempt_mask_exit();
                 return;
             }
@@ -13617,29 +13635,22 @@ fn nat_task(t: NatTask, syms: &NatSyms, wid: usize) {
     } else {
         String::new()
     };
-    if spath.len() != 0 && nat_shared_obj_read(
-        &spath,
-        fs,
-        t.ipra_ptr,
-        t.ipra_len,
-        unsafe &mut *t.bytes,
-        unsafe &mut *t.chash,
-    ) {
+    if spath.len() != 0 && nat_shared_obj_read(&spath, fs, t.ipra_ptr, t.ipra_len, bytes, chash) {
         unsafe *t.reuse = 2;
-        unsafe *t.ok = true;
+        *ok = true;
         prt::preempt_mask_exit();
         return;
     }
     let slot = unsafe &mut *((*syms.slots.get()).as_mut_ptr() + wid);
     let mut sc = replace(slot, Option::<nat::ObjScratch>::None).unwrap_or(nat::ObjScratch::new());
-    unsafe *t.ok = nat::object_with_scratch(
-        unsafe &*t.pk,
+    *ok = nat::object_with_scratch(
+        pk,
         t.os,
         t.isa,
         fs[0..fs.len()],
         ds[0..ds.len()],
-        unsafe (*t.text).as_str(),
-        unsafe &mut *t.bytes,
+        text,
+        bytes,
         unsafe &mut *t.why,
         &mut sc,
         t.ipra_ptr,
@@ -13648,10 +13659,10 @@ fn nat_task(t: NatTask, syms: &NatSyms, wid: usize) {
         t.my_scc,
     );
     *slot = Some(sc);
-    let ch = nat_bytes_hash(unsafe &*t.bytes);
-    unsafe *t.chash = ch;
-    if unsafe *t.ok && spath.len() != 0 && unsafe (*t.bytes).len() != 0 {
-        nat_shared_obj_write(&spath, wid, fs, t.ipra_ptr, t.ipra_len, unsafe &*t.bytes, ch);
+    let ch = nat_bytes_hash(bytes);
+    *chash = ch;
+    if *ok && spath.len() != 0 && bytes.len() != 0 {
+        nat_shared_obj_write(&spath, wid, fs, t.ipra_ptr, t.ipra_len, bytes, ch);
     }
     prt::preempt_mask_exit();
 }
@@ -19358,33 +19369,24 @@ fn prove_cached(
     let mut body_held = Vector::<bool>::new();
     let mut warned: u32 = 0;
     let mut pl = loader::ProofLint { spent: 0, hints: Vector::<loader::ProofHint>::new() };
-    let sb_ptr: *const Vector<bool> = if use_item_cache {
-        &skip_body
+    let sb_slice: []bool = if use_item_cache {
+        skip_body.as_slice()
     } else {
-        null
-    };
-    let br_ptr: *mut Vector<Vector<u64>> = if use_item_cache {
-        &mut body_reads
-    } else {
-        null
-    };
-    let bh_ptr: *mut Vector<bool> = if use_item_cache {
-        &mut body_held
-    } else {
-        null
+        skip_body.as_slice()[0..0]
     };
     let ok = run_prove_kept(
         p,
         keep,
         comp,
         &skip,
-        sb_ptr,
-        &omi,
+        sb_slice,
+        Some(&omi),
         &mut held,
         &mut fresh,
         &mut walked,
-        br_ptr,
-        bh_ptr,
+        use_item_cache,
+        &mut body_reads,
+        &mut body_held,
         &mut warned,
         &mut pl,
     );
@@ -20095,7 +20097,7 @@ fn wide_type_kind(p: &loader::Package, m: ModuleId, ty: TypeId) (u8, u32) {
     if ty == TYPE_NONE || !p.modules.at(m as usize).has_ast {
         return (0, 0);
     }
-    let a = unsafe &*p.module_ast_const(m);
+    let a = p.module_ast_const(m);
     let mut y = *a.type_at(ty);
     if y.kind == TypeKind::TYPE_REFERENCE {
         if y.as_data.elem == TYPE_NONE {
@@ -20119,7 +20121,7 @@ fn wide_type_kind(p: &loader::Package, m: ModuleId, ty: TypeId) (u8, u32) {
     if wy.kind == TypeKind::TYPE_CONST && wy.as_data.value > 0 && wy.as_data.value <= 1024 {
         wbits = wy.as_data.value as u32;
     }
-    let da = unsafe &*p.module_ast_const(it.module);
+    let da = p.module_ast_const(it.module);
     let sp = da.at_const(da.ext_name(it.decl)).as_data.name.text;
     let src = p.modules.at(it.module as usize).source.as_str();
     if sp.end as usize > src.len() {
@@ -20192,7 +20194,7 @@ fn wide_callee_name(p: &loader::Package, d: DefId) str {
     if pth != "__std::int" && pth != "std::int" {
         return "";
     }
-    let ca = unsafe &*p.module_ast_const(d.module);
+    let ca = p.module_ast_const(d.module);
     if ca.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
         return "";
     }
@@ -20620,7 +20622,7 @@ fn note_kept_wide_ranges(p: &loader::Package, b: &mut irc::CoreBody) {
     if !p.modules.at(b.module as usize).has_ast {
         return;
     }
-    let a = unsafe &*p.module_ast_const(b.module);
+    let a = p.module_ast_const(b.module);
     let mut has_wide = false;
     for l in 0..b.returns + b.args {
         let (wk, _wb) = wide_type_kind(p, b.module, b.local(l).ty);
@@ -21143,13 +21145,14 @@ fn run_prove_kept(
     keep: &irl::Keep,
     comp: &Vector<u32>,
     skip: &Vector<bool>,
-    skip_body: *const Vector<bool>,
-    omi_in: *const Map<u64, bool>,
+    skip_body: []bool,
+    omi_in: Option<&Map<u64, bool>>,
     held: &mut Vector<bool>,
     facts: &mut Vector<u64>,
     walked: &mut Vector<Vector<u64>>,
-    body_reads: *mut Vector<Vector<u64>>,
-    body_held: *mut Vector<bool>,
+    track_bodies: bool,
+    body_reads: &mut Vector<Vector<u64>>,
+    body_held: &mut Vector<bool>,
     warned: &mut u32,
     pl: &mut loader::ProofLint,
 ) bool {
@@ -21172,6 +21175,7 @@ fn run_prove_kept(
         held,
         facts,
         walked,
+        track_bodies,
         body_reads,
         body_held,
         warned,
@@ -21201,6 +21205,8 @@ fn lint_proofs(p: &mut loader::Package, keep: &irl::Keep, comp: &Vector<u32>, on
     held.resize_default(n);
     let mut facts = Vector::<u64>::new();
     let mut walked = Vector::<Vector<u64>>::new();
+    let mut no_br = Vector::<Vector<u64>>::new();
+    let mut no_bh = Vector::<bool>::new();
     let mut warned: u32 = 0;
     let mut pl = loader::ProofLint { spent: 0, hints: Vector::<loader::ProofHint>::new() };
     let ok = run_prove_kept(
@@ -21208,13 +21214,14 @@ fn lint_proofs(p: &mut loader::Package, keep: &irl::Keep, comp: &Vector<u32>, on
         keep,
         comp,
         &skip,
-        null,
-        null,
+        skip.as_slice()[0..0],
+        None,
         &mut held,
         &mut facts,
         &mut walked,
-        null,
-        null,
+        false,
+        &mut no_br,
+        &mut no_bh,
         &mut warned,
         &mut pl,
     );
@@ -21336,8 +21343,9 @@ pub(package) struct EmitSink {
 fn sink_notify(sink: *mut EmitSink, pr: &mut prb::Probe, path: str, body: str, kind: i32, changed: bool) {
     if sink != null {
         let m9 = pr.start();
-        let f = unsafe (*sink).notify;
-        f(unsafe (*sink).ctx, path, body, kind, changed);
+        let s = unsafe &*sink;
+        let f = s.notify;
+        f(s.ctx, path, body, kind, changed);
         pr.stop(prb::P_SYNC, m9);
     }
 }
@@ -22112,14 +22120,17 @@ pub(package) fn run_package(
     // the objects they build: `release_pass` frees them after the probes, and the constant pass before
     // emission lowers again the few it needs.
     let bm = if cirf != null {
-        unsafe (*cirf).body_mark()
+        let c = unsafe &mut *cirf;
+        let m = c.body_mark();
+        let pv = p as *mut loader::Package;
+        c.all_typed = true;
+        c.flush_asserts(flush_assert_err, pv);
+        m
     } else {
         iri::BodyMark {}
     };
     if cirf != null {
         let pv = p as *mut loader::Package;
-        unsafe (*cirf).all_typed = true;
-        unsafe (*cirf).flush_asserts(flush_assert_err, pv);
         flush_inst_asserts(p);
         unsafe (*cirf).flush_consts(flush_const_err, pv);
     }
@@ -22935,8 +22946,13 @@ pub(package) fn run_package(
     let mut rec_txt = String::new();
     // The new objects' bytes for the link: the sink's, else this build's own link's.
     let mut mem = lku::Mem::new();
-    let memp: *mut lku::Mem = if sink != null && unsafe (*sink).objs != null {
-        unsafe (*sink).objs
+    let memp: *mut lku::Mem = if sink != null {
+        let o = unsafe (*sink).objs;
+        if o != null {
+            o
+        } else {
+            &mut mem
+        }
     } else {
         &mut mem
     };
@@ -23077,7 +23093,7 @@ pub(package) fn run_package(
     }
     if !err && !p.native && root.len() != 0 && co.ct_obj.len() != 0 {
         let op = build_out_path(root, CT_OBJ, "");
-        if write_file_atomic(&op, unsafe str::from_raw(co.ct_obj.as_ptr(), co.ct_obj.len())) {
+        if write_file_atomic_bytes(&op, &co.ct_obj) {
             keep.push(op);
         } else {
             eprintln("super-c: cannot write '{}'", op.as_str());

@@ -269,9 +269,10 @@ pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>,
         let mut r: usize = 0;
         let n = sv.len();
         let nb = sv.base_len();
+        let sb = sv.base_slice();
         for x in 0..n {
             let d = if x < nb {
-                unsafe *(sv.base_ptr() + x)
+                sb[x]
             } else {
                 unsafe *sv.ptr_at(x)
             };
@@ -800,7 +801,7 @@ pub(package) fn builtin_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>
             x - nm
         };
         let nd = if xi < sv.base_len() {
-            unsafe &*(sv.base_ptr() + xi)
+            &sv.base_slice()[xi]
         } else {
             unsafe &*sv.ptr_at(xi)
         };

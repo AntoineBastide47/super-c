@@ -4,7 +4,7 @@
 // graph in its stable order on the calling thread, with no runtime, so the serial pipeline and the
 // parallel one execute one code path over one graph.
 import stdlib;
-import atomic;
+import std::parallel::atomics as atm;
 import std::parallel::runtime as prt;
 import std::parallel::sync as psync;
 import std::mem::cache as mem_cache;
@@ -19,9 +19,9 @@ const LVL_STRIDE: usize = SCHED_LINE / 8;
 
 // Spread large shared job-graph arrays across NUMA nodes on multi-socket hosts so workers share
 // aggregate memory bandwidth instead of saturating the launching node's memory controller.
-fn interleave_u32(p: *mut u32, count: usize) {
-    if count >= 16384 && numa::node_count() > 1 {
-        let _ = unsafe numa::set_memory_policy(p, count * 4, numa::MemPolicy::Interleave(0));
+fn interleave_bytes(p: *mut void, bytes: usize) {
+    if bytes >= 16384 * 4 && numa::node_count() > 1 {
+        let _ = unsafe numa::set_memory_policy(p, bytes, numa::MemPolicy::Interleave(0));
     }
 }
 
@@ -256,35 +256,42 @@ fn compute_ranks(g: &Jobs) Vector<u32> {
 // Mode A: Independent jobs (`g.succ.len() == 0`) — single lockless fetch_add
 // ============================================================================
 
-struct IndepWorker {
+struct IndepState {
     g: *const Jobs,
-    ready: *const u32,
-    n: usize,
-    next: *mut usize,
+    ready: Vector<u32>,
+    next: atm::Atomic<usize>,
     run: fn(*mut void, u32, usize) void,
     ctx: *mut void,
     ctl: *const tctl::Ctl,
     seed: u32,
+}
+
+struct IndepWorker {
+    st: *const IndepState,
     wid: usize,
 }
 
 unsafe extend IndepWorker as Send {}
 
 fn run_indep_worker(w: IndepWorker) {
-    let run = w.run;
+    let st = unsafe &*w.st;
+    let g = unsafe &*st.g;
+    let n = st.ready.len();
+    let run = st.run;
     loop {
-        let k = unsafe atomic::add_usize(w.next, 1, 0);
-        if k >= w.n {
+        let k = st.next.fetch_add(1, atm::MemoryOrder::Relaxed);
+        if k >= n {
             return;
         }
-        let j = unsafe *(w.ready + k);
-        delay_if(j, w.seed);
-        if w.ctl != null {
-            (unsafe &*w.ctl).acquire(unsafe (&*w.g).est[j as usize]);
-        }
-        run(w.ctx, j, w.wid);
-        if w.ctl != null {
-            (unsafe &*w.ctl).release(unsafe (&*w.g).est[j as usize]);
+        let j = st.ready[k];
+        delay_if(j, st.seed);
+        if st.ctl != null {
+            let ctl = unsafe &*st.ctl;
+            ctl.acquire(g.est[j as usize]);
+            run(st.ctx, j, w.wid);
+            ctl.release(g.est[j as usize]);
+        } else {
+            run(st.ctx, j, w.wid);
         }
     }
 }
@@ -297,13 +304,13 @@ fn run_indep_worker(w: IndepWorker) {
 
 @ordered
 struct DagState {
-    // Line 0+: read-only job graph & dispatch pointers (never mutated by workers).
+    // Line 0+: read-only job graph & dispatch tables (never mutated by workers).
     g: *const Jobs,
-    pend: *mut u32,
-    buf: *mut u32,
-    lvl_off: *const usize,
-    lvl_head: *mut usize, // strided by `LVL_STRIDE` usizes so each level sits on its own cache line
-    lvl_tail: *mut usize, // strided by `LVL_STRIDE` usizes so each level sits on its own cache line
+    pend: Vector<atm::Atomic<u32>>,
+    buf: Vector<atm::Atomic<u32>>,
+    lvl_off: Vector<usize>,
+    lvl_head: Vector<atm::Atomic<usize>>, // strided by `LVL_STRIDE` usizes so each level sits on its own cache line
+    lvl_tail: Vector<atm::Atomic<usize>>, // strided by `LVL_STRIDE` usizes so each level sits on its own cache line
     nlevels: usize,
     has_levels: bool,
     run: fn(*mut void, u32, usize) void,
@@ -311,9 +318,9 @@ struct DagState {
     ctl: *const tctl::Ctl,
     seed: u32,
     // Separate cache lines for hot cross-worker atomics (`floor`, `done`, `waiters` + wake lock).
-    floor: mem_cache::CachePadded<UnsafeCell<usize>>,
-    done: mem_cache::CachePadded<UnsafeCell<usize>>,
-    waiters: mem_cache::CachePadded<UnsafeCell<u32>>,
+    floor: mem_cache::CachePadded<atm::Atomic<usize>>,
+    done: mem_cache::CachePadded<atm::Atomic<usize>>,
+    waiters: mem_cache::CachePadded<atm::Atomic<u32>>,
     wake_mu: psync::Mutex<u32>,
     wake_cv: psync::Condvar,
 }
@@ -326,17 +333,17 @@ struct DagWorker {
 unsafe extend DagWorker as Send {}
 
 fn dag_has_ready_any(st: &DagState) bool {
-    let f = unsafe atomic::load_usize(st.floor.get().get(), 4);
+    let f = st.floor.get().load(atm::MemoryOrder::SeqCst);
     for l in f..st.nlevels {
-        let end = unsafe *(st.lvl_off + l + 1);
-        let h = unsafe atomic::load_usize(unsafe (st.lvl_head + l * LVL_STRIDE), 4);
+        let end = st.lvl_off[l + 1];
+        let h = st.lvl_head.at(l * LVL_STRIDE).load(atm::MemoryOrder::SeqCst);
         if h >= end {
             continue;
         }
-        if h < unsafe atomic::load_usize(unsafe (st.lvl_tail + l * LVL_STRIDE), 4) {
+        if h < st.lvl_tail.at(l * LVL_STRIDE).load(atm::MemoryOrder::SeqCst) {
             return true;
         }
-        if unsafe atomic::load_u32(unsafe (st.buf + h), 4) != EMPTY_JOB {
+        if st.buf.at(h).load(atm::MemoryOrder::SeqCst) != EMPTY_JOB {
             return true;
         }
     }
@@ -347,27 +354,27 @@ fn dag_finish_job(st: &DagState, g: &Jobs, j: u32) bool {
     let mut pushed: usize = 0;
     for k in g.succ_off[j as usize] as usize..g.succ_off[j as usize + 1] as usize {
         let s = g.succ[k];
-        let left = unsafe atomic::sub_u32(unsafe (st.pend + s as usize), 1, 3);
+        let left = st.pend.at(s as usize).fetch_sub(1, atm::MemoryOrder::AcqRel);
         if left == 1 {
             let sl = if st.has_levels {
                 g.level[s as usize] as usize
             } else {
                 0
             };
-            let pos = unsafe atomic::add_usize(unsafe (st.lvl_tail + sl * LVL_STRIDE), 1, 0);
-            unsafe atomic::store_u32(unsafe (st.buf + pos), s, 4);
+            let pos = st.lvl_tail.at(sl * LVL_STRIDE).fetch_add(1, atm::MemoryOrder::Relaxed);
+            st.buf.at(pos).store(s, atm::MemoryOrder::SeqCst);
             pushed += 1;
         }
     }
-    let prev_done = unsafe atomic::add_usize(st.done.get().get(), 1, 4);
+    let prev_done = st.done.get().fetch_add(1, atm::MemoryOrder::SeqCst);
     if prev_done + 1 >= g.n {
-        if unsafe atomic::load_u32(st.waiters.get().get(), 4) != 0 {
+        if st.waiters.get().load(atm::MemoryOrder::SeqCst) != 0 {
             let _g = st.wake_mu.lock();
             st.wake_cv.notify_all();
         }
         return true;
     }
-    if pushed > 0 && unsafe atomic::load_u32(st.waiters.get().get(), 4) != 0 {
+    if pushed > 0 && st.waiters.get().load(atm::MemoryOrder::SeqCst) != 0 {
         let _g = st.wake_mu.lock();
         if pushed == 1 {
             st.wake_cv.notify_one();
@@ -385,57 +392,68 @@ fn run_dag_worker(w: DagWorker) {
     let run = st.run;
     loop {
         let mut j = EMPTY_JOB;
-        let mut f = unsafe atomic::load_usize(st.floor.get().get(), 0);
+        let mut f = st.floor.get().load(atm::MemoryOrder::Relaxed);
         let mut saw_inflight = false;
         let mut l = f;
         while l < st.nlevels {
-            let end = unsafe *(st.lvl_off + l + 1);
-            let h = unsafe atomic::load_usize(unsafe (st.lvl_head + l * LVL_STRIDE), 0);
+            let end = st.lvl_off[l + 1];
+            let h = st.lvl_head.at(l * LVL_STRIDE).load(atm::MemoryOrder::Relaxed);
             if h >= end {
                 if l == f {
-                    let _ = unsafe atomic::cas_usize(st.floor.get().get(), f, f + 1, true, 0, 0);
+                    let _ = st.floor.get().compare_exchange_weak(
+                        f,
+                        f + 1,
+                        atm::MemoryOrder::Relaxed,
+                        atm::MemoryOrder::Relaxed,
+                    );
                     f += 1;
                 }
                 l += 1;
                 continue;
             }
-            let v = unsafe atomic::load_u32(unsafe (st.buf + h), 1);
+            let v = st.buf.at(h).load(atm::MemoryOrder::Acquire);
             if v != EMPTY_JOB {
-                if unsafe atomic::cas_usize(unsafe (st.lvl_head + l * LVL_STRIDE), h, h + 1, true, 1, 0) {
+                if st.lvl_head.at(l * LVL_STRIDE).compare_exchange_weak(
+                    h,
+                    h + 1,
+                    atm::MemoryOrder::Acquire,
+                    atm::MemoryOrder::Relaxed,
+                ) {
                     j = v;
                     break;
                 }
                 continue;
             }
-            if h < unsafe atomic::load_usize(unsafe (st.lvl_tail + l * LVL_STRIDE), 0) {
+            if h < st.lvl_tail.at(l * LVL_STRIDE).load(atm::MemoryOrder::Relaxed) {
                 saw_inflight = true;
                 break;
             }
             l += 1;
         }
         if j == EMPTY_JOB {
-            if unsafe atomic::load_usize(st.done.get().get(), 1) >= n {
+            if st.done.get().load(atm::MemoryOrder::Acquire) >= n {
                 return;
             }
             if saw_inflight {
                 prt::yield_now();
                 continue;
             }
-            let _ = unsafe atomic::add_u32(st.waiters.get().get(), 1, 4);
+            let _ = st.waiters.get().fetch_add(1, atm::MemoryOrder::SeqCst);
             let guard = st.wake_mu.lock();
-            if !dag_has_ready_any(st) && unsafe atomic::load_usize(st.done.get().get(), 4) < n {
+            if !dag_has_ready_any(st) && st.done.get().load(atm::MemoryOrder::SeqCst) < n {
                 st.wake_cv.wait_masked(&guard);
             }
-            let _ = unsafe atomic::sub_u32(st.waiters.get().get(), 1, 4);
+            let _ = st.waiters.get().fetch_sub(1, atm::MemoryOrder::SeqCst);
             continue;
         }
         delay_if(j, st.seed);
         if st.ctl != null {
-            (unsafe &*st.ctl).acquire(g.est[j as usize]);
-        }
-        run(st.ctx, j, w.wid);
-        if st.ctl != null {
-            (unsafe &*st.ctl).release(g.est[j as usize]);
+            let ctl = unsafe &*st.ctl;
+            ctl.acquire(g.est[j as usize]);
+            run(st.ctx, j, w.wid);
+            ctl.release(g.est[j as usize]);
+        } else {
+            run(st.ctx, j, w.wid);
         }
         if dag_finish_job(st, g, j) {
             return;
@@ -452,15 +470,15 @@ fn run_dag_worker(w: DagWorker) {
 
 @ordered
 struct GrpState {
-    // Line 0+: read-only dispatch & group-table pointers.
+    // Line 0+: read-only dispatch & group tables.
     g: *const Jobs,
-    pend: *mut u32,
-    buf: *mut u32,
-    grp_off: *const usize,
-    grp_head: *mut usize,
-    grp_tail: *mut usize,
-    grp_busy: *mut u32,
-    grp_ready: *mut u64,
+    pend: Vector<atm::Atomic<u32>>,
+    buf: Vector<atm::Atomic<u32>>,
+    grp_off: Vector<usize>,
+    grp_head: Vector<atm::Atomic<usize>>,
+    grp_tail: Vector<atm::Atomic<usize>>,
+    grp_busy: Vector<atm::Atomic<u32>>,
+    grp_ready: Vector<atm::Atomic<u64>>,
     ngroups: usize, // `0..ngroups` are exclusive groups; bucket `ngroups` is ungrouped
     nwords: usize,
     run: fn(*mut void, u32, usize) void,
@@ -468,8 +486,8 @@ struct GrpState {
     ctl: *const tctl::Ctl,
     seed: u32,
     // Separate cache lines for hot completion counter vs sleeper wake state.
-    done: mem_cache::CachePadded<UnsafeCell<usize>>,
-    waiters: mem_cache::CachePadded<UnsafeCell<u32>>,
+    done: mem_cache::CachePadded<atm::Atomic<usize>>,
+    waiters: mem_cache::CachePadded<atm::Atomic<u32>>,
     wake_mu: psync::Mutex<u32>,
     wake_cv: psync::Condvar,
 }
@@ -481,19 +499,18 @@ struct GrpWorker {
 
 unsafe extend GrpWorker as Send {}
 
-fn grp_push(st: &GrpState, s: u32, own_gr: usize) bool {
-    let g = unsafe &*st.g;
+fn grp_push(st: &GrpState, g: &Jobs, s: u32, own_gr: usize) bool {
     let raw = g.group[s as usize];
     let gr = if raw == NO_GROUP {
         st.ngroups
     } else {
         raw as usize
     };
-    let pos = unsafe atomic::add_usize(unsafe (st.grp_tail + gr), 1, 4);
-    unsafe atomic::store_u32(unsafe (st.buf + pos), s, 4);
+    let pos = st.grp_tail.at(gr).fetch_add(1, atm::MemoryOrder::SeqCst);
+    st.buf.at(pos).store(s, atm::MemoryOrder::SeqCst);
     if gr < st.ngroups {
         if gr != own_gr {
-            let _ = unsafe atomic::or_u64(unsafe (st.grp_ready + (gr >> 6)), 1u64 << (gr & 63) as u64, 4);
+            let _ = st.grp_ready.at(gr >> 6).fetch_or(1u64 << (gr & 63) as u64, atm::MemoryOrder::SeqCst);
             return true;
         }
         return false;
@@ -504,16 +521,16 @@ fn grp_push(st: &GrpState, s: u32, own_gr: usize) bool {
 fn grp_has_claimable(st: &GrpState) bool {
     // Check ungrouped bucket first.
     let ug = st.ngroups;
-    let uh = unsafe atomic::load_usize(unsafe (st.grp_head + ug), 4);
-    if uh < unsafe *(st.grp_off + ug + 1) && uh < unsafe atomic::load_usize(unsafe (st.grp_tail + ug), 4) {
+    let uh = st.grp_head.at(ug).load(atm::MemoryOrder::SeqCst);
+    if uh < st.grp_off[ug + 1] && uh < st.grp_tail.at(ug).load(atm::MemoryOrder::SeqCst) {
         return true;
     }
     for wi in 0..st.nwords {
-        let mut w = unsafe atomic::load_u64(unsafe (st.grp_ready + wi), 4);
+        let mut w = st.grp_ready.at(wi).load(atm::MemoryOrder::SeqCst);
         while w != 0 {
             let bit = w & 0u64.wrapping_sub(w);
             let gr = wi * 64 + bit.trailing_zeros();
-            if gr < st.ngroups && unsafe atomic::load_u32(unsafe (st.grp_busy + gr), 4) == 0 {
+            if gr < st.ngroups && st.grp_busy.at(gr).load(atm::MemoryOrder::SeqCst) == 0 {
                 return true;
             }
             w ^= bit;
@@ -524,54 +541,54 @@ fn grp_has_claimable(st: &GrpState) bool {
 
 fn grp_pop_ungrouped(st: &GrpState, inflight: &mut bool) u32 {
     let ug = st.ngroups;
-    let end = unsafe *(st.grp_off + ug + 1);
+    let end = st.grp_off[ug + 1];
     loop {
-        let h = unsafe atomic::load_usize(unsafe (st.grp_head + ug), 0);
+        let h = st.grp_head.at(ug).load(atm::MemoryOrder::Relaxed);
         if h >= end {
             return EMPTY_JOB;
         }
-        let v = unsafe atomic::load_u32(unsafe (st.buf + h), 1);
+        let v = st.buf.at(h).load(atm::MemoryOrder::Acquire);
         if v != EMPTY_JOB {
-            if unsafe atomic::cas_usize(unsafe (st.grp_head + ug), h, h + 1, true, 1, 0) {
+            if st.grp_head.at(ug).compare_exchange_weak(h, h + 1, atm::MemoryOrder::Acquire, atm::MemoryOrder::Relaxed) {
                 return v;
             }
             continue;
         }
-        if h < unsafe atomic::load_usize(unsafe (st.grp_tail + ug), 0) {
+        if h < st.grp_tail.at(ug).load(atm::MemoryOrder::Relaxed) {
             *inflight = true;
         }
         return EMPTY_JOB;
     }
 }
 
-fn grp_run_one(st: &GrpState, j: u32, wid: usize, own_gr: usize) bool {
-    let g = unsafe &*st.g;
+fn grp_run_one(st: &GrpState, g: &Jobs, j: u32, wid: usize, own_gr: usize) bool {
     delay_if(j, st.seed);
-    if st.ctl != null {
-        (unsafe &*st.ctl).acquire(g.est[j as usize]);
-    }
     let run = st.run;
-    run(st.ctx, j, wid);
     if st.ctl != null {
-        (unsafe &*st.ctl).release(g.est[j as usize]);
+        let ctl = unsafe &*st.ctl;
+        ctl.acquire(g.est[j as usize]);
+        run(st.ctx, j, wid);
+        ctl.release(g.est[j as usize]);
+    } else {
+        run(st.ctx, j, wid);
     }
     let mut wake_other: usize = 0;
     for k in g.succ_off[j as usize] as usize..g.succ_off[j as usize + 1] as usize {
         let s = g.succ[k];
-        let left = unsafe atomic::sub_u32(unsafe (st.pend + s as usize), 1, 3);
-        if left == 1 && grp_push(st, s, own_gr) {
+        let left = st.pend.at(s as usize).fetch_sub(1, atm::MemoryOrder::AcqRel);
+        if left == 1 && grp_push(st, g, s, own_gr) {
             wake_other += 1;
         }
     }
-    let prev_done = unsafe atomic::add_usize(st.done.get().get(), 1, 4);
+    let prev_done = st.done.get().fetch_add(1, atm::MemoryOrder::SeqCst);
     if prev_done + 1 >= g.n {
-        if unsafe atomic::load_u32(st.waiters.get().get(), 4) != 0 {
+        if st.waiters.get().load(atm::MemoryOrder::SeqCst) != 0 {
             let _g = st.wake_mu.lock();
             st.wake_cv.notify_all();
         }
         return true;
     }
-    if wake_other > 0 && unsafe atomic::load_u32(st.waiters.get().get(), 4) != 0 {
+    if wake_other > 0 && st.waiters.get().load(atm::MemoryOrder::SeqCst) != 0 {
         let _g = st.wake_mu.lock();
         if wake_other == 1 {
             st.wake_cv.notify_one();
@@ -591,7 +608,7 @@ fn run_grp_worker(w: GrpWorker) {
         let mut saw_inflight = false;
         let uj = grp_pop_ungrouped(st, &mut saw_inflight);
         if uj != EMPTY_JOB {
-            if grp_run_one(st, uj, w.wid, st.ngroups) {
+            if grp_run_one(st, g, uj, w.wid, st.ngroups) {
                 return;
             }
             continue;
@@ -599,12 +616,17 @@ fn run_grp_worker(w: GrpWorker) {
         // 2. Claim the highest-priority (lowest index) ready, unowned group.
         let mut claimed = st.ngroups;
         for wi in 0..st.nwords {
-            let mut bits = unsafe atomic::load_u64(unsafe (st.grp_ready + wi), 1);
+            let mut bits = st.grp_ready.at(wi).load(atm::MemoryOrder::Acquire);
             while bits != 0 {
                 let bit = bits & 0u64.wrapping_sub(bits);
                 let gr = wi * 64 + bit.trailing_zeros();
-                if gr < st.ngroups && unsafe atomic::load_u32(unsafe (st.grp_busy + gr), 0) == 0 {
-                    if unsafe atomic::cas_u32(unsafe (st.grp_busy + gr), 0, 1, true, 1, 0) {
+                if gr < st.ngroups && st.grp_busy.at(gr).load(atm::MemoryOrder::Relaxed) == 0 {
+                    if st.grp_busy.at(gr).compare_exchange_weak(
+                        0,
+                        1,
+                        atm::MemoryOrder::Acquire,
+                        atm::MemoryOrder::Relaxed,
+                    ) {
                         claimed = gr;
                         break;
                     }
@@ -618,52 +640,52 @@ fn run_grp_worker(w: GrpWorker) {
         if claimed < st.ngroups {
             // We exclusively own `claimed`: drain its ready jobs in hot cache.
             let gr = claimed;
-            let hp = unsafe (st.grp_head + gr);
-            let tp = unsafe (st.grp_tail + gr);
-            let mut h = unsafe atomic::load_usize(hp, 0);
+            let hp = st.grp_head.at(gr);
+            let tp = st.grp_tail.at(gr);
+            let mut h = hp.load(atm::MemoryOrder::Relaxed);
             loop {
-                let t = unsafe atomic::load_usize(tp, 1);
+                let t = tp.load(atm::MemoryOrder::Acquire);
                 if h >= t {
                     break;
                 }
-                let mut v = unsafe atomic::load_u32(unsafe (st.buf + h), 1);
+                let mut v = st.buf.at(h).load(atm::MemoryOrder::Acquire);
                 while v == EMPTY_JOB {
                     prt::yield_now();
-                    v = unsafe atomic::load_u32(unsafe (st.buf + h), 1);
+                    v = st.buf.at(h).load(atm::MemoryOrder::Acquire);
                 }
                 h += 1;
-                unsafe atomic::store_usize(hp, h, 2);
-                if grp_run_one(st, v, w.wid, gr) {
-                    unsafe atomic::store_u32(unsafe (st.grp_busy + gr), 0, 2);
+                hp.store(h, atm::MemoryOrder::Release);
+                if grp_run_one(st, g, v, w.wid, gr) {
+                    st.grp_busy.at(gr).store(0, atm::MemoryOrder::Release);
                     return;
                 }
             }
             // Clear ready bit, release ownership, and Dekker re-check against concurrent pushes.
             let bit = 1u64 << (gr & 63) as u64;
-            let _ = unsafe atomic::and_u64(unsafe (st.grp_ready + (gr >> 6)), ~bit, 4);
-            unsafe atomic::store_u32(unsafe (st.grp_busy + gr), 0, 4);
-            if h < unsafe atomic::load_usize(tp, 4) {
-                let _ = unsafe atomic::or_u64(unsafe (st.grp_ready + (gr >> 6)), bit, 4);
-                if unsafe atomic::load_u32(st.waiters.get().get(), 4) != 0 {
+            let _ = st.grp_ready.at(gr >> 6).fetch_and(~bit, atm::MemoryOrder::SeqCst);
+            st.grp_busy.at(gr).store(0, atm::MemoryOrder::SeqCst);
+            if h < tp.load(atm::MemoryOrder::SeqCst) {
+                let _ = st.grp_ready.at(gr >> 6).fetch_or(bit, atm::MemoryOrder::SeqCst);
+                if st.waiters.get().load(atm::MemoryOrder::SeqCst) != 0 {
                     let _g = st.wake_mu.lock();
                     st.wake_cv.notify_one();
                 }
             }
             continue;
         }
-        if unsafe atomic::load_usize(st.done.get().get(), 1) >= n {
+        if st.done.get().load(atm::MemoryOrder::Acquire) >= n {
             return;
         }
         if saw_inflight {
             prt::yield_now();
             continue;
         }
-        let _ = unsafe atomic::add_u32(st.waiters.get().get(), 1, 4);
+        let _ = st.waiters.get().fetch_add(1, atm::MemoryOrder::SeqCst);
         let guard = st.wake_mu.lock();
-        if !grp_has_claimable(st) && unsafe atomic::load_usize(st.done.get().get(), 4) < n {
+        if !grp_has_claimable(st) && st.done.get().load(atm::MemoryOrder::SeqCst) < n {
             st.wake_cv.wait_masked(&guard);
         }
-        let _ = unsafe atomic::sub_u32(st.waiters.get().get(), 1, 4);
+        let _ = st.waiters.get().fetch_sub(1, atm::MemoryOrder::SeqCst);
     }
 }
 
@@ -741,23 +763,19 @@ pub(package) fn run_jobs_workers(
         }
         let wg = psync::WaitGroup::new();
         wg.add(nworkers as i64);
-        let mut next: usize = 0;
-        let next_ptr: *mut usize = &mut next;
-        let ready_ptr: *const u32 = ready.as_ptr();
-        let gp: *const Jobs = g;
+        let st = IndepState {
+            g: g,
+            ready: ready,
+            next: atm::Atomic::<usize>::new(0),
+            run: run,
+            ctx: ctx,
+            ctl: ctl,
+            seed: seed,
+        };
+        let stp: *const IndepState = &st;
         for wid in 0..nworkers {
             let wgc = wg.clone();
-            let iw = IndepWorker {
-                g: gp,
-                ready: ready_ptr,
-                n: g.n,
-                next: next_ptr,
-                run: run,
-                ctx: ctx,
-                ctl: ctl,
-                seed: seed,
-                wid: wid,
-            };
+            let iw = IndepWorker { st: stp, wid: wid };
             launch || {
                 run_indep_worker(iw);
                 wgc.done();
@@ -791,21 +809,25 @@ pub(package) fn run_jobs_workers(
         for gr in 0..nbuckets {
             grp_off.set(gr + 1, grp_off[gr + 1] + grp_off[gr]);
         }
-        let mut buf = Vector::<u32>::with_capacity(g.n);
+        let mut buf = Vector::<atm::Atomic<u32>>::with_capacity(g.n);
         for _ in 0..g.n {
-            buf.push(EMPTY_JOB);
+            buf.push(atm::Atomic::<u32>::new(EMPTY_JOB));
         }
-        let mut grp_head = Vector::<usize>::with_capacity(nbuckets);
-        let mut grp_tail = Vector::<usize>::with_capacity(nbuckets);
+        let mut grp_head = Vector::<atm::Atomic<usize>>::with_capacity(nbuckets);
+        let mut grp_tail = Vector::<atm::Atomic<usize>>::with_capacity(nbuckets);
         for gr in 0..nbuckets {
-            grp_head.push(grp_off[gr]);
-            grp_tail.push(grp_off[gr]);
+            grp_head.push(atm::Atomic::<usize>::new(grp_off[gr]));
+            grp_tail.push(atm::Atomic::<usize>::new(grp_off[gr]));
         }
-        let mut grp_busy = Vector::<u32>::new();
-        grp_busy.resize_default(ngroups.max(1));
+        let mut grp_busy = Vector::<atm::Atomic<u32>>::with_capacity(ngroups.max(1));
+        for _ in 0..ngroups.max(1) {
+            grp_busy.push(atm::Atomic::<u32>::new(0));
+        }
         let nwords = (ngroups + 63) / 64;
-        let mut grp_ready = Vector::<u64>::new();
-        grp_ready.resize_default(nwords.max(1));
+        let mut grp_ready = Vector::<atm::Atomic<u64>>::with_capacity(nwords.max(1));
+        for _ in 0..nwords.max(1) {
+            grp_ready.push(atm::Atomic::<u64>::new(0));
+        }
 
         let mut ready = Vector::<u32>::new();
         for j in 0..g.n {
@@ -823,36 +845,40 @@ pub(package) fn run_jobs_workers(
             } else {
                 g.group[j as usize] as usize
             };
-            let pos = grp_tail[gr];
-            buf.set(pos, j);
-            grp_tail.set(gr, pos + 1);
+            let pos = grp_tail.at(gr).load(atm::MemoryOrder::Relaxed);
+            buf.at(pos).store(j, atm::MemoryOrder::Relaxed);
+            grp_tail.at(gr).store(pos + 1, atm::MemoryOrder::Relaxed);
             if gr < ngroups {
-                grp_ready.set(gr >> 6, grp_ready[gr >> 6] | 1u64 << (gr & 63) as u64);
+                let prev = grp_ready.at(gr >> 6).load(atm::MemoryOrder::Relaxed);
+                grp_ready.at(gr >> 6).store(prev | 1u64 << (gr & 63) as u64, atm::MemoryOrder::Relaxed);
             }
         }
-        let pend: *mut u32 = g.pending.index_mut(0);
-        if g.succ.len() > 0 {
-            interleave_u32(g.succ.index_mut(0), g.succ.len());
+        let mut pend = Vector::<atm::Atomic<u32>>::with_capacity(g.n);
+        for j in 0..g.n {
+            pend.push(atm::Atomic::<u32>::new(g.pending[j]));
         }
-        interleave_u32(pend, g.n);
-        interleave_u32(buf.index_mut(0), g.n);
+        if g.succ.len() > 0 {
+            interleave_bytes(g.succ.as_mut_ptr(), g.succ.len() * 4);
+        }
+        interleave_bytes(pend.as_mut_ptr(), g.n * 4);
+        interleave_bytes(buf.as_mut_ptr(), g.n * 4);
         let st = GrpState {
             g: g,
             pend: pend,
-            buf: buf.index_mut(0),
-            grp_off: grp_off.as_ptr(),
-            grp_head: grp_head.index_mut(0),
-            grp_tail: grp_tail.index_mut(0),
-            grp_busy: grp_busy.index_mut(0),
-            grp_ready: grp_ready.index_mut(0),
+            buf: buf,
+            grp_off: grp_off,
+            grp_head: grp_head,
+            grp_tail: grp_tail,
+            grp_busy: grp_busy,
+            grp_ready: grp_ready,
             ngroups: ngroups,
             nwords: nwords,
             run: run,
             ctx: ctx,
             ctl: ctl,
             seed: seed,
-            done: mem_cache::CachePadded::<UnsafeCell<usize>>::new(UnsafeCell::new(0usize)),
-            waiters: mem_cache::CachePadded::<UnsafeCell<u32>>::new(UnsafeCell::new(0u32)),
+            done: mem_cache::CachePadded::<atm::Atomic<usize>>::new(atm::Atomic::<usize>::new(0usize)),
+            waiters: mem_cache::CachePadded::<atm::Atomic<u32>>::new(atm::Atomic::<u32>::new(0u32)),
             wake_mu: psync::Mutex::<u32>::new(0),
             wake_cv: psync::Condvar::new(),
         };
@@ -897,18 +923,18 @@ pub(package) fn run_jobs_workers(
         lvl_off.set(1, g.n);
     }
 
-    let mut buf = Vector::<u32>::with_capacity(g.n);
+    let mut buf = Vector::<atm::Atomic<u32>>::with_capacity(g.n);
     for _ in 0..g.n {
-        buf.push(EMPTY_JOB);
+        buf.push(atm::Atomic::<u32>::new(EMPTY_JOB));
     }
-    let mut lvl_head = Vector::<usize>::with_capacity(nlevels * LVL_STRIDE);
-    let mut lvl_tail = Vector::<usize>::with_capacity(nlevels * LVL_STRIDE);
+    let mut lvl_head = Vector::<atm::Atomic<usize>>::with_capacity(nlevels * LVL_STRIDE);
+    let mut lvl_tail = Vector::<atm::Atomic<usize>>::with_capacity(nlevels * LVL_STRIDE);
     for l in 0..nlevels {
-        lvl_head.push(lvl_off[l]);
-        lvl_tail.push(lvl_off[l]);
+        lvl_head.push(atm::Atomic::<usize>::new(lvl_off[l]));
+        lvl_tail.push(atm::Atomic::<usize>::new(lvl_off[l]));
         for _ in 1..LVL_STRIDE {
-            lvl_head.push(0);
-            lvl_tail.push(0);
+            lvl_head.push(atm::Atomic::<usize>::new(0));
+            lvl_tail.push(atm::Atomic::<usize>::new(0));
         }
     }
 
@@ -931,9 +957,9 @@ pub(package) fn run_jobs_workers(
             } else {
                 0
             };
-            let pos = lvl_tail[sl * LVL_STRIDE];
-            buf.set(pos, j);
-            lvl_tail.set(sl * LVL_STRIDE, pos + 1);
+            let pos = lvl_tail.at(sl * LVL_STRIDE).load(atm::MemoryOrder::Relaxed);
+            buf.at(pos).store(j, atm::MemoryOrder::Relaxed);
+            lvl_tail.at(sl * LVL_STRIDE).store(pos + 1, atm::MemoryOrder::Relaxed);
         }
     } else if ready.len() > 0 {
         let j0 = ready[top];
@@ -942,9 +968,9 @@ pub(package) fn run_jobs_workers(
         } else {
             0
         };
-        let p0 = lvl_tail[sl0 * LVL_STRIDE];
-        buf.set(p0, j0);
-        lvl_tail.set(sl0 * LVL_STRIDE, p0 + 1);
+        let p0 = lvl_tail.at(sl0 * LVL_STRIDE).load(atm::MemoryOrder::Relaxed);
+        buf.at(p0).store(j0, atm::MemoryOrder::Relaxed);
+        lvl_tail.at(sl0 * LVL_STRIDE).store(p0 + 1, atm::MemoryOrder::Relaxed);
         for i in 0..ready.len() {
             if i != top {
                 let j = ready[i];
@@ -953,35 +979,38 @@ pub(package) fn run_jobs_workers(
                 } else {
                     0
                 };
-                let pos = lvl_tail[sl * LVL_STRIDE];
-                buf.set(pos, j);
-                lvl_tail.set(sl * LVL_STRIDE, pos + 1);
+                let pos = lvl_tail.at(sl * LVL_STRIDE).load(atm::MemoryOrder::Relaxed);
+                buf.at(pos).store(j, atm::MemoryOrder::Relaxed);
+                lvl_tail.at(sl * LVL_STRIDE).store(pos + 1, atm::MemoryOrder::Relaxed);
             }
         }
     }
 
-    let pend: *mut u32 = g.pending.index_mut(0);
-    if g.succ.len() > 0 {
-        interleave_u32(g.succ.index_mut(0), g.succ.len());
+    let mut pend = Vector::<atm::Atomic<u32>>::with_capacity(g.n);
+    for j in 0..g.n {
+        pend.push(atm::Atomic::<u32>::new(g.pending[j]));
     }
-    interleave_u32(pend, g.n);
-    interleave_u32(buf.index_mut(0), g.n);
+    if g.succ.len() > 0 {
+        interleave_bytes(g.succ.as_mut_ptr(), g.succ.len() * 4);
+    }
+    interleave_bytes(pend.as_mut_ptr(), g.n * 4);
+    interleave_bytes(buf.as_mut_ptr(), g.n * 4);
     let st = DagState {
         g: g,
         pend: pend,
-        buf: buf.index_mut(0),
-        lvl_off: lvl_off.as_ptr(),
-        lvl_head: lvl_head.index_mut(0),
-        lvl_tail: lvl_tail.index_mut(0),
+        buf: buf,
+        lvl_off: lvl_off,
+        lvl_head: lvl_head,
+        lvl_tail: lvl_tail,
         nlevels: nlevels,
         has_levels: has_levels,
         run: run,
         ctx: ctx,
         ctl: ctl,
         seed: seed,
-        floor: mem_cache::CachePadded::<UnsafeCell<usize>>::new(UnsafeCell::new(0usize)),
-        done: mem_cache::CachePadded::<UnsafeCell<usize>>::new(UnsafeCell::new(0usize)),
-        waiters: mem_cache::CachePadded::<UnsafeCell<u32>>::new(UnsafeCell::new(0u32)),
+        floor: mem_cache::CachePadded::<atm::Atomic<usize>>::new(atm::Atomic::<usize>::new(0usize)),
+        done: mem_cache::CachePadded::<atm::Atomic<usize>>::new(atm::Atomic::<usize>::new(0usize)),
+        waiters: mem_cache::CachePadded::<atm::Atomic<u32>>::new(atm::Atomic::<u32>::new(0u32)),
         wake_mu: psync::Mutex::<u32>::new(0),
         wake_cv: psync::Condvar::new(),
     };

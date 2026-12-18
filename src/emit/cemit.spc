@@ -674,10 +674,9 @@ pub(package) struct StatRef {
 /// substitution chain (parent chain + this instance's own bindings, innermost last).
 /// A call's generic arguments (`n` types of pool `m` at `at`) passed on to the method an interface
 /// method call dispatches to.
-pub(package) struct IfTargs {
+pub(package) struct IfTargs<'a> {
     pub(package) m: ModuleId,
-    pub(package) at: *const TypeId,
-    pub(package) n: u32,
+    pub(package) at: Slice<'a, TypeId>,
 }
 
 pub(package) struct Demand {
@@ -5171,7 +5170,7 @@ extend CEmit {
                 ok = ok && self.fused_lanes(b, q, pre);
                 a[i as usize].format_into("__sc_v{}", q);
             } else {
-                ok = ok && self.emit_operand(b, opid, unsafe &mut a[i as usize]);
+                ok = ok && self.emit_operand(b, opid, &mut a[i as usize]);
                 if vec {
                     a[i as usize].push_str(".l[__sc_i]");
                 }
@@ -8231,7 +8230,8 @@ extend CEmit {
         env_out: &mut String,
     ) bool {
         let ca = self.p().module_ast_const(cm);
-        let cf = unsafe &*ca.closure_fact(cnode);
+        let cf = *ca.closure_fact_ref(cnode).unwrap();
+        let caps = ca.caps_slice(&cf);
         let np = cf.nparams;
         let ncaps = cf.ncaps;
         if b.args != np + ncaps {
@@ -8244,7 +8244,7 @@ extend CEmit {
         self.setup_locals(b);
         self.pr.stop(prb::P_DECL, dm);
         for k in 0..ncaps {
-            let csp = unsafe ca.caps_of(cf)[k as usize].name;
+            let csp = caps[k as usize].name;
             if csp.end <= csp.start {
                 return self.fail("closure-cap-name");
             }
@@ -8288,7 +8288,7 @@ extend CEmit {
                 cmat9 += 1;
                 let cs = (*self.cap_off.at(k as usize)) as usize;
                 let cname = self.cap_pool.as_str().slice(cs, cs + (*self.cap_len.at(k as usize)) as usize);
-                if !self.mg.env_field(b.module, b.local(l as u32).ty, cname, cf, k, env_out) {
+                if !self.mg.env_field(b.module, b.local(l as u32).ty, cname, &cf, k, env_out) {
                     return self.fail("closure-cap-ty");
                 }
                 env_out.push_str("; ");
@@ -9529,7 +9529,7 @@ extend CEmit {
                 sp[i as usize].format_into("__sc_v{}", q);
                 fz[i as usize] = true;
             } else {
-                ok = ok && self.emit_operand(b, opid, unsafe &mut sp[i as usize]);
+                ok = ok && self.emit_operand(b, opid, &mut sp[i as usize]);
             }
         }
         // The result's lanes: of the cast result for the changed-lane mask.
@@ -9576,7 +9576,7 @@ extend CEmit {
                 vp.res = pick(ld, VR_VEC, VR_UNIT);
                 vp.raw = (c == ir::SIMD_LOAD_RAW || c == ir::SIMD_STORE_RAW) && self.vec_addr_taken(b, s.place, rv);
                 if !ld {
-                    psp[1].push_string(unsafe &sp[vi]);
+                    psp[1].push_string(&sp[vi]);
                 }
                 let pok = self.emit_planned(o, &vp, &psp, pick(ld, 1u32, 2u32), &d);
                 self.sput(d);
@@ -9681,7 +9681,7 @@ extend CEmit {
         let mut sp: [String; 4] = [String::new(), String::new(), String::new(), String::new()];
         let mut ok = true;
         for i in 0..rv.b {
-            ok = ok && self.emit_operand(b, b.oper_arg((rv.a + i) as usize), unsafe &mut sp[i as usize]);
+            ok = ok && self.emit_operand(b, b.oper_arg((rv.a + i) as usize), &mut sp[i as usize]);
         }
         let vk = pick(op.rule == ir::SR_MASKED || op.rule >= ir::SR_MLOAD, op.arity as u32 - 1, 0u32);
         let mut n: i64 = 0;
@@ -12220,15 +12220,16 @@ extend CEmit {
         // Each vector operand's lane in a local: one read, and no self-comparison when two operands
         // are one variable.
         let mut a: [String; 3] = [String::new(), String::new(), String::new()];
+        let lnames: [str; 3] = ["a", "b", "c"];
         for j in 0..3usize {
             if lanes[j] && fz[j] {
-                a[j].push_string(unsafe &sp[j]); // a merged operand's lane, already in a local
+                a[j].push_string(&sp[j]); // a merged operand's lane, already in a local
             } else if lanes[j] {
                 let ty = lane_c(pick(j == 1 && c == ir::SIMD_CAST_CHANGED, rbt, bt));
-                o.format_into("{} __sc_{} = {}.l[__sc_i]; ", ty, unsafe ["a", "b", "c"][j], sp[j].as_str());
-                a[j].format_into("__sc_{}", unsafe ["a", "b", "c"][j]);
+                o.format_into("{} __sc_{} = {}.l[__sc_i]; ", ty, lnames[j], sp[j].as_str());
+                a[j].format_into("__sc_{}", lnames[j]);
             } else {
-                a[j].push_string(unsafe &sp[j]);
+                a[j].push_string(&sp[j]);
             }
         }
         let dx = format("{}{}", d, pick(mask, "", ".l[__sc_i]"));
@@ -12256,7 +12257,7 @@ extend CEmit {
             let k = t.byte_at(i);
             i += 1;
             if k >= b'a' && k <= b'c' {
-                o.push_string(unsafe &a[(k - b'a') as usize]);
+                o.push_string(&a[(k - b'a') as usize]);
             } else if k == b'd' {
                 o.push_str(dx);
             } else if k == b'T' || k == b'R' {
@@ -13944,10 +13945,9 @@ extend CEmit {
         if a.attr_of(item.node, AttrKind::ATTR_THREAD_LOCAL) != null {
             out.push_str("_Thread_local ");
         }
-        let at = a.attr_of(item.node, AttrKind::ATTR_ALIGN);
-        if at != null {
-            let mut v = (unsafe (*at).arg) as u64;
-            if unsafe (*at).expr {
+        if let Some(at) = a.attr_ref(item.node, AttrKind::ATTR_ALIGN) {
+            let mut v = at.arg as u64;
+            if at.expr {
                 let av = a.attr_value(item.node, AttrKind::ATTR_ALIGN);
                 assert(av.ok, "the checker folds every '@align' argument of an emitted static");
                 v = av.v;
@@ -14144,7 +14144,8 @@ extend CEmit {
     }
 
     fn demand_impl(self: &mut Self, rm6: ModuleId, rt6: TypeId, sym: &String) {
-        self.demand_impl_in(rm6, rt6, sym, false, IfTargs { m: 0, at: null, n: 0 });
+        let empty_t: []TypeId = [];
+        self.demand_impl_in(rm6, rt6, sym, false, IfTargs { m: 0, at: empty_t });
     }
 
     // `demand_impl` for a generic implementation method called through its interface with the
@@ -14279,7 +14280,7 @@ extend CEmit {
                         DefId { module: ifd.module, node: mid },
                         DefId { module: 0, node: NODE_NONE },
                         "",
-                        IfTargs { m: rm, at: null, n: 0 },
+                        IfTargs { m: rm, at: [] },
                         rm,
                         null,
                         dst,
@@ -14408,7 +14409,7 @@ extend CEmit {
                 }
             }
         }
-        return self.p().ext_bounds_concrete(em, ext, &lp[0], &la[0], gens.len, wm, 0);
+        return self.p().ext_bounds_concrete(em, ext, &lp, &la, gens.len, wm, 0);
     }
 
     const fn snap_find(snap: &Vector<mbe::MSub>, from: u32, pm: ModuleId, pnode: NodeId) i64 {
@@ -14452,17 +14453,18 @@ extend CEmit {
         }
         let dt = ea.type_of(ed.interface_type);
         if want != null && dt != TYPE_NONE && ea.type_at(dt).kind == TypeKind::TYPE_DYN {
+            let wv = *unsafe &*want;
             let di = *ea.instance(ea.type_at(dt).as_data.inst);
             let mut bp = Vector::<NodeId>::new();
             let mut bm = Vector::<ModuleId>::new();
             let mut bt = Vector::<TypeId>::new();
             let mut k: u8 = 0;
-            while k < di.n && k < unsafe (*want).n {
+            while k < di.n && k < wv.n {
                 self.unify_bind(
                     em,
                     di.args[k as usize],
                     wm,
-                    unsafe (*want).args[k as usize],
+                    wv.args[k as usize],
                     em,
                     ed.generics,
                     &mut bp,
@@ -14490,15 +14492,16 @@ extend CEmit {
         for k in l0 as usize..snap.len() {
             self.mg.push_msub(snap[k]);
         }
+        let wv2 = *unsafe &*want;
         let di = *ea.instance(ea.type_at(dt).as_data.inst);
-        let mut same = di.n == unsafe (*want).n;
+        let mut same = di.n == wv2.n;
         let mut k: u8 = 0;
         while same && k < di.n {
             let mut g1 = TYPE_NONE;
             let mut g2 = TYPE_NONE;
             same = self.mg.ground(em, di.args[k as usize], wm, &mut g1) && self.mg.ground(
                 wm,
-                unsafe (*want).args[k as usize],
+                wv2.args[k as usize],
                 wm,
                 &mut g2,
             ) && g1 == g2;
@@ -14563,9 +14566,9 @@ extend CEmit {
     // `__<arg>` for each of the call's generic arguments `tg`, spelled under the active env; false
     // when one does not spell.
     fn push_targs(self: &mut Self, tg: IfTargs, sym: &mut String) bool {
-        for k in 0..tg.n {
+        for k in 0..tg.at.len() {
             sym.push_str("__");
-            if !self.mg.type_m(tg.m, unsafe tg.at[k as usize], sym) {
+            if !self.mg.type_m(tg.m, tg.at[k], sym) {
                 return self.fail("callee-targ");
             }
         }
@@ -14579,9 +14582,9 @@ extend CEmit {
     // `P<A, B>` calling another instance of `P`).
     fn bind_targs(self: &Self, snap: &mut Vector<mbe::MSub>, fm: ModuleId, gens: NodeList, tg: IfTargs, lim: u32) {
         let fa = self.p().module_ast_const(fm);
-        let mut k: u32 = 0;
-        while k < gens.len && k < tg.n {
-            self.push_bind(snap, fm, fa.list(gens)[k as usize], tg.m, unsafe tg.at[k as usize], lim);
+        let mut k: usize = 0;
+        while k < gens.len as usize && k < tg.at.len() {
+            self.push_bind(snap, fm, fa.list(gens)[k], tg.m, tg.at[k], lim);
             k += 1;
         }
     }
@@ -14707,7 +14710,7 @@ extend CEmit {
                 self.mg.method_by_name(rm6, rt6, mname8, sym)
             };
             if found && (mname8 != "free" || self.user_free_covers(rm6, rt6)) {
-                if tg.n != 0 {
+                if tg.at.len() != 0 {
                     if !self.push_targs(tg, sym) {
                         return false;
                     }
@@ -15854,7 +15857,7 @@ extend CEmit {
             let t0 = head.len();
             let mut t1 = t0;
             let sa = self.p().module_ast_const(sy.module);
-            if sy.kind == TypeKind::TYPE_FUNCTION && sa.closure_fact(sy.as_data.decl) == null {
+            if sy.kind == TypeKind::TYPE_FUNCTION && sa.closure_fact_ref(sy.as_data.decl).is_none() {
                 // A function item: its value names this one function, so no env is read.
                 ok = self.mg.fn_sym(
                     sy.module,
@@ -15874,7 +15877,7 @@ extend CEmit {
                 t1 = head.len();
                 head.push_str("(");
                 // A closure without captures has no env: its value names this one function.
-                env = unsafe (*self.p().module_ast_const(sy.module).closure_fact(sy.as_data.decl)).ncaps != 0;
+                env = self.p().module_ast_const(sy.module).closure_fact_ref(sy.as_data.decl).unwrap().ncaps != 0;
                 if env {
                     // The closure's env param is NON-const (the body frees its captures on call).
                     head.push_str("(");
@@ -15890,7 +15893,7 @@ extend CEmit {
                     DefId { module: dm, node: mid },
                     conf,
                     csfx,
-                    IfTargs { m: dm, at: null, n: 0 },
+                    IfTargs { m: dm, at: [] },
                     wm,
                     want,
                     &mut head,
@@ -17368,12 +17371,13 @@ extend CEmit {
             // method the call dispatches to by position.
             let own = self.p().module_ast_const(callee.module).ext(callee.node).function.generics.len;
             let tn = pick(own < targs_len, own, targs_len);
-            let tat: *const TypeId = if tn != 0 {
-                &b.targ_pool[(targs_start + targs_len - tn) as usize]
+            let tat: []TypeId = if tn != 0 {
+                let s0 = (targs_start + targs_len - tn) as usize;
+                b.targ_pool.as_slice()[s0..s0 + tn as usize]
             } else {
-                null
+                []
             };
-            let tg = IfTargs { m: b.module, at: tat, n: tn };
+            let tg = IfTargs { m: b.module, at: tat };
             if iface == TYPE_NONE {
                 return self.iface_target_sym(
                     rm6,
@@ -17457,7 +17461,7 @@ extend CEmit {
                             }
                             if ok_g {
                                 let da = self.p().module_ast_ptr(b.module);
-                                let raw_t = unsafe (*da).intern_instance(td.module, td.node, &ga[0], ng as u8);
+                                let raw_t = unsafe (*da).intern_instance(td.module, td.node, ga[0..ng as usize]);
                                 let gm = self.p().gen_ty_of(raw_t);
                                 gty = pick(gm != TYPE_NONE, gm, raw_t);
                             }
@@ -19047,7 +19051,8 @@ extend CEmit {
             self.mg.closure_sym(cm, cn, dst);
             return true;
         }
-        let cf = unsafe &*ca.closure_fact(cn);
+        let cf = *ca.closure_fact_ref(cn).unwrap();
+        let caps = ca.caps_slice(&cf);
         if cf.ncaps != rv.b {
             return self.fail("closure-caps");
         }
@@ -19068,7 +19073,7 @@ extend CEmit {
                 // Zero-sized captures have no env member (see the env struct).
                 continue;
             }
-            let csp = unsafe ca.caps_of(cf)[i as usize].name;
+            let csp = caps[i as usize].name;
             if csp.end <= csp.start {
                 ok = self.fail("closure-cap-name");
                 break;
@@ -19121,10 +19126,10 @@ extend CEmit {
         if rv.b == 0 {
             return false;
         }
-        let cf = self.p().module_ast_const(rv.item.module).closure_fact(rv.item.node);
+        let cf = *self.p().module_ast_const(rv.item.module).closure_fact_ref(rv.item.node).unwrap();
         for i in 0..rv.b {
             let op = b.operand(b.oper_arg((rv.a + i) as usize));
-            let by_ref = ((unsafe (*cf).mut_caps | unsafe (*cf).ref_caps) >> i as u64 & 1u64) != 0;
+            let by_ref = ((cf.mut_caps | cf.ref_caps) >> i as u64 & 1u64) != 0;
             if !by_ref && (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && self.rty_y(b, op.ty).kind == TypeKind::TYPE_ARRAY {
                 return true;
             }
@@ -19581,18 +19586,21 @@ extend CEmit {
             // A closure is destructible when any non-mut capture owns memory (mirrors the borrowck
             // owner's rule); a plain function pointer never is.
             let fa = self.p().module_ast_const(y.module);
-            let cf = fa.closure_fact(y.as_data.decl);
-            if cf == null {
-                return false;
-            }
-            let by_ptr = unsafe (&*cf).mut_caps | unsafe (&*cf).ref_caps;
+            let cf = switch fa.closure_fact_ref(y.as_data.decl) {
+                Some(cf) => *cf,
+                None => {
+                    return false;
+                },
+            };
+            let caps = fa.caps_slice(&cf);
+            let by_ptr = cf.mut_caps | cf.ref_caps;
             let cn = self.mg.push_closure_subs(rm, y);
             let mut destr = false;
-            for i in 0..unsafe (&*cf).ncaps {
+            for i in 0..cf.ncaps {
                 if (by_ptr >> i as u64 & 1u64) != 0 {
                     continue;
                 }
-                let cty = unsafe fa.caps_of(cf)[i as usize].ty;
+                let cty = caps[i as usize].ty;
                 if cty == TYPE_NONE {
                     continue;
                 }
@@ -19948,22 +19956,25 @@ extend CEmit {
     // env struct emission). The caller already opened `void <sym>(<env> *const self) {`.
     fn emit_closure_glue(self: &mut Self, rm: ModuleId, y: &Ty) bool {
         let fa = self.p().module_ast_const(y.module);
-        let cf = fa.closure_fact(y.as_data.decl);
-        if cf == null {
-            return self.fail("closure-glue");
-        }
-        let by_ptr = unsafe (&*cf).mut_caps | unsafe (&*cf).ref_caps;
+        let cf = switch fa.closure_fact_ref(y.as_data.decl) {
+            Some(cf) => *cf,
+            None => {
+                return self.fail("closure-glue");
+            },
+        };
+        let caps = fa.caps_slice(&cf);
+        let by_ptr = cf.mut_caps | cf.ref_caps;
         let cn = self.mg.push_closure_subs(rm, y);
         let mut body = String::new();
         let mut ok = true;
-        for i in 0..unsafe (&*cf).ncaps {
+        for i in 0..cf.ncaps {
             if !ok {
                 break;
             }
             if (by_ptr >> i as u64 & 1u64) != 0 {
                 continue;
             }
-            let cty = unsafe fa.caps_of(cf)[i as usize].ty;
+            let cty = caps[i as usize].ty;
             if cty == TYPE_NONE {
                 continue;
             }
@@ -19972,7 +19983,7 @@ extend CEmit {
             if !self.mg.resolve(y.module, cty, &mut crm, &mut crt) || !self.is_destructible(crm, crt) {
                 continue;
             }
-            let csp = unsafe fa.caps_of(cf)[i as usize].name;
+            let csp = caps[i as usize].name;
             if csp.end <= csp.start {
                 ok = self.fail("closure-glue-name");
             } else {
@@ -20566,12 +20577,13 @@ extend CEmit {
                         sink.push_str(".vt->call");
                         dyn_val = true;
                     } else if cy.kind == TypeKind::TYPE_FUNCTION {
-                        let cf = self.p().module_ast_const(cy.module).closure_fact(cy.as_data.decl);
-                        if cf != null && unsafe (&*cf).ncaps != 0 {
-                            let h0 = self.mg.hide_from(envV, cmV, ctV);
-                            ok = self.mg.closure_sym_ty(cmV, &cy, sink);
-                            self.mg.unhide(h0);
-                            env_first = true;
+                        if let Some(cf) = self.p().module_ast_const(cy.module).closure_fact_ref(cy.as_data.decl) {
+                            if cf.ncaps != 0 {
+                                let h0 = self.mg.hide_from(envV, cmV, ctV);
+                                ok = self.mg.closure_sym_ty(cmV, &cy, sink);
+                                self.mg.unhide(h0);
+                                env_first = true;
+                            }
                         }
                     }
                     if ok && !env_first && !dyn_val {

@@ -170,22 +170,23 @@ const fn mem_index(b: usize) usize {
 pub(package) fn mark(b: usize) {
     let h = unsafe G_HOOK;
     if h != null {
-        let f = unsafe (*h).at;
-        f(unsafe (*h).ctx, b);
+        let hr = unsafe &*h;
+        hr.at(hr.ctx, b);
     }
-    let g = unsafe G_STATS;
-    if g == null {
+    let gp = unsafe G_STATS;
+    if gp == null {
         return;
     }
+    let g = unsafe &mut *gp;
     assert(b < B_COUNT);
     let now = platform::now_ns();
     for i in 0..b + 1 {
-        if unsafe (*g).t[i] == 0 {
-            unsafe (*g).t[i] = now;
+        if g.t[i] == 0 {
+            g.t[i] = now;
             let k = mem_index(i);
             if k < MEM_N {
-                unsafe (*g).rss[k] = process::peak_rss().unwrap_or(0) as i64;
-                if unsafe (*g).mem_on {
+                g.rss[k] = process::peak_rss().unwrap_or(0) as i64;
+                if g.mem_on {
                     sample(g, k);
                     unsafe sc_lk_epoch_set(k as u32 + 1);
                 }
@@ -198,31 +199,32 @@ pub(package) fn mark(b: usize) {
 pub(package) fn mark_sub(s: usize) {
     let h = unsafe G_HOOK;
     if h != null {
-        let f = unsafe (*h).at;
-        f(unsafe (*h).ctx, s);
+        let hr = unsafe &*h;
+        hr.at(hr.ctx, s);
     }
 }
 
 // The tracker's sample at boundary k: cumulative counters and the live-by-epoch table.
-fn sample(g: *mut BuildStats, k: usize) {
+fn sample(g: &mut BuildStats, k: usize) {
     let mut w = Array::<u64, STATS_WORDS>::new();
     unsafe sc_lk_stats(&mut w[0]);
-    unsafe (*g).alloc_n[k] = w[0];
-    unsafe (*g).alloc_bytes[k] = w[1];
+    g.alloc_n[k] = w[0];
+    g.alloc_bytes[k] = w[1];
     for e in 0..EPOCHS {
-        unsafe (*g).live[(k * EPOCHS + e) * 2] = w[2 + 2 * e];
-        unsafe (*g).live[(k * EPOCHS + e) * 2 + 1] = w[3 + 2 * e];
+        g.live[(k * EPOCHS + e) * 2] = w[2 + 2 * e];
+        g.live[(k * EPOCHS + e) * 2 + 1] = w[3 + 2 * e];
     }
 }
 
 /// The emission's per-instance re-lowering counts, by reason (from the merged emission probe).
 pub(package) fn relower(reflect: u64, zst: u64) {
-    let g = unsafe G_STATS;
-    if g == null {
+    let gp = unsafe G_STATS;
+    if gp == null {
         return;
     }
-    unsafe (*g).relower_reflect = reflect;
-    unsafe (*g).relower_zst = zst;
+    let g = unsafe &mut *gp;
+    g.relower_reflect = reflect;
+    g.relower_zst = zst;
 }
 
 /// The build finished with `rc`: publish the record to the SC_BUILD_STATS sink when one is named,

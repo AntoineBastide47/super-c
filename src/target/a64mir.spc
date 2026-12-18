@@ -11,6 +11,7 @@
 import ast::ast as ast;
 import codegen::postreg as pr;
 import target::a64 as a;
+import std::simd;
 
 // Instruction operation classes (`MInst.op`).
 pub(package) const MO_OTHER: u8 = 0;
@@ -7560,12 +7561,14 @@ const fn zbits_step(mi: MInst, z: &mut [u8; 32]) {
         return;
     }
     if (mi.fl & MF_CALL) != 0 {
-        for r in 0..19usize {
-            z[r] = 0;
-        }
-        z[29] = 0;
-        z[30] = 0;
-        z[31] = 0;
+        let z0 = Simd::<u8, 16>::splat(0u8);
+        let hi_keep = Simd::<u8, 16>::from_array(
+            [0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8],
+        );
+        let cur_hi = simd::load::<u8, 16>((*z)[0..32], 16);
+        let zm: []mut u8 = (*z)[0..32];
+        simd::store::<u8, 16>(zm, 0, z0);
+        simd::store::<u8, 16>(zm, 16, cur_hi & hi_keep);
         return;
     }
     if (mi.fl & MF_PIN) != 0 && mi.op == MO_OTHER {
@@ -7585,27 +7588,36 @@ const fn zbits_step(mi: MInst, z: &mut [u8; 32]) {
     }
 }
 
-const fn zbits_meet_into(z_in: &mut Vector<u8>, dst_blk: usize, src: &[u8; 32]) bool {
-    let base = dst_blk * 32;
-    let mut diff = false;
-    for r in 0..31usize {
-        let cur = z_in[base + r];
-        let s = src[r];
-        let next = if cur == 0 || s == 0 {
-            0u8
-        } else if cur == 255 {
-            s
-        } else if s > cur {
-            s
-        } else {
-            cur
-        };
-        if next != cur {
-            z_in[base + r] = next;
-            diff = true;
-        }
+@always_inline
+const fn zbits_meet16(cur: Simd<u8, 16>, s: Simd<u8, 16>) Simd<u8, 16> {
+    let v0 = Simd::<u8, 16>::splat(0u8);
+    let v255 = Simd::<u8, 16>::splat(255u8);
+    let cur2 = cur.equal(v255).choose(s, cur);
+    let mx = cur2.max(s);
+    let has_zero = cur.equal(v0) | s.equal(v0);
+    return has_zero.choose(v0, mx);
+}
+
+const fn zbits_meet_into(mut z_in: []mut u8, dst_blk: usize, src: &[u8; 32]) bool {
+    let base = dst_blk << 5;
+    if unlikely(base + 32 > z_in.len()) {
+        return false;
     }
-    return diff;
+    let dst = z_in.index_range_mut(base..base + 32);
+    let ss: []u8 = (*src)[0..32];
+    let c0 = simd::load::<u8, 16>(dst.as_slice(), 0);
+    let s0 = simd::load::<u8, 16>(ss, 0);
+    let n0 = zbits_meet16(c0, s0);
+    let c1 = simd::load::<u8, 16>(dst.as_slice(), 16);
+    let s1 = simd::load::<u8, 16>(ss, 16);
+    let n1 = zbits_meet16(c1, s1).replace::<15>(c1.extract::<15>());
+    let diff = (n0 ^ c0).bitcast::<u64, 2>() | (n1 ^ c1).bitcast::<u64, 2>();
+    if simd::reduce_or(diff) != 0 {
+        simd::store::<u8, 16>(dst, 0, n0);
+        simd::store::<u8, 16>(dst, 16, n1);
+        return true;
+    }
+    return false;
 }
 
 // Return an NZCV nibble that evaluates ARM64 condition `cc` (0..13) to FALSE.
@@ -7666,14 +7678,25 @@ fn compute_cfg_zbits(buf: &mut MirBuf, flags: []u8) {
     }
     buf.z_dirty.truncate(0);
     buf.z_dirty.resize_default(nb);
+    let insts_v = &buf.insts;
+    let insts = insts_v.as_slice();
+    let blo = buf.z_blo.as_slice();
+    let bhi = buf.z_bhi.as_slice();
+    let iblk = buf.z_iblk.as_slice();
+    let fix_tgt = buf.fix_tgt.as_slice();
+    let z_in = buf.z_in.as_mut_slice();
+    let z_dirty = buf.z_dirty.as_mut_slice();
+    let v0 = Simd::<u8, 16>::splat(0u8);
+    let v255 = Simd::<u8, 16>::splat(255u8);
     for b in 0..nb {
-        let lo = buf.z_blo[b] as usize;
+        let lo = blo[b] as usize;
         let is_entry = b == 0 || has_ind && (flags[lo] & 1) != 0;
-        let init: u8 = ast::pick(is_entry, 0u8, 255u8);
-        buf.z_dirty[b] = is_entry;
-        let base = b * 32;
-        for r in 0..32usize {
-            buf.z_in[base + r] = init;
+        let v_init = ast::pick(is_entry, v0, v255);
+        z_dirty[b] = is_entry;
+        let base = b << 5;
+        if base + 32 <= z_in.len() {
+            simd::store::<u8, 16>(z_in, base, v_init);
+            simd::store::<u8, 16>(z_in, base + 16, v_init);
         }
     }
     let mut z: [u8; 32] = [0; 32];
@@ -7681,38 +7704,41 @@ fn compute_cfg_zbits(buf: &mut MirBuf, flags: []u8) {
     for _ in 0..32u32 {
         let mut any = false;
         for b in 0..nb {
-            if !buf.z_dirty[b] {
+            if !z_dirty[b] {
                 continue;
             }
-            buf.z_dirty[b] = false;
-            let base = b * 32;
-            if buf.z_in[base] == 255 {
+            z_dirty[b] = false;
+            let base = b << 5;
+            if base + 32 > z_in.len() || z_in[base] == 255 {
                 continue;
             }
-            for r in 0..31usize {
-                z[r] = buf.z_in[base + r];
-            }
+            let zm: []mut u8 = z[0..32];
+            simd::store::<u8, 16>(zm, 0, simd::load::<u8, 16>(z_in.as_slice(), base));
+            simd::store::<u8, 16>(zm, 16, simd::load::<u8, 16>(z_in.as_slice(), base + 16));
             z[31] = 0;
-            let lo = buf.z_blo[b] as usize;
-            let hi = buf.z_bhi[b] as usize;
-            for k in lo..hi {
-                zbits_step(buf.insts[k], &mut z);
+            let lo = blo[b] as usize;
+            let hi = bhi[b] as usize;
+            if lo < hi && hi <= insts.len() {
+                let blk_insts = insts[lo..hi];
+                for k in 0..blk_insts.len() {
+                    zbits_step(blk_insts[k], &mut z);
+                }
             }
             let last_i = hi - 1;
             if (flags[last_i] & 32) != 0 {
                 continue;
             }
-            let ml = buf.insts[last_i];
+            let ml = insts[last_i];
             if ml.op == MO_BR && ml.sub != 4 && ml.sub != 5 {
                 if ml.sub == 6 || ml.sub == 7 {
                     continue;
                 }
                 if ml.sub == 0 {
-                    let tgt = branch_target(&buf.insts, flags, &buf.fix_tgt, last_i);
+                    let tgt = branch_target(insts_v, flags, fix_tgt, last_i);
                     if tgt < n {
-                        let tb = buf.z_iblk[tgt] as usize;
-                        if zbits_meet_into(&mut buf.z_in, tb, &z) {
-                            buf.z_dirty[tb] = true;
+                        let tb = iblk[tgt] as usize;
+                        if zbits_meet_into(z_in, tb, &z) {
+                            z_dirty[tb] = true;
                             any = true;
                         }
                     }
@@ -7726,7 +7752,7 @@ fn compute_cfg_zbits(buf: &mut MirBuf, flags: []u8) {
                     let mut p = last_i;
                     while p > lo {
                         p -= 1;
-                        let mp = buf.insts[p];
+                        let mp = insts[p];
                         if (mp.fl & MF_DEAD) != 0 {
                             continue;
                         }
@@ -7777,22 +7803,22 @@ fn compute_cfg_zbits(buf: &mut MirBuf, flags: []u8) {
                     }
                 }
                 if b + 1 < nb {
-                    if zbits_meet_into(&mut buf.z_in, b + 1, &z_fall) {
-                        buf.z_dirty[b + 1] = true;
+                    if zbits_meet_into(z_in, b + 1, &z_fall) {
+                        z_dirty[b + 1] = true;
                         any = true;
                     }
                 }
-                let tgt = branch_target(&buf.insts, flags, &buf.fix_tgt, last_i);
+                let tgt = branch_target(insts_v, flags, fix_tgt, last_i);
                 if tgt < n {
-                    let tb = buf.z_iblk[tgt] as usize;
-                    if zbits_meet_into(&mut buf.z_in, tb, &z_taken) {
-                        buf.z_dirty[tb] = true;
+                    let tb = iblk[tgt] as usize;
+                    if zbits_meet_into(z_in, tb, &z_taken) {
+                        z_dirty[tb] = true;
                         any = true;
                     }
                 }
             } else if b + 1 < nb {
-                if zbits_meet_into(&mut buf.z_in, b + 1, &z) {
-                    buf.z_dirty[b + 1] = true;
+                if zbits_meet_into(z_in, b + 1, &z) {
+                    z_dirty[b + 1] = true;
                     any = true;
                 }
             }
@@ -7803,11 +7829,10 @@ fn compute_cfg_zbits(buf: &mut MirBuf, flags: []u8) {
         }
     }
     for b in 0..nb {
-        let base = b * 32;
-        if !converged || buf.z_in[base] == 255 {
-            for r in 0..32usize {
-                buf.z_in[base + r] = 0;
-            }
+        let base = b << 5;
+        if base + 32 <= z_in.len() && (!converged || z_in[base] == 255) {
+            simd::store::<u8, 16>(z_in, base, v0);
+            simd::store::<u8, 16>(z_in, base + 16, v0);
         }
     }
 }

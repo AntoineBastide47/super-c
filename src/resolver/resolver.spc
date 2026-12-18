@@ -190,6 +190,11 @@ extend Resolver {
         };
     }
 
+    @always_inline
+    const fn pkg(self: &Self) &loader::Package {
+        return unsafe &*self.package;
+    }
+
     // The i-th element of `list`: refetched each call so a closure-capture commit that grows ast.children
     // never leaves a dangling base pointer mid-iteration.
     const fn child(self: &Self, list: NodeList, i: u32) NodeId {
@@ -361,7 +366,7 @@ extend Resolver {
         if self.package == null {
             return -1;
         }
-        let pkg = unsafe &*self.package;
+        let pkg = self.pkg();
         let ids = self.ast.list(parts);
         let buf = self.join_segs(ids, parts.len);
         return pkg.find_in(self.ast.module, &buf);
@@ -374,7 +379,6 @@ extend Resolver {
         if self.package == null {
             return;
         }
-        let pm = self.package;
         let mut glob_seen = Vector::<bool>::new(); // by module id: in glob_mids
         let items = self.ast.at_const(self.ast.root).as_data.program.items;
         for i in 0..items.len {
@@ -390,10 +394,10 @@ extend Resolver {
                 continue;
             }
             if glob {
-                let clo = unsafe &*(*pm).module_closure(m as ModuleId);
+                let clo = unsafe &*self.pkg().module_closure(m as ModuleId);
                 if glob_seen.len() == 0 {
                     // Every module at most once: one allocation each.
-                    let nm = unsafe (*pm).modules.len();
+                    let nm = self.pkg().modules.len();
                     glob_seen.resize_default(nm);
                     self.glob_mids.reserve(nm);
                 }
@@ -457,7 +461,7 @@ extend Resolver {
         if self.package == null || parts.len < 2 {
             return ModQual { mid: -1, type_node: NODE_NONE, head: 0 };
         }
-        let pkg = unsafe &*self.package;
+        let pkg = self.pkg();
         let ids = self.ast.list(parts);
         // `alias::Type`; this module's own binding wins over a package-wide path of the same one word.
         if parts.len == 2 {
@@ -511,9 +515,8 @@ extend Resolver {
         if self.glob_mids.len() == 0 {
             return miss;
         }
-        let pm = self.package;
-        unsafe (*pm).ensure_index();
-        let pkg = unsafe &*self.package;
+        let pkg = self.pkg();
+        pkg.ensure_index();
         let sym = pkg.idx().syms.find(self.source.slice(name.start as usize, name.end as usize));
         if sym == loader::SYM_NONE {
             return miss;
@@ -530,7 +533,7 @@ extend Resolver {
 
     // The directory this module glob-imports without an index whose files declare `name` twice, or -1.
     fn glob_ambiguous(self: &Self, name: tok::Span, want_type: bool) i32 {
-        let pkg = unsafe &*self.package;
+        let pkg = self.pkg();
         let sym = pkg.idx().syms.find(self.source.slice(name.start as usize, name.end as usize));
         for i in 0..self.glob_mids.len() {
             let mo = self.glob_mids[i];
@@ -547,7 +550,7 @@ extend Resolver {
 
     // A prelude hit, or a miss when this module does not see it (`pub(package)` std items).
     fn prelude_seen(self: &Self, hit: loader::LookupHit) loader::LookupHit {
-        let pkg = unsafe &*self.package;
+        let pkg = self.pkg();
         if hit.node == NODE_NONE || pkg.vis_ok(self.ast.module, hit.mid, pkg.decl_vis(hit.mid, hit.node)) {
             return hit;
         }
@@ -556,8 +559,8 @@ extend Resolver {
 
     // `mid::name` as this module sees it (`Package::qual_lookup`).
     fn qual_hit(self: &Self, mid: ModuleId, name: tok::Span, want_type: bool, amb: &mut bool) loader::LookupHit {
-        unsafe (*self.package).ensure_index();
-        let pkg = unsafe &*self.package;
+        let pkg = self.pkg();
+        pkg.ensure_index();
         let sym = pkg.idx().syms.find(self.source.slice(name.start as usize, name.end as usize));
         if sym == loader::SYM_NONE {
             return loader::LookupHit { node: NODE_NONE, mid: 0 };
@@ -567,7 +570,7 @@ extend Resolver {
 
     // Report `name`, which two files of directory module `mid` (or of one this module glob-imports) declare.
     fn ambiguous(self: &mut Self, mid: ModuleId, name: tok::Span) {
-        let pkg = unsafe &*self.package;
+        let pkg = self.pkg();
         self.errors.emit_span(
             dc::AMBIGUOUS_TWO_FILES_DIRECTORY_MODULE_DECLARE,
             name,
@@ -582,7 +585,7 @@ extend Resolver {
 
     // The note of a qualified miss: the item exists but this module does not see it, or it is missing.
     fn qual_miss_note(self: &mut Self, mid: ModuleId, name: tok::Span) {
-        let pkg = unsafe &*self.package;
+        let pkg = self.pkg();
         let sym = pkg.idx().syms.find(self.source.slice(name.start as usize, name.end as usize));
         let mut amb = false;
         let mut hit = loader::LookupHit { node: NODE_NONE, mid: 0 };
@@ -679,19 +682,20 @@ extend Resolver {
             seg[i as usize] = mem;
             i = i + 1;
         }
-        let pkg = unsafe &*self.package;
         // Join the LONGEST candidate module prefix once; every shorter prefix is a byte prefix of it, so
         // the probe loop shrinks the viewed length instead of re-joining (and re-allocating) per try. A
         // one-segment prefix is its own source span and needs no join.
+        let src = self.source;
         let buf = if nn > 2 {
             self.join_segs(seg[0..(nn - 1) as usize], nn - 1)
         } else {
             String::new()
         };
-        let prefix = if nn > 2 {
-            buf.as_str().ptr()
+        let full_prefix = if nn > 2 {
+            buf.as_str()
         } else {
-            unsafe (self.source.ptr() + self.name_span(base).start as usize)
+            let bsp = self.name_span(base);
+            diag::span_str(src, bsp.start, bsp.end)
         };
         let mut lens: [usize; 32] = [[0] = 0usize];
         let mut plen: usize = 0;
@@ -725,7 +729,7 @@ extend Resolver {
             // A type in scope (declared, imported or glob-imported) wins over a module path not
             // imported under its name: `quat::identity()` with a glob-imported alias `quat`.
             if !aliased && (m != 1 || !self.type_in_scope(self.name_span(seg[0]))) {
-                found = pkg.find_in(self.ast.module, unsafe str::from_raw(prefix, plen));
+                found = self.pkg().find_in(self.ast.module, full_prefix.slice(0, plen));
             }
             if found >= 0 {
                 let mid = found as ModuleId;
@@ -748,7 +752,7 @@ extend Resolver {
                             format(
                                 "no visible item '{}' in module '{}'",
                                 diag::span_str(self.source, dn.start, dn.end),
-                                unsafe str::from_raw(prefix, plen),
+                                full_prefix.slice(0, plen),
                             ),
                         );
                         self.qual_miss_note(mid, dn);
@@ -826,12 +830,12 @@ extend Resolver {
             let n = self.ast.resolution(c);
             return n != NODE_NONE && self.ast.at_const(n).kind == NodeKind::NODE_FUNCTION && self.ast.ext(n).function.is_lemma();
         }
-        if self.package == null || Ast::in_body(d.node) || d.module as usize >= unsafe (&*self.package).modules.len() || !unsafe (&*self.package).modules.at(
+        if self.package == null || Ast::in_body(d.node) || d.module as usize >= self.pkg().modules.len() || !self.pkg().modules.at(
             d.module as usize,
         ).has_ast {
             return false;
         }
-        let a = unsafe (*self.package).module_ast_const(d.module);
+        let a = self.pkg().module_ast_const(d.module);
         return a.at_const(d.node).kind == NodeKind::NODE_FUNCTION && a.ext(d.node).function.is_lemma();
     }
 
@@ -859,9 +863,7 @@ extend Resolver {
         // Unqualified fallback: this module's glob imports, then the std prelude (an imported name
         // shadows a prelude one, as a declaration does).
         if self.package != null {
-            let pkg = unsafe &*self.package;
-            let nm = (unsafe (self.source.ptr() + name.start as usize)) as *const char;
-            let nl = (name.end - name.start) as usize;
+            let pkg = self.pkg();
             let want_type = ns == Namespace::NS_TYPE;
             let mut hit = self.glob_lookup(name, want_type);
             let dir = if hit.node == NODE_NONE {
@@ -874,7 +876,9 @@ extend Resolver {
                 return;
             }
             if hit.node == NODE_NONE {
-                hit = self.prelude_seen(pkg.prelude_lookup(unsafe str::from_raw(nm as *const u8, nl), want_type));
+                hit = self.prelude_seen(
+                    pkg.prelude_lookup(diag::span_str(self.source, name.start, name.end), want_type),
+                );
             }
             if hit.node != NODE_NONE {
                 self.ast.set_resolution_def(refn, DefId { module: hit.mid, node: hit.node });
@@ -911,14 +915,14 @@ extend Resolver {
         if self.package == null {
             return true;
         }
-        let idx = unsafe (*self.package).idx();
+        let idx = self.pkg().idx();
         let s = idx.syms.find(name);
         return s != loader::SYM_NONE && idx.variant_names.contains(&s);
     }
 
     // Whether the std prelude holds a module named `name` (`std/<name>.spc`, loaded as `__std::<name>`).
     fn prelude_module(self: &Self, name: str) bool {
-        let pkg = unsafe &*self.package;
+        let pkg = self.pkg();
         let mut path = String::from_str("__std::");
         path.push_str(name);
         let m = pkg.find(&path);
@@ -937,10 +941,8 @@ extend Resolver {
             return true;
         }
         if self.package != null {
-            let pkg = unsafe &*self.package;
-            let nm = (unsafe (self.source.ptr() + name.start as usize)) as *const char;
-            let nl = (name.end - name.start) as usize;
-            let s = unsafe str::from_raw(nm as *const u8, nl);
+            let pkg = self.pkg();
+            let s = diag::span_str(self.source, name.start, name.end);
             if self.prelude_seen(pkg.prelude_lookup(s, want_type)).node != NODE_NONE {
                 return true;
             }
@@ -1535,12 +1537,13 @@ extend Resolver {
     fn resolve_attr_exprs(self: &mut Self, owner: NodeId, params: bool) {
         let ks: Slice<'static, AttrKind> = ATTR_EXPR_KINDS;
         for i in 0..ks.len() {
-            let at = self.ast.attr_expr_at(owner, i);
-            if at != null && attr_in_params(ks[i] as u8) == params {
-                let g = (ks[i] == AttrKind::ATTR_REFINES) as u32;
-                self.ghost += g;
-                self.resolve_expr(unsafe (*at).arg);
-                self.ghost -= g;
+            if let Some(at) = self.ast.attr_expr_at(owner, i) {
+                if attr_in_params(ks[i] as u8) == params {
+                    let g = (ks[i] == AttrKind::ATTR_REFINES) as u32;
+                    self.ghost += g;
+                    self.resolve_expr(at.arg);
+                    self.ghost -= g;
+                }
             }
         }
     }
@@ -1606,7 +1609,7 @@ extend Resolver {
                         if tparts.len == 1 {
                             let seg0 = self.child(tparts, 0);
                             let b = bt_of_name(self.source, self.name_span(seg0));
-                            let pkg = unsafe &*self.package;
+                            let pkg = self.pkg();
                             let mut bd = NODE_NONE;
                             if b >= 0 {
                                 bd = pkg.builtin_decl(b as BuiltinType);
@@ -2155,12 +2158,12 @@ extend Resolver {
                 }
                 if self.package != null {
                     // A prelude/glob type: commit the hit found while probing.
-                    let pkg = unsafe &*self.package;
-                    let nm = (unsafe (self.source.ptr() + name.start as usize)) as *const char;
-                    let nl = (name.end - name.start) as usize;
+                    let pkg = self.pkg();
                     let mut hit = self.glob_lookup(name, true);
                     if hit.node == NODE_NONE {
-                        hit = self.prelude_seen(pkg.prelude_lookup(unsafe str::from_raw(nm as *const u8, nl), true));
+                        hit = self.prelude_seen(
+                            pkg.prelude_lookup(diag::span_str(self.source, name.start, name.end), true),
+                        );
                     }
                     if hit.node != NODE_NONE {
                         self.ast.set_resolution_def(v, DefId { module: hit.mid, node: hit.node });
@@ -2359,7 +2362,7 @@ extend Resolver {
         if self.package == null {
             return "";
         }
-        let pkg = unsafe &*self.package;
+        let pkg = self.pkg();
         let m = self.ast.module;
         if m as usize < pkg.modules.len() {
             return pkg.modules[m as usize].file.as_str();
@@ -2374,8 +2377,8 @@ extend Resolver {
         self.ast.init_resolutions();
         self.ast.assert_fns.clear();
         if self.package != null {
-            self.build_names = unsafe (&*self.package).build_module == self.ast.module as i32;
-            self.target_names = unsafe (&*self.package).is_target_module(self.ast.module);
+            self.build_names = self.pkg().build_module == self.ast.module as i32;
+            self.target_names = self.pkg().is_target_module(self.ast.module);
         }
         for i in 0..self.ast.bc_errs.len() {
             let e = self.ast.bc_errs.at(i);
@@ -2386,7 +2389,7 @@ extend Resolver {
         self.collect_items(items);
         for i in 0..items.len {
             let cid = self.child(items, i);
-            let t0 = if self.package != null && unsafe (&*self.package).icost_on {
+            let t0 = if self.package != null && self.pkg().icost_on {
                 std::parallel::platform::now_ns()
             } else {
                 0u64
@@ -2394,8 +2397,7 @@ extend Resolver {
             self.resolve_item(cid);
             if t0 != 0 {
                 // Item-schedule measurement: the resolve cost of this item.
-                let pm = self.package;
-                let ic = unsafe &mut *(*pm).icost_rs.get();
+                let ic = unsafe &mut *self.pkg().icost_rs.get();
                 ic.push(self.ast.module as u64 << 32 | cid as u64);
                 ic.push(std::parallel::platform::now_ns() - t0);
             }
@@ -2460,7 +2462,7 @@ extend Resolver {
                         let tv = if td.node == NODE_NONE {
                             VIS_PUB
                         } else {
-                            unsafe (*self.package).decl_vis(td.module, td.node)
+                            self.pkg().decl_vis(td.module, td.node)
                         };
                         for k in 0..self.ast.ext(id).extend_def.items.len {
                             let m = self.child(self.ast.ext(id).extend_def.items, k);
@@ -2524,7 +2526,7 @@ extend Resolver {
             NODE_TYPE_PATH => {
                 let d = self.ast.resolution_def(t);
                 if d.node != NODE_NONE {
-                    let pkg = unsafe &*self.package;
+                    let pkg = self.pkg();
                     let da = pkg.module_ast_const(d.module);
                     let k = da.at_const(d.node).kind;
                     let tv = pkg.decl_vis(d.module, d.node);
@@ -2623,9 +2625,9 @@ extend Resolver {
                 &self.ast.resolutions
             };
             assert(!sv.frozen(), "resolutions are frozen during resolution");
-            let base = sv.base_ptr();
-            for x in 0..sv.base_len() {
-                let d = unsafe *(base + x);
+            let base = sv.base_slice();
+            for x in 0..base.len() {
+                let d = base[x];
                 if d.node == NODE_NONE || d.module != me {
                     continue;
                 }
@@ -2758,9 +2760,9 @@ extend Resolver {
             return NODE_NONE;
         }
         let mut v = self.ast.at_const(sid).as_data.single.value;
-        while self.ast.at_const(v).kind == NodeKind::NODE_UNARY && (self.ast.at_const(v).as_unary().op == TokenType::Move || unsafe self.ast.at_const(
+        while self.ast.at_const(v).kind == NodeKind::NODE_UNARY && (self.ast.at_const(v).as_unary().op == TokenType::Move || self.ast.at_const(
             v,
-        ).as_data.unary.op == TokenType::Unsafe) {
+        ).as_unary().op == TokenType::Unsafe) {
             v = self.ast.at_const(v).as_data.unary.operand;
         }
         if self.ast.at_const(v).kind == NodeKind::NODE_ASSIGNMENT && self.ast.at_const(v).as_binary().op == TokenType::Equal {

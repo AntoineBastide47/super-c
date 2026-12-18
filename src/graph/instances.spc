@@ -451,12 +451,12 @@ extend InstGraph {
         let tag = (h >> 57) as u8 | 0x80u8;
         let vtag = u8x16::splat(tag);
         let vzero = u8x16::splat(0u8);
-        let cp = self.index_ctrl.as_ptr();
+        let cp = self.index_ctrl.as_slice();
         let ip = self.index.as_slice();
         let mut pos = h as usize & mask;
         let max_groups = (cap >> 4) + 1;
         for _g in 0..max_groups {
-            let grp = unsafe simd::load_unaligned::<u8, 16>(cp + pos);
+            let grp = simd::load::<u8, 16>(cp, pos);
             let mut mm = grp.equal(vtag).to_bits();
             for _m in 0..16 {
                 if mm == 0 {
@@ -674,7 +674,7 @@ extend InstGraph {
                 } else {
                     TYPE_NONE
                 };
-                pick(r9 != TYPE_NONE, r9, g.intern_assoc_g(it.module, it.decl, &it.args[0], it.n))
+                pick(r9 != TYPE_NONE, r9, g.intern_assoc_g(it.module, it.decl, it.args[0..it.n as usize]))
             },
             TYPE_INSTANCE | TYPE_DYN => {
                 let it = *a.instance(y.as_data.inst);
@@ -683,9 +683,9 @@ extend InstGraph {
                     na[i as usize] = self.subst_intern(a, it.args[i as usize], frame, depth + 1);
                 }
                 let r9 = if y.kind == TypeKind::TYPE_DYN {
-                    g.intern_dyn_g(it.module, it.decl, &na[0], it.n, y.qualifier)
+                    g.intern_dyn_g(it.module, it.decl, na[0..it.n as usize], y.qualifier)
                 } else {
-                    let inst_t = g.intern_instance_g(it.module, it.decl, &na[0], it.n);
+                    let inst_t = g.intern_instance_g(it.module, it.decl, na[0..it.n as usize]);
                     if self.p().has_gen_syntax {
                         let gm = self.p().gen_ty_of(inst_t);
                         pick(gm != TYPE_NONE, gm, inst_t)
@@ -708,7 +708,7 @@ extend InstGraph {
                     for i in 0..it.n {
                         na[i as usize] = self.subst_intern(a, it.args[i as usize], frame, depth + 1);
                     }
-                    g.intern_closure_inst_g(y.module, y.as_data.fnp.decl, it.decl, &na[0], it.n)
+                    g.intern_closure_inst_g(y.module, y.as_data.fnp.decl, it.decl, na[0..it.n as usize])
                 } else if t != TYPE_NONE && (t & TYPE_PROV) == 0 {
                     t
                 } else {
@@ -765,8 +765,7 @@ extend InstGraph {
         let want = self.g().intern_dyn_g(
             ai.module,
             iface,
-            unsafe ((&ai.args[0]) as *const TypeId + 1),
-            ai.n - 1,
+            ai.args[1..ai.n as usize],
             TypeQualifier::TYPE_QUAL_NONE as u8,
         );
         let an = ia.at_const(ia.at_const(ai.decl).as_data.type_alias.name).as_data.name.text;
@@ -2975,7 +2974,7 @@ extend InstGraph {
                 }
             }
         }
-        return self.p().ext_bounds_concrete(row.emod, row.enode, &lp[0], &la[0], gens.len, row.emod, 0);
+        return self.p().ext_bounds_concrete(row.emod, row.enode, &lp, &la, gens.len, row.emod, 0);
     }
 
     // Bind the parameters `gens` (module `em`) that pattern type `pt` (of `ea`) names so that it is

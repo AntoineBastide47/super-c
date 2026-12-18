@@ -2457,6 +2457,8 @@ pub fn check_all(xs: []u32, dst: []mut u32, arr: &[u32; 8], i: usize, k: usize, 
     held.resize_default(p.modules.len());
     let mut facts = Vector::<u64>::new();
     let mut reads = Vector::<Vector<u64>>::new();
+    let mut no_br = Vector::<Vector<u64>>::new();
+    let mut no_bh = Vector::<bool>::new();
     let mut warned: u32 = 0;
     let mut lint = loader::ProofLint { spent: 0, hints: Vector::<loader::ProofHint>::new() };
     assert(
@@ -2465,13 +2467,14 @@ pub fn check_all(xs: []u32, dst: []mut u32, arr: &[u32; 8], i: usize, k: usize, 
             &keep,
             &comp,
             &skip,
-            null,
-            null,
+            skip.as_slice()[0..0],
+            None,
             &mut held,
             &mut facts,
             &mut reads,
-            null,
-            null,
+            false,
+            &mut no_br,
+            &mut no_bh,
             &mut warned,
             &mut lint,
         ),

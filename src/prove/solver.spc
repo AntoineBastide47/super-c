@@ -25,13 +25,8 @@ import prove::kernel as *;
 import prove::blast as *;
 import prove::sat as *;
 import sc_runtime;
-import std::mem::ptr;
 import std::parallel::sync;
 import std::simd;
-
-const fn swap_vals<T>(a: &mut T, b: &mut T) {
-    unsafe ptr::swap(a, b);
-}
 
 pub(package) struct BitsSlot {
     pub(package) bl: Blaster,
@@ -2549,13 +2544,9 @@ extend Lp {
         }
         if self.has_lo.len() < nv {
             self.has_lo.resize_default(nv);
-        } else {
-            self.has_lo.truncate_copy(nv);
         }
         if self.has_hi.len() < nv {
             self.has_hi.resize_default(nv);
-        } else {
-            self.has_hi.truncate_copy(nv);
         }
         if self.lo_r.len() < nv {
             self.lo_r.assign_fill(nv, NO_ROW);
@@ -2574,13 +2565,9 @@ extend Lp {
         }
         if self.row_of.len() < nv {
             self.row_of.resize_default(nv);
-        } else {
-            self.row_of.truncate_copy(nv);
         }
         if self.var_of.len() < nr {
             self.var_of.resize_default(nr);
-        } else {
-            self.var_of.truncate_copy(nr);
         }
         self.col_stride = (nr + 63) / 64;
         if self.col_stride == 0 {
@@ -2769,33 +2756,37 @@ extend Lp {
     fn find_violated(self: &mut Self) (u32, bool) {
         let mut b = NONE;
         let mut low = false;
-        let nr = self.nr;
-        let vop = self.var_of.as_ptr();
-        let val_p = self.val.as_ptr();
-        let lo_p = self.lo.as_ptr();
-        let hi_p = self.hi.as_ptr();
-        let hlo_p = self.has_lo.as_ptr();
-        let hhi_p = self.has_hi.as_ptr();
+        let nr = self.nr.min(self.var_of.len());
+        let nv = self.val.len().min(self.lo.len()).min(self.hi.len()).min(self.has_lo.len()).min(self.has_hi.len());
+        let vop = self.var_of.index_range(0..nr);
+        let val_p = self.val.index_range(0..nv);
+        let lo_p = self.lo.index_range(0..nv);
+        let hi_p = self.hi.index_range(0..nv);
+        let hlo_p = self.has_lo.index_range(0..nv);
+        let hhi_p = self.has_hi.index_range(0..nv);
         for ri in 0..nr {
-            let v = unsafe vop[ri];
+            let v = vop[ri];
             if v < b {
                 let vi = v as usize;
-                let q = unsafe val_p[vi];
-                let lo = unsafe lo_p[vi];
-                let hi = unsafe hi_p[vi];
+                if unlikely(vi >= nv) {
+                    continue;
+                }
+                let q = val_p[vi];
+                let lo = lo_p[vi];
+                let hi = hi_p[vi];
                 if likely(q.d.raw == 2 && ((q.n.raw | lo.raw | hi.raw) & 1) == 0) {
                     let vn = q.n.raw as i64;
-                    if vn < lo.raw as i64 && unsafe hlo_p[vi] {
+                    if vn < lo.raw as i64 && hlo_p[vi] {
                         b = v;
                         low = true;
-                    } else if vn > hi.raw as i64 && unsafe hhi_p[vi] {
+                    } else if vn > hi.raw as i64 && hhi_p[vi] {
                         b = v;
                         low = false;
                     }
-                } else if self.below(vi) {
+                } else if hlo_p[vi] && q_lt_int(q, lo, &mut self.ovf) {
                     b = v;
                     low = true;
-                } else if self.above(vi) {
+                } else if hhi_p[vi] && int_lt_q(hi, q, &mut self.ovf) {
                     b = v;
                     low = false;
                 }
@@ -2995,14 +2986,20 @@ extend Lp {
         let stride = self.col_stride;
         let mut w: usize = 0;
         while w < stride {
-            let cbp = self.col_bits.as_ptr();
-            if w + 2 <= stride {
-                if simd::reduce_or(unsafe simd::load_unaligned::<u64, 2>(cbp + base + w)) == 0 {
+            let cbs = self.col_bits.as_slice();
+            let cb_len = cbs.len();
+            let bw = base.wrapping_add(w);
+            if stride - w >= 2 && likely(bw <= cb_len && cb_len - bw >= 2) {
+                if simd::reduce_or(simd::load::<u64, 2>(cbs, bw)) == 0 {
                     w += 2;
                     continue;
                 }
             }
-            let mut bits = unsafe cbp[base + w];
+            let mut bits = if likely(bw < cb_len) {
+                cbs[bw]
+            } else {
+                0u64
+            };
             for _b in 0..64 {
                 if bits == 0 {
                     break;
@@ -3162,13 +3159,10 @@ extend Lp {
     fn shift_inline(self: &mut Self, j: usize, d: Q, di: i64) {
         let base = j * self.col_stride;
         let stride = self.col_stride;
-        let val_p = self.val.as_mut_ptr();
-        let vop = self.var_of.as_ptr();
         let mut w: usize = 0;
         while w < stride {
             if w + 2 <= stride {
-                let cbp = self.col_bits.as_ptr();
-                if simd::reduce_or(unsafe simd::load_unaligned::<u64, 2>(cbp + base + w)) == 0 {
+                if simd::reduce_or(simd::load::<u64, 2>(&self.col_bits, base + w)) == 0 {
                     w += 2;
                     continue;
                 }
@@ -3188,12 +3182,12 @@ extend Lp {
                 if c.n.is_zero() {
                     continue;
                 }
-                let vw = (unsafe vop[r]) as usize;
-                let cur = unsafe val_p[vw];
+                let vw = self.var_of[r] as usize;
+                let cur = self.val[vw];
                 if likely(c.d.raw == 2 && cur.d.raw == 2 && ((c.n.raw | cur.n.raw) & 1) == 0) {
                     if let Some(prod) = (c.n.raw as i64).checked_mul(di) {
                         if let Some(sum) = (cur.n.raw as i64).checked_add(prod) {
-                            unsafe val_p[vw] = Q { n: Num { raw: sum as u64 }, d: Num::one() };
+                            self.val[vw] = Q { n: Num { raw: sum as u64 }, d: Num::one() };
                             continue;
                         }
                     }
@@ -3217,8 +3211,7 @@ extend Lp {
         let mut w: usize = 0;
         while w < stride {
             if w + 2 <= stride {
-                let cbp = self.col_bits.as_ptr();
-                if simd::reduce_or(unsafe simd::load_unaligned::<u64, 2>(cbp + base + w)) == 0 {
+                if simd::reduce_or(simd::load::<u64, 2>(&self.col_bits, base + w)) == 0 {
                     w += 2;
                     continue;
                 }
@@ -3277,27 +3270,7 @@ extend Lp {
             }
         }
         let z = q_int(Num::zero());
-        if self.acc.len() >= nv0 {
-            self.acc.truncate_copy(nv0);
-            static_assert(sizeof(Q) == 16, "Q layout");
-            let zq = u64x2::from_array([0u64, 2u64]);
-            let ap64 = self.acc.as_mut_ptr() as *mut u64;
-            let mut k: usize = 0;
-            while k + 4 <= nv0 {
-                let off = k << 1;
-                unsafe simd::store_unaligned::<u64, 2>(ap64 + off, zq);
-                unsafe simd::store_unaligned::<u64, 2>(ap64 + off + 2, zq);
-                unsafe simd::store_unaligned::<u64, 2>(ap64 + off + 4, zq);
-                unsafe simd::store_unaligned::<u64, 2>(ap64 + off + 6, zq);
-                k += 4;
-            }
-            while k < nv0 {
-                unsafe simd::store_unaligned::<u64, 2>(ap64 + (k << 1), zq);
-                k += 1;
-            }
-        } else {
-            self.acc.assign_fill(nv0, z);
-        }
+        self.acc.assign_fill(nv0, z);
         // Over the nonbasic variables: a basic atom contributes its tableau row.
         let mut s = z;
         for j in 0..n {
@@ -3328,9 +3301,8 @@ extend Lp {
             self.col_bits.push(0);
         }
         self.spare_row(nr0);
-        let acc_p = self.acc.as_ptr();
         for k in 0..nv0 {
-            let ak = unsafe acc_p[k];
+            let ak = self.acc[k];
             if !ak.n.is_zero() {
                 self.rows.index_mut(nr0).push(Cell { j: k as u32, q: ak });
                 self.col_set(nr0, k);
@@ -3338,15 +3310,51 @@ extend Lp {
         }
         self.nv = nv0 + 1;
         self.nr += 1;
-        self.lo.push(Num::zero());
-        self.hi.push(Num::zero());
-        self.has_lo.push(false);
-        self.has_hi.push(false);
-        self.lo_r.push(NO_ROW);
-        self.hi_r.push(NO_ROW);
-        self.val.push(s);
-        self.row_of.push((self.nr - 1) as u32);
-        self.var_of.push(nv0 as u32);
+        if nv0 < self.lo.len() {
+            self.lo.set(nv0, Num::zero());
+        } else {
+            self.lo.push(Num::zero());
+        }
+        if nv0 < self.hi.len() {
+            self.hi.set(nv0, Num::zero());
+        } else {
+            self.hi.push(Num::zero());
+        }
+        if nv0 < self.has_lo.len() {
+            self.has_lo.set(nv0, false);
+        } else {
+            self.has_lo.push(false);
+        }
+        if nv0 < self.has_hi.len() {
+            self.has_hi.set(nv0, false);
+        } else {
+            self.has_hi.push(false);
+        }
+        if nv0 < self.lo_r.len() {
+            self.lo_r.set(nv0, NO_ROW);
+        } else {
+            self.lo_r.push(NO_ROW);
+        }
+        if nv0 < self.hi_r.len() {
+            self.hi_r.set(nv0, NO_ROW);
+        } else {
+            self.hi_r.push(NO_ROW);
+        }
+        if nv0 < self.val.len() {
+            self.val.set(nv0, s);
+        } else {
+            self.val.push(s);
+        }
+        if nv0 < self.row_of.len() {
+            self.row_of.set(nv0, (self.nr - 1) as u32);
+        } else {
+            self.row_of.push((self.nr - 1) as u32);
+        }
+        if nr0 < self.var_of.len() {
+            self.var_of.set(nr0, nv0 as u32);
+        } else {
+            self.var_of.push(nv0 as u32);
+        }
         return nv0 as u32;
     }
 }
@@ -3423,6 +3431,9 @@ extend KeyFind {
         self.ix.clear();
         self.dense_n = dense_n;
         self.up_init = false;
+        if dense_n == 0 {
+            self.up.clear_copy();
+        }
     }
 
     fn node(self: &mut Self, key: u64) u32 {
@@ -3463,7 +3474,6 @@ extend KeyFind {
         }
         return false;
     }
-
     // Path halving: each step points a node at its grandparent. A path has fewer steps than nodes.
     @always_inline
     const fn find(self: &mut Self, n0: u32) u32 {
@@ -3541,8 +3551,10 @@ struct SigUndo {
 }
 
 pub(package) struct Solver {
-    // The roots of the last closure's terms (`cc_build`), and whether its term table holds them.
-    cc_roots: Vector<u32>,
+    // The source literals of the last closure (`cc_build`), and whether its term table holds them.
+    cc_prev_lits: Vector<u64>,
+    cc_tm_ptr: usize,
+    cc_tm_gen: u64,
     cc_valid: bool,
     // The literal sets the walk's solvers did not refute (`lemma_with`): each one's model, the atoms
     // `fatom` and compact values (`fval_i64` inline `i64`, or bit 31 of `fatom` indexing `fval_big`) in
@@ -3690,8 +3702,6 @@ pub(package) struct Solver {
     eqc_pair: Vector<u64>,
     eqm_head: HashU64U32, // reusable hash chain for `eq_row_mask`
     eqm_prev: Vector<u32>,
-    cc_lend: Vector<u32>,
-    cc_prev_lend: Vector<u32>,
     cc_k_terms: Vector<u32>,
     cc_sig_h: Vector<u64>,
     cc_sig_id: Vector<u32>,
@@ -3881,10 +3891,13 @@ extend Solver {
     // pushing unit assumptions directly onto the blasted CNF (zero re-blasting, each leaf LRAT-verified).
     // Returns 1 if proved, 2 if SAT found a counterexample model, 3 if SAT/step budget ran out,
     // or 0 if `blast_all` declined to encode the formula.
-    const fn swap_bits_slot(self: &mut Self, slot: &mut BitsSlot) {
-        swap_vals(&mut self.kn.bl, &mut slot.bl);
-        swap_vals(&mut self.sat, &mut slot.sat);
-        swap_vals(&mut self.kn.lr, &mut slot.lr);
+    fn swap_bits_slot(self: &mut Self, slot: &mut BitsSlot) {
+        let tmp_bl = replace(&mut self.kn.bl, Blaster::empty());
+        self.kn.bl = replace(&mut slot.bl, tmp_bl);
+        let tmp_sat = replace(&mut self.sat, Sat::new());
+        self.sat = replace(&mut slot.sat, tmp_sat);
+        let tmp_lr = replace(&mut self.kn.lr, Lrat::new());
+        self.kn.lr = replace(&mut slot.lr, tmp_lr);
     }
 
     pub(package) fn implies_bits(self: &mut Self, tm: &Terms, hyps: &Vector<u32>, goal: u32, splits: &Vector<u64>) u8 {
@@ -4244,18 +4257,16 @@ extend Solver {
                         continue;
                     }
                     prev = n;
-                    part.clear_copy();
-                    for i in 0..n {
-                        part.push(lits[i]);
-                    }
-                    let s0 = self.steps;
                     // Run bit-blasting on the 0-choice base prefix (`cuts[0]`) and full `lits`
                     // (where `extract_blast_core` recovers the minimal LRAT core); intermediate
                     // choice prefixes run cheap CC/LP only. Skip re-testing an identical 0-choice
                     // base prefix that already proved satisfiable on an earlier DPLL(T) round.
-                    if is_base && base_fail.len() == n && part.as_slice() == base_fail.as_slice() {
+                    if is_base && base_fail.len() == n && lits[0..n] == base_fail.as_slice() {
                         continue;
                     }
+                    part.clear_copy();
+                    part.extend_from_slice(lits[0..n]);
+                    let s0 = self.steps;
                     let try_bits = bits && is_base;
                     if self.lemma_with(tm, &part, root, try_bits, false) {
                         self.minimize(tm, &lits, &cuts, root, try_bits, false, n0, self.steps - s0, _r);
@@ -4445,26 +4456,34 @@ extend Solver {
                 return 2;
             }
             let e = self.ml_todo.pop().unwrap();
-            let t = (e >> 2) as u32;
+            let mut t = (e >> 2) as u32;
             let g = e & 2;
-            let pos = (e & 1) != 0;
-            let tx = tm.ref_at(t);
-            let op = tx.op;
+            let mut pos = (e & 1) != 0;
+            let mut tx = tm.ref_at(t);
+            let mut op = tx.op;
+            for _u in 0..FACTS_MAX * 4 {
+                if op == T_NOT {
+                    t = tx.a;
+                    pos = !pos;
+                    tx = tm.ref_at(t);
+                    op = tx.op;
+                    continue;
+                }
+                if op == T_AND && pos || op == T_OR && !pos {
+                    self.ml_todo.push(tx.a as u64 << 2 | g | pos as u64);
+                    t = tx.b;
+                    tx = tm.ref_at(t);
+                    op = tx.op;
+                    continue;
+                }
+                break;
+            }
             let xa = tx.a;
             let xb = tx.b;
             if op == T_BOOL {
                 if tm.is_true(t) != pos {
                     return 1;
                 }
-                continue;
-            }
-            if op == T_NOT {
-                self.ml_todo.push(xa as u64 << 2 | g | (!pos) as u64);
-                continue;
-            }
-            if op == T_AND && pos || op == T_OR && !pos {
-                self.ml_todo.push(xa as u64 << 2 | g | pos as u64);
-                self.ml_todo.push(xb as u64 << 2 | g | pos as u64);
                 continue;
             }
             if op == T_AND || op == T_OR {
@@ -4528,7 +4547,11 @@ extend Solver {
         if (sl0 & 0x7FFFu16) == self.m_now {
             return sl0 >> 15 != 0;
         }
-        let tx = tm.ref_at(t);
+        let ts = tm.ts.as_slice();
+        if unlikely(ti >= ts.len()) {
+            return false;
+        }
+        let tx = &ts[ti];
         let op = tx.op;
         let xa = tx.a;
         let xb = tx.b;
@@ -4565,7 +4588,11 @@ extend Solver {
         if (sv & 0x7FFFu16) == self.m_now {
             return sv >> 15 != 0;
         }
-        let tx = tm.ref_at(t);
+        let ts = tm.ts.as_slice();
+        if unlikely(ti >= ts.len()) {
+            return false;
+        }
+        let tx = &ts[ti];
         let op = tx.op;
         let xa = tx.a;
         let xb = tx.b;
@@ -4577,7 +4604,7 @@ extend Solver {
             self.model_val(tm, xa) && self.model_val(tm, xb)
         } else if op == T_OR {
             self.model_val(tm, xa) || self.model_val(tm, xb)
-        } else if (op == T_EQ || op == T_NE) && tm.is_bool(xa) && tm.is_bool(xb) {
+        } else if (op == T_EQ || op == T_NE) && xa as usize < ts.len() && ts[xa as usize].w == W_BOOL && xb as usize < ts.len() && ts[xb as usize].w == W_BOOL {
             self.model_val(tm, xa) == self.model_val(tm, xb) == (op == T_EQ)
         } else {
             let a = self.kn.skel().atom_var(t, SEL_ATOM);
@@ -4595,6 +4622,7 @@ extend Solver {
     // a choice the SAT search fixed with no decision (`forced`) is taken at once. `cuts` gets the literal
     // count before each choice. `root` is the goal's first literal. False past a bound. The theories
     // stop at bounds, so the order of the literals counts.
+    @always_inline
     fn model_lits(
         self: &mut Self,
         tm: &Terms,
@@ -4652,29 +4680,38 @@ extend Solver {
                     return true;
                 }
             }
-            let e = self.ml_todo.pop().unwrap();
-            let t = (e >> 2) as u32;
-            let g = e & 2;
-            let pos = (e & 1) != 0;
+            let e0 = self.ml_todo.pop().unwrap();
+            let mut t = (e0 >> 2) as u32;
+            let g = e0 & 2;
+            let mut pos = (e0 & 1) != 0;
             let tsp = tm.ts.as_ptr();
-            let tx = unsafe &tsp[t as usize];
-            let op = tx.op;
+            let mut tx = unsafe &tsp[t as usize];
+            let mut op = tx.op;
+            for _u in 0..FACTS_MAX * 4 {
+                if op == T_NOT {
+                    t = tx.a;
+                    pos = !pos;
+                    tx = unsafe &tsp[t as usize];
+                    op = tx.op;
+                    continue;
+                }
+                if op == T_AND && pos || op == T_OR && !pos {
+                    self.ml_todo.push(tx.a as u64 << 2 | g | pos as u64);
+                    t = tx.b;
+                    tx = unsafe &tsp[t as usize];
+                    op = tx.op;
+                    continue;
+                }
+                break;
+            }
             if op == T_BOOL {
                 continue;
             }
+            let e = t as u64 << 2 | g | pos as u64;
             let xa = tx.a;
-            if op == T_NOT {
-                self.ml_todo.push(xa as u64 << 2 | g | (!pos) as u64);
-                continue;
-            }
             let xb = tx.b;
             let mut lit = NONE_LIT;
             if op == T_AND || op == T_OR {
-                if op == T_AND && pos || op == T_OR && !pos {
-                    self.ml_todo.push(xa as u64 << 2 | g | pos as u64);
-                    self.ml_todo.push(xb as u64 << 2 | g | pos as u64);
-                    continue;
-                }
                 // A case the SAT search fixed with no decision (level 0) is no choice: taken at once, the
                 // literals before each choice hold all those the formula forces (unit propagation).
                 if !deferred && !self.model_forced(tm, t, rl) {
@@ -4937,7 +4974,9 @@ extend Solver {
             vec_decommit_keep(&mut self.sedge, KEEP, VA_CAP);
             self.now = 0;
         }
-        vec_decommit_keep(&mut self.cc_roots, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.cc_prev_lits, KEEP, VA_CAP);
+        self.cc_tm_ptr = 0;
+        self.cc_tm_gen = 0;
         vec_decommit_keep(&mut self.cc_term, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.cc_consts, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.cc_sels, KEEP, VA_CAP);
@@ -4953,8 +4992,6 @@ extend Solver {
         vec_decommit_keep(&mut self.unext, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.uval, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.ehead, KEEP, VA_CAP);
-        vec_decommit_keep(&mut self.cc_lend, KEEP, VA_CAP);
-        vec_decommit_keep(&mut self.cc_prev_lend, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.cc_k_terms, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.cc_sig_h, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.cc_sig_id, KEEP, VA_CAP);
@@ -5781,11 +5818,10 @@ extend Solver {
                 let s0 = ldata.len();
                 self.leaves_of(tm, t, &mut ldata);
                 let s1 = ldata.len();
-                let pp = ldata.as_ptr();
                 let mut m0: u64 = 0;
                 let mut m1: u64 = 0;
                 for q in s0..s1 {
-                    let h = ((unsafe pp[q]) as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
+                    let h = (ldata[q] as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
                     let bit = 1u64 << (h >> 58);
                     let hi = h >> 57 & 1;
                     m0 |= bit & hi.wrapping_sub(1);
@@ -5811,66 +5847,59 @@ extend Solver {
             let is_root = lit == root;
             if is_root {
                 cur_bloom = cur_bloom | bm;
-                let rnp = self.ring_stamp.as_mut_ptr();
-                let pp = ldata.as_ptr();
                 for q in s0..s1 {
-                    unsafe rnp[(unsafe pp[q]) as usize] = rnow;
+                    self.ring_stamp[ldata[q] as usize] = rnow;
                 }
             }
             taken.push(is_root);
         }
         let mut prev: usize = 0;
         let mut refuted = false;
-        let bp: *const u64x2 = if use_heap_bloom {
-            bloom.as_ptr()
+        let bp: []u64x2 = if use_heap_bloom {
+            bloom.as_slice()
         } else {
-            &sbloom[0]
+            &sbloom[0..n]
         };
         for depth in 0..2u32 {
             add.clear_copy();
-            let ls_p = lspan.as_slice();
-            let pp = ldata.as_ptr();
-            let rnp = self.ring_stamp.as_mut_ptr();
-            let tkp = taken.as_mut_slice();
             let mut next_bloom = cur_bloom;
             for j in 0..n {
-                if tkp[j] {
+                if taken[j] {
                     continue;
                 }
-                let bm = unsafe bp[j];
+                let bm = bp[j];
                 if simd::reduce_or(bm & cur_bloom) == 0 {
                     continue;
                 }
-                let sp = ls_p[j];
+                let sp = lspan[j];
                 let s0 = (sp >> 32) as usize;
                 let s1 = (sp & 0xFFFFFFFFu64) as usize;
                 let mut hit = false;
                 for q in s0..s1 {
-                    if unsafe rnp[(unsafe pp[q]) as usize] == rnow {
+                    if self.ring_stamp[ldata[q] as usize] == rnow {
                         hit = true;
                         break;
                     }
                 }
                 if hit {
-                    tkp[j] = true;
+                    taken[j] = true;
                     if depth == 0 {
                         next_bloom = next_bloom | bm;
                         for q in s0..s1 {
-                            add.push(unsafe pp[q]);
+                            add.push(ldata[q]);
                         }
                     }
                 }
             }
             if depth == 0 {
                 cur_bloom = next_bloom;
-                let ap = add.as_slice();
                 for q in 0..add.len() {
-                    unsafe rnp[ap[q] as usize] = rnow;
+                    self.ring_stamp[add[q] as usize] = rnow;
                 }
             }
             sub.clear_copy();
             for j in 0..n {
-                if tkp[j] {
+                if taken[j] {
                     sub.push(lp_ptr[j]);
                 }
             }
@@ -5999,7 +6028,6 @@ extend Solver {
     // NONE when there is none.
     fn unknowns(self: &mut Self, tm: &Terms, t: u32) u32 {
         let now = self.bv_reset(tm.ts.len());
-        let bvp = self.bv_stamp.as_mut_ptr();
         self.queue.clear_copy();
         self.queue.push(t);
         let mut first = NONE;
@@ -6008,20 +6036,20 @@ extend Solver {
                 break;
             }
             let u = self.queue.pop().unwrap();
-            if unsafe bvp[u as usize] == now {
+            if self.bv_stamp[u as usize] == now {
                 continue;
             }
-            unsafe bvp[u as usize] = now;
+            self.bv_stamp[u as usize] = now;
             let x = tm.ref_at(u);
             let op = x.op;
             if op == T_INT || op == T_BOOL {
                 continue;
             }
             if (ARITH_INT_MASK >> op as u64 & 1u64) != 0 {
-                if unsafe bvp[x.a as usize] != now {
+                if self.bv_stamp[x.a as usize] != now {
                     self.queue.push(x.a);
                 }
-                if (UNARY_INT_MASK >> op as u64 & 1u64) == 0 && unsafe bvp[x.b as usize] != now {
+                if (UNARY_INT_MASK >> op as u64 & 1u64) == 0 && self.bv_stamp[x.b as usize] != now {
                     self.queue.push(x.b);
                 }
                 continue;
@@ -6029,18 +6057,17 @@ extend Solver {
             // A float operation is defined by its operands' bits, as an integer operation is.
             if float_op(op) {
                 if op == T_FFMA {
-                    let ap = tm.args.as_ptr();
                     for j in x.a..x.a + x.b {
-                        let c = unsafe ap[j as usize];
-                        if unsafe bvp[c as usize] != now {
+                        let c = tm.args[j as usize];
+                        if self.bv_stamp[c as usize] != now {
                             self.queue.push(c);
                         }
                     }
                 } else {
-                    if unsafe bvp[x.a as usize] != now {
+                    if self.bv_stamp[x.a as usize] != now {
                         self.queue.push(x.a);
                     }
-                    if !unary_op(op) && unsafe bvp[x.b as usize] != now {
+                    if !unary_op(op) && self.bv_stamp[x.b as usize] != now {
                         self.queue.push(x.b);
                     }
                 }
@@ -6050,7 +6077,7 @@ extend Solver {
             // the facts of the operand go to the bits with the count's definition.
             if is_count(tm, x) {
                 let c = tm.args[x.a as usize];
-                if unsafe bvp[c as usize] != now {
+                if self.bv_stamp[c as usize] != now {
                     self.queue.push(c);
                 }
             }
@@ -7491,10 +7518,10 @@ extend Solver {
         }
         let lrp = self.lrows.as_slice();
         let lpp = self.lpool.as_slice();
-        if unlikely(self.elim_rtag.len() < 128) {
-            self.elim_rtag.resize_default(128);
+        if unlikely(self.elim_rtag.len() < n) {
+            self.elim_rtag.resize_default(n.max(128));
         }
-        let rtag = self.elim_rtag.as_mut_ptr();
+        let rtag = self.elim_rtag.as_mut_slice();
         let mut pos_bloom: u64 = 0;
         let mut neg_bloom: u64 = 0;
         for i in 0..n {
@@ -7504,7 +7531,7 @@ extend Solver {
                 let a0 = t0.atom;
                 let neg = t0.c.is_negative();
                 let base = x.len << 16 | (a0 ^ a0 >> 16) & 0x7FFF;
-                unsafe rtag[i] = base | pick(neg, 0x8000u32, 0u32);
+                rtag[i] = base | pick(neg, 0x8000u32, 0u32);
                 let bbit = 1u64 << ((base ^ base >> 16) & 63) as u64;
                 if neg {
                     neg_bloom |= bbit;
@@ -7512,19 +7539,18 @@ extend Solver {
                     pos_bloom |= bbit;
                 }
             } else {
-                unsafe rtag[i] = 0xFFFFFFFFu32;
+                rtag[i] = 0xFFFFFFFFu32;
             }
         }
         let both_bloom = pos_bloom & neg_bloom;
         if both_bloom == 0 {
             return;
         }
-        let rtp: *const u32 = rtag;
         for i in 0..n {
             if self.erows.len() >= ELIM_EQS_MAX {
                 break;
             }
-            let ti = unsafe rtag[i];
+            let ti = rtag[i];
             if ti == 0xFFFFFFFFu32 {
                 continue;
             }
@@ -7537,7 +7563,7 @@ extend Solver {
             let x0 = lpp[x.start as usize].atom;
             // Fast path: opposite rows from `state_lit`/`eqf` are almost always adjacent (`i + 1`).
             let mut matched_j: usize = n;
-            if i + 1 < n && unsafe rtag[i + 1] == opp_ti {
+            if i + 1 < n && rtag[i + 1] == opp_ti {
                 let y = lrp[i + 1];
                 if y.len == x.len && lpp[y.start as usize].atom == x0 && opposite(x.k, y.k) {
                     let mut opp = true;
@@ -7555,17 +7581,18 @@ extend Solver {
                 }
             }
             if matched_j == n {
+                let rts = &rtag[0..n];
                 let tv = Simd::<u32, 4>::splat(opp_ti);
                 let mut j = i + 1;
                 while j < n {
-                    if j + 4 <= n {
-                        let v = unsafe simd::load_unaligned::<u32, 4>(rtp + j);
+                    if n - j >= 4 {
+                        let v = simd::load::<u32, 4>(rts, j);
                         if simd::reduce_min(v ^ tv) != 0 {
                             j += 4;
                             continue;
                         }
                     }
-                    if unsafe rtp[j] != opp_ti {
+                    if rts[j] != opp_ti {
                         j += 1;
                         continue;
                     }
@@ -7597,7 +7624,7 @@ extend Solver {
                     self.epool.push(lpp[q as usize]);
                 }
                 self.erows.push(ERow { k: x.k, start: start, len: x.len, pos: x.r, neg: y.r });
-                unsafe rtag[matched_j] = 0xFFFFFFFFu32;
+                rtag[matched_j] = 0xFFFFFFFFu32;
             }
         }
         let ne = self.erows.len();
@@ -8059,16 +8086,11 @@ extend Solver {
             let mut j = NONE;
             let mut v = Num::zero();
             let na = self.lp.na;
-            let q64p = self.lp.val.as_ptr() as *const u64;
             let two64_2 = Simd::<u64, 2>::splat(2);
             let mut a: usize = 0;
             while a + 4 <= na {
-                let q0 = unsafe simd::load_unaligned::<u64, 2>(q64p + (a << 1));
-                let q1 = unsafe simd::load_unaligned::<u64, 2>(q64p + (a << 1) + 2);
-                let q2 = unsafe simd::load_unaligned::<u64, 2>(q64p + (a << 1) + 4);
-                let q3 = unsafe simd::load_unaligned::<u64, 2>(q64p + (a << 1) + 6);
-                let d01 = simd::deinterleave_odd(q0, q1);
-                let d23 = simd::deinterleave_odd(q2, q3);
+                let d01 = Simd::<u64, 2>::from_array([self.lp.val[a].d.raw, self.lp.val[a + 1].d.raw]);
+                let d23 = Simd::<u64, 2>::from_array([self.lp.val[a + 2].d.raw, self.lp.val[a + 3].d.raw]);
                 if simd::reduce_or(d01 ^ two64_2 | d23 ^ two64_2) == 0 {
                     a += 4;
                     continue;
@@ -8852,113 +8874,40 @@ extend Solver {
     // terms.
     fn cc_build(self: &mut Self, tm: &Terms, st: &Stated) bool {
         self.cc_on = true;
-        // The roots, literal by literal, and where each literal's end (`cc_lend`).
-        let nlit_blk = st.ends.len() >> 2;
-        let max_q = st.eqs.len() * 2 + st.neqs.len() * 2 + st.lits.len() + st.pool.len();
-        vec_prep_u32(&mut self.queue, max_q);
-        vec_prep_u32(&mut self.cc_lend, nlit_blk);
-        let qdst = self.queue.as_mut_slice();
-        let ldst = self.cc_lend.as_mut_slice();
-        let mut qlen: usize = 0;
-        let endp = st.ends.as_slice();
-        let eqp = st.eqs.as_slice();
-        let neqp = st.neqs.as_slice();
-        let litp = st.lits.as_slice();
-        let rowp = st.rows.as_slice();
-        let poolp = st.pool.as_slice();
-        let (mut r0, mut e0, mut d0, mut l0) = (0usize, 0usize, 0usize, 0usize);
-        for k in 0..nlit_blk {
-            let kb = k << 2;
-            let (r1, e1, d1, l1) = (
-                endp[kb] as usize,
-                endp[kb + 1] as usize,
-                endp[kb + 2] as usize,
-                endp[kb + 3] as usize
-            );
-            for j in e0..e1 {
-                let eqv = eqp[j];
-                qdst[qlen] = (eqv >> 32) as u32;
-                qdst[qlen + 1] = eqv as u32;
-                qlen += 2;
-            }
-            for j in d0..d1 {
-                let nqv = neqp[j];
-                qdst[qlen] = (nqv >> 32) as u32;
-                qdst[qlen + 1] = nqv as u32;
-                qlen += 2;
-            }
-            for j in l0..l1 {
-                qdst[qlen] = (litp[j] >> 1) as u32;
-                qlen += 1;
-            }
-            for r in r0..r1 {
-                let x = rowp[r];
-                let end = (x.start + x.len) as usize;
-                for j in x.start as usize..end {
-                    qdst[qlen] = poolp[j].atom;
-                    qlen += 1;
-                }
-            }
-            ldst[k] = qlen as u32;
-            r0 = r1;
-            e0 = e1;
-            d0 = d1;
-            l0 = l1;
-        }
-        self.queue.truncate_copy(qlen);
-        // Find the longest matching literal prefix of the previous build: exact extension keeps
-        // everything; partial match rolls back only the diverged tail when `cc_ix` has no overflow.
+        // Find the longest matching literal prefix of the previous build using `st.src_lits`:
+        // exact extension keeps everything; partial match rolls back only the diverged tail when
+        // `cc_ix` has no overflow.
+        let nlit_blk = st.src_lits.len().min(st.ends.len() >> 2);
+        let endp = st.ends.index_range(0..nlit_blk << 2);
+        let src = st.src_lits.index_range(0..nlit_blk);
+        let prev_n_all = self.cc_term.len();
         let mut start_k: usize = 0;
         let mut keep = false;
-        let prev_nk = self.cc_prev_lend.len();
-        if self.cc_valid && prev_nk != 0 && self.cc_k_terms.len() == prev_nk {
-            let max_k = prev_nk.min(self.cc_lend.len());
-            let qp = self.queue.as_ptr();
-            let rp0 = self.cc_roots.as_ptr();
-            let lendp = self.cc_lend.as_ptr();
-            let plendp = self.cc_prev_lend.as_ptr();
+        let prev_nk = self.cc_prev_lits.len();
+        if self.cc_valid && self.cc_tm_ptr == st.tm_ptr && self.cc_tm_gen == st.tm_gen && prev_nk != 0 && self.cc_k_terms.len() == prev_nk {
+            let max_k = prev_nk.min(nlit_blk);
+            let pl = self.cc_prev_lits.as_slice();
             let mut match_k: usize = 0;
-            let mut prev_r: usize = 0;
-            for k in 0..max_k {
-                let end_r = (unsafe lendp[k]) as usize;
-                if end_r != (unsafe plendp[k]) as usize {
+            while match_k <= max_k && max_k - match_k >= 2 {
+                let v0 = simd::load::<u64, 2>(src, match_k);
+                let v1 = simd::load::<u64, 2>(pl, match_k);
+                if simd::reduce_or(v0 ^ v1) != 0 {
                     break;
                 }
-                let mut eq_seg = true;
-                let mut j = prev_r;
-                while j + 4 <= end_r {
-                    let vq = unsafe simd::load_unaligned::<u32, 4>(qp + j);
-                    let vr = unsafe simd::load_unaligned::<u32, 4>(rp0 + j);
-                    if simd::reduce_or((vq ^ vr).bitcast::<u64, 2>()) != 0 {
-                        eq_seg = false;
-                        break;
-                    }
-                    j += 4;
-                }
-                if eq_seg {
-                    while j < end_r {
-                        if unsafe qp[j] != unsafe rp0[j] {
-                            eq_seg = false;
-                            break;
-                        }
-                        j += 1;
-                    }
-                }
-                if !eq_seg {
-                    break;
-                }
-                match_k = k + 1;
-                prev_r = end_r;
+                match_k += 2;
+            }
+            while match_k < max_k && src[match_k] == pl[match_k] {
+                match_k += 1;
             }
             if match_k == prev_nk {
                 keep = true;
                 start_k = match_k;
             } else if match_k > 0 && self.cc_ix.ovf_empty() {
-                let keep_n = (unsafe self.cc_k_terms.as_ptr()[match_k - 1]) as usize;
+                let keep_n = self.cc_k_terms[match_k - 1] as usize;
                 let cur_n = self.cc_term.len();
-                let ctp = self.cc_term.as_ptr();
+                let ctp = self.cc_term.as_slice();
                 for ci in keep_n..cur_n {
-                    let _ = self.cc_ix.remove_fast(unsafe ctp[ci]);
+                    let _ = self.cc_ix.remove_fast(ctp[ci]);
                 }
                 self.cc_term.truncate_copy(keep_n);
                 self.cc_sig_base.truncate_copy(keep_n);
@@ -9040,8 +8989,7 @@ extend Solver {
                 self.uval.truncate_copy(o_keep);
                 self.ostart.truncate_copy(keep_n + 1);
                 self.olist.truncate_copy(o_keep);
-                self.cc_roots.truncate_copy(self.cc_prev_lend[match_k - 1] as usize);
-                self.cc_prev_lend.truncate_copy(match_k);
+                self.cc_prev_lits.truncate_copy(match_k);
                 self.cc_k_terms.truncate_copy(match_k);
                 keep = true;
                 start_k = match_k;
@@ -9068,165 +9016,214 @@ extend Solver {
             self.uhead.clear_copy();
             self.unext.clear_copy();
             self.uval.clear_copy();
-            self.cc_roots.clear_copy();
-            self.cc_prev_lend.clear_copy();
+            self.cc_prev_lits.clear_copy();
             self.cc_k_terms.clear_copy();
         }
         let n0 = self.cc_term.len();
         let apps0 = self.cc_apps.len();
-        let mut q = n0;
-        let _ = self.ostart.pop();
-        self.cc_ix.ensure_fast(tm.ts.len());
-        let flen = self.cc_ix.fast_len();
-        let fptr = self.cc_ix.fast_mut_ptr();
-        let fnow = self.cc_ix.stamp_now();
-        let tsp = tm.ts.as_ptr();
-        let n_lend = self.cc_lend.len();
-        let lendp = self.cc_lend.as_ptr();
-        let qp = self.queue.as_ptr();
-        let ap = tm.args.as_ptr();
-        let kix_len = tm.seq_len_kix;
-        let kix_at = tm.seq_at_kix;
-        let kix_viewa = tm.seq_viewa_kix;
-        for k in start_k..n_lend {
-            let mut from = self.cc_roots.len();
-            if k > 0 {
-                from = from.max((unsafe lendp[k - 1]) as usize);
-            }
-            let to = (unsafe lendp[k]) as usize;
-            for j in from..to {
-                let t = unsafe qp[j];
-                let tu = t as usize;
-                if likely(tu < flen) {
-                    let sl = unsafe (fptr + tu);
-                    if unsafe (*sl).stamp != fnow {
-                        let id = self.cc_term.len() as u32;
-                        unsafe (*sl).stamp = fnow;
-                        unsafe (*sl).val = id;
-                        self.cc_term.push(t);
-                    }
-                } else {
-                    let (_, added) = self.cc_ix.get_or_insert_ovf(t, self.cc_term.len() as u32);
-                    if added {
-                        self.cc_term.push(t);
+        if start_k < nlit_blk {
+            let mut q = n0;
+            let _ = self.ostart.pop();
+            self.cc_ix.ensure_fast(tm.ts.len());
+            let flen = self.cc_ix.fast_len();
+            let fptr = self.cc_ix.fast_mut_ptr();
+            let fnow = self.cc_ix.stamp_now();
+            let tsp = tm.ts.as_ptr();
+            let ap = tm.args.as_ptr();
+            let eqp = st.eqs.as_slice();
+            let neqp = st.neqs.as_slice();
+            let litp = st.lits.as_slice();
+            let rowp = st.rows.as_slice();
+            let poolp = st.pool.as_slice();
+            let eq_len = eqp.len();
+            let neq_len = neqp.len();
+            let lit_len = litp.len();
+            let row_len = rowp.len();
+            let pool_len = poolp.len();
+            let (mut r0, mut e0, mut d0, mut l0) = if start_k == 0 {
+                (0usize, 0usize, 0usize, 0usize)
+            } else {
+                let pb = start_k - 1 << 2;
+                (endp[pb] as usize, endp[pb + 1] as usize, endp[pb + 2] as usize, endp[pb + 3] as usize)
+            };
+            for k in start_k..nlit_blk {
+                let kb = k << 2;
+                let (r1, e1, d1, l1) = (
+                    endp[kb] as usize,
+                    endp[kb + 1] as usize,
+                    endp[kb + 2] as usize,
+                    endp[kb + 3] as usize
+                );
+                self.queue.clear_copy();
+                let e1c = e1.min(eq_len);
+                for j in e0..e1c {
+                    let eqv = eqp[j];
+                    self.queue.push((eqv >> 32) as u32);
+                    self.queue.push(eqv as u32);
+                }
+                let d1c = d1.min(neq_len);
+                for j in d0..d1c {
+                    let nqv = neqp[j];
+                    self.queue.push((nqv >> 32) as u32);
+                    self.queue.push(nqv as u32);
+                }
+                let l1c = l1.min(lit_len);
+                for j in l0..l1c {
+                    self.queue.push((litp[j] >> 1) as u32);
+                }
+                let r1c = r1.min(row_len);
+                for r in r0..r1c {
+                    let x = rowp[r];
+                    let xs = x.start as usize;
+                    let end = xs.wrapping_add(x.len as usize).min(pool_len);
+                    for j in xs..end {
+                        self.queue.push(poolp[j].atom);
                     }
                 }
-            }
-            // Their operands, each term once, recording `ostart`/`olist` in the same pass.
-            for _s in 0..CC_MAX + 1 {
-                if q == self.cc_term.len() || self.cc_term.len() > CC_MAX {
-                    break;
-                }
-                let ci = q as u32;
-                let t = unsafe self.cc_term.as_ptr()[q];
-                q += 1;
-                self.ostart.push(self.olist.len() as u32);
-                let tx = unsafe &tsp[t as usize];
-                let op = tx.op;
-                if op == T_INT || op == T_BOOL {
-                    self.cc_consts.push(ci);
-                    continue;
-                } else if op == T_SEL {
-                    self.cc_sels.push(ci);
-                } else if op == T_CALL {
-                    let kix = tx.k_ix;
-                    if unlikely(kix == kix_len || kix == kix_at) {
-                        self.cc_seq_at.push(ci);
-                    } else if unlikely(kix == kix_viewa) {
-                        self.cc_seq_viewa.push(ci);
-                    }
-                }
-                if pooled(op) {
-                    for j in tx.a..tx.a + tx.b {
-                        let o = unsafe ap[j as usize];
-                        let ou = o as usize;
-                        let cid = if likely(ou < flen) {
-                            let sl = unsafe (fptr + ou);
-                            if unsafe (*sl).stamp == fnow {
-                                unsafe (*sl).val
-                            } else {
-                                let id = self.cc_term.len() as u32;
-                                unsafe (*sl).stamp = fnow;
-                                unsafe (*sl).val = id;
-                                self.cc_term.push(o);
-                                id
-                            }
-                        } else {
-                            let (c, added) = self.cc_ix.get_or_insert_ovf(o, self.cc_term.len() as u32);
-                            if added {
-                                self.cc_term.push(o);
-                            }
-                            c
-                        };
-                        self.olist.push(cid);
-                    }
-                } else if (NO_OPND_MASK >> (op & 63) as u64 & 1u64) == 0 {
-                    let o0 = tx.a;
-                    let o0u = o0 as usize;
-                    let cid0 = if likely(o0u < flen) {
-                        let sl = unsafe (fptr + o0u);
-                        if unsafe (*sl).stamp == fnow {
-                            unsafe (*sl).val
-                        } else {
+                r0 = r1;
+                e0 = e1;
+                d0 = d1;
+                l0 = l1;
+                let qn = self.queue.len();
+                let qp = self.queue.as_slice();
+                for j in 0..qn {
+                    let t = qp[j];
+                    let tu = t as usize;
+                    if likely(tu < flen) {
+                        let sl = unsafe (fptr + tu);
+                        if unsafe (*sl).stamp != fnow {
                             let id = self.cc_term.len() as u32;
                             unsafe (*sl).stamp = fnow;
                             unsafe (*sl).val = id;
-                            self.cc_term.push(o0);
-                            id
+                            self.cc_term.push(t);
                         }
                     } else {
-                        let (c, added) = self.cc_ix.get_or_insert_ovf(o0, self.cc_term.len() as u32);
+                        let (_, added) = self.cc_ix.get_or_insert_ovf(t, self.cc_term.len() as u32);
                         if added {
-                            self.cc_term.push(o0);
+                            self.cc_term.push(t);
                         }
-                        c
-                    };
-                    self.olist.push(cid0);
-                    if !unary_op(op) {
-                        let o1 = tx.b;
-                        let o1u = o1 as usize;
-                        let cid1 = if likely(o1u < flen) {
-                            let sl = unsafe (fptr + o1u);
+                    }
+                }
+                // Their operands, each term once, recording `ostart`/`olist` in the same pass.
+                for _s in 0..CC_MAX + 1 {
+                    if q == self.cc_term.len() || self.cc_term.len() > CC_MAX {
+                        break;
+                    }
+                    let ci = q as u32;
+                    let t = unsafe self.cc_term.as_ptr()[q];
+                    q += 1;
+                    self.ostart.push(self.olist.len() as u32);
+                    let tx = unsafe &tsp[t as usize];
+                    let op = tx.op;
+                    if op == T_INT || op == T_BOOL {
+                        self.cc_consts.push(ci);
+                        continue;
+                    } else if op == T_SEL {
+                        self.cc_sels.push(ci);
+                    } else if op == T_CALL {
+                        let xk = tm.num_ref(tx);
+                        if unlikely(xk.is_seq_tag()) {
+                            let l0 = xk.limb(0);
+                            if l0 == SEQ_LEN || l0 == SEQ_AT {
+                                self.cc_seq_at.push(ci);
+                            } else if l0 == SEQ_VIEWA {
+                                self.cc_seq_viewa.push(ci);
+                            }
+                        }
+                    }
+                    if pooled(op) {
+                        for j in tx.a..tx.a + tx.b {
+                            let o = unsafe ap[j as usize];
+                            let ou = o as usize;
+                            let cid = if likely(ou < flen) {
+                                let sl = unsafe (fptr + ou);
+                                if unsafe (*sl).stamp == fnow {
+                                    unsafe (*sl).val
+                                } else {
+                                    let id = self.cc_term.len() as u32;
+                                    unsafe (*sl).stamp = fnow;
+                                    unsafe (*sl).val = id;
+                                    self.cc_term.push(o);
+                                    id
+                                }
+                            } else {
+                                let (c, added) = self.cc_ix.get_or_insert_ovf(o, self.cc_term.len() as u32);
+                                if added {
+                                    self.cc_term.push(o);
+                                }
+                                c
+                            };
+                            self.olist.push(cid);
+                        }
+                    } else if (NO_OPND_MASK >> (op & 63) as u64 & 1u64) == 0 {
+                        let o0 = tx.a;
+                        let o0u = o0 as usize;
+                        let cid0 = if likely(o0u < flen) {
+                            let sl = unsafe (fptr + o0u);
                             if unsafe (*sl).stamp == fnow {
                                 unsafe (*sl).val
                             } else {
                                 let id = self.cc_term.len() as u32;
                                 unsafe (*sl).stamp = fnow;
                                 unsafe (*sl).val = id;
-                                self.cc_term.push(o1);
+                                self.cc_term.push(o0);
                                 id
                             }
                         } else {
-                            let (c, added) = self.cc_ix.get_or_insert_ovf(o1, self.cc_term.len() as u32);
+                            let (c, added) = self.cc_ix.get_or_insert_ovf(o0, self.cc_term.len() as u32);
                             if added {
-                                self.cc_term.push(o1);
+                                self.cc_term.push(o0);
                             }
                             c
                         };
-                        self.olist.push(cid1);
+                        self.olist.push(cid0);
+                        if !unary_op(op) {
+                            let o1 = tx.b;
+                            let o1u = o1 as usize;
+                            let cid1 = if likely(o1u < flen) {
+                                let sl = unsafe (fptr + o1u);
+                                if unsafe (*sl).stamp == fnow {
+                                    unsafe (*sl).val
+                                } else {
+                                    let id = self.cc_term.len() as u32;
+                                    unsafe (*sl).stamp = fnow;
+                                    unsafe (*sl).val = id;
+                                    self.cc_term.push(o1);
+                                    id
+                                }
+                            } else {
+                                let (c, added) = self.cc_ix.get_or_insert_ovf(o1, self.cc_term.len() as u32);
+                                if added {
+                                    self.cc_term.push(o1);
+                                }
+                                c
+                            };
+                            self.olist.push(cid1);
+                        }
                     }
                 }
+                if unlikely(q != self.cc_term.len() || self.cc_term.len() > CC_MAX) {
+                    self.cc_ix.set_len(self.cc_term.len());
+                    self.cc_big = true;
+                    self.cc_valid = false;
+                    return false;
+                }
+                self.cc_k_terms.push(self.cc_term.len() as u32);
             }
-            if unlikely(q != self.cc_term.len() || self.cc_term.len() > CC_MAX) {
-                self.cc_ix.set_len(self.cc_term.len());
-                self.cc_big = true;
-                self.cc_valid = false;
-                return false;
-            }
-            self.cc_prev_lend.push(to as u32);
-            self.cc_k_terms.push(self.cc_term.len() as u32);
+            self.ostart.push(self.olist.len() as u32);
+            self.cc_prev_lits.truncate_copy(start_k);
+            self.cc_prev_lits.extend_from_slice(src[start_k..nlit_blk]);
         }
         let n = self.cc_term.len();
         self.cc_ix.set_len(n);
-        self.ostart.push(self.olist.len() as u32);
         // Half a step per term for the classes below, half per new term for its registration. A build the
         // steps stop leaves the users below unbuilt: the next one starts over.
         if unlikely(!self.spend(((n + n - n0) / 2) as u32)) {
             self.cc_valid = false;
             return false;
         }
-        let prev_roots = replace(&mut self.cc_roots, replace(&mut self.queue, Vector::<u32>::new()));
-        self.queue = prev_roots;
+        self.cc_tm_ptr = st.tm_ptr;
+        self.cc_tm_gen = st.tm_gen;
         self.cc_valid = true;
         if unlikely(self.rep.len() < n) {
             let nl = n.max(self.rep.len() * 2);
@@ -9235,29 +9232,78 @@ extend Solver {
             vec_grow_zero_u32(&mut self.size, nl);
             vec_grow_zero_u32(&mut self.ehead, nl);
         }
-        let rp = self.rep.as_mut_ptr();
-        let np = self.next.as_mut_ptr();
-        let sp = self.size.as_mut_ptr();
-        let ep = self.ehead.as_mut_ptr();
-        let mut iv = Simd::<u32, 4>::from_array([0u32, 1u32, 2u32, 3u32]);
-        let step4 = Simd::<u32, 4>::splat(4u32);
-        let one4 = Simd::<u32, 4>::splat(1u32);
-        let none4 = Simd::<u32, 4>::splat(NONE);
-        let mut i: usize = 0;
-        while i + 4 <= n {
-            unsafe simd::store_unaligned::<u32, 4>(rp + i, iv);
-            unsafe simd::store_unaligned::<u32, 4>(np + i, iv);
-            unsafe simd::store_unaligned::<u32, 4>(sp + i, one4);
-            unsafe simd::store_unaligned::<u32, 4>(ep + i, none4);
-            iv = iv.wrapping_add(step4);
-            i += 4;
-        }
-        while i < n {
-            unsafe rp[i] = i as u32;
-            unsafe np[i] = i as u32;
-            unsafe sp[i] = 1;
-            unsafe ep[i] = NONE;
-            i += 1;
+        let sparse_init = keep && prev_n_all <= self.rep.len() && self.edges.len() * 8 < n0;
+        {
+            let rp = self.rep.as_mut_slice();
+            let np = self.next.as_mut_slice();
+            let sp = self.size.as_mut_slice();
+            let ep = self.ehead.as_mut_slice();
+            let lim = rp.len().min(np.len()).min(sp.len()).min(ep.len());
+            let n_lim = n.min(lim);
+            if sparse_init {
+                let edges_s = self.edges.as_slice();
+                let en = edges_s.len();
+                for ei in 0..en {
+                    let e = edges_s[ei];
+                    let mut m = e.u as usize;
+                    if likely(m < lim) && (ep[m] != NONE || rp[m] != e.u || np[m] != e.u) {
+                        for _k in 0..lim {
+                            let nxt = np[m] as usize;
+                            rp[m] = m as u32;
+                            np[m] = m as u32;
+                            sp[m] = 1;
+                            ep[m] = NONE;
+                            if unlikely(nxt >= lim) || ep[nxt] == NONE && rp[nxt] == nxt as u32 && np[nxt] == nxt as u32 {
+                                break;
+                            }
+                            m = nxt;
+                        }
+                    }
+                    m = e.v as usize;
+                    if likely(m < lim) && (ep[m] != NONE || rp[m] != e.v || np[m] != e.v) {
+                        for _k in 0..lim {
+                            let nxt = np[m] as usize;
+                            rp[m] = m as u32;
+                            np[m] = m as u32;
+                            sp[m] = 1;
+                            ep[m] = NONE;
+                            if unlikely(nxt >= lim) || ep[nxt] == NONE && rp[nxt] == nxt as u32 && np[nxt] == nxt as u32 {
+                                break;
+                            }
+                            m = nxt;
+                        }
+                    }
+                }
+                let mut i = n0;
+                while i < n_lim {
+                    rp[i] = i as u32;
+                    np[i] = i as u32;
+                    sp[i] = 1;
+                    ep[i] = NONE;
+                    i += 1;
+                }
+            } else {
+                let mut iv = Simd::<u32, 4>::from_array([0u32, 1u32, 2u32, 3u32]);
+                let step4 = Simd::<u32, 4>::splat(4u32);
+                let one4 = Simd::<u32, 4>::splat(1u32);
+                let none4 = Simd::<u32, 4>::splat(NONE);
+                let mut i: usize = 0;
+                while i <= n_lim && n_lim - i >= 4 {
+                    simd::store::<u32, 4>(rp, i, iv);
+                    simd::store::<u32, 4>(np, i, iv);
+                    simd::store::<u32, 4>(sp, i, one4);
+                    simd::store::<u32, 4>(ep, i, none4);
+                    iv = iv.wrapping_add(step4);
+                    i += 4;
+                }
+                while i < n_lim {
+                    rp[i] = i as u32;
+                    np[i] = i as u32;
+                    sp[i] = 1;
+                    ep[i] = NONE;
+                    i += 1;
+                }
+            }
         }
         if unlikely(self.seen.len() < n) {
             let nl = n.max(self.seen.len() * 2);
@@ -9348,14 +9394,16 @@ extend Solver {
                 vec_prep_u32(&mut self.uval, self.olist.len());
             } else {
                 vec_grow_zero_u32(&mut self.uhead, n);
-                let uhp_init = self.uhead.as_mut_ptr();
+                let uhp_init = self.uhead.as_mut_slice();
+                let u_lim = n.min(uhp_init.len());
+                let none4 = Simd::<u32, 4>::splat(NONE);
                 let mut ui = n0;
-                while ui + 4 <= n {
-                    unsafe simd::store_unaligned::<u32, 4>(uhp_init + ui, none4);
+                while ui <= u_lim && u_lim - ui >= 4 {
+                    simd::store::<u32, 4>(uhp_init, ui, none4);
                     ui += 4;
                 }
-                while ui < n {
-                    unsafe uhp_init[ui] = NONE;
+                while ui < u_lim {
+                    uhp_init[ui] = NONE;
                     ui += 1;
                 }
                 let olen = self.olist.len();
@@ -9599,19 +9647,24 @@ extend Solver {
         if self.opp_seen.len() != 0 {
             self.opp_seen.clear();
         }
-        let rowp = st.rows.as_ptr();
-        let poolp = st.pool.as_ptr();
+        let rows = st.rows.as_slice();
+        let pool = st.pool.as_slice();
+        let plen = pool.len();
         let cfl = self.cc_ix.fast_len();
         let cfp = self.cc_ix.fast_mut_ptr();
         let cfn = self.cc_ix.stamp_now();
         let rp = self.rep.as_ptr();
         for r in 0..nr {
-            let x = unsafe rowp[r];
+            let x = rows[r];
             if x.len != 2 || !x.k.is_zero() {
                 continue;
             }
-            let t0 = unsafe poolp[x.start as usize];
-            let t1 = unsafe poolp[(x.start + 1) as usize];
+            let s = x.start as usize;
+            if unlikely(s + 1 >= plen) {
+                continue;
+            }
+            let t0 = pool[s];
+            let t1 = pool[s + 1];
             let (pos, neg) = if t0.c.raw == 2u64 && t1.c.raw == 0xFFFFFFFFFFFFFFFEu64 {
                 (t0.atom, t1.atom)
             } else if t0.c.raw == 0xFFFFFFFFFFFFFFFEu64 && t1.c.raw == 2u64 {
@@ -9685,11 +9738,9 @@ extend Solver {
         self.br_ek.clear_copy();
         self.br_er.clear_copy();
         let nrows = st.rows.len();
-        let rowp = st.rows.as_ptr();
-        let poolp = st.pool.as_ptr();
         let mut has_unit = false;
         for i in 0..nrows {
-            let x = unsafe rowp[i];
+            let x = st.rows[i];
             if x.len == 0 {
                 if zero < x.k {
                     let rr = RowRef { i: i as u32, kind: RW_IN };
@@ -9704,7 +9755,7 @@ extend Solver {
                 continue;
             }
             if x.len == 1 {
-                let t0 = unsafe poolp[x.start as usize];
+                let t0 = st.pool[x.start as usize];
                 if t0.c.raw == 2u64 || t0.c.raw == 0xFFFFFFFFFFFFFFFEu64 {
                     has_unit = true;
                     let tu = t0.atom as usize;
@@ -9727,8 +9778,8 @@ extend Solver {
                 continue;
             }
             if x.len == 2 {
-                let t0 = unsafe poolp[x.start as usize];
-                let t1 = unsafe poolp[(x.start + 1) as usize];
+                let t0 = st.pool[x.start as usize];
+                let t1 = st.pool[(x.start + 1) as usize];
                 if t0.atom == t1.atom {
                     continue;
                 }
@@ -9800,41 +9851,41 @@ extend Solver {
         vec_simd_fill_u8(&mut self.br_hi_d, na, 0);
         self.br_log_prev.clear_copy();
         self.br_log_r.clear_copy();
-        let atp = self.br_atoms.as_ptr();
-        let hlo = self.br_has_lo.as_mut_ptr();
-        let hhi = self.br_has_hi.as_mut_ptr();
-        let lop = self.br_lo.as_mut_ptr();
-        let hip = self.br_hi.as_mut_ptr();
-        let loid = self.br_lo_id.as_mut_ptr();
-        let hiid = self.br_hi_id.as_mut_ptr();
-        let lod = self.br_lo_d.as_mut_ptr();
-        let hid = self.br_hi_d.as_mut_ptr();
-        for u in 0..na {
-            let a = unsafe atp[u];
-            let (lo, hi) = tm.atom_bounds(a);
-            if let Some(l) = lo {
-                unsafe hlo[u] = true;
-                unsafe lop[u] = l;
-                unsafe loid[u] = self.br_log_r.len() as u32;
-                self.br_log_prev.push(NONE);
-                self.br_log_r.push(RowRef { i: a, kind: RW_LO });
-            }
-            if let Some(h) = hi {
-                unsafe hhi[u] = true;
-                unsafe hip[u] = h;
-                unsafe hiid[u] = self.br_log_r.len() as u32;
-                self.br_log_prev.push(NONE);
-                self.br_log_r.push(RowRef { i: a, kind: RW_HI });
+        {
+            let atoms = self.br_atoms[0..na];
+            let hlo = self.br_has_lo.index_range_mut(0..na);
+            let hhi = self.br_has_hi.index_range_mut(0..na);
+            let lo_s = self.br_lo.index_range_mut(0..na);
+            let hi_s = self.br_hi.index_range_mut(0..na);
+            let lo_id = self.br_lo_id.index_range_mut(0..na);
+            let hi_id = self.br_hi_id.index_range_mut(0..na);
+            for u in 0..na {
+                let a = atoms[u];
+                let (lo, hi) = tm.atom_bounds(a);
+                if let Some(l) = lo {
+                    hlo[u] = true;
+                    lo_s[u] = l;
+                    lo_id[u] = self.br_log_r.len() as u32;
+                    self.br_log_prev.push(NONE);
+                    self.br_log_r.push(RowRef { i: a, kind: RW_LO });
+                }
+                if let Some(h) = hi {
+                    hhi[u] = true;
+                    hi_s[u] = h;
+                    hi_id[u] = self.br_log_r.len() as u32;
+                    self.br_log_prev.push(NONE);
+                    self.br_log_r.push(RowRef { i: a, kind: RW_HI });
+                }
             }
         }
         let mut bad = NONE;
         if has_unit {
             for i in 0..nrows {
-                let x = unsafe rowp[i];
+                let x = st.rows[i];
                 if x.len != 1 {
                     continue;
                 }
-                let t0 = unsafe poolp[x.start as usize];
+                let t0 = st.pool[x.start as usize];
                 if t0.c.raw != 0xFFFFFFFFFFFFFFFEu64 && t0.c.raw != 2u64 {
                     continue;
                 }
@@ -9855,11 +9906,11 @@ extend Solver {
                 };
                 let rr = RowRef { i: i as u32, kind: RW_IN };
                 if t0.c.raw == 0xFFFFFFFFFFFFFFFEu64 {
-                    if !unsafe hlo[u] || unsafe lop[u] < x.k {
-                        unsafe hlo[u] = true;
-                        unsafe lop[u] = x.k;
-                        unsafe loid[u] = self.br_log_r.len() as u32;
-                        unsafe lod[u] = 0;
+                    if !self.br_has_lo[u] || self.br_lo[u] < x.k {
+                        self.br_has_lo[u] = true;
+                        self.br_lo[u] = x.k;
+                        self.br_lo_id[u] = self.br_log_r.len() as u32;
+                        self.br_lo_d[u] = 0;
                         self.br_log_prev.push(NONE);
                         self.br_log_r.push(rr);
                     }
@@ -9870,28 +9921,24 @@ extend Solver {
                         ck(zero.checked_sub(&x.k))
                     };
                     if let Some(v) = vo {
-                        if !unsafe hhi[u] || v < unsafe hip[u] {
-                            unsafe hhi[u] = true;
-                            unsafe hip[u] = v;
-                            unsafe hiid[u] = self.br_log_r.len() as u32;
-                            unsafe hid[u] = 0;
+                        if !self.br_has_hi[u] || v < self.br_hi[u] {
+                            self.br_has_hi[u] = true;
+                            self.br_hi[u] = v;
+                            self.br_hi_id[u] = self.br_log_r.len() as u32;
+                            self.br_hi_d[u] = 0;
                             self.br_log_prev.push(NONE);
                             self.br_log_r.push(rr);
                         }
                     }
                 }
-                if unsafe hlo[u] && unsafe hhi[u] && unsafe hip[u] < unsafe lop[u] {
+                if self.br_has_lo[u] && self.br_has_hi[u] && self.br_hi[u] < self.br_lo[u] {
                     bad = u as u32;
                     break;
                 }
             }
         }
         let ne = self.br_ea.len();
-        let eap = self.br_ea.as_ptr();
-        let ebp = self.br_eb.as_ptr();
-        let ekp = self.br_ek.as_ptr();
-        let erp = self.br_er.as_ptr();
-        // Pack Bellman-Ford pass generation in upper 4 bits of `lod`/`hid` and chain depth in low 4 bits
+        // Pack Bellman-Ford pass generation in upper 4 bits of `br_lo_d`/`br_hi_d` and chain depth in low 4 bits
         // so passes 1..5 skip edges whose source bound was not tightened on the previous pass.
         for pass in 0..6u32 {
             if bad != NONE || ne == 0 || !self.spend(1) {
@@ -9900,65 +9947,82 @@ extend Solver {
             let p_u8 = pass as u8;
             let next_gen = p_u8 + 1 << 4;
             let mut ch = false;
-            for e in 0..ne {
-                let ua = (unsafe eap[e]) as usize;
-                let ub = (unsafe ebp[e]) as usize;
-                let k = unsafe ekp[e];
-                // ua - ub + k <= 0  ==>  ub >= ua + k  and  ua <= ub - k.
-                let da = unsafe lod[ua];
-                if unsafe hlo[ua] && da >> 4 >= p_u8 && (da & 15) < 8 {
-                    let la = unsafe lop[ua];
-                    let v_opt = if likely((la.raw & 1) == 0 && (k.raw & 1) == 0) {
-                        if let Some(s) = (la.raw as i64).checked_add(k.raw as i64) {
-                            Some(Num { raw: s as u64 })
+            {
+                let ea = self.br_ea[0..ne];
+                let eb = self.br_eb[0..ne];
+                let ek = self.br_ek[0..ne];
+                let er = self.br_er[0..ne];
+                let hlo = self.br_has_lo.index_range_mut(0..na);
+                let hhi = self.br_has_hi.index_range_mut(0..na);
+                let lo_s = self.br_lo.index_range_mut(0..na);
+                let hi_s = self.br_hi.index_range_mut(0..na);
+                let lo_id = self.br_lo_id.index_range_mut(0..na);
+                let hi_id = self.br_hi_id.index_range_mut(0..na);
+                let lo_d = self.br_lo_d.index_range_mut(0..na);
+                let hi_d = self.br_hi_d.index_range_mut(0..na);
+                for e in 0..ne {
+                    let ua = ea[e] as usize;
+                    let ub = eb[e] as usize;
+                    if unlikely(ua >= na || ub >= na) {
+                        continue;
+                    }
+                    let k = ek[e];
+                    // ua - ub + k <= 0  ==>  ub >= ua + k  and  ua <= ub - k.
+                    let da = lo_d[ua];
+                    if hlo[ua] && da >> 4 >= p_u8 && (da & 15) < 8 {
+                        let la = lo_s[ua];
+                        let v_opt = if likely((la.raw & 1) == 0 && (k.raw & 1) == 0) {
+                            if let Some(s) = (la.raw as i64).checked_add(k.raw as i64) {
+                                Some(Num { raw: s as u64 })
+                            } else {
+                                ck(la.checked_add(&k))
+                            }
                         } else {
                             ck(la.checked_add(&k))
-                        }
-                    } else {
-                        ck(la.checked_add(&k))
-                    };
-                    if let Some(v) = v_opt {
-                        if !unsafe hlo[ub] || unsafe lop[ub] < v {
-                            unsafe hlo[ub] = true;
-                            unsafe lop[ub] = v;
-                            let nid = self.br_log_r.len() as u32;
-                            self.br_log_prev.push(unsafe loid[ua]);
-                            self.br_log_r.push(unsafe erp[e]);
-                            unsafe loid[ub] = nid;
-                            unsafe lod[ub] = next_gen | (da & 15) + 1;
-                            ch = true;
-                            if unsafe hhi[ub] && unsafe hip[ub] < v {
-                                bad = ub as u32;
-                                break;
+                        };
+                        if let Some(v) = v_opt {
+                            if !hlo[ub] || lo_s[ub] < v {
+                                hlo[ub] = true;
+                                lo_s[ub] = v;
+                                let nid = self.br_log_r.len() as u32;
+                                self.br_log_prev.push(lo_id[ua]);
+                                self.br_log_r.push(er[e]);
+                                lo_id[ub] = nid;
+                                lo_d[ub] = next_gen | (da & 15) + 1;
+                                ch = true;
+                                if hhi[ub] && hi_s[ub] < v {
+                                    bad = ub as u32;
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                let db = unsafe hid[ub];
-                if unsafe hhi[ub] && db >> 4 >= p_u8 && (db & 15) < 8 {
-                    let hb = unsafe hip[ub];
-                    let v_opt = if likely((hb.raw & 1) == 0 && (k.raw & 1) == 0) {
-                        if let Some(s) = (hb.raw as i64).checked_sub(k.raw as i64) {
-                            Some(Num { raw: s as u64 })
+                    let db = hi_d[ub];
+                    if hhi[ub] && db >> 4 >= p_u8 && (db & 15) < 8 {
+                        let hb = hi_s[ub];
+                        let v_opt = if likely((hb.raw & 1) == 0 && (k.raw & 1) == 0) {
+                            if let Some(s) = (hb.raw as i64).checked_sub(k.raw as i64) {
+                                Some(Num { raw: s as u64 })
+                            } else {
+                                ck(hb.checked_sub(&k))
+                            }
                         } else {
                             ck(hb.checked_sub(&k))
-                        }
-                    } else {
-                        ck(hb.checked_sub(&k))
-                    };
-                    if let Some(v) = v_opt {
-                        if !unsafe hhi[ua] || v < unsafe hip[ua] {
-                            unsafe hhi[ua] = true;
-                            unsafe hip[ua] = v;
-                            let nid = self.br_log_r.len() as u32;
-                            self.br_log_prev.push(unsafe hiid[ub]);
-                            self.br_log_r.push(unsafe erp[e]);
-                            unsafe hiid[ua] = nid;
-                            unsafe hid[ua] = next_gen | (db & 15) + 1;
-                            ch = true;
-                            if unsafe hlo[ua] && v < unsafe lop[ua] {
-                                bad = ua as u32;
-                                break;
+                        };
+                        if let Some(v) = v_opt {
+                            if !hhi[ua] || v < hi_s[ua] {
+                                hhi[ua] = true;
+                                hi_s[ua] = v;
+                                let nid = self.br_log_r.len() as u32;
+                                self.br_log_prev.push(hi_id[ub]);
+                                self.br_log_r.push(er[e]);
+                                hi_id[ua] = nid;
+                                hi_d[ua] = next_gen | (db & 15) + 1;
+                                ch = true;
+                                if hlo[ua] && v < lo_s[ua] {
+                                    bad = ua as u32;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -10015,6 +10079,13 @@ extend Solver {
         let csc = self.cc_sig_comm.as_ptr();
         let osp = self.ostart.as_ptr();
         let olp = self.olist.as_ptr();
+        let mut sig_cap = self.sig.slots.len();
+        let mut sig_mask = sig_cap.wrapping_sub(1);
+        let mut sig_now = self.sig.now;
+        let mut sig_sp = self.sig.slots.as_mut_ptr();
+        let mut sig_len = self.sig.len;
+        let mut sig_base_valid = self.sig_base_valid;
+        let sig_undo_lim = self.cc_sig_id.len() >> 1;
         for _s in 0..CC_MAX * 8 {
             if q == self.pend.len() {
                 break;
@@ -10027,6 +10098,8 @@ extend Solver {
                 continue;
             }
             if !self.spend(1) {
+                self.sig.len = sig_len;
+                self.sig_base_valid = sig_base_valid;
                 return None;
             }
             // The edge, between the terms themselves, joins two trees of the forest.
@@ -10074,15 +10147,16 @@ extend Solver {
                             k2 += 1;
                         }
                     }
-                    if unlikely(2 * (self.sig.len + 1) > self.sig.slots.len()) {
-                        self.sig.reserve(self.sig.len + 1);
-                        self.sig_base_valid = false;
+                    if unlikely(2 * (sig_len + 1) > sig_cap) {
+                        self.sig.len = sig_len;
+                        self.sig.reserve(sig_len + 1);
+                        sig_cap = self.sig.slots.len();
+                        sig_mask = sig_cap - 1;
+                        sig_now = self.sig.now;
+                        sig_sp = self.sig.slots.as_mut_ptr();
+                        sig_base_valid = false;
                         self.sig_undo.clear_copy();
                     }
-                    let sig_cap = self.sig.slots.len();
-                    let sig_mask = sig_cap - 1;
-                    let sig_now = self.sig.now;
-                    let sig_sp = self.sig.slots.as_mut_ptr();
                     let mut slot = HashU64U32::slot_of(h, sig_mask);
                     for _ in 0..sig_cap {
                         let p = unsafe (sig_sp + slot);
@@ -10090,12 +10164,12 @@ extend Solver {
                             unsafe (*p).stamp = sig_now;
                             unsafe (*p).key = h;
                             unsafe (*p).val = u;
-                            self.sig.len += 1;
-                            if self.sig_base_valid {
-                                if self.sig_undo.len() < self.cc_sig_id.len() >> 1 {
+                            sig_len += 1;
+                            if sig_base_valid {
+                                if self.sig_undo.len() < sig_undo_lim {
                                     self.sig_undo.push(SigUndo { slot: slot as u32, old_val: NONE });
                                 } else {
-                                    self.sig_base_valid = false;
+                                    sig_base_valid = false;
                                     self.sig_undo.clear_copy();
                                 }
                             }
@@ -10111,11 +10185,11 @@ extend Solver {
                                 self.pend.push(Edge { u: u, v: hit, p: NONE, q: NONE, kind: E_CONG });
                             } else if hit != u {
                                 unsafe (*p).val = u;
-                                if self.sig_base_valid {
-                                    if self.sig_undo.len() < self.cc_sig_id.len() >> 1 {
+                                if sig_base_valid {
+                                    if self.sig_undo.len() < sig_undo_lim {
                                         self.sig_undo.push(SigUndo { slot: slot as u32, old_val: hit });
                                     } else {
-                                        self.sig_base_valid = false;
+                                        sig_base_valid = false;
                                         self.sig_undo.clear_copy();
                                     }
                                 }
@@ -10135,6 +10209,8 @@ extend Solver {
             unsafe np[small as usize] = nb;
             unsafe sp[big as usize] = unsafe sp[big as usize] + unsafe sp[small as usize];
         }
+        self.sig.len = sig_len;
+        self.sig_base_valid = sig_base_valid;
         if q != self.pend.len() {
             return None;
         }
@@ -10180,10 +10256,9 @@ extend Solver {
         }
         let n = self.cc_term.len();
         let mut any = false;
-        let ctp = self.cc_term.as_ptr();
         for si_idx in 0..self.cc_seq_at.len() {
             let i = self.cc_seq_at[si_idx] as usize;
-            let ti = unsafe ctp[i];
+            let ti = self.cc_term[i];
             let is_len = seq_term(tm, ti, SEQ_LEN);
             let s = tm.args[tm.ref_at(ti).a as usize];
             let si = switch self.cc_ix.get(&s) {
@@ -10242,7 +10317,7 @@ extend Solver {
         let mut has_views = false;
         for vi_idx in 0..self.cc_seq_viewa.len() {
             let i = self.cc_seq_viewa[vi_idx] as usize;
-            let ti = unsafe ctp[i];
+            let ti = self.cc_term[i];
             if !has_views {
                 self.sel_views.clear();
                 has_views = true;
@@ -10265,7 +10340,7 @@ extend Solver {
         }
         for sel_idx in 0..self.cc_sels.len() {
             let i = self.cc_sels[sel_idx] as usize;
-            let cti = unsafe ctp[i];
+            let cti = self.cc_term[i];
             let x = tm.ref_at(cti);
             let (xa, xb) = (x.a, x.b);
             if has_views {
@@ -10723,31 +10798,26 @@ extend Solver {
         let su = self.ostart[u as usize] as usize;
         let sv = self.ostart[v as usize] as usize;
         let n = self.ostart[u as usize + 1] as usize - su;
-        let olp = self.olist.as_ptr();
-        let rp = self.rep.as_ptr();
-        let ofp = self.op_flags.as_ptr();
-        let ofhp = self.op_form_h.as_ptr();
-        let omhp = self.op_model_h.as_ptr();
         for j in 0..n {
-            let a = unsafe olp[su + j];
-            let b = unsafe olp[sv + pick(swap, n - 1 - j, j)];
-            if unsafe rp[a as usize] == unsafe rp[b as usize] {
+            let a = self.olist[su + j];
+            let b = self.olist[sv + pick(swap, n - 1 - j, j)];
+            if self.rep[a as usize] == self.rep[b as usize] {
                 continue;
             }
-            let fa = unsafe ofp[a as usize];
-            let fb = unsafe ofp[b as usize];
+            let fa = self.op_flags[a as usize];
+            let fb = self.op_flags[b as usize];
             if (fa & fb & 1) == 0 {
                 return false;
             }
             let ta = self.cc_term[a as usize];
             let tb = self.cc_term[b as usize];
-            let same = ((fa & 4) == 0 || (fb & 4) == 0 || unsafe ofhp[a as usize] == unsafe ofhp[b as usize]) && self.same_form(
+            let same = ((fa & 4) == 0 || (fb & 4) == 0 || self.op_form_h[a as usize] == self.op_form_h[b as usize]) && self.same_form(
                 tm,
                 ta,
                 tb,
             );
             if !same {
-                if !use_model || (fa & fb & 2) == 0 || unsafe omhp[a as usize] != unsafe omhp[b as usize] {
+                if !use_model || (fa & fb & 2) == 0 || self.op_model_h[a as usize] != self.op_model_h[b as usize] {
                     return false;
                 }
                 let va = self.model_value(tm, ta);
@@ -11024,29 +11094,45 @@ extend Solver {
         vec_simd_fill_bool(&mut self.s_named, nc, false);
         let uhp = self.uhead.as_ptr();
         let sup = self.s_used.as_mut_slice();
+        let su_len = sup.len();
         let none4 = Simd::<u32, 4>::splat(NONE);
         let mut ui: usize = 0;
         while ui + 4 <= nc {
             let v0 = unsafe simd::load_unaligned::<u32, 4>(uhp + ui);
             if simd::reduce_or((v0 ^ none4).bitcast::<u64, 2>()) != 0 {
                 if unsafe uhp[ui] != NONE {
-                    sup[(unsafe rp[ui]) as usize] = true;
+                    let r0 = (unsafe rp[ui]) as usize;
+                    if likely(r0 < su_len) {
+                        sup[r0] = true;
+                    }
                 }
                 if unsafe uhp[ui + 1] != NONE {
-                    sup[(unsafe rp[ui + 1]) as usize] = true;
+                    let r1 = (unsafe rp[ui + 1]) as usize;
+                    if likely(r1 < su_len) {
+                        sup[r1] = true;
+                    }
                 }
                 if unsafe uhp[ui + 2] != NONE {
-                    sup[(unsafe rp[ui + 2]) as usize] = true;
+                    let r2 = (unsafe rp[ui + 2]) as usize;
+                    if likely(r2 < su_len) {
+                        sup[r2] = true;
+                    }
                 }
                 if unsafe uhp[ui + 3] != NONE {
-                    sup[(unsafe rp[ui + 3]) as usize] = true;
+                    let r3 = (unsafe rp[ui + 3]) as usize;
+                    if likely(r3 < su_len) {
+                        sup[r3] = true;
+                    }
                 }
             }
             ui += 4;
         }
         while ui < nc {
             if unsafe uhp[ui] != NONE {
-                sup[(unsafe rp[ui]) as usize] = true;
+                let r = (unsafe rp[ui]) as usize;
+                if likely(r < su_len) {
+                    sup[r] = true;
+                }
             }
             ui += 1;
         }
@@ -11071,6 +11157,8 @@ extend Solver {
         let sup2 = self.s_used.as_ptr();
         let snp = self.s_named.as_ptr();
         let spp = self.s_pairs.as_ptr();
+        let ts_s = tm.ts.as_slice();
+        let ts_len = ts_s.len();
         for p in 0..npairs {
             let pair_xy = unsafe spp[p];
             let u = unsafe sap[(pair_xy >> 32) as usize];
@@ -11084,8 +11172,13 @@ extend Solver {
             if n != unsafe osp2[v as usize + 1] - unsafe osp2[v as usize] {
                 continue;
             }
-            let tu = tm.ref_at(unsafe ctp[u as usize]);
-            let tv = tm.ref_at(unsafe ctp[v as usize]);
+            let tu_ix = (unsafe ctp[u as usize]) as usize;
+            let tv_ix = (unsafe ctp[v as usize]) as usize;
+            if unlikely(tu_ix >= ts_len || tv_ix >= ts_len) {
+                continue;
+            }
+            let tu = &ts_s[tu_ix];
+            let tv = &ts_s[tv_ix];
             if !same_op(tm, tu, tv) {
                 continue;
             }

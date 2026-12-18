@@ -143,24 +143,28 @@ extend GateTable {
 
     @always_inline
     const fn get(self: &Self, k: &u64) Option<&u32> {
-        let cap = self.cap;
-        if unlikely(self.len == 0 || cap == 0) {
+        let sp = self.buf.as_slice();
+        let cap = sp.len();
+        if unlikely(cap == 0) {
             return None;
         }
-        let mask = cap - 1;
+        if unlikely(self.len == 0) {
+            return None;
+        }
+        let mask = cap.wrapping_sub(1);
         let key = *k;
         let now = self.now;
-        let sp = self.buf.as_slice();
         let mut i = GateTable::slot_of(key, self.shift);
         for _ in 0..cap {
-            let s = sp[i];
+            let idx = i & mask;
+            let s = sp[idx];
             if s.stamp != now {
                 return None;
             }
             if s.key == key {
-                return Some(&self.buf.at(i).val);
+                return Some(&self.buf.at(idx).val);
             }
-            i = i + 1 & mask;
+            i = i.wrapping_add(1);
         }
         return None;
     }
@@ -183,24 +187,30 @@ extend GateTable {
         } else {
             self.shift - 1
         };
-        let mask = new_cap - 1;
         let mut nbuf = Vector::<GateSlot>::with_capacity(new_cap);
         nbuf.resize_default(new_cap);
         let nsp = nbuf.as_mut_slice();
+        let ncap = nsp.len();
+        if unlikely(ncap == 0) {
+            return;
+        }
+        let mask = ncap.wrapping_sub(1);
         let osp = self.buf.as_slice();
+        let ocap = old_cap.min(osp.len());
         let now = self.now;
-        for j in 0..old_cap {
+        for j in 0..ocap {
             let s = osp[j];
             if s.stamp != now {
                 continue;
             }
             let mut i = GateTable::slot_of(s.key, new_shift);
-            for _ in 0..new_cap {
-                if nsp[i].stamp == 0 {
-                    nsp[i] = GateSlot { key: s.key, val: s.val, stamp: 1 };
+            for _ in 0..ncap {
+                let idx = i & mask;
+                if nsp[idx].stamp == 0 {
+                    nsp[idx] = GateSlot { key: s.key, val: s.val, stamp: 1 };
                     break;
                 }
-                i = i + 1 & mask;
+                i = i.wrapping_add(1);
             }
         }
         self.buf = nbuf;
@@ -216,27 +226,35 @@ extend GateTable {
         if unlikely(self.len >= self.cap >> 1) {
             self.grow();
         }
-        let cap = self.cap;
-        let mask = cap.wrapping_sub(1);
         let now = self.now;
         let sp = self.buf.as_slice();
+        let cap = sp.len();
+        if unlikely(cap == 0) {
+            return (false, 0);
+        }
+        let mask = cap.wrapping_sub(1);
         let mut i = GateTable::slot_of(key, self.shift);
         for _ in 0..cap {
-            let s = sp[i];
+            let idx = i & mask;
+            let s = sp[idx];
             if s.stamp != now {
-                return (false, i as u32);
+                return (false, idx as u32);
             }
             if s.key == key {
                 return (true, s.val);
             }
-            i = i.wrapping_add(1) & mask;
+            i = i.wrapping_add(1);
         }
         return (false, 0);
     }
 
     @always_inline
     const fn put_at(self: &mut Self, slot: u32, key: u64, val: u32) {
-        self.buf[slot as usize] = GateSlot { key: key, val: val, stamp: self.now };
+        let sp = self.buf.as_mut_slice();
+        let si = slot as usize;
+        if likely(si < sp.len()) {
+            sp[si] = GateSlot { key: key, val: val, stamp: self.now };
+        }
         self.len = self.len.wrapping_add(1);
     }
 
@@ -245,23 +263,27 @@ extend GateTable {
         if unlikely(self.len >= self.cap >> 1) {
             self.grow();
         }
-        let cap = self.cap;
-        let mask = cap.wrapping_sub(1);
         let now = self.now;
         let sp = self.buf.as_mut_slice();
+        let cap = sp.len();
+        if unlikely(cap == 0) {
+            return;
+        }
+        let mask = cap.wrapping_sub(1);
         let mut i = GateTable::slot_of(k, self.shift);
         for _ in 0..cap {
-            let s = sp[i];
+            let idx = i & mask;
+            let s = sp[idx];
             if s.stamp != now {
-                sp[i] = GateSlot { key: k, val: v, stamp: now };
+                sp[idx] = GateSlot { key: k, val: v, stamp: now };
                 self.len = self.len.wrapping_add(1);
                 return;
             }
             if s.key == k {
-                sp[i].val = v;
+                sp[idx].val = v;
                 return;
             }
-            i = i.wrapping_add(1) & mask;
+            i = i.wrapping_add(1);
         }
     }
 }
@@ -290,8 +312,8 @@ extend Cnf {
         return self.ends.as_slice();
     }
 
-    pub(package) fn new() Cnf {
-        let mut c = Cnf {
+    pub(package) const fn empty() Cnf {
+        return Cnf {
             nv: 0,
             lits: Vector::<u32>::new(),
             ends: Vector::<u32>::new(),
@@ -302,6 +324,10 @@ extend Cnf {
             ends_cap: 0,
             units: Vector::<u64>::new(),
         };
+    }
+
+    pub(package) fn new() Cnf {
+        let mut c = Cnf::empty();
         c.clear();
         return c;
     }
@@ -389,14 +415,23 @@ extend Cnf {
 
     pub(package) fn shrink(self: &mut Self, tight: bool) {
         let keep_bytes: usize = pick(tight, 32768, 65536);
+        let keep_u32 = keep_bytes / sizeof(u32);
         let va_lits: usize = pick(tight, 64 * 1024 * 1024, 64 * 1024 * 1024);
         let va_ends: usize = pick(tight, 32 * 1024 * 1024, 32 * 1024 * 1024);
         let va_units: usize = 8 * 1024 * 1024;
-        vec_decommit_keep(&mut self.lits, keep_bytes, va_lits);
-        self.lits_cap = 0;
+        if self.lits.capacity() * sizeof(u32) > va_lits {
+            vec_decommit_keep(&mut self.lits, keep_bytes, va_lits);
+        } else {
+            vec_decommit_trunc(&mut self.lits, self.lits.len().min(keep_u32), keep_bytes, va_lits);
+        }
+        self.lits_cap = self.lits.len();
         self.lits_len = 0;
-        vec_decommit_keep(&mut self.ends, keep_bytes, va_ends);
-        self.ends_cap = 0;
+        if self.ends.capacity() * sizeof(u32) > va_ends {
+            vec_decommit_keep(&mut self.ends, keep_bytes, va_ends);
+        } else {
+            vec_decommit_trunc(&mut self.ends, self.ends.len().min(keep_u32), keep_bytes, va_ends);
+        }
+        self.ends_cap = self.ends.len();
         self.ends_len = 0;
         vec_decommit_keep(&mut self.units, keep_bytes, va_units);
     }
@@ -456,9 +491,9 @@ extend Cnf {
         if unlikely(n + 2 > self.lits_cap) {
             self.grow_lits(2);
         }
-        let lp = self.lits.as_mut_slice();
-        lp[n] = a;
-        lp[n + 1] = b;
+        let lp = self.lits.index_range_mut(n..n + 2);
+        lp[0] = a;
+        lp[1] = b;
         let n2 = n + 2;
         self.lits_len = n2;
         let en = self.ends_len;
@@ -475,12 +510,12 @@ extend Cnf {
         if unlikely(n + 3 > self.lits_cap) {
             self.grow_lits(3);
         }
-        let lp = self.lits.as_mut_slice();
-        lp[n] = a;
-        lp[n + 1] = b;
+        let lp = self.lits.index_range_mut(n..n + 3);
+        lp[0] = a;
+        lp[1] = b;
         n += 2;
         if c != NONE {
-            lp[n] = c;
+            lp[2] = c;
             n += 1;
             self.pool_words += 6;
         }
@@ -500,9 +535,9 @@ extend Cnf {
             self.grow_lits(k);
         }
         let sp = src.as_slice();
-        let lp = self.lits.as_mut_slice();
+        let lp = self.lits.index_range_mut(n..n + k);
         for j in 0..k {
-            lp[n + j] = sp[j];
+            lp[j] = sp[j];
         }
         self.lits_len = n + k;
         self.end();
@@ -518,19 +553,23 @@ extend Cnf {
         if unlikely(en + 3 > self.ends_cap) {
             self.grow_ends(3);
         }
-        let lp = self.lits.as_mut_slice();
-        let ep = self.ends.as_mut_slice();
-        let vn = v ^ 1;
-        lp[n] = vn;
-        lp[n + 1] = a;
-        lp[n + 2] = vn;
-        lp[n + 3] = b;
-        lp[n + 4] = v;
-        lp[n + 5] = a ^ 1;
-        lp[n + 6] = b ^ 1;
-        ep[en] = (n + 2) as u32;
-        ep[en + 1] = (n + 4) as u32;
-        ep[en + 2] = (n + 7) as u32;
+        if likely(
+            n <= self.lits.len() && self.lits.len() - n >= 7 && en <= self.ends.len() && self.ends.len() - en >= 3,
+        ) {
+            let lp = self.lits.index_range_mut(n..n + 7);
+            let ep = self.ends.index_range_mut(en..en + 3);
+            let vn = v ^ 1;
+            lp[0] = vn;
+            lp[1] = a;
+            lp[2] = vn;
+            lp[3] = b;
+            lp[4] = v;
+            lp[5] = a ^ 1;
+            lp[6] = b ^ 1;
+            ep[0] = (n + 2) as u32;
+            ep[1] = (n + 4) as u32;
+            ep[2] = (n + 7) as u32;
+        }
         self.lits_len = n + 7;
         self.ends_len = en + 3;
         self.pool_words += 6;
@@ -546,27 +585,31 @@ extend Cnf {
         if unlikely(en + 4 > self.ends_cap) {
             self.grow_ends(4);
         }
-        let lp = self.lits.as_mut_slice();
-        let ep = self.ends.as_mut_slice();
-        let vn = v ^ 1;
-        let an = a ^ 1;
-        let bn = b ^ 1;
-        lp[n] = vn;
-        lp[n + 1] = a;
-        lp[n + 2] = b;
-        lp[n + 3] = vn;
-        lp[n + 4] = an;
-        lp[n + 5] = bn;
-        lp[n + 6] = v;
-        lp[n + 7] = an;
-        lp[n + 8] = b;
-        lp[n + 9] = v;
-        lp[n + 10] = a;
-        lp[n + 11] = bn;
-        ep[en] = (n + 3) as u32;
-        ep[en + 1] = (n + 6) as u32;
-        ep[en + 2] = (n + 9) as u32;
-        ep[en + 3] = (n + 12) as u32;
+        if likely(
+            n <= self.lits.len() && self.lits.len() - n >= 12 && en <= self.ends.len() && self.ends.len() - en >= 4,
+        ) {
+            let lp = self.lits.index_range_mut(n..n + 12);
+            let ep = self.ends.index_range_mut(en..en + 4);
+            let vn = v ^ 1;
+            let an = a ^ 1;
+            let bn = b ^ 1;
+            lp[0] = vn;
+            lp[1] = a;
+            lp[2] = b;
+            lp[3] = vn;
+            lp[4] = an;
+            lp[5] = bn;
+            lp[6] = v;
+            lp[7] = an;
+            lp[8] = b;
+            lp[9] = v;
+            lp[10] = a;
+            lp[11] = bn;
+            ep[0] = (n + 3) as u32;
+            ep[1] = (n + 6) as u32;
+            ep[2] = (n + 9) as u32;
+            ep[3] = (n + 12) as u32;
+        }
         self.lits_len = n + 12;
         self.ends_len = en + 4;
         self.pool_words += 24;
@@ -582,36 +625,40 @@ extend Cnf {
         if unlikely(en + 6 > self.ends_cap) {
             self.grow_ends(6);
         }
-        let lp = self.lits.as_mut_slice();
-        let ep = self.ends.as_mut_slice();
-        let sn = s ^ 1;
-        let tn = t ^ 1;
-        let en1 = e ^ 1;
-        let vn = v ^ 1;
-        lp[n] = sn;
-        lp[n + 1] = tn;
-        lp[n + 2] = v;
-        lp[n + 3] = sn;
-        lp[n + 4] = t;
-        lp[n + 5] = vn;
-        lp[n + 6] = s;
-        lp[n + 7] = en1;
-        lp[n + 8] = v;
-        lp[n + 9] = s;
-        lp[n + 10] = e;
-        lp[n + 11] = vn;
-        lp[n + 12] = tn;
-        lp[n + 13] = en1;
-        lp[n + 14] = v;
-        lp[n + 15] = t;
-        lp[n + 16] = e;
-        lp[n + 17] = vn;
-        ep[en] = (n + 3) as u32;
-        ep[en + 1] = (n + 6) as u32;
-        ep[en + 2] = (n + 9) as u32;
-        ep[en + 3] = (n + 12) as u32;
-        ep[en + 4] = (n + 15) as u32;
-        ep[en + 5] = (n + 18) as u32;
+        if likely(
+            n <= self.lits.len() && self.lits.len() - n >= 18 && en <= self.ends.len() && self.ends.len() - en >= 6,
+        ) {
+            let lp = self.lits.index_range_mut(n..n + 18);
+            let ep = self.ends.index_range_mut(en..en + 6);
+            let sn = s ^ 1;
+            let tn = t ^ 1;
+            let en1 = e ^ 1;
+            let vn = v ^ 1;
+            lp[0] = sn;
+            lp[1] = tn;
+            lp[2] = v;
+            lp[3] = sn;
+            lp[4] = t;
+            lp[5] = vn;
+            lp[6] = s;
+            lp[7] = en1;
+            lp[8] = v;
+            lp[9] = s;
+            lp[10] = e;
+            lp[11] = vn;
+            lp[12] = tn;
+            lp[13] = en1;
+            lp[14] = v;
+            lp[15] = t;
+            lp[16] = e;
+            lp[17] = vn;
+            ep[0] = (n + 3) as u32;
+            ep[1] = (n + 6) as u32;
+            ep[2] = (n + 9) as u32;
+            ep[3] = (n + 12) as u32;
+            ep[4] = (n + 15) as u32;
+            ep[5] = (n + 18) as u32;
+        }
         self.lits_len = n + 18;
         self.ends_len = en + 6;
         self.pool_words += 36;
@@ -627,36 +674,40 @@ extend Cnf {
         if unlikely(en + 6 > self.ends_cap) {
             self.grow_ends(6);
         }
-        let lp = self.lits.as_mut_slice();
-        let ep = self.ends.as_mut_slice();
-        let an = a ^ 1;
-        let bn = b ^ 1;
-        let cn = c ^ 1;
-        let vn = v ^ 1;
-        lp[n] = an;
-        lp[n + 1] = bn;
-        lp[n + 2] = v;
-        lp[n + 3] = an;
-        lp[n + 4] = cn;
-        lp[n + 5] = v;
-        lp[n + 6] = bn;
-        lp[n + 7] = cn;
-        lp[n + 8] = v;
-        lp[n + 9] = a;
-        lp[n + 10] = b;
-        lp[n + 11] = vn;
-        lp[n + 12] = a;
-        lp[n + 13] = c;
-        lp[n + 14] = vn;
-        lp[n + 15] = b;
-        lp[n + 16] = c;
-        lp[n + 17] = vn;
-        ep[en] = (n + 3) as u32;
-        ep[en + 1] = (n + 6) as u32;
-        ep[en + 2] = (n + 9) as u32;
-        ep[en + 3] = (n + 12) as u32;
-        ep[en + 4] = (n + 15) as u32;
-        ep[en + 5] = (n + 18) as u32;
+        if likely(
+            n <= self.lits.len() && self.lits.len() - n >= 18 && en <= self.ends.len() && self.ends.len() - en >= 6,
+        ) {
+            let lp = self.lits.index_range_mut(n..n + 18);
+            let ep = self.ends.index_range_mut(en..en + 6);
+            let an = a ^ 1;
+            let bn = b ^ 1;
+            let cn = c ^ 1;
+            let vn = v ^ 1;
+            lp[0] = an;
+            lp[1] = bn;
+            lp[2] = v;
+            lp[3] = an;
+            lp[4] = cn;
+            lp[5] = v;
+            lp[6] = bn;
+            lp[7] = cn;
+            lp[8] = v;
+            lp[9] = a;
+            lp[10] = b;
+            lp[11] = vn;
+            lp[12] = a;
+            lp[13] = c;
+            lp[14] = vn;
+            lp[15] = b;
+            lp[16] = c;
+            lp[17] = vn;
+            ep[0] = (n + 3) as u32;
+            ep[1] = (n + 6) as u32;
+            ep[2] = (n + 9) as u32;
+            ep[3] = (n + 12) as u32;
+            ep[4] = (n + 15) as u32;
+            ep[5] = (n + 18) as u32;
+        }
         self.lits_len = n + 18;
         self.ends_len = en + 6;
         self.pool_words += 36;
@@ -738,9 +789,9 @@ pub(package) struct Blaster {
 }
 
 extend Blaster {
-    pub(package) fn new() Blaster {
+    pub(package) const fn empty() Blaster {
         return Blaster {
-            cnf: Cnf::new(),
+            cnf: Cnf::empty(),
             ok: true,
             bits: false,
             abst_on: false,
@@ -787,6 +838,12 @@ extend Blaster {
             last_c0: 0,
             last_c1: 0,
         };
+    }
+
+    pub(package) fn new() Blaster {
+        let mut bl = Blaster::empty();
+        bl.cnf.clear();
+        return bl;
     }
 
     fn take_v(self: &mut Self) Vector<u32> {
@@ -1834,22 +1891,22 @@ extend Blaster {
             if let Some(s0) = self.vk.get(&(t as u64 << 16 | n as u64)) {
                 let s = (*s0) as usize;
                 let n_u = n as usize;
-                let vp = self.vecs.as_ptr();
+                let vp = self.vecs.as_slice();
                 let mut i: usize = 0;
                 while i + 4 <= n_u {
-                    if simd::reduce_max(unsafe simd::load_unaligned::<u32, 4>(vp + s + i)) > L_FALSE {
+                    if simd::reduce_max(simd::load::<u32, 4>(vp, s + i)) > L_FALSE {
                         return false;
                     }
                     i += 4;
                 }
                 while i < n_u {
-                    if unsafe vp[s + i] > L_FALSE {
+                    if vp[s + i] > L_FALSE {
                         return false;
                     }
                     i += 1;
                 }
                 vec_prep_u32(out, n_u);
-                simd_copy_u32(out.as_mut_ptr(), unsafe (vp + s), n_u);
+                simd_copy_u32(out.as_mut_slice(), vp[s..s + n_u]);
                 return true;
             }
         }
@@ -1917,14 +1974,14 @@ extend Blaster {
         self.last_c0 = self.cnf.ends_len as u32 + 1;
         let mut clash = false;
         let nu = n as usize;
-        let pp = p.as_ptr();
-        let qp = q.as_ptr();
+        let pp = p.as_slice();
+        let qp = q.as_slice();
         let zero4 = Simd::<u32, 4>::splat(0);
         let mut i: usize = 0;
         while i < nu {
             if i + 4 <= nu {
-                let vp = unsafe simd::load_unaligned::<u32, 4>(pp + i);
-                let vq = unsafe simd::load_unaligned::<u32, 4>(qp + i);
+                let vp = simd::load::<u32, 4>(pp, i);
+                let vq = simd::load::<u32, 4>(qp, i);
                 let diff = vp ^ vq;
                 if simd::reduce_or(diff.bitcast::<u64, 2>()) == 0 {
                     i += 4;
@@ -2008,14 +2065,14 @@ extend Blaster {
         let mut done = false;
         let mut res = false;
         let nu = n as usize;
-        let pp = p.as_ptr();
-        let qp = q.as_ptr();
+        let pp = p.as_slice();
+        let qp = q.as_slice();
         let zero4 = Simd::<u32, 4>::splat(0);
         let mut i: usize = 0;
         while i < nu {
             if i + 4 <= nu {
-                let vp = unsafe simd::load_unaligned::<u32, 4>(pp + i);
-                let vq = unsafe simd::load_unaligned::<u32, 4>(qp + i);
+                let vp = simd::load::<u32, 4>(pp, i);
+                let vq = simd::load::<u32, 4>(qp, i);
                 let diff = vp ^ vq;
                 if simd::reduce_or(diff.bitcast::<u64, 2>()) == 0 {
                     i += 4;
@@ -2163,7 +2220,7 @@ extend Blaster {
         let n = (*self.nat.get(&t).unwrap()) as usize;
         let s = (*self.vk.get(&(t as u64 << 16 | n as u64)).unwrap()) as usize;
         vec_prep_u32(out, n);
-        simd_copy_u32(out.as_mut_ptr(), unsafe (self.vecs.as_ptr() + s), n);
+        simd_copy_u32(out.as_mut_slice(), self.vecs.as_slice()[s..s + n]);
     }
 
     // Verify that `model` satisfies every clause of `cnf` and keeps variable 0 true.
@@ -2206,27 +2263,27 @@ extend Blaster {
         let two_batches = self.cnf.nv <= 8192;
         let dag_len = self.dag.len();
         let dp = self.dag.as_slice();
-        let ep = self.cnf.ends_slice();
-        let lp = self.cnf.lits_slice();
-        let ends_len = self.cnf.ends_len;
+        let ep_all = self.cnf.ends_slice();
+        let lp_all = self.cnf.lits_slice();
+        let ends_len = self.cnf.ends_len.min(ep_all.len());
+        let lits_len = self.cnf.lits_len.min(lp_all.len());
+        let ep = ep_all[0..ends_len];
+        let lp = lp_all[0..lits_len];
         let units_len = self.cnf.units.len();
         let up = self.cnf.units.as_slice();
         let bseed0 = (nv as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
         let pol: [u64x2; 2] = [zeros, ones];
         if two_batches {
             let need = nv * 2;
-            if val.len() < need {
-                val.assign_fill(need, zeros);
-            } else {
-                val.truncate_copy(need);
-                simd_fill_u64(val.as_mut_ptr() as *mut u64, need * 2, 0u64);
-            }
-            let vp = val.as_mut_slice();
+            val.assign_fill(need, zeros);
+            let vp = val.index_range_mut(0..need);
             vp[0] = ones;
             vp[1] = ones;
             for gi in 0..dag_len {
                 let oi = (dp[gi].out_op & 0x3FFFFFFFu32) as usize * 2;
-                vp[oi] = ones;
+                if likely(oi < need) {
+                    vp[oi] = ones;
+                }
             }
             let bseed1 = 0xD1B54A32D192ED03u64 ^ bseed0;
             for v in 1..nv {
@@ -2437,6 +2494,10 @@ extend Blaster {
                 let g = dp[gi];
                 let ai = (g.a & ~1u32) as usize;
                 let bi = (g.b & ~1u32) as usize;
+                let oi = ((g.out_op & 0x3FFFFFFFu32) << 1) as usize;
+                if unlikely(ai.max(bi).max(oi) + 1 >= need) {
+                    continue;
+                }
                 let ma = pol[(g.a & 1) as usize];
                 let mb = pol[(g.b & 1) as usize];
                 let va0 = vp[ai] ^ ma;
@@ -2444,7 +2505,6 @@ extend Blaster {
                 let vb0 = vp[bi] ^ mb;
                 let vb1 = vp[bi + 1] ^ mb;
                 let op = (g.out_op >> 30) as u8;
-                let oi = ((g.out_op & 0x3FFFFFFFu32) << 1) as usize;
                 if op == GATE_AND {
                     vp[oi] = va0 & vb0;
                     vp[oi + 1] = va1 & vb1;
@@ -2453,6 +2513,9 @@ extend Blaster {
                     vp[oi + 1] = va1 ^ vb1;
                 } else {
                     let ci_ix = (g.c & ~1u32) as usize;
+                    if unlikely(ci_ix + 1 >= need) {
+                        continue;
+                    }
                     let mc = pol[(g.c & 1) as usize];
                     let vc0 = vp[ci_ix] ^ mc;
                     let vc1 = vp[ci_ix + 1] ^ mc;
@@ -2471,42 +2534,52 @@ extend Blaster {
             while ci > 0 {
                 ci -= 1;
                 let s = if ci == 0 {
-                    0u32
+                    0usize
                 } else {
-                    ep[ci - 1]
+                    ep[ci - 1] as usize
                 };
-                let e = ep[ci];
-                let clen = e - s;
+                let e = ep[ci] as usize;
+                if unlikely(s > e || e > lits_len) {
+                    continue;
+                }
+                let cl = lp[s..e];
+                let clen = cl.len();
                 if clen == 3 {
-                    let l0 = lp[s as usize];
-                    let l1 = lp[(s + 1) as usize];
-                    let l2 = lp[(s + 2) as usize];
+                    let l0 = cl[0];
+                    let l1 = cl[1];
+                    let l2 = cl[2];
                     let i0 = (l0 & ~1u32) as usize;
                     let i1 = (l1 & ~1u32) as usize;
                     let i2 = (l2 & ~1u32) as usize;
-                    let m0 = pol[(l0 & 1) as usize];
-                    let m1 = pol[(l1 & 1) as usize];
-                    let m2 = pol[(l2 & 1) as usize];
-                    alive0 = alive0 & (vp[i0] ^ m0 | vp[i1] ^ m1 | vp[i2] ^ m2);
-                    alive1 = alive1 & (vp[i0 + 1] ^ m0 | vp[i1 + 1] ^ m1 | vp[i2 + 1] ^ m2);
+                    if likely(i0.max(i1).max(i2) + 1 < need) {
+                        let m0 = pol[(l0 & 1) as usize];
+                        let m1 = pol[(l1 & 1) as usize];
+                        let m2 = pol[(l2 & 1) as usize];
+                        alive0 = alive0 & (vp[i0] ^ m0 | vp[i1] ^ m1 | vp[i2] ^ m2);
+                        alive1 = alive1 & (vp[i0 + 1] ^ m0 | vp[i1 + 1] ^ m1 | vp[i2 + 1] ^ m2);
+                    }
                 } else if clen == 2 {
-                    let l0 = lp[s as usize];
-                    let l1 = lp[(s + 1) as usize];
+                    let l0 = cl[0];
+                    let l1 = cl[1];
                     let i0 = (l0 & ~1u32) as usize;
                     let i1 = (l1 & ~1u32) as usize;
-                    let m0 = pol[(l0 & 1) as usize];
-                    let m1 = pol[(l1 & 1) as usize];
-                    alive0 = alive0 & (vp[i0] ^ m0 | vp[i1] ^ m1);
-                    alive1 = alive1 & (vp[i0 + 1] ^ m0 | vp[i1 + 1] ^ m1);
+                    if likely(i0.max(i1) + 1 < need) {
+                        let m0 = pol[(l0 & 1) as usize];
+                        let m1 = pol[(l1 & 1) as usize];
+                        alive0 = alive0 & (vp[i0] ^ m0 | vp[i1] ^ m1);
+                        alive1 = alive1 & (vp[i0 + 1] ^ m0 | vp[i1 + 1] ^ m1);
+                    }
                 } else {
                     let mut sat0 = zeros;
                     let mut sat1 = zeros;
-                    for j in s..e {
-                        let l = lp[j as usize];
+                    for j in 0..clen {
+                        let l = cl[j];
                         let li = (l & ~1u32) as usize;
-                        let ml = pol[(l & 1) as usize];
-                        sat0 = sat0 | vp[li] ^ ml;
-                        sat1 = sat1 | vp[li + 1] ^ ml;
+                        if likely(li + 1 < need) {
+                            let ml = pol[(l & 1) as usize];
+                            sat0 = sat0 | vp[li] ^ ml;
+                            sat1 = sat1 | vp[li + 1] ^ ml;
+                        }
                     }
                     alive0 = alive0 & sat0;
                     alive1 = alive1 & sat1;
@@ -2541,16 +2614,14 @@ extend Blaster {
             }
             return false;
         }
-        if val.len() < nv {
-            val.assign_fill(nv, zeros);
-        } else {
-            val.truncate_copy(nv);
-            simd_fill_u64(val.as_mut_ptr() as *mut u64, nv * 2, 0u64);
-        }
-        let vp = val.as_mut_slice();
+        val.assign_fill(nv, zeros);
+        let vp = val.index_range_mut(0..nv);
         vp[0] = ones;
         for gi in 0..dag_len {
-            vp[(dp[gi].out_op & 0x3FFFFFFFu32) as usize] = ones;
+            let oi = (dp[gi].out_op & 0x3FFFFFFFu32) as usize;
+            if likely(oi < nv) {
+                vp[oi] = ones;
+            }
         }
         for v in 1..nv {
             if vp[v][0] != 0 {
@@ -2700,49 +2771,75 @@ extend Blaster {
         }
         for gi in 0..dag_len {
             let g = dp[gi];
-            let va = vp[(g.a >> 1) as usize] ^ pol[(g.a & 1) as usize];
-            let vb = vp[(g.b >> 1) as usize] ^ pol[(g.b & 1) as usize];
+            let ai = (g.a >> 1) as usize;
+            let bi = (g.b >> 1) as usize;
+            let oi = (g.out_op & 0x3FFFFFFFu32) as usize;
+            if unlikely(ai.max(bi).max(oi) >= nv) {
+                continue;
+            }
+            let va = vp[ai] ^ pol[(g.a & 1) as usize];
+            let vb = vp[bi] ^ pol[(g.b & 1) as usize];
             let op = (g.out_op >> 30) as u8;
             let out = if op == GATE_AND {
                 va & vb
             } else if op == GATE_XOR {
                 va ^ vb
             } else {
-                let vc = vp[(g.c >> 1) as usize] ^ pol[(g.c & 1) as usize];
+                let ci_ix = (g.c >> 1) as usize;
+                if unlikely(ci_ix >= nv) {
+                    continue;
+                }
+                let vc = vp[ci_ix] ^ pol[(g.c & 1) as usize];
                 if op == GATE_MUX {
                     vc ^ va & (vb ^ vc)
                 } else {
                     va & vb | vc & (va | vb)
                 }
             };
-            vp[(g.out_op & 0x3FFFFFFFu32) as usize] = out;
+            vp[oi] = out;
         }
         let mut alive = ones;
         let mut ci = ends_len;
         while ci > 0 {
             ci -= 1;
             let s = if ci == 0 {
-                0u32
+                0usize
             } else {
-                ep[ci - 1]
+                ep[ci - 1] as usize
             };
-            let e = ep[ci];
-            let clen = e - s;
+            let e = ep[ci] as usize;
+            if unlikely(s > e || e > lits_len) {
+                continue;
+            }
+            let cl = lp[s..e];
+            let clen = cl.len();
             if clen == 3 {
-                let l0 = lp[s as usize];
-                let l1 = lp[(s + 1) as usize];
-                let l2 = lp[(s + 2) as usize];
-                alive = alive & (vp[(l0 >> 1) as usize] ^ pol[(l0 & 1) as usize] | vp[(l1 >> 1) as usize] ^ pol[(l1 & 1) as usize] | vp[(l2 >> 1) as usize] ^ pol[(l2 & 1) as usize]);
+                let l0 = cl[0];
+                let l1 = cl[1];
+                let l2 = cl[2];
+                let i0 = (l0 >> 1) as usize;
+                let i1 = (l1 >> 1) as usize;
+                let i2 = (l2 >> 1) as usize;
+                if likely(i0.max(i1).max(i2) < nv) {
+                    alive = alive & (vp[i0] ^ pol[(l0 & 1) as usize] | vp[i1] ^ pol[(l1 & 1) as usize] | vp[i2] ^ pol[(l2 & 1) as usize]);
+                }
             } else if clen == 2 {
-                let l0 = lp[s as usize];
-                let l1 = lp[(s + 1) as usize];
-                alive = alive & (vp[(l0 >> 1) as usize] ^ pol[(l0 & 1) as usize] | vp[(l1 >> 1) as usize] ^ pol[(l1 & 1) as usize]);
+                let l0 = cl[0];
+                let l1 = cl[1];
+                let i0 = (l0 >> 1) as usize;
+                let i1 = (l1 >> 1) as usize;
+                if likely(i0.max(i1) < nv) {
+                    alive = alive & (vp[i0] ^ pol[(l0 & 1) as usize] | vp[i1] ^ pol[(l1 & 1) as usize]);
+                }
             } else {
                 let mut sat = zeros;
-                for j in s..e {
-                    let l = lp[j as usize];
-                    let v = vp[(l >> 1) as usize] ^ pol[(l & 1) as usize];
-                    sat = sat | v;
+                for j in 0..clen {
+                    let l = cl[j];
+                    let vi = (l >> 1) as usize;
+                    if likely(vi < nv) {
+                        let v = vp[vi] ^ pol[(l & 1) as usize];
+                        sat = sat | v;
+                    }
                 }
                 alive = alive & sat;
             }
@@ -3189,13 +3286,13 @@ extend Blaster {
         let ku = k as usize;
         let kku = kk as usize;
         vec_prep_u32(out, ku);
-        let op = out.as_mut_ptr();
-        let vp = self.vecs.as_ptr();
+        let op = out.as_mut_slice();
+        let vp = self.vecs.as_slice();
         let copy_n = ku.min(kku);
-        simd_copy_u32(op, unsafe (vp + s), copy_n);
+        simd_copy_u32(op[0..copy_n], vp[s..s + copy_n]);
         if ku > copy_n {
-            let sign = self.vecs[s + kku - 1];
-            simd_fill_u32(unsafe (op + copy_n), ku - copy_n, sign);
+            let sign = vp[s + kku - 1];
+            simd_fill_u32(op[copy_n..ku], sign);
         }
     }
 
@@ -3607,17 +3704,17 @@ extend Blaster {
                 self.get(tm, x.a, kk, &mut p);
                 self.get(tm, x.b, kk, &mut q);
                 if x.op == T_SUB {
-                    let qp = q.as_mut_ptr();
+                    let qp = q.as_mut_slice();
                     let kku = kk as usize;
                     let ones4 = Simd::<u32, 4>::splat(1);
                     let mut i: usize = 0;
                     while i + 4 <= kku {
-                        let v = unsafe simd::load_unaligned::<u32, 4>(qp + i);
-                        unsafe simd::store_unaligned::<u32, 4>(qp + i, v ^ ones4);
+                        let v = simd::load::<u32, 4>(qp.as_slice(), i);
+                        simd::store::<u32, 4>(qp, i, v ^ ones4);
                         i += 4;
                     }
                     while i < kku {
-                        unsafe qp[i] = unsafe qp[i] ^ 1;
+                        qp[i] = qp[i] ^ 1;
                         i += 1;
                     }
                 }
@@ -3628,16 +3725,16 @@ extend Blaster {
                 self.get(tm, x.a, kk, &mut q);
                 let kku = kk as usize;
                 vec_simd_fill_u32(&mut p, kku, L_FALSE);
-                let qp = q.as_mut_ptr();
+                let qp = q.as_mut_slice();
                 let ones4 = Simd::<u32, 4>::splat(1);
                 let mut i: usize = 0;
                 while i + 4 <= kku {
-                    let v = unsafe simd::load_unaligned::<u32, 4>(qp + i);
-                    unsafe simd::store_unaligned::<u32, 4>(qp + i, v ^ ones4);
+                    let v = simd::load::<u32, 4>(qp.as_slice(), i);
+                    simd::store::<u32, 4>(qp, i, v ^ ones4);
                     i += 4;
                 }
                 while i < kku {
-                    q[i] = q[i] ^ 1;
+                    qp[i] = qp[i] ^ 1;
                     i += 1;
                 }
                 self.add(&p, &q, L_TRUE, &mut r);
@@ -3709,14 +3806,13 @@ extend Blaster {
                 self.get(tm, x.b, w, &mut q);
                 let wu = w as usize;
                 vec_prep_u32(&mut r, wu);
-                let rp = r.as_mut_ptr();
-                let pp = p.as_ptr();
-                let qp = q.as_ptr();
+                let pp = p.as_slice();
+                let qp = q.as_slice();
                 let ones4 = Simd::<u32, 4>::splat(1);
                 let mut i: usize = 0;
                 while i + 4 <= wu {
-                    let vp = unsafe simd::load_unaligned::<u32, 4>(pp + i);
-                    let vq = unsafe simd::load_unaligned::<u32, 4>(qp + i);
+                    let vp = simd::load::<u32, 4>(pp, i);
+                    let vq = simd::load::<u32, 4>(qp, i);
                     // Fast-path 4 constant bits at once (L_TRUE = 0, L_FALSE = 1): AND=|, OR=&, XOR=(^)^1.
                     if simd::reduce_max(vp | vq) <= L_FALSE {
                         let res = if x.op == T_BAND {
@@ -3726,7 +3822,7 @@ extend Blaster {
                         } else {
                             vp ^ vq ^ ones4
                         };
-                        unsafe simd::store_unaligned::<u32, 4>(rp + i, res);
+                        simd::store::<u32, 4>(&mut r, i, res);
                     } else {
                         for lane in 0usize..4 {
                             let a = vp[lane];
@@ -3766,7 +3862,7 @@ extend Blaster {
             vec_prep_u32(&mut r, n);
             r[0] = *self.fm.get(&x.a).unwrap();
             if n > 1 {
-                simd_fill_u32(unsafe (r.as_mut_ptr() + 1), n - 1, L_FALSE);
+                simd_fill_u32(r.as_mut_slice()[1..n], L_FALSE);
             }
             if !exact_w(x.w) {
                 sign_of(&mut r, x.sg);
@@ -3790,22 +3886,22 @@ extend Blaster {
                 self.get(tm, x.a, w, &mut p);
                 let wu = w as usize;
                 vec_prep_u32(&mut r, wu);
-                let rp = r.as_mut_ptr();
-                let pp = p.as_ptr();
+                let rp = r.as_mut_slice();
+                let pp = p.as_slice();
                 if x.op == T_BNOT {
                     let ones4 = Simd::<u32, 4>::splat(1);
                     let mut i: usize = 0;
                     while i + 4 <= wu {
-                        let v = unsafe simd::load_unaligned::<u32, 4>(pp + i);
-                        unsafe simd::store_unaligned::<u32, 4>(rp + i, v ^ ones4);
+                        let v = simd::load::<u32, 4>(pp, i);
+                        simd::store::<u32, 4>(rp, i, v ^ ones4);
                         i += 4;
                     }
                     while i < wu {
-                        r[i] = p[i] ^ 1;
+                        rp[i] = pp[i] ^ 1;
                         i += 1;
                     }
                 } else {
-                    simd_copy_u32(rp, pp, wu);
+                    simd_copy_u32(rp, pp[0..wu]);
                 }
                 sign_of(&mut r, x.sg);
             }
@@ -4274,11 +4370,11 @@ extend Blaster {
         let mut free_y: usize = 0;
         let mut const_x = true;
         let mut const_y = true;
-        let x0p = x0.as_ptr();
-        let y0p = y0.as_ptr();
+        let x0p = x0.as_slice();
+        let y0p = y0.as_slice();
         for fi in 0..n {
-            let bx = unsafe x0p[fi];
-            let by = unsafe y0p[fi];
+            let bx = x0p[fi];
+            let by = y0p[fi];
             free_x += (bx != L_FALSE) as usize;
             free_y += (by != L_FALSE) as usize;
             if bx != L_FALSE && bx != L_TRUE {
@@ -4408,9 +4504,9 @@ extend Blaster {
                 }
                 let mut need_more = false;
                 let mut cj: usize = 0;
-                let cntp = (&cnt[0]) as *const u32;
+                let cnts = &cnt[0..n];
                 while cj + 4 <= n {
-                    if simd::reduce_max(unsafe simd::load_unaligned::<u32, 4>(cntp + cj)) >= 3 {
+                    if simd::reduce_max(simd::load::<u32, 4>(cnts, cj)) >= 3 {
                         need_more = true;
                         break;
                     }
@@ -4426,8 +4522,8 @@ extend Blaster {
                 if !need_more {
                     break;
                 }
-                simd_fill_u32(&mut nhead[0], n, NONE);
-                simd_fill_u32(&mut ncnt[0], n, 0);
+                simd_fill_u32(&mut nhead[0..n], NONE);
+                simd_fill_u32(&mut ncnt[0..n], 0);
                 for j in 0..n {
                     let mut h = head[j];
                     let mut c = cnt[j];
@@ -4467,8 +4563,8 @@ extend Blaster {
                         h = nh;
                     }
                 }
-                simd_copy_u32(&mut head[0], &nhead[0], n);
-                simd_copy_u32(&mut cnt[0], &ncnt[0], n);
+                simd_copy_u32(&mut head[0..n], &nhead[0..n]);
+                simd_copy_u32(&mut cnt[0..n], &ncnt[0..n]);
             }
             let mut r0 = self.take_v();
             let mut r1 = self.take_v();
@@ -4528,13 +4624,13 @@ extend Blaster {
     fn ult(self: &mut Self, x: &Vector<u32>, y: &Vector<u32>) u32 {
         let mut lt = L_FALSE;
         let n = x.len();
-        let xp = x.as_ptr();
-        let yp = y.as_ptr();
+        let xp = x.as_slice();
+        let yp = y.as_slice();
         let zero4 = Simd::<u32, 4>::splat(0);
         let mut i: usize = 0;
         while i + 4 <= n {
-            let vx = unsafe simd::load_unaligned::<u32, 4>(xp + i);
-            let vy = unsafe simd::load_unaligned::<u32, 4>(yp + i);
+            let vx = simd::load::<u32, 4>(xp, i);
+            let vy = simd::load::<u32, 4>(yp, i);
             let diff = vx ^ vy;
             if simd::reduce_or(diff.bitcast::<u64, 2>()) != 0 {
                 let mut ne = diff.not_equal(zero4).to_bits();
@@ -4560,13 +4656,13 @@ extend Blaster {
         let n = x.len();
         let m = n - 1;
         let mut lt = L_FALSE;
-        let xp = x.as_ptr();
-        let yp = y.as_ptr();
+        let xp = x.as_slice();
+        let yp = y.as_slice();
         let zero4 = Simd::<u32, 4>::splat(0);
         let mut i: usize = 0;
         while i + 4 <= m {
-            let vx = unsafe simd::load_unaligned::<u32, 4>(xp + i);
-            let vy = unsafe simd::load_unaligned::<u32, 4>(yp + i);
+            let vx = simd::load::<u32, 4>(xp, i);
+            let vy = simd::load::<u32, 4>(yp, i);
             let diff = vx ^ vy;
             if simd::reduce_or(diff.bitcast::<u64, 2>()) != 0 {
                 let mut ne = diff.not_equal(zero4).to_bits();
@@ -4591,13 +4687,13 @@ extend Blaster {
     fn eqv(self: &mut Self, x: &Vector<u32>, y: &Vector<u32>) u32 {
         let mut e = L_TRUE;
         let n = x.len();
-        let xp = x.as_ptr();
-        let yp = y.as_ptr();
+        let xp = x.as_slice();
+        let yp = y.as_slice();
         let zero4 = Simd::<u32, 4>::splat(0);
         let mut i: usize = 0;
         while i + 4 <= n {
-            let vx = unsafe simd::load_unaligned::<u32, 4>(xp + i);
-            let vy = unsafe simd::load_unaligned::<u32, 4>(yp + i);
+            let vx = simd::load::<u32, 4>(xp, i);
+            let vy = simd::load::<u32, 4>(yp, i);
             let diff = vx ^ vy;
             if simd::reduce_or(diff.bitcast::<u64, 2>()) != 0 {
                 let mut ne = diff.not_equal(zero4).to_bits();
@@ -4623,24 +4719,24 @@ extend Blaster {
         let n = x.len();
         if s == L_FALSE {
             vec_prep_u32(out, n);
-            simd_copy_u32(out.as_mut_ptr(), x.as_ptr(), n);
+            simd_copy_u32(out.as_mut_slice(), x.as_slice());
             return;
         }
         let mut y = replace(&mut self.s_pp, Vector::<u32>::new());
         let mut z = replace(&mut self.s_acc, Vector::<u32>::new());
         vec_prep_u32(&mut y, n);
         vec_simd_fill_u32(&mut z, n, L_FALSE);
-        let yp = y.as_mut_ptr();
-        let xp = x.as_ptr();
         if s == L_TRUE {
+            let yp = y.as_mut_slice();
+            let xp = x.as_slice();
             let ones4 = Simd::<u32, 4>::splat(1);
             let mut i: usize = 0;
             while i + 4 <= n {
-                unsafe simd::store_unaligned::<u32, 4>(yp + i, unsafe simd::load_unaligned::<u32, 4>(xp + i) ^ ones4);
+                simd::store::<u32, 4>(yp, i, simd::load::<u32, 4>(xp, i) ^ ones4);
                 i += 4;
             }
             while i < n {
-                y[i] = x[i] ^ 1;
+                yp[i] = xp[i] ^ 1;
                 i += 1;
             }
         } else {
@@ -4656,23 +4752,22 @@ extend Blaster {
     fn mux_vec(self: &mut Self, s: u32, t: &Vector<u32>, e: &Vector<u32>, out: &mut Vector<u32>) {
         let n = t.len();
         vec_prep_u32(out, n);
-        let op = out.as_mut_ptr();
         if s == L_TRUE {
-            simd_copy_u32(op, t.as_ptr(), n);
+            simd_copy_u32(out.as_mut_slice(), t.as_slice());
             return;
         }
         if s == L_FALSE {
-            simd_copy_u32(op, e.as_ptr(), n);
+            simd_copy_u32(out.as_mut_slice(), e.as_slice());
             return;
         }
-        let tp = t.as_ptr();
-        let ep = e.as_ptr();
+        let tp = t.as_slice();
+        let ep = e.as_slice();
         let mut i: usize = 0;
         while i + 4 <= n {
-            let vt = unsafe simd::load_unaligned::<u32, 4>(tp + i);
-            let ve = unsafe simd::load_unaligned::<u32, 4>(ep + i);
+            let vt = simd::load::<u32, 4>(tp, i);
+            let ve = simd::load::<u32, 4>(ep, i);
             if simd::reduce_or((vt ^ ve).bitcast::<u64, 2>()) == 0 {
-                unsafe simd::store_unaligned::<u32, 4>(op + i, vt);
+                simd::store::<u32, 4>(out.as_mut_slice(), i, vt);
             } else {
                 out[i] = self.mux(s, vt[0], ve[0]);
                 out[i + 1] = self.mux(s, vt[1], ve[1]);
@@ -4908,8 +5003,8 @@ extend Blaster {
                 let mut hi = self.take_v();
                 vec_prep_u32(&mut lo, 64);
                 vec_prep_u32(&mut hi, 64);
-                simd_copy_u32(lo.as_mut_ptr(), v.as_ptr(), 64);
-                simd_copy_u32(hi.as_mut_ptr(), unsafe (v.as_ptr() + 64), 64);
+                simd_copy_u32(&mut lo, &v[0..64]);
+                simd_copy_u32(&mut hi, &v[64..128]);
                 let mut c6 = self.take_v();
                 let mut inv_c6 = self.take_v();
                 vec_prep_u32(&mut c6, 6);
@@ -4929,7 +5024,7 @@ extend Blaster {
                     let mut hi_shl1 = self.take_v();
                     vec_prep_u32(&mut hi_shl1, 64);
                     hi_shl1.set(0, L_FALSE);
-                    simd_copy_u32(unsafe (hi_shl1.as_mut_ptr() + 1), hi.as_ptr(), 63);
+                    simd_copy_u32(hi_shl1.index_range_mut(1..64), &hi[0..63]);
                     let mut lo_hi = self.take_v();
                     self.barrel(&hi_shl1, &inv_c6, true, false, &mut lo_hi);
                     self.put_v(hi_shl1);
@@ -4940,18 +5035,17 @@ extend Blaster {
                     self.put_v(lo_hi);
                     self.put_v(lo_lo);
                     vec_prep_u32(out, 128);
-                    let op = out.as_mut_ptr();
                     if s6 == L_FALSE {
-                        simd_copy_u32(op, lo_out.as_ptr(), 64);
-                        simd_copy_u32(unsafe (op + 64), hi_out.as_ptr(), 64);
+                        simd_copy_u32(out.index_range_mut(0..64), &lo_out[0..64]);
+                        simd_copy_u32(out.index_range_mut(64..128), &hi_out[0..64]);
                     } else if s6 == L_TRUE {
-                        simd_copy_u32(op, hi_out.as_ptr(), 64);
-                        simd_fill_u32(unsafe (op + 64), 64, L_FALSE);
+                        simd_copy_u32(out.index_range_mut(0..64), &hi_out[0..64]);
+                        simd_fill_u32(out.index_range_mut(64..128), L_FALSE);
                     } else {
                         let ns6 = s6 ^ 1;
                         for j in 0..64usize {
-                            unsafe op[j] = self.mux(s6, hi_out[j], lo_out[j]);
-                            unsafe op[64 + j] = self.and2(ns6, hi_out[j]);
+                            out.set(j, self.mux(s6, hi_out[j], lo_out[j]));
+                            out.set(64 + j, self.and2(ns6, hi_out[j]));
                         }
                     }
                 } else {
@@ -4960,7 +5054,7 @@ extend Blaster {
                     self.barrel(&hi, &c6, true, false, &mut hi_hi);
                     let mut lo_shr1 = self.take_v();
                     vec_prep_u32(&mut lo_shr1, 64);
-                    simd_copy_u32(lo_shr1.as_mut_ptr(), unsafe (lo.as_ptr() + 1), 63);
+                    simd_copy_u32(lo_shr1.index_range_mut(0..63), &lo[1..64]);
                     lo_shr1.set(63, L_FALSE);
                     let mut hi_lo = self.take_v();
                     self.barrel(&lo_shr1, &inv_c6, false, false, &mut hi_lo);
@@ -4972,18 +5066,17 @@ extend Blaster {
                     self.put_v(hi_lo);
                     self.put_v(hi_hi);
                     vec_prep_u32(out, 128);
-                    let op = out.as_mut_ptr();
                     if s6 == L_FALSE {
-                        simd_copy_u32(op, lo_out.as_ptr(), 64);
-                        simd_copy_u32(unsafe (op + 64), hi_out.as_ptr(), 64);
+                        simd_copy_u32(out.index_range_mut(0..64), &lo_out[0..64]);
+                        simd_copy_u32(out.index_range_mut(64..128), &hi_out[0..64]);
                     } else if s6 == L_TRUE {
-                        simd_fill_u32(op, 64, L_FALSE);
-                        simd_copy_u32(unsafe (op + 64), lo_out.as_ptr(), 64);
+                        simd_fill_u32(out.index_range_mut(0..64), L_FALSE);
+                        simd_copy_u32(out.index_range_mut(64..128), &lo_out[0..64]);
                     } else {
                         let ns6 = s6 ^ 1;
                         for j in 0..64usize {
-                            unsafe op[j] = self.and2(ns6, lo_out[j]);
-                            unsafe op[64 + j] = self.mux(s6, lo_out[j], hi_out[j]);
+                            out.set(j, self.and2(ns6, lo_out[j]));
+                            out.set(64 + j, self.mux(s6, lo_out[j], hi_out[j]));
                         }
                     }
                 }
@@ -5013,13 +5106,13 @@ extend Blaster {
             let d = 1usize << i;
             if s == L_TRUE {
                 vec_prep_u32(&mut nxt, n);
-                let np = nxt.as_mut_ptr();
-                let cp = cur.as_ptr();
+                let np = nxt.as_mut_slice();
+                let cp = cur.as_slice();
                 if left {
                     let z = d.min(n);
-                    simd_fill_u32(np, z, L_FALSE);
+                    simd_fill_u32(np[0..z], L_FALSE);
                     if n > z {
-                        simd_copy_u32(unsafe (np + z), cp, n - z);
+                        simd_copy_u32(np[z..n], cp[0..n - z]);
                     }
                 } else {
                     let keep = if n > d {
@@ -5028,11 +5121,11 @@ extend Blaster {
                         0
                     };
                     if keep > 0 {
-                        simd_copy_u32(np, unsafe (cp + d), keep);
+                        simd_copy_u32(np[0..keep], cp[d..d + keep]);
                     }
-                    let fv = pick(fill, cur[n - 1], L_FALSE);
+                    let fv = pick(fill, cp[n - 1], L_FALSE);
                     if n > keep {
-                        simd_fill_u32(unsafe (np + keep), n - keep, fv);
+                        simd_fill_u32(np[keep..n], fv);
                     }
                 }
                 let tmp = cur;
@@ -5311,7 +5404,7 @@ extend Blaster {
     fn kbits(v: i64, n: u32, out: &mut Vector<u32>) {
         let nu = n as usize;
         vec_prep_u32(out, nu);
-        let op = out.as_mut_ptr();
+        let op = out.as_mut_slice();
         let sh4 = Simd::<u32, 4>::from_array([0, 1, 2, 3]);
         let one4 = Simd::<u32, 4>::splat(1);
         let lim = nu.min(60);
@@ -5319,27 +5412,27 @@ extend Blaster {
         while i + 4 <= lim {
             let chunk = (v as u64 >> i as u64) as u32;
             let bits = Simd::<u32, 4>::splat(chunk).wrapping_shr(sh4) & one4 ^ one4;
-            unsafe simd::store_unaligned::<u32, 4>(op + i, bits);
+            simd::store::<u32, 4>(op, i, bits);
             i += 4;
         }
         let lim63 = nu.min(63);
         while i < lim63 {
-            out[i] = (v as u64 >> i as u64) as u32 & 1 ^ 1;
+            op[i] = (v as u64 >> i as u64) as u32 & 1 ^ 1;
             i += 1;
         }
         if i < nu {
-            simd_fill_u32(unsafe (op + i), nu - i, pick(v < 0, L_TRUE, L_FALSE));
+            simd_fill_u32(op[i..nu], pick(v < 0, L_TRUE, L_FALSE));
         }
     }
 
     // Whether any of `v[from..to)` holds.
     fn any(self: &mut Self, v: &Vector<u32>, from: usize, to: usize) u32 {
         let mut r = L_FALSE;
-        let vp = v.as_ptr();
+        let vp = v.as_slice();
         let lf4 = Simd::<u32, 4>::splat(L_FALSE);
         let mut i = from;
         while i + 4 <= to {
-            let v4 = unsafe simd::load_unaligned::<u32, 4>(vp + i);
+            let v4 = simd::load::<u32, 4>(vp, i);
             if simd::reduce_or((v4 ^ lf4).bitcast::<u64, 2>()) != 0 {
                 let mut ne = v4.not_equal(lf4).to_bits();
                 while ne != 0 {
@@ -5360,11 +5453,11 @@ extend Blaster {
     // Whether all of `v[from..to)` hold.
     fn all(self: &mut Self, v: &Vector<u32>, from: usize, to: usize) u32 {
         let mut r = L_TRUE;
-        let vp = v.as_ptr();
+        let vp = v.as_slice();
         let lt4 = Simd::<u32, 4>::splat(L_TRUE);
         let mut i = from;
         while i + 4 <= to {
-            let v4 = unsafe simd::load_unaligned::<u32, 4>(vp + i);
+            let v4 = simd::load::<u32, 4>(vp, i);
             if simd::reduce_or(v4.bitcast::<u64, 2>()) != 0 {
                 let mut ne = v4.not_equal(lt4).to_bits();
                 while ne != 0 {

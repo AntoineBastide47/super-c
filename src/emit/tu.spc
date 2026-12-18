@@ -232,79 +232,82 @@ extend TuEmit {
             // A stored CLOSURE VALUE embeds its env struct: define it here (captures first), and
             // record the name so the body emitter skips its own copy.
             let ca = self.p().module_ast_const(y.module);
-            let cf = ca.closure_fact(y.as_data.decl);
-            if cf != null && unsafe (&*cf).ncaps != 0 {
-                let h0 = self.mg.hide_from(env, rm, rt);
-                let mut nm = String::new();
-                if !self.mg.closure_sym_ty(rm, &y, &mut nm) {
+            if let Some(cf) = ca.closure_fact_ref(y.as_data.decl) {
+                if cf.ncaps != 0 {
+                    let cf_val = *cf;
+                    let caps = ca.caps_slice(&cf_val);
+                    let h0 = self.mg.hide_from(env, rm, rt);
+                    let mut nm = String::new();
+                    if !self.mg.closure_sym_ty(rm, &y, &mut nm) {
+                        self.mg.unhide(h0);
+                        return false;
+                    }
+                    nm.push_str("_env");
+                    let key = fnv(&nm);
+                    let st = switch self.state.get(&key) {
+                        Some(v) => *v,
+                        None => 0u64,
+                    };
+                    if st != 0 {
+                        self.mg.unhide(h0);
+                        return st != 1;
+                    }
+                    self.state.insert(key, 1);
+                    self.env_defined.push(key);
+                    self.fwd2.push_str("typedef struct ");
+                    self.fwd2.push_str(&nm);
+                    self.fwd2.push_str(" ");
+                    self.fwd2.push_str(&nm);
+                    self.fwd2.push_str(";\n");
+                    let mut body = String::from_str("struct ");
+                    body.push_str(&nm);
+                    body.push_str(" { ");
+                    let cn = self.mg.push_closure_subs(rm, &y);
+                    let mut ok = true;
+                    let mut cmat: usize = 0;
+                    for k in 0..cf_val.ncaps {
+                        let cty = caps[k as usize].ty;
+                        if cty == TYPE_NONE {
+                            ok = false;
+                            break;
+                        }
+                        if self.mg.is_zst(y.module, cty) {
+                            // Zero-sized captures take no env storage (reads are erased).
+                            continue;
+                        }
+                        cmat += 1;
+                        if !self.field_dep(y.module, cty) {
+                            ok = false;
+                            break;
+                        }
+                        let csp = caps[k as usize].name;
+                        let mut cnm = String::new();
+                        self.mg.ident(y.module, csp, &mut cnm);
+                        if !self.mg.env_field(y.module, cty, &cnm, &cf_val, k, &mut body) {
+                            ok = false;
+                            break;
+                        }
+                        body.push_str("; ");
+                    }
+                    if cn != 0 {
+                        self.mg.pop_subs(cn);
+                    }
                     self.mg.unhide(h0);
-                    return false;
-                }
-                nm.push_str("_env");
-                let key = fnv(&nm);
-                let st = switch self.state.get(&key) {
-                    Some(v) => *v,
-                    None => 0u64,
-                };
-                if st != 0 {
-                    self.mg.unhide(h0);
-                    return st != 1;
-                }
-                self.state.insert(key, 1);
-                self.env_defined.push(key);
-                self.fwd2.push_str("typedef struct ");
-                self.fwd2.push_str(&nm);
-                self.fwd2.push_str(" ");
-                self.fwd2.push_str(&nm);
-                self.fwd2.push_str(";\n");
-                let mut body = String::from_str("struct ");
-                body.push_str(&nm);
-                body.push_str(" { ");
-                let cn = self.mg.push_closure_subs(rm, &y);
-                let mut ok = true;
-                let mut cmat: usize = 0;
-                for k in 0..unsafe (&*cf).ncaps {
-                    let cty = unsafe ca.caps_of(cf)[k as usize].ty;
-                    if cty == TYPE_NONE {
-                        ok = false;
-                        break;
+                    if cmat == 0 {
+                        // Every capture is zero-sized: C cannot define an empty struct, so keep ONE
+                        // byte; the env is a compiler-internal carrier with no semantic layout, and
+                        // the body emitter must still pass a real env pointer for the captured drops.
+                        body.push_str("unsigned char _sc_zenv; ");
                     }
-                    if self.mg.is_zst(y.module, cty) {
-                        // Zero-sized captures take no env storage (reads are erased).
-                        continue;
+                    body.push_str("};\n");
+                    if ok {
+                        self.finish_chunk(&body, &nm, y.module, false);
+                    } else {
+                        self.skipped += 1;
+                        self.refused += 1;
                     }
-                    cmat += 1;
-                    if !self.field_dep(y.module, cty) {
-                        ok = false;
-                        break;
-                    }
-                    let csp = unsafe ca.caps_of(cf)[k as usize].name;
-                    let mut cnm = String::new();
-                    self.mg.ident(y.module, csp, &mut cnm);
-                    if !self.mg.env_field(y.module, cty, &cnm, unsafe &*cf, k, &mut body) {
-                        ok = false;
-                        break;
-                    }
-                    body.push_str("; ");
+                    self.state.insert(key, 2);
                 }
-                if cn != 0 {
-                    self.mg.pop_subs(cn);
-                }
-                self.mg.unhide(h0);
-                if cmat == 0 {
-                    // Every capture is zero-sized: C cannot define an empty struct, so keep ONE
-                    // byte; the env is a compiler-internal carrier with no semantic layout, and
-                    // the body emitter must still pass a real env pointer for the captured drops.
-                    body.push_str("unsigned char _sc_zenv; ");
-                }
-                body.push_str("};\n");
-                if ok {
-                    self.finish_chunk(&body, &nm, y.module, false);
-                } else {
-                    self.skipped += 1;
-                    self.refused += 1;
-                }
-                self.state.insert(key, 2);
             }
             return true;
         }

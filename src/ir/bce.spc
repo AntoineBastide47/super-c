@@ -491,7 +491,7 @@ extend Bce {
         if self.rep == null {
             return;
         }
-        let pk = unsafe &*self.fx.pkg;
+        let pk = self.fx.p();
         let m = b.module as usize;
         if self.rep_fn.len() == 0 {
             let om = b.owner.module as usize;
@@ -579,7 +579,7 @@ extend Bce {
         if ty == TYPE_NONE {
             return 0 - 1;
         }
-        let pk = unsafe &*self.fx.pkg;
+        let pk = self.fx.p();
         let y = *pk.module_ast_const(b.module).type_at(ty);
         if y.kind == TypeKind::TYPE_ARRAY && !y.arr_sym() && y.as_data.arr.len != 0 {
             return y.as_data.arr.len;
@@ -712,7 +712,7 @@ extend Bce {
         if need_le && ik.is_const && ik.c == 0 && lk.is_local && lk.off == 0 {
             let t = b.local(lk.l).ty;
             if t != TYPE_NONE {
-                let y = *(unsafe (*self.fx.pkg).module_ast_const(b.module)).type_at(t);
+                let y = *self.fx.p().module_ast_const(b.module).type_at(t);
                 if y.kind == TypeKind::TYPE_BUILTIN && bt_is_unsigned(y.builtin()) {
                     return true;
                 }
@@ -971,7 +971,7 @@ extend Bce {
         if t == TYPE_NONE {
             return false;
         }
-        let pk = unsafe &*self.fx.pkg;
+        let pk = self.fx.p();
         let da = pk.module_ast_const(b.module);
         let mut y = *da.type_at(t);
         if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER {
@@ -1054,7 +1054,7 @@ extend Bce {
 
     /// `@noreturn` on the callee decl: the call is a trap terminator.
     fn callee_noreturn(self: &Self, d: DefId) bool {
-        let pk = unsafe &*self.fx.pkg;
+        let pk = self.fx.p();
         if d.node == NODE_NONE || d.module as usize >= pk.modules.len() || !pk.modules.at(d.module as usize).has_ast {
             return false;
         }
@@ -1382,7 +1382,7 @@ extend Bce {
         if t == TYPE_NONE {
             return false;
         }
-        let y = *(unsafe (*self.fx.pkg).module_ast_const(b.module)).type_at(t);
+        let y = *self.fx.p().module_ast_const(b.module).type_at(t);
         return y.kind == TypeKind::TYPE_BUILTIN && bt_int_width(y.builtin(), false) != 0 && bt_is_unsigned(y.builtin());
     }
 
@@ -1390,7 +1390,7 @@ extend Bce {
         if t == TYPE_NONE {
             return false;
         }
-        let y = *(unsafe (*self.fx.pkg).module_ast_const(b.module)).type_at(t);
+        let y = *self.fx.p().module_ast_const(b.module).type_at(t);
         return y.kind == TypeKind::TYPE_BUILTIN && bt_int_width(y.builtin(), false) != 0;
     }
 
@@ -1517,7 +1517,7 @@ extend Bce {
         // the key's own narrower unsigned type (a widening cast keys as its source)
         let t0 = b.local(ik.l).ty;
         if t0 != TYPE_NONE {
-            let y0 = *(unsafe (*self.fx.pkg).module_ast_const(b.module)).type_at(t0);
+            let y0 = *self.fx.p().module_ast_const(b.module).type_at(t0);
             if y0.kind == TypeKind::TYPE_BUILTIN && bt_is_unsigned(y0.builtin()) {
                 let w0 = bt_int_width(y0.builtin(), false);
                 if w0 != 0 && w0 < 40 && 1i64 << w0 as i64 <= len {
@@ -1536,7 +1536,7 @@ extend Bce {
         if o.ty == TYPE_NONE {
             return false;
         }
-        let y = *(unsafe (*self.fx.pkg).module_ast_const(b.module)).type_at(o.ty);
+        let y = *self.fx.p().module_ast_const(b.module).type_at(o.ty);
         if y.kind != TypeKind::TYPE_BUILTIN {
             return false;
         }
@@ -1849,7 +1849,7 @@ extend Bce {
         if cached != 254 {
             return cached;
         }
-        let pk = unsafe &*self.fx.pkg;
+        let pk = self.fx.p();
         let mut k = inl::std_bounds_kind(pk, d, args_len);
         if k == ir::SBK_NONE && args_len == 1 {
             let md = pk.modules.at(d.module as usize);
@@ -1882,7 +1882,7 @@ extend Bce {
         if ty == TYPE_NONE {
             return false;
         }
-        let y = *(unsafe (*self.fx.pkg).module_ast_const(b.module)).type_at(ty);
+        let y = *self.fx.p().module_ast_const(b.module).type_at(ty);
         return y.kind == TypeKind::TYPE_BUILTIN && bt_is_unsigned(y.builtin());
     }
 
@@ -1892,7 +1892,7 @@ extend Bce {
         if ty == TYPE_NONE {
             return 0 - 1;
         }
-        let pk = unsafe &*self.fx.pkg;
+        let pk = self.fx.p();
         let a = pk.module_ast_const(b.module);
         let mut y = *a.type_at(ty);
         if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER {
@@ -2411,7 +2411,7 @@ extend Bce {
     // The source text of constant `c`: an inlined one spans the module its `item` names.
     const fn const_text(self: &Self, b: &ir::CoreBody, c: &ir::Constant) str {
         let m = pick(c.item.node != NODE_NONE, c.item.module, b.module);
-        let src = unsafe (*self.fx.pkg).modules.at(m as usize).source.as_str();
+        let src = self.fx.p().modules.at(m as usize).source.as_str();
         if c.raw.end < c.raw.start || c.raw.end as usize > src.len() {
             return "";
         }

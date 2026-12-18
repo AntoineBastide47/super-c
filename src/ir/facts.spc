@@ -299,10 +299,12 @@ pub(package) fn call_access(pkg: &loader::Package, b: &ir::CoreBody, t: &ir::Ter
     // A write states the call's effect where a function also reads.
     let ks: [AttrKind; 2] = [AttrKind::ATTR_C_WRITES, AttrKind::ATTR_C_READS];
     for k in ks {
-        let at = a.attr_of(t.callee.node, k);
-        if at == null {
-            continue;
-        }
+        let at = switch a.attr_ref(t.callee.node, k) {
+            Some(at) => at,
+            None => {
+                continue;
+            },
+        };
         let v = a.attr_value(t.callee.node, k);
         if !v.ok || v.v >= t.args_len as u64 {
             return ma;
@@ -311,7 +313,7 @@ pub(package) fn call_access(pkg: &loader::Package, b: &ir::CoreBody, t: &ir::Ter
         ma.arg = b.oper_arg((t.args_start + v.v as u32) as usize);
         ma.bytes = v.w[0];
         if v.w[1] != 0 {
-            let es = a.at_const(unsafe (*at).arg).as_data.array_literal.elements;
+            let es = a.at_const(at.arg).as_data.array_literal.elements;
             ma.bytes_node = a.list(es)[1];
         }
         return ma;
@@ -968,7 +970,7 @@ extend Facts {
     }
 
     /// Reset every per-body table for body `b`; capacity persists across bodies.
-    const fn p<'a>(self: &Self) &'a loader::Package {
+    pub(package) const fn p<'a>(self: &Self) &'a loader::Package {
         return unsafe &*self.pkg;
     }
 

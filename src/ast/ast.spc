@@ -1010,6 +1010,12 @@ pub(package) const fn pick<T: Copy>(c: bool, a: T, b: T) T {
     return b;
 }
 
+/// View the raw bytes of `s` as an immutable byte slice.
+@always_inline
+pub(package) const fn str_bytes<'a>(s: str<'a>) Slice<'a, u8> {
+    return unsafe Slice::<u8> { ptr: s.ptr(), len: s.len() };
+}
+
 /// The builtin types' surface names. BuiltinType is declared in this module, so the shared name
 /// table lives here too: the typechecker's renderer/lookup delegates to it, and const-eval uses it to
 /// fold builtin-targeted casts demanded before their module is typechecked.
@@ -1405,6 +1411,14 @@ extend Node {
             panic("Node::as_member: wrong node kind");
         }
         return unsafe self.as_data.member;
+    }
+
+    @always_inline
+    pub(package) const fn as_name(self: &Self) NameData {
+        if self.kind != NodeKind::NODE_IDENTIFIER && self.kind != NodeKind::NODE_LIFETIME && self.kind != NodeKind::NODE_BOOL_TYPE {
+            panic("Node::as_name: wrong node kind");
+        }
+        return unsafe self.as_data.name;
     }
 
     @always_inline
@@ -3534,6 +3548,9 @@ extend<T: Copy> SplitVec<T> {
     pub(package) const fn base_ptr(self: &Self) *const T {
         return self.base.as_ptr();
     }
+    pub(package) const fn base_slice(self: &Self) []T {
+        return self.base.as_slice();
+    }
 
     /// Raw pointer to entry `i`: valid for the base region for the array's life while frozen, and
     /// within one overflow chunk otherwise. UNCHECKED like the flat array it replaces: an empty
@@ -3548,18 +3565,21 @@ extend<T: Copy> SplitVec<T> {
     /// Safe contiguous slice for a run of `len` entries placed by `run_start`.
     @always_inline
     pub(package) const fn slice_at(self: &Self, start: usize, len: usize) []T {
-        if len == 0 {
-            return unsafe Slice::<T> { ptr: self.base.as_ptr(), len: 0 };
-        }
-        let n = if self.split == SV_UNFROZEN {
-            self.base.len()
+        let p = if len == 0 {
+            self.base.as_ptr()
         } else {
-            self.fast_len
+            let n = if self.split == SV_UNFROZEN {
+                self.base.len()
+            } else {
+                self.fast_len
+            };
+            if start < n && len <= n - start {
+                unsafe (self.base.as_ptr() + start)
+            } else {
+                self.slice_at_slow(start, len).as_ptr()
+            }
         };
-        if start < n && len <= n - start {
-            return unsafe Slice::<T> { ptr: self.base.as_ptr() + start, len: len };
-        }
-        return self.slice_at_slow(start, len);
+        return unsafe Slice::<T> { ptr: p, len: len };
     }
 
     @cold
@@ -3889,15 +3909,15 @@ extend TypePool {
 
     /// The TYPE_SIMD or TYPE_MASK record an instance of `(module, decl)` over `args` stands for, or a
     /// TYPE_ERROR record when the declaration is neither prelude anchor.
-    pub(package) const fn vec_of(self: &Self, module: ModuleId, decl: NodeId, args: *const TypeId) Ty {
+    pub(package) const fn vec_of(self: &Self, module: ModuleId, decl: NodeId, args: []TypeId) Ty {
         if decl == NODE_NONE {
             return Ty { kind: TypeKind::TYPE_ERROR };
         }
-        if decl == self.simd.node && module == self.simd.module {
-            return array_ty(TypeKind::TYPE_SIMD, unsafe args[0], unsafe args[1], self.at(0));
+        if decl == self.simd.node && module == self.simd.module && args.len() >= 2 {
+            return array_ty(TypeKind::TYPE_SIMD, args[0], args[1], self.at(0));
         }
-        if decl == self.mask.node && module == self.mask.module {
-            return array_ty(TypeKind::TYPE_MASK, Ast::builtin(BuiltinType::BT_BOOL), unsafe args[0], self.at(0));
+        if decl == self.mask.node && module == self.mask.module && args.len() >= 1 {
+            return array_ty(TypeKind::TYPE_MASK, Ast::builtin(BuiltinType::BT_BOOL), args[0], self.at(0));
         }
         return Ty { kind: TypeKind::TYPE_ERROR };
     }
@@ -4002,14 +4022,14 @@ extend TypePool {
         return self.insert_ty(nt);
     }
 
-    pub(package) fn intern_instance_g(self: &mut Self, module: ModuleId, decl: NodeId, args: *const TypeId, n: u8) TypeId {
-        let mut m = n;
+    pub(package) fn intern_instance_g(self: &mut Self, module: ModuleId, decl: NodeId, args: []TypeId) TypeId {
+        let mut m = args.len();
         if m > 8 {
             m = 8;
         }
-        let mut it = TyInstance { module: module, decl: decl, n: m };
+        let mut it = TyInstance { module: module, decl: decl, n: m as u8 };
         for j in 0..m {
-            unsafe it.args[j] = unsafe args[j];
+            it.args[j] = args[j];
         }
         let v = self.vec_of(module, decl, args);
         if v.kind != TypeKind::TYPE_ERROR {
@@ -4019,26 +4039,34 @@ extend TypePool {
         return self.intern_g(Ty { kind: TYPE_INSTANCE, module: module, as_data: TyAs { inst: idx } });
     }
 
-    pub(package) fn intern_dyn_g(self: &mut Self, module: ModuleId, decl: NodeId, args: *const TypeId, n: u8, qual: u8) TypeId {
+    pub(package) fn intern_dyn_g(self: &mut Self, module: ModuleId, decl: NodeId, args: []TypeId, qual: u8) TypeId {
         if decl == NODE_NONE {
             // A `dyn fn` names its signature only: no instance type stands beside it.
-            let mut it = TyInstance { module: module, decl: decl, n: n };
-            for j in 0..n {
-                unsafe it.args[j] = unsafe args[j];
+            let mut m = args.len();
+            if m > 8 {
+                m = 8;
+            }
+            let mut it = TyInstance { module: module, decl: decl, n: m as u8 };
+            for j in 0..m {
+                it.args[j] = args[j];
             }
             let di = self.insert_inst(&it);
             return self.intern_g(Ty { kind: TYPE_DYN, qualifier: qual, module: module, as_data: TyAs { inst: di } });
         }
-        let ii = self.intern_instance_g(module, decl, args, n);
+        let ii = self.intern_instance_g(module, decl, args);
         let idx = self.at(ii as usize).as_data.inst;
         return self.intern_g(Ty { kind: TYPE_DYN, qualifier: qual, module: module, as_data: TyAs { inst: idx } });
     }
 
     /// `Ast::intern_assoc` for this table.
-    pub(package) fn intern_assoc_g(self: &mut Self, module: ModuleId, decl: NodeId, args: *const TypeId, n: u8) TypeId {
-        let mut it = TyInstance { module: module, decl: decl, n: n };
-        for j in 0..n {
-            unsafe it.args[j] = unsafe args[j];
+    pub(package) fn intern_assoc_g(self: &mut Self, module: ModuleId, decl: NodeId, args: []TypeId) TypeId {
+        let mut m = args.len();
+        if m > 8 {
+            m = 8;
+        }
+        let mut it = TyInstance { module: module, decl: decl, n: m as u8 };
+        for j in 0..m {
+            it.args[j] = args[j];
         }
         let idx = self.insert_inst(&it);
         return self.intern_g(Ty { kind: TYPE_ASSOC, module: module, as_data: TyAs { inst: idx } });
@@ -4050,16 +4078,15 @@ extend TypePool {
         module: ModuleId,
         decl: NodeId,
         owner: NodeId,
-        args: *const TypeId,
-        n: u8,
+        args: []TypeId,
     ) TypeId {
-        let mut m = n;
+        let mut m = args.len();
         if m > 8 {
             m = 8;
         }
-        let mut it = TyInstance { module: module, decl: owner, n: m };
+        let mut it = TyInstance { module: module, decl: owner, n: m as u8 };
         for j in 0..m {
-            unsafe it.args[j] = unsafe args[j];
+            it.args[j] = args[j];
         }
         let idx = self.insert_inst(&it);
         return self.intern_g(
@@ -4087,7 +4114,7 @@ extend TypePool {
                 }
                 ps.push(c.args[k as usize]);
             }
-            return self.intern_sig_slots_g(ps.as_ptr(), 0, it.decl, qual, it.lts);
+            return self.intern_sig_slots_g(&ps, 0, it.decl, qual, it.lts);
         }
         let idx = self.insert_inst(it);
         return self.intern_g(
@@ -4096,20 +4123,20 @@ extend TypePool {
     }
 
     // `Ast::intern_sig_i` for this table.
-    fn intern_sig_slots_g(self: &mut Self, slots: *const TypeId, nret: u32, np: u32, q: u8, lts: u64) TypeId {
+    fn intern_sig_slots_g(self: &mut Self, slots: []TypeId, nret: u32, np: u32, q: u8, lts: u64) TypeId {
         let total = nret + np + lts_slots(lts);
         let mut it = TyInstance { module: nret as ModuleId, decl: np, n: 0, lts: lts };
         if total <= 8 {
             it.n = total as u8;
-            for j in 0..total {
-                unsafe it.args[j as usize] = unsafe slots[j as usize];
+            for j in 0..total as usize {
+                it.args[j] = slots[j];
             }
         } else {
             it.n = 8;
-            for j in 0..7 {
-                unsafe it.args[j as usize] = unsafe slots[j as usize];
+            for j in 0..7usize {
+                it.args[j] = slots[j];
             }
-            it.args[7] = self.intern_sig_slots_g(unsafe (slots + 7), 0, total - 7, FN_SIG, 0);
+            it.args[7] = self.intern_sig_slots_g(slots[7..slots.len()], 0, total - 7, FN_SIG, 0);
         }
         return self.intern_sig_g(&it, q);
     }
@@ -5207,6 +5234,22 @@ extend Ast {
         self.ilock_leave();
     }
 
+    @always_inline
+    pub(package) const fn gt_ref(self: &Self) Option<&TypePool> {
+        if self.gt.p == null {
+            return None;
+        }
+        return Some(unsafe &*self.gt.p);
+    }
+
+    @always_inline
+    pub(package) const fn gt_mut(self: &mut Self) Option<&mut TypePool> {
+        if self.gt.p == null {
+            return None;
+        }
+        return Some(unsafe &mut *self.gt.p);
+    }
+
     pub(package) fn intern_type(self: &mut Self, t: Ty) TypeId {
         self.ilock_enter();
         let r = self.intern_type_i(t);
@@ -5221,16 +5264,16 @@ extend Ast {
         return r;
     }
 
-    pub(package) fn intern_instance(self: &mut Self, module: ModuleId, decl: NodeId, args: *const TypeId, n: u8) TypeId {
+    pub(package) fn intern_instance(self: &mut Self, module: ModuleId, decl: NodeId, args: []TypeId) TypeId {
         self.ilock_enter();
-        let r = self.intern_instance_i(module, decl, args, n);
+        let r = self.intern_instance_i(module, decl, args);
         self.ilock_leave();
         return r;
     }
 
-    pub(package) fn intern_dyn(self: &mut Self, module: ModuleId, decl: NodeId, args: *const TypeId, n: u8, qual: u8) TypeId {
+    pub(package) fn intern_dyn(self: &mut Self, module: ModuleId, decl: NodeId, args: []TypeId, qual: u8) TypeId {
         self.ilock_enter();
-        let r = self.intern_dyn_i(module, decl, args, n, qual);
+        let r = self.intern_dyn_i(module, decl, args, qual);
         self.ilock_leave();
         return r;
     }
@@ -5283,9 +5326,11 @@ extend Ast {
         }
         self.used_bits[w] = self.used_bits[w] | bit;
         self.used.push(id);
-        let y = unsafe (&*self.gt.p).at(id as usize);
-        if y.kind == TypeKind::TYPE_INSTANCE {
-            self.used_inst.push(y.as_data.inst);
+        if let Some(g) = self.gt_ref() {
+            let y = *g.at(id as usize);
+            if y.kind == TypeKind::TYPE_INSTANCE {
+                self.used_inst.push(y.as_data.inst);
+            }
         }
     }
 
@@ -5309,19 +5354,23 @@ extend Ast {
         if unsafe TS_ON {
             ts_add(TS_INTERN, 1);
         }
-        if self.gt.p == null {
+        let mut hit: i64 = -1;
+        let mut opened: i64 = -1;
+        if let Some(g) = self.gt_mut() {
+            hit = g.find_ty(&nt);
+            if hit < 0 && g.open {
+                opened = g.insert_ty(nt);
+            }
+        } else {
             return self.pool.insert_ty(nt);
         }
-        let g = unsafe &mut *self.gt.p;
-        let hit = g.find_ty(&nt);
         if hit >= 0 {
             self.mark_used(hit as TypeId);
             return hit as TypeId;
         }
-        if g.open {
-            let id = g.insert_ty(nt);
-            self.mark_used(id);
-            return id;
+        if opened >= 0 {
+            self.mark_used(opened as TypeId);
+            return opened as TypeId;
         }
         let before = self.pool.len();
         let id = self.pool.insert_ty(nt) | TYPE_PROV;
@@ -5348,25 +5397,30 @@ extend Ast {
             return self.const_value(cval_bits(l.value()), l.to);
         }
         let mut ci: u32 = 0;
-        if self.gt.p == null {
-            ci = self.pool.insert_clin(l);
-        } else {
-            let g = unsafe &mut *self.gt.p;
+        let mut prov = false;
+        if let Some(g) = self.gt_mut() {
             let hit = g.find_clin(l);
             if hit >= 0 {
                 ci = hit as u32;
             } else if g.open {
                 ci = g.insert_clin(l);
             } else {
-                ci = self.pool.insert_clin(l) | TYPE_PROV;
+                prov = true;
             }
+        } else {
+            ci = self.pool.insert_clin(l);
+        }
+        if prov {
+            ci = self.pool.insert_clin(l) | TYPE_PROV;
         }
         return self.intern_type(Ty { kind: TYPE_CONST_EXPR, module: 0, as_data: TyAs { inst: ci } });
     }
 
     pub(package) const fn const_lin_at(self: &Self, i: u32) &ConstLin {
-        if self.gt.p != null && (i & TYPE_PROV) == 0 {
-            return unsafe (&*self.gt.p).const_lin_at(i as usize);
+        if (i & TYPE_PROV) == 0 {
+            if let Some(g) = self.gt_ref() {
+                return g.const_lin_at(i as usize);
+            }
         }
         return self.pool.const_lin_at((i & TYPE_PROV_MASK) as usize);
     }
@@ -5381,20 +5435,20 @@ extend Ast {
         return 0 - 1;
     }
 
-    fn intern_instance_i(self: &mut Self, module: ModuleId, decl: NodeId, args: *const TypeId, n: u8) TypeId {
-        let mut m = n;
+    fn intern_instance_i(self: &mut Self, module: ModuleId, decl: NodeId, args: []TypeId) TypeId {
+        let mut m = args.len();
         if m > 8 {
             m = 8;
         }
-        let mut it = TyInstance { module: module, decl: decl, n: m };
+        let mut it = TyInstance { module: module, decl: decl, n: m as u8 };
         for j in 0..m {
-            unsafe it.args[j] = unsafe args[j];
+            it.args[j] = args[j];
         }
         if rec_has_error(&it) {
             return TYPE_ERROR;
         }
-        if self.gt.p != null {
-            let v = unsafe (*self.gt.p).vec_of(module, decl, args);
+        if let Some(g) = self.gt_ref() {
+            let v = g.vec_of(module, decl, args);
             if v.kind != TypeKind::TYPE_ERROR {
                 return self.intern_type(v);
             }
@@ -5409,24 +5463,24 @@ extend Ast {
     // The index of instance-table record `it`: the package table's when it holds it (or is open),
     // else this module's provisional one.
     fn intern_rec(self: &mut Self, it: &TyInstance) u32 {
-        if self.gt.p == null {
+        if let Some(g) = self.gt_mut() {
+            let hit = g.find_inst(it);
+            if hit >= 0 {
+                return hit as u32;
+            }
+            if g.open {
+                return g.insert_inst(it);
+            }
+        } else {
             return self.pool.insert_inst(it);
-        }
-        let g = unsafe &mut *self.gt.p;
-        let hit = g.find_inst(it);
-        if hit >= 0 {
-            return hit as u32;
-        }
-        if g.open {
-            return g.insert_inst(it);
         }
         return self.pool.insert_inst(it) | TYPE_PROV;
     }
 
     /// The function-pointer type with results `slots[0..nret]`, parameters `slots[nret..nret + np]`
     /// (`move fn(..)` with `is_move`) and lifetime classes `lts`, whose class slots follow
-    /// (`lts_encode`). Safety: `slots` must point at `nret + np + lts_slots(lts)` readable TypeIds.
-    pub(package) fn intern_fn_sig(self: &mut Self, slots: *const TypeId, nret: u32, np: u32, is_move: bool, lts: u64) TypeId {
+    /// (`lts_encode`). `slots` must hold at least `nret + np + lts_slots(lts)` TypeIds.
+    pub(package) fn intern_fn_sig(self: &mut Self, slots: []TypeId, nret: u32, np: u32, is_move: bool, lts: u64) TypeId {
         let q = pick(is_move, FN_SIG | FN_MOVE, FN_SIG);
         self.ilock_enter();
         let r = self.intern_sig_i(slots, nret, np, q, lts);
@@ -5434,40 +5488,33 @@ extend Ast {
         return r;
     }
 
-    fn intern_sig_i(self: &mut Self, slots: *const TypeId, nret: u32, np: u32, q: u8, lts: u64) TypeId {
+    fn intern_sig_i(self: &mut Self, slots: []TypeId, nret: u32, np: u32, q: u8, lts: u64) TypeId {
         let total = nret + np + lts_slots(lts);
         let mut it = TyInstance { module: nret as ModuleId, decl: np, n: 0, lts: lts };
         if total <= 8 {
             it.n = total as u8;
-            for j in 0..total {
-                unsafe it.args[j as usize] = unsafe slots[j as usize];
+            for j in 0..total as usize {
+                it.args[j] = slots[j];
             }
         } else {
             it.n = 8;
-            for j in 0..7 {
-                unsafe it.args[j as usize] = unsafe slots[j as usize];
+            for j in 0..7usize {
+                it.args[j] = slots[j];
             }
-            it.args[7] = self.intern_sig_i(unsafe (slots + 7), 0, total - 7, FN_SIG, 0);
+            it.args[7] = self.intern_sig_i(slots[7..slots.len()], 0, total - 7, FN_SIG, 0);
         }
         return self.intern_sig_rec(&it, q);
     }
 
-    /// A closure declared inside generic function `owner` of `module`, parameterized by `args[0..n]`.
-    pub(package) fn intern_closure_inst(
-        self: &mut Self,
-        module: ModuleId,
-        decl: NodeId,
-        owner: NodeId,
-        args: *const TypeId,
-        n: u8,
-    ) TypeId {
-        let mut m = n;
+    /// A closure declared inside generic function `owner` of `module`, parameterized by `args`.
+    pub(package) fn intern_closure_inst(self: &mut Self, module: ModuleId, decl: NodeId, owner: NodeId, args: []TypeId) TypeId {
+        let mut m = args.len();
         if m > 8 {
             m = 8;
         }
-        let mut it = TyInstance { module: module, decl: owner, n: m };
+        let mut it = TyInstance { module: module, decl: owner, n: m as u8 };
         for j in 0..m {
-            let a = unsafe args[j];
+            let a = args[j];
             if a == TYPE_ERROR {
                 return TYPE_ERROR;
             }
@@ -5500,7 +5547,7 @@ extend Ast {
                 ps.push(self.rec_slot(it, i));
             }
             self.ilock_enter();
-            let r = self.intern_sig_i(ps.as_ptr(), 0, it.decl, q, it.lts);
+            let r = self.intern_sig_i(&ps, 0, it.decl, q, it.lts);
             self.ilock_leave();
             return r;
         }
@@ -5628,11 +5675,11 @@ extend Ast {
     /// Intern a `dyn` type: the payload is an instance-table index carrying the interface decl
     /// and its (possibly empty) type arguments; `module` mirrors the interface's module so
     /// existing `dy.module` reads stay valid.
-    fn intern_dyn_i(self: &mut Self, module: ModuleId, decl: NodeId, args: *const TypeId, n: u8, qual: u8) TypeId {
+    fn intern_dyn_i(self: &mut Self, module: ModuleId, decl: NodeId, args: []TypeId, qual: u8) TypeId {
         if decl == NODE_NONE {
-            return self.intern_dyn_fn(unsafe args[0], qual);
+            return self.intern_dyn_fn(args[0], qual);
         }
-        let ii = self.intern_instance(module, decl, args, n);
+        let ii = self.intern_instance(module, decl, args);
         if ii == TYPE_ERROR {
             return TYPE_ERROR;
         }
@@ -5641,11 +5688,15 @@ extend Ast {
     }
 
     /// The associated type `decl` (an interface's `type Name;`, module `module`) of `args[0]` under the
-    /// interface arguments `args[1..n]`: a TYPE_ASSOC. Safety: `args` must point at `n` readable TypeIds.
-    pub(package) fn intern_assoc(self: &mut Self, module: ModuleId, decl: NodeId, args: *const TypeId, n: u8) TypeId {
-        let mut it = TyInstance { module: module, decl: decl, n: pick(n > 8, 8, n) };
-        for j in 0..it.n {
-            unsafe it.args[j] = unsafe args[j];
+    /// interface arguments `args[1..]`: a TYPE_ASSOC.
+    pub(package) fn intern_assoc(self: &mut Self, module: ModuleId, decl: NodeId, args: []TypeId) TypeId {
+        let mut m = args.len();
+        if m > 8 {
+            m = 8;
+        }
+        let mut it = TyInstance { module: module, decl: decl, n: m as u8 };
+        for j in 0..m {
+            it.args[j] = args[j];
         }
         if rec_has_error(&it) {
             return TYPE_ERROR;
@@ -5663,8 +5714,10 @@ extend Ast {
     }
 
     pub(package) const fn instance(self: &Self, index: u32) &TyInstance {
-        if self.gt.p != null && (index & TYPE_PROV) == 0 {
-            return unsafe (&*self.gt.p).instance(index as usize);
+        if (index & TYPE_PROV) == 0 {
+            if let Some(g) = self.gt_ref() {
+                return g.instance(index as usize);
+            }
         }
         let k = (index & TYPE_PROV_MASK) as usize;
         assert(
@@ -5891,13 +5944,13 @@ extend Ast {
 
     /// Is `t` an id this module can resolve (a foreign pool's id is not, under module-local identity)?
     pub(package) const fn type_valid(self: &Self, t: TypeId) bool {
-        if self.gt.p == null {
-            return t as usize < self.pool.len();
+        if let Some(g) = self.gt_ref() {
+            if (t & TYPE_PROV) != 0 {
+                return (t & TYPE_PROV_MASK) as usize < self.pool.len();
+            }
+            return t as usize < g.len();
         }
-        if (t & TYPE_PROV) != 0 {
-            return (t & TYPE_PROV_MASK) as usize < self.pool.len();
-        }
-        return t as usize < unsafe (&*self.gt.p).len();
+        return t as usize < self.pool.len();
     }
 
     /// The exclusive id bound the Core IR verifier checks against: the pool length under module-local
@@ -5910,13 +5963,13 @@ extend Ast {
     }
 
     pub(package) const fn instance_valid(self: &Self, i: u32) bool {
-        if self.gt.p == null {
-            return i as usize < self.pool.ninst();
+        if let Some(g) = self.gt_ref() {
+            if (i & TYPE_PROV) != 0 {
+                return (i & TYPE_PROV_MASK) as usize < self.pool.ninst();
+            }
+            return i as usize < g.ninst();
         }
-        if (i & TYPE_PROV) != 0 {
-            return (i & TYPE_PROV_MASK) as usize < self.pool.ninst();
-        }
-        return i as usize < unsafe (&*self.gt.p).ninst();
+        return i as usize < self.pool.ninst();
     }
 
     /// A const-generic argument value of integer type `bt` (two's complement `bits`), interned as a
@@ -5944,10 +5997,9 @@ extend Ast {
             return false;
         }
         let simd = y.kind == TypeKind::TYPE_SIMD;
-        let d = if self.gt.p == null {
-            DefId {}
-        } else {
-            pick(simd, unsafe (*self.gt.p).simd, unsafe (*self.gt.p).mask)
+        let d = switch self.gt_ref() {
+            Some(g) => pick(simd, g.simd, g.mask),
+            None => DefId {},
         };
         *out = TyInstance { module: d.module, decl: d.node, n: pick(simd, 2, 1) as u8 };
         out.args[0] = pick(simd, y.as_data.arr.elem, y.as_data.arr.len);
@@ -6065,14 +6117,15 @@ extend Ast {
     }
 
     /// `owner`'s attribute of the `i`th constant-expression kind (`ATTR_EXPR_KINDS`) when its
-    /// argument is an expression; null otherwise.
-    pub(package) const fn attr_expr_at(self: &Self, owner: NodeId, i: usize) *const Attr {
+    /// argument is an expression; None otherwise.
+    pub(package) const fn attr_expr_at(self: &Self, owner: NodeId, i: usize) Option<&Attr> {
         let ks: Slice<'static, AttrKind> = ATTR_EXPR_KINDS;
-        let at = self.attr_of(owner, ks[i]);
-        if at != null && unsafe (*at).expr {
-            return at;
+        if let Some(at) = self.attr_ref(owner, ks[i]) {
+            if at.expr {
+                return Some(at);
+            }
         }
-        return null;
+        return None;
     }
 
     /// The value of `owner`'s constant-expression attribute `kind` (`Attr.expr`); `ok` false
@@ -6174,7 +6227,7 @@ extend Ast {
                 for i in 0..inst.n {
                     na[i] = self.reintern(src, inst.args[i]);
                 }
-                self.intern_instance(inst.module, inst.decl, &na[0], inst.n)
+                self.intern_instance(inst.module, inst.decl, na[0..inst.n as usize])
             },
             TYPE_FIELD_PROJECTION => {
                 let mut nt = ty;
@@ -6187,7 +6240,7 @@ extend Ast {
                 for i in 0..inst.n {
                     na[i] = self.reintern(src, inst.args[i]);
                 }
-                self.intern_assoc(inst.module, inst.decl, &na[0], inst.n)
+                self.intern_assoc(inst.module, inst.decl, na[0..inst.n as usize])
             },
             TYPE_DYN => {
                 // dyn payload is an instance index (interface + optional type args): remap it
@@ -6200,7 +6253,7 @@ extend Ast {
                 let r9 = if inst.decl == NODE_NONE {
                     self.intern_dyn_fn(na[0], ty.qualifier)
                 } else {
-                    let ii = self.intern_instance(inst.module, inst.decl, &na[0], inst.n);
+                    let ii = self.intern_instance(inst.module, inst.decl, na[0..inst.n as usize]);
                     let mut nd = ty;
                     nd.as_data.inst = self.type_at(ii).as_data.inst;
                     self.intern_type(nd)
@@ -6218,7 +6271,7 @@ extend Ast {
                 let r9 = if ty.fn_sig() {
                     self.intern_sig_rec(&it, ty.qualifier)
                 } else if ty.fn_inst() {
-                    self.intern_closure_inst(ty.module, ty.as_data.fnp.decl, it.decl, &it.args[0], it.n)
+                    self.intern_closure_inst(ty.module, ty.as_data.fnp.decl, it.decl, it.args[0..it.n as usize])
                 } else {
                     self.intern_type(ty)
                 };
@@ -6263,17 +6316,16 @@ extend Ast {
         return self.with_pat(t, TYPE_NONE);
     }
 
-    /// Records the concrete type args a use site instantiates with. `n` is clamped to 8. Safety:
-    /// `args` must point at `n` readable TypeIds.
-    pub(package) fn set_type_args(self: &mut Self, node: NodeId, args: *const TypeId, n: u8) {
-        let mut m = n;
+    /// Records the concrete type args a use site instantiates with (clamped to 8).
+    pub(package) fn set_type_args(self: &mut Self, node: NodeId, args: []TypeId) {
+        let mut m = args.len();
         if m > 8 {
             m = 8;
         }
         assert(!self.mono_rel.on, "mono is released");
-        let mut u = MonoUse { node: node, n: m };
+        let mut u = MonoUse { node: node, n: m as u8 };
         for i in 0..m {
-            unsafe u.args[i] = unsafe args[i];
+            u.args[i] = args[i];
         }
         self.mono.push(u);
         let v = self.mono.len() as u32;
@@ -6301,6 +6353,16 @@ extend Ast {
             return null;
         }
         return self.mono.at((idx - 1) as usize);
+    }
+
+    /// Borrow the type args recorded for `node`, if any.
+    pub(package) fn type_args_ref(self: &Self, node: NodeId) Option<&MonoUse> {
+        assert(!self.mono_rel.on || !Ast::in_body(node), "mono of a released body node");
+        let idx = slot_of(&self.mono_at, &self.b.mono_at, node);
+        if idx == 0 {
+            return None;
+        }
+        return Some(self.mono.at((idx - 1) as usize));
     }
 
     /// Drop what a check recorded for node `n` (its conversion, bound call, `dyn` and deref uses, operator
@@ -6438,6 +6500,15 @@ extend Ast {
         return self.deref_uses.at((idx - 1) as usize);
     }
 
+    /// Borrow the auto-deref chain recorded at `node`, if any.
+    pub(package) const fn deref_use_ref(self: &Self, node: NodeId) Option<&DerefUse> {
+        let idx = slot_of(&self.deref_at, &self.b.deref_at, node);
+        if idx == 0 {
+            return None;
+        }
+        return Some(self.deref_uses.at((idx - 1) as usize));
+    }
+
     /// The auto-deref chain recorded at `node`, writable (a mutable place use patches method hops
     /// to `deref_mut`), or null if none.
     pub(package) const fn deref_use_mut(self: &mut Self, node: NodeId) *mut DerefUse {
@@ -6446,6 +6517,15 @@ extend Ast {
             return null;
         }
         return self.deref_uses.index_mut((idx - 1) as usize);
+    }
+
+    /// Borrow the auto-deref chain recorded at `node` mutably, if any.
+    pub(package) const fn deref_use_mut_ref(self: &mut Self, node: NodeId) Option<&mut DerefUse> {
+        let idx = slot_of(&self.deref_at, &self.b.deref_at, node);
+        if idx == 0 {
+            return None;
+        }
+        return Some(self.deref_uses.index_mut((idx - 1) as usize));
     }
 
     // Each accessor selects the arena, then runs one indexed access: the select is a conditional
@@ -6481,7 +6561,7 @@ extend Ast {
         } else {
             &self.ext
         };
-        return unsafe &*sv.ptr_at(n.as_data.ext.at as usize);
+        return sv.at(n.as_data.ext.at as usize);
     }
 
     @always_inline
@@ -6593,7 +6673,7 @@ extend Ast {
     /// explicit discriminant, one variant without payload (`none`) and one with a single payload
     /// member (`some`). Never an `extern` enum.
     pub(package) const fn niche_shape(self: &Self, decl: NodeId, some: &mut NodeId, none: &mut NodeId) bool {
-        if unsafe self.ext(decl).aggregate.is_extern {
+        if self.ext_agg(decl).is_extern {
             return false;
         }
         let ms = self.ext(decl).aggregate.members;
@@ -6701,13 +6781,14 @@ extend Ast {
     /// `record_closure`); false when it records no facts.
     pub(package) fn set_closure_caps(self: &mut Self, node: NodeId, mut_caps: u64, ref_caps: u64) bool {
         self.ilock_enter();
-        let cf = self.closure_fact_mut(node);
-        if cf != null {
-            unsafe (*cf).mut_caps = mut_caps;
-            unsafe (*cf).ref_caps = ref_caps;
+        let mut ok = false;
+        if let Some(cf) = self.closure_fact_mut_ref(node) {
+            cf.mut_caps = mut_caps;
+            cf.ref_caps = ref_caps;
+            ok = true;
         }
         self.ilock_leave();
-        return cf != null;
+        return ok;
     }
 
     /// The capture types of closure `node` into `tys`, and the captures held by reference (`&mut`
@@ -6715,14 +6796,16 @@ extend Ast {
     /// task than the module's checker. False when the closure records no capture.
     pub(package) fn closure_env(self: &Self, node: NodeId, tys: &mut Vector<TypeId>, by_ref: &mut u64) bool {
         self.ilock_enter();
-        let cf = self.closure_fact(node);
-        let ok = cf != null && unsafe (&*cf).ncaps != 0;
-        if ok {
-            let caps = self.caps_of(cf);
-            for k in 0..unsafe (&*cf).ncaps {
-                tys.push(unsafe caps[k as usize].ty);
+        let mut ok = false;
+        if let Some(cf) = self.closure_fact_ref(node) {
+            if cf.ncaps != 0 {
+                ok = true;
+                let caps = self.caps_slice(cf);
+                for k in 0..cf.ncaps as usize {
+                    tys.push(caps[k].ty);
+                }
+                *by_ref = cf.mut_caps | cf.ref_caps;
             }
-            *by_ref = unsafe (&*cf).mut_caps | unsafe (&*cf).ref_caps;
         }
         self.ilock_leave();
         return ok;
@@ -6751,31 +6834,27 @@ extend Ast {
         return false;
     }
 
-    /// The recorded facts of closure or function-type node `node`, or null.
-    pub(package) const fn closure_fact(self: &Self, node: NodeId) *const ClosureFact {
-        switch self.closure_at.get(&node) {
-            Some(i) => {
-                return self.closure_facts.at((*i) as usize);
-            },
-            None => {
-                return null;
-            },
-        }
+    /// The recorded facts of closure or function-type node `node`, if present.
+    pub(package) const fn closure_fact_ref(self: &Self, node: NodeId) Option<&ClosureFact> {
+        return switch self.closure_at.get(&node) {
+            Some(i) => Some(self.closure_facts.at((*i) as usize)),
+            None => None,
+        };
     }
-    pub(package) fn closure_fact_mut(self: &mut Self, node: NodeId) *mut ClosureFact {
-        switch self.closure_at.get(&node) {
+    pub(package) fn closure_fact_mut_ref(self: &mut Self, node: NodeId) Option<&mut ClosureFact> {
+        return switch self.closure_at.get(&node) {
             Some(i) => {
                 let k = *i;
-                return self.closure_facts.index_mut(k as usize);
+                Some(self.closure_facts.index_mut(k as usize))
             },
-            None => {
-                return null;
-            },
-        }
+            None => None,
+        };
     }
-    /// The capture facts of closure `f`, from its first capture.
-    pub(package) const fn caps_of(self: &Self, f: *const ClosureFact) *const CapFact {
-        return self.cap_facts.at((unsafe (&*f).cap_start) as usize);
+    /// All cap-fact entries of closure `f` (captures, then params, then returns).
+    pub(package) const fn caps_slice(self: &Self, f: &ClosureFact) []CapFact {
+        let s = f.cap_start as usize;
+        let n = (f.ncaps + f.nparams + f.nrets) as usize;
+        return self.cap_facts.as_slice()[s..s + n];
     }
 
     /// `id` with its `move` and `unsafe` prefixes removed, and its `as` casts too when `casts`.
@@ -6863,7 +6942,7 @@ extend Ast {
     /// Enclosing non-lifetime generic parameter nodes of `fn_node` in canonical order:
     /// enclosing extend's generics (or interface's `Self` node then interface's generics),
     /// then `fn_node`'s own generics. Writes up to 8 nodes into `out` and returns total count.
-    pub(package) fn fn_enclosing_generics(self: &Self, fn_node: NodeId, out: *mut NodeId) u32 {
+    pub(package) fn fn_enclosing_generics(self: &Self, fn_node: NodeId, out: &mut [NodeId; 8]) u32 {
         if fn_node == NODE_NONE || self.at_const(fn_node).kind != NodeKind::NODE_FUNCTION {
             return 0;
         }
@@ -6877,14 +6956,14 @@ extend Ast {
                     let gp = self.list(eg)[i as usize];
                     if !self.ext_gparam(gp).is_lifetime {
                         if n < 8 {
-                            unsafe out[n as usize] = gp;
+                            out[n as usize] = gp;
                         }
                         n += 1;
                     }
                 }
             } else if ck == NodeKind::NODE_INTERFACE {
                 if n < 8 {
-                    unsafe out[n as usize] = cont;
+                    out[n as usize] = cont;
                 }
                 n += 1;
                 let ig = self.ext(cont).interface_def.generics;
@@ -6892,7 +6971,7 @@ extend Ast {
                     let gp = self.list(ig)[i as usize];
                     if !self.ext_gparam(gp).is_lifetime {
                         if n < 8 {
-                            unsafe out[n as usize] = gp;
+                            out[n as usize] = gp;
                         }
                         n += 1;
                     }
@@ -6904,7 +6983,7 @@ extend Ast {
             let gp = self.list(fg)[i as usize];
             if !self.ext_gparam(gp).is_lifetime {
                 if n < 8 {
-                    unsafe out[n as usize] = gp;
+                    out[n as usize] = gp;
                 }
                 n += 1;
             }
@@ -6957,11 +7036,9 @@ extend Ast {
 
     /// The `@unsafe(...)` claims of `owner` (`UNSAFE_*` bits), 0 without one.
     pub(package) const fn unsafe_claims(self: &Self, owner: NodeId) u32 {
-        let at = self.attr_of(owner, AttrKind::ATTR_UNSAFE);
-        return if at == null {
-            0u32
-        } else {
-            unsafe (*at).arg
+        return switch self.attr_ref(owner, AttrKind::ATTR_UNSAFE) {
+            Some(at) => at.arg,
+            None => 0u32,
         };
     }
 
@@ -7114,8 +7191,10 @@ extend Ast {
         return tv.get_or((n & NODE_BODY_MASK) as usize, TYPE_NONE);
     }
     pub(package) const fn type_at(self: &Self, t: TypeId) &Ty {
-        if self.gt.p != null && (t & TYPE_PROV) == 0 {
-            return unsafe (&*self.gt.p).at(t as usize);
+        if (t & TYPE_PROV) == 0 {
+            if let Some(g) = self.gt_ref() {
+                return g.at(t as usize);
+            }
         }
         let k = (t & TYPE_PROV_MASK) as usize;
         assert(k < self.pool.len(), "provisional type id outside this module's pool (another module's, or published)");

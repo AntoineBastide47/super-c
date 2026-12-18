@@ -464,8 +464,10 @@ extend SharedMemos {
             let mut w: usize = 0;
             if p.modules.at(m).has_ast {
                 let a = p.module_ast_const(m as ModuleId);
-                if gw == 0 && a.gt.p != null {
-                    gw = (unsafe (*a.gt.p).len() + 31) / 32;
+                if gw == 0 {
+                    if let Some(g) = a.gt_ref() {
+                        gw = (g.len() + 31) / 32;
+                    }
                 }
                 w = (a.pool.len() + 31) / 32;
             }
@@ -489,7 +491,9 @@ extend SharedMemos {
 
 const fn memo_words_for(a: &Ast, global: bool) usize {
     if global {
-        return (unsafe (*a.gt.p).len() + 31) / 32;
+        if let Some(g) = a.gt_ref() {
+            return (g.len() + 31) / 32;
+        }
     }
     return (a.pool.len() + 31) / 32;
 }
@@ -1084,15 +1088,20 @@ extend Gen {
         // value lives in the closure value across calls: what the body stores into either lands in
         // storage that outlives the call (`subset_d`, `push_loan`).
         if fnode != NODE_NONE && self.owner().ast_of(bmod).at_const(fnode).kind == NodeKind::NODE_CLOSURE {
-            let cf = self.owner().ast_of(bmod).closure_fact(fnode);
-            if cf != null && unsafe (&*cf).ncaps != 0 {
+            let mut ncaps: u32 = 0;
+            let mut ref_caps: u64 = 0;
+            if let Some(cf) = self.owner().ast_of(bmod).closure_fact_ref(fnode) {
+                ncaps = cf.ncaps;
+                ref_caps = cf.ref_caps;
+            }
+            if ncaps != 0 {
                 self.cap_ph.resize_default(self.f.norigins as usize);
                 for o in 0..self.f.norigins as usize {
                     self.cap_ph.set(o, BF_NONE);
                 }
-                for k in 0..unsafe (&*cf).ncaps {
+                for k in 0..ncaps {
                     let l = (nrets + params.len + k) as usize;
-                    let shared = k < 64 && (unsafe (&*cf).ref_caps >> k as u64 & 1u64) != 0;
+                    let shared = k < 64 && (ref_caps >> k as u64 & 1u64) != 0;
                     if !shared && l < nlocals && self.f.arg_universal[l] != BF_NONE && self.f.local_origin[l] != BF_NONE {
                         self.cap_ph.set(self.f.local_origin[l] as usize, self.f.arg_universal[l]);
                     }
@@ -2394,11 +2403,9 @@ extend Gen {
     fn owned_caps(self: &mut Self, ckey: u64) u64 {
         let m = (ckey >> 32) as ModuleId;
         let c = (ckey & 0xFFFFFFFFu64) as NodeId;
-        let cf = self.owner().ast_of(m).closure_fact(c);
-        let by_ptr = if cf != null {
-            unsafe (&*cf).mut_caps | unsafe (&*cf).ref_caps
-        } else {
-            0u64
+        let by_ptr = switch self.owner().ast_of(m).closure_fact_ref(c) {
+            Some(cf) => cf.mut_caps | cf.ref_caps,
+            None => 0u64,
         };
         let caps = self.owner().ast_of(m).ext(c).closure.captures;
         let mut r: u64 = 0;
@@ -4647,10 +4654,9 @@ extend Gen {
             let mut mut_caps: u64 = 0;
             let mut ref_caps: u64 = 0;
             if rv.item.node != NODE_NONE {
-                let cf = self.owner().ast_of(self.body().module).closure_fact(rv.item.node);
-                if cf != null {
-                    mut_caps = unsafe (&*cf).mut_caps;
-                    ref_caps = unsafe (&*cf).ref_caps;
+                if let Some(cf) = self.owner().ast_of(self.body().module).closure_fact_ref(rv.item.node) {
+                    mut_caps = cf.mut_caps;
+                    ref_caps = cf.ref_caps;
                 }
             }
             let mut org = dor;
@@ -5021,10 +5027,11 @@ pub(package) const fn places_conflict(b: &ir::CoreBody, a: ir::PlaceId, c: ir::P
 extend Owner {
     /// An ownership oracle over `pkg` (which must outlive it) with empty memo tables.
     pub(package) fn new(pkg: *const loader::Package) Owner {
-        let sm = unsafe (&*pkg).prelude_lookup("SliceMut", true);
-        let sl = unsafe (&*pkg).prelude_lookup("Slice", true);
-        let ss = unsafe (&*pkg).prelude_lookup("str", true);
-        let uc = unsafe (&*pkg).prelude_lookup("UnsafeCell", true);
+        let p = unsafe &*pkg;
+        let sm = p.prelude_lookup("SliceMut", true);
+        let sl = p.prelude_lookup("Slice", true);
+        let ss = p.prelude_lookup("str", true);
+        let uc = p.prelude_lookup("UnsafeCell", true);
         return Owner {
             pkg: pkg,
             slice_mut: DefId { module: sm.mid, node: sm.node },
@@ -5036,12 +5043,12 @@ extend Owner {
         };
     }
 
-    const fn p(self: &Self) &loader::Package {
+    pub(package) const fn p(self: &Self) &'static loader::Package {
         return unsafe &*self.pkg;
     }
 
     /// Module `m`'s frozen AST (types are read through it).
-    pub(package) const fn ast_of(self: &Self, m: ModuleId) &Ast {
+    pub(package) const fn ast_of(self: &Self, m: ModuleId) &'static Ast {
         return self.p().module_syntax(m);
     }
 
@@ -5610,14 +5617,18 @@ extend Owner {
         }
         if y.kind == TypeKind::TYPE_FUNCTION {
             let base = self.tys.len();
-            let cf = self.ast_of(y.module).closure_fact(y.as_data.decl);
-            if cf == null {
-                return false;
-            }
-            let by_ptr = unsafe (&*cf).mut_caps | unsafe (&*cf).ref_caps;
-            for i in 0..unsafe (&*cf).ncaps {
-                if (by_ptr >> i as u64 & 1u64) == 0 {
-                    self.tys.push(unsafe self.ast_of(y.module).caps_of(cf)[i as usize].ty);
+            {
+                let a = self.ast_of(y.module);
+                if let Some(cf) = a.closure_fact_ref(y.as_data.decl) {
+                    let by_ptr = cf.mut_caps | cf.ref_caps;
+                    let caps = a.caps_slice(cf);
+                    for i in 0..cf.ncaps as usize {
+                        if (by_ptr >> i as u64 & 1u64) == 0 {
+                            self.tys.push(caps[i].ty);
+                        }
+                    }
+                } else {
+                    return false;
                 }
             }
             let mut r = false;
@@ -5877,11 +5888,9 @@ extend Owner {
         if y.kind == TypeKind::TYPE_FUNCTION && !y.fn_sig() && self.ast_of(y.module).at_const(y.as_data.decl).kind == NodeKind::NODE_CLOSURE {
             // A closure has no destructor of its own: it destroys the captures it holds by value and
             // never reads one it holds by reference.
-            let cf = self.ast_of(y.module).closure_fact(y.as_data.decl);
-            let by_ptr = if cf != null {
-                unsafe (&*cf).mut_caps | unsafe (&*cf).ref_caps
-            } else {
-                0u64
+            let by_ptr = switch self.ast_of(y.module).closure_fact_ref(y.as_data.decl) {
+                Some(cf) => cf.mut_caps | cf.ref_caps,
+                None => 0u64,
             };
             let caps = self.ast_of(y.module).ext(y.as_data.decl).closure.captures;
             for k in 0..caps.len {
@@ -5916,9 +5925,9 @@ extend Owner {
             return true;
         }
         let dn = *self.ast_of(om).at_const(od);
-        if dn.kind != NodeKind::NODE_STRUCT && dn.kind != NodeKind::NODE_ENUM || dn.kind == NodeKind::NODE_STRUCT && unsafe self.ast_of(
+        if dn.kind != NodeKind::NODE_STRUCT && dn.kind != NodeKind::NODE_ENUM || dn.kind == NodeKind::NODE_STRUCT && self.ast_of(
             om,
-        ).ext(od).aggregate.is_union {
+        ).ext_agg(od).is_union {
             return true;
         }
         let base = self.tys.len();
@@ -6248,23 +6257,27 @@ extend Owner {
             return false;
         }
         if y.kind == TypeKind::TYPE_FUNCTION {
-            let cf = self.ast_of(y.module).closure_fact(y.as_data.decl);
-            if cf == null {
-                return false;
-            }
-            if (unsafe (&*cf).mut_caps | unsafe (&*cf).ref_caps) != 0 {
-                return true;
-            }
-            // A body naming an enclosing function's lifetime holds that region.
-            let cls = &self.ast_of(y.module).closure_lts;
-            for k in 0..cls.len() {
-                if (cls[k] >> 32) as NodeId == y.as_data.decl {
-                    return true;
-                }
-            }
             let base = self.tys.len();
-            for i in 0..unsafe (&*cf).ncaps {
-                self.tys.push(unsafe self.ast_of(y.module).caps_of(cf)[i as usize].ty);
+            {
+                let a = self.ast_of(y.module);
+                if let Some(cf) = a.closure_fact_ref(y.as_data.decl) {
+                    if (cf.mut_caps | cf.ref_caps) != 0 {
+                        return true;
+                    }
+                    // A body naming an enclosing function's lifetime holds that region.
+                    let cls = &a.closure_lts;
+                    for k in 0..cls.len() {
+                        if (cls[k] >> 32) as NodeId == y.as_data.decl {
+                            return true;
+                        }
+                    }
+                    let caps = a.caps_slice(cf);
+                    for i in 0..cf.ncaps as usize {
+                        self.tys.push(caps[i].ty);
+                    }
+                } else {
+                    return false;
+                }
             }
             let mut r = false;
             for i in base..self.tys.len() {
@@ -6354,11 +6367,7 @@ extend Owner {
             mf: mf,
             f: replace(dst, BodyFacts::empty()),
             assign_sites: sites,
-            ghost: ir_ct::ghost_blocks(
-                b,
-                unsafe (&*self.pkg).contract_checks_run(b.module),
-                unsafe (&*self.pkg).ghost_fn(b.owner),
-            ),
+            ghost: ir_ct::ghost_blocks(b, self.p().contract_checks_run(b.module), self.p().ghost_fn(b.owner)),
             loans: loans,
             seen: seen,
             stores: stores,

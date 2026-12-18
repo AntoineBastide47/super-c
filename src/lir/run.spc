@@ -13,6 +13,7 @@ import lir::wide as wd;
 import lir::ocache as oc;
 import lir::chash as ch;
 import std::parallel::sync as psync;
+import std::parallel::atomics as atm;
 import std::parallel::runtime as prt;
 import atomic;
 import stdlib;
@@ -37,7 +38,7 @@ pub(package) struct Run {
     pub(package) order: Vector<u32>,
     /// Per body, whether its job finished (`0` = pending, `1` = done; held bodies start at `1`).
     fin: UnsafeCell<Vector<u8>>,
-    fin_waiters: UnsafeCell<u32>,
+    fin_waiters: atm::Atomic<u32>,
     fin_mu: psync::Mutex<u32>,
     fin_cv: psync::Condvar,
     pk: *const Package,
@@ -91,7 +92,7 @@ pub(package) struct Run {
     // The results of the earlier build's jobs, and this build's for the next (`use_cache`); the jobs that
     // took one.
     oc: oc::Cache,
-    reused: UnsafeCell<u32>,
+    reused: atm::Atomic<u32>,
     // `SC_OPT_CACHE_VERIFY=1`: a job whose entry serves runs the passes too and checks it (`check`).
     verify: bool,
     // The keys hash the line rows' values (`ch::body_hash`): with debug information, which reads them, or
@@ -400,7 +401,7 @@ extend Run {
             sums: UnsafeCell::<Vector<BodySum>>::new(sums),
             seed_sums: seed_sums,
             fin: UnsafeCell::<Vector<u8>>::new(fin),
-            fin_waiters: UnsafeCell::<u32>::new(0u32),
+            fin_waiters: atm::Atomic::<u32>::new(0u32),
             fin_mu: psync::Mutex::<u32>::new(0),
             fin_cv: psync::Condvar::new(),
             // SC_LIR_INLINE=0 inlines nothing (a debugging aid).
@@ -412,7 +413,7 @@ extend Run {
             pools: Pools::new(nworkers),
             worker_sc: UnsafeCell::<Vector<Option<Box<Scratch>>>>::new(worker_sc),
             oc: oc::Cache::off(),
-            reused: UnsafeCell::<u32>::new(0),
+            reused: atm::Atomic::<u32>::new(0),
             verify: stdlib::env_is("SC_OPT_CACHE_VERIFY", "1"),
             lines: keep_lines,
             keep_meta: keep_meta,
@@ -501,12 +502,12 @@ extend Run {
 
     /// The bodies whose jobs run the passes or take an earlier build's result (`use_cache`), and those whose
     /// entry serves (under `SC_OPT_CACHE_VERIFY=1`, checked rather than taken).
-    pub(package) const fn reuse(self: &Self) (u32, u32) {
+    pub(package) fn reuse(self: &Self) (u32, u32) {
         let mut n: u32 = 0;
         for j in 0..self.held as usize {
             n += (self.dup[j] == NONE) as u32;
         }
-        return (n, *self.reused.get_ref());
+        return (n, self.reused.load(atm::MemoryOrder::Relaxed));
     }
 
     /// The estimated work of body `j`'s job: its instruction count (0 for a held body, which has none,
@@ -1036,7 +1037,7 @@ extend Run {
     // Body `j`'s body, facts and final form are written: the bodies waiting to inline it go on.
     fn done(self: &Self, j: u32) {
         unsafe atomic::store_u8(unsafe ((*self.fin.get()).as_mut_ptr() + j as usize), 1u8, 4);
-        if unsafe atomic::load_u32(self.fin_waiters.get(), 4) != 0 {
+        if self.fin_waiters.load(atm::MemoryOrder::SeqCst) != 0 {
             let _g = self.fin_mu.lock();
             self.fin_cv.notify_all();
         }
@@ -1048,12 +1049,12 @@ extend Run {
             return;
         }
         let fp = unsafe ((*self.fin.get()).as_ptr() + c as usize);
-        let _ = unsafe atomic::add_u32(self.fin_waiters.get(), 1, 4);
+        let _ = self.fin_waiters.fetch_add(1, atm::MemoryOrder::SeqCst);
         let g = self.fin_mu.lock();
         while unsafe atomic::load_u8(fp, 4) == 0 {
             self.fin_cv.wait_masked(&g);
         }
-        let _ = unsafe atomic::sub_u32(self.fin_waiters.get(), 1, 4);
+        let _ = self.fin_waiters.fetch_sub(1, atm::MemoryOrder::SeqCst);
     }
 
     // Body `j`'s key (`lir::ocache`): the settings, the facts the run holds of it and its body `b` before the
@@ -1189,7 +1190,7 @@ extend Run {
             }
             fin = Some(Box::new(f));
         }
-        let _ = unsafe atomic::add_u32(self.reused.get(), 1, 3);
+        let _ = self.reused.fetch_add(1, atm::MemoryOrder::AcqRel);
         return Some(Cached { main: main, fin: fin, ok: x.ok, sum: x.sum, out: x.oa as u128 << 64 | x.ob, place: place });
     }
 

@@ -711,7 +711,7 @@ extend tc::TypeChecker {
     pub(package) fn borrow_place_root(self: &mut Self, place: NodeId) NodeId {
         let mut steps = Steps16 {};
         let mut n: i32 = 0;
-        return self.place_decompose(place, &mut steps[0], &mut n, PLACE_MAX_STEPS);
+        return self.place_decompose(place, &mut steps, &mut n);
     }
 
     /// Escape class of what `binding`'s live borrows point at: 0 none, 1 a local, 2 a parameter
@@ -1022,7 +1022,7 @@ extend tc::TypeChecker {
     pub(package) fn place_escape(self: &mut Self, place: NodeId, depth: u32) i32 {
         let mut steps = Steps16 {};
         let mut ns: i32 = 0;
-        let root = self.place_decompose(place, &mut steps[0], &mut ns, PLACE_MAX_STEPS);
+        let root = self.place_decompose(place, &mut steps, &mut ns);
         if root == NODE_NONE {
             return 0;
         }

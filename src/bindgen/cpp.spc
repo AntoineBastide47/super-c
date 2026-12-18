@@ -6,10 +6,6 @@ import module::loader as loader;
 import utils::names as nm;
 import std::platform::fs;
 
-extern "C" {
-    fn memchr(s: *const void, c: i32, n: usize) *mut void;
-}
-
 const NONE: u32 = 0xFFFFFFFFu32;
 const INCLUDE_DEPTH_MAX: usize = 200;
 const COND_DEPTH_MAX: usize = 1024;
@@ -324,11 +320,20 @@ const fn classes() [u8; 256] {
     return t;
 }
 
+@always_inline
+const fn byte_at(b: str, i: usize) u8 {
+    return if i < b.len() {
+        b[i]
+    } else {
+        0u8
+    };
+}
+
 // The end of the run from `i` of bytes with a class bit of `bits`: the first other offset, or `n`. A
 // counted loop with no call runs strip-mined.
-const fn run_end(p: *const u8, i: usize, n: usize, bits: u8) usize {
+const fn run_end(b: str, i: usize, n: usize, bits: u8) usize {
     for k in i..n {
-        if (unsafe CLS[(unsafe p[k]) as usize] & bits) == 0 {
+        if (CLS[b[k] as usize] & bits) == 0 {
             return k;
         }
     }
@@ -336,9 +341,9 @@ const fn run_end(p: *const u8, i: usize, n: usize, bits: u8) usize {
 }
 
 // The end of the run from `i` of bytes with no class bit of `bits`, or `n`.
-const fn run_end_not(p: *const u8, i: usize, n: usize, bits: u8) usize {
+const fn run_end_not(b: str, i: usize, n: usize, bits: u8) usize {
     for k in i..n {
-        if (unsafe CLS[(unsafe p[k]) as usize] & bits) != 0 {
+        if (CLS[b[k] as usize] & bits) != 0 {
             return k;
         }
     }
@@ -418,25 +423,29 @@ const fn needs_space(pk: u8, pl: u8, k: u8, f: u8) bool {
     return false;
 }
 
-const fn exponent_before(p: *const u8, e: usize) bool {
-    let c = unsafe p[e - 1];
+const fn exponent_before(b: str, e: usize) bool {
+    let c = b[e - 1];
     return c == b'e' || c == b'E' || c == b'p' || c == b'P';
 }
 
-const fn is_string_prefix(p: *const u8, n: usize) bool {
-    let a = unsafe p[0];
+const fn is_string_prefix(b: str) bool {
+    let n = b.len();
+    if n == 0 {
+        return false;
+    }
+    let a = b[0];
     if n == 1 {
         return a == b'L' || a == b'u' || a == b'U';
     }
-    return n == 2 && a == b'u' && unsafe p[1] == b'8';
+    return n == 2 && a == b'u' && b[1] == b'8';
 }
 
 // The end of the quoted literal that opens at `i`, or 0 when a newline or the end comes first.
-const fn scan_quoted(p: *const u8, i: usize, n: usize) usize {
-    let q = unsafe p[i];
+const fn scan_quoted(b: str, i: usize, n: usize) usize {
+    let q = b[i];
     let mut j = i + 1;
     while j < n {
-        let c = unsafe p[j];
+        let c = b[j];
         if c == q {
             return j + 1;
         }
@@ -451,11 +460,11 @@ const fn scan_quoted(p: *const u8, i: usize, n: usize) usize {
     return 0;
 }
 
-const fn punct_len(p: *const u8, i: usize) usize {
-    let c = unsafe p[i];
-    let d = unsafe p[i + 1];
+const fn punct_len(b: str, i: usize) usize {
+    let c = byte_at(b, i);
+    let d = byte_at(b, i + 1);
     if c == b'.' {
-        if d == b'.' && unsafe p[i + 2] == b'.' {
+        if d == b'.' && byte_at(b, i + 2) == b'.' {
             return 3;
         }
         return 1;
@@ -464,14 +473,14 @@ const fn punct_len(p: *const u8, i: usize) usize {
         return 2;
     }
     if c == b'%' && d == b':' {
-        if unsafe p[i + 2] == b'%' && unsafe p[i + 3] == b':' {
+        if byte_at(b, i + 2) == b'%' && byte_at(b, i + 3) == b':' {
             return 4;
         }
         return 2;
     }
     if c == b'<' || c == b'>' {
         if d == c {
-            if unsafe p[i + 2] == b'=' {
+            if byte_at(b, i + 2) == b'=' {
                 return 3;
             }
             return 2;
@@ -503,17 +512,19 @@ const fn punct_len(p: *const u8, i: usize) usize {
 }
 
 // The first offset at or after `i` of a backslash that ends a physical line, or `n`.
-fn find_splice(p: *const u8, i: usize, n: usize) usize {
+const fn find_splice(text: str, i: usize) usize {
+    let n = text.len();
+    let b = text;
     let mut j = i;
     // Each step passes one backslash: at most `n - i` steps.
     while j < n {
-        let f = (unsafe memchr(p + j, b'\\', n - j)) as *const u8;
-        if f == null {
+        let rel = text.slice(j, n).find_byte(b'\\');
+        if rel < 0 {
             return n;
         }
-        j = f as usize - p as usize;
-        let d = unsafe p[j + 1];
-        if d == b'\n' || d == b'\r' && unsafe p[j + 2] == b'\n' {
+        j += rel as usize;
+        let d = byte_at(b, j + 1);
+        if d == b'\n' || d == b'\r' && byte_at(b, j + 2) == b'\n' {
             return j;
         }
         j += 1;
@@ -763,11 +774,11 @@ extend Hides {
 // it must be readable zeros. Returns 0, or the line of an unterminated comment.
 fn tokenize(names: &mut nm::Names, text: str, toks: &mut Vector<Tok>) u32 {
     let n0 = text.len();
-    let p0 = text.ptr();
-    let first = find_splice(p0, 0, n0);
+    let b0 = text;
+    let first = find_splice(text, 0);
     if first == n0 {
         let none = Vector::<u32>::new();
-        return lex(names, p0, n0, &none, toks);
+        return lex(names, text, &none, toks);
     }
     let mut clean = String::with_capacity(n0 + TEXT_PAD);
     let mut cuts = Vector::<u32>::new();
@@ -776,32 +787,34 @@ fn tokenize(names: &mut nm::Names, text: str, toks: &mut Vector<Tok>) u32 {
     while spelling < n0 {
         clean.push_str(text.slice(at, spelling));
         cuts.push(clean.len() as u32);
-        at = spelling + if unsafe p0[spelling + 1] == b'\r' {
+        at = spelling + if byte_at(b0, spelling + 1) == b'\r' {
             3
         } else {
             2
         };
-        spelling = find_splice(p0, at, n0);
+        spelling = find_splice(text, at);
     }
     clean.push_str(text.slice(at, n0));
     clean.pad_nul(TEXT_PAD);
-    return lex(names, clean.as_ptr(), clean.len(), &cuts, toks);
+    return lex(names, &clean, &cuts, toks);
 }
 
-fn lex(names: &mut nm::Names, p: *const u8, n: usize, cuts: &Vector<u32>, toks: &mut Vector<Tok>) u32 {
+fn lex(names: &mut nm::Names, text: str, cuts: &Vector<u32>, toks: &mut Vector<Tok>) u32 {
+    let b = text;
+    let n = b.len();
     let mut i: usize = 0;
     let mut line: u32 = 1;
     let mut cut: usize = 0;
     let mut spc = false;
     let mut bol = true;
     let mut logical: u32 = 1;
-    if n >= 3 && unsafe p[0] == 0xEF && unsafe p[1] == 0xBB && unsafe p[2] == 0xBF {
+    if n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
         i = 3;
     }
     while i < n {
-        let c = unsafe p[i];
+        let c = b[i];
         if (cls(c) & B_SPACE) != 0 {
-            i = run_end(p, i + 1, n, B_SPACE);
+            i = run_end(b, i + 1, n, B_SPACE);
             spc = true;
             continue;
         }
@@ -812,15 +825,15 @@ fn lex(names: &mut nm::Names, p: *const u8, n: usize, cuts: &Vector<u32>, toks: 
             i += 1;
             continue;
         }
-        if c == b'/' && unsafe p[i + 1] == b'*' {
+        if c == b'/' && byte_at(b, i + 1) == b'*' {
             let mut j = i + 2;
             // Each step passes a run of text and one `*` or newline: at most `n - i` steps.
             loop {
-                j = run_end_not(p, j, n, B_CMT);
-                if j >= n || unsafe p[j] == b'*' && unsafe p[j + 1] == b'/' {
+                j = run_end_not(b, j, n, B_CMT);
+                if j >= n || b[j] == b'*' && byte_at(b, j + 1) == b'/' {
                     break;
                 }
-                if unsafe p[j] == b'\n' {
+                if b[j] == b'\n' {
                     line += 1;
                 }
                 j += 1;
@@ -832,12 +845,12 @@ fn lex(names: &mut nm::Names, p: *const u8, n: usize, cuts: &Vector<u32>, toks: 
             spc = true;
             continue;
         }
-        if c == b'/' && unsafe p[i + 1] == b'/' {
-            let f = (unsafe memchr(p + i, b'\n', n - i)) as *const u8;
-            i = if f == null {
+        if c == b'/' && byte_at(b, i + 1) == b'/' {
+            let rel = text.slice(i, n).find_byte(b'\n');
+            i = if rel < 0 {
                 n
             } else {
-                f as usize - p as usize
+                i + rel as usize
             };
             spc = true;
             continue;
@@ -849,12 +862,11 @@ fn lex(names: &mut nm::Names, p: *const u8, n: usize, cuts: &Vector<u32>, toks: 
         let mut e = i + 1;
         let mut kind = K_PUNCT;
         if is_id_start(c) {
-            // The padding zero after the text ends an identifier at `n` at most.
-            e = run_end(p, e, n, B_START | B_DIGIT);
+            e = run_end(b, e, n, B_START | B_DIGIT);
             kind = K_IDENT;
-            let q = unsafe p[e];
-            if (q == b'"' || q == b'\'') && is_string_prefix(unsafe (p + i), e - i) {
-                let quote_end = scan_quoted(p, e, n);
+            let q = byte_at(b, e);
+            if (q == b'"' || q == b'\'') && is_string_prefix(b[i..e]) {
+                let quote_end = scan_quoted(b, e, n);
                 if quote_end != 0 {
                     e = quote_end;
                     kind = if q == b'"' {
@@ -864,20 +876,20 @@ fn lex(names: &mut nm::Names, p: *const u8, n: usize, cuts: &Vector<u32>, toks: 
                     };
                 }
             }
-        } else if is_digit(c) || c == b'.' && is_digit(unsafe p[i + 1]) {
+        } else if is_digit(c) || c == b'.' && is_digit(byte_at(b, i + 1)) {
             kind = K_NUM;
             loop {
-                let d = unsafe p[e];
+                let d = byte_at(b, e);
                 if is_id_body(d) || d == b'.' {
                     e += 1;
-                } else if (d == b'+' || d == b'-') && exponent_before(p, e) {
+                } else if (d == b'+' || d == b'-') && exponent_before(b, e) {
                     e += 1;
                 } else {
                     break;
                 }
             }
         } else if c == b'"' || c == b'\'' {
-            let quote_end = scan_quoted(p, i, n);
+            let quote_end = scan_quoted(b, i, n);
             if quote_end != 0 {
                 e = quote_end;
                 kind = if c == b'"' {
@@ -889,14 +901,14 @@ fn lex(names: &mut nm::Names, p: *const u8, n: usize, cuts: &Vector<u32>, toks: 
                 kind = K_OTHER;
             }
         } else if is_punct_byte(c) {
-            e = i + punct_len(p, i);
+            e = i + punct_len(b, i);
         } else {
             kind = K_OTHER;
         }
         let id = if e == i + 1 {
             c as u32
         } else {
-            names.intern(unsafe str::from_raw(p + i, e - i))
+            names.intern(text.slice(i, e))
         };
         let mut flags: u8 = 0;
         if spc {

@@ -3048,12 +3048,12 @@ fn test_filter_imports(p: &loader::Package, prefix: str, filter: str, out: &mut 
 // Whether `id` is a `@test` function whose runner name contains `filter`: `<path>::<fn>`, or
 // `<path>::<ty>::<fn>` for a method of extend type `ty` that takes the suite fixture. Which parameter is
 // the fixture takes types to know, so a method with parameters matches by either name.
-fn test_name_has(a: *const Ast, src: str, id: NodeId, path: str, ty: str, filter: str) bool {
-    let f = unsafe (*a).at_const(id);
-    if f.kind != NodeKind::NODE_FUNCTION || unsafe (*a).attr_of(id, AttrKind::ATTR_TEST) == null {
+fn test_name_has(a: &Ast, src: str, id: NodeId, path: str, ty: str, filter: str) bool {
+    let f = a.at_const(id);
+    if f.kind != NodeKind::NODE_FUNCTION || a.attr_of(id, AttrKind::ATTR_TEST) == null {
         return false;
     }
-    let nm = unsafe (*a).at_const(unsafe (*a).ext_name(id)).as_data.name.text;
+    let nm = a.at_const(a.ext_name(id)).as_data.name.text;
     let fname = src.slice(nm.start as usize, nm.end as usize);
     let mut name = String::from_str(path);
     name.push_str("::");
@@ -3061,7 +3061,7 @@ fn test_name_has(a: *const Ast, src: str, id: NodeId, path: str, ty: str, filter
     if name.as_str().contains(filter) {
         return true;
     }
-    if ty.len() == 0 || unsafe (*a).ext(id).function.params.len == 0 {
+    if ty.len() == 0 || a.ext(id).function.params.len == 0 {
         return false;
     }
     name.truncate(path.len() + 2);
@@ -3091,9 +3091,14 @@ fn bench_collect(p: &loader::Package, prefix: str, out: &mut Vector<String>) boo
         let items = a.at_const(a.root).as_data.program.items;
         for i in 0..items.len {
             let id = a.list(items)[i as usize];
-            let at = a.attr_of(id, AttrKind::ATTR_BENCH);
+            let at = switch a.attr_ref(id, AttrKind::ATTR_BENCH) {
+                Some(at) => *at,
+                None => {
+                    continue;
+                },
+            };
             let fnode = a.at_const(id);
-            if at == null || fnode.kind != NodeKind::NODE_FUNCTION {
+            if fnode.kind != NodeKind::NODE_FUNCTION {
                 // A `@bench` on anything else is the parser's error.
                 continue;
             }
@@ -3108,7 +3113,7 @@ fn bench_collect(p: &loader::Package, prefix: str, out: &mut Vector<String>) boo
             }
             let nm = a.at_const(a.ext_name(id)).as_data.name.text;
             let mut entry = String::new();
-            if unsafe (*at).arg != 0 {
+            if at.arg != 0 {
                 // `@bench(log_results = false)`: it prints for itself.
                 entry.push_byte(b'-');
             }

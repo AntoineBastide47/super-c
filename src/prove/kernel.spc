@@ -206,10 +206,13 @@ pub(package) struct Stated {
     pub(package) neqs: Vector<u64>,
     pub(package) lits: Vector<u64>,
     pub(package) ends: Vector<u32>,
+    pub(package) src_lits: Vector<u64>,
+    pub(package) tm_ptr: usize,
+    pub(package) tm_gen: u64,
+    pub(package) has_mul_at: u32,
+    pub(package) has_app_at: u32,
     pub(package) has_mul: bool,
     pub(package) has_app: bool,
-    has_mul_at: u32,
-    has_app_at: u32,
 }
 
 extend Stated {
@@ -221,10 +224,13 @@ extend Stated {
             neqs: Vector::<u64>::new(),
             lits: Vector::<u64>::new(),
             ends: Vector::<u32>::new(),
-            has_mul: false,
-            has_app: false,
+            src_lits: Vector::<u64>::new(),
+            tm_ptr: 0,
+            tm_gen: 0,
             has_mul_at: NONE,
             has_app_at: NONE,
+            has_mul: false,
+            has_app: false,
         };
     }
 
@@ -235,6 +241,11 @@ extend Stated {
         self.neqs.clear_copy();
         self.lits.clear_copy();
         self.ends.clear_copy();
+        self.src_lits.clear_copy();
+        self.tm_ptr = 0;
+        self.tm_gen = 0;
+        self.has_mul_at = NONE;
+        self.has_app_at = NONE;
         self.has_mul = false;
         self.has_app = false;
         self.has_mul_at = NONE;
@@ -250,6 +261,13 @@ extend Stated {
         vec_decommit_keep(&mut self.neqs, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.lits, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.ends, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.src_lits, KEEP, VA_CAP);
+        self.tm_ptr = 0;
+        self.tm_gen = 0;
+        self.has_mul_at = NONE;
+        self.has_app_at = NONE;
+        self.has_mul = false;
+        self.has_app = false;
     }
 }
 
@@ -454,17 +472,15 @@ pub(package) fn state_lit(tm: &Terms, st: &mut Stated, l: u64, lin: &mut Vector<
 // and hand it back with their proof (`Kernel::lemma`), so the rows the kernel checks are the literals'.
 pub(package) struct Built {
     st: Stated,
-    lits: Vector<u64>,
 }
 
 extend Built {
     fn new() Built {
-        return Built { st: Stated::new(), lits: Vector::<u64>::new() };
+        return Built { st: Stated::new() };
     }
 
     const fn clear(self: &mut Self) {
         self.st.clear();
-        self.lits.clear_copy();
     }
 
     pub(package) const fn get(self: &Self) &Stated {
@@ -474,19 +490,22 @@ extend Built {
 
 const HINT_SAT: u32 = NONE - 1;
 
-// Scan hint clause `lp[cs..ce]` under 3-state `vp` (0 unset, 1 true, 2 false):
+// Scan hint clause `cl` under 3-state `vp` (0 unset, 1 true, 2 false):
 // returns HINT_SAT if satisfied or >= 2 unset literals, NONE if all false (conflict), else the sole unset lit.
 @always_inline
-const fn scan_hint(lp: []u32, cs: usize, ce: usize, vp: []u8, nl: u32) u32 {
-    let clen = ce - cs;
+const fn scan_hint(cl: []u32, vp: []u8) u32 {
+    let nl = vp.len();
+    let clen = cl.len();
     if clen == 2 {
-        let l0 = lp[cs];
-        let l1 = lp[cs + 1];
-        if unlikely(l0 >= nl || l1 >= nl) {
+        let l0 = cl[0];
+        let l1 = cl[1];
+        let i0 = l0 as usize;
+        let i1 = l1 as usize;
+        if unlikely(i0 >= nl || i1 >= nl) {
             return HINT_SAT;
         }
-        let v0 = vp[l0 as usize];
-        let v1 = vp[l1 as usize];
+        let v0 = vp[i0];
+        let v1 = vp[i1];
         if unlikely(v0 == 1 || v1 == 1) {
             return HINT_SAT;
         }
@@ -498,15 +517,18 @@ const fn scan_hint(lp: []u32, cs: usize, ce: usize, vp: []u8, nl: u32) u32 {
         return pick(u0, l0, pick(u1, l1, NONE));
     }
     if clen == 3 {
-        let l0 = lp[cs];
-        let l1 = lp[cs + 1];
-        let l2 = lp[cs + 2];
-        if unlikely(l0 >= nl || l1 >= nl || l2 >= nl) {
+        let l0 = cl[0];
+        let l1 = cl[1];
+        let l2 = cl[2];
+        let i0 = l0 as usize;
+        let i1 = l1 as usize;
+        let i2 = l2 as usize;
+        if unlikely(i0 >= nl || i1 >= nl || i2 >= nl) {
             return HINT_SAT;
         }
-        let v0 = vp[l0 as usize];
-        let v1 = vp[l1 as usize];
-        let v2 = vp[l2 as usize];
+        let v0 = vp[i0];
+        let v1 = vp[i1];
+        let v2 = vp[i2];
         if unlikely(v0 == 1 || v1 == 1 || v2 == 1) {
             return HINT_SAT;
         }
@@ -522,12 +544,13 @@ const fn scan_hint(lp: []u32, cs: usize, ce: usize, vp: []u8, nl: u32) u32 {
     }
     let mut free = NONE;
     let mut nfree: u32 = 0;
-    for q in cs..ce {
-        let l = lp[q];
-        if unlikely(l >= nl) {
+    for q in 0..clen {
+        let l = cl[q];
+        let li = l as usize;
+        if unlikely(li >= nl) {
             return HINT_SAT;
         }
-        let v = vp[l as usize];
+        let v = vp[li];
         if unlikely(v == 1) {
             return HINT_SAT;
         }
@@ -708,7 +731,12 @@ extend Lrat {
             return;
         }
         let cnf = unsafe &*self.cnf;
-        let nl32 = cnf.nv * 2;
+        let nl = cnf.nv as usize * 2;
+        if unlikely(nl > self.val.len()) {
+            self.ok = false;
+            return;
+        }
+        let vp_ro = self.val.index_range(0..nl);
         let m = self.orig_n;
         let res = if h <= m {
             let ep = cnf.ends_slice();
@@ -718,16 +746,21 @@ extend Lrat {
                 ep[(h - 2) as usize] as usize
             };
             let ce = ep[(h - 1) as usize] as usize;
-            if unlikely(cs > ce || ce > cnf.lits_len) {
+            let clp = cnf.lits_slice();
+            if unlikely(cs > ce || ce > cnf.lits_len || ce > clp.len()) {
                 HINT_SAT
             } else {
-                scan_hint(cnf.lits_slice(), cs, ce, &self.val, nl32)
+                scan_hint(clp[cs..ce], vp_ro)
             }
         } else {
             let sp = self.spans[(h - m - 1) as usize];
             let cs = (sp >> 32) as usize;
             let clen = (sp & 0xFFFFFFFFu64) as usize;
-            scan_hint(&self.cl_lits, cs, cs + clen, &self.val, nl32)
+            if unlikely(cs + clen > self.cl_lits.len()) {
+                HINT_SAT
+            } else {
+                scan_hint(self.cl_lits.index_range(cs..cs + clen), vp_ro)
+            }
         };
         if unlikely(res == HINT_SAT) {
             self.ok = false;
@@ -863,13 +896,15 @@ extend Lrat {
         self.core_valid = false;
         let nv = cnf.nv as usize;
         let nl = 2 * nv;
-        let nl32 = nl as u32;
         if self.val.len() < nl {
             self.val.resize_default(nl);
         }
-        let cnf_lp = cnf.lits_slice();
-        let cnf_ep = cnf.ends_slice();
-        let cnf_lits_len = cnf.lits_len;
+        let cnf_lp_all = cnf.lits_slice();
+        let cnf_ep_all = cnf.ends_slice();
+        let cnf_lits_len = cnf.lits_len.min(cnf_lp_all.len());
+        let m_len = (m as usize).min(cnf_ep_all.len());
+        let cnf_lp = cnf_lp_all[0..cnf_lits_len];
+        let cnf_ep = cnf_ep_all[0..m_len];
         let mut p: usize = 0;
         for _s in 0..pf_len {
             if p + 2 > pf_len {
@@ -891,70 +926,113 @@ extend Lrat {
             if unlikely(step_need > self.touched.len()) {
                 self.touched.resize_default(step_need.max(self.touched.len() * 2).max(64));
             }
-            self.touched_len = 0;
+            let mut tlen: usize = 0;
             let mut holds = false;
-            for j in ls..ls + n {
-                let l = pf[j];
-                if l >= nl32 {
-                    self.undo();
-                    return false;
-                }
-                // A literal and its negation: the clause holds by itself.
-                if self.val[l as usize] == 1 {
-                    holds = true;
-                }
-                let nl_l = (l ^ 1) as usize;
-                if self.val[nl_l] == 0 {
-                    self.val[nl_l] = 1;
-                    self.val[l as usize] = 2;
-                    self.touched[self.touched_len] = l ^ 1;
-                    self.touched_len += 1;
-                }
-            }
             let mut used_nh: usize = 0;
-            if !holds {
-                for j in hs..hs + nh {
-                    used_nh = j - hs + 1;
-                    let h = pf[j];
-                    if unlikely(h == 0 || h >= id) {
-                        self.undo();
-                        return false;
-                    }
-                    let res = if h <= m {
-                        let cs = if h == 1 {
-                            0usize
-                        } else {
-                            cnf_ep[(h - 2) as usize] as usize
-                        };
-                        let ce = cnf_ep[(h - 1) as usize] as usize;
-                        if unlikely(cs > ce || ce > cnf_lits_len) {
-                            HINT_SAT
-                        } else {
-                            scan_hint(cnf_lp, cs, ce, &self.val, nl32)
-                        }
-                    } else {
-                        let sp = self.spans[(h - m - 1) as usize];
-                        scan_hint(pf, (sp >> 32) as usize, (sp & 0xFFFFFFFFu64) as usize, &self.val, nl32)
-                    };
-                    if unlikely(res == HINT_SAT) {
-                        self.undo();
-                        return false;
-                    }
-                    if unlikely(res == NONE) {
-                        holds = true;
+            let mut ok_step = true;
+            {
+                let vp = self.val.index_range_mut(0..nl);
+                let tp = self.touched.index_range_mut(0..step_need);
+                let lits_sl = pf[ls..ls + n];
+                for j in 0..n {
+                    let l = lits_sl[j];
+                    let li = l as usize;
+                    if unlikely(li >= nl) {
+                        ok_step = false;
                         break;
                     }
-                    let rl = res as usize;
-                    if self.val[rl] == 0 {
-                        self.val[rl] = 1;
-                        self.val[rl ^ 1] = 2;
-                        self.touched[self.touched_len] = res;
-                        self.touched_len += 1;
+                    // A literal and its negation: the clause holds by itself.
+                    if vp[li] == 1 {
+                        holds = true;
+                    }
+                    let nl_l = li ^ 1;
+                    if unlikely(nl_l >= nl) {
+                        ok_step = false;
+                        break;
+                    }
+                    if vp[nl_l] == 0 {
+                        vp[nl_l] = 1;
+                        vp[li] = 2;
+                        if likely(tlen < step_need) {
+                            tp[tlen] = l ^ 1;
+                            tlen += 1;
+                        }
+                    }
+                }
+                if ok_step && !holds {
+                    let hints_sl = pf[hs..hs + nh];
+                    let spans_sl = self.spans.as_slice();
+                    let spans_len = spans_sl.len();
+                    for j in 0..nh {
+                        used_nh = j + 1;
+                        let h = hints_sl[j];
+                        if unlikely(h == 0 || h >= id) {
+                            ok_step = false;
+                            break;
+                        }
+                        let res = if h <= m {
+                            let h1 = (h - 1) as usize;
+                            if unlikely(h1 >= m_len) {
+                                HINT_SAT
+                            } else {
+                                let cs = if h == 1 {
+                                    0usize
+                                } else {
+                                    cnf_ep[h1 - 1] as usize
+                                };
+                                let ce = cnf_ep[h1] as usize;
+                                if unlikely(cs > ce || ce > cnf_lits_len) {
+                                    HINT_SAT
+                                } else {
+                                    scan_hint(cnf_lp[cs..ce], vp)
+                                }
+                            }
+                        } else {
+                            let si = (h - m - 1) as usize;
+                            if unlikely(si >= spans_len) {
+                                HINT_SAT
+                            } else {
+                                let sp = spans_sl[si];
+                                let s_lo = (sp >> 32) as usize;
+                                let s_hi = (sp & 0xFFFFFFFFu64) as usize;
+                                if unlikely(s_lo > s_hi || s_hi > pf_len) {
+                                    HINT_SAT
+                                } else {
+                                    scan_hint(pf[s_lo..s_hi], vp)
+                                }
+                            }
+                        };
+                        if unlikely(res == HINT_SAT) {
+                            ok_step = false;
+                            break;
+                        }
+                        if unlikely(res == NONE) {
+                            holds = true;
+                            break;
+                        }
+                        let rl = res as usize;
+                        let rlo = rl ^ 1;
+                        if likely(rl < nl && rlo < nl) && vp[rl] == 0 {
+                            vp[rl] = 1;
+                            vp[rlo] = 2;
+                            if likely(tlen < step_need) {
+                                tp[tlen] = res;
+                                tlen += 1;
+                            }
+                        }
+                    }
+                }
+                for ti in 0..tlen {
+                    let tl = tp[ti] as usize;
+                    let tlo = tl ^ 1;
+                    if likely(tl < nl && tlo < nl) {
+                        vp[tl] = 0;
+                        vp[tlo] = 0;
                     }
                 }
             }
-            self.undo();
-            if !holds {
+            self.touched_len = 0;
+            if unlikely(!ok_step || !holds) {
                 return false;
             }
             if n == 0 {
@@ -1115,15 +1193,19 @@ extend Lrat {
                             cnf_ep[ci - 1] as usize
                         };
                         let ce = cnf_ep[ci] as usize;
-                        if unlikely(cs > ce || ce > cnf_lits_len) {
+                        if unlikely(cs > ce || ce > cnf_lits_len || ce > cnf_lp.len()) {
                             HINT_SAT
                         } else {
-                            scan_hint(cnf_lp, cs, ce, &self.val, nl32)
+                            scan_hint(cnf_lp[cs..ce], self.val.index_range(0..nl))
                         }
                     } else {
                         let d_ls = (sp & 0xFFFFFFFFu64) as usize;
                         let d_n = (sp >> 32 & 0x7FFFFFFFu64) as usize;
-                        scan_hint(pf, d_ls, d_ls + d_n, &self.val, nl32)
+                        if unlikely(d_ls + d_n > pf_len) {
+                            HINT_SAT
+                        } else {
+                            scan_hint(pf[d_ls..d_ls + d_n], self.val.index_range(0..nl))
+                        }
                     };
                     if unlikely(res == HINT_SAT) {
                         self.undo();
@@ -1504,7 +1586,6 @@ extend Kernel {
         self.bl.shrink(tight);
         self.lr.shrink(tight);
         self.st_scratch.st.shrink();
-        vec_decommit_keep(&mut self.st_scratch.lits, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.lems, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.have, KEEP, VA_CAP);
         if self.sub_slot.len() > 16384 {
@@ -1546,7 +1627,7 @@ extend Kernel {
         }
         self.have.clear_copy();
         let mut from = [0usize, 0, 0, 0];
-        for j in 0..b.lits.len() {
+        for j in 0..b.st.src_lits.len() {
             let mut hit = false;
             let mut base: usize = 0;
             for q in 0..4usize {
@@ -1558,11 +1639,11 @@ extend Kernel {
                 base += n[q];
             }
             if hit {
-                self.have.push(b.lits[j]);
+                self.have.push(b.st.src_lits[j]);
             }
         }
         if self.have.len() == 0 {
-            self.have.extend_copy(&b.lits);
+            self.have.extend_copy(&b.st.src_lits);
         }
     }
 
@@ -1642,20 +1723,20 @@ extend Kernel {
     }
 
     @noinline
-    fn index_sub_lits(self: &mut Self, lits: &Vector<u64>, max_x: u64) u32 {
+    fn index_sub_lits(sub_slot: &mut Vector<u32>, sub_now: &mut u32, lits: &Vector<u64>, max_x: u64) u32 {
         let max_ti = (max_x >> 3) as usize;
-        self.sub_now = self.sub_now.wrapping_add(1) & 0x00FFFFFFu32;
-        if unlikely(self.sub_now == 0) {
-            zero_vec(&mut self.sub_slot);
-            self.sub_now = 1;
+        *sub_now = sub_now.wrapping_add(1) & 0x00FFFFFFu32;
+        if unlikely(*sub_now == 0) {
+            zero_vec(sub_slot);
+            *sub_now = 1;
         }
-        let now_sh = self.sub_now << 8;
-        if unlikely(self.sub_slot.len() <= max_ti) {
-            vec_grow_zero_u32(&mut self.sub_slot, max_ti + 1);
+        let now_sh = *sub_now << 8;
+        if unlikely(sub_slot.len() <= max_ti) {
+            vec_grow_zero_u32(sub_slot, max_ti + 1);
         }
         let lp = lits.as_slice();
         let n = lits.len();
-        let ssp = self.sub_slot.as_mut_slice();
+        let ssp = sub_slot.as_mut_slice();
         for j in 0..n {
             let l = lp[j];
             let ti = (l >> 3) as usize;
@@ -1699,7 +1780,7 @@ extend Kernel {
                 continue;
             }
             if !indexed {
-                now_sh = self.index_sub_lits(lits, max_x);
+                now_sh = Kernel::index_sub_lits(&mut self.sub_slot, &mut self.sub_now, lits, max_x);
                 indexed = true;
             }
             let slen = self.sub_slot.len();
@@ -1784,17 +1865,20 @@ extend Kernel {
         let not_hmask = u64x2::from_array([~hm0, ~hm1]);
         let lwp = self.lwatch.as_slice();
         let lemp = self.lems.as_slice();
-        let shp = self.sub_heads.as_ptr();
+        let shp = self.sub_heads.as_slice();
         let mut indexed = false;
         let mut now_sh: u32 = 0;
         let mut found = false;
         for hi in 0..nheads {
-            let mut cur = unsafe shp[hi];
+            let mut cur = shp[hi];
             for _w in 0..nlem {
                 if cur == NONE {
                     break;
                 }
                 let id = cur as usize;
+                if unlikely(id >= lwp.len()) {
+                    break;
+                }
                 let lw = lwp[id];
                 cur = lw.next;
                 let s = lw.start as usize;
@@ -1805,12 +1889,13 @@ extend Kernel {
                 let mut all = true;
                 if e.wrapping_sub(s) != 1 {
                     if !indexed {
-                        now_sh = self.index_sub_lits(lits, max_x);
+                        now_sh = Kernel::index_sub_lits(&mut self.sub_slot, &mut self.sub_now, lits, max_x);
                         indexed = true;
                     }
                     let slen = self.sub_slot.len();
                     let ssp = self.sub_slot.as_slice();
-                    for q in s..e {
+                    let ec = e.min(lemp.len());
+                    for q in s..ec {
                         let target = lemp[q];
                         let ti = (target >> 3) as usize;
                         if ti >= slen {
@@ -1845,90 +1930,86 @@ extend Kernel {
     }
 
     // What the theory literals `lits` state (`state_lit`), None when a row does not fit.
+    // Reuses the longest matching literal prefix of `st_scratch` for the same `Terms` generation.
     pub(package) fn state(self: &mut Self, tm: &Terms, lits: &Vector<u64>) Option<Built> {
         let mut b = replace(&mut self.st_scratch, Built::new());
         let n = lits.len();
-        let lp = lits.as_ptr();
-        let prev_n = b.lits.len();
-        let mut match_n: usize = 0;
-        if prev_n != 0 && tm.ts.len() >= self.st_tm_len {
-            let lim = prev_n.min(n);
-            let blp = b.lits.as_ptr();
-            while match_n + 2 <= lim {
-                let va = unsafe simd::load_unaligned::<u64, 2>(blp + match_n);
-                let vb = unsafe simd::load_unaligned::<u64, 2>(lp + match_n);
-                if simd::reduce_or(va ^ vb) != 0 {
+        let tptr = (tm as *const Terms) as usize;
+        let tgen = tm.gen;
+        let lp = lits.as_slice();
+        let prev_n = b.st.src_lits.len();
+        let mut match_k: usize = 0;
+        if b.st.tm_ptr == tptr && b.st.tm_gen == tgen && prev_n != 0 && b.st.ends.len() == prev_n << 2 {
+            let max_k = n.min(prev_n);
+            let sp = b.st.src_lits.as_slice();
+            while match_k <= max_k && max_k - match_k >= 2 {
+                let vl = simd::load::<u64, 2>(lp, match_k);
+                let vs = simd::load::<u64, 2>(sp, match_k);
+                if simd::reduce_or(vl ^ vs) != 0 {
                     break;
                 }
-                match_n += 2;
+                match_k += 2;
             }
-            while match_n < lim && unsafe blp[match_n] == unsafe lp[match_n] {
-                match_n += 1;
+            while match_k < max_k && lp[match_k] == sp[match_k] {
+                match_k += 1;
             }
-        }
-        if match_n == 0 {
-            b.clear();
-            vec_prep_u32(&mut b.st.ends, 4 * n);
-        } else {
-            if match_n < prev_n {
-                let base = match_n - 1 << 2;
-                let r_end = b.st.ends[base] as usize;
-                b.st.rows.truncate_copy(r_end);
-                let p_end = if r_end == 0 {
+            if match_k == 0 {
+                b.clear();
+            } else if match_k < prev_n {
+                let eb = match_k - 1 << 2;
+                let rk = b.st.ends[eb] as usize;
+                let ek = b.st.ends[eb + 1] as usize;
+                let dk = b.st.ends[eb + 2] as usize;
+                let lk = b.st.ends[eb + 3] as usize;
+                let pk = if rk == 0 {
                     0usize
                 } else {
-                    let lr = b.st.rows[r_end - 1];
-                    (lr.start + lr.len) as usize
+                    let rr = b.st.rows[rk - 1];
+                    (rr.start + rr.len) as usize
                 };
-                b.st.pool.truncate_copy(p_end);
-                b.st.eqs.truncate_copy(b.st.ends[base + 1] as usize);
-                b.st.neqs.truncate_copy(b.st.ends[base + 2] as usize);
-                b.st.lits.truncate_copy(b.st.ends[base + 3] as usize);
-                if b.st.has_mul_at != NONE && b.st.has_mul_at as usize >= match_n {
+                b.st.rows.truncate_copy(rk);
+                b.st.pool.truncate_copy(pk);
+                b.st.eqs.truncate_copy(ek);
+                b.st.neqs.truncate_copy(dk);
+                b.st.lits.truncate_copy(lk);
+                b.st.ends.truncate_copy(match_k << 2);
+                b.st.src_lits.truncate_copy(match_k);
+                let mk32 = match_k as u32;
+                if b.st.has_mul_at != NONE && b.st.has_mul_at >= mk32 {
                     b.st.has_mul = false;
                     b.st.has_mul_at = NONE;
                 }
-                if b.st.has_app_at != NONE && b.st.has_app_at as usize >= match_n {
+                if b.st.has_app_at != NONE && b.st.has_app_at >= mk32 {
                     b.st.has_app = false;
                     b.st.has_app_at = NONE;
                 }
-                b.lits.truncate_copy(match_n);
             }
-            let want_ends = 4 * n;
-            if b.st.ends.len() < want_ends {
-                vec_grow_zero_u32(&mut b.st.ends, want_ends);
-            } else {
-                b.st.ends.truncate_copy(want_ends);
-            }
+        } else {
+            b.clear();
         }
-        if match_n < n {
-            b.lits.reserve(n - match_n);
-            let ep = b.st.ends.as_mut_ptr();
-            for j in match_n..n {
-                let had_mul = b.st.has_mul;
-                let had_app = b.st.has_app;
-                let lj = unsafe lp[j];
-                if !state_lit(tm, &mut b.st, lj, &mut self.row, &mut self.stack) {
+        b.st.tm_ptr = tptr;
+        b.st.tm_gen = tgen;
+        if match_k < n {
+            b.st.ends.reserve(n - match_k << 2);
+            for j in match_k..n {
+                if !state_lit(tm, &mut b.st, lp[j], &mut self.row, &mut self.stack) {
                     b.clear();
-                    self.st_tm_len = 0;
                     self.st_scratch = b;
                     return None;
                 }
-                if !had_mul && b.st.has_mul {
+                if b.st.has_mul && b.st.has_mul_at == NONE {
                     b.st.has_mul_at = j as u32;
                 }
-                if !had_app && b.st.has_app {
+                if b.st.has_app && b.st.has_app_at == NONE {
                     b.st.has_app_at = j as u32;
                 }
-                let base = j << 2;
-                unsafe ep[base] = b.st.rows.len() as u32;
-                unsafe ep[base + 1] = b.st.eqs.len() as u32;
-                unsafe ep[base + 2] = b.st.neqs.len() as u32;
-                unsafe ep[base + 3] = b.st.lits.len() as u32;
-                b.lits.push(lj);
+                b.st.ends.push(b.st.rows.len() as u32);
+                b.st.ends.push(b.st.eqs.len() as u32);
+                b.st.ends.push(b.st.neqs.len() as u32);
+                b.st.ends.push(b.st.lits.len() as u32);
             }
+            b.st.src_lits.extend_from_slice(lp[match_k..n]);
         }
-        self.st_tm_len = tm.ts.len();
         return Some(b);
     }
 

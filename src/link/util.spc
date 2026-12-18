@@ -63,7 +63,7 @@ pub(package) fn read_append(path: str, out: &mut Vector<u8>) bool {
     let mut at: usize = 0;
     // Bounded by the file's size: each step reads at least one byte or stops.
     while at < n {
-        let r = f.read(unsafe SliceMut::<u8> { ptr: out.as_mut_ptr() + at0 + at, len: n - at });
+        let r = f.read(out.as_mut_slice()[at0 + at..at0 + n]);
         if r.is_err() || r.unwrap() == 0 {
             out.truncate(at0);
             return false;
@@ -88,11 +88,15 @@ extend Mem {
 /// Append the bytes of object `path` that `mem` holds (null: none) to `blob`, and let them go; false when
 /// it holds none.
 pub(package) fn take_held(mem: *mut Mem, path: str, blob: &mut Vector<u8>) bool {
-    if mem == null || unsafe (*mem).objs.len() == 0 {
+    if mem == null {
+        return false;
+    }
+    let m = unsafe &mut *mem;
+    if m.objs.len() == 0 {
         return false;
     }
     let key = String::from_str(path);
-    switch unsafe (*mem).objs.remove(&key) {
+    switch m.objs.remove(&key) {
         Some(b) => {
             blob.extend_from_slice(&b);
             return true;
@@ -517,7 +521,7 @@ pub(package) const fn sdk_settings_version(b: []u8) u32 {
         if at + k > n {
             break;
         }
-        if unsafe str::from_raw(b.as_ptr() + at, k) != key {
+        if b[at..at + k] != ast::str_bytes(key) {
             continue;
         }
         // The colon and the string's quote.

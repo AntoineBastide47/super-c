@@ -10900,68 +10900,128 @@ extend Live {
             self.lcost.resize_default(nl);
             self.lbad.resize_default(nl);
         }
+        let act = self.sp_act[0..na];
+        let lcomp = self.lcomp.index_range_mut(0..nl);
+        let lgain = self.lgain.index_range_mut(0..nl);
+        let lcost = self.lcost.index_range_mut(0..nl);
+        let lbad = self.lbad.index_range_mut(0..nl);
+        let sp_ok = self.sp_ok[0..nl];
+        let sp_sat = self.sp_sat.as_slice();
+        let sp_succs = self.sp_succs.as_slice();
+        let lnow = self.lnow[0..nl];
         for k in 0..na {
-            let i = self.sp_act[k] as usize;
-            self.lcomp[i] = i as u32;
-            self.lgain[i] = 0;
-            self.lcost[i] = 0;
-            self.lbad[i] = false;
+            let i = act[k] as usize;
+            if unlikely(i >= nl) {
+                continue;
+            }
+            lcomp[i] = i as u32;
+            lgain[i] = 0;
+            lcost[i] = 0;
+            lbad[i] = false;
         }
         for k in 0..na {
-            let i = self.sp_act[k] as usize;
-            let s0 = self.sp_sat[i];
-            let s1 = self.sp_sat[i + 1];
+            let i = act[k] as usize;
+            if unlikely(i >= nl) {
+                continue;
+            }
+            let s0 = sp_sat[i] as usize;
+            let s1 = sp_sat[i + 1] as usize;
+            if s0 >= s1 {
+                continue;
+            }
+            let mut ra = i as u32;
+            while lcomp[ra as usize] != ra {
+                let up = lcomp[ra as usize];
+                let up2 = lcomp[up as usize];
+                lcomp[ra as usize] = up2;
+                ra = up2;
+            }
             for e in s0..s1 {
-                let j = self.sp_succs[e as usize];
-                if !self.sp_ok[j as usize] {
+                let j = sp_succs[e];
+                if !sp_ok[j as usize] {
                     continue;
                 }
-                let ra = self.group(i as u32);
-                let rb = self.group(j);
+                let mut rb = j;
+                while lcomp[rb as usize] != rb {
+                    let up = lcomp[rb as usize];
+                    let up2 = lcomp[up as usize];
+                    lcomp[rb as usize] = up2;
+                    rb = up2;
+                }
                 if ra != rb {
-                    self.lcomp[ra as usize] = rb;
+                    lcomp[ra as usize] = rb;
+                    ra = rb;
                 }
             }
         }
         if use_ec {
+            let sp_ec = self.sp_ec[0..nl];
             for k in 0..na {
-                let i = self.sp_act[k] as usize;
-                let g = self.group(i as u32) as usize;
-                self.lcomp[i] = g as u32;
-                self.lgain[g] += self.lnow[i];
-                self.lcost[g] += self.sp_ec[i];
+                let i = act[k] as usize;
+                if unlikely(i >= nl) {
+                    continue;
+                }
+                let mut r = i as u32;
+                while lcomp[r as usize] != r {
+                    let up = lcomp[r as usize];
+                    let up2 = lcomp[up as usize];
+                    lcomp[r as usize] = up2;
+                    r = up2;
+                }
+                let g = r as usize;
+                lcomp[i] = r;
+                lgain[g] += lnow[i];
+                lcost[g] += sp_ec[i];
             }
         } else {
+            let sp_ext_bad = self.sp_ext_bad[0..nl];
+            let sp_ext_ec = self.sp_ext_ec[0..nl];
+            let sp_pat = self.sp_pat.as_slice();
+            let sp_preds = self.sp_preds.as_slice();
+            let sp_pec = self.sp_pec.as_slice();
             for k in 0..na {
-                let i = self.sp_act[k] as usize;
-                let g = self.group(i as u32) as usize;
-                self.lcomp[i] = g as u32;
-                self.lgain[g] += self.lnow[i];
-                if self.sp_ext_bad[i] {
-                    self.lbad[g] = true;
-                } else {
-                    self.lcost[g] += self.sp_ext_ec[i];
+                let i = act[k] as usize;
+                if unlikely(i >= nl) {
+                    continue;
                 }
-                let p0 = self.sp_pat[i];
-                let p1 = self.sp_pat[i + 1];
+                let mut r = i as u32;
+                while lcomp[r as usize] != r {
+                    let up = lcomp[r as usize];
+                    let up2 = lcomp[up as usize];
+                    lcomp[r as usize] = up2;
+                    r = up2;
+                }
+                let g = r as usize;
+                lcomp[i] = r;
+                lgain[g] += lnow[i];
+                if sp_ext_bad[i] {
+                    lbad[g] = true;
+                } else {
+                    lcost[g] += sp_ext_ec[i];
+                }
+                let p0 = sp_pat[i] as usize;
+                let p1 = sp_pat[i + 1] as usize;
                 for j in p0..p1 {
-                    if self.sp_ok[self.sp_preds[j as usize] as usize] {
+                    if sp_ok[sp_preds[j] as usize] {
                         continue;
                     }
-                    let c = self.sp_pec[j as usize];
+                    let c = sp_pec[j];
                     if c == u64::MAX {
-                        self.lbad[g] = true;
+                        lbad[g] = true;
                     } else {
-                        self.lcost[g] += c;
+                        lcost[g] += c;
                     }
                 }
             }
         }
         let mut total: u64 = 0;
         for k in 0..na {
-            let i = self.sp_act[k] as usize;
-            if self.lcomp[i] == i as u32 && !self.lbad[i] && self.lgain[i] > self.lcost[i] {
-                total += self.lgain[i] - self.lcost[i];
+            let i = act[k] as usize;
+            if unlikely(i >= nl) {
+                continue;
+            }
+            if lcomp[i] == i as u32 && !lbad[i] && lgain[i] > lcost[i] {
+                total += lgain[i] - lcost[i];
             }
         }
         return total;
@@ -11164,16 +11224,6 @@ extend Live {
     // The group of `spans` that entry `i` of `lblk` is in (`lcomp`), the paths made shorter: each step goes
     // one entry up.
     @always_inline
-    const fn group(self: &mut Self, i: u32) u32 {
-        let mut j = i;
-        while self.lcomp[j as usize] != j {
-            let up = self.lcomp[j as usize];
-            self.lcomp[j as usize] = self.lcomp[up as usize];
-            j = self.lcomp[j as usize];
-        }
-        return j;
-    }
-
     // Value `x` holds register `r` through the blocks of `lblk` that `lbest` keeps: one more segment of
     // it (`seg_*`, `gpool`, `vseg`, `vnext`), and the positions the register is its own (`thru`, `part`,
     // `bmask`; a parameter's too at the end of each block that enters its own).

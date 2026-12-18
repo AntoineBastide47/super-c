@@ -249,35 +249,54 @@ fn detect_dist_root(exe: str) String {
 }
 
 fn files_equal(a: str, b: str) bool {
-    let fa = stdio::fopen(a, "rb");
-    if fa == null {
+    let ra = fs::open(a, fs::OpenOptions { read: true });
+    if ra.is_err() {
         return false;
     }
-    let fb = stdio::fopen(b, "rb");
-    if fb == null {
-        unsafe stdio::fclose(fa);
+    let rb = fs::open(b, fs::OpenOptions { read: true });
+    if rb.is_err() {
         return false;
     }
+    let mut fa = ra.unwrap();
+    let mut fb = rb.unwrap();
     let mut ba = Array::<u8, 16384>::new();
     let mut bb = Array::<u8, 16384>::new();
-    let mut same = true;
     loop {
-        let na = unsafe stdio::fread(&mut ba[0], 1, 16384, fa);
-        let nb = unsafe stdio::fread(&mut bb[0], 1, 16384, fb);
-        if na != nb || na != 0 && unsafe str::from_raw(&ba[0], na) != unsafe str::from_raw(&bb[0], nb) {
-            same = false;
-            break;
+        let mut na: usize = 0;
+        while na < 16384 {
+            switch fa.read(ba.as_mut_slice()[na..16384]) {
+                Ok(n) => {
+                    if n == 0 {
+                        break;
+                    }
+                    na += n;
+                },
+                Err(_) => {
+                    return false;
+                },
+            }
+        }
+        let mut nb: usize = 0;
+        while nb < 16384 {
+            switch fb.read(bb.as_mut_slice()[nb..16384]) {
+                Ok(n) => {
+                    if n == 0 {
+                        break;
+                    }
+                    nb += n;
+                },
+                Err(_) => {
+                    return false;
+                },
+            }
+        }
+        if na != nb || ba.as_slice()[0..na] != bb.as_slice()[0..nb] {
+            return false;
         }
         if na == 0 {
-            break;
+            return true;
         }
     }
-    if unsafe stdio::ferror(fa) != 0 || unsafe stdio::ferror(fb) != 0 {
-        same = false;
-    }
-    unsafe stdio::fclose(fa);
-    unsafe stdio::fclose(fb);
-    return same;
 }
 
 fn make_temp_dir(pid: u32) String {

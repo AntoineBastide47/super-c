@@ -2,7 +2,6 @@
 // carry only (kind, start, len) spans indexing the source; no text is copied. Every error is
 // recovered from, so the scan always completes; keep_trivia additionally emits comment tokens for
 // the formatter path (the parser never sees trivia).
-import string as cstring;
 import lexer::token as *;
 import lexer::token_type as *;
 import utils::errors as diag;
@@ -104,66 +103,65 @@ const fn hex_value(b: u8) i32 {
     return b - b'a' + 10;
 }
 
-const fn memeq(p: *const u8, text: str) bool {
-    return unsafe cstring::memcmp(p, text.ptr(), text.len()) == 0;
+// The eight bytes at `b[pos..pos + 8]` as one little-endian word.
+@always_inline
+const fn word_at(b: str, pos: usize) u64 {
+    return u64::from_le_bytes(
+        [b[pos], b[pos + 1], b[pos + 2], b[pos + 3], b[pos + 4], b[pos + 5], b[pos + 6], b[pos + 7]],
+    );
 }
 
-// The eight bytes at `p` as one word, `p[0]` lowest (every host the compiler runs on is little-endian).
-const fn word_at(p: *const u8) u64 {
-    let mut w: u64 = 0;
-    unsafe cstring::memcpy((&mut w) as *mut u64, p, 8);
-    return w;
-}
-
-// Whether identifier `p[..n]` (4 to 6 bytes; `in_path`: after `::`) names a vector type or the
+// Whether identifier `s` (4 to 6 bytes; `in_path`: after `::`) names a vector type or the
 // vector module: `Simd` or `Mask` before `<` or `::` (a type, not `TypeTag::Simd`), `simd` next to
 // `::` (`simd::load`, `import std::simd as v`; not a field), a lane alias (`f32x4`, `u8x16`) or a
-// mask alias (`mask16`). The source is padded past its end, so the bytes after it are readable.
-const fn vector_name(p: *const u8, n: usize, in_path: bool) bool {
+// mask alias (`mask16`).
+const fn vector_name(s: str, next0: u8, next1: u8, in_path: bool) bool {
+    let n = s.len();
     if n == 4 {
-        let path = unsafe p[4] == b':' && unsafe p[5] == b':';
-        if path || unsafe p[4] == b'<' {
-            return memeq(p, "Simd") || memeq(p, "Mask") || path && memeq(p, "simd");
+        let path = next0 == b':' && next1 == b':';
+        if path || next0 == b'<' {
+            return s == "Simd" || s == "Mask" || path && s == "simd";
         }
-        return in_path && memeq(p, "simd");
+        return in_path && s == "simd";
     }
-    let c = unsafe p[0];
+    let c = s[0];
     if c == b'm' {
-        return memeq(p, "mask") && is_dec(unsafe p[4]) && (n == 5 || is_dec(unsafe p[5]));
+        return s.slice(0, 4) == "mask" && is_dec(s[4]) && (n == 5 || is_dec(s[5]));
     }
     if c != b'i' && c != b'u' && c != b'f' {
         return false;
     }
     let mut i: usize = 1;
-    while i < n && is_dec(unsafe p[i]) {
+    while i < n && is_dec(s[i]) {
         i += 1;
     }
     let mut j = i + 1;
-    while j < n && is_dec(unsafe p[j]) {
+    while j < n && is_dec(s[j]) {
         j += 1;
     }
-    return i > 1 && i + 1 < n && unsafe p[i] == b'x' && j == n;
+    return i > 1 && i + 1 < n && s[i] == b'x' && j == n;
 }
 
 // Whether a method/path identifier is a prelude sort/select routine that uses SIMD internally.
-const fn simd_prelude_call(p: *const u8, n: usize) bool {
+const fn simd_prelude_call(s: str) bool {
+    let n = s.len();
     if n == 4 {
-        return memeq(p, "sort");
+        return s == "sort";
     }
     if n == 9 {
-        return memeq(p, "is_sorted");
+        return s == "is_sorted";
     }
     if n == 11 {
-        return memeq(p, "sort_stable");
+        return s == "sort_stable";
     }
     if n == 14 {
-        return memeq(p, "sort_stable_in");
+        return s == "sort_stable_in";
     }
     if n == 19 {
-        return memeq(p, "select_nth_unstable");
+        return s == "select_nth_unstable";
     }
     if n == 20 {
-        return memeq(p, "sort_stable_in_place");
+        return s == "sort_stable_in_place";
     }
     return false;
 }
@@ -281,12 +279,12 @@ const fn keywords_collision_free() bool {
 
 static_assert(keywords_collision_free(), "KW_MUL must map SHORT_KEYWORDS to distinct slots");
 
-// The keyword of `p[..len]` for `len` above 8, or Identifier. Safety: `p` points at `len` bytes.
-const fn long_keyword(p: *const u8, len: usize) TokenType {
-    if len == 9 && memeq(p, "interface") {
+// The keyword of `s` for length above 8, or Identifier.
+const fn long_keyword(s: str) TokenType {
+    if s == "interface" {
         return Interface;
     }
-    if len == 13 && memeq(p, "static_assert") {
+    if s == "static_assert" {
         return StaticAssert;
     }
     return Identifier;
@@ -297,7 +295,7 @@ pub(package) const fn is_keyword(s: str) bool {
     if s.len() <= 8 {
         return s.len() >= 2 && short_keyword(word_of(s)) != TokenType::Identifier;
     }
-    return long_keyword(s.ptr(), s.len()) != TokenType::Identifier;
+    return long_keyword(s) != TokenType::Identifier;
 }
 
 const fn is_mt_open(b: u8) bool {
@@ -318,23 +316,21 @@ const fn mt_closer(b: u8) u8 {
 
 // 1 = float suffix (f32/f64), 0 = integer suffix, -1 = not a numeric suffix.
 @always_inline
-const fn num_suffix_kind(p: *const u8, n: usize) i32 {
-    if n == 3 && (memeq(p, "f32") || memeq(p, "f64")) {
+const fn num_suffix_kind(s: str) i32 {
+    let n = s.len();
+    if n == 3 && (s == "f32" || s == "f64") {
         return 1;
     }
-    if n == 2 && (memeq(p, "i8") || memeq(p, "u8")) || n == 3 && (memeq(p, "i16") || memeq(p, "i32") || memeq(p, "i64") || memeq(
-        p,
-        "u16",
-    ) || memeq(p, "u32") || memeq(p, "u64")) || n == 5 && (memeq(p, "isize") || memeq(p, "usize")) {
+    if n == 2 && (s == "i8" || s == "u8") || n == 3 && (s == "i16" || s == "i32" || s == "i64" || s == "u16" || s == "u32" || s == "u64") || n == 5 && (s == "isize" || s == "usize") {
         return 0;
     }
     // Any other `[iu]<digits>` names a LIBRARY width -- `5i128`, `0xFFu256`, `7u100` -- which the
     // lexer cannot resolve: the typechecker knows the prelude's UInt<N>/Int<N> and validates the
     // width and the value there. The lexer only accepts the shape.
-    if n >= 2 && (unsafe p[0] == b'i' || unsafe p[0] == b'u') {
+    if n >= 2 && (s[0] == b'i' || s[0] == b'u') {
         let mut digits_only = true;
         for j in 1..n {
-            if unsafe p[j] < b'0' || unsafe p[j] > b'9' {
+            if s[j] < b'0' || s[j] > b'9' {
                 digits_only = false;
             }
         }
@@ -365,10 +361,14 @@ extend Lexer {
         };
     }
 
-    // The source byte at `i`, unchecked: `i` stays within the SOURCE_PAD NUL bytes past the logical
-    // end, because the scan loops stop at the first NUL (see SOURCE_PAD).
+    // The source byte at `i`, or NUL past the logical end.
+    @always_inline
     const fn at(self: &Self, i: usize) u8 {
-        return unsafe self.bytes.ptr()[i];
+        return if i < self.bytes.len() {
+            self.bytes[i]
+        } else {
+            0u8
+        };
     }
 
     const fn is_eof(self: &Self) bool {
@@ -466,11 +466,13 @@ extend Lexer {
 
     @always_inline
     fn identifier(self: &mut Self) {
+        let b = self.bytes;
+        let n = b.len();
         let mut i = self.current;
-        loop {
+        while i + 8 <= n {
             // Bit 7 of each byte of `id` marks [0-9A-Za-z_], eight bytes at a time. Only a byte at or
             // above 0x80, never marked, carries into the next byte: one past the first stop byte.
-            let w = word_at(unsafe (self.bytes.ptr() + i));
+            let w = word_at(b, i);
             let l = w | 0x2020202020202020u64; // ASCII letters to lower case
             let alpha = l.wrapping_add(0x1F1F1F1F1F1F1F1Fu64) & ~l.wrapping_add(0x0505050505050505u64);
             let digit = w.wrapping_add(0x5050505050505050u64) & ~w.wrapping_add(0x4646464646464646u64);
@@ -483,6 +485,9 @@ extend Lexer {
             }
             i += 8;
         }
+        while i < n && (self.class[b[i] as usize] & CC_ID_PART) != 0u8 {
+            i += 1;
+        }
         self.current = i;
 
         let identifier_len = i - self.start;
@@ -491,23 +496,27 @@ extend Lexer {
             return;
         }
 
+        let ident = self.bytes.slice(self.start, i);
         let mut kind = TokenType::Identifier;
         if 2 <= identifier_len && identifier_len <= 8 {
-            let w = word_at(unsafe (self.bytes.ptr() + self.start));
-            kind = short_keyword(w & 0xFFFFFFFFFFFFFFFFu64 >> ((8 - identifier_len) * 8) as u64);
+            let w = if self.start + 8 <= n {
+                word_at(b, self.start) & 0xFFFFFFFFFFFFFFFFu64 >> ((8 - identifier_len) * 8) as u64
+            } else {
+                word_of(ident)
+            };
+            kind = short_keyword(w);
         } else if identifier_len > 8 {
-            kind = long_keyword(unsafe (self.bytes.ptr() + self.start), identifier_len);
+            kind = long_keyword(ident);
         }
         if kind == TokenType::Identifier && !self.vectors {
-            let p = unsafe (self.bytes.ptr() + self.start);
             if identifier_len >= 4 && identifier_len <= 6 {
                 let in_path = self.start >= 2 && self.at(self.start - 1) == b':' && self.at(self.start - 2) == b':';
-                self.vectors = vector_name(p, identifier_len, in_path);
+                self.vectors = vector_name(ident, self.at(i), self.at(i + 1), in_path);
             }
             if !self.vectors && (identifier_len == 4 || identifier_len == 9 || identifier_len == 11 || identifier_len == 14 || identifier_len == 19 || identifier_len == 20) {
                 let after_dot = self.start >= 1 && self.at(self.start - 1) == b'.';
                 let in_path = self.start >= 2 && self.at(self.start - 1) == b':' && self.at(self.start - 2) == b':';
-                if (after_dot || in_path) && simd_prelude_call(p, identifier_len) {
+                if (after_dot || in_path) && simd_prelude_call(ident) {
                     self.vectors = true;
                 }
             }
@@ -518,15 +527,13 @@ extend Lexer {
         // whitespace but not comments; the token itself spans only the modifier word, so the `for` that
         // follows lexes normally and the grammar stays LL(1).
         if kind == TokenType::Identifier && (identifier_len == 6 || identifier_len == 8) {
-            let p = unsafe (self.bytes.ptr() + self.start);
-            let inl = identifier_len == 6 && memeq(p, "inline");
-            if inl || identifier_len == 8 && memeq(p, "parallel") {
+            let inl = ident == "inline";
+            if inl || ident == "parallel" {
                 let mut j = i;
                 while (self.class[self.at(j) as usize] & CC_WS) != 0u8 {
                     j += 1;
                 }
-                let p = unsafe (self.bytes.ptr() + j);
-                if memeq(p, "for") && (self.class[self.at(j + 3) as usize] & CC_ID_PART) == 0u8 {
+                if j + 3 <= n && self.bytes.slice(j, j + 3) == "for" && (self.class[self.at(j + 3) as usize] & CC_ID_PART) == 0u8 {
                     kind = if inl {
                         InlineFor
                     } else {
@@ -562,25 +569,28 @@ extend Lexer {
     }
 
     fn line_comment(self: &mut Self) {
+        let bytes = self.bytes;
+        let n = bytes.len();
         let mut i = self.current;
         loop {
-            // Eight bytes at a time while none is '\n', '\r', NUL or at or above 0x80. The word read
-            // stays within SOURCE_PAD: `i` never passes the first NUL.
-            let w = word_at(unsafe (self.bytes.ptr() + i));
-            let lf = w ^ 0x0A0A0A0A0A0A0A0Au64;
-            let cr = w ^ 0x0D0D0D0D0D0D0D0Du64;
-            let ones = 0x0101010101010101u64;
-            let stop = w.wrapping_sub(ones) & ~w | lf.wrapping_sub(ones) & ~lf | cr.wrapping_sub(ones) & ~cr | w;
-            if (stop & 0x8080808080808080u64) == 0u64 {
-                i += 8;
-                continue;
+            // Eight bytes at a time while none is '\n', '\r', NUL or at or above 0x80.
+            if i + 8 <= n {
+                let w = word_at(bytes, i);
+                let lf = w ^ 0x0A0A0A0A0A0A0A0Au64;
+                let cr = w ^ 0x0D0D0D0D0D0D0D0Du64;
+                let ones = 0x0101010101010101u64;
+                let stop = w.wrapping_sub(ones) & ~w | lf.wrapping_sub(ones) & ~lf | cr.wrapping_sub(ones) & ~cr | w;
+                if (stop & 0x8080808080808080u64) == 0u64 {
+                    i += 8;
+                    continue;
+                }
             }
             let b = self.at(i);
             if b == b'\n' || b == b'\r' {
                 break;
             }
             if b == b'\0' {
-                if i >= self.bytes.len() {
+                if i >= n {
                     break;
                 }
                 self.error_at(i, 1, "NUL byte is not allowed in comments");
@@ -1093,7 +1103,7 @@ extend Lexer {
                         while j < self.bytes.len() && is_id_part_byte(self.at(j)) {
                             j = j + 1;
                         }
-                        if saw_digit && num_suffix_kind(unsafe (self.bytes.ptr() + i), j - i) == 0 {
+                        if saw_digit && num_suffix_kind(self.bytes.slice(i, j)) == 0 {
                             i = j;
                             suffixed = true;
                             break;
@@ -1147,7 +1157,7 @@ extend Lexer {
                         while is_id_part_byte(self.peek_byte()) {
                             self.current += 1;
                         }
-                        if num_suffix_kind(unsafe (self.bytes.ptr() + sfx), self.current - sfx) != 1 {
+                        if num_suffix_kind(self.bytes.slice(sfx, self.current)) != 1 {
                             error_at = sfx;
                             error = "a hexadecimal float takes only an 'f32' or 'f64' suffix";
                         }
@@ -1225,7 +1235,7 @@ extend Lexer {
             while is_id_part_byte(self.peek_byte()) {
                 self.current += 1;
             }
-            let k = num_suffix_kind(unsafe (self.bytes.ptr() + sfx_start), self.current - sfx_start);
+            let k = num_suffix_kind(self.bytes.slice(sfx_start, self.current));
             if k < 0 {
                 if error_at == USIZE_MAX {
                     error_at = sfx_start;
