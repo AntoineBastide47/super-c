@@ -206,6 +206,8 @@ pub(package) struct Stated {
     pub(package) neqs: Vector<u64>,
     pub(package) lits: Vector<u64>,
     pub(package) ends: Vector<u32>,
+    pub(package) has_mul: bool,
+    pub(package) has_app: bool,
 }
 
 extend Stated {
@@ -217,6 +219,8 @@ extend Stated {
             neqs: Vector::<u64>::new(),
             lits: Vector::<u64>::new(),
             ends: Vector::<u32>::new(),
+            has_mul: false,
+            has_app: false,
         };
     }
 
@@ -227,6 +231,8 @@ extend Stated {
         self.neqs.clear_copy();
         self.lits.clear_copy();
         self.ends.clear_copy();
+        self.has_mul = false;
+        self.has_app = false;
     }
 
     pub(package) fn shrink(self: &mut Self) {
@@ -241,8 +247,98 @@ extend Stated {
     }
 }
 
+const ST_NO_OPND_MASK: u64 = 1u64 << T_INT as u64 | 1u64 << T_BOOL as u64 | 1u64 << T_VAR as u64 | 1u64 << T_MREF as u64 | 1u64 << T_PREF as u64;
+const ST_LIN_OP_MASK: u64 = 1u64 << T_ADD as u64 | 1u64 << T_SUB as u64 | 1u64 << T_NEG as u64 | 1u64 << T_MUL as u64;
+
+@always_inline
+const fn mark_atom_flags(tm: &Terms, st: &mut Stated, atom: u32) {
+    let x = tm.ref_at(atom);
+    if (ST_NO_OPND_MASK >> (x.op & 63) as u64 & 1u64) == 0 {
+        st.has_app = true;
+        if x.op == T_MUL && tm.ref_at(x.a).op != T_INT && tm.ref_at(x.b).op != T_INT {
+            st.has_mul = true;
+        }
+    }
+}
+
 // The row `a - b + off <= 0` into `st`. False when the form does not fit.
 fn add_le(tm: &Terms, st: &mut Stated, a: u32, b: u32, off: i64, lin: &mut Vector<LinTerm>, stack: &mut Vector<LinTerm>) bool {
+    let xa = tm.ref_at(a);
+    let xb = tm.ref_at(b);
+    let opa = xa.op;
+    let opb = xb.op;
+    // Fast path for non-linear atoms and integer constants (no `lin_form`, no `merge_terms`).
+    let lin_a = (ST_LIN_OP_MASK >> (opa & 63) as u64 & 1u64) != 0;
+    let lin_b = (ST_LIN_OP_MASK >> (opb & 63) as u64 & 1u64) != 0;
+    if !lin_a && !lin_b {
+        let mut k = Num { raw: off as u64 << 1 };
+        if opa == T_INT {
+            let va = tm.num(xa);
+            if likely((va.raw & 1) == 0) {
+                if let Some(s) = (k.raw as i64).checked_add(va.raw as i64) {
+                    k = Num { raw: s as u64 };
+                } else if let Some(s2) = ck(k.checked_add(&va)) {
+                    k = s2;
+                } else {
+                    return false;
+                }
+            } else if let Some(s2) = ck(k.checked_add(&va)) {
+                k = s2;
+            } else {
+                return false;
+            }
+        }
+        if opb == T_INT {
+            let vb = tm.num(xb);
+            if likely((k.raw & 1) == 0 && (vb.raw & 1) == 0) {
+                if let Some(s) = (k.raw as i64).checked_sub(vb.raw as i64) {
+                    k = Num { raw: s as u64 };
+                } else if let Some(s2) = ck(k.checked_sub(&vb)) {
+                    k = s2;
+                } else {
+                    return false;
+                }
+            } else if let Some(s2) = ck(k.checked_sub(&vb)) {
+                k = s2;
+            } else {
+                return false;
+            }
+        }
+        let start = st.pool.len() as u32;
+        if opa != T_INT && opb != T_INT {
+            if a == b {
+                st.rows.push(Row { k: k, start: start, len: 0 });
+                return true;
+            }
+            let one = Num { raw: 2u64 };
+            let neg1 = Num { raw: 0xFFFFFFFFFFFFFFFEu64 };
+            if a < b {
+                st.pool.push(LinTerm { c: one, atom: a });
+                st.pool.push(LinTerm { c: neg1, atom: b });
+            } else {
+                st.pool.push(LinTerm { c: neg1, atom: b });
+                st.pool.push(LinTerm { c: one, atom: a });
+            }
+            mark_atom_flags(tm, st, a);
+            mark_atom_flags(tm, st, b);
+            st.rows.push(Row { k: k, start: start, len: 2 });
+            return true;
+        }
+        if opa != T_INT {
+            st.pool.push(LinTerm { c: Num { raw: 2u64 }, atom: a });
+            mark_atom_flags(tm, st, a);
+            st.rows.push(Row { k: k, start: start, len: 1 });
+            return true;
+        }
+        if opb != T_INT {
+            st.pool.push(LinTerm { c: Num { raw: 0xFFFFFFFFFFFFFFFEu64 }, atom: b });
+            mark_atom_flags(tm, st, b);
+            st.rows.push(Row { k: k, start: start, len: 1 });
+            return true;
+        }
+        st.rows.push(Row { k: k, start: start, len: 0 });
+        return true;
+    }
     lin.clear_copy();
     let mut k = wide(off);
     if !lin_form(tm, a, Num::one(), &mut k, lin, stack) || !lin_form(tm, b, wide(-1), &mut k, lin, stack) {
@@ -256,10 +352,44 @@ fn add_le(tm: &Terms, st: &mut Stated, a: u32, b: u32, off: i64, lin: &mut Vecto
         },
     };
     let start = st.pool.len() as u32;
+    let lp = lin.as_ptr();
     for j in 0..e {
-        st.pool.push(lin[j]);
+        let lt = unsafe lp[j];
+        st.pool.push(lt);
+        mark_atom_flags(tm, st, lt.atom);
     }
     st.rows.push(Row { k: k, start: start, len: e as u32 });
+    return true;
+}
+
+// Emit both `a - b <= 0` and `b - a <= 0` for integer equality `a == b` by negating the first row directly.
+fn add_eq_rows(tm: &Terms, st: &mut Stated, a: u32, b: u32, lin: &mut Vector<LinTerm>, stack: &mut Vector<LinTerm>) bool {
+    if !add_le(tm, st, a, b, 0, lin, stack) {
+        return false;
+    }
+    let r0 = st.rows[st.rows.len() - 1];
+    let nk = if likely((r0.k.raw & 1) == 0 && r0.k.raw != 1u64 << 63) {
+        Num { raw: 0u64.wrapping_sub(r0.k.raw) }
+    } else if let Some(v) = ck(Num::zero().checked_sub(&r0.k)) {
+        v
+    } else {
+        return false;
+    };
+    let len = r0.len as usize;
+    let start2 = st.pool.len() as u32;
+    st.pool.reserve(len);
+    for j in 0..len {
+        let lt = unsafe st.pool.as_ptr()[r0.start as usize + j];
+        let nc = if likely((lt.c.raw & 1) == 0 && lt.c.raw != 1u64 << 63) {
+            Num { raw: 0u64.wrapping_sub(lt.c.raw) }
+        } else if let Some(v) = ck(Num::zero().checked_sub(&lt.c)) {
+            v
+        } else {
+            return false;
+        };
+        st.pool.push(LinTerm { c: nc, atom: lt.atom });
+    }
+    st.rows.push(Row { k: nk, start: start2, len: r0.len });
     return true;
 }
 
@@ -296,7 +426,7 @@ pub(package) fn state_lit(tm: &Terms, st: &mut Stated, l: u64, lin: &mut Vector<
     }
     if (x.op == T_EQ || x.op == T_NE) && ints {
         if x.op == T_EQ == pos {
-            if !add_le(tm, st, x.a, x.b, 0, lin, stack) || !add_le(tm, st, x.b, x.a, 0, lin, stack) {
+            if !add_eq_rows(tm, st, x.a, x.b, lin, stack) {
                 return false;
             }
             st.eqs.push(pair(x.a, x.b));
@@ -413,6 +543,11 @@ pub(package) struct Lrat {
     val: Vector<u8>, // 0 unset, 1 true, 2 false (always all-0 between steps)
     touched: Vector<u32>,
     touched_len: usize,
+    step_hints: Vector<u64>, // batch: hs << 32 | used_nh per derived step (for backward core extraction)
+    step_used: Vector<u16>,
+    orig_used: Vector<u16>,
+    core_stamp: u16,
+    pub(package) core_valid: bool,
     pub(package) cnf: *const Cnf,
     orig_n: u32,
     ok: bool,
@@ -428,6 +563,11 @@ extend Lrat {
             val: Vector::<u8>::new(),
             touched: Vector::<u32>::new(),
             touched_len: 0,
+            step_hints: Vector::<u64>::new(),
+            step_used: Vector::<u16>::new(),
+            orig_used: Vector::<u16>::new(),
+            core_stamp: 0,
+            core_valid: false,
             cnf: null,
             orig_n: 0,
             ok: false,
@@ -436,25 +576,63 @@ extend Lrat {
         };
     }
 
+    fn bump_core_stamp(self: &mut Self, orig_n: usize, nsteps: usize) u16 {
+        self.core_stamp = self.core_stamp.wrapping_add(1);
+        if unlikely(self.core_stamp == 0) {
+            zero_vec(&mut self.orig_used);
+            zero_vec(&mut self.step_used);
+            self.core_stamp = 1;
+        }
+        if self.orig_used.len() <= orig_n {
+            vec_grow_zero_u16(&mut self.orig_used, orig_n + 1);
+        }
+        if self.step_used.len() < nsteps {
+            vec_grow_zero_u16(&mut self.step_used, nsteps);
+        }
+        return self.core_stamp;
+    }
+
+    pub(package) const fn orig_used_in(self: &Self, c0: u32, c1: u32) bool {
+        if !self.core_valid || c0 >= c1 {
+            return false;
+        }
+        let n = self.orig_used.len();
+        let hi = (c1 as usize).min(n);
+        let p = self.orig_used.as_ptr();
+        let st = self.core_stamp;
+        let mut i = c0 as usize;
+        while i < hi {
+            if unsafe p[i] == st {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
     // Whether any buffer dirtied enough physical pages to warrant tail decommit on pool return.
     pub(package) const fn needs_shrink(self: &Self) bool {
-        return self.cl_lits.len() > 131072 || self.spans.len() > 65536 || self.val.len() > 131072;
+        return self.cl_lits.len() > 131072 || self.spans.len() > 65536 || self.val.len() > 131072 || self.step_hints.len() > 65536;
     }
 
     // Tighter threshold for light-tier pool slots so wide light pools stay low-RSS between blasts.
     pub(package) const fn needs_shrink_light(self: &Self) bool {
-        return self.cl_lits.len() > 65536 || self.spans.len() > 32768 || self.val.len() > 65536;
+        return self.cl_lits.len() > 65536 || self.spans.len() > 32768 || self.val.len() > 65536 || self.step_hints.len() > 32768;
     }
 
     pub(package) fn shrink(self: &mut Self, tight: bool) {
-        let keep: usize = pick(tight, 32768, 65536);
+        let keep: usize = pick(tight, 16384, 65536);
         let va_cap: usize = pick(tight, 32 * 1024 * 1024, 32 * 1024 * 1024);
         let va_lits: usize = pick(tight, 64 * 1024 * 1024, 64 * 1024 * 1024);
         vec_decommit_keep(&mut self.spans, keep, va_cap);
         vec_decommit_keep(&mut self.cl_lits, keep, va_lits);
         vec_decommit_keep(&mut self.val, keep, va_cap);
         vec_decommit_keep(&mut self.touched, keep, 8 * 1024 * 1024);
+        vec_decommit_keep(&mut self.step_hints, keep, va_cap);
+        vec_decommit_keep(&mut self.step_used, keep, va_cap);
+        vec_decommit_keep(&mut self.orig_used, keep, va_cap);
         self.touched_len = 0;
+        self.core_valid = false;
         self.cnf = null;
         self.orig_n = 0;
         self.ok = false;
@@ -466,6 +644,7 @@ extend Lrat {
     pub(package) const fn begin(self: &mut Self, cnf: &Cnf) {
         self.cnf = cnf;
         self.orig_n = cnf.ends_len as u32;
+        self.core_valid = false;
         self.ok = false;
         self.derived_empty = false;
         self.step_holds = false;
@@ -547,6 +726,9 @@ extend Lrat {
             self.ok = false;
             return;
         }
+        if self.core_valid && h <= m && h as usize < self.orig_used.len() {
+            unsafe self.orig_used.as_mut_ptr()[h as usize] = self.core_stamp;
+        }
         if unlikely(res == NONE) {
             self.step_holds = true;
             return;
@@ -593,6 +775,8 @@ extend Lrat {
         }
         self.spans.clear_copy();
         self.cl_lits.clear_copy();
+        let _ = self.bump_core_stamp(self.orig_n as usize, 0);
+        self.core_valid = true;
         self.ok = true;
         self.derived_empty = false;
         self.step_holds = false;
@@ -664,6 +848,8 @@ extend Lrat {
     fn check_raw(self: &mut Self, cnf: &Cnf, pf_p: *const u32, pf_len: usize) bool {
         let m = cnf.ends_len as u32;
         self.spans.clear_copy();
+        self.step_hints.clear_copy();
+        self.core_valid = false;
         let nv = cnf.nv as usize;
         let nl = 2 * nv;
         let nl32 = nl as u32;
@@ -718,8 +904,10 @@ extend Lrat {
                 }
             }
             let sp_p = self.spans.as_ptr();
+            let mut used_nh: usize = 0;
             if !holds {
                 for j in hs..hs + nh {
+                    used_nh = j - hs + 1;
                     let h = unsafe pf_p[j];
                     if unlikely(h == 0 || h >= id) {
                         self.undo();
@@ -763,9 +951,43 @@ extend Lrat {
                 return false;
             }
             if n == 0 {
+                // Backward reachability from the empty clause over verified LRAT hints -> exact UNSAT core.
+                let nsteps = self.spans.len();
+                let now = self.bump_core_stamp(m as usize, nsteps);
+                let oup = self.orig_used.as_mut_ptr();
+                let sup = self.step_used.as_mut_ptr();
+                for j in hs..hs + used_nh {
+                    let h = unsafe pf_p[j];
+                    if h <= m {
+                        unsafe oup[h as usize] = now;
+                    } else {
+                        unsafe sup[(h - m - 1) as usize] = now;
+                    }
+                }
+                let shp = self.step_hints.as_ptr();
+                let mut si = nsteps;
+                while si > 0 {
+                    si -= 1;
+                    if unsafe sup[si] != now {
+                        continue;
+                    }
+                    let sh = unsafe shp[si];
+                    let sh_hs = (sh >> 32) as usize;
+                    let sh_nh = (sh & 0xFFFFFFFFu64) as usize;
+                    for j in sh_hs..sh_hs + sh_nh {
+                        let h = unsafe pf_p[j];
+                        if h <= m {
+                            unsafe oup[h as usize] = now;
+                        } else {
+                            unsafe sup[(h - m - 1) as usize] = now;
+                        }
+                    }
+                }
+                self.core_valid = true;
                 return true;
             }
             self.spans.push(ls as u64 << 32 | (ls + n) as u64);
+            self.step_hints.push(hs as u64 << 32 | used_nh as u64);
         }
         return false;
     }
@@ -967,9 +1189,16 @@ pub(package) struct Kernel {
     sub_now: u16,
     // The lemmas by their greatest literal (`subsumed`, intrusive list in `lwatch`); the first lemma
     // of the current refutation, and the earlier ones it used (`seal`).
-    lwatch_head: HashU64U32,
+    lwatch_h_stamp: Vector<u16>,
+    lwatch_h_val: Vector<u32>,
+    lwatch_h_now: u16,
+    lwatch_head: HashU64U32, // overflow only for literals `k0 >= LWATCH_FAST_CAP`
+    lwatch_has_ovf: bool,
+    sub_heads: Vector<u32>,
     lwatch_bm0: u64,
     lwatch_bm1: u64,
+    lwatch_bm2: u64,
+    lwatch_bm3: u64,
     lwatch_min_len: usize,
     call0: u32,
     lused: Vector<u32>,
@@ -977,6 +1206,8 @@ pub(package) struct Kernel {
     lused_now: u16,
     // What the skeleton holds of the current refutation (`seal`): its formulas, the lemmas before
     // `sk_lems`, and the earlier refutations' lemmas `lused` names before `sk_used`.
+    pub(package) last_blast_exact: bool,
+    pub(package) last_blast_fixed: Vector<u64>,
     sk_on: bool,
     sk_inc_on: bool,
     pub(package) sk_inc_gen: u32,
@@ -1089,13 +1320,14 @@ pub(package) const SEQ_AT: u64 = 3;
 pub(package) const SEQ_VIEWA: u64 = 10;
 
 // Whether term `t` applies sequence function `op` (`Prover::sq_of`).
+@inline
 pub(package) const fn seq_term(tm: &Terms, t: u32, op: u64) bool {
     let x = tm.ref_at(t);
     if x.op != T_CALL {
         return false;
     }
     let xk = tm.num_ref(x);
-    return xk.limb(0) == op && xk.limb(1) == 256 && *xk == Num::one().shl(72) + u64_val(op);
+    return xk.is_seq_tag() && xk.limb(0) == op;
 }
 
 // Whether `b` is the member that element read `a` (`SEQ_AT` of index `i`) names in view `v` of array `x`
@@ -1147,6 +1379,8 @@ extend Kernel {
             lwatch_head: HashU64U32::new(),
             lwatch_bm0: 0,
             lwatch_bm1: 0,
+            lwatch_bm2: 0,
+            lwatch_bm3: 0,
             lwatch_min_len: usize::MAX,
             call0: 0,
             lused: Vector::<u32>::new(),
@@ -1224,12 +1458,24 @@ extend Kernel {
         self.lused.clear_copy();
         self.sk_hyps.clear_copy();
         self.blits.clear_copy();
+        self.last_blast_exact = false;
+        self.last_blast_fixed.clear_copy();
         self.used.clear_copy();
         self.core_mark.clear_copy();
         self.seal_c.clear_copy();
-        self.lwatch_head.clear();
+        self.lwatch_h_now = self.lwatch_h_now.wrapping_add(1);
+        if unlikely(self.lwatch_h_now == 0) {
+            zero_vec(&mut self.lwatch_h_stamp);
+            self.lwatch_h_now = 1;
+        }
+        if self.lwatch_has_ovf {
+            self.lwatch_head.clear();
+            self.lwatch_has_ovf = false;
+        }
         self.lwatch_bm0 = 0;
         self.lwatch_bm1 = 0;
+        self.lwatch_bm2 = 0;
+        self.lwatch_bm3 = 0;
         self.lwatch_min_len = usize::MAX;
     }
 
@@ -1240,6 +1486,12 @@ extend Kernel {
         let tight = true;
         self.forget();
         self.lwatch_head.clear_keeping(16384);
+        if self.lwatch_h_stamp.len() > 32768 {
+            vec_decommit_keep(&mut self.lwatch_h_stamp, KEEP, VA_CAP);
+            vec_decommit_keep(&mut self.lwatch_h_val, KEEP, VA_CAP);
+            self.lwatch_h_now = 0;
+        }
+        vec_decommit_keep(&mut self.sub_heads, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.lwatch, KEEP, VA_CAP);
         self.sk.shrink(tight);
         self.bl.shrink(tight);
@@ -1335,14 +1587,39 @@ extend Kernel {
             let khi = kh >> 57 & 1;
             self.lwatch_bm0 |= kbit & khi.wrapping_sub(1);
             self.lwatch_bm1 |= kbit & 0u64.wrapping_sub(khi);
+            let kbit2 = 1u64 << (kh >> 51 & 63);
+            let khi2 = kh >> 50 & 1;
+            self.lwatch_bm2 |= kbit2 & khi2.wrapping_sub(1);
+            self.lwatch_bm3 |= kbit2 & 0u64.wrapping_sub(khi2);
             if hlen < self.lwatch_min_len {
                 self.lwatch_min_len = hlen;
             }
-            prev = (switch self.lwatch_head.get(&k0) {
-                Some(v) => *v,
-                None => NONE,
-            });
-            self.lwatch_head.insert(k0, id);
+            if k0 < 131072u64 {
+                let ki = k0 as usize;
+                if unlikely(self.lwatch_h_stamp.len() <= ki) {
+                    let ns = (ki + 1).max(self.lwatch_h_stamp.len() * 2).min(131072usize);
+                    vec_grow_zero_u16(&mut self.lwatch_h_stamp, ns);
+                    vec_grow_zero_u32(&mut self.lwatch_h_val, ns);
+                }
+                if self.lwatch_h_now == 0 {
+                    self.lwatch_h_now = 1;
+                }
+                let sp = self.lwatch_h_stamp.as_mut_ptr();
+                let vp = self.lwatch_h_val.as_mut_ptr();
+                if unsafe sp[ki] == self.lwatch_h_now {
+                    prev = unsafe vp[ki];
+                } else {
+                    unsafe sp[ki] = self.lwatch_h_now;
+                }
+                unsafe vp[ki] = id;
+            } else {
+                prev = (switch self.lwatch_head.get(&k0) {
+                    Some(v) => *v,
+                    None => NONE,
+                });
+                self.lwatch_head.insert(k0, id);
+                self.lwatch_has_ovf = true;
+            }
         }
         self.lwatch.push(LemmaWatch { next: prev, start: start, end: end, _pad: 0, mask: u64x2::from_array([m0, m1]) });
     }
@@ -1358,23 +1635,61 @@ extend Kernel {
         let lp = lits.as_ptr();
         let mut hm0: u64 = 0;
         let mut hm1: u64 = 0;
-        let mut max_ti: usize = 0;
-        for i in 0..n {
-            let x = unsafe lp[i];
-            let ti = (x >> 3) as usize;
-            if ti > max_ti {
-                max_ti = ti;
-            }
-            let h = x.wrapping_mul(0x9e3779b97f4a7c15u64);
-            let bit = 1u64 << (h >> 58);
-            let hi = h >> 57 & 1;
-            hm0 |= bit & hi.wrapping_sub(1);
-            hm1 |= bit & 0u64.wrapping_sub(hi);
-        }
+        let mut max_x: u64 = 0;
         let wbm0 = self.lwatch_bm0;
         let wbm1 = self.lwatch_bm1;
-        if (hm0 & wbm0) == 0 && (hm1 & wbm1) == 0 {
-            return false;
+        let use_watch = nlem > 24;
+        if use_watch {
+            self.sub_heads.clear_copy();
+            let lh_len = self.lwatch_h_stamp.len();
+            let lh_sp = self.lwatch_h_stamp.as_ptr();
+            let lh_vp = self.lwatch_h_val.as_ptr();
+            let lh_now = self.lwatch_h_now;
+            let has_ovf = self.lwatch_has_ovf;
+            let wbm2 = self.lwatch_bm2;
+            let wbm3 = self.lwatch_bm3;
+            for i in 0..n {
+                let x = unsafe lp[i];
+                max_x = pick(x > max_x, x, max_x);
+                let h = x.wrapping_mul(0x9e3779b97f4a7c15u64);
+                let bit = 1u64 << (h >> 58);
+                let hi = h >> 57 & 1;
+                let b0 = bit & hi.wrapping_sub(1);
+                let b1 = bit & 0u64.wrapping_sub(hi);
+                hm0 |= b0;
+                hm1 |= b1;
+                if (wbm0 & b0 | wbm1 & b1) != 0 {
+                    let bit2 = 1u64 << (h >> 51 & 63);
+                    let hi2 = h >> 50 & 1;
+                    if (wbm2 & (bit2 & hi2.wrapping_sub(1)) | wbm3 & (bit2 & 0u64.wrapping_sub(hi2))) != 0 {
+                        if likely(x < lh_len as u64) {
+                            if unsafe lh_sp[x as usize] == lh_now {
+                                self.sub_heads.push(unsafe lh_vp[x as usize]);
+                            }
+                        } else if unlikely(has_ovf) {
+                            if let Some(v) = self.lwatch_head.get(&x) {
+                                self.sub_heads.push(*v);
+                            }
+                        }
+                    }
+                }
+            }
+            if self.sub_heads.len() == 0 {
+                return false;
+            }
+        } else {
+            for i in 0..n {
+                let x = unsafe lp[i];
+                max_x = pick(x > max_x, x, max_x);
+                let h = x.wrapping_mul(0x9e3779b97f4a7c15u64);
+                let bit = 1u64 << (h >> 58);
+                let hi = h >> 57 & 1;
+                hm0 |= bit & hi.wrapping_sub(1);
+                hm1 |= bit & 0u64.wrapping_sub(hi);
+            }
+            if (hm0 & wbm0) == 0 && (hm1 & wbm1) == 0 {
+                return false;
+            }
         }
         let not_hmask = u64x2::from_array([~hm0, ~hm1]);
         let lwp = self.lwatch.as_ptr();
@@ -1382,21 +1697,72 @@ extend Kernel {
         let mut indexed = false;
         let mut now: u16 = 0;
         let mut found = false;
-        for i in 0..n {
-            let l0 = unsafe lp[i];
-            let lh = l0.wrapping_mul(0x9e3779b97f4a7c15u64);
-            let lbit = 1u64 << (lh >> 58);
-            let lhi = lh >> 57 & 1;
-            let hit = wbm0 & lbit & lhi.wrapping_sub(1) | wbm1 & lbit & 0u64.wrapping_sub(lhi);
-            if hit == 0 {
-                continue;
-            }
-            let mut cur = switch self.lwatch_head.get(&l0) {
-                Some(v) => *v,
-                None => {
+        if !use_watch {
+            for id in 0..nlem {
+                let lw = unsafe lwp[id];
+                let s = lw.start as usize;
+                let e = lw.end as usize;
+                if e.wrapping_sub(s) > n || simd::reduce_or(lw.mask & not_hmask) != 0 {
                     continue;
-                },
-            };
+                }
+                if !indexed {
+                    let max_ti = (max_x >> 3) as usize;
+                    self.sub_now = self.sub_now.wrapping_add(1);
+                    if self.sub_now == 0 {
+                        zero_vec(&mut self.sub_stamp);
+                        self.sub_now = 1;
+                    }
+                    now = self.sub_now;
+                    if self.sub_stamp.len() <= max_ti {
+                        vec_grow_zero_u16(&mut self.sub_stamp, max_ti + 1);
+                        self.sub_bits.resize_default(max_ti + 1);
+                    }
+                    let stp = self.sub_stamp.as_mut_ptr();
+                    let btp = self.sub_bits.as_mut_ptr();
+                    for j in 0..n {
+                        let l = unsafe lp[j];
+                        let ti = (l >> 3) as usize;
+                        let bit = 1u8 << (l & 7) as u8;
+                        let prev = pick(unsafe stp[ti] == now, unsafe btp[ti], 0u8);
+                        unsafe stp[ti] = now;
+                        unsafe btp[ti] = prev | bit;
+                    }
+                    indexed = true;
+                }
+                let slen = self.sub_stamp.len();
+                let stp = self.sub_stamp.as_ptr();
+                let btp = self.sub_bits.as_ptr();
+                let mut all = true;
+                for q in s..e {
+                    let target = unsafe lemp[q];
+                    let ti = (target >> 3) as usize;
+                    if ti >= slen || unsafe stp[ti] != now || (unsafe btp[ti] & 1u8 << (target & 7) as u8) == 0 {
+                        all = false;
+                        break;
+                    }
+                }
+                if all {
+                    let idu = id as u32;
+                    if idu >= self.call0 {
+                        return true;
+                    }
+                    if self.lused_stamp.len() <= id {
+                        vec_grow_zero_u16(&mut self.lused_stamp, nlem);
+                    }
+                    let lup = self.lused_stamp.as_mut_ptr();
+                    if unsafe lup[id] != self.lused_now {
+                        unsafe lup[id] = self.lused_now;
+                        self.lused.push(idu);
+                    }
+                    found = true;
+                }
+            }
+            return found;
+        }
+        let nheads = self.sub_heads.len();
+        let shp = self.sub_heads.as_ptr();
+        for hi in 0..nheads {
+            let mut cur = unsafe shp[hi];
             for _w in 0..nlem {
                 if cur == NONE {
                     break;
@@ -1406,12 +1772,13 @@ extend Kernel {
                 cur = lw.next;
                 let s = lw.start as usize;
                 let e = lw.end as usize;
-                if e - s > n || simd::reduce_or(lw.mask & not_hmask) != 0 {
+                if e.wrapping_sub(s) > n || simd::reduce_or(lw.mask & not_hmask) != 0 {
                     continue;
                 }
                 let mut all = true;
-                if e - s != 1 {
+                if e.wrapping_sub(s) != 1 {
                     if !indexed {
+                        let max_ti = (max_x >> 3) as usize;
                         self.sub_now = self.sub_now.wrapping_add(1);
                         if self.sub_now == 0 {
                             zero_vec(&mut self.sub_stamp);
@@ -1428,12 +1795,9 @@ extend Kernel {
                             let l = unsafe lp[j];
                             let ti = (l >> 3) as usize;
                             let bit = 1u8 << (l & 7) as u8;
-                            if unsafe stp[ti] == now {
-                                unsafe btp[ti] = unsafe btp[ti] | bit;
-                            } else {
-                                unsafe stp[ti] = now;
-                                unsafe btp[ti] = bit;
-                            }
+                            let prev = pick(unsafe stp[ti] == now, unsafe btp[ti], 0u8);
+                            unsafe stp[ti] = now;
+                            unsafe btp[ti] = prev | bit;
                         }
                         indexed = true;
                     }
@@ -1457,8 +1821,9 @@ extend Kernel {
                     if self.lused_stamp.len() <= id {
                         vec_grow_zero_u16(&mut self.lused_stamp, nlem);
                     }
-                    if self.lused_stamp[id] != self.lused_now {
-                        self.lused_stamp.set(id, self.lused_now);
+                    let lup = self.lused_stamp.as_mut_ptr();
+                    if unsafe lup[id] != self.lused_now {
+                        unsafe lup[id] = self.lused_now;
                         self.lused.push(idu);
                     }
                     found = true;
@@ -1472,16 +1837,20 @@ extend Kernel {
     pub(package) fn state(self: &mut Self, tm: &Terms, lits: &Vector<u64>) Option<Built> {
         let mut b = replace(&mut self.st_scratch, Built::new());
         b.clear();
-        b.st.ends.reserve(4 * lits.len());
-        for j in 0..lits.len() {
-            if !state_lit(tm, &mut b.st, lits[j], &mut self.row, &mut self.stack) {
+        let n = lits.len();
+        vec_prep_u32(&mut b.st.ends, 4 * n);
+        let ep = b.st.ends.as_mut_ptr();
+        let lp = lits.as_ptr();
+        for j in 0..n {
+            if !state_lit(tm, &mut b.st, unsafe lp[j], &mut self.row, &mut self.stack) {
                 self.st_scratch = b;
                 return None;
             }
-            b.st.ends.push(b.st.rows.len() as u32);
-            b.st.ends.push(b.st.eqs.len() as u32);
-            b.st.ends.push(b.st.neqs.len() as u32);
-            b.st.ends.push(b.st.lits.len() as u32);
+            let base = j << 2;
+            unsafe ep[base] = b.st.rows.len() as u32;
+            unsafe ep[base + 1] = b.st.eqs.len() as u32;
+            unsafe ep[base + 2] = b.st.neqs.len() as u32;
+            unsafe ep[base + 3] = b.st.lits.len() as u32;
         }
         b.lits.extend_copy(lits);
         return Some(b);
@@ -1637,6 +2006,8 @@ extend Kernel {
     pub(package) fn blast(self: &mut Self, tm: &Terms, lits: &Vector<u64>) bool {
         self.bl.reset(true);
         self.blits.clear_copy();
+        self.last_blast_exact = false;
+        self.last_blast_fixed.clear_copy();
         self.blits.extend_copy(lits);
         return self.bl.assert_tlits(tm, lits);
     }
@@ -1646,6 +2017,8 @@ extend Kernel {
         self.bl.reset(true);
         self.bl.abst_on = true;
         self.blits.clear_copy();
+        self.last_blast_exact = false;
+        self.last_blast_fixed.clear_copy();
         self.blits.extend_copy(lits);
         return self.bl.assert_tlits(tm, lits);
     }
@@ -1684,13 +2057,36 @@ extend Kernel {
         return self.lr.proved() && self.lr.cnf == (&self.bl.cnf) as *const Cnf;
     }
 
-    // Whether online LRAT refuted `blast`; then their literals are a lemma.
+    // Extract the subset of `self.blits` whose assertion clauses (or leaf-fixing aliases) were used
+    // in the verified LRAT refutation into `self.have`. Falls back to all of `self.blits` if empty.
+    fn extract_blast_core(self: &mut Self) {
+        self.have.clear_copy();
+        self.last_blast_fixed.clear_copy();
+        let nb = self.blits.len();
+        let exact = self.lr.core_valid && self.bl.blit_span.len() == nb;
+        if exact {
+            for j in 0..nb {
+                let sp = self.bl.blit_span[j];
+                if sp == BLIT_FIXED {
+                    self.have.push(self.blits[j]);
+                    self.last_blast_fixed.push(self.blits[j]);
+                } else if self.lr.orig_used_in((sp >> 32) as u32, (sp & 0xFFFFFFFFu64) as u32) {
+                    self.have.push(self.blits[j]);
+                }
+            }
+        }
+        self.last_blast_exact = exact && self.have.len() != 0;
+        if self.have.len() == 0 {
+            self.have.extend_copy(&self.blits);
+        }
+    }
+
+    // Whether online LRAT refuted `blast`; then its UNSAT-core literals are a lemma.
     pub(package) fn blast_lemma_lr(self: &mut Self) bool {
         if !self.lr.proved() || self.lr.cnf != (&self.bl.cnf) as *const Cnf {
             return false;
         }
-        self.have.clear_copy();
-        self.have.extend_copy(&self.blits);
+        self.extract_blast_core();
         self.accept_have();
         return true;
     }
@@ -1706,13 +2102,12 @@ extend Kernel {
         return self.lr.proved() && self.lr.cnf == (&self.sk.cnf) as *const Cnf;
     }
 
-    // Whether `proof` refutes the clauses of `blast`; then their literals are a lemma.
+    // Whether `proof` refutes the clauses of `blast`; then its UNSAT-core literals are a lemma.
     pub(package) fn blast_lemma(self: &mut Self, proof: &Vector<u32>) bool {
         if !self.lr.check(&self.bl.cnf, proof) {
             return false;
         }
-        self.have.clear_copy();
-        self.have.extend_copy(&self.blits);
+        self.extract_blast_core();
         self.accept_have();
         return true;
     }

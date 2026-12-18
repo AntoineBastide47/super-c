@@ -127,6 +127,55 @@ pub(package) const fn is_prelude_len_call(pkg: *const loader::Package, b: &ir::C
     return src.slice(ns.start as usize, ns.end as usize) == "len";
 }
 
+pub(package) const VIEW_NONE: u8 = 0;
+pub(package) const VIEW_SHARED: u8 = 1;
+pub(package) const VIEW_MUT: u8 = 2;
+
+/// Whether `t` calls a prelude view getter (`as_slice`, `as_mut_slice`, `as_str`) whose result has
+/// `result.len() == self.len()` and writes no memory: `VIEW_SHARED` for `&self` getters, `VIEW_MUT`
+/// for `&mut self` getters, else `VIEW_NONE`.
+pub(package) const fn is_prelude_view_call(pkg: *const loader::Package, b: &ir::CoreBody, t: &ir::Terminator) u8 {
+    if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE || t.args_len != 1 || t.dests_len != 1 {
+        return VIEW_NONE;
+    }
+    let pk = unsafe &*pkg;
+    let md = pk.modules.at(t.callee.module as usize);
+    if !md.prelude {
+        return VIEW_NONE;
+    }
+    let da = unsafe &*pk.module_ast_const(t.callee.module);
+    let nd = da.at_const(t.callee.node);
+    if nd.kind != NodeKind::NODE_FUNCTION {
+        return VIEW_NONE;
+    }
+    if b.operand(b.oper_arg(t.args_start as usize)).kind == ir::OP_CONST {
+        return VIEW_NONE;
+    }
+    let ns = da.at_const(da.ext_name(t.callee.node)).as_data.name.text;
+    let src = md.source.as_str();
+    let name = src.slice(ns.start as usize, ns.end as usize);
+    let mp = md.path.as_str();
+    if name == "as_slice" {
+        if mp == "__std::vector" || mp == "std::vector" || mp == "__std::slice" || mp == "std::slice" || mp == "__std::array" || mp == "std::array" || mp == "__std::static_vector" || mp == "std::static_vector" {
+            return VIEW_SHARED;
+        }
+        return VIEW_NONE;
+    }
+    if name == "as_mut_slice" {
+        if mp == "__std::vector" || mp == "std::vector" || mp == "__std::array" || mp == "std::array" || mp == "__std::static_vector" || mp == "std::static_vector" {
+            return VIEW_MUT;
+        }
+        return VIEW_NONE;
+    }
+    if name == "as_str" {
+        if mp == "__std::string" || mp == "std::string" {
+            return VIEW_SHARED;
+        }
+        return VIEW_NONE;
+    }
+    return VIEW_NONE;
+}
+
 /// Whether argument `i` of call `t` is an elided automatic borrow that the callee changes: a place of
 /// the value's type (`v` of `v.pop()`) for a parameter the callee declares `&mut`.
 pub(package) const fn elided_mut(pkg: *const loader::Package, b: &ir::CoreBody, t: &ir::Terminator, i: u32) bool {

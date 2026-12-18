@@ -799,8 +799,11 @@ extend Path {
 // the parts `stated` reaches, and per boolean term the other sides of the equalities of booleans among the
 // facts' conjuncts that name it.
 struct StatedIx {
-    parts: HashU32Set,
-    eq_head: HybridU32Map,
+    parts_stamp: Vector<u16>,
+    parts_now: u16,
+    eq_stamp: Vector<u16>,
+    eq_head: Vector<u32>,
+    eq_now: u16,
     eq_val: Vector<u32>,
     eq_next: Vector<u32>,
     stack: Vector<u64>,
@@ -810,8 +813,11 @@ struct StatedIx {
 extend StatedIx {
     const fn new() StatedIx {
         return StatedIx {
-            parts: HashU32Set::new(),
-            eq_head: HybridU32Map::new(),
+            parts_stamp: Vector::<u16>::new(),
+            parts_now: 0,
+            eq_stamp: Vector::<u16>::new(),
+            eq_head: Vector::<u32>::new(),
+            eq_now: 0,
             eq_val: Vector::<u32>::new(),
             eq_next: Vector::<u32>::new(),
             stack: Vector::<u64>::new(),
@@ -819,20 +825,77 @@ extend StatedIx {
         };
     }
 
-    const fn clear(self: &mut Self) {
-        self.parts.clear();
-        self.eq_head.clear();
+    fn clear_for(self: &mut Self, nt: usize) {
+        if self.parts_stamp.len() < nt {
+            vec_grow_zero_u16(&mut self.parts_stamp, nt);
+        }
+        if self.eq_stamp.len() < nt {
+            vec_grow_zero_u16(&mut self.eq_stamp, nt);
+            self.eq_head.resize_default(nt);
+        }
+        self.parts_now = self.parts_now.wrapping_add(1);
+        if unlikely(self.parts_now == 0) {
+            zero_vec(&mut self.parts_stamp);
+            self.parts_now = 1;
+        }
+        self.eq_now = self.eq_now.wrapping_add(1);
+        if unlikely(self.eq_now == 0) {
+            zero_vec(&mut self.eq_stamp);
+            self.eq_now = 1;
+        }
         self.eq_val.clear_copy();
         self.eq_next.clear_copy();
         self.stack.clear_copy();
         self.cs.clear_copy();
     }
 
+    @inline
+    const fn has_part(self: &Self, t: u32) bool {
+        let i = t as usize;
+        return i < self.parts_stamp.len() && self.parts_stamp[i] == self.parts_now;
+    }
+
+    @inline
+    fn add_part(self: &mut Self, t: u32) {
+        let i = t as usize;
+        if unlikely(i >= self.parts_stamp.len()) {
+            vec_grow_zero_u16(&mut self.parts_stamp, i + 1);
+        }
+        self.parts_stamp.set(i, self.parts_now);
+    }
+
+    @inline
+    const fn eq_of(self: &Self, t: u32) u32 {
+        let i = t as usize;
+        if i < self.eq_stamp.len() && self.eq_stamp[i] == self.eq_now {
+            return self.eq_head[i];
+        }
+        return NONE;
+    }
+
+    @inline
+    fn set_eq(self: &mut Self, t: u32, idx: u32) {
+        let i = t as usize;
+        if unlikely(i >= self.eq_stamp.len()) {
+            vec_grow_zero_u16(&mut self.eq_stamp, i + 1);
+            self.eq_head.resize_default(i + 1);
+        }
+        self.eq_stamp.set(i, self.eq_now);
+        self.eq_head.set(i, idx);
+    }
+
     fn shrink(self: &mut Self) {
-        const KEEP: usize = 65536;
+        const KEEP: usize = 16384;
         const VA_CAP: usize = 8 * 1024 * 1024;
-        self.parts.clear_keeping(16384);
-        self.eq_head.clear_keeping(4096);
+        if self.parts_stamp.len() > 8192 {
+            vec_decommit_keep(&mut self.parts_stamp, KEEP, VA_CAP);
+            self.parts_now = 0;
+        }
+        if self.eq_stamp.len() > 8192 {
+            vec_decommit_keep(&mut self.eq_stamp, KEEP, VA_CAP);
+            vec_decommit_keep(&mut self.eq_head, KEEP, VA_CAP);
+            self.eq_now = 0;
+        }
         vec_decommit_keep(&mut self.eq_val, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.eq_next, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.stack, KEEP, VA_CAP);
@@ -940,7 +1003,7 @@ const SPLIT_PARTS: u32 = 16;
 // 21,529 steps, but one that takes 161,043 (`memcmp_eq`), whose fact the merged walk keeps too.
 const FACTS_WALK: u32 = 32768;
 const FACTS_WALK_ONLY: u32 = 4096;
-const FACTS_BUDGET: u32 = 1200000;
+const FACTS_BUDGET: u32 = 64000;
 // The same for a body with obligations: ML-KEM's largest takes 49,213.
 const PROOF_WALK: u32 = 262144;
 // The walk steps per block of the merged walk (`merge_paths`): it visits each block about once (the
@@ -1009,6 +1072,7 @@ const FACT_STEPS: u32 = 16000;
 const FACT_STEPS_ONLY: u32 = 4000;
 const FACT_STEPS_BOUNDS: u32 = 8000;
 const FACT_BODY_CAP: u32 = 1200000;
+const FACT_ONLY_BODY_CAP: u32 = 64000;
 // The fact sets of the paths that proved one goal (`oblige`) that a later path's facts are checked
 // against: each check scans them all, so a body of many paths (a merge after the exact walk's cap) would
 // scan a list as long as its paths.
@@ -1026,6 +1090,7 @@ const SEQ_NEAR_STEPS: u32 = 30000;
 // The steps of an equality of sequences without the path's struct invariants (`holds_at`): one that holds
 // takes at most 15k in the compiler build, where the ones that fail at STAGE_STEPS took 350k.
 const NOINV_STEPS: u32 = 30000;
+const BITS_PROBE_STEPS: u32 = 64000;
 // The held atoms a read of an invariant may lie inside (`held_cover`), the latest first.
 const OMI_ATOMS: usize = 16;
 // The steps of a struct's invariant without the path's equalities of sequences (`holds_at`): one that holds
@@ -1057,12 +1122,9 @@ fn push_uniq<T: Eq>(v: &mut Vector<T>, x: T) {
 // Clear a Map, dropping its backing table when the body that just finished filled it past `max_len`.
 // (`Map::clear` retains large tables whenever `cap <= 8 * len` at clear time.)
 fn reset_map<K: Hash + Eq, V>(m: &mut Map<K, V>, max_len: usize) {
-    if m.len() == 0 {
-        return;
-    }
-    if m.len() > max_len * 4 {
+    if m.capacity() > max_len {
         *m = Map::<K, V>::new();
-    } else {
+    } else if m.len() != 0 {
         m.clear();
     }
 }
@@ -1089,6 +1151,8 @@ const TF_DERIVED: u32 = 1u32 << 17;
 const TF_LATE: u32 = 1u32 << 18;
 const TF_OV_DEFD: u32 = 1u32 << 19;
 const TF_SPEC_TOTAL: u32 = 1u32 << 20;
+const TF_HAS_DEF: u32 = 1u32 << 21;
+const TF_INV_FACT: u32 = 1u32 << 22;
 
 // Deferred pure `spec fn` unfolding record captured for on-demand WHNF unfolding.
 struct LazySpec {
@@ -1421,6 +1485,10 @@ struct ProverScratch {
     cone_stamp: Vector<u16>,
     cone_now: u16,
     cone_keep: Vector<bool>,
+    cone_vstamp: Vector<u16>,
+    cone_vnow: u16,
+    cone_voff: Vector<u32>,
+    cone_vbuf: Vector<u32>,
     inst_stamp: Vector<u16>,
     inst_pol: Vector<u8>,
     inst_now: u16,
@@ -1451,11 +1519,29 @@ struct ProverScratch {
     s_u64_b: Vector<u64>,
     gs_eq: HashU32U32,
     gs_seen: HashU32Set,
+    // Persistent per-worker AST/type query caches (immutable package AST, never cleared across bodies).
+    clause_cache: HashU64U32,
+    ty_inst_cache: HashU64U32,
+    frozen_cache: HashU64U32,
+    no_cell_cache: HashU64U32,
+    holds_owned_cache: HashU64U32,
+    enum_explicit_cache: HashU64U32,
+    inv_method_cache: Map<u64, u64>,
 }
 
 extend ProverScratch {
-    const fn new() ProverScratch {
-        return ProverScratch { gs_eq: HashU32U32::new(), gs_seen: HashU32Set::new() };
+    fn new() ProverScratch {
+        return ProverScratch {
+            gs_eq: HashU32U32::new(),
+            gs_seen: HashU32Set::new(),
+            clause_cache: HashU64U32::new(),
+            ty_inst_cache: HashU64U32::new(),
+            frozen_cache: HashU64U32::new(),
+            no_cell_cache: HashU64U32::new(),
+            holds_owned_cache: HashU64U32::new(),
+            enum_explicit_cache: HashU64U32::new(),
+            inv_method_cache: Map::<u64, u64>::new(),
+        };
     }
 
     fn hyps_begin(self: &mut Self, nt: usize) u16 {
@@ -1522,42 +1608,48 @@ extend ProverScratch {
     }
 
     fn shrink(self: &mut Self) {
-        const KEEP: usize = 65536;
+        const KEEP: usize = 16384;
         const VA_CAP: usize = 8 * 1024 * 1024;
-        if self.nt_stamp.len() > 32768 {
+        if self.nt_stamp.len() > 8192 {
             vec_decommit_keep(&mut self.nt_stamp, KEEP, VA_CAP);
             vec_decommit_keep(&mut self.nt_bits, KEEP, VA_CAP);
             self.nt_now = 0;
         }
         vec_decommit_keep(&mut self.cone_pool, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.cone_end, KEEP, VA_CAP);
-        if self.cone_stamp.len() > 32768 {
+        if self.cone_stamp.len() > 8192 {
             vec_decommit_keep(&mut self.cone_stamp, KEEP, VA_CAP);
             self.cone_now = 0;
         }
         vec_decommit_keep(&mut self.cone_keep, KEEP, VA_CAP);
-        if self.inst_stamp.len() > 32768 {
+        if self.cone_vstamp.len() > 8192 {
+            vec_decommit_keep(&mut self.cone_vstamp, KEEP, VA_CAP);
+            vec_decommit_keep(&mut self.cone_voff, KEEP, VA_CAP);
+            self.cone_vnow = 0;
+        }
+        vec_decommit_keep(&mut self.cone_vbuf, KEEP, VA_CAP);
+        if self.inst_stamp.len() > 8192 {
             vec_decommit_keep(&mut self.inst_stamp, KEEP, VA_CAP);
             vec_decommit_keep(&mut self.inst_pol, KEEP, VA_CAP);
             self.inst_now = 0;
         }
-        if self.inst_done.len() > 32768 {
+        if self.inst_done.len() > 8192 {
             vec_decommit_keep(&mut self.inst_done, KEEP, VA_CAP);
             self.inst_dnow = 0;
         }
-        if self.sure_stamp.len() > 32768 {
+        if self.sure_stamp.len() > 8192 {
             vec_decommit_keep(&mut self.sure_stamp, KEEP, VA_CAP);
             vec_decommit_keep(&mut self.sure_val, KEEP, VA_CAP);
             self.sure_now = 0;
         }
         vec_decommit_keep(&mut self.sure_list, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.sure_stack, KEEP, VA_CAP);
-        if self.held_stamp.len() > 32768 {
+        if self.held_stamp.len() > 8192 {
             vec_decommit_keep(&mut self.held_stamp, KEEP, VA_CAP);
             self.held_now = 0;
         }
         vec_decommit_keep(&mut self.held_stack, KEEP, VA_CAP);
-        if self.sf_stamp.len() > 32768 {
+        if self.sf_stamp.len() > 8192 {
             vec_decommit_keep(&mut self.sf_stamp, KEEP, VA_CAP);
             vec_decommit_keep(&mut self.sf_val, KEEP, VA_CAP);
             self.sf_now = 0;
@@ -1665,6 +1757,8 @@ struct Sub {
     state: Vector<u32>,
     conds: Vector<u32>,
     blk: u32,
+    and_len: usize,
+    and_val: u32,
 }
 
 // How a checked operation's result is modeled: OVF_PROVE proves the operation does not overflow and
@@ -2541,6 +2635,7 @@ struct Prover {
     // struct whose generic parameters the type may name (NODE_NONE for none) << 1 | the result. A type's
     // members do not change while the proofs run.
     cell_free: Map<u64, u64>,
+    const_eval_cache: Map<u64, iri::IVal>,
     // Memo for `no_cell_in(m, ty, 0, 0, NODE_NONE, false)` (`shared_read`), keyed `m << 32 | ty`.
     cell_shallow: UnsafeCell<Map<u64, bool>>,
     // Reusable epoch-stamped term walkers (single-threaded per worker Prover).
@@ -3580,12 +3675,42 @@ extend Prover {
         };
     }
 
+    // Cached `Ast::enum_explicit(dn)` per worker (immutable AST).
+    fn enum_explicit_cached(self: &Self, dm: ModuleId, dn: NodeId) bool {
+        let ck = dm as u64 << 32 | dn as u64;
+        let ps = unsafe &mut *self.ps.get();
+        if let Some(v) = ps.enum_explicit_cache.get(&ck) {
+            return *v != 0;
+        }
+        let res = self.ast_of(dm).enum_explicit(dn);
+        ps.enum_explicit_cache.insert(ck, res as u32);
+        return res;
+    }
+
     // Whether function `d` has a clause of kind `kind`.
     fn has_clause(self: &Self, d: DefId, kind: u32) bool {
         if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || d.module as usize >= self.pkg().modules.len() || !self.pkg().modules.at(
             d.module as usize,
         ).has_ast {
             return false;
+        }
+        if likely(kind < 32) {
+            let ck = d.module as u64 << 32 | d.node as u64;
+            let ps = unsafe &mut *self.ps.get();
+            if let Some(m) = ps.clause_cache.get(&ck) {
+                return (*m >> kind & 1u32) != 0;
+            }
+            let a = self.ast_of(d.module);
+            let (cs, ce) = a.contracts_of(d.node);
+            let mut mask: u32 = 0;
+            for j in cs..ce {
+                let k = a.contracts.at(j as usize).kind;
+                if k < 32 {
+                    mask |= 1u32 << k;
+                }
+            }
+            ps.clause_cache.insert(ck, mask);
+            return (mask >> kind & 1u32) != 0;
         }
         let a = self.ast_of(d.module);
         let (cs, ce) = a.contracts_of(d.node);
@@ -3834,6 +3959,27 @@ extend Prover {
         let a = self.ast_of(m);
         let y = a.type_at(ty);
         if y.kind == TypeKind::TYPE_INSTANCE {
+            if self.subst.len() == 0 && self.const_subst.len() == 0 {
+                let ck = m as u64 << 32 | ty as u64;
+                let ps = unsafe &mut *self.ps.get();
+                if let Some(v) = ps.ty_inst_cache.get(&ck) {
+                    let pv = *v;
+                    return (pv >> 1) as u16, (pv & 1) != 0;
+                }
+                let (n, sg) = self.wide_bits(m, ty);
+                let (rw, rsg) = if n > 1 && n <= INT_LIMIT {
+                    (n as u16, sg)
+                } else {
+                    let (fw, _fd) = self.soft_fmt(m, ty);
+                    if fw != 0 {
+                        (fw, false)
+                    } else {
+                        (W_OTHER, false)
+                    }
+                };
+                ps.ty_inst_cache.insert(ck, rw as u32 << 1 | rsg as u32);
+                return rw, rsg;
+            }
             // `UInt<N>` and `Int<N>` up to `INT_LIMIT` bits (`u128`, `i128`, `UInt<256>`) are integers of
             // N bits; of one bit, no integer here, as width 1 is the booleans' (`Int<1>` is -1 or 0).
             let (n, sg) = self.wide_bits(m, ty);
@@ -4429,49 +4575,53 @@ extend Prover {
         ) || gen == FZ_SPEC_ARG && y.kind == TypeKind::TYPE_POINTER {
             return true;
         }
-        // A struct whose members are all frozen (a member of a type parameter's type: the argument's), or an
-        // array of a fixed length of frozen elements, is the value of its members.
-        if (y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_INSTANCE) && depth < FROZEN_DEPTH && self.frozen_struct(
+        let cache_fz = depth == 0 && self.subst.len() == 0;
+        let fz_ck = gen as u64 << 60 | m as u64 << 32 | ty as u64;
+        if cache_fz {
+            let ps = unsafe &mut *self.ps.get();
+            if let Some(v) = ps.frozen_cache.get(&fz_ck) {
+                return *v != 0;
+            }
+        }
+        let res = if (y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_INSTANCE) && depth < FROZEN_DEPTH && self.frozen_struct(
             m,
             ty,
             depth,
             gen,
         ) {
-            return true;
-        }
-        // An array of a length its type parameters give (`[u64; (N + 63) / 64]`) too: a value its reads select
-        // from and its writes update, never its members (`eta`).
-        if y.kind == TypeKind::TYPE_ARRAY && depth < FROZEN_DEPTH {
-            return self.frozen_d(m, y.as_data.arr.elem, depth + 1, gen);
-        }
-        // An enum whose payloads are all frozen is its discriminant and their values.
-        if (y.kind == TypeKind::TYPE_ENUM || y.kind == TypeKind::TYPE_INSTANCE) && depth < FROZEN_DEPTH && self.frozen_enum(
+            true
+        } else if y.kind == TypeKind::TYPE_ARRAY && depth < FROZEN_DEPTH {
+            self.frozen_d(m, y.as_data.arr.elem, depth + 1, gen)
+        } else if (y.kind == TypeKind::TYPE_ENUM || y.kind == TypeKind::TYPE_INSTANCE) && depth < FROZEN_DEPTH && self.frozen_enum(
             m,
             ty,
             depth,
             gen,
         ) {
-            return true;
+            true
+        } else if y.kind != TypeKind::TYPE_INSTANCE {
+            false
+        } else {
+            let (w, _sg) = self.ty_of(m, ty);
+            if w > W_BOOL {
+                true
+            } else {
+                let inst = a.instance(y.as_data.inst);
+                if self.seqd != NODE_NONE && inst.module == self.seqm as ModuleId && inst.decl == self.seqd {
+                    true
+                } else if self.dictd != NODE_NONE && inst.module == self.dictm as ModuleId && inst.decl == self.dictd {
+                    true
+                } else if self.slice.node == NODE_NONE {
+                    false
+                } else {
+                    inst.module == self.slice.mid && inst.decl == self.slice.node
+                }
+            }
+        };
+        if cache_fz {
+            (unsafe &mut *self.ps.get()).frozen_cache.insert(fz_ck, res as u32);
         }
-        if y.kind != TypeKind::TYPE_INSTANCE {
-            return false;
-        }
-        // A wide integer is a value of limbs, as a built-in integer is; a sequence a mathematical value.
-        let (w, _sg) = self.ty_of(m, ty);
-        if w > W_BOOL {
-            return true;
-        }
-        let inst = a.instance(y.as_data.inst);
-        if self.seqd != NODE_NONE && inst.module == self.seqm as ModuleId && inst.decl == self.seqd {
-            return true;
-        }
-        if self.dictd != NODE_NONE && inst.module == self.dictm as ModuleId && inst.decl == self.dictd {
-            return true;
-        }
-        if self.slice.node == NODE_NONE {
-            return false;
-        }
-        return inst.module == self.slice.mid && inst.decl == self.slice.node;
+        return res;
     }
 
     fn frozen_agg(
@@ -4650,38 +4800,48 @@ extend Prover {
         if y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_INSTANCE {
             return none;
         }
-        let (dm, dn) = self.decl_of(rm, rt);
-        if dn == NODE_NONE || !self.pkg().modules.at(dm as usize).has_ast {
-            return none;
-        }
-        // Outside `std/int`, concrete `UInt<N>` / `Int<N>` (`N > 1`) are primitive N-bit integers (`ty_of`),
-        // not structs whose private fields a caller can inspect through an invariant.
-        if dm != self.m && self.wide_bits(rm, rt).0 > 1 {
-            return none;
-        }
-        let a = self.ast_of(dm);
-        let (cs, ce) = a.contracts_of(dn);
-        if cs == ce || a.contracts.at(cs as usize).binder == NODE_NONE {
-            return none;
-        }
-        let gs = a.ext(dn).aggregate.generics;
-        if y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *self.ast_of(rm).instance(y.as_data.inst);
-            if it.n as u32 != gs.len {
-                return none;
+        let cache_im = self.subst.len() == 0;
+        let im_ck = (self.m == self.wint.mid) as u64 << 63 | rm as u64 << 32 | rt as u64;
+        if cache_im {
+            let ps = unsafe &mut *self.ps.get();
+            if let Some(v) = ps.inv_method_cache.get(&im_ck) {
+                let pv = *v;
+                return DefId { module: (pv >> 32) as ModuleId, node: pv as NodeId };
             }
-            if self.subst.len() != 0 {
-                for j in 0..gs.len {
-                    let (am, at) = self.resolve(rm, it.args[j as usize]);
-                    if !self.bound_generic(rm, it.args[j as usize]) && self.mentions_generic(am, at, 0) {
-                        return none;
+        }
+        let mut out = none;
+        let (dm, dn) = self.decl_of(rm, rt);
+        if dn != NODE_NONE && self.pkg().modules.at(dm as usize).has_ast && !(dm != self.m && self.wide_bits(rm, rt).0 > 1) {
+            let a = self.ast_of(dm);
+            let (cs, ce) = a.contracts_of(dn);
+            if cs != ce && a.contracts.at(cs as usize).binder != NODE_NONE {
+                let gs = a.ext(dn).aggregate.generics;
+                let mut ok = true;
+                if y.kind == TypeKind::TYPE_INSTANCE {
+                    let it = *self.ast_of(rm).instance(y.as_data.inst);
+                    if it.n as u32 != gs.len {
+                        ok = false;
+                    } else if self.subst.len() != 0 {
+                        for j in 0..gs.len {
+                            let (am, at) = self.resolve(rm, it.args[j as usize]);
+                            if !self.bound_generic(rm, it.args[j as usize]) && self.mentions_generic(am, at, 0) {
+                                ok = false;
+                                break;
+                            }
+                        }
                     }
+                } else if gs.len != 0 {
+                    ok = false;
+                }
+                if ok {
+                    out = DefId { module: dm, node: a.contracts.at(cs as usize).binder };
                 }
             }
-        } else if gs.len != 0 {
-            return none;
         }
-        return DefId { module: dm, node: a.contracts.at(cs as usize).binder };
+        if cache_im {
+            (unsafe &mut *self.ps.get()).inv_method_cache.insert(im_ck, out.module as u64 << 32 | out.node as u64);
+        }
+        return out;
     }
 
     // The invariant of value `v` of type `ty` (module `m`) in `state`: the call `S::invariant(&v)`,
@@ -5954,7 +6114,7 @@ extend Prover {
             }
             let mut tag = ord;
             let mut neg = false;
-            if self.ast_of(dm).enum_explicit(dn) && !lay::variant_tag(self.pkg(), dm, dn, ord, &mut tag, &mut neg) {
+            if self.enum_explicit_cached(dm, dn) && !lay::variant_tag(self.pkg(), dm, dn, ord, &mut tag, &mut neg) {
                 out.clear();
                 return;
             }
@@ -5978,10 +6138,14 @@ extend Prover {
     // the struct's own file: there a value may break it until it leaves the body (`inv_exit`), and the
     // walk assumes it where a value enters (`inv_enter`).
     fn inv_fact(self: &mut Self, m: ModuleId, ty: TypeId, v: u32) {
-        let d = self.inv_method_of(m, ty);
-        if d.node == NODE_NONE || d.module == self.m || v == NONE {
+        if v == NONE || self.tflag(v, TF_INV_FACT) {
             return;
         }
+        let d = self.inv_method_of(m, ty);
+        if d.node == NODE_NONE || d.module == self.m {
+            return;
+        }
+        self.tflag_set(v, TF_INV_FACT);
         let mut st = self.take_u32();
         st.push(self.tm.var(W_OTHER, false));
         // Its blocks are the value's, not the body's: no call takes them from the body.
@@ -5999,6 +6163,7 @@ extend Prover {
             return;
         }
         self.def_of.insert(v, self.defs.len() as u32);
+        self.tflag_set(v, TF_HAS_DEF);
         self.defs.push(f);
     }
 
@@ -9120,7 +9285,7 @@ extend Prover {
             // The tag the variant carries and the type a discriminant reads as (`lay::variant_tag`).
             let mut k = a.type_at(p.as_data.arr.elem).as_data.value;
             let mut neg = false;
-            if self.ast_of(dm).enum_explicit(dn) && !lay::variant_tag(self.pkg(), dm, dn, k, &mut k, &mut neg) {
+            if self.enum_explicit_cached(dm, dn) && !lay::variant_tag(self.pkg(), dm, dn, k, &mut k, &mut neg) {
                 return;
             }
             let t = self.tm.make0(T_TAG, v, 0, 32, neg);
@@ -9174,6 +9339,7 @@ extend Prover {
             return;
         }
         self.def_of.insert(v, self.defs.len() as u32);
+        self.tflag_set(v, TF_HAS_DEF);
         self.defs.push(f);
     }
 
@@ -10822,7 +10988,7 @@ extend Prover {
     // Path `pc[0..n]` indexed into `ix` for `stated_in` and `bool_stated_in`: the parts `stated` reads, in
     // its order and within its bounds, and the equalities of booleans among the facts' conjuncts.
     fn fill_stated_ix(self: &Self, pc: &Vector<u32>, n: usize, ix: &mut StatedIx) {
-        ix.clear();
+        ix.clear_for(self.tm.ts.len());
         for j in 0..n {
             ix.stack.push(NONE as u64 << 32 | pc[j] as u64);
             for _s in 0..STATED_PARTS {
@@ -10831,14 +10997,14 @@ extend Prover {
                 }
                 let e = ix.stack.pop().unwrap();
                 let (call, t) = ((e >> 32) as u32, e as u32);
-                ix.parts.insert(t, true);
+                ix.add_part(t);
                 let x = self.tm.at(t);
                 if x.op == T_AND {
                     ix.stack.push(call as u64 << 32 | x.b as u64);
                     ix.stack.push(call as u64 << 32 | x.a as u64);
                 } else if x.op == T_EQ && call != NONE && (x.a == call || x.b == call) {
                     ix.stack.push(NONE as u64 << 32 | pick(x.a == call, x.b, x.a) as u64);
-                } else if call == NONE {
+                } else if call == NONE && self.tflag(t, TF_HAS_DEF) {
                     if let Some(d) = self.def_of.get(&t) {
                         ix.stack.push(t as u64 << 32 | self.defs[(*d) as usize] as u64);
                     }
@@ -10853,14 +11019,11 @@ extend Prover {
                 }
                 for w in 0usize..2 {
                     let (side, other) = pick(w == 0, (e.a, e.b), (e.b, e.a));
-                    let prev = switch ix.eq_head.get(&side) {
-                        Some(p) => *p,
-                        None => NONE,
-                    };
+                    let prev = ix.eq_of(side);
                     let idx = ix.eq_val.len() as u32;
                     ix.eq_val.push(other);
                     ix.eq_next.push(prev);
-                    ix.eq_head.insert(side, idx);
+                    ix.set_eq(side, idx);
                 }
             }
         }
@@ -10868,7 +11031,7 @@ extend Prover {
 
     // `bool_stated` on path index `ix` (`stated_ix`).
     fn bool_stated_in(self: &mut Self, ix: &StatedIx, c: u32, depth: u32) bool {
-        if ix.parts.contains_key(&c) {
+        if ix.has_part(c) {
             return true;
         }
         if depth >= BOOL_STATED {
@@ -10879,8 +11042,9 @@ extend Prover {
             return self.bool_stated_in(ix, cx.a, depth) && self.bool_stated_in(ix, cx.b, depth);
         }
         // `o == c` with `o` stated, or `o == !c` with `!o` stated.
-        if let Some(h) = ix.eq_head.get(&c) {
-            let mut p = *h;
+        let h0 = ix.eq_of(c);
+        if h0 != NONE {
+            let mut p = h0;
             for _ in 0..ix.eq_val.len() {
                 if p == NONE {
                     break;
@@ -10893,8 +11057,9 @@ extend Prover {
             }
         }
         let nc = self.tm.not(c);
-        if let Some(h) = ix.eq_head.get(&nc) {
-            let mut p = *h;
+        let h1 = ix.eq_of(nc);
+        if h1 != NONE {
+            let mut p = h1;
             for _ in 0..ix.eq_val.len() {
                 if p == NONE {
                     break;
@@ -11303,8 +11468,9 @@ extend Prover {
         }
         let mut have_parts = false;
         // A goal that names no struct invariant: first without the path's invariants, whose quantifiers
-        // and definitions only add cases to it, within NOINV_STEPS.
-        if !self.inv_goal && !self.noinv && self.has_inv_term && !self.names_inv(goal) {
+        // and definitions only add cases to it, within NOINV_STEPS. In `facts_only` mode, `holds_in_body`
+        // performs this only when the goal's cone actually contains an invariant term.
+        if !self.facts_only && !self.inv_goal && !self.noinv && self.has_inv_term && !self.names_inv(goal) {
             self.pc_conjuncts(pc0, all_parts, &mut have_parts);
             let mut few = self.take_u32();
             for q in 0..all_parts.len() {
@@ -12186,6 +12352,128 @@ extend Prover {
         core: &mut Vector<u32>,
         withdefs: &mut Vector<u32>,
     ) bool {
+        if self.facts_only {
+            // Optional optimization facts (`note_check` / `fact_holds`): `pf_proves` already ran.
+            // Restrict `pc0` to the goal's connected component (`cone_into`) BEFORE expanding `defs`
+            // so unrelated callee `ensures` / struct invariants in large CFGs (`call_in`,
+            // `simd_level_init`, `checked_range`) never flood `withdefs` or explode DPLL(T).
+            let mut cone = self.take_u32();
+            let use_cone0 = if pc0.len() > 4 {
+                self.cone_into(goal, pc0, &mut cone);
+                (unsafe &*self.ps.get()).cone_end[0] != 0
+            } else {
+                false
+            };
+            let seed = if use_cone0 {
+                &cone
+            } else {
+                pc0
+            };
+            if !self.inv_goal && !self.noinv && self.has_inv_term && !self.names_inv(goal) {
+                let mut has_inv_seed = false;
+                for sj in 0..seed.len() {
+                    if self.names_inv(seed[sj]) {
+                        has_inv_seed = true;
+                        break;
+                    }
+                }
+                if has_inv_seed {
+                    let mut few = self.take_u32();
+                    for sj in 0..seed.len() {
+                        let p = seed[sj];
+                        if !self.names_inv(p) {
+                            few.push(p);
+                        }
+                    }
+                    self.noinv = true;
+                    let ok_ni = self.holds_in_at(&few, goal, NOINV_STEPS);
+                    self.noinv = false;
+                    self.put_u32(few);
+                    if ok_ni {
+                        self.put_u32(cone);
+                        return true;
+                    }
+                }
+            }
+            if self.defs.len() != 0 {
+                withdefs.extend_copy(seed);
+                self.add_defs(goal, withdefs);
+            }
+            let more = withdefs.len() > seed.len();
+            let pc = if more {
+                &*withdefs
+            } else {
+                seed
+            };
+            let bitty = self.names_bit_op(goal);
+            let mut base = self.take_u32();
+            let mut mid = self.take_u32();
+            for j in 0..pc.len() {
+                if !self.tflag(pc[j], TF_DERIVED) {
+                    base.push(pc[j]);
+                }
+                if !self.tflag(pc[j], TF_LATE) {
+                    mid.push(pc[j]);
+                }
+            }
+            let mut bcone = self.take_u32();
+            let use_cone = if (more || base.len() < pc.len()) && base.len() > 4 {
+                self.cone_into(goal, &base, &mut bcone);
+                (unsafe &*self.ps.get()).cone_end[0] != 0
+            } else {
+                false
+            };
+            let hyps_c = if use_cone {
+                &bcone
+            } else {
+                &base
+            };
+            if g_op != T_EQ && hyps_c.len() > 8 {
+                let mut near = self.take_u32();
+                self.near_atoms_into(goal, hyps_c, false, &mut near);
+                if near.len() != 0 && near.len() < hyps_c.len() {
+                    if self.defs.len() != 0 {
+                        let t = self.tm.boolean(true);
+                        self.add_defs_of(t, &mut near, DEFS_OPEN);
+                    }
+                    let ok_n = self.capped(&near, goal);
+                    self.put_u32(near);
+                    if ok_n {
+                        self.put_u32(bcone);
+                        self.put_u32(mid);
+                        self.put_u32(base);
+                        self.put_u32(cone);
+                        return true;
+                    }
+                } else {
+                    self.put_u32(near);
+                }
+            }
+            let mut ok = self.sv.implies(&self.tm, hyps_c, goal, bitty) || self.ops_imply(hyps_c, hyps_c, goal);
+            if !ok && self.sv.steps < self.sv.limit && mid.len() > base.len() {
+                let mut mcone = self.take_u32();
+                let use_mc = if (more || mid.len() < pc.len()) && mid.len() > 4 {
+                    self.cone_into(goal, &mid, &mut mcone);
+                    (unsafe &*self.ps.get()).cone_end[0] != 0
+                } else {
+                    false
+                };
+                let mhyps = if use_mc {
+                    &mcone
+                } else {
+                    &mid
+                };
+                if mhyps.len() > hyps_c.len() {
+                    ok = self.sv.implies(&self.tm, mhyps, goal, bitty) || self.ops_imply_all(mhyps, goal);
+                }
+                self.put_u32(mcone);
+            }
+            self.put_u32(bcone);
+            self.put_u32(mid);
+            self.put_u32(base);
+            self.put_u32(cone);
+            return ok;
+        }
         let mut tried_sides = false;
         let skip_def_free = g_op == T_EQ && self.eq_needs_unfold(pc0, g_a, g_b);
         if skip_def_free {
@@ -12487,6 +12775,36 @@ extend Prover {
                         return true;
                     }
                 }
+                if !self.qvalue_big.is_empty() {
+                    first.clear_copy();
+                    first.extend_copy(pc0);
+                    let mut parts_b = self.take_u32();
+                    let mut have_b = false;
+                    self.pc_conjuncts(pc0, &mut parts_b, &mut have_b);
+                    let n_b0 = first.len();
+                    for qb in 0..parts_b.len() {
+                        let pt = parts_b[qb];
+                        if self.tflag(pt, TF_INV_TERM) {
+                            if let Some(qv) = self.qvalue_big.get(&pt) {
+                                if !first.contains(qv) {
+                                    first.push(*qv);
+                                }
+                            }
+                        }
+                    }
+                    self.put_u32(parts_b);
+                    if first.len() > n_b0 && self.instantiate(goal, &mut first, QI_TRIG) {
+                        if self.capped_at(&first, goal, OWN_STEPS) {
+                            self.put_u32(first);
+                            return true;
+                        }
+                        self.add_defs_of(goal, &mut first, DEFS_NEAR);
+                        if self.capped_at(&first, goal, OWN_STEPS) {
+                            self.put_u32(first);
+                            return true;
+                        }
+                    }
+                }
                 first.clear_copy();
                 first.extend_copy(pc0);
                 self.add_defs_of(goal, &mut first, DEFS_QUANTS);
@@ -12617,20 +12935,52 @@ extend Prover {
             }
         }
         if n == 0 {
-            if self.sv.implies(&self.tm, pc, goal, bitty) {
+            let probe = bitty && self.soft_check_k == 0 && self.sv.limit.saturating_sub(self.sv.steps) > 400000;
+            if probe {
+                self.sv.bits_cap = BITS_PROBE_STEPS;
+            }
+            let ok0 = self.sv.implies(&self.tm, pc, goal, bitty);
+            let probe_aborted = probe && self.sv.bits_aborted;
+            self.sv.bits_cap = 0;
+            if ok0 {
                 return true;
             }
             let mut full = self.take_u32();
             if let Some(r) = self.late_first(goal, own, pc, pc, &mut full) {
-                self.put_u32(full);
-                return r;
+                if r || !probe_aborted {
+                    self.put_u32(full);
+                    return r;
+                }
+                self.refuted_goal = false;
             }
-            let ok = self.ops_imply(pc, pc, goal) || !bitty && self.sv.implies(&self.tm, pc, goal, true) || full.len() > pc.len() && self.sv.implies(
-                &self.tm,
-                &full,
-                goal,
-                false,
-            );
+            let late0 = full.len() > pc.len();
+            let ok = if probe_aborted {
+                self.ops_imply_at(pc, pc, goal, OWN_STEPS) || late0 && self.capped_at(&full, goal, OWN_STEPS) || self.try_nla_before_bits(
+                    pc,
+                    pc,
+                    &full,
+                    goal,
+                    late0,
+                ) || self.sv.implies(&self.tm, pc, goal, true) || self.ops_imply(pc, pc, goal) || late0 && self.sv.implies(
+                    &self.tm,
+                    &full,
+                    goal,
+                    false,
+                )
+            } else {
+                self.ops_imply(pc, pc, goal) || late0 && self.capped_at(&full, goal, LATE_STEPS) || !bitty && self.try_nla_before_bits(
+                    pc,
+                    pc,
+                    &full,
+                    goal,
+                    late0,
+                ) || !bitty && !self.facts_only && self.sv.implies(&self.tm, pc, goal, true) || late0 && self.sv.implies(
+                    &self.tm,
+                    &full,
+                    goal,
+                    false,
+                )
+            };
             self.put_u32(full);
             return ok;
         }
@@ -12648,28 +12998,83 @@ extend Prover {
         // The facts of bit splits and products after all the others (`late`), but first those of the goal's
         // own operations, with the path's own facts, within LATE_STEPS: where they decide, the stages between
         // cost more than they do.
-        if self.sv.implies(&self.tm, &base, goal, bitty) {
+        let probe = bitty && self.soft_check_k == 0 && self.sv.limit.saturating_sub(self.sv.steps) > 400000;
+        if probe {
+            self.sv.bits_cap = BITS_PROBE_STEPS;
+        }
+        let ok0 = self.sv.implies(&self.tm, &base, goal, bitty);
+        let probe_aborted = probe && self.sv.bits_aborted;
+        self.sv.bits_cap = 0;
+        if ok0 {
             self.put_u32(mid);
             self.put_u32(base);
             return true;
         }
         let mut full = self.take_u32();
         if let Some(r) = self.late_first(goal, own, &base, pc, &mut full) {
-            self.put_u32(full);
-            self.put_u32(mid);
-            self.put_u32(base);
-            return r;
+            if r || !probe_aborted {
+                self.put_u32(full);
+                self.put_u32(mid);
+                self.put_u32(base);
+                return r;
+            }
+            self.refuted_goal = false;
         }
         let late = full.len() > mid.len();
-        let ok = self.sv.implies(&self.tm, &mid, goal, false) || self.ops_imply(&base, &mid, goal) || self.sv.implies(
-            &self.tm,
-            &mid,
-            goal,
-            true,
-        ) || late && self.sv.implies(&self.tm, &full, goal, false);
+        let ok = if probe_aborted {
+            self.capped_at(&mid, goal, OWN_STEPS) || self.ops_imply_at(&base, &mid, goal, OWN_STEPS) || late && self.capped_at(
+                &full,
+                goal,
+                OWN_STEPS,
+            ) || self.try_nla_before_bits(&base, &mid, &full, goal, late) || self.sv.implies(
+                &self.tm,
+                &base,
+                goal,
+                true,
+            ) || self.sv.implies(&self.tm, &mid, goal, false) || self.ops_imply(&base, &mid, goal) || (!self.facts_only || bitty) && self.sv.implies(
+                &self.tm,
+                &mid,
+                goal,
+                true,
+            ) || late && self.sv.implies(&self.tm, &full, goal, false)
+        } else {
+            self.sv.implies(&self.tm, &mid, goal, false) || self.ops_imply(&base, &mid, goal) || late && self.capped_at(
+                &full,
+                goal,
+                LATE_STEPS,
+            ) || !bitty && self.try_nla_before_bits(&base, &mid, &full, goal, late) || (!self.facts_only || bitty) && self.sv.implies(
+                &self.tm,
+                &mid,
+                goal,
+                true,
+            ) || late && self.sv.implies(&self.tm, &full, goal, false)
+        };
         self.put_u32(full);
         self.put_u32(mid);
         self.put_u32(base);
+        return ok;
+    }
+
+    // Try nonlinear arithmetic (`nla_allowed = true`) with a tight step cap before falling into a full
+    // 4M-step SAT bit-blast on multiplication/division goals (`add_value`, `magic`, `bc_iv_aligned_nowrap`).
+    fn try_nla_before_bits(
+        self: &mut Self,
+        base: &Vector<u32>,
+        hyps: &Vector<u32>,
+        full: &Vector<u32>,
+        goal: u32,
+        late: bool,
+    ) bool {
+        if self.sv.nla_allowed || self.facts_only || !self.has_product(goal, full) {
+            return false;
+        }
+        self.sv.nla_allowed = true;
+        let ok = self.capped_at(hyps, goal, LATE_STEPS * 2) || self.ops_imply_at(base, hyps, goal, LATE_STEPS * 2) || late && self.capped_at(
+            full,
+            goal,
+            LATE_STEPS * 2,
+        );
+        self.sv.nla_allowed = false;
         return ok;
     }
 
@@ -12891,40 +13296,91 @@ extend Prover {
         self.chain_depth = cd;
     }
 
-    // Whether term `t` names a bit operation (`&`, `|`, `^`, `!`, a shift) among its first OP_TERMS terms.
-    fn names_bit_op(self: &Self, t: u32) bool {
-        let w = unsafe &mut *self.tw1.get();
-        w.begin_one(self.tm.ts.len(), t);
-        let mut left = OP_TERMS;
-        for _k in 0..OP_TERMS {
-            let cur = w.step(&mut left);
-            if cur == NONE {
-                break;
-            }
-            let op = self.tm.ref_at(cur).op;
-            if op == T_BAND || op == T_BOR || op == T_BXOR || op == T_BNOT || op == T_SHL || op == T_SHR || op == T_CLZ {
-                return true;
-            }
-            w.push_ops(&self.tm, cur);
-        }
-        return false;
+    // Whether term `t` names a bit operation (`&`, `|`, `^`, `!`, a shift, `clz`), O(1) via `Terms.bitty` bit 3.
+    @inline
+    const fn names_bit_op(self: &Self, t: u32) bool {
+        return (unsafe self.tm.bitty.as_ptr()[t as usize] & 8) != 0;
     }
 
     // Whether `goal` follows by the theories from `near` with the facts of the operations the goal names, or
     // from `all` with those of the operations it and `all` name, each first without the deep facts
     // (`op_facts`): tried before any search of the bits, which can take every step.
     fn ops_imply(self: &mut Self, near: &Vector<u32>, all: &Vector<u32>, goal: u32) bool {
+        return self.ops_imply_at(near, all, goal, OPS_STEPS);
+    }
+
+    fn ops_imply_at(self: &mut Self, near: &Vector<u32>, all: &Vector<u32>, goal: u32, step_cap: u32) bool {
+        if self.sv.steps >= self.sv.limit {
+            return false;
+        }
+        let bp = self.tm.bitty.as_ptr();
+        let g_op = (unsafe bp[goal as usize] & 4) != 0;
+        let mut a_op = g_op;
+        if !a_op {
+            let ap = all.as_ptr();
+            let an = all.len();
+            for j in 0..an {
+                if (unsafe bp[(unsafe ap[j]) as usize] & 4) != 0 {
+                    a_op = true;
+                    break;
+                }
+            }
+        }
+        if !a_op {
+            return false;
+        }
         // The goal's terms, then every term; the plain facts, then the deep ones. Each set within
-        // OPS_STEPS: the bits of the operations, the next stage, decide what their facts do not.
+        // `step_cap`: the bits of the operations, the next stage, decide what their facts do not.
         let mut last = self.take_u32();
         let mut hs = self.take_u32();
-        for k in 0..4u32 {
+        let k0: u32 = pick(g_op, 0u32, 2u32);
+        for k in k0..4u32 {
             let goal_only = k < 2;
             let base = pick(goal_only, near, all);
             hs.clear_copy();
             hs.extend_copy(base);
             self.op_facts(goal, &mut hs, goal_only, (k & 1) != 0);
-            if hs.len() > base.len() && hs != last && self.capped_at(&hs, goal, OPS_STEPS) {
+            if hs.len() > base.len() && hs != last && self.capped_at(&hs, goal, step_cap) {
+                self.put_u32(hs);
+                self.put_u32(last);
+                return true;
+            }
+            let tmp = last;
+            last = hs;
+            hs = tmp;
+        }
+        self.put_u32(hs);
+        self.put_u32(last);
+        return false;
+    }
+
+    // Like `ops_imply`, running only the all-terms passes (`k = 2, 3`) when `goal_only` already ran.
+    fn ops_imply_all(self: &mut Self, all: &Vector<u32>, goal: u32) bool {
+        if self.sv.steps >= self.sv.limit {
+            return false;
+        }
+        let bp = self.tm.bitty.as_ptr();
+        let mut a_op = (unsafe bp[goal as usize] & 4) != 0;
+        if !a_op {
+            let ap = all.as_ptr();
+            let an = all.len();
+            for j in 0..an {
+                if (unsafe bp[(unsafe ap[j]) as usize] & 4) != 0 {
+                    a_op = true;
+                    break;
+                }
+            }
+        }
+        if !a_op {
+            return false;
+        }
+        let mut last = self.take_u32();
+        let mut hs = self.take_u32();
+        for k in 2..4u32 {
+            hs.clear_copy();
+            hs.extend_copy(all);
+            self.op_facts(goal, &mut hs, false, (k & 1) != 0);
+            if hs.len() > all.len() && hs != last && self.capped_at(&hs, goal, OPS_STEPS) {
                 self.put_u32(hs);
                 self.put_u32(last);
                 return true;
@@ -13199,6 +13655,14 @@ extend Prover {
         let nt = self.tm.ts.len();
         let w = unsafe &mut *self.tw1.get();
         let ps = unsafe &mut *self.ps.get();
+        if ps.cone_vstamp.len() < nt {
+            vec_grow_zero_u16(&mut ps.cone_vstamp, nt);
+            ps.cone_voff.resize_default(nt);
+        }
+        if ps.cone_vnow == 0 {
+            ps.cone_vnow = 1;
+        }
+        let vnow = ps.cone_vnow;
         ps.cone_pool.clear_copy();
         ps.cone_end.clear_copy();
         let nh = hyps.len();
@@ -13208,17 +13672,57 @@ extend Prover {
             } else {
                 hyps[k - 1]
             };
-            w.begin_one(nt, root);
-            let mut left = (LIN_MAX * 16) as usize;
-            for _m in 0..LIN_MAX * 16 {
-                let cur = w.step(&mut left);
-                if cur == NONE {
-                    break;
+            let ri = root as usize;
+            if self.tm.ref_at(root).op == T_VAR {
+                ps.cone_pool.push(root);
+            } else if unsafe ps.cone_vstamp.as_ptr()[ri] == vnow {
+                let off = (unsafe ps.cone_voff.as_ptr()[ri]) as usize;
+                let bp = ps.cone_vbuf.as_ptr();
+                let cnt = (unsafe bp[off]) as usize;
+                for vi in 0..cnt {
+                    ps.cone_pool.push(unsafe *(bp + off + 1 + vi));
                 }
-                if self.tm.ref_at(cur).op == T_VAR {
-                    ps.cone_pool.push(cur);
+            } else if ps.cone_vbuf.len() < 131072 {
+                let start_off = ps.cone_vbuf.len();
+                ps.cone_vbuf.push(0);
+                w.begin_one(nt, root);
+                let mut left = (LIN_MAX * 16) as usize;
+                let mut cnt: usize = 0;
+                for _m in 0..LIN_MAX * 16 {
+                    let cur = w.step(&mut left);
+                    if cur == NONE {
+                        break;
+                    }
+                    if self.tm.ref_at(cur).op == T_VAR {
+                        ps.cone_pool.push(cur);
+                        if cnt < 64 {
+                            ps.cone_vbuf.push(cur);
+                        }
+                        cnt += 1;
+                    } else {
+                        w.push_ops(&self.tm, cur);
+                    }
+                }
+                if cnt <= 64 {
+                    ps.cone_vbuf.set(start_off, cnt as u32);
+                    unsafe ps.cone_vstamp.as_mut_ptr()[ri] = vnow;
+                    unsafe ps.cone_voff.as_mut_ptr()[ri] = start_off as u32;
                 } else {
-                    w.push_ops(&self.tm, cur);
+                    ps.cone_vbuf.truncate_copy(start_off);
+                }
+            } else {
+                w.begin_one(nt, root);
+                let mut left = (LIN_MAX * 16) as usize;
+                for _m in 0..LIN_MAX * 16 {
+                    let cur = w.step(&mut left);
+                    if cur == NONE {
+                        break;
+                    }
+                    if self.tm.ref_at(cur).op == T_VAR {
+                        ps.cone_pool.push(cur);
+                    } else {
+                        w.push_ops(&self.tm, cur);
+                    }
                 }
             }
             ps.cone_end.push(ps.cone_pool.len() as u32);
@@ -13280,7 +13784,7 @@ extend Prover {
     // at most QUANT_TERMS each. Rounds for the quantifiers the instances name, at most QUANT_ROUNDS.
     // Whether any instance was added.
     fn instantiate(self: &mut Self, goal: u32, hyps: &mut Vector<u32>, mode: u8) bool {
-        if self.no_inst || self.facts_only {
+        if self.no_inst || self.facts_only || self.qof.len() == 0 && self.qvalue.len() == 0 && self.exact.len() == 0 && !(self.seq_inst && self.seqeqs.len() != 0) {
             return false;
         }
         let wide = mode != QI_TRIG;
@@ -13323,11 +13827,24 @@ extend Prover {
                 ps.inst_now = 1;
             }
             let inow = ps.inst_now;
-            self.fill_sure_atoms(goal, hyps);
-            idle.clear_copy();
-            self.idle_witnesses_into(&mut idle);
+            let has_q = self.qof.len() != 0;
+            let need_reach = has_q || self.seq_inst && self.seqeqs.len() != 0;
+            if has_q {
+                self.fill_sure_atoms(goal, hyps);
+                idle.clear_copy();
+                self.idle_witnesses_into(&mut idle);
+            } else {
+                idle.clear_copy();
+            }
             let has_qv = self.qvalue.len() != 0;
             let has_ex = self.exact.len() != 0;
+            let has_qex = has_qv || has_ex;
+            let stp = ps.inst_stamp.as_mut_ptr();
+            let polp = ps.inst_pol.as_mut_ptr();
+            let tsp = self.tm.ts.as_ptr();
+            let argp = self.tm.args.as_ptr();
+            let tflen = self.term_flags.len();
+            let tfp = self.term_flags.as_ptr();
             // The quantifiers by polarity (1: stated, 2: denied), and the integer terms, the goal's first.
             ints.clear_copy();
             reach.clear_copy();
@@ -13347,9 +13864,9 @@ extend Prover {
                     let t = (e >> 2) as u32;
                     let p = (e & 3) as u8;
                     let ti = t as usize;
-                    let was_seen = ps.inst_stamp[ti] == inow;
+                    let was_seen = unsafe stp[ti] == inow;
                     let old = if was_seen {
-                        ps.inst_pol[ti]
+                        unsafe polp[ti]
                     } else {
                         0u8
                     };
@@ -13357,29 +13874,48 @@ extend Prover {
                         if (old | p) == old && was_seen {
                             continue;
                         }
-                        ps.inst_pol.set(ti, old | p);
+                        unsafe polp[ti] = old | p;
                     } else if was_seen {
                         continue;
                     } else {
-                        ps.inst_pol.set(ti, 0u8);
+                        unsafe polp[ti] = 0u8;
                     }
                     let first = !was_seen;
                     if first {
-                        ps.inst_stamp.set(ti, inow);
-                        reach.push(t);
+                        unsafe stp[ti] = inow;
+                        if need_reach {
+                            reach.push(t);
+                        }
                     }
-                    if first && wide && self.tm.is_int(t) && ints.len() < QUANT_TERMS * 8 {
+                    let x = unsafe &tsp[ti];
+                    if first && wide && has_q && x.w != W_BOOL && x.w != 0 && ints.len() < QUANT_TERMS * 8 {
                         ints.push(t);
                     }
+                    let tf = if ti < tflen {
+                        unsafe tfp[ti]
+                    } else {
+                        0u32
+                    };
                     // A call whose value names a quantifier states it with the call's polarity (each time
                     // the walk reaches it with more), and its definition joins the facts; so does one
                     // whose value is another call (`exact`).
-                    if (has_qv || has_ex) && (p != 0 || first) {
-                        let qv = if has_qv && self.qvalue.contains_key(&t) {
-                            *self.qvalue.get(&t).unwrap()
-                        } else if has_ex && self.exact.contains_key(&t) {
-                            let ev = *self.exact.get(&t).unwrap();
-                            pick(self.tm.is_bool(ev), ev, NONE)
+                    if has_qex && (tf & TF_DEFINED) != 0 && (p != 0 || first) {
+                        let qv = if has_qv {
+                            if let Some(v) = self.qvalue.get(&t) {
+                                *v
+                            } else {
+                                if has_ex {
+                                    if let Some(ev) = self.exact.get(&t) {
+                                        pick(self.tm.is_bool(*ev), *ev, NONE)
+                                    } else {
+                                        NONE
+                                    }
+                                } else {
+                                    NONE
+                                }
+                            }
+                        } else if let Some(ev) = self.exact.get(&t) {
+                            pick(self.tm.is_bool(*ev), *ev, NONE)
                         } else {
                             NONE
                         };
@@ -13393,11 +13929,10 @@ extend Prover {
                             }
                         }
                     }
-                    let x = self.tm.ref_at(t);
                     // A witness's fact names its quantifier: no statement of it. The witness of a `forall`
                     // every model states, or of an `exists` none does, is any value: no instance at it.
-                    let sk = self.tflag(t, TF_QDEF);
-                    if sk && self.idle_witness(t) {
+                    let sk = (tf & TF_QDEF) != 0;
+                    if sk && has_q && self.idle_witness(t) {
                         continue;
                     }
                     let xop = x.op;
@@ -13405,7 +13940,7 @@ extend Prover {
                     let xb = x.b;
                     if pooled(xop) {
                         for j in xa..xa + xb {
-                            let o = self.tm.args[j as usize];
+                            let o = unsafe argp[j as usize];
                             stack.push(o as u64 << 2);
                         }
                     } else if xop != T_INT && xop != T_BOOL && xop != T_VAR && xop != T_MREF && xop != T_PREF {
@@ -13415,7 +13950,7 @@ extend Prover {
                             3 - p
                         } else if xop == T_AND || xop == T_OR {
                             p
-                        } else if (xop == T_EQ || xop == T_NE) && self.tm.is_bool(xa) {
+                        } else if (xop == T_EQ || xop == T_NE) && unsafe tsp[xa as usize].w == W_BOOL {
                             3
                         } else {
                             0
@@ -13426,7 +13961,7 @@ extend Prover {
                                 0u8
                             } else if xop == T_AND || xop == T_OR {
                                 p
-                            } else if (xop == T_EQ || xop == T_NE) && self.tm.is_bool(xb) {
+                            } else if (xop == T_EQ || xop == T_NE) && unsafe tsp[xb as usize].w == W_BOOL {
                                 3
                             } else {
                                 0
@@ -13441,29 +13976,78 @@ extend Prover {
             // formulas read of either side, with the definitions of those elements.
             let mut seqadd = false;
             sfacts.clear();
-            for q in 0..pick(self.seq_inst, self.seqeqs.len() / 3, 0) {
-                let (e, x, y) = (self.seqeqs[3 * q], self.seqeqs[3 * q + 1], self.seqeqs[3 * q + 2]);
-                let ei = e as usize;
-                let stated = ei < nt && ps.inst_stamp[ei] == inow && (ps.inst_pol[ei] & 1) != 0;
-                if !stated {
-                    continue;
-                }
-                // An array view's element is read as the array's member (`seq_at`): its index.
-                let xa = self.view_arr(x);
-                let ya = self.view_arr(y);
-                let rlen = reach.len();
-                let rp = reach.as_ptr();
-                for r in 0..rlen {
-                    let t = unsafe rp[r];
-                    let tx = self.tm.at(t);
-                    if tx.op != T_SEL && tx.op != T_CALL {
+            let nseq = pick(self.seq_inst, self.seqeqs.len() / 3, 0);
+            if nseq != 0 {
+                let mut seq_r = self.take_u32();
+                let mut seq_r_ready = false;
+                for q in 0..nseq {
+                    let (e, x, y) = (self.seqeqs[3 * q], self.seqeqs[3 * q + 1], self.seqeqs[3 * q + 2]);
+                    let ei = e as usize;
+                    let stated = ei < nt && ps.inst_stamp[ei] == inow && (ps.inst_pol[ei] & 1) != 0;
+                    if !stated {
                         continue;
                     }
-                    if tx.op == T_SEL && tx.a != NONE && (tx.a == xa || tx.a == ya) {
-                        let kx = self.tm.at(tx.b);
-                        let i = pick(kx.op == T_CAST, kx.a, tx.b);
-                        let ax = self.seq_at(x, i, tx.w, tx.sg);
-                        let ay = self.seq_at(y, i, tx.w, tx.sg);
+                    if !seq_r_ready {
+                        seq_r_ready = true;
+                        let rlen = reach.len();
+                        let rp = reach.as_ptr();
+                        for r in 0..rlen {
+                            let t = unsafe rp[r];
+                            let op = self.tm.ref_at(t).op;
+                            if op == T_SEL || op == T_CALL {
+                                seq_r.push(t);
+                            }
+                        }
+                    }
+                    // An array view's element is read as the array's member (`seq_at`): its index.
+                    let xa = self.view_arr(x);
+                    let ya = self.view_arr(y);
+                    let srlen = seq_r.len();
+                    let srp = seq_r.as_ptr();
+                    for r in 0..srlen {
+                        let t = unsafe srp[r];
+                        let tx = self.tm.at(t);
+                        if tx.op == T_SEL {
+                            if tx.a != NONE && (tx.a == xa || tx.a == ya) {
+                                let kx = self.tm.at(tx.b);
+                                let i = pick(kx.op == T_CAST, kx.a, tx.b);
+                                let ax = self.seq_at(x, i, tx.w, tx.sg);
+                                let ay = self.seq_at(y, i, tx.w, tx.sg);
+                                let eq = self.tm.cmp(T_EQ, ax, ay);
+                                let f = self.imp(e, eq);
+                                if !self.tm.is_true(f) && !simd_contains_u32(hyps.as_ptr(), hyps.len(), f) && !simd_contains_u32(
+                                    sfacts.as_ptr(),
+                                    sfacts.len(),
+                                    f,
+                                ) {
+                                    sfacts.push(f);
+                                    seqadd = true;
+                                }
+                            }
+                            continue;
+                        }
+                        let tk = self.sq_of(t);
+                        if tk != SQ_AT && tk != SQ_DHAS && tk != SQ_DGET {
+                            continue;
+                        }
+                        let sq = self.tm.args[tx.a as usize];
+                        if sq != x && sq != y {
+                            continue;
+                        }
+                        let i = self.tm.args[(tx.a + 1) as usize];
+                        let kk = if let Some(v) = self.dictk.get(&e) {
+                            *v
+                        } else {
+                            TYPE_NONE as u64
+                        };
+                        let (km, kt) = ((kk >> 32) as ModuleId, (kk & 0xFFFFFFFFu64) as TypeId);
+                        let (ax, ay) = if tk == SQ_DHAS {
+                            (self.dict_has(km, kt, x, i), self.dict_has(km, kt, y, i))
+                        } else if tk == SQ_DGET {
+                            (self.dict_get(km, kt, x, i, tx.w, tx.sg), self.dict_get(km, kt, y, i, tx.w, tx.sg))
+                        } else {
+                            (self.seq_at(x, i, tx.w, tx.sg), self.seq_at(y, i, tx.w, tx.sg))
+                        };
                         let eq = self.tm.cmp(T_EQ, ax, ay);
                         let f = self.imp(e, eq);
                         if !self.tm.is_true(f) && !simd_contains_u32(hyps.as_ptr(), hyps.len(), f) && !simd_contains_u32(
@@ -13474,41 +14058,9 @@ extend Prover {
                             sfacts.push(f);
                             seqadd = true;
                         }
-                        continue;
-                    }
-                    let tk = self.sq_of(t);
-                    if tk != SQ_AT && tk != SQ_DHAS && tk != SQ_DGET {
-                        continue;
-                    }
-                    let sq = self.tm.args[tx.a as usize];
-                    if sq != x && sq != y {
-                        continue;
-                    }
-                    let i = self.tm.args[(tx.a + 1) as usize];
-                    let kk = if let Some(v) = self.dictk.get(&e) {
-                        *v
-                    } else {
-                        TYPE_NONE as u64
-                    };
-                    let (km, kt) = ((kk >> 32) as ModuleId, (kk & 0xFFFFFFFFu64) as TypeId);
-                    let (ax, ay) = if tk == SQ_DHAS {
-                        (self.dict_has(km, kt, x, i), self.dict_has(km, kt, y, i))
-                    } else if tk == SQ_DGET {
-                        (self.dict_get(km, kt, x, i, tx.w, tx.sg), self.dict_get(km, kt, y, i, tx.w, tx.sg))
-                    } else {
-                        (self.seq_at(x, i, tx.w, tx.sg), self.seq_at(y, i, tx.w, tx.sg))
-                    };
-                    let eq = self.tm.cmp(T_EQ, ax, ay);
-                    let f = self.imp(e, eq);
-                    if !self.tm.is_true(f) && !simd_contains_u32(hyps.as_ptr(), hyps.len(), f) && !simd_contains_u32(
-                        sfacts.as_ptr(),
-                        sfacts.len(),
-                        f,
-                    ) {
-                        sfacts.push(f);
-                        seqadd = true;
                     }
                 }
+                self.put_u32(seq_r);
             }
             if seqadd {
                 // The definitions of the new elements only.
@@ -13552,6 +14104,35 @@ extend Prover {
                 self.s_mv = mv;
                 return added;
             }
+            // Pre-bucket `reach` by `op` once across all quantifiers so trigger matching skips ~90% of unrelated terms.
+            let mut op_off: [u32; 65] = [0; 65];
+            let mut reach_by_op = self.take_u32();
+            if !wide && qs.len() != 0 && reach.len() != 0 {
+                let rlen = reach.len();
+                let rp = reach.as_ptr();
+                for x in 0..rlen {
+                    let op = (self.tm.ref_at(unsafe rp[x]).op & 63) as usize;
+                    op_off[op + 1] += 1;
+                }
+                let mut acc: u32 = 0;
+                for oi in 0..65usize {
+                    acc += op_off[oi];
+                    op_off[oi] = acc;
+                }
+                let mut op_cur: [u32; 64] = [0; 64];
+                for oi in 0..64usize {
+                    op_cur[oi] = op_off[oi];
+                }
+                vec_prep_u32(&mut reach_by_op, rlen);
+                let rop = reach_by_op.as_mut_ptr();
+                for x in 0..rlen {
+                    let rx = unsafe rp[x];
+                    let op = (self.tm.ref_at(rx).op & 63) as usize;
+                    let dst = op_cur[op] as usize;
+                    op_cur[op] = (dst + 1) as u32;
+                    unsafe rop[dst] = rx;
+                }
+            }
             for j in 0..qs.len() {
                 let q = qs[j];
                 let ci = *self.qof.get(&q).unwrap();
@@ -13575,24 +14156,33 @@ extend Prover {
                     let ntrig = self.qclo[ci as usize].trig.len();
                     let rlen = reach.len();
                     let rp = reach.as_ptr();
+                    let rop = reach_by_op.as_ptr();
                     for g in 0..ntrig {
                         let tg = self.qclo[ci as usize].trig[g];
                         let tgx = self.tm.ref_at(tg);
                         let tgop = tgx.op;
                         let tgw = tgx.w;
                         let tgsg = tgx.sg;
-                        let is_k = tg == own;
-                        for x in 0..rlen {
-                            let rx = unsafe rp[x];
-                            if !is_k {
-                                let ux = self.tm.ref_at(rx);
-                                if ux.op != tgop || ux.w != tgw || ux.sg != tgsg {
-                                    continue;
+                        if tg == own {
+                            for x in 0..rlen {
+                                let t = self.matched(tg, own, unsafe rp[x]);
+                                if t != NONE && !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
+                                    cands.push(t);
                                 }
                             }
-                            let t = self.matched(tg, own, rx);
-                            if t != NONE && !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
-                                cands.push(t);
+                        } else {
+                            let s0 = op_off[(tgop & 63) as usize] as usize;
+                            let s1 = op_off[(tgop & 63) as usize + 1] as usize;
+                            for x in s0..s1 {
+                                let rx = unsafe rop[x];
+                                let ux = self.tm.ref_at(rx);
+                                if ux.w != tgw || ux.sg != tgsg {
+                                    continue;
+                                }
+                                let t = self.matched(tg, own, rx);
+                                if t != NONE && !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
+                                    cands.push(t);
+                                }
                             }
                         }
                     }
@@ -13677,6 +14267,7 @@ extend Prover {
                     }
                 }
                 if !self.spend() {
+                    self.put_u32(reach_by_op);
                     self.put_u32(extra);
                     self.put_u32(ints);
                     self.put_u32(reach);
@@ -13688,6 +14279,7 @@ extend Prover {
                     return added;
                 }
             }
+            self.put_u32(reach_by_op);
         }
         self.put_u32(extra);
         self.put_u32(ints);
@@ -14218,6 +14810,9 @@ extend Prover {
         pc: &Vector<u32>,
         all: bool,
     ) u32 {
+        if self.facts_only {
+            return self.tm.var(W_BOOL, false);
+        }
         let qs = cb.quants[qi as usize];
         let lo = self.operand(cb, cm, state, qs.lo, all);
         let hi = self.operand(cb, cm, state, qs.hi, all);
@@ -14435,9 +15030,31 @@ extend Prover {
             s.state.extend_copy(state);
             s.conds.clear_copy();
             s.blk = blk;
+            s.and_len = 0;
+            s.and_val = NONE;
             return s;
         }
-        return Sub { state: state.clone(), conds: Vector::<u32>::new(), blk: blk };
+        return Sub { state: state.clone(), conds: Vector::<u32>::new(), blk: blk, and_len: 0, and_val: NONE };
+    }
+
+    fn sub_conds_and(self: &mut Self, sb: &mut Sub) u32 {
+        let clen = sb.conds.len();
+        if clen == 0 {
+            return self.tm.boolean(true);
+        }
+        let mut path = if sb.and_len > 0 && sb.and_len <= clen {
+            sb.and_val
+        } else {
+            sb.and_len = 0;
+            self.tm.boolean(true)
+        };
+        let cp = sb.conds.as_ptr();
+        for j in sb.and_len..clen {
+            path = self.tm.and(path, unsafe cp[j]);
+        }
+        sb.and_len = clen;
+        sb.and_val = path;
+        return path;
     }
 
     fn put_sub(self: &mut Self, s: Sub) {
@@ -14548,7 +15165,7 @@ extend Prover {
             self.fac_spans.push(st as u64 << 32 | ln as u64);
         }
         let s1 = self.fac_spans.len();
-        let res = self.factor_parts(s0, s1, 0);
+        let res = self.factor_parts(s0, s1, 0, false);
         self.fac_pool.truncate_copy(p0);
         self.fac_spans.truncate_copy(s0);
         return res;
@@ -14557,18 +15174,20 @@ extend Prover {
     // `factor_or` of the alternatives in `fac_spans[span_lo..span_hi]`, each a slice of conjuncts in
     // `fac_pool`. Past the common conjuncts, the alternatives split on a condition `c` each of them tests
     // (a branch of the paths), `c && x || !c && y`, and the conjuncts both sides share come out again.
-    fn factor_parts(self: &mut Self, span_lo: usize, span_hi: usize, depth: u32) u32 {
+    fn factor_parts(self: &mut Self, span_lo: usize, span_hi: usize, depth: u32, sorted: bool) u32 {
         let n = span_hi - span_lo;
         if n == 0 {
             return self.tm.boolean(false);
         }
         // One order of the conjuncts: equal lists build one term.
-        for j in span_lo..span_hi {
-            let sp = self.fac_spans[j];
-            let s = (sp >> 32) as usize;
-            let l = (sp & 0xFFFFFFFFu64) as usize;
-            if l > 1 {
-                self.fac_pool.index_range_mut(s..s + l).sort();
+        if !sorted {
+            for j in span_lo..span_hi {
+                let sp = self.fac_spans[j];
+                let s = (sp >> 32) as usize;
+                let l = (sp & 0xFFFFFFFFu64) as usize;
+                if l > 1 {
+                    self.fac_pool.index_range_mut(s..s + l).sort();
+                }
             }
         }
         let p_mark = self.fac_pool.len();
@@ -14596,20 +15215,29 @@ extend Prover {
             g = self.tm.and(self.fac_pool[p_mark + q], g);
         }
         let mut any_true = false;
-        for j in span_lo..span_hi {
-            let sp = self.fac_spans[j];
-            let s = (sp >> 32) as usize;
-            let l = (sp & 0xFFFFFFFFu64) as usize;
-            let mut w: usize = 0;
-            for q in 0..l {
-                let v = self.fac_pool[s + q];
-                if !self.fac_has(p_mark, c_len, v) {
-                    self.fac_pool.set(s + w, v);
-                    w += 1;
+        if c_len != 0 {
+            for j in span_lo..span_hi {
+                let sp = self.fac_spans[j];
+                let s = (sp >> 32) as usize;
+                let l = (sp & 0xFFFFFFFFu64) as usize;
+                let mut w: usize = 0;
+                for q in 0..l {
+                    let v = self.fac_pool[s + q];
+                    if !self.fac_has(p_mark, c_len, v) {
+                        self.fac_pool.set(s + w, v);
+                        w += 1;
+                    }
+                }
+                self.fac_spans.set(j, s as u64 << 32 | w as u64);
+                any_true = any_true || w == 0;
+            }
+        } else {
+            for j in span_lo..span_hi {
+                if (self.fac_spans[j] & 0xFFFFFFFFu64) == 0 {
+                    any_true = true;
+                    break;
                 }
             }
-            self.fac_spans.set(j, s as u64 << 32 | w as u64);
-            any_true = any_true || w == 0;
         }
         self.fac_pool.truncate_copy(p_mark);
         if any_true {
@@ -14697,8 +15325,8 @@ extend Prover {
             }
         }
         let no_hi = self.fac_spans.len();
-        let ry = self.factor_parts(yes_lo, yes_hi, depth + 1);
-        let rn = self.factor_parts(no_lo, no_hi, depth + 1);
+        let ry = self.factor_parts(yes_lo, yes_hi, depth + 1, true);
+        let rn = self.factor_parts(no_lo, no_hi, depth + 1, true);
         self.fac_pool.truncate_copy(p_mark);
         self.fac_spans.truncate_copy(s_mark);
         if self.soft_check_k != 0 {
@@ -14722,7 +15350,7 @@ extend Prover {
             self.fac_spans.push(st as u64 << 32 | ln as u64);
         }
         let two_hi = self.fac_spans.len();
-        let h = self.factor_parts(two_lo, two_hi, FACTOR_DEPTH);
+        let h = self.factor_parts(two_lo, two_hi, FACTOR_DEPTH, false);
         self.fac_pool.truncate_copy(p_mark);
         self.fac_spans.truncate_copy(s_mark);
         return self.tm.and(g, h);
@@ -14839,10 +15467,10 @@ extend Prover {
                 break;
             }
             // A call of `T::equiv` an instantiation made: its fact (`ueq_fact`).
-            if self.ueq_k.len() != 0 && !self.def_of.contains_key(&t) {
+            if self.ueq_k.len() != 0 && !self.tflag(t, TF_HAS_DEF) {
                 self.ueq_of(t);
             }
-            if mode != DEFS_QUANTS || !self.tflag(t, TF_SPECD) {
+            if self.tflag(t, TF_HAS_DEF) && (mode != DEFS_QUANTS || !self.tflag(t, TF_SPECD)) {
                 if let Some(d) = self.def_of.get(&t) {
                     let di = *d;
                     if !base_ready {
@@ -15018,7 +15646,7 @@ extend Prover {
         }
         let limit = self.sv.limit;
         self.sv.limit = limit.min(self.sv.steps.saturating_add(FRAME_TOTAL));
-        let mut parts = Vector::<u32>::new();
+        let mut parts = self.take_u32();
         for i in 0..conds.len() {
             parts.clear_copy();
             self.conjuncts(conds[i], &mut parts, 0);
@@ -15032,6 +15660,7 @@ extend Prover {
                 self.fc_ok.insert(conds[i], true);
             }
         }
+        self.put_u32(parts);
         self.sv.limit = limit;
     }
 
@@ -15614,6 +16243,10 @@ extend Prover {
             if !kn.is_inline() || kn.is_negative() {
                 return NONE;
             }
+            let k = kn.limb(0);
+            if !self.key_to_def.contains_key(&k) {
+                return NONE;
+            }
             let mut enc: [u32; 8] = [0; 8];
             for j in 0..x.b {
                 let c = self.tmpl_encode(self.tm.args[(x.a + j) as usize], vargs, depth + 1);
@@ -15627,7 +16260,7 @@ extend Prover {
                 self.tmpl_args.push(enc[j as usize]);
             }
             let id = self.tmpl_nodes.len() as u32;
-            self.tmpl_nodes.push(TmplNode { op: TMPL_CALL, sg: x.sg, w: x.w, a: st, b: x.b, k: kn.limb(0) });
+            self.tmpl_nodes.push(TmplNode { op: TMPL_CALL, sg: x.sg, w: x.w, a: st, b: x.b, k: k });
             return id;
         }
         return NONE;
@@ -16966,7 +17599,14 @@ extend Prover {
                 let (w, sg) = self.ty_of(cm, ld.ty);
                 let cev = self.pkg().cir as *mut iri::Interp;
                 let cv = if w != W_OTHER && cev != null {
-                    unsafe (*cev).eval(d.module, d.node)
+                    let ck = d.module as u64 << 32 | d.node as u64;
+                    if let Some(hit) = self.const_eval_cache.get(&ck) {
+                        *hit
+                    } else {
+                        let ev = unsafe (*cev).eval(d.module, d.node);
+                        self.const_eval_cache.insert(ck, ev);
+                        ev
+                    }
                 } else {
                     iri::IVal { kind: iri::IV_NONE, tm: 0, ty: TYPE_NONE, i: 0, f: 0.0 }
                 };
@@ -17471,10 +18111,7 @@ extend Prover {
         }
         self.anchor(n, e3);
         pc.push(e3);
-        let mut xs = Vector::<u32>::new();
-        xs.push(x);
-        xs.push(ln);
-        let va = self.seq_make(SQ_VIEWA, &xs);
+        let va = self.seq_make2(SQ_VIEWA, x, ln);
         // A clause's `old(..)` reads a mutable view in no epoch: the view the borrow starts with too.
         let ep0 = self.tm.boolean(false);
         self.sdef.insert(sv as u64 << 32 | ep0 as u64, va);
@@ -23528,7 +24165,7 @@ extend Prover {
     // version `ov0`: an allocator writes no block it gave that its caller holds (`alloc_read`).
     fn alloc_frame(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator, ak: u32, ep0: u32, ov0: u32) {
         let ep = path.state[path.state.len() - 1];
-        if ep == ep0 || t.args_len == 0 || self.al_ep.contains_key(&ep) {
+        if self.facts_only || ep == ep0 || t.args_len == 0 || self.al_ep.contains_key(&ep) {
             return;
         }
         // A function that writes only the blocks its allocator parameter gives it (`alloc_only`) frames as
@@ -23698,6 +24335,52 @@ extend Prover {
             return NONE;
         }
         self.mark_cblocks(cb, true, cblocks);
+        // Local pre-filter before def counts or recursive `ao_callee` walks: reject immediately if the
+        // body writes to a static, derefs a parameter or inner pointer (never `fresh`), writes through
+        // volatile/asm, makes an indirect/closure call, or has no non-ghost calls with arguments.
+        let mut has_call = false;
+        for bi in 0..cb.blocks_len() {
+            if ir::in_blocks(cblocks, bi as u32) {
+                continue;
+            }
+            let bk = cb.block(bi as u32);
+            for si in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+                let st = cb.stmt(si);
+                if st.kind != ir::ST_ASSIGN {
+                    continue;
+                }
+                let rv = cb.rvalue(st.rvalue);
+                if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT) {
+                    return NONE;
+                }
+                let pl = cb.place(st.place);
+                if !Prover::ao_place_pre(cb, &pl, first, past, free) {
+                    return NONE;
+                }
+            }
+            let t = bk.term;
+            if t.kind == ir::TM_CALL {
+                let c = t.callee;
+                if c.node == NODE_NONE || (c.node & NODE_BODY) != 0 {
+                    return NONE;
+                }
+                for j in t.dests_start..t.dests_start + t.dests_len {
+                    let dp = cb.dest_arg(j as usize);
+                    if dp != ir::IR_NONE {
+                        let dpl = cb.place(dp);
+                        if !Prover::ao_place_pre(cb, &dpl, first, past, free) {
+                            return NONE;
+                        }
+                    }
+                }
+                if t.args_len != 0 && !self.is_ghost(c) {
+                    has_call = true;
+                }
+            }
+        }
+        if !has_call {
+            return NONE;
+        }
         Prover::local_def_counts_into(cb, defs);
         // The allocator parameter: a mutable-ref/ptr parameter, or a local defined once as its reborrow (`&mut *a`).
         apar.reserve(n);
@@ -23937,6 +24620,20 @@ extend Prover {
             return NONE;
         }
         return apar[cb.place(op.data).base as usize];
+    }
+
+    const fn ao_place_pre(cb: &ir::CoreBody, p: &ir::Place, first: usize, past: usize, free: bool) bool {
+        if cb.local(p.base).storage == ir::LS_STATIC_REF {
+            return false;
+        }
+        for q in 0..p.proj_len {
+            if cb.proj(p.proj_start + q).kind == ir::PJ_DEREF {
+                if q != 0 || free || p.base as usize >= first && p.base as usize < past {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     // Whether place `p` of body `cb` is a local's storage or lies in a block through a fresh pointer local
@@ -24815,11 +25512,9 @@ extend Prover {
         let x = pick(v == NONE, self.fresh(cm, ty), v);
         self.leak(x);
         let ep0 = state[state.len() - 1];
-        let mut xs = Vector::<u32>::new();
-        xs.push(self.view_s(sx, ep0));
-        xs.push(self.sq_index(i));
-        xs.push(x);
-        let nview = self.seq_make(SQ_UPD, &xs);
+        let sqi = self.sq_index(i);
+        let vs = self.view_s(sx, ep0);
+        let nview = self.seq_make3(SQ_UPD, vs, sqi, x);
         self.mem_event(cb, cm, state);
         let mut own: u64 = 0;
         for l in cb.returns..cb.returns + cb.args {
@@ -26851,8 +27546,7 @@ extend Prover {
     // (`alloc_of`); else unknown.
     fn own_after(self: &mut Self, m: ModuleId, et: TypeId, v: u32) u32 {
         if v == self.null_ptr() {
-            let none = Vector::<u32>::new();
-            return self.seq_make(SQ_EMPTY, &none);
+            return self.seq_make0(SQ_EMPTY);
         }
         // A block a copy wrote before a field held it (`mem_copy`).
         let pb = self.pend_get(v);
@@ -27146,6 +27840,9 @@ extend Prover {
         if v == NONE || ty == TYPE_NONE || depth > 2 {
             return v;
         }
+        if cells && self.cell_free_of(m, ty, NODE_NONE) {
+            return v;
+        }
         let (dm, dn) = self.struct_decl_of(m, ty);
         if dn == NODE_NONE {
             return v;
@@ -27175,18 +27872,21 @@ extend Prover {
                 let k = self.tm.int(wide(j) + Num::one().shl(OWN_KEY_SHIFT), 64, false);
                 let old = self.sel(out, k, W_OTHER, false);
                 out = self.tm.upd(out, k, self.same_len(old));
-            } else if j as usize < mts.len() && self.holds_owned(
-                (mts[j as usize] >> 32) as ModuleId,
-                (mts[j as usize] & 0xFFFFFFFFu64) as TypeId,
-                depth + 1,
-            ) {
-                // A member that holds such a field (`String`'s union): its blocks too, which are no bytes of a
-                // union (its other members stay).
+            } else if j as usize < mts.len() {
                 let (fm, ft) = ((mts[j as usize] >> 32) as ModuleId, (mts[j as usize] & 0xFFFFFFFFu64) as TypeId);
-                let fk = self.tm.int(wide(j), 64, false);
-                let sub = self.sel(out, fk, W_OTHER, false);
-                let ns = self.own_forget(fm, ft, sub, depth + 1, cells);
-                out = self.tm.upd(out, fk, ns);
+                if cells && self.cell_free_of(fm, ft, NODE_NONE) {
+                    continue;
+                }
+                if self.holds_owned(fm, ft, depth + 1) {
+                    // A member that holds such a field (`String`'s union): its blocks too, which are no bytes of a
+                    // union (its other members stay).
+                    let fk = self.tm.int(wide(j), 64, false);
+                    let sub = self.sel(out, fk, W_OTHER, false);
+                    let ns = self.own_forget(fm, ft, sub, depth + 1, cells);
+                    if ns != sub {
+                        out = self.tm.upd(out, fk, ns);
+                    }
+                }
             }
         }
         self.put_u64(mts);
@@ -27204,6 +27904,14 @@ extend Prover {
         if y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_INSTANCE {
             return false;
         }
+        let cache_ho = depth == 0 && self.subst.len() == 0;
+        let ho_ck = m1 as u64 << 32 | t1 as u64;
+        if cache_ho {
+            let ps = unsafe &mut *self.ps.get();
+            if let Some(v) = ps.holds_owned_cache.get(&ho_ck) {
+                return *v != 0;
+            }
+        }
         let (dm, dn, inst) = if y.kind == TypeKind::TYPE_STRUCT {
             (y.module, y.as_data.decl, TyInstance { module: 0, decl: NODE_NONE, n: 0, args: [TYPE_NONE; 8], lts: 0 })
         } else {
@@ -27211,33 +27919,38 @@ extend Prover {
             (it.module, it.decl, it)
         };
         let da = self.ast_of(dm);
-        if da.at_const(dn).kind != NodeKind::NODE_STRUCT {
-            return false;
-        }
-        let ag = unsafe da.ext(dn).aggregate;
-        for j in 0..ag.members.len {
-            let f = unsafe da.list(ag.members)[j as usize];
-            if da.attr_of(f, AttrKind::ATTR_OWNED) != null {
-                return true;
-            }
-            let mt = da.member_ty(f);
-            let my = da.type_at(mt);
-            let (fm, ft) = if my.kind != TypeKind::TYPE_GENERIC {
-                (dm, mt)
-            } else {
-                let mut at = TYPE_NONE;
-                for i in 0..ag.generics.len {
-                    if unsafe da.list(ag.generics)[i as usize] == my.as_data.decl && i as u8 < inst.n {
-                        at = inst.args[i as usize];
-                    }
+        let mut res = false;
+        if da.at_const(dn).kind == NodeKind::NODE_STRUCT {
+            let ag = unsafe da.ext(dn).aggregate;
+            for j in 0..ag.members.len {
+                let f = unsafe da.list(ag.members)[j as usize];
+                if da.attr_of(f, AttrKind::ATTR_OWNED) != null {
+                    res = true;
+                    break;
                 }
-                (m1, at)
-            };
-            if self.holds_owned(fm, ft, depth + 1) {
-                return true;
+                let mt = da.member_ty(f);
+                let my = da.type_at(mt);
+                let (fm, ft) = if my.kind != TypeKind::TYPE_GENERIC {
+                    (dm, mt)
+                } else {
+                    let mut at = TYPE_NONE;
+                    for i in 0..ag.generics.len {
+                        if unsafe da.list(ag.generics)[i as usize] == my.as_data.decl && i as u8 < inst.n {
+                            at = inst.args[i as usize];
+                        }
+                    }
+                    (m1, at)
+                };
+                if self.holds_owned(fm, ft, depth + 1) {
+                    res = true;
+                    break;
+                }
             }
         }
-        return false;
+        if cache_ho {
+            (unsafe &mut *self.ps.get()).holds_owned_cache.insert(ho_ck, res as u32);
+        }
+        return res;
     }
 
     // A block of the length of block `old` whose elements are unknown.
@@ -27370,11 +28083,8 @@ extend Prover {
             if inner == NONE {
                 return NONE;
             }
-            let mut xs = Vector::<u32>::new();
-            xs.push(old);
-            xs.push(self.sq_index(i));
-            xs.push(inner);
-            return self.seq_make(SQ_UPD, &xs);
+            let sqi = self.sq_index(i);
+            return self.seq_make3(SQ_UPD, old, sqi, inner);
         }
         let own = self.ptr_index(cb, cm, p, from + 1) == PI_OWNED;
         // The pointer of an `@owned` field: its block changes with it (`own_after`).
@@ -28176,7 +28886,7 @@ extend Prover {
                 let vi = (self.tm.num(&xt) - Num::one()).to_i64();
                 let mut tag = vi;
                 let mut neg = false;
-                if dn != NODE_NONE && (!self.ast_of(dm).enum_explicit(dn) || lay::variant_tag(
+                if dn != NODE_NONE && (!self.enum_explicit_cached(dm, dn) || lay::variant_tag(
                     self.pkg(),
                     dm,
                     dn,
@@ -28202,9 +28912,10 @@ extend Prover {
                 self.variant_facts(x, t, NONE, 0, dm, dn);
             }
             // Of an enum whose variants' tags are their indexes: one of them.
-            if dn != NODE_NONE && self.pkg().modules.at(dm as usize).has_ast && self.ast_of(dm).at_const(dn).kind == NodeKind::NODE_ENUM && !self.ast_of(
+            if dn != NODE_NONE && self.pkg().modules.at(dm as usize).has_ast && self.ast_of(dm).at_const(dn).kind == NodeKind::NODE_ENUM && !self.enum_explicit_cached(
                 dm,
-            ).enum_explicit(dn) {
+                dn,
+            ) {
                 let n = self.ast_of(dm).ext(dn).aggregate.members.len;
                 let z = self.tm.int(Num::zero(), w, sg);
                 let hi = self.tm.int(wide(n), w, sg);
@@ -31067,11 +31778,9 @@ extend Prover {
                     } else {
                         self.tm.arith(T_ADD, st, self.tm.int(wide(i), stw, stsg), stw, stsg)
                     };
-                    let mut xs = Vector::<u32>::with_capacity(3);
-                    xs.push(cur);
-                    xs.push(self.sq_index(ix));
-                    xs.push(self.simd_lane(args[2], i, vlw, vlsg));
-                    cur = self.seq_make(SQ_UPD, &xs);
+                    let sqi = self.sq_index(ix);
+                    let sl = self.simd_lane(args[2], i, vlw, vlsg);
+                    cur = self.seq_make3(SQ_UPD, cur, sqi, sl);
                 }
             }
             if !all {
@@ -31287,11 +31996,8 @@ extend Prover {
                                     } else {
                                         self.tm.arith(T_ADD, wi, self.tm.int(wide(i), W_INT, true), W_INT, true)
                                     };
-                                    let mut xs = Vector::<u32>::with_capacity(3);
-                                    xs.push(nv);
-                                    xs.push(self.sq_index(wxi));
-                                    xs.push(lane);
-                                    nv = self.seq_make(SQ_UPD, &xs);
+                                    let sqi = self.sq_index(wxi);
+                                    nv = self.seq_make3(SQ_UPD, nv, sqi, lane);
                                 } else {
                                     let ix = if i == 0 {
                                         tidx
@@ -31330,11 +32036,9 @@ extend Prover {
                                 } else {
                                     self.tm.arith(T_ADD, wi, self.tm.int(wide(i), W_INT, true), W_INT, true)
                                 };
-                                let mut xs = Vector::<u32>::with_capacity(3);
-                                xs.push(cur);
-                                xs.push(self.sq_index(ix));
-                                xs.push(self.simd_lane(args[1], i, vlw, vlsg));
-                                cur = self.seq_make(SQ_UPD, &xs);
+                                let sqi = self.sq_index(ix);
+                                let sl = self.simd_lane(args[1], i, vlw, vlsg);
+                                cur = self.seq_make3(SQ_UPD, cur, sqi, sl);
                             }
                             updated = true;
                         }
@@ -32010,10 +32714,8 @@ extend Prover {
         let n = self.array_len(cm, ty);
         let v = self.read_place(cb, cm, state, pl, false);
         if n >= 0 {
-            let mut xs = Vector::<u32>::new();
-            xs.push(v);
-            xs.push(self.tm.int(wide(n), W_NAT, false));
-            return self.tm.int(wide(n), self.pw, false), self.seq_make(SQ_VIEWA, &xs);
+            let wn = self.tm.int(wide(n), W_NAT, false);
+            return self.tm.int(wide(n), self.pw, false), self.seq_make2(SQ_VIEWA, v, wn);
         }
         let (dm, dd) = self.decl_of(cm, ty);
         if dd == NODE_NONE {
@@ -32069,11 +32771,9 @@ extend Prover {
         let l = self.sq1(SQ_SLEN, s, self.pw, false);
         let d = self.tm.arith(T_SUB, hi, lo, W_INT, true);
         pc.push(self.tm.cmp(T_EQ, l, d));
-        let mut xs = Vector::<u32>::new();
-        xs.push(cv);
-        xs.push(self.sq_index(lo));
-        xs.push(self.sq_index(hi));
-        let sub = self.seq_make(SQ_SUB, &xs);
+        let slo = self.sq_index(lo);
+        let shi = self.sq_index(hi);
+        let sub = self.seq_make3(SQ_SUB, cv, slo, shi);
         let ep = self.slice_ep(cm, rv.target, state);
         self.sdef.insert(s as u64 << 32 | ep as u64, sub);
         return s;
@@ -32855,7 +33555,7 @@ extend Prover {
             if d == NONE {
                 let mut tag = k;
                 let mut neg = false;
-                if dn == NODE_NONE || self.ast_of(dm).enum_explicit(dn) && !lay::variant_tag(
+                if dn == NODE_NONE || self.enum_explicit_cached(dm, dn) && !lay::variant_tag(
                     self.pkg(),
                     dm,
                     dn,
@@ -33075,12 +33775,228 @@ extend Prover {
         let f = self.factor_or(&alts);
         self.put_u32(alts);
         a.conds.truncate_copy(k);
+        if a.and_len > k {
+            a.and_len = 0;
+            a.and_val = NONE;
+        }
         a.conds.extend_copy(&kept);
         self.put_u32(kept);
         if !self.tm.is_true(f) {
             a.conds.push(f);
         }
         return true;
+    }
+
+    // Exact boolean-diamond merge for `chain_walk` (short-circuit `&&`/`||` and boolean branches):
+    // collapses O(2^N) short-circuit paths in contracts, invariants, and `spec fn` definitions to O(N)
+    // without introducing fresh variables or losing any precision.
+    fn merge_bool_sub(self: &mut Self, a: &mut Sub, b: &Sub) bool {
+        let n = a.state.len();
+        if n != b.state.len() || n == 0 || a.state[n - 1] != b.state[n - 1] {
+            return false;
+        }
+        let mut diff = self.take_u32();
+        let m = n - 1;
+        let mut i: usize = 0;
+        let none4 = Simd::<u32, 4>::splat(NONE);
+        if m >= 4 {
+            let ap = a.state.as_ptr();
+            let bp = b.state.as_ptr();
+            while i + 4 <= m {
+                let va = unsafe simd::load_unaligned::<u32, 4>(ap + i);
+                let vb = unsafe simd::load_unaligned::<u32, 4>(bp + i);
+                let skip = va.equal(vb) | va.equal(none4) | vb.equal(none4);
+                let mut dm = (!skip).to_bits() & 0xFu64;
+                while dm != 0 {
+                    let lane = dm.trailing_zeros();
+                    dm &= dm - 1;
+                    let idx = i + lane;
+                    let ta = self.tm.at(unsafe ap[idx]);
+                    let tb = self.tm.at(unsafe bp[idx]);
+                    if ta.w != W_BOOL || tb.w != W_BOOL {
+                        self.put_u32(diff);
+                        return false;
+                    }
+                    diff.push(idx as u32);
+                }
+                i += 4;
+            }
+        }
+        while i < m {
+            let va = a.state[i];
+            let vb = b.state[i];
+            if va != vb && va != NONE && vb != NONE {
+                let ta = self.tm.at(va);
+                let tb = self.tm.at(vb);
+                if ta.w != W_BOOL || tb.w != W_BOOL {
+                    self.put_u32(diff);
+                    return false;
+                }
+                diff.push(i as u32);
+            }
+            i += 1;
+        }
+        let min_c = a.conds.len().min(b.conds.len());
+        let k = simd_prefix_eq_u32(a.conds.as_ptr(), b.conds.as_ptr(), min_c);
+        let nt = self.tm.ts.len();
+        let ps = unsafe &mut *self.ps.get();
+        if ps.na_lits_stamp.len() < nt {
+            vec_grow_zero_u16(&mut ps.na_lits_stamp, nt);
+            vec_grow_zero_u32(&mut ps.na_lits_val, nt);
+        }
+        ps.na_lits_now = ps.na_lits_now.wrapping_add(1);
+        if unlikely(ps.na_lits_now == 0) {
+            zero_vec(&mut ps.na_lits_stamp);
+            ps.na_lits_now = 1;
+        }
+        let mnow = ps.na_lits_now;
+        for j in k..b.conds.len() {
+            let fi = b.conds[j] as usize;
+            ps.na_lits_stamp.set(fi, mnow);
+            ps.na_lits_val.set(fi, 1);
+        }
+        let mut kept = self.take_u32();
+        let mut ca_lits = self.take_u32();
+        let mut ca = self.tm.boolean(true);
+        for j in k..a.conds.len() {
+            let f = a.conds[j];
+            let fi = f as usize;
+            if ps.na_lits_stamp[fi] != mnow {
+                if !self.tm.is_true(f) {
+                    ca_lits.push(f);
+                    ca = self.tm.and(ca, f);
+                }
+            } else if ps.na_lits_val[fi] != 2 {
+                ps.na_lits_val.set(fi, 2);
+                kept.push(f);
+            }
+        }
+        let mut cb_lits = self.take_u32();
+        let mut cb = self.tm.boolean(true);
+        let bclen = b.conds.len();
+        let bcp = b.conds.as_ptr();
+        let stp = ps.na_lits_stamp.as_ptr();
+        let vlp = ps.na_lits_val.as_ptr();
+        for j in k..bclen {
+            let f = unsafe bcp[j];
+            let fi = f as usize;
+            if unsafe stp[fi] != mnow || unsafe vlp[fi] != 2 {
+                if !self.tm.is_true(f) {
+                    cb_lits.push(f);
+                    cb = self.tm.and(cb, f);
+                }
+            }
+        }
+        let mut comp = false;
+        if diff.len() != 0 && ca_lits.len() == 1 && cb_lits.len() == 1 && self.tm.find_not(ca) == cb {
+            comp = true;
+        }
+        if !comp {
+            self.put_u32(ca_lits);
+            self.put_u32(cb_lits);
+            self.put_u32(kept);
+            self.put_u32(diff);
+            return false;
+        }
+        // Only merge pure short-circuit `&&`/`||`/`==>` diamonds where each differing bool
+        // is constant or matches one of the branch conditions (`ca`/`cb`).
+        for q in 0..diff.len() {
+            let idx = diff[q] as usize;
+            let va = a.state[idx];
+            let vb = b.state[idx];
+            let sc = self.tm.is_true(va) || self.tm.is_false(va) || va == ca || va == cb || self.tm.is_true(vb) || self.tm.is_false(
+                vb,
+            ) || vb == ca || vb == cb;
+            if !sc {
+                self.put_u32(ca_lits);
+                self.put_u32(cb_lits);
+                self.put_u32(kept);
+                self.put_u32(diff);
+                return false;
+            }
+        }
+        let mut si: usize = 0;
+        if m >= 4 {
+            let ap = a.state.as_mut_ptr();
+            let bp = b.state.as_ptr();
+            while si + 4 <= m {
+                let va = unsafe simd::load_unaligned::<u32, 4>(ap as *const u32 + si);
+                let vb = unsafe simd::load_unaligned::<u32, 4>(bp + si);
+                let res = simd::choose(va.equal(none4) | vb.equal(none4), none4, va);
+                unsafe simd::store_unaligned::<u32, 4>(ap + si, res);
+                si += 4;
+            }
+        }
+        while si < m {
+            if a.state[si] == NONE || b.state[si] == NONE {
+                a.state.set(si, NONE);
+            }
+            si += 1;
+        }
+        let dlen = diff.len();
+        for q in 0..dlen {
+            let idx = diff[q] as usize;
+            let va = a.state[idx];
+            let vb = b.state[idx];
+            let nv = if self.tm.is_true(va) || va == ca {
+                self.tm.or(ca, vb)
+            } else if self.tm.is_true(vb) || vb == cb {
+                self.tm.or(cb, va)
+            } else if self.tm.is_false(va) || va == cb {
+                self.tm.and(cb, vb)
+            } else if self.tm.is_false(vb) || vb == ca {
+                self.tm.and(ca, va)
+            } else {
+                self.tm.or(self.tm.and(ca, va), self.tm.and(cb, vb))
+            };
+            a.state.set(idx, nv);
+        }
+        self.put_u32(ca_lits);
+        self.put_u32(cb_lits);
+        self.put_u32(diff);
+        a.conds.truncate_copy(k);
+        if a.and_len > k {
+            a.and_len = 0;
+            a.and_val = NONE;
+        }
+        a.conds.extend_copy(&kept);
+        self.put_u32(kept);
+        return true;
+    }
+
+    fn is_bool_calls_only(tm: &Terms, f: u32, depth: u32) bool {
+        if depth >= 16 {
+            return false;
+        }
+        let x = tm.ref_at(f);
+        if x.op == T_BOOL || x.op == T_CALL && x.w == W_BOOL {
+            return true;
+        }
+        if x.op == T_NOT {
+            return Prover::is_bool_calls_only(tm, x.a, depth + 1);
+        }
+        if x.op == T_AND || x.op == T_OR {
+            return Prover::is_bool_calls_only(tm, x.a, depth + 1) && Prover::is_bool_calls_only(tm, x.b, depth + 1);
+        }
+        return false;
+    }
+
+    const fn bool_merge_ok(cb: &ir::CoreBody, blk: u32) bool {
+        let mut ct = cb.block(blk).term;
+        if ct.kind == ir::TM_GOTO {
+            ct = cb.block(ct.t0).term;
+        }
+        if ct.kind != ir::TM_SWITCH {
+            return true;
+        }
+        if ct.sw_len == 1 {
+            let st0 = (cb.switch_pair(ct.sw_start as usize) & 0xFFFFFFFFu64) as u32;
+            let st1 = ct.t0;
+            let b0 = cb.block(st0).term;
+            let b1 = cb.block(st1).term;
+            return (b0.kind == ir::TM_GOTO || b0.kind == ir::TM_CALL) && b0.t0 == st1 || (b1.kind == ir::TM_GOTO || b1.kind == ir::TM_CALL) && b1.t0 == st0;
+        }
+        return false;
     }
 
     fn chain_walk(
@@ -33106,6 +34022,34 @@ extend Prover {
         let mut full = self.take_u32();
         full.extend_copy(pc);
         let merge_on = s.check == NONE && self.soft_check_k != 0;
+        let has_quants = cb.quants.len() != 0;
+        let mut def_bool = false;
+        if s.check == NONE && !has_quants && self.def_out == NONE && cb.returns != 0 && self.ty_of(cm, cb.local(0).ty).0 == W_BOOL {
+            if !self.is_ghost(cb.owner) {
+                def_bool = true;
+            } else {
+                let mut nret: u32 = 0;
+                for bi in 0..cb.blocks_len() {
+                    if cb.block(bi as u32).term.kind == ir::TM_RETURN {
+                        nret += 1;
+                        if nret > 1 {
+                            break;
+                        }
+                    }
+                }
+                def_bool = nret == 1;
+            }
+        }
+        let bool_merge = !merge_on && s.value == ir::IR_NONE && (s.check != NONE || def_bool);
+        let mut has_panics_ct = false;
+        if s.check == NONE {
+            for ci in 0..cb.contracts.len() {
+                if cb.contracts[ci].kind == CT_PANICS && cb.contracts[ci].cont != ir::IR_NONE {
+                    has_panics_ct = true;
+                    break;
+                }
+            }
+        }
         for _k in 0..self.budget {
             if subs.len() == 0 {
                 break;
@@ -33139,35 +34083,51 @@ extend Prover {
                 }
                 cur
             } else {
-                subs.pop().unwrap()
+                let mut cur = subs.pop().unwrap();
+                if bool_merge && cur.blk != s.check && subs.len() != 0 && subs[subs.len() - 1].blk == cur.blk && Prover::bool_merge_ok(
+                    cb,
+                    cur.blk,
+                ) {
+                    while subs.len() != 0 && subs[subs.len() - 1].blk == cur.blk && self.merge_bool_sub(
+                        &mut cur,
+                        &subs[subs.len() - 1],
+                    ) {
+                        self.put_sub(subs.pop().unwrap());
+                    }
+                }
+                cur
             };
             full.truncate_copy(pc_len);
             full.extend_copy(&sb.conds);
             self.fp_pc = &full;
             // A quantifier: its atom, past its loop.
-            let qi = Prover::quant_at(cb, sb.blk);
-            if qi != NONE {
-                let qs = cb.quants[qi as usize];
-                let q = self.quantifier(cb, cm, qi, &mut sb.state, &full, all);
-                self.write_place(cb, cm, &mut sb.state, qs.result, q, all);
-                sb.blk = qs.exit;
-                subs.push(sb);
-                continue;
+            if has_quants {
+                let qi = Prover::quant_at(cb, sb.blk);
+                if qi != NONE {
+                    let qs = cb.quants[qi as usize];
+                    let q = self.quantifier(cb, cm, qi, &mut sb.state, &full, all);
+                    self.write_place(cb, cm, &mut sb.state, qs.result, q, all);
+                    sb.blk = qs.exit;
+                    subs.push(sb);
+                    continue;
+                }
             }
             if s.check == NONE {
                 // Skip `panics if` contract sites when unfolding a body in `define`: `panics if false`
                 // lowers as `TM_ASSERT(false)` and would otherwise kill every path of the body.
-                let mut skip = NONE;
-                for ci in 0..cb.contracts.len() {
-                    if cb.contracts[ci].kind == CT_PANICS && cb.contracts[ci].chain == sb.blk && cb.contracts[ci].cont != ir::IR_NONE {
-                        skip = cb.contracts[ci].cont;
-                        break;
+                if has_panics_ct {
+                    let mut skip = NONE;
+                    for ci in 0..cb.contracts.len() {
+                        if cb.contracts[ci].kind == CT_PANICS && cb.contracts[ci].chain == sb.blk && cb.contracts[ci].cont != ir::IR_NONE {
+                            skip = cb.contracts[ci].cont;
+                            break;
+                        }
                     }
-                }
-                if skip != NONE {
-                    sb.blk = skip;
-                    subs.push(sb);
-                    continue;
+                    if skip != NONE {
+                        sb.blk = skip;
+                        subs.push(sb);
+                        continue;
+                    }
                 }
                 self.def_blocks += 1;
                 if self.def_blocks > DEF_BLOCKS {
@@ -33210,10 +34170,7 @@ extend Prover {
                 } else {
                     self.local_val(cb, cm, &mut sb.state, 0)
                 };
-                let mut path = self.tm.boolean(true);
-                for j in 0..sb.conds.len() {
-                    path = self.tm.and(path, sb.conds[j]);
-                }
+                let path = self.sub_conds_and(&mut sb);
                 leaves_out.push(path as u64 << 32 | v as u64);
                 self.put_sub(sb);
                 continue;
@@ -33224,16 +34181,15 @@ extend Prover {
                 // A value the path decides (a short-circuit's result): a refuted one adds no leaf. One that may
                 // claim blocks or units stays: a call takes what its `requires` claims (`ov_name`), however
                 // the path knows it held.
-                let nc = self.tm.not(c);
-                if sb.conds.contains(&nc) || pc.contains(&nc) {
-                    c = self.tm.boolean(false);
-                } else if (sb.conds.contains(&c) || pc.contains(&c)) && !self.may_claim(c, 0) {
-                    c = self.tm.boolean(true);
+                if sb.conds.len() != 0 || pc.len() != 0 {
+                    let nc = self.tm.find_not(c);
+                    if nc != NONE && (sb.conds.contains(&nc) || pc.contains(&nc)) {
+                        c = self.tm.boolean(false);
+                    } else if (sb.conds.contains(&c) || pc.contains(&c)) && !self.may_claim(c, 0) {
+                        c = self.tm.boolean(true);
+                    }
                 }
-                let mut path = self.tm.boolean(true);
-                for j in 0..sb.conds.len() {
-                    path = self.tm.and(path, sb.conds[j]);
-                }
+                let path = self.sub_conds_and(&mut sb);
                 let pc1 = self.tm.and(path, c);
                 if !self.tm.is_false(pc1) {
                     alts.push(pc1);
@@ -33242,11 +34198,7 @@ extend Prover {
                 if s.value != ir::IR_NONE {
                     // One path whose checks the caller's path shows hold (`a[i / 64]` within its bounds): its
                     // value.
-                    let mut conds = self.tm.boolean(true);
-                    for q in 0..sb.conds.len() {
-                        conds = self.tm.and(conds, sb.conds[q]);
-                    }
-                    value = if leaves == 1 && (sb.conds.len() == 0 || self.holds(pc, conds)) {
+                    value = if leaves == 1 && (sb.conds.len() == 0 || self.holds(pc, path)) {
                         self.operand(cb, cm, &mut sb.state, s.value, all)
                     } else {
                         NONE
@@ -33273,24 +34225,57 @@ extend Prover {
                 self.take_rd(&mut sb.conds);
                 // An edge whose condition the path refutes is never taken (a short-circuit's repeated
                 // test of one value): no leaf. Each edge but the last takes a copy of the sub-path.
+                let has_conds = sb.conds.len() != 0 || pc.len() != 0;
                 let mut live: usize = 0;
                 for j in 0..edges.len() {
                     let c = (edges[j] & 0xFFFFFFFFu64) as u32;
-                    let nc = self.tm.not(c);
-                    if !self.tm.is_false(c) && !sb.conds.contains(&nc) && !pc.contains(&nc) {
-                        edges.set(live, edges[j]);
-                        live += 1;
+                    if self.tm.is_false(c) {
+                        continue;
                     }
+                    if has_conds {
+                        let nc = self.tm.find_not(c);
+                        if nc != NONE && (sb.conds.contains(&nc) || pc.contains(&nc)) {
+                            continue;
+                        }
+                    }
+                    edges.set(live, edges[j]);
+                    live += 1;
                 }
                 if live != 0 {
+                    if bool_merge && live == 2 && t.sw_len == 1 {
+                        let t0 = (edges[0] >> 32) as u32;
+                        let t1 = (edges[1] >> 32) as u32;
+                        let bt0 = cb.block(t0).term;
+                        if t1 != s.check && (bt0.kind == ir::TM_GOTO || bt0.kind == ir::TM_CALL) && bt0.t0 == t1 && Prover::bool_merge_ok(
+                            cb,
+                            t1,
+                        ) {
+                            edges.swap(0, 1);
+                        }
+                    }
+                    if live > 1 && sb.conds.len() > sb.and_len {
+                        let _ = self.sub_conds_and(&mut sb);
+                    }
                     for j in 0..live - 1 {
                         let mut ns = self.take_sub(&sb.state, (edges[j] >> 32) as u32);
+                        let ec = (edges[j] & 0xFFFFFFFFu64) as u32;
                         ns.conds.reserve(sb.conds.len() + 1);
                         ns.conds.extend_copy(&sb.conds);
-                        ns.conds.push((edges[j] & 0xFFFFFFFFu64) as u32);
+                        ns.and_len = sb.and_len;
+                        ns.and_val = sb.and_val;
+                        if bool_merge && self.tm.at(ec).op == T_AND {
+                            self.conjuncts(ec, &mut ns.conds, 0);
+                        } else {
+                            ns.conds.push(ec);
+                        }
                         subs.push(ns);
                     }
-                    sb.conds.push((edges[live - 1] & 0xFFFFFFFFu64) as u32);
+                    let ec_last = (edges[live - 1] & 0xFFFFFFFFu64) as u32;
+                    if bool_merge && self.tm.at(ec_last).op == T_AND {
+                        self.conjuncts(ec_last, &mut sb.conds, 0);
+                    } else {
+                        sb.conds.push(ec_last);
+                    }
                     sb.blk = (edges[live - 1] >> 32) as u32;
                     subs.push(sb);
                 } else {
@@ -35294,6 +36279,7 @@ extend Prover {
             return;
         }
         self.def_of.insert(r, self.defs.len() as u32);
+        self.tflag_set(r, TF_HAS_DEF);
         self.defs.push(f);
     }
 
@@ -35313,11 +36299,22 @@ extend Prover {
     // products, and the facts of an operand an equality makes a constant (`const_facts`). At most OP_TERMS terms, and PEERS_MAX others for each one's order; with `goal_only`, the terms
     // `goal` names alone (fewer facts: fewer cases to split).
     fn op_facts(self: &mut Self, goal: u32, hyps: &mut Vector<u32>, goal_only: bool, deep: bool) {
+        let bp = self.tm.bitty.as_ptr();
         let mut found = self.take_u32();
         let w = unsafe &mut *self.tw1.get();
-        w.begin_one(self.tm.ts.len(), goal);
+        w.reset_epoch(self.tm.ts.len());
+        if (unsafe bp[goal as usize] & 4) != 0 {
+            w.stack.push(goal);
+        }
         if !goal_only {
-            w.stack.extend_copy(hyps);
+            let hp = hyps.as_ptr();
+            let hn = hyps.len();
+            for j in 0..hn {
+                let h = unsafe hp[j];
+                if (unsafe bp[h as usize] & 4) != 0 {
+                    w.stack.push(h);
+                }
+            }
         }
         let mut left = (LIN_MAX * 16) as usize;
         for _k in 0..LIN_MAX * 16 {
@@ -35327,6 +36324,9 @@ extend Prover {
             let t = w.step(&mut left);
             if t == NONE {
                 break;
+            }
+            if (unsafe bp[t as usize] & 4) == 0 {
+                continue;
             }
             let x = self.tm.ref_at(t);
             let exact_ok = x.op == T_MUL || x.op == T_DIV || x.op == T_REM || !exact_w(x.w) && x.w <= 64;
@@ -36341,6 +37341,17 @@ extend Prover {
                     if let (Some(l), Some(h)) = (ck(al.checked_mul(&bl)), ck(ah.checked_mul(&bh))) {
                         return Some((l, h));
                     }
+                } else if let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+                    ck(al.checked_mul(&bl)),
+                    ck(al.checked_mul(&bh)),
+                    ck(ah.checked_mul(&bl)),
+                    ck(ah.checked_mul(&bh))
+                ) {
+                    let lo0 = pick(p0 < p1, p0, p1);
+                    let lo1 = pick(p2 < p3, p2, p3);
+                    let hi0 = pick(p0 < p1, p1, p0);
+                    let hi1 = pick(p2 < p3, p3, p2);
+                    return Some((pick(lo0 < lo1, lo0, lo1), pick(hi0 < hi1, hi1, hi0)));
                 }
             }
             return self.tm.bounds(t);
@@ -37245,7 +38256,7 @@ extend Prover {
         let hidden = self.ast_of(callee.module).attr_of(callee.node, AttrKind::ATTR_OPAQUE) != null && !self.reveal.contains(
             &(callee.module as u64 << 32 | callee.node as u64),
         );
-        let unfolds = (self.unfold == 0 || lit && self.unfold < UNFOLD_MAX || nested) && bound && !hidden;
+        let unfolds = (self.unfold == 0 || lit && self.unfold < UNFOLD_MAX || nested) && bound && !hidden && !(self.facts_only && ghost);
         // The value each `&mut` argument refers to after the call: a function of the arguments, which the
         // body defines as it defines the result.
         let mut ovals = self.take_u32();
@@ -37354,7 +38365,7 @@ extend Prover {
             let _ = self.unfolding.pop();
             let used = replace(&mut self.subst, outer);
             self.put_u64(used);
-        } else if (defer_rec || ghost && bound && !hidden && !by_ref && !ep_keyed && !vkey && muts.len() == 0 && !self.unfolding.contains(
+        } else if !self.facts_only && (defer_rec || ghost && bound && !hidden && !by_ref && !ep_keyed && !vkey && muts.len() == 0 && !self.unfolding.contains(
             &ck,
         ) && !self.has_clause(callee, CT_DECREASES)) && !self.tflag(r, TF_DEFINED) {
             if let Some(ei) = self.lazy_spec.get(&r) {
@@ -37709,17 +38720,23 @@ extend Prover {
     // ---- sequences (`std::spec::seq`) ---------------------------------------------------------------
 
     // The key of the prover's own function `op` (SQ_*): past every callee's `u64` key.
-    const fn sqk(op: u64) Num {
-        return Num::one().shl(SEQ_TAG_SHIFT) + u64_val(op);
+    @inline
+    fn sqk(op: u64) Num {
+        return cached_seq_tag(op);
     }
 
     // The SQ_* function term `t` applies, 0 for another term.
+    @inline
     const fn sq_of(self: &Self, t: u32) u64 {
-        let x = self.tm.at(t);
-        if x.op != T_CALL || self.tm.num(&x) < Num::one().shl(SEQ_TAG_SHIFT) {
+        let x = self.tm.ref_at(t);
+        if x.op != T_CALL {
             return 0;
         }
-        return (self.tm.num(&x) - Num::one().shl(SEQ_TAG_SHIFT)).to_i64() as u64;
+        let xk = self.tm.num_ref(x);
+        if !xk.is_seq_tag() {
+            return 0;
+        }
+        return xk.limb(0);
     }
 
     fn sq(self: &mut Self, op: u64, xs: &Vector<u32>, w: u16, sg: bool) u32 {
@@ -38074,6 +39091,24 @@ extend Prover {
     // fact of its length anchored on it.
     fn seq_make(self: &mut Self, op: u64, xs: &Vector<u32>) u32 {
         return self.seq_make_s(op, xs.as_slice());
+    }
+
+    @inline
+    fn seq_make0(self: &mut Self, op: u64) u32 {
+        let xs: [u32; 0] = [];
+        return self.seq_make_s(op, xs[0..0]);
+    }
+
+    @inline
+    fn seq_make2(self: &mut Self, op: u64, a: u32, b: u32) u32 {
+        let xs: [u32; 2] = [a, b];
+        return self.seq_make_s(op, xs[0..2]);
+    }
+
+    @inline
+    fn seq_make3(self: &mut Self, op: u64, a: u32, b: u32, c: u32) u32 {
+        let xs: [u32; 3] = [a, b, c];
+        return self.seq_make_s(op, xs[0..3]);
     }
 
     fn seq_make_s(self: &mut Self, op: u64, xs: []u32) u32 {
@@ -38613,7 +39648,7 @@ extend Prover {
         let vi = (self.tm.num(&vx) - Num::one()).to_i64();
         let mut tag = vi;
         let mut neg = false;
-        if self.ast_of(dm).enum_explicit(dn) && !lay::variant_tag(self.pkg(), dm, dn, vi, &mut tag, &mut neg) {
+        if self.enum_explicit_cached(dm, dn) && !lay::variant_tag(self.pkg(), dm, dn, vi, &mut tag, &mut neg) {
             return NONE;
         }
         let t = self.tm.make0(T_TAG, r, 0, 32, neg);
@@ -38852,13 +39887,23 @@ extend Prover {
     // Non-priority checks (arithmetic overflow, dead switch arms) stop at a third of the budget so
     // they cannot starve bounds checks (`priority = true`).
     fn fact_holds(self: &mut Self, pc: &Vector<u32>, goal: u32, lim: u32, priority: bool) bool {
-        if self.tm.is_true(goal) || self.stated(pc, goal) {
+        if self.tm.is_true(goal) || self.tm.sums_equal(goal) || self.stated(pc, goal) {
             return true;
         }
         if self.tm.is_false(goal) {
             return false;
         }
-        let base_cap = pick(self.facts_only, self.budget, FACT_BODY_CAP);
+        let mut have_sorted = false;
+        if self.proved.head.contains_key(&goal) {
+            self.sorted_pc.clear_copy();
+            self.sorted_pc.extend_copy(pc);
+            self.sorted_pc.sort();
+            have_sorted = true;
+            if self.proved.has_subset(goal, &self.sorted_pc) {
+                return true;
+            }
+        }
+        let base_cap = pick(self.facts_only, FACT_ONLY_BODY_CAP, FACT_BODY_CAP);
         let cap = pick(priority, base_cap, base_cap / 3);
         if self.fact_steps >= cap {
             return false;
@@ -38877,8 +39922,10 @@ extend Prover {
         let limit = self.sv.limit;
         self.sv.limit = s0.saturating_add(step_lim);
         self.walk_cap = w0.saturating_add(step_lim);
+        let fm0 = self.sv.facts_mode;
         self.facts_only = true;
-        let ok = self.holds(pc, goal);
+        self.sv.facts_mode = true;
+        let ok = self.pf_proves(pc, goal) || self.holds(pc, goal);
         let failed_over = !ov0 && self.over;
         let used = self.sv.steps.saturating_sub(s0).saturating_add(self.steps.saturating_sub(w0));
         self.sv.steps = s0;
@@ -38886,6 +39933,7 @@ extend Prover {
         self.walk_steps = ws0;
         self.walk_cap = wc0;
         self.facts_only = fo0;
+        self.sv.facts_mode = fm0;
         self.sv.halted = h0;
         self.sv.gave_up = gu0;
         self.sv.limit = limit;
@@ -38895,24 +39943,28 @@ extend Prover {
             self.over_at.clear();
         }
         self.fact_steps = self.fact_steps.saturating_add(used);
-        return ok && !failed_over;
+        if ok && !failed_over {
+            if !have_sorted {
+                self.sorted_pc.clear_copy();
+                self.sorted_pc.extend_copy(pc);
+                self.sorted_pc.sort();
+            }
+            self.proved.record(goal, &self.sorted_pc, PROVED_SETS);
+            return true;
+        }
+        return false;
     }
 
     // `s.subrange(lo, hi)`.
     fn sub_seq(self: &mut Self, s: u32, lo: u32, hi: u32) u32 {
-        let mut xs = Vector::<u32>::new();
-        xs.push(s);
-        xs.push(lo);
-        xs.push(hi);
-        return self.seq_make(SQ_SUB, &xs);
+        let xs: [u32; 3] = [s, lo, hi];
+        return self.seq_make_s(SQ_SUB, xs[0..3]);
     }
 
     // `a.concat(c)`.
     fn cat_seq(self: &mut Self, a: u32, c: u32) u32 {
-        let mut xs = Vector::<u32>::new();
-        xs.push(a);
-        xs.push(c);
-        return self.seq_make(SQ_CAT, &xs);
+        let xs: [u32; 2] = [a, c];
+        return self.seq_make_s(SQ_CAT, xs[0..2]);
     }
 
     // The length and the view of the receiver of call `t` (a vector, a string, a view), NONE where it is
@@ -39074,11 +40126,8 @@ extend Prover {
         let blk = self.tm.sel(v, ok, W_OTHER, false);
         let lk = self.tm.int(wide(il), 64, false);
         let n = self.tm.sel(v, lk, self.pw, false);
-        let mut xs = Vector::<u32>::new();
-        xs.push(blk);
-        xs.push(self.tm.int(Num::zero(), W_INT, true));
-        xs.push(n);
-        let view = self.seq_make(SQ_SUB, &xs);
+        let z0 = self.tm.int(Num::zero(), W_INT, true);
+        let view = self.seq_make3(SQ_SUB, blk, z0, n);
         self.vdef.insert(v, view);
     }
 
@@ -39554,11 +40603,9 @@ extend Prover {
                 let sl = self.sq1(SQ_SLEN, xs, self.pw, false);
                 let d = self.tm.arith(T_SUB, hi, lo, W_INT, true);
                 path.pc.push(self.tm.cmp(T_EQ, sl, d));
-                let mut ys = Vector::<u32>::new();
-                ys.push(view);
-                ys.push(self.sq_index(lo));
-                ys.push(self.sq_index(hi));
-                let sub = self.seq_make(SQ_SUB, &ys);
+                let slo = self.sq_index(lo);
+                let shi = self.sq_index(hi);
+                let sub = self.seq_make3(SQ_SUB, view, slo, shi);
                 let ep = self.slice_ep(cm, dty, &path.state);
                 self.sdef.insert(xs as u64 << 32 | ep as u64, sub);
             }
@@ -39794,17 +40841,17 @@ extend Prover {
             }
         }
         // Uncontracted bodies with only stdlib bounds calls (`has_call_chk`) are handled in O(N) by `ir::bce`;
-        // only raw `IN_BOUNDS`/`IN_RANGE_BOUNDS` sites with a contracted callee enter SMT `facts_only`.
-        if !has_chk {
+        // only small bodies with raw `IN_BOUNDS`/`IN_RANGE_BOUNDS` sites and a non-std `ensures` callee enter SMT `facts_only`.
+        if !has_chk || b.blocks_len() > 64 {
             return false;
         }
         for bi in 0..b.blocks_len() {
             let t = b.block(bi as u32).term;
-            if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE {
+            if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE || self.pkg().in_std(t.callee.module as usize) {
                 continue;
             }
             let c = self.contract_of(t.callee);
-            if self.has_clause(c, CT_ENSURES) || self.has_clause(c, CT_REQUIRES) {
+            if self.has_clause(c, CT_ENSURES) {
                 self.bin_facts = has_bin;
                 return true;
             }
@@ -40543,6 +41590,13 @@ extend Prover {
     // O(1) compact arena reset between consecutive pure mathematical lemma/spec fn bodies
     // that stayed entirely on the `PathFacts` + lazy WHNF fast path without touching heap/solver maps.
     fn clear_terms_pure(self: &mut Self) {
+        let ps = unsafe &mut *self.ps.get();
+        ps.cone_vbuf.clear_copy();
+        ps.cone_vnow = ps.cone_vnow.wrapping_add(1);
+        if unlikely(ps.cone_vnow == 0) {
+            zero_vec(&mut ps.cone_vstamp);
+            ps.cone_vnow = 1;
+        }
         let nt_clear = self.tm.ts.len();
         if nt_clear != 0 && self.term_flags.len() != 0 {
             let zn = nt_clear.min(self.term_flags.len());
@@ -40732,6 +41786,13 @@ extend Prover {
 
     // A new term table, and no fact over the old one's terms.
     fn clear_terms(self: &mut Self) {
+        let ps = unsafe &mut *self.ps.get();
+        ps.cone_vbuf.clear_copy();
+        ps.cone_vnow = ps.cone_vnow.wrapping_add(1);
+        if unlikely(ps.cone_vnow == 0) {
+            zero_vec(&mut ps.cone_vstamp);
+            ps.cone_vnow = 1;
+        }
         let nt_clear = self.tm.ts.len();
         if self.term_flags.len() > 65536 {
             vec_decommit_keep(&mut self.term_flags, 262144, 16 * 1024 * 1024);
@@ -41014,8 +42075,8 @@ extend Prover {
         self.sc_fseen.clear_keeping(8192);
         self.sc_seen.clear_keeping(8192);
         self.sc_proved.clear_keeping(8192);
-        self.pp_known.clear_keeping(65536);
-        self.pp_def_seen.clear_keeping(65536);
+        self.pp_known.clear_keeping(8192);
+        self.pp_def_seen.clear_keeping(8192);
         self.op_cbound.clear_keeping(4096);
         self.op_cupper_ix.clear_keeping(4096);
         vec_decommit_keep(&mut self.op_cupper_vals, 65536, 4 * 1024 * 1024);
@@ -41038,7 +42099,13 @@ extend Prover {
         }
         for i in 0..self.sub_pool.len() {
             if self.sub_pool.at(i).state.capacity() > 2048 || self.sub_pool.at(i).conds.capacity() > 1024 {
-                *self.sub_pool.index_mut(i) = Sub { state: Vector::<u32>::new(), conds: Vector::<u32>::new(), blk: 0 };
+                *self.sub_pool.index_mut(i) = Sub {
+                    state: Vector::<u32>::new(),
+                    conds: Vector::<u32>::new(),
+                    blk: 0,
+                    and_len: 0,
+                    and_val: NONE,
+                };
             }
         }
         if self.path_pool.len() > 16 {
@@ -41986,31 +43053,71 @@ extend Prover {
     // O(1) static LPT scheduling priority for a kept body: combines body size and contract weight
     // with boosts for lemmas, methods of structs with invariants, soft-float checks, and quantifiers
     // so heavy SMT work starts at the front on head workers while small bodies drain from the tail.
-    fn sched_cost(self: &Self, kb: &ir::CoreBody, inv_types: &Set<u64>) u64 {
+    fn sched_cost(self: &Self, kb: &ir::CoreBody, inv_types: &mut Map<u64, u64>) u64 {
         let blks = kb.blocks_len() as u64;
         let cs = kb.contract_stmts as u64;
-        let mut is_inv = false;
-        if inv_types.len() != 0 && kb.args != 0 {
-            let lt = kb.local(kb.returns).ty;
-            if lt != TYPE_NONE {
-                let a = self.ast_of(kb.module);
+        let mut inv_w: u64 = 0;
+        if inv_types.len() != 0 {
+            let ncheck = (kb.returns + kb.args).min(6);
+            let a = self.ast_of(kb.module);
+            for li in 0..ncheck {
+                let lt = kb.local(li).ty;
+                if lt == TYPE_NONE {
+                    continue;
+                }
                 let y0 = *a.type_at(lt);
                 let ty = pick(y0.kind == TypeKind::TYPE_REFERENCE, y0.as_data.elem, lt);
-                if ty != TYPE_NONE {
-                    let y = *a.type_at(ty);
-                    is_inv = y.kind == TypeKind::TYPE_STRUCT && inv_types.contains(
-                        &(y.module as u64 << 32 | y.as_data.decl as u64),
-                    );
+                if ty == TYPE_NONE {
+                    continue;
                 }
+                let y = *a.type_at(ty);
+                if y.kind != TypeKind::TYPE_STRUCT {
+                    continue;
+                }
+                let sk = y.module as u64 << 32 | y.as_data.decl as u64;
+                if let Some(w) = inv_types.get(&sk) {
+                    inv_w = inv_w.max(*w);
+                    continue;
+                }
+                // One-level wrapper struct (e.g. `CoreBody` holding `CoreArena`):
+                // inherit the max invariant weight of its direct struct fields and cache in `inv_types`.
+                let mut fw_max: u64 = 0;
+                let sa = self.ast_of(y.module);
+                let sd = sa.at_const(y.as_data.decl);
+                if sd.kind == NodeKind::NODE_STRUCT {
+                    let ms = sa.ext(y.as_data.decl).aggregate.members;
+                    let nf = ms.len as usize;
+                    for fi in 0..nf {
+                        let fid = unsafe sa.list(ms)[fi];
+                        let mn = sa.at_const(fid);
+                        if mn.kind == NodeKind::NODE_FIELD {
+                            let fty = sa.member_ty(fid);
+                            if fty != TYPE_NONE {
+                                let fy = *sa.type_at(fty);
+                                if fy.kind == TypeKind::TYPE_STRUCT {
+                                    let fsk = fy.module as u64 << 32 | fy.as_data.decl as u64;
+                                    if let Some(fw) = inv_types.get(&fsk) {
+                                        fw_max = fw_max.max(*fw);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                inv_types.insert(sk, fw_max);
+                inv_w = inv_w.max(fw_max);
             }
         }
+        let is_inv = inv_w != 0;
         let is_g = self.is_ghost(kb.owner);
         let is_soft = self.soft_kind(kb.owner) != 0;
         let has_q = kb.quants.len() != 0;
         let mut cost: u64 = if cs != 0 || is_inv || is_soft || has_q {
             4096 + blks * 4 + cs * 64
-        } else if blks >= 400 {
-            16384 + blks * 16
+        } else if blks >= 80 {
+            8192 + blks * 16
+        } else if blks >= 48 {
+            257 + blks * 16
         } else {
             blks.min(256)
         };
@@ -42018,7 +43125,7 @@ extend Prover {
             cost += 4096;
         }
         if is_inv {
-            cost += 4096;
+            cost += inv_w * 2048;
         }
         if is_soft {
             cost += 2048;
@@ -43555,13 +44662,13 @@ extend Prover {
         }
         self.over = false;
         self.walk_body(bp, refining, 0);
-        if self.over && (self.facts_only || self.steps > self.walk_cap || self.walk_steps > self.walk_cap || self.work_n as usize >= PATHS_MAX) {
+        if self.over && !self.facts_only && (self.steps > self.walk_cap || self.walk_steps > self.walk_cap || self.work_n as usize >= PATHS_MAX) {
             self.errs.set(m, diag::Errors::new());
-            let mcap = pick(self.facts_only, 16u32, MERGED_PER_BLOCK) * (unsafe (*bp).blocks_len()) as u32;
+            let mcap = MERGED_PER_BLOCK * (unsafe (*bp).blocks_len()) as u32;
             self.merging = true;
             self.walk_body(bp, refining, mcap);
             self.merging = false;
-            if !self.facts_only && (self.over || self.errs.at(m).errors.len() != 0) {
+            if self.over || self.errs.at(m).errors.len() != 0 {
                 self.facts.truncate_copy(nf);
                 self.errs.set(m, diag::Errors::new());
                 self.walk_body(bp, refining, u32::MAX);
@@ -43678,7 +44785,7 @@ extend Prover {
 
     // `own_cover` of `sz` bytes.
     fn own_cover_sz(self: &mut Self, r: u32, sz: u32) u32 {
-        let mut hs = Vector::<u32>::new();
+        let mut hs = self.take_u32();
         for j in 0..self.tk_src.len() {
             if (self.tk_src[j] & SRC_REF) == 0 && !hs.contains(&self.tk_atoms[2 * j]) {
                 hs.push(self.tk_atoms[2 * j]);
@@ -43696,6 +44803,7 @@ extend Prover {
             let c = self.atom_covers(hs[j], r, ra, sz);
             g = self.tm.or(g, c);
         }
+        self.put_u32(hs);
         return g;
     }
 
@@ -43824,7 +44932,7 @@ extend Prover {
         }
         self.omi_on = false;
         self.omi_lend = false;
-        if !pure {
+        if !pure && !self.facts_only {
             if own {
                 self.omi_set();
             }
@@ -43849,7 +44957,7 @@ extend Prover {
         self.no_panic = (clauses || ref_clauses || self.soft_check_k != 0) && !self.ghost_fn;
         // Ghost code must end: a spec function or a lemma as a function with a measure does.
         self.fn_dec = self.has_fn_dec(b) || self.ghost_fn;
-        if own && !pure {
+        if own && !pure && !self.facts_only {
             self.loops_end(b);
         }
         self.work_reset();
@@ -43887,7 +44995,7 @@ extend Prover {
             self.own_scan(b);
             self.ctr_scan(b);
         }
-        let mut st = Vector::<u32>::new();
+        let mut st = self.take_u32();
         fill(&mut st, b.locals_len() + self.slot_ty.len() + 1);
         let ne = st.len() - 1;
         st.set(ne, self.tm.var(W_OTHER, false));
@@ -44016,7 +45124,7 @@ extend Prover {
             }
         }
         // The refinement walk starts from the interface's `requires`.
-        let mut pc0 = Vector::<u32>::new();
+        let mut pc0 = self.take_u32();
         if !pure {
             self.inv_enter(b, &st, &mut pc0);
             // Every valid `Simd<T, N>` / `Mask<N>` type has power-of-two lane count in `2..=64`.
@@ -44109,7 +45217,7 @@ extend Prover {
             if self.work_n == 0 {
                 // Every path ended: each check that held on every path that reached it is a fact.
                 if self.facts_on && own && self.failed.len() == 0 {
-                    let mut rs = Vector::<u32>::new();
+                    let mut rs = self.take_u32();
                     for (r, _v) in self.chk_ok.iter() {
                         rs.push(*r);
                     }
@@ -44152,6 +45260,7 @@ extend Prover {
                     for j in 0..rs.len() {
                         self.facts.push(self.me as u64 << 32 | rs[j] as u64);
                     }
+                    self.put_u32(rs);
                 }
                 return;
             }
@@ -45434,8 +46543,8 @@ extend Prover {
         self.ov = path.ov;
         let back = from != NONE && self.fx.rpo_of[from as usize] >= self.fx.rpo_of[h as usize];
         // The loop's own clauses: the chains from the header, invariants then measures.
-        let mut invs = Vector::<u32>::new();
-        let mut decs = Vector::<u32>::new();
+        let mut invs = self.take_u32();
+        let mut decs = self.take_u32();
         let mut x = self.site_of_pred[h as usize];
         let mut last = NONE;
         for _k in 0..b.contracts.len() {
@@ -45573,6 +46682,8 @@ extend Prover {
                 self.put_u32(hn2);
             }
             self.inv_dead.clear_copy();
+            self.put_u32(invs);
+            self.put_u32(decs);
             return;
         }
         // A counted range loop's own invariant (`ir::RangeLoop`): its binding is the start, or a
@@ -45950,8 +47061,9 @@ extend Prover {
                 }
             }
         }
-        let mut lc = Vector::<u32>::new();
+        let mut lc = self.take_u32();
         self.lent_claims(b, &path.state, &mut path.pc, &mut lc);
+        self.put_u32(lc);
         let mut lall = self.tm.boolean(true);
         for j in 0..invs.len() {
             let s = b.contracts[invs[j] as usize];
@@ -45965,6 +47077,8 @@ extend Prover {
             let (_f, v) = self.chain(b, b.module, s, &path.state, &path.pc, false, none);
             path.lm.push(h as u64 << 32 | v as u64);
         }
+        self.put_u32(invs);
+        self.put_u32(decs);
         if last != NONE {
             let last = b.contracts[last as usize];
             path.blk = last.cont;
@@ -46730,7 +47844,8 @@ extend Prover {
         path: &mut Path,
         event: bool,
     ) {
-        let lblocks = self.fx.lblocks.clone();
+        let mut lblocks = self.take_u32();
+        lblocks.extend_copy(&self.fx.lblocks);
         let nl = b.locals_len();
         let mut st_live = Vector::<bool>::with_capacity(nl);
         st_live.resize_default(nl);
@@ -46740,19 +47855,19 @@ extend Prover {
         bad_sc.resize_default(nl);
         let mut arr_bad = Vector::<bool>::with_capacity(nl);
         arr_bad.resize_default(nl);
-        let mut arr_wcount = Vector::<u32>::with_capacity(nl);
-        arr_wcount.resize_default(nl);
-        let mut arr_wsid = Vector::<u32>::with_capacity(nl);
+        let mut arr_wcount = self.take_u32();
+        arr_wcount.assign_fill(nl, 0);
+        let mut arr_wsid = self.take_u32();
         arr_wsid.assign_fill(nl, NONE);
         let mut arr_widx_kind = Vector::<u8>::with_capacity(nl);
         arr_widx_kind.resize_default(nl);
-        let mut arr_widx_val = Vector::<u32>::with_capacity(nl);
+        let mut arr_widx_val = self.take_u32();
         arr_widx_val.assign_fill(nl, NONE);
-        let mut wcount = Vector::<u32>::with_capacity(nl);
-        wcount.resize_default(nl);
-        let mut sdef = Vector::<u32>::with_capacity(nl);
+        let mut wcount = self.take_u32();
+        wcount.assign_fill(nl, 0);
+        let mut sdef = self.take_u32();
         sdef.assign_fill(nl, NONE);
-        let mut cdef = Vector::<u32>::with_capacity(nl);
+        let mut cdef = self.take_u32();
         cdef.assign_fill(nl, NONE);
         let mut slice_srcs = Map::<u32, Vector<u32>>::new();
         for l in 0..nl {
@@ -47728,7 +48843,9 @@ extend Prover {
                 }
             }
         }
-        self.fx.lblocks = lblocks;
+        self.fx.lblocks.clear_copy();
+        self.fx.lblocks.extend_copy(&lblocks);
+        self.put_u32(lblocks);
         // Pass 4: Bounded scalar locals whose single write in `h` reads from a `view_ub`-bounded slice (e.g. `diag = up`).
         for l in 0..nl {
             let lu = l as u32;
@@ -47761,6 +48878,12 @@ extend Prover {
                 }
             }
         }
+        self.put_u32(arr_wcount);
+        self.put_u32(arr_wsid);
+        self.put_u32(arr_widx_val);
+        self.put_u32(wcount);
+        self.put_u32(sdef);
+        self.put_u32(cdef);
     }
 
     // Walk block `path.blk`: its statements, then its terminator.
@@ -49187,7 +50310,7 @@ extend Prover {
                 }
             }
             self.mem = &path.state;
-            if !ghost_callee {
+            if !ghost_callee && !self.facts_only {
                 self.ov_apart(&path.pc, t.span);
                 if self.ov_take.len() != 0 || self.ov_take_sh.len() != 0 {
                     let mut tk = self.take_u32();
@@ -49205,6 +50328,9 @@ extend Prover {
                 let s = cb.contracts[j];
                 if s.kind == CT_ENSURES && (!self.in_ghost || self.total(d) || self.ends(d, 0)) {
                     let (f, _v) = self.chain(cb, cm, s, &frame, &path.pc, true, t.span);
+                    if self.facts_only && Prover::is_bool_calls_only(&self.tm, f, 0) {
+                        continue;
+                    }
                     // A variant literal it equates a value with: the value's tag and members (`ens_variants`).
                     self.ens_variants(f, self.tm.boolean(true), 0);
                     // A view's equality becomes its definition as well (`view_defs`), as a modeled
@@ -49213,7 +50339,7 @@ extend Prover {
                     self.ma_defs(f, r, 0);
                     path.pc.push(f);
                     // The blocks the clauses give are distinct (the callee proved it at its return).
-                    if !ghost_callee {
+                    if !ghost_callee && !self.facts_only {
                         self.src_mark(f, SRC_RES);
                         self.sh_give(f);
                     }
@@ -49242,7 +50368,7 @@ extend Prover {
         self.put_u32(prb);
         self.put_u32(prb_ref);
         self.put_u32(shg);
-        if self.ov_col == NONE && !ghost_callee {
+        if self.ov_col == NONE && !ghost_callee && !self.facts_only {
             self.ov_apart(&path.pc, t.span);
             if self.ov_take.len() != 0 || self.ov_take_sh.len() != 0 {
                 let mut tk = self.take_u32();
@@ -49926,7 +51052,7 @@ extend Prover {
                 self.slot_ty[l - b.locals_len()]
             };
             let (dm, dn) = self.struct_decl_of(b.module, ty);
-            if dn == NODE_NONE {
+            if dn == NODE_NONE || !self.holds_owned(b.module, ty, 0) {
                 continue;
             }
             let y = *self.ast_of(b.module).type_at(ty);
@@ -50039,10 +51165,14 @@ extend Prover {
             }
             let f = unsafe self.ast_of(dm).list(ms)[j as usize];
             let (fm, ft) = ((mts[j as usize] >> 32) as ModuleId, (mts[j as usize] & 0xFFFFFFFFu64) as TypeId);
+            let is_owned = self.ast_of(dm).attr_of(f, AttrKind::ATTR_OWNED) != null;
+            if !is_owned && (depth + 1 >= PTR_DEPTH || !self.holds_owned(fm, ft, 0)) {
+                continue;
+            }
             let key = self.tm.int(wide(j), 64, false);
             let (w, sg) = self.ty_of(fm, ft);
             let mv = self.tm.sel(v, key, w, sg);
-            if self.ast_of(dm).attr_of(f, AttrKind::ATTR_OWNED) != null {
+            if is_owned {
                 let (rm, rt) = self.resolve(fm, ft);
                 let fy = *self.ast_of(rm).type_at(rt);
                 if mv == pv && fy.kind == TypeKind::TYPE_POINTER {
@@ -50295,10 +51425,7 @@ extend Prover {
                     } else {
                         self.tm.int(wide(self.array_len(am, at)), W_NAT, false)
                     };
-                    let mut xs = Vector::<u32>::new();
-                    xs.push(av);
-                    xs.push(ln);
-                    return self.seq_make(SQ_VIEWA, &xs), self.add_offs(k, &offs);
+                    return self.seq_make2(SQ_VIEWA, av, ln), self.add_offs(k, &offs);
                 }
             }
         }
@@ -50504,11 +51631,9 @@ extend Prover {
             } else {
                 self.tm.arith(T_SHR, x, self.tm.int(wide(8 * k), w, false), w, false)
             };
-            let mut xs = Vector::<u32>::new();
-            xs.push(nview);
-            xs.push(self.sq_index(self.byte_at(si, k, n)));
-            xs.push(self.tm.unary(T_CAST, sh, 8, false));
-            nview = self.seq_make(SQ_UPD, &xs);
+            let bidx = self.sq_index(self.byte_at(si, k, n));
+            let bval = self.tm.unary(T_CAST, sh, 8, false);
+            nview = self.seq_make3(SQ_UPD, nview, bidx, bval);
         }
         self.mem_event(b, cm, &mut path.state);
         let mut own: u64 = 0;
@@ -50879,10 +52004,8 @@ extend Prover {
         self.subst = ssub;
         let sv = self.deref(&path.state, sa, r2, t2);
         self.subst = dsub;
-        let mut xs = Vector::<u32>::new();
-        xs.push(sv);
-        xs.push(self.tm.int(wide(sn), W_NAT, false));
-        let sview = self.seq_make(SQ_VIEWA, &xs);
+        let wsn = self.tm.int(wide(sn), W_NAT, false);
+        let sview = self.seq_make2(SQ_VIEWA, sv, wsn);
         let part = self.sub_seq(sview, wsi, shi);
         let mut ys = Vector::<u32>::new();
         ys.push(old);
@@ -51115,10 +52238,8 @@ extend Prover {
         );
         path.pc.push(g);
         if t.intr == ir::CI_MEMSET {
-            let mut xs = Vector::<u32>::new();
-            xs.push(self.operand(b, cm, &mut path.state, b.oper_arg((t.args_start + 1) as usize), false));
-            xs.push(wn);
-            part = self.seq_make(SQ_FILL, &xs);
+            let fill_v = self.operand(b, cm, &mut path.state, b.oper_arg((t.args_start + 1) as usize), false);
+            part = self.seq_make2(SQ_FILL, fill_v, wn);
         }
         if part == NONE {
             part = self.tm.var(W_OTHER, false);
@@ -51244,11 +52365,8 @@ extend Prover {
             v
         };
         let nv = if blk {
-            let mut xs = Vector::<u32>::new();
-            xs.push(old);
-            xs.push(self.sq_index(k));
-            xs.push(x);
-            self.seq_make(SQ_UPD, &xs)
+            let sqk = self.sq_index(k);
+            self.seq_make3(SQ_UPD, old, sqk, x)
         } else {
             self.tm.upd(old, k, x)
         };
@@ -51400,11 +52518,8 @@ extend Prover {
             };
             let et = self.ast_of(b.module).type_at(pj.ty).as_data.elem;
             let fx = self.fresh(b.module, et);
-            let mut xs = Vector::<u32>::new();
-            xs.push(old);
-            xs.push(self.sq_index(i));
-            xs.push(fx);
-            return self.tm.upd(v, k, self.seq_make(SQ_UPD, &xs));
+            let sqi = self.sq_index(i);
+            return self.tm.upd(v, k, self.seq_make3(SQ_UPD, old, sqi, fx));
         }
         let k = self.proj_key(b, b.module, state, &pj, bty, false);
         let sub = self.sel(v, k, W_OTHER, false);
@@ -51875,6 +52990,9 @@ extend Prover {
     // argument) are new, the blocks' lengths and the other members keep theirs. A pointer member keeps its
     // value: a cell it reaches is memory.
     fn cell_refresh(self: &mut Self, m: ModuleId, ty: TypeId, v: u32) u32 {
+        if v == NONE || ty == TYPE_NONE || self.cell_free_of(m, ty, NODE_NONE) {
+            return v;
+        }
         let out0 = self.own_forget(m, ty, v, 0, true);
         let (rm, rt) = self.resolve(m, ty);
         let y = *self.ast_of(rm).type_at(rt);
@@ -52019,51 +53137,64 @@ extend Prover {
         if y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_ENUM && y.kind != TypeKind::TYPE_INSTANCE {
             return false;
         }
-        let (dm, dn) = self.decl_of(rm, rt);
-        if dn == NODE_NONE || !self.pkg().modules.at(dm as usize).has_ast {
-            return false;
-        }
-        let dk = self.ast_of(dm).at_const(dn).kind;
-        if dk != NodeKind::NODE_STRUCT && dk != NodeKind::NODE_ENUM {
-            return false;
-        }
-        if dm == self.wcore.mid && dn == self.wcore.node {
-            return false;
-        }
-        // The type arguments: all of them, or for the value's own storage those its members are.
-        let it = if y.kind == TypeKind::TYPE_INSTANCE {
-            *self.ast_of(rm).instance(y.as_data.inst)
-        } else {
-            TyInstance { module: 0, decl: NODE_NONE, n: 0, args: [TYPE_NONE; 8], lts: 0 }
-        };
-        if through {
-            for i in 0..it.n {
-                if !self.no_cell_in(rm, it.args[i as usize], depth + 1, gm, gd, through) {
-                    return false;
-                }
+        let cache_nc = depth == 0 && gd == NODE_NONE && self.subst.len() == 0 && self.cf_assumed.len() == 0;
+        let nc_ck = through as u64 << 63 | rm as u64 << 32 | rt as u64;
+        if cache_nc {
+            let ps = unsafe &mut *self.ps.get();
+            if let Some(v) = ps.no_cell_cache.get(&nc_ck) {
+                return *v != 0;
             }
         }
-        // A struct's or a union's members, an enum's variant payloads: a union holds a cell where one of
-        // its members does.
-        let ag = unsafe self.ast_of(dm).ext(dn).aggregate;
-        for j in 0..ag.members.len {
-            let mid = unsafe self.ast_of(dm).list(ag.members)[j as usize];
-            let mn = *self.ast_of(dm).at_const(mid);
-            if dk == NodeKind::NODE_STRUCT {
-                if !self.member_no_cell(dm, dn, self.ast_of(dm).member_ty(mid), rm, &it, depth, through) {
-                    return false;
+        let mut res = false;
+        let (dm, dn) = self.decl_of(rm, rt);
+        if dn != NODE_NONE && self.pkg().modules.at(dm as usize).has_ast {
+            let dk = self.ast_of(dm).at_const(dn).kind;
+            if (dk == NodeKind::NODE_STRUCT || dk == NodeKind::NODE_ENUM) && !(dm == self.wcore.mid && dn == self.wcore.node) {
+                let it = if y.kind == TypeKind::TYPE_INSTANCE {
+                    *self.ast_of(rm).instance(y.as_data.inst)
+                } else {
+                    TyInstance { module: 0, decl: NODE_NONE, n: 0, args: [TYPE_NONE; 8], lts: 0 }
+                };
+                res = true;
+                if through {
+                    for i in 0..it.n {
+                        if !self.no_cell_in(rm, it.args[i as usize], depth + 1, gm, gd, through) {
+                            res = false;
+                            break;
+                        }
+                    }
                 }
-            } else if mn.kind == NodeKind::NODE_VARIANT {
-                let ps = mn.as_data.variant.payload;
-                for p in 0..ps.len {
-                    let mt = self.ast_of(dm).member_ty(unsafe self.ast_of(dm).list(ps)[p as usize]);
-                    if !self.member_no_cell(dm, dn, mt, rm, &it, depth, through) {
-                        return false;
+                if res {
+                    let ag = unsafe self.ast_of(dm).ext(dn).aggregate;
+                    for j in 0..ag.members.len {
+                        let mid = unsafe self.ast_of(dm).list(ag.members)[j as usize];
+                        let mn = *self.ast_of(dm).at_const(mid);
+                        if dk == NodeKind::NODE_STRUCT {
+                            if !self.member_no_cell(dm, dn, self.ast_of(dm).member_ty(mid), rm, &it, depth, through) {
+                                res = false;
+                                break;
+                            }
+                        } else if mn.kind == NodeKind::NODE_VARIANT {
+                            let ps = mn.as_data.variant.payload;
+                            for p in 0..ps.len {
+                                let mt = self.ast_of(dm).member_ty(unsafe self.ast_of(dm).list(ps)[p as usize]);
+                                if !self.member_no_cell(dm, dn, mt, rm, &it, depth, through) {
+                                    res = false;
+                                    break;
+                                }
+                            }
+                            if !res {
+                                break;
+                            }
+                        }
                     }
                 }
             }
         }
-        return true;
+        if cache_nc {
+            (unsafe &mut *self.ps.get()).no_cell_cache.insert(nc_ck, res as u32);
+        }
+        return res;
     }
 
     // Whether member type `mt` of aggregate `dn` (module `dm`) at instance `it` (module `rm`) holds no
@@ -52629,7 +53760,12 @@ fn prove_exhaustive(
                 reads.index_mut(kb.body.module as usize).extend_copy(&rd);
             }
             if body_reads != null {
-                unsafe (*body_reads).index_mut(k).extend_copy(&rd);
+                let br = unsafe (*body_reads).index_mut(k);
+                br.extend_copy(&rd);
+                if br.len() > 1 {
+                    br.sort();
+                    br.dedup();
+                }
             }
             switch job {
                 Some(j) => {
@@ -52718,6 +53854,10 @@ fn prove_exhaustive(
                 for i in 0..parts[c].reads.len() {
                     br.push(parts[c].reads[i] & 0xFFFFFFFFFFFF);
                 }
+                if br.len() > 1 {
+                    br.sort();
+                    br.dedup();
+                }
             }
             if !done && parts[c].at != NO_INPUT {
                 done = true;
@@ -52766,7 +53906,7 @@ pub(package) fn check_module(
         omi: null,
         caps: caps_ptr,
         iface_extends: null,
-        bits_pool: BitsPool::new((p.jobs as usize / 8).min(4).max(2), (p.jobs as usize * 3 / 4).max(1)),
+        bits_pool: BitsPool::new((p.jobs as usize / 2).min(10).max(2), (p.jobs as usize * 2 / 3).max(1)),
     };
     let mut pv = Prover::new(p, keep, p.prelude_lookup("Slice", true));
     pv.lower_shells(&mut sh, mods);
@@ -52992,7 +54132,7 @@ pub(package) fn check_kept(
         },
         caps: caps_ptr,
         iface_extends: null,
-        bits_pool: BitsPool::new((p.jobs as usize / 8).min(4).max(2), (p.jobs as usize * 3 / 4).max(1)),
+        bits_pool: BitsPool::new((p.jobs as usize / 2).min(10).max(2), (p.jobs as usize * 2 / 3).max(1)),
     };
     let mut pv = Prover::new(p, keep, p.prelude_lookup("Slice", true));
     pv.rd_on = true;
@@ -53166,7 +54306,7 @@ pub(package) fn check_kept(
         if need_shells {
             sh.iface_extends = pv.ensure_iface_extends();
         }
-        let mut inv_types = Set::<u64>::new();
+        let mut inv_types = Map::<u64, u64>::new();
         for k in 0..n {
             let kb = &keep.kept.at(k).body;
             if kb.args != 0 && pv.is_inv_method(kb.owner) {
@@ -53178,7 +54318,15 @@ pub(package) fn check_kept(
                     if ty != TYPE_NONE {
                         let y = *a.type_at(ty);
                         if y.kind == TypeKind::TYPE_STRUCT {
-                            inv_types.insert(y.module as u64 << 32 | y.as_data.decl as u64);
+                            let sk = y.module as u64 << 32 | y.as_data.decl as u64;
+                            let w = 2u64 + kb.quants.len() as u64 * 4;
+                            let cur = switch inv_types.get(&sk) {
+                                Some(v) => *v,
+                                None => 0u64,
+                            };
+                            if w > cur {
+                                inv_types.insert(sk, w);
+                            }
                         }
                     }
                 }
@@ -53188,7 +54336,7 @@ pub(package) fn check_kept(
         for k in 0..n {
             if !out[k] {
                 let kb = &keep.kept.at(k).body;
-                let cost = pv.sched_cost(kb, &inv_types);
+                let cost = pv.sched_cost(kb, &mut inv_types);
                 // Keep exact LPT ordering for proved and large bodies (`cost > 256`), and group
                 // tiny facts-only tail bodies by module so workers reuse per-module prover memos.
                 let bucket = if cost > 256 {
@@ -53202,35 +54350,35 @@ pub(package) fn check_kept(
         }
         order.sort();
         let nq = order.len();
-        let mut outs = Vector::<diag::Errors>::with_capacity(nq);
-        let mut fouts = Vector::<Vector<u64>>::with_capacity(nq);
-        let mut souts = Vector::<u64>::new();
-        let mut houts = Vector::<Vector<loader::ProofHint>>::with_capacity(nq);
-        for _q in 0..nq {
-            outs.push(diag::Errors::new());
-            fouts.push(Vector::<u64>::new());
-            houts.push(Vector::<loader::ProofHint>::new());
-        }
-        souts.resize_default(nq);
-        let pa = (p as *const loader::Package) as usize;
-        let ka = (keep as *const irl::Keep) as usize;
-        let ha = ((&sh) as *const Shared) as usize;
-        let oa = outs.as_mut_ptr() as usize;
-        let fa = fouts.as_mut_ptr() as usize;
-        let ca = souts.as_mut_ptr() as usize;
-        let ga = houts.as_mut_ptr() as usize;
-        let slice = pv.slice;
-        pv.clear_terms();
-        let nworkers = (p.jobs as usize).min(nq);
+        let nworkers = (p.jobs as usize).min(nq).max(1);
         let nmods = p.modules.len();
+        let mut werrs = Vector::<Vector<(u32, diag::Errors)>>::with_capacity(nworkers);
+        let mut wfacts = Vector::<Vector<u64>>::with_capacity(nworkers);
+        let mut wspent = Vector::<u64>::new();
+        let mut whints = Vector::<Vector<loader::ProofHint>>::with_capacity(nworkers);
         let mut wreads = Vector::<Vector<Vector<u64>>>::with_capacity(nworkers);
         for _c in 0..nworkers {
-            let mut wr = Vector::<Vector<u64>>::with_capacity(nmods);
-            for _m in 0..nmods {
-                wr.push(Vector::<u64>::new());
+            werrs.push(Vector::<(u32, diag::Errors)>::new());
+            wfacts.push(Vector::<u64>::new());
+            whints.push(Vector::<loader::ProofHint>::new());
+            let mut wr = Vector::<Vector<u64>>::with_capacity(pick(body_reads != null, 0usize, nmods));
+            if body_reads == null {
+                for _m in 0..nmods {
+                    wr.push(Vector::<u64>::new());
+                }
             }
             wreads.push(wr);
         }
+        wspent.resize_default(nworkers);
+        let pa = (p as *const loader::Package) as usize;
+        let ka = (keep as *const irl::Keep) as usize;
+        let ha = ((&sh) as *const Shared) as usize;
+        let wea = werrs.as_mut_ptr() as usize;
+        let wfa = wfacts.as_mut_ptr() as usize;
+        let wsa = wspent.as_mut_ptr() as usize;
+        let wha = whints.as_mut_ptr() as usize;
+        let slice = pv.slice;
+        pv.clear_terms();
         let wra = wreads.as_mut_ptr() as usize;
         let bra = if body_reads != null {
             (unsafe (*body_reads).as_mut_ptr()) as usize
@@ -53241,7 +54389,7 @@ pub(package) fn check_kept(
             let mut next_q: u64 = 0;
             let qna = ((&mut next_q) as *mut u64) as usize;
             let doa = ((&order) as *const Vector<u64>) as usize;
-            let single_cut = nworkers * 8;
+            let single_cut = (nworkers * 64).max(2048);
             dpar::range_with(
                 0..nworkers,
                 dpar::Options { schedule: dpar::Schedule::Dynamic, grain_size: 1 },
@@ -53250,12 +54398,11 @@ pub(package) fn check_kept(
                     let kp = unsafe &*ptr::from_addr_mut::<irl::Keep>(ka);
                     let od = unsafe &*ptr::from_addr_mut::<Vector<u64>>(doa);
                     let wr_c = unsafe &mut *(ptr::from_addr_mut::<Vector<Vector<u64>>>(wra) + c);
+                    let we_c = unsafe &mut *(ptr::from_addr_mut::<Vector<(u32, diag::Errors)>>(wea) + c);
                     let mut w = Prover::new(pk, kp, slice);
                     w.rd_on = true;
                     w.sh = ptr::from_addr_mut::<Shared>(ha);
-                    if nworkers > 1 {
-                        w.sv.bits_pool = unsafe &(*w.sh).bits_pool;
-                    }
+                    w.sv.bits_pool = unsafe &(*w.sh).bits_pool;
                     let _ = w.take_reads();
                     let mut last_m: usize = usize::MAX;
                     let mut q_cur: usize = 0;
@@ -53265,7 +54412,7 @@ pub(package) fn check_kept(
                             let step: u64 = if q_cur < single_cut || nq < single_cut * 2 {
                                 1
                             } else {
-                                16
+                                8
                             };
                             let q0 = (unsafe atomic::add_u64(ptr::from_addr_mut::<u64>(qna), step, 0)) as usize;
                             if q0 >= nq {
@@ -53282,73 +54429,101 @@ pub(package) fn check_kept(
                             w.take_reads_into(wr_c.index_mut(last_m));
                         }
                         last_m = m;
-                        let s0 = w.spent;
                         w.prove_kept(k);
                         if bra != 0 {
                             let br_k = unsafe &mut *(ptr::from_addr_mut::<Vector<u64>>(bra) + k);
                             w.take_reads_into(br_k);
-                            if br_k.len() != 0 {
-                                wr_c.index_mut(m).extend_copy(br_k);
+                            if br_k.len() > 1 {
+                                br_k.sort();
+                                br_k.dedup();
                             }
                         }
                         if w.errs.at(m).errors.len() != 0 || w.errs.at(m).warns.len() != 0 {
-                            unsafe *(ptr::from_addr_mut::<diag::Errors>(oa) + q) = replace(
-                                w.errs.index_mut(m),
-                                diag::Errors::new(),
-                            );
-                        }
-                        if w.facts.len() != 0 {
-                            unsafe *(ptr::from_addr_mut::<Vector<u64>>(fa) + q) = replace(
-                                &mut w.facts,
-                                Vector::<u64>::new(),
-                            );
-                        }
-                        unsafe *(ptr::from_addr_mut::<u64>(ca) + q) = w.spent - s0;
-                        if w.hints.len() != 0 {
-                            unsafe *(ptr::from_addr_mut::<Vector<loader::ProofHint>>(ga) + q) = replace(
-                                &mut w.hints,
-                                Vector::<loader::ProofHint>::new(),
-                            );
+                            we_c.push((k as u32, replace(w.errs.index_mut(m), diag::Errors::new())));
                         }
                     }
                     if bra == 0 && last_m != usize::MAX {
                         w.take_reads_into(wr_c.index_mut(last_m));
                     }
+                    if w.facts.len() != 0 {
+                        unsafe *(ptr::from_addr_mut::<Vector<u64>>(wfa) + c) = replace(
+                            &mut w.facts,
+                            Vector::<u64>::new(),
+                        );
+                    }
+                    unsafe *(ptr::from_addr_mut::<u64>(wsa) + c) = w.spent;
+                    if w.hints.len() != 0 {
+                        unsafe *(ptr::from_addr_mut::<Vector<loader::ProofHint>>(wha) + c) = replace(
+                            &mut w.hints,
+                            Vector::<loader::ProofHint>::new(),
+                        );
+                    }
                 },
             );
         }
-        // Merge in ascending `k` order to preserve exact diagnostic and fact ordering.
-        let mut q_by_k = Vector::<u64>::with_capacity(nq);
-        for q in 0..nq {
-            let k = order[q] & 0xFFFFFFFFu64;
-            q_by_k.push(k << 32 | q as u64);
+        // Merge errors in ascending `k` order and facts stably by `k = fact >> 32` to preserve exact ordering.
+        let mut err_ix = Vector::<u64>::new();
+        for c in 0..nworkers {
+            let we = werrs.at(c);
+            for j in 0..we.len() {
+                err_ix.push(we.at(j).0 as u64 << 32 | c as u64 << 16 | j as u64);
+            }
         }
-        q_by_k.sort();
-        for qi in 0..nq {
-            let k = (q_by_k[qi] >> 32) as usize;
-            let q = (q_by_k[qi] & 0xFFFFFFFFu64) as usize;
+        if err_ix.len() > 1 {
+            err_ix.sort();
+        }
+        for i in 0..err_ix.len() {
+            let e = err_ix[i];
+            let k = (e >> 32) as usize;
+            let c = (e >> 16 & 0xFFFFu64) as usize;
+            let j = (e & 0xFFFFu64) as usize;
             let m = keep.kept.at(k).body.module as usize;
-            if body_held != null && outs.at(q).errors.len() != 0 {
+            let er = &mut werrs.index_mut(c).index_mut(j).1;
+            if body_held != null && er.errors.len() != 0 {
                 unsafe (*body_held).set(k, false);
             }
-            if outs.at(q).errors.len() != 0 || outs.at(q).warns.len() != 0 {
-                pv.errs.index_mut(m).append(outs.index_mut(q));
-            }
-            if fouts.at(q).len() != 0 {
-                pv.facts.extend_copy(fouts.at(q));
-            }
+            pv.errs.index_mut(m).append(er);
         }
         for c in 0..nworkers {
-            for m in 0..nmods {
-                if wreads.at(c).at(m).len() != 0 {
-                    reads.index_mut(m).extend_copy(wreads.at(c).at(m));
-                }
+            if wfacts.at(c).len() != 0 {
+                pv.facts.extend_copy(wfacts.at(c));
+            }
+            lint.spent += wspent[c];
+            if whints.at(c).len() != 0 {
+                move_hints(&mut lint.hints, whints.index_mut(c));
             }
         }
-        for qi in 0..nq {
-            let q = (q_by_k[qi] & 0xFFFFFFFFu64) as usize;
-            lint.spent += souts[q];
-            move_hints(&mut lint.hints, houts.index_mut(q));
+        if pv.facts.len() > 1 {
+            pv.facts.sort_stable_in_place_by(
+                |a: &u64, b: &u64| {
+                    let ka = *a >> 32;
+                    let kb = *b >> 32;
+                    return if ka < kb {
+                        -1
+                    } else if ka > kb {
+                        1
+                    } else {
+                        0
+                    };
+                },
+            );
+        }
+        if body_reads != null {
+            for k in 0..n {
+                let br = unsafe (*body_reads).at(k);
+                if br.len() != 0 {
+                    let m = keep.kept.at(k).body.module as usize;
+                    reads.index_mut(m).extend_copy(br);
+                }
+            }
+        } else {
+            for c in 0..nworkers {
+                for m in 0..nmods {
+                    if wreads.at(c).at(m).len() != 0 {
+                        reads.index_mut(m).extend_copy(wreads.at(c).at(m));
+                    }
+                }
+            }
         }
         for m in 0..p.modules.len() {
             if pv.errs.at(m).errors.len() > 1 {
@@ -53360,11 +54535,29 @@ pub(package) fn check_kept(
         }
     }
     prove_exhaustive(&mut pv, p, keep, &out, reads, body_reads, body_held);
-    for m in 0..p.modules.len() {
-        reads.index_mut(m).sort();
-        reads.index_mut(m).dedup();
+    let nmods_r = p.modules.len();
+    if p.jobs > 1 && nmods_r >= 8 {
+        let ra = reads.as_mut_ptr() as usize;
+        dpar::range_with(
+            0..nmods_r,
+            dpar::Options { schedule: dpar::Schedule::Dynamic, grain_size: 4 },
+            |m: usize| {
+                let rm = unsafe &mut *(ptr::from_addr_mut::<Vector<u64>>(ra) + m);
+                if rm.len() > 1 {
+                    rm.sort();
+                    rm.dedup();
+                }
+            },
+        );
+    } else {
+        for m in 0..nmods_r {
+            if reads.at(m).len() > 1 {
+                reads.index_mut(m).sort();
+                reads.index_mut(m).dedup();
+            }
+        }
     }
-    if body_reads != null {
+    if body_reads != null && (p.jobs == 1 || nq_total < 2) {
         for k in 0..n {
             let br = unsafe (*body_reads).index_mut(k);
             if br.len() > 1 {

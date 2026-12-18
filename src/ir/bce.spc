@@ -15,6 +15,7 @@
 import ast::ast as *;
 import lexer::token as tok;
 import lexer::token_type as tt;
+import ir::capture as cap;
 import ir::core as ir;
 import ir::facts as fx;
 import ir::inline as inl;
@@ -203,9 +204,17 @@ pub(package) struct LRead {
 }
 const LREADS_MAX: usize = 16;
 
+pub(package) struct ViewBind {
+    pub(package) lb: LenBind,
+    pub(package) my_v: u32,
+    pub(package) my_pg: u32,
+    pub(package) ok: bool,
+}
+
 pub(package) struct Bce {
     pub(package) fx: fx::Facts,
     pub(package) lenof: Vector<LenBind>,
+    pub(package) viewof: Vector<ViewBind>,
     pub(package) glp: LenBind, // a guard proof's length operand read in place: its place identity
     pub(package) reads: Vector<u32>, // per local of the body: the operands that read it whole (`local_reads`; empty until asked)
     pub(package) cmpof: Vector<CmpBind>,
@@ -408,6 +417,10 @@ const fn lenbind_at(lb: LenBind, my_v: u32) LenBind {
     return x;
 }
 
+const fn viewbind_none() ViewBind {
+    return ViewBind { lb: lenbind_none(), my_v: 0, my_pg: 0, ok: false };
+}
+
 extend Bce {
     /// Emission-lifetime state (one per DropCtx): the env switches read once, every per-body
     /// table kept for capacity. `run` resets what a body needs, and sets the package.
@@ -417,6 +430,7 @@ extend Bce {
         return Bce {
             fx: fx::Facts::new(d.contains("sig")),
             lenof: Vector::<LenBind>::with_capacity(fx::TABLE_MIN),
+            viewof: Vector::<ViewBind>::with_capacity(fx::TABLE_MIN),
             glp: lenbind_none(),
             cmpof: Vector::<CmpBind>::with_capacity(fx::TABLE_MIN),
             remof: Vector::<RemBind>::with_capacity(fx::TABLE_MIN),
@@ -609,6 +623,24 @@ extend Bce {
         };
     }
 
+    /// The length identity of place `pl` read now, resolving through a still-current prelude view
+    /// binding (`viewof`) when `pl` is a whole unescaped local whose version and path generation
+    /// still match the binding (element writes bump only `bufgen`/`heapgen`, leaving `ver` and
+    /// `pgen` intact).
+    const fn view_len_capture(self: &Self, b: &ir::CoreBody, pl: u32, my_v: u32) LenBind {
+        let p = b.place(pl);
+        if p.proj_len == 0 && !self.fx.reachable(b, pl) {
+            let rl = self.fx.copy_root(p.base);
+            if !self.fx.escroot[rl as usize] && !self.fx.bufexp[rl as usize] && b.local(rl).storage != ir::LS_STATIC_REF {
+                let vb = *self.viewof.at(rl as usize);
+                if vb.ok && vb.my_v >= self.fx.vfloor && vb.my_v == self.fx.ver(rl) && vb.my_pg == self.fx.pgen[rl as usize] {
+                    return lenbind_at(vb.lb, my_v);
+                }
+            }
+        }
+        return self.len_capture(b, pl, my_v);
+    }
+
     /// A length-place identity for a comparison operand: a still-current length local (behind
     /// copies), a read of a prelude view's `len` field in place, a direct `[r, deref, .len]` read
     /// of a prelude view whose base resolves through a current reference binding, or a read of any
@@ -647,12 +679,12 @@ extend Bce {
             let np = b.push_place(
                 ir::Place { base: p.base, proj_start: p.proj_start, proj_len: p.proj_len - 1, ty: vt },
             );
-            return self.len_capture(b, np, 0);
+            return self.view_len_capture(b, np, 0);
         }
         let rl = self.fx.copy_root(p.base);
         let rb = *self.fx.refof.at(rl as usize);
         if rb.ok && rb.my_v == self.fx.ver(rl) {
-            return self.len_capture(b, rb.pl, 0);
+            return self.view_len_capture(b, rb.pl, 0);
         }
         // No reference binding (a &view parameter): the reference VALUE is the collection
         // identity. A synthetic id keys it; `bg` carries the root local's version so a reassign
@@ -1943,7 +1975,7 @@ extend Bce {
         if recv == ir::IR_NONE {
             return;
         }
-        let lp = self.len_capture(b, recv, 0);
+        let lp = self.view_len_capture(b, recv, 0);
         if !lp.ok {
             return;
         }
@@ -3888,6 +3920,7 @@ extend Bce {
         self.lreads.clear();
         while self.lenof.len() < nl {
             self.lenof.push(lenbind_none());
+            self.viewof.push(viewbind_none());
             self.cmpof.push(
                 CmpBind {
                     a: fx::vkey_none(),
@@ -4245,6 +4278,7 @@ extend Bce {
         let is_rem = self.fx.grem && rv.kind == ir::RV_BINARY && (rv.c == op9 || rv.c == tt::TokenType::PercentEqual as u8) && usz;
         let is_sub = self.fx.grem && rv.kind == ir::RV_BINARY && (rv.c == tt::TokenType::Minus as u8 || rv.c == tt::TokenType::MinusEqual as u8) && usz;
         let mut flp = lenbind_none();
+        let mut vlp = lenbind_none();
         // `d = a % n`, `a / c`, `a >> c`, `a & m` over unsigned values: bounded by a side
         let rop = fx::norm_op(rv.c);
         let is_bnd = !self.no_bnd && dest != ir::IR_NONE && rv.kind == ir::RV_BINARY && (rop == op9 || rop == tt::TokenType::Slash as u8 || rop == tt::TokenType::RightShift as u8 || rop == tt::TokenType::Ampersand as u8 || rop == tt::TokenType::Minus as u8 && b.operand(
@@ -4369,6 +4403,13 @@ extend Bce {
                 if (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && self.fx.whole_local(b, op.data) == ir::IR_NONE {
                     flp = self.oper_len_lp(b, rv.a);
                 }
+            } else if rv.kind == ir::RV_AGGREGATE && rv.c == ir::AGG_STRUCT {
+                // An inlined prelude view getter (`as_slice`/`as_mut_slice`/`as_str`) lowers to a
+                // struct literal whose `.len` field reads the receiver's length.
+                let lop = cap::view_len_operand(self.fx.pkg, b, &rv);
+                if lop != ir::IR_NONE {
+                    vlp = self.oper_len_lp(b, lop);
+                }
             }
         }
         // a copy's source key, for the joins its block reaches (`phi_facts`)
@@ -4446,7 +4487,7 @@ extend Bce {
         if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_CHUNK {
             self.chunks.push(ChunkBind { e: ck, e_lp: lp1, l: dest, my_v: dv });
         } else if rv.kind == ir::RV_LEN {
-            self.lenof.set(dest as usize, self.len_capture(b, rv.a, dv));
+            self.lenof.set(dest as usize, self.view_len_capture(b, rv.a, dv));
             self.note_read(dest);
         } else if is_cmp || gw > 0 {
             self.cmpof.set(
@@ -4486,6 +4527,13 @@ extend Bce {
                     let dk = fx::VKey { is_const: false, c: 0, is_local: true, l: dest, v: dv, off: 0 };
                     self.push_fact(key_fact_lp(1, &dk, &ck, &lp));
                 }
+            }
+        } else if rv.kind == ir::RV_AGGREGATE && rv.c == ir::AGG_STRUCT {
+            if vlp.ok {
+                self.viewof.set(
+                    dest as usize,
+                    ViewBind { lb: vlp, my_v: dv, my_pg: self.fx.pgen[dest as usize], ok: true },
+                );
             }
         } else if rv.kind == ir::RV_USE {
             if flp.ok {
@@ -4766,9 +4814,22 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: *const loader::Package, z: &mut B
             z.check_sbk_call(b, blk as u32, &mut t, check_only);
         }
         let mut recv = ir::IR_NONE;
-        let pure = t.kind == ir::TM_CALL && t.intr == ir::CI_NONE && fx::is_prelude_len_call(pkg, b, &t);
-        if pure {
+        let is_len = t.kind == ir::TM_CALL && t.intr == ir::CI_NONE && fx::is_prelude_len_call(pkg, b, &t);
+        let view_kind = if !is_len && t.kind == ir::TM_CALL && t.intr == ir::CI_NONE {
+            fx::is_prelude_view_call(pkg, b, &t)
+        } else {
+            fx::VIEW_NONE
+        };
+        let pure = is_len || view_kind == fx::VIEW_SHARED;
+        if is_len {
             recv = z.len_call_receiver(b, &t);
+        }
+        let mut v_lb = lenbind_none();
+        if view_kind != fx::VIEW_NONE {
+            let vrecv = z.len_call_receiver(b, &t);
+            if vrecv != ir::IR_NONE {
+                v_lb = z.view_len_capture(b, vrecv, 0);
+            }
         }
         if z.fx.apply_term(b, &t, pure) && !check_only {
             st.sig_kept += 1;
@@ -4785,8 +4846,16 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: *const loader::Package, z: &mut B
         if recv != ir::IR_NONE {
             let dl = z.fx.whole_local(b, b.dest_arg(t.dests_start as usize));
             if dl != ir::IR_NONE {
-                z.lenof.set(dl as usize, z.len_capture(b, recv, z.fx.ver(dl)));
+                z.lenof.set(dl as usize, z.view_len_capture(b, recv, z.fx.ver(dl)));
                 z.note_read(dl);
+            }
+        } else if v_lb.ok {
+            let dl = z.fx.whole_local(b, b.dest_arg(t.dests_start as usize));
+            if dl != ir::IR_NONE {
+                z.viewof.set(
+                    dl as usize,
+                    ViewBind { lb: v_lb, my_v: z.fx.ver(dl), my_pg: z.fx.pgen[dl as usize], ok: true },
+                );
             }
         }
         z.fx.leave_block(blk as u32);

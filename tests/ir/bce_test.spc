@@ -2533,3 +2533,110 @@ pub fn check_all(xs: []u32, dst: []mut u32, arr: &[u32; 8], i: usize, k: usize, 
     assert_eq(stamped_checks, expected_checks);
     assert_eq(stamped_arith, expected_arith);
 }
+
+@test
+fn prelude_view_length_tracking() {
+    let src = M"(@noinline
+fn shrink_slice(p: &mut []i32) {
+    *p = (*p)[0..0];
+}
+@used @noinline
+pub fn view_as_slice_before(v: &Vector<i32>) i32 {
+    let n = v.len();
+    let sp = v.as_slice();
+    let mut sum: i32 = 0;
+    for i in 0..n {
+        sum = sum.wrapping_add(sp[i]);
+    }
+    return sum;
+}
+@used @noinline
+pub fn view_as_slice_after(v: &Vector<i32>) i32 {
+    let sp = v.as_slice();
+    let n = v.len();
+    let mut sum: i32 = 0;
+    for i in 0..n {
+        sum = sum.wrapping_add(sp[i]);
+    }
+    return sum;
+}
+@used @noinline
+pub fn view_as_mut_slice_write(v: &mut Vector<i32>, x: i32) {
+    let n = v.len();
+    let sp = v.as_mut_slice();
+    for i in 0..n {
+        sp[i] = x;
+    }
+}
+@used @noinline
+pub fn view_as_str(s: &String) u8 {
+    let sp = s.as_str();
+    let n = s.len();
+    let mut acc: u8 = 0;
+    for i in 0..n {
+        acc ^= sp.byte_at(i);
+    }
+    return acc;
+}
+@used @noinline
+pub fn keep_view_reassign(v: &Vector<i32>, i: usize) i32 {
+    let n = v.len();
+    let mut sp = v.as_slice();
+    if n > 0 {
+        sp = sp[1..];
+    }
+    if i < n {
+        return sp[i];
+    }
+    return 0;
+}
+@used @noinline
+pub fn keep_view_field_write(v: &Vector<i32>, i: usize) i32 {
+    let n = v.len();
+    let mut sp = v.as_slice();
+    unsafe sp.len = 0;
+    if i < n {
+        return sp[i];
+    }
+    return 0;
+}
+@used @noinline
+pub fn keep_view_addr_taken(v: &Vector<i32>, i: usize) i32 {
+    let n = v.len();
+    let mut sp = v.as_slice();
+    shrink_slice(&mut sp);
+    if i < n {
+        return sp[i];
+    }
+    return 0;
+}
+)";
+    let c = h::compile_c_user(src);
+    assert(c.ok(), "prelude view cases compile");
+    let code = unsafe str::from_cstr(c.code);
+    let removed: []str = [
+        "int32_t view_as_slice_before(const Vector__i32 *v) {",
+        "int32_t view_as_slice_after(const Vector__i32 *v) {",
+        "void view_as_mut_slice_write(Vector__i32 *restrict v, int32_t x) {",
+        "uint8_t view_as_str(const String *s) {",
+    ];
+    for def in removed {
+        let body = h::c_fn(code, def);
+        if check_count(body, "__sc_bounds(") + check_count(body, "__sc_range(") != 0 {
+            eprintln("{}{}", def, body);
+        }
+        assert(check_count(body, "__sc_bounds(") + check_count(body, "__sc_range(") == 0, def);
+    }
+    let kept: []str = [
+        "int32_t keep_view_reassign(const Vector__i32 *v, size_t i) {",
+        "int32_t keep_view_field_write(const Vector__i32 *v, size_t i) {",
+        "int32_t keep_view_addr_taken(const Vector__i32 *v, size_t i) {",
+    ];
+    for def in kept {
+        let body = h::c_fn(code, def);
+        if check_count(body, "__sc_bounds(") == 0 {
+            eprintln("{}{}", def, body);
+        }
+        assert(check_count(body, "__sc_bounds(") != 0, def);
+    }
+}

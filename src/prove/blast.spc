@@ -20,6 +20,7 @@ import std::simd;
 
 pub(package) const L_TRUE: u32 = 0;
 pub(package) const L_FALSE: u32 = 1;
+pub(package) const BLIT_FIXED: u64 = u64::MAX;
 
 // A theory literal: `term << 3 | sel << 1 | positive`.
 pub(package) const SEL_ATOM: u64 = 0; // the term itself
@@ -215,11 +216,11 @@ extend GateTable {
     // Returns `(true, stored_val)` on hit, or `(false, slot_idx)` ready for `put_at`.
     @always_inline
     fn probe_or_slot(self: &mut Self, key: u64) (bool, u32) {
-        if unlikely(self.len * 2 >= self.cap) {
+        if unlikely(self.len >= self.cap >> 1) {
             self.grow();
         }
         let cap = self.cap;
-        let mask = cap - 1;
+        let mask = cap.wrapping_sub(1);
         let now = self.now;
         let sp = self.ptr;
         let mut i = GateTable::slot_of(key, self.shift);
@@ -231,7 +232,7 @@ extend GateTable {
             if s.key == key {
                 return (true, s.val);
             }
-            i = i + 1 & mask;
+            i = i.wrapping_add(1) & mask;
         }
         return (false, 0);
     }
@@ -239,16 +240,16 @@ extend GateTable {
     @always_inline
     const fn put_at(self: &mut Self, slot: u32, key: u64, val: u32) {
         unsafe self.ptr[slot as usize] = GateSlot { key: key, val: val, stamp: self.now };
-        self.len += 1;
+        self.len = self.len.wrapping_add(1);
     }
 
     @always_inline
     fn insert(self: &mut Self, k: u64, v: u32) {
-        if unlikely(self.len * 2 >= self.cap) {
+        if unlikely(self.len >= self.cap >> 1) {
             self.grow();
         }
         let cap = self.cap;
-        let mask = cap - 1;
+        let mask = cap.wrapping_sub(1);
         let now = self.now;
         let sp = self.ptr;
         let mut i = GateTable::slot_of(k, self.shift);
@@ -256,14 +257,14 @@ extend GateTable {
             let s = unsafe sp[i];
             if s.stamp != now {
                 unsafe sp[i] = GateSlot { key: k, val: v, stamp: now };
-                self.len += 1;
+                self.len = self.len.wrapping_add(1);
                 return;
             }
             if s.key == k {
                 unsafe sp[i].val = v;
                 return;
             }
-            i = i + 1 & mask;
+            i = i.wrapping_add(1) & mask;
         }
     }
 }
@@ -695,6 +696,9 @@ pub(package) struct Blaster {
     gates: GateTable, // and2 and xor2 by their inputs
     muxes: GateTable, // mux (bit 63 = 0) and maj (bit 63 = 1) by their inputs, each below 2^21
     atoms: GateTable, // `term << 2 | sel`: an atom's variable
+    sk_atom_stamp: Vector<u16>, // O(1) direct table for skeleton `SEL_ATOM` (`!self.bits`)
+    sk_atom_var: Vector<u32>,
+    sk_now: u16,
     vk: GateTable, // `term << 16 | width`: the start of its bits in `vecs`
     pub(package) vecs: Vector<u32>,
     fm: HybridU32Map, // a formula's literal
@@ -722,7 +726,15 @@ pub(package) struct Blaster {
     s_pp: Vector<u32>,
     s_acc: Vector<u32>,
     s_sum: Vector<u32>,
+    s_bd_lo: Vector<u64>,
+    s_bd_hi: Vector<u64>,
+    s_bd_m0: Vector<u64>,
+    s_bd_m1: Vector<u64>,
     vpool: Vector<Vector<u32>>,
+    // Per-tlit assertion clause span `(c0 << 32) | c1` (1-based CNF ids) or `BLIT_FIXED` for UNSAT core extraction.
+    pub(package) blit_span: Vector<u64>,
+    last_c0: u32,
+    last_c1: u32,
 }
 
 extend Blaster {
@@ -738,6 +750,9 @@ extend Blaster {
             gates: GateTable::new(),
             muxes: GateTable::new(),
             atoms: GateTable::new(),
+            sk_atom_stamp: Vector::<u16>::new(),
+            sk_atom_var: Vector::<u32>::new(),
+            sk_now: 0,
             vk: GateTable::new(),
             vecs: Vector::<u32>::new(),
             fm: HybridU32Map::new(),
@@ -762,7 +777,14 @@ extend Blaster {
             s_pp: Vector::<u32>::new(),
             s_acc: Vector::<u32>::new(),
             s_sum: Vector::<u32>::new(),
+            s_bd_lo: Vector::<u64>::new(),
+            s_bd_hi: Vector::<u64>::new(),
+            s_bd_m0: Vector::<u64>::new(),
+            s_bd_m1: Vector::<u64>::new(),
             vpool: Vector::<Vector<u32>>::new(),
+            blit_span: Vector::<u64>::new(),
+            last_c0: 0,
+            last_c1: 0,
         };
     }
 
@@ -783,6 +805,13 @@ extend Blaster {
 
     // The variable of atom `t` (selector `sel`), NONE when the encoding has none.
     pub(package) const fn atom_var(self: &Self, t: u32, sel: u64) u32 {
+        if !self.bits && sel == SEL_ATOM {
+            let ti = t as usize;
+            if ti < self.sk_atom_stamp.len() && self.sk_atom_stamp[ti] == self.sk_now {
+                return self.sk_atom_var[ti];
+            }
+            return NONE;
+        }
         return switch self.atoms.get(&(t as u64 << 2 | sel)) {
             Some(v) => *v,
             None => NONE,
@@ -799,6 +828,13 @@ extend Blaster {
         self.muxes.clear();
         self.fm.clear();
         self.atoms.clear();
+        if !bits {
+            self.sk_now = self.sk_now.wrapping_add(1);
+            if self.sk_now == 0 {
+                zero_vec(&mut self.sk_atom_stamp);
+                self.sk_now = 1;
+            }
+        }
         self.vk.clear();
         self.vecs.clear_copy();
         self.nat.clear();
@@ -811,6 +847,9 @@ extend Blaster {
         self.dag.clear_copy();
         self.var_and.clear_copy();
         self.abst.clear_copy();
+        self.blit_span.clear_copy();
+        self.last_c0 = 0;
+        self.last_c1 = 0;
     }
 
     // Estimated retained VA footprint of this blaster, used by `BitsPool::take` to prefer warm slots.
@@ -823,14 +862,15 @@ extend Blaster {
         return self.cnf.lits.len() > 524288 || self.cnf.ends.len() > 524288 || self.dag.len() > 131072 || self.gates.len > 16384;
     }
 
-    // Tighter threshold for light-tier pool slots so wide light pools stay low-RSS between blasts.
+    // Tighter threshold for light-tier pool slots so wide light pools stay low-RSS between blasts,
+    // without thrashing decommit/re-zero on ordinary 64-bit blasts.
     pub(package) const fn needs_shrink_light(self: &Self) bool {
-        return self.cnf.lits.len() > 262144 || self.cnf.ends.len() > 262144 || self.dag.len() > 65536 || self.gates.len > 8192;
+        return self.cnf.lits.len() > 131072 || self.cnf.ends.len() > 131072 || self.dag.len() > 65536 || self.gates.len > 16384;
     }
 
     // Release oversized working buffers between bodies (decommit physical tails, retain VA for reuse).
     pub(package) fn shrink(self: &mut Self, tight: bool) {
-        let keep_bytes: usize = pick(tight, 32768, 65536);
+        let keep_bytes: usize = pick(tight, 16384, 65536);
         const VA_CAP: usize = 32 * 1024 * 1024;
         const VA_SMALL: usize = 8 * 1024 * 1024;
         let cap_g: usize = pick(tight, 4096, 65536);
@@ -840,6 +880,11 @@ extend Blaster {
         self.gates.shrink(cap_g);
         self.muxes.shrink(cap_m);
         self.atoms.shrink(cap_m);
+        if self.sk_atom_stamp.len() > 8192 {
+            vec_decommit_keep(&mut self.sk_atom_stamp, keep_bytes, VA_SMALL);
+            vec_decommit_keep(&mut self.sk_atom_var, keep_bytes, VA_SMALL);
+            self.sk_now = 0;
+        }
         self.vk.shrink(cap_m);
         self.fm.clear_keeping(cap_d);
         self.nat.clear_keeping(cap_d);
@@ -863,6 +908,11 @@ extend Blaster {
         vec_decommit_keep(&mut self.s_pp, keep_bytes, VA_SMALL);
         vec_decommit_keep(&mut self.s_acc, keep_bytes, VA_SMALL);
         vec_decommit_keep(&mut self.s_sum, keep_bytes, VA_SMALL);
+        vec_decommit_keep(&mut self.s_bd_lo, keep_bytes, VA_SMALL);
+        vec_decommit_keep(&mut self.s_bd_hi, keep_bytes, VA_SMALL);
+        vec_decommit_keep(&mut self.s_bd_m0, keep_bytes, VA_SMALL);
+        vec_decommit_keep(&mut self.s_bd_m1, keep_bytes, VA_SMALL);
+        vec_decommit_keep(&mut self.blit_span, keep_bytes, VA_SMALL);
         if self.vpool.len() > 16 {
             self.vpool.truncate(16);
         }
@@ -909,6 +959,8 @@ extend Blaster {
     // equated to constants so downstream gates fold away, then encode top-level integer equalities
     // and disequalities directly without an `eqv` gate chain.
     pub(package) fn assert_tlits(self: &mut Self, tm: &Terms, lits: &Vector<u64>) bool {
+        self.blit_span.clear_copy();
+        self.blit_span.resize_default(lits.len());
         if self.bits {
             let mut kv = self.take_v();
             let max_passes = lits.len().min(16);
@@ -938,10 +990,12 @@ extend Blaster {
                         return false;
                     }
                     if st == 2 {
+                        self.blit_span.set(j, BLIT_FIXED);
                         unsat = true;
                         break;
                     }
                     if st == 1 {
+                        self.blit_span.set(j, BLIT_FIXED);
                         changed = true;
                     }
                 }
@@ -953,6 +1007,502 @@ extend Blaster {
             if unsat {
                 return self.ok;
             }
+            // Bit-domain tightening for unfixed fixed-width leaves (`w <= 64`, signed and unsigned):
+            // collects top-level range bounds (`v >= lo`, `v <= hi`) and bitmask equalities
+            // (`(v & K) == C`, `(v | K) == C`), fixes provably constant bits to `L_FALSE`/`L_TRUE`
+            // before leaf aliasing and circuit construction, and marks every contributing literal
+            // `BLIT_FIXED` so UNSAT core extraction always retains it.
+            let mut bd_v = self.take_v();
+            let mut bd_has_lo = self.take_v();
+            let mut bd_has_hi = self.take_v();
+            let mut bd_lo_j = self.take_v();
+            let mut bd_hi_j = self.take_v();
+            let mut bd_lo = replace(&mut self.s_bd_lo, Vector::<u64>::new());
+            let mut bd_hi = replace(&mut self.s_bd_hi, Vector::<u64>::new());
+            let mut bd_m0 = replace(&mut self.s_bd_m0, Vector::<u64>::new());
+            let mut bd_m1 = replace(&mut self.s_bd_m1, Vector::<u64>::new());
+            bd_lo.clear_copy();
+            bd_hi.clear_copy();
+            bd_m0.clear_copy();
+            bd_m1.clear_copy();
+            let mut bd_mj_v = self.take_v();
+            let mut bd_mj_j = self.take_v();
+            for j in 0..lits.len() {
+                let l = lits[j];
+                // 1. Bitmask equality: `(v & K) == C` or `(v | K) == C`.
+                let (ea, eb, is_eq) = Blaster::decode_int_eq(tm, l);
+                if ea != NONE && is_eq {
+                    let (op_t, c_t) = if tm.ref_at(eb).op == T_INT {
+                        (ea, eb)
+                    } else if tm.ref_at(ea).op == T_INT {
+                        (eb, ea)
+                    } else {
+                        (NONE, NONE)
+                    };
+                    if op_t != NONE {
+                        let ox = tm.at(op_t);
+                        if (ox.op == T_BAND || ox.op == T_BOR) && !exact_w(ox.w) && ox.w <= 64 {
+                            let (v, k_t) = if tm.ref_at(ox.b).op == T_INT {
+                                (ox.a, ox.b)
+                            } else if tm.ref_at(ox.a).op == T_INT {
+                                (ox.b, ox.a)
+                            } else {
+                                (NONE, NONE)
+                            };
+                            if v != NONE {
+                                let xv = tm.at(v);
+                                if Blaster::is_leaf(xv.op) && !exact_w(xv.w) && xv.w == ox.w && xv.sg == ox.sg {
+                                    let wm = width_mask(xv.w);
+                                    let km = bits_of(tm.num_at(k_t), xv.w) & wm;
+                                    let cm = bits_of(tm.num_at(c_t), xv.w) & wm;
+                                    let mut m0: u64 = 0;
+                                    let mut m1: u64 = 0;
+                                    let mut bad_mask = false;
+                                    if ox.op == T_BAND {
+                                        if (cm & ~km & wm) != 0 {
+                                            bad_mask = true;
+                                        } else {
+                                            m1 = km & cm;
+                                            m0 = km & ~cm & wm;
+                                        }
+                                    } else if (cm & km) != km {
+                                        bad_mask = true;
+                                    } else {
+                                        let free_k = ~km & wm;
+                                        m1 = free_k & cm;
+                                        m0 = free_k & ~cm & wm;
+                                    }
+                                    if bad_mask {
+                                        self.unit(L_FALSE);
+                                        self.blit_span.set(j, BLIT_FIXED);
+                                        self.s_bd_lo = bd_lo;
+                                        self.s_bd_hi = bd_hi;
+                                        self.s_bd_m0 = bd_m0;
+                                        self.s_bd_m1 = bd_m1;
+                                        self.put_v(bd_mj_j);
+                                        self.put_v(bd_mj_v);
+                                        self.put_v(bd_hi_j);
+                                        self.put_v(bd_lo_j);
+                                        self.put_v(bd_has_hi);
+                                        self.put_v(bd_has_lo);
+                                        self.put_v(bd_v);
+                                        return self.ok;
+                                    }
+                                    if (m0 | m1) != 0 {
+                                        let n = self.nat_of(tm, v);
+                                        if !self.ok {
+                                            self.s_bd_lo = bd_lo;
+                                            self.s_bd_hi = bd_hi;
+                                            self.s_bd_m0 = bd_m0;
+                                            self.s_bd_m1 = bd_m1;
+                                            self.put_v(bd_mj_j);
+                                            self.put_v(bd_mj_v);
+                                            self.put_v(bd_hi_j);
+                                            self.put_v(bd_lo_j);
+                                            self.put_v(bd_has_hi);
+                                            self.put_v(bd_has_lo);
+                                            self.put_v(bd_v);
+                                            return false;
+                                        }
+                                        if !self.vk.contains_key(&(v as u64 << 16 | n as u64)) {
+                                            let mut fi = NONE;
+                                            for ui in 0..bd_v.len() {
+                                                if bd_v[ui] == v {
+                                                    fi = ui as u32;
+                                                    break;
+                                                }
+                                            }
+                                            if fi == NONE {
+                                                fi = bd_v.len() as u32;
+                                                bd_v.push(v);
+                                                bd_has_lo.push(0);
+                                                bd_has_hi.push(0);
+                                                bd_lo_j.push(NONE);
+                                                bd_hi_j.push(NONE);
+                                                bd_lo.push(0);
+                                                bd_hi.push(0);
+                                                bd_m0.push(m0);
+                                                bd_m1.push(m1);
+                                            } else {
+                                                let u = fi as usize;
+                                                bd_m0.set(u, bd_m0[u] | m0);
+                                                bd_m1.set(u, bd_m1[u] | m1);
+                                            }
+                                            bd_mj_v.push(fi);
+                                            bd_mj_j.push(j as u32);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // 2. Order bound: `v < K`, `v <= K`, `K < v`, `K <= v`.
+                let t0 = (l >> 3) as u32;
+                let sel = l >> 1 & 3;
+                let pos0 = (l & 1) != 0;
+                let mut v = NONE;
+                let mut kt = NONE;
+                let mut is_hi = false;
+                let mut strict = false;
+                if sel == SEL_ATOM {
+                    let (t, pos) = Blaster::peel_not(tm, t0, pos0);
+                    let x = tm.at(t);
+                    if x.op == T_LT || x.op == T_LE {
+                        if pos {
+                            if tm.ref_at(x.b).op == T_INT {
+                                v = x.a;
+                                kt = x.b;
+                                is_hi = true;
+                                strict = x.op == T_LT;
+                            } else if tm.ref_at(x.a).op == T_INT {
+                                v = x.b;
+                                kt = x.a;
+                                is_hi = false;
+                                strict = x.op == T_LT;
+                            }
+                        } else if tm.ref_at(x.a).op == T_INT {
+                            v = x.b;
+                            kt = x.a;
+                            is_hi = true;
+                            strict = x.op == T_LE;
+                        } else if tm.ref_at(x.b).op == T_INT {
+                            v = x.a;
+                            kt = x.b;
+                            is_hi = false;
+                            strict = x.op == T_LE;
+                        }
+                    }
+                } else if sel == SEL_LT && pos0 {
+                    let x = tm.at(t0);
+                    if tm.ref_at(x.b).op == T_INT {
+                        v = x.a;
+                        kt = x.b;
+                        is_hi = true;
+                        strict = true;
+                    } else if tm.ref_at(x.a).op == T_INT {
+                        v = x.b;
+                        kt = x.a;
+                        is_hi = false;
+                        strict = true;
+                    }
+                } else if sel == SEL_GT && pos0 {
+                    let x = tm.at(t0);
+                    if tm.ref_at(x.a).op == T_INT {
+                        v = x.b;
+                        kt = x.a;
+                        is_hi = true;
+                        strict = true;
+                    } else if tm.ref_at(x.b).op == T_INT {
+                        v = x.a;
+                        kt = x.b;
+                        is_hi = false;
+                        strict = true;
+                    }
+                }
+                if v == NONE {
+                    continue;
+                }
+                let xv = tm.at(v);
+                if !Blaster::is_leaf(xv.op) || exact_w(xv.w) || xv.w > 64 {
+                    continue;
+                }
+                let kn = tm.num_at(kt);
+                let mut bound_bits: u64 = 0;
+                let mut ok_b = false;
+                if !xv.sg {
+                    let b_n = if is_hi {
+                        if strict {
+                            if kn.is_negative() || kn.is_zero() {
+                                continue;
+                            }
+                            kn - Num::one()
+                        } else {
+                            kn
+                        }
+                    } else if strict {
+                        kn + Num::one()
+                    } else {
+                        kn
+                    };
+                    if !b_n.is_negative() && !(u64_val(width_mask(xv.w)) < b_n) {
+                        bound_bits = bits_of(b_n, 64);
+                        ok_b = true;
+                    }
+                } else {
+                    let (tlo, thi) = Terms::range(xv.w, true);
+                    let b_n = if is_hi {
+                        if strict {
+                            kn - Num::one()
+                        } else {
+                            kn
+                        }
+                    } else if strict {
+                        kn + Num::one()
+                    } else {
+                        kn
+                    };
+                    if !(b_n < tlo) && !(thi < b_n) && fits_i64(&b_n) {
+                        bound_bits = b_n.to_i64() as u64;
+                        ok_b = true;
+                    }
+                }
+                if !ok_b {
+                    continue;
+                }
+                let n = self.nat_of(tm, v);
+                if !self.ok {
+                    self.s_bd_lo = bd_lo;
+                    self.s_bd_hi = bd_hi;
+                    self.s_bd_m0 = bd_m0;
+                    self.s_bd_m1 = bd_m1;
+                    self.put_v(bd_mj_j);
+                    self.put_v(bd_mj_v);
+                    self.put_v(bd_hi_j);
+                    self.put_v(bd_lo_j);
+                    self.put_v(bd_has_hi);
+                    self.put_v(bd_has_lo);
+                    self.put_v(bd_v);
+                    return false;
+                }
+                if self.vk.contains_key(&(v as u64 << 16 | n as u64)) {
+                    continue;
+                }
+                let mut fi = NONE;
+                for ui in 0..bd_v.len() {
+                    if bd_v[ui] == v {
+                        fi = ui as u32;
+                        break;
+                    }
+                }
+                if fi == NONE {
+                    fi = bd_v.len() as u32;
+                    bd_v.push(v);
+                    bd_has_lo.push(0);
+                    bd_has_hi.push(0);
+                    bd_lo_j.push(NONE);
+                    bd_hi_j.push(NONE);
+                    bd_lo.push(0);
+                    bd_hi.push(0);
+                    bd_m0.push(0);
+                    bd_m1.push(0);
+                }
+                let u = fi as usize;
+                if is_hi {
+                    let better = if bd_has_hi[u] == 0 {
+                        true
+                    } else if xv.sg {
+                        bound_bits as i64 < bd_hi[u] as i64
+                    } else {
+                        bound_bits < bd_hi[u]
+                    };
+                    if better {
+                        bd_has_hi.set(u, 1);
+                        bd_hi.set(u, bound_bits);
+                        bd_hi_j.set(u, j as u32);
+                    }
+                } else {
+                    let better = if bd_has_lo[u] == 0 {
+                        true
+                    } else if xv.sg {
+                        bound_bits as i64 > bd_lo[u] as i64
+                    } else {
+                        bound_bits > bd_lo[u]
+                    };
+                    if better {
+                        bd_has_lo.set(u, 1);
+                        bd_lo.set(u, bound_bits);
+                        bd_lo_j.set(u, j as u32);
+                    }
+                }
+            }
+            for u in 0..bd_v.len() {
+                let v = bd_v[u];
+                let xv = tm.at(v);
+                let w = xv.w as u32;
+                let wm = width_mask(xv.w);
+                let hlo = bd_has_lo[u] != 0;
+                let hhi = bd_has_hi[u] != 0;
+                let mut m0 = bd_m0[u];
+                let mut m1 = bd_m1[u];
+                let mut use_lo = false;
+                let mut use_hi = false;
+                if !xv.sg {
+                    let lo_u = pick(hlo, bd_lo[u], 0u64);
+                    let hi_u = pick(hhi, bd_hi[u], wm);
+                    if hlo && hhi && lo_u > hi_u {
+                        self.unit(L_FALSE);
+                        self.blit_span.set(bd_lo_j[u] as usize, BLIT_FIXED);
+                        self.blit_span.set(bd_hi_j[u] as usize, BLIT_FIXED);
+                        self.s_bd_lo = bd_lo;
+                        self.s_bd_hi = bd_hi;
+                        self.s_bd_m0 = bd_m0;
+                        self.s_bd_m1 = bd_m1;
+                        self.put_v(bd_mj_j);
+                        self.put_v(bd_mj_v);
+                        self.put_v(bd_hi_j);
+                        self.put_v(bd_lo_j);
+                        self.put_v(bd_has_hi);
+                        self.put_v(bd_has_lo);
+                        self.put_v(bd_v);
+                        return self.ok;
+                    }
+                    let diff = lo_u ^ hi_u;
+                    let ab: u32 = if diff == 0 {
+                        0u32
+                    } else {
+                        64u32 - diff.leading_zeros() as u32
+                    };
+                    if ab < w {
+                        let hi_mask = wm & ~if ab == 0 {
+                            0u64
+                        } else {
+                            (1u64 << ab as u64) - 1
+                        };
+                        m1 |= hi_mask & lo_u;
+                        m0 |= hi_mask & ~lo_u;
+                        if hlo && lo_u != 0 {
+                            use_lo = true;
+                        }
+                        if hhi && hi_u != wm {
+                            use_hi = true;
+                        }
+                    }
+                } else {
+                    let lo_s = bd_lo[u] as i64;
+                    let hi_s = bd_hi[u] as i64;
+                    if hlo && hhi && lo_s > hi_s {
+                        self.unit(L_FALSE);
+                        self.blit_span.set(bd_lo_j[u] as usize, BLIT_FIXED);
+                        self.blit_span.set(bd_hi_j[u] as usize, BLIT_FIXED);
+                        self.s_bd_lo = bd_lo;
+                        self.s_bd_hi = bd_hi;
+                        self.s_bd_m0 = bd_m0;
+                        self.s_bd_m1 = bd_m1;
+                        self.put_v(bd_mj_j);
+                        self.put_v(bd_mj_v);
+                        self.put_v(bd_hi_j);
+                        self.put_v(bd_lo_j);
+                        self.put_v(bd_has_hi);
+                        self.put_v(bd_has_lo);
+                        self.put_v(bd_v);
+                        return self.ok;
+                    }
+                    let sbit = 1u64 << (w - 1) as u64;
+                    if hlo && lo_s >= 0 {
+                        m0 |= sbit;
+                        use_lo = true;
+                    }
+                    if hhi && hi_s < 0 {
+                        m1 |= sbit;
+                        use_hi = true;
+                    }
+                    if hlo && hhi && lo_s >= 0 == hi_s >= 0 {
+                        let diff = (bd_lo[u] ^ bd_hi[u]) & wm;
+                        let ab: u32 = if diff == 0 {
+                            0u32
+                        } else {
+                            64u32 - diff.leading_zeros() as u32
+                        };
+                        if ab < w {
+                            let hi_mask = wm & ~if ab == 0 {
+                                0u64
+                            } else {
+                                (1u64 << ab as u64) - 1
+                            };
+                            m1 |= hi_mask & bd_lo[u];
+                            m0 |= hi_mask & ~bd_lo[u];
+                            use_lo = true;
+                            use_hi = true;
+                        }
+                    }
+                }
+                if (m0 & m1) != 0 {
+                    self.unit(L_FALSE);
+                    if use_lo {
+                        self.blit_span.set(bd_lo_j[u] as usize, BLIT_FIXED);
+                    }
+                    if use_hi {
+                        self.blit_span.set(bd_hi_j[u] as usize, BLIT_FIXED);
+                    }
+                    for mi in 0..bd_mj_v.len() {
+                        if bd_mj_v[mi] as usize == u {
+                            self.blit_span.set(bd_mj_j[mi] as usize, BLIT_FIXED);
+                        }
+                    }
+                    self.s_bd_lo = bd_lo;
+                    self.s_bd_hi = bd_hi;
+                    self.s_bd_m0 = bd_m0;
+                    self.s_bd_m1 = bd_m1;
+                    self.put_v(bd_mj_j);
+                    self.put_v(bd_mj_v);
+                    self.put_v(bd_hi_j);
+                    self.put_v(bd_lo_j);
+                    self.put_v(bd_has_hi);
+                    self.put_v(bd_has_lo);
+                    self.put_v(bd_v);
+                    return self.ok;
+                }
+                if (m0 | m1) == 0 {
+                    continue;
+                }
+                let n = self.nat_of(tm, v);
+                if !self.ok {
+                    self.s_bd_lo = bd_lo;
+                    self.s_bd_hi = bd_hi;
+                    self.s_bd_m0 = bd_m0;
+                    self.s_bd_m1 = bd_m1;
+                    self.put_v(bd_mj_j);
+                    self.put_v(bd_mj_v);
+                    self.put_v(bd_hi_j);
+                    self.put_v(bd_lo_j);
+                    self.put_v(bd_has_hi);
+                    self.put_v(bd_has_lo);
+                    self.put_v(bd_v);
+                    return false;
+                }
+                let mut rv = self.take_v();
+                rv.reserve(n as usize);
+                for bi in 0..w {
+                    let mask_b = 1u64 << bi as u64;
+                    if (m0 & mask_b) != 0 {
+                        rv.push(L_FALSE);
+                    } else if (m1 & mask_b) != 0 {
+                        rv.push(L_TRUE);
+                    } else {
+                        rv.push(self.fresh());
+                    }
+                }
+                for _bi in w..n {
+                    rv.push(L_FALSE);
+                }
+                self.keep(v, &rv);
+                self.put_v(rv);
+                self.leaves.push(v);
+                if use_lo {
+                    self.blit_span.set(bd_lo_j[u] as usize, BLIT_FIXED);
+                }
+                if use_hi {
+                    self.blit_span.set(bd_hi_j[u] as usize, BLIT_FIXED);
+                }
+                for mi in 0..bd_mj_v.len() {
+                    if bd_mj_v[mi] as usize == u {
+                        self.blit_span.set(bd_mj_j[mi] as usize, BLIT_FIXED);
+                    }
+                }
+            }
+            self.s_bd_lo = bd_lo;
+            self.s_bd_hi = bd_hi;
+            self.s_bd_m0 = bd_m0;
+            self.s_bd_m1 = bd_m1;
+            self.put_v(bd_mj_j);
+            self.put_v(bd_mj_v);
+            self.put_v(bd_hi_j);
+            self.put_v(bd_lo_j);
+            self.put_v(bd_has_hi);
+            self.put_v(bd_has_lo);
+            self.put_v(bd_v);
             // Alias unfixed fixed-width leaves equated at top level (same type, or a narrower leaf
             // whose range fits losslessly in the wider leaf, e.g. `u32` widened to `u64`) so both share
             // one set of bit variables with zero equality clauses.
@@ -992,10 +1542,13 @@ extend Blaster {
                         self.keep(b, &r);
                         self.put_v(r);
                         self.leaves.push(a);
+                        self.blit_span.set(j, BLIT_FIXED);
                     } else if sa != NONE && sb == NONE {
                         self.alias_leaf(b, sa, n);
+                        self.blit_span.set(j, BLIT_FIXED);
                     } else if sa == NONE && sb != NONE {
                         self.alias_leaf(a, sb, n);
+                        self.blit_span.set(j, BLIT_FIXED);
                     }
                     continue;
                 }
@@ -1036,7 +1589,140 @@ extend Blaster {
                 }
                 self.keep(wide_t, &rw);
                 self.put_v(rw);
+                self.blit_span.set(j, BLIT_FIXED);
             }
+            // Alias unfixed fixed-width leaves equated to non-leaf expressions (`ne == nl`, `ne < nl`,
+            // or `ne > nl`): eliminates fresh leaf variables and equality clauses for all value bits
+            // while letting `assert_eq_int` emit only any high/overflow bit constraints. Two passes
+            // prioritize expressions whose operands are not pending candidate leaves so chains like
+            // `b == a + 1; a == x & m` alias both `a` and `b`. Blasting `expr` first and re-checking
+            // `!vk.contains_key(leaf)` afterwards guarantees acyclicity.
+            let mut cand_leaves = self.take_v();
+            for j in 0..lits.len() {
+                if self.blit_span[j] == BLIT_FIXED {
+                    continue;
+                }
+                let (a, b, is_eq) = Blaster::decode_int_eq(tm, lits[j]);
+                if a == NONE || !is_eq || a == b {
+                    continue;
+                }
+                let xa = tm.at(a);
+                let xb = tm.at(b);
+                if exact_w(xa.w) || exact_w(xb.w) || xa.w > 64 || xa.w != xb.w || xa.sg != xb.sg {
+                    continue;
+                }
+                let la = Blaster::is_leaf(xa.op);
+                let lb = Blaster::is_leaf(xb.op);
+                if la != lb {
+                    let leaf = pick(la, a, b);
+                    let xe = if la {
+                        xb
+                    } else {
+                        xa
+                    };
+                    if xe.op != T_INT {
+                        cand_leaves.push(leaf);
+                    }
+                }
+            }
+            let ncand = cand_leaves.len();
+            for ap in 0..2u32 {
+                if ncand == 0 {
+                    break;
+                }
+                for j in 0..lits.len() {
+                    if self.blit_span[j] == BLIT_FIXED {
+                        continue;
+                    }
+                    let (a, b, is_eq) = Blaster::decode_int_eq(tm, lits[j]);
+                    if a == NONE || !is_eq || a == b {
+                        continue;
+                    }
+                    let xa = tm.at(a);
+                    let xb = tm.at(b);
+                    if exact_w(xa.w) || exact_w(xb.w) || xa.w > 64 || xa.w != xb.w || xa.sg != xb.sg {
+                        continue;
+                    }
+                    let la = Blaster::is_leaf(xa.op);
+                    let lb = Blaster::is_leaf(xb.op);
+                    if la == lb {
+                        continue;
+                    }
+                    let (leaf, expr, xl, xe) = if la {
+                        (a, b, xa, xb)
+                    } else {
+                        (b, a, xb, xa)
+                    };
+                    if xe.op == T_INT {
+                        continue;
+                    }
+                    let nl = self.nat_of(tm, leaf);
+                    let ne = self.nat_of(tm, expr);
+                    if !self.ok {
+                        self.put_v(cand_leaves);
+                        return false;
+                    }
+                    let kl = leaf as u64 << 16 | nl as u64;
+                    if self.vk.contains_key(&kl) {
+                        continue;
+                    }
+                    if ap == 0 && !pooled(xe.op) {
+                        let dep_a = xe.a != NONE && cand_leaves.contains(&xe.a);
+                        let dep_b = !unary_op(xe.op) && xe.b != NONE && cand_leaves.contains(&xe.b);
+                        if dep_a || dep_b {
+                            continue;
+                        }
+                    }
+                    if !self.run(tm, expr as u64 << 16 | ne as u64) {
+                        self.put_v(cand_leaves);
+                        return false;
+                    }
+                    if self.vk.contains_key(&kl) {
+                        continue;
+                    }
+                    if let Some(se_p) = self.vk.get(&(expr as u64 << 16 | ne as u64)) {
+                        let se = *se_p;
+                        if ne == nl && (xl.sg || self.vecs[(se + ne - 1) as usize] == L_FALSE) {
+                            self.alias_leaf(leaf, se, nl);
+                            self.blit_span.set(j, BLIT_FIXED);
+                        } else {
+                            let mut rw = self.take_v();
+                            if xl.sg {
+                                for i in 0..nl {
+                                    rw.push(self.vecs[(se + i.min(ne - 1)) as usize]);
+                                }
+                            } else {
+                                let top = (nl - 1).min(ne);
+                                for i in 0..top {
+                                    rw.push(self.vecs[(se + i) as usize]);
+                                }
+                                let sign_e = self.vecs[(se + ne - 1) as usize];
+                                if ne < nl - 1 && sign_e == L_FALSE {
+                                    for _i in top..nl {
+                                        rw.push(L_FALSE);
+                                    }
+                                } else {
+                                    // For unsigned `leaf` when `expr` is narrower with non-constant
+                                    // sign bit or wider (`ne >= nl`): force bit `nl - 1` to `L_FALSE`
+                                    // and sign-fill any gap below `nl - 1` with `L_FALSE`; `assert_eq_int`
+                                    // emits the exact unit constraints on `expr`'s sign/overflow bits.
+                                    if ne < nl && sign_e != L_FALSE {
+                                        // Drop the sign bit copied at `ne - 1` so it becomes `L_FALSE`.
+                                        rw.truncate_copy((ne - 1) as usize);
+                                    }
+                                    while rw.len() < nl as usize {
+                                        rw.push(L_FALSE);
+                                    }
+                                }
+                            }
+                            self.keep(leaf, &rw);
+                            self.put_v(rw);
+                            self.blit_span.set(j, BLIT_FIXED);
+                        }
+                    }
+                }
+            }
+            self.put_v(cand_leaves);
         }
         for j in 0..lits.len() {
             let l = lits[j];
@@ -1051,6 +1737,9 @@ extend Blaster {
                     if !ok {
                         return false;
                     }
+                    if self.blit_span[j] != BLIT_FIXED {
+                        self.blit_span.set(j, self.last_c0 as u64 << 32 | self.last_c1 as u64);
+                    }
                     continue;
                 }
             }
@@ -1058,7 +1747,12 @@ extend Blaster {
             if x == NONE {
                 return false;
             }
+            let c0 = self.cnf.ends_len as u32 + 1;
             self.unit(x);
+            let c1 = self.cnf.ends_len as u32 + 1;
+            if self.blit_span[j] != BLIT_FIXED {
+                self.blit_span.set(j, c0 as u64 << 32 | c1 as u64);
+            }
         }
         return self.ok;
     }
@@ -1218,6 +1912,7 @@ extend Blaster {
         let mut q = replace(&mut self.s_q, Vector::<u32>::new());
         self.get(tm, a, n, &mut p);
         self.get(tm, b, n, &mut q);
+        self.last_c0 = self.cnf.ends_len as u32 + 1;
         let mut clash = false;
         let nu = n as usize;
         let pp = p.as_ptr();
@@ -1287,6 +1982,7 @@ extend Blaster {
                 self.cnf.push_binary(pi, qi ^ 1);
             }
         }
+        self.last_c1 = self.cnf.ends_len as u32 + 1;
         self.s_p = p;
         self.s_q = q;
         if !clash && self.cnf.lits_len > CNF_MAX {
@@ -1364,7 +2060,10 @@ extend Blaster {
                 c.push(d);
             }
         }
+        self.last_c0 = 0;
+        self.last_c1 = 0;
         if !done {
+            self.last_c0 = self.cnf.ends_len as u32 + 1;
             if c.len() == 0 {
                 self.unit(L_FALSE);
             } else {
@@ -1373,6 +2072,7 @@ extend Blaster {
                     self.ok = false;
                 }
             }
+            self.last_c1 = self.cnf.ends_len as u32 + 1;
             res = self.ok;
         }
         self.s_p = p;
@@ -2475,6 +3175,299 @@ extend Blaster {
 
     // ---- building one demand ----------------------------------------------------------------------
 
+    // If `t0` is an unsigned `1 << k` (possibly widened via `T_CAST`) whose shift amount `k` is
+    // already blasted and statically bounded in `[0, w_shl)` and `[0, lim)` by fixed constant high
+    // bits, return `(k_term, nb)` so `a * t0 == a << k`, `ua / t0 == ua >> k`, `ua % t0 == ua & (t0 - 1)`.
+    fn sym_pow2(self: &mut Self, tm: &Terms, t0: u32, lim: u32) (u32, u32) {
+        let mut t = t0;
+        for _ in 0..4 {
+            let x = tm.at(t);
+            if x.op == T_CAST && !tm.is_bool(x.a) {
+                let xa = tm.at(x.a);
+                if !xa.sg && !exact_w(xa.w) && (exact_w(x.w) || x.w > xa.w || !x.sg && x.w == xa.w) {
+                    t = x.a;
+                    continue;
+                }
+            }
+            break;
+        }
+        let x = tm.at(t);
+        if x.op != T_SHL || x.sg || exact_w(x.w) {
+            return NONE, 0;
+        }
+        let base = tm.ref_at(x.a);
+        if base.op != T_INT || tm.num(base) != Num::one() {
+            return NONE, 0;
+        }
+        let w_shl = x.w as u32;
+        let nb = self.nat_of(tm, x.b);
+        if !self.ok {
+            return NONE, 0;
+        }
+        let s = switch self.vk.get(&(x.b as u64 << 16 | nb as u64)) {
+            Some(v) => (*v) as usize,
+            None => {
+                return NONE, 0;
+            },
+        };
+        if nb == 0 || self.vecs[s + (nb - 1) as usize] != L_FALSE {
+            return NONE, 0;
+        }
+        let mut ab_k: u32 = 0;
+        for i in 0..nb - 1 {
+            if self.vecs[s + i as usize] != L_FALSE {
+                ab_k = i + 1;
+            }
+        }
+        if ab_k > 15 || 1u32 << ab_k > w_shl || 1u32 << ab_k > lim {
+            return NONE, 0;
+        }
+        return x.b, nb;
+    }
+
+    // Whether `t` already has its bit-vector materialized in `self.vk` for at least `kk` bits.
+    const fn has_vk_bits(self: &mut Self, tm: &Terms, t: u32, kk: u32) bool {
+        let x = tm.ref_at(t);
+        if x.op == T_INT {
+            return true;
+        }
+        let n = switch self.nat.get(&t) {
+            Some(v) => *v,
+            None => {
+                return false;
+            },
+        };
+        let need = if Blaster::cut(x.op) {
+            n.min(kk)
+        } else {
+            n
+        };
+        return self.vk.contains_key(&(t as u64 << 16 | need as u64));
+    }
+
+    // Flatten nested modular linear ops (`+`, `-`, unary `-`, widening/exact casts, full masks,
+    // sign-bit XOR) modulo `2^kk` (`kk <= 64`) into a canonical sorted sum so cancellations like
+    // `(x + y) - x == y`, `x + (-y) == x - y`, and `(a + b) + c == a + (b + c)` hash-cons identically.
+    fn try_mod_lin(self: &mut Self, tm: &Terms, root: u32, kk: u32, out: &mut Vector<u32>) bool {
+        if kk == 0 || kk > 64 {
+            return false;
+        }
+        let mask_kk: u64 = if kk == 64 {
+            ~0u64
+        } else {
+            (1u64 << kk as u64) - 1
+        };
+        let sign_bit: u64 = 1u64 << (kk - 1) as u64;
+        let mut stk_t: [u32; 24] = [0; 24];
+        let mut stk_s: [i8; 24] = [0; 24];
+        let mut sp: usize = 1;
+        stk_t[0] = root;
+        stk_s[0] = 1;
+        let mut terms: [u32; 16] = [0; 16];
+        let mut coefs: [i64; 16] = [0; 16];
+        let mut nterms: usize = 0;
+        let mut cst: u64 = 0;
+        let mut raw_ops: usize = 0;
+        let mut steps: usize = 0;
+        while sp > 0 {
+            steps += 1;
+            if steps > 48 {
+                return false;
+            }
+            sp -= 1;
+            let mut cur = stk_t[sp];
+            let sgn = stk_s[sp];
+            // Peel wrappers that preserve exact congruence modulo `2^kk`.
+            for _p in 0..8 {
+                let cx = tm.ref_at(cur);
+                if cx.op == T_CAST && !tm.is_bool(cx.a) {
+                    let xa = tm.ref_at(cx.a);
+                    if (exact_w(cx.w) || cx.w as u32 >= kk) && (exact_w(xa.w) || xa.w as u32 >= kk) {
+                        cur = cx.a;
+                        continue;
+                    }
+                } else if cx.op == T_BAND && !exact_w(cx.w) && cx.w as u32 >= kk {
+                    if tm.ref_at(cx.b).op == T_INT && (bits_of(tm.num_at(cx.b), 64) & mask_kk) == mask_kk {
+                        cur = cx.a;
+                        continue;
+                    }
+                    if tm.ref_at(cx.a).op == T_INT && (bits_of(tm.num_at(cx.a), 64) & mask_kk) == mask_kk {
+                        cur = cx.b;
+                        continue;
+                    }
+                }
+                break;
+            }
+            let cx = tm.ref_at(cur);
+            if cx.op == T_INT {
+                let kv = bits_of(tm.num(cx), 64);
+                cst = if sgn > 0 {
+                    cst.wrapping_add(kv)
+                } else {
+                    cst.wrapping_sub(kv)
+                };
+                continue;
+            }
+            if cx.op == T_ADD {
+                if sp + 2 > 24 {
+                    return false;
+                }
+                stk_t[sp] = cx.b;
+                stk_s[sp] = sgn;
+                stk_t[sp + 1] = cx.a;
+                stk_s[sp + 1] = sgn;
+                sp += 2;
+                raw_ops += 1;
+                continue;
+            }
+            if cx.op == T_SUB {
+                if sp + 2 > 24 {
+                    return false;
+                }
+                stk_t[sp] = cx.b;
+                stk_s[sp] = -sgn;
+                stk_t[sp + 1] = cx.a;
+                stk_s[sp + 1] = sgn;
+                sp += 2;
+                raw_ops += 1;
+                continue;
+            }
+            if cx.op == T_NEG {
+                if sp + 1 > 24 {
+                    return false;
+                }
+                stk_t[sp] = cx.a;
+                stk_s[sp] = -sgn;
+                sp += 1;
+                raw_ops += 1;
+                continue;
+            }
+            if cx.op == T_BXOR && !exact_w(cx.w) && cx.w as u32 >= kk {
+                let mut other = NONE;
+                if tm.ref_at(cx.b).op == T_INT && (bits_of(tm.num_at(cx.b), 64) & mask_kk) == sign_bit {
+                    other = cx.a;
+                } else if tm.ref_at(cx.a).op == T_INT && (bits_of(tm.num_at(cx.a), 64) & mask_kk) == sign_bit {
+                    other = cx.b;
+                }
+                if other != NONE {
+                    if sp + 1 > 24 {
+                        return false;
+                    }
+                    cst = cst.wrapping_add(sign_bit);
+                    stk_t[sp] = other;
+                    stk_s[sp] = sgn;
+                    sp += 1;
+                    raw_ops += 1;
+                    continue;
+                }
+            }
+            if !self.has_vk_bits(tm, cur, kk) {
+                return false;
+            }
+            let mut fi = NONE;
+            for i in 0..nterms {
+                if terms[i] == cur {
+                    fi = i as u32;
+                    break;
+                }
+            }
+            if fi != NONE {
+                coefs[fi as usize] += sgn;
+            } else {
+                if nterms == 16 {
+                    return false;
+                }
+                terms[nterms] = cur;
+                coefs[nterms] = sgn;
+                nterms += 1;
+            }
+        }
+        // Compact out cancelled terms (`coef == 0`); require unit coefficients (`±1`).
+        let mut live: usize = 0;
+        for i in 0..nterms {
+            let c = coefs[i];
+            if c == 0 {
+                continue;
+            }
+            if c != 1 && c != -1 {
+                return false;
+            }
+            terms[live] = terms[i];
+            coefs[live] = c;
+            live += 1;
+        }
+        cst &= mask_kk;
+        if raw_ops < 2 && live >= 2 && cst == 0 {
+            return false;
+        }
+        // Canonical sort by term id (insertion sort on `live <= 16`).
+        for i in 1..live {
+            let kt = terms[i];
+            let kc = coefs[i];
+            let mut j = i;
+            while j > 0 && terms[j - 1] > kt {
+                terms[j] = terms[j - 1];
+                coefs[j] = coefs[j - 1];
+                j -= 1;
+            }
+            terms[j] = kt;
+            coefs[j] = kc;
+        }
+        if live == 0 {
+            Blaster::kbits(cst as i64, kk, out);
+            return true;
+        }
+        if live == 1 && cst == 0 && coefs[0] == 1 {
+            self.get(tm, terms[0], kk, out);
+            return true;
+        }
+        let mut acc = self.take_v();
+        let mut tv = self.take_v();
+        let mut nxt = self.take_v();
+        let mut has_acc = false;
+        // Positive terms first in ascending term-id order, then negative terms, then constant.
+        for i in 0..live {
+            if coefs[i] == 1 {
+                self.get(tm, terms[i], kk, &mut tv);
+                if !has_acc {
+                    acc.clear_copy();
+                    acc.extend_copy(&tv);
+                    has_acc = true;
+                } else {
+                    self.add(&acc, &tv, L_FALSE, &mut nxt);
+                    let tmp = acc;
+                    acc = nxt;
+                    nxt = tmp;
+                }
+            }
+        }
+        if !has_acc {
+            vec_simd_fill_u32(&mut acc, kk as usize, L_FALSE);
+        }
+        for i in 0..live {
+            if coefs[i] == -1 {
+                self.get(tm, terms[i], kk, &mut tv);
+                self.sub(&acc, &tv, &mut nxt);
+                let tmp = acc;
+                acc = nxt;
+                nxt = tmp;
+            }
+        }
+        if cst != 0 {
+            Blaster::kbits(cst as i64, kk, &mut tv);
+            self.add(&acc, &tv, L_FALSE, &mut nxt);
+            let tmp = acc;
+            acc = nxt;
+            nxt = tmp;
+        }
+        out.clear_copy();
+        out.extend_copy(&acc);
+        self.put_v(nxt);
+        self.put_v(tv);
+        self.put_v(acc);
+        return true;
+    }
+
     fn build(self: &mut Self, tm: &Terms, d: u64) {
         let t = (d >> 16) as u32;
         let k = (d & 0xFFFF) as u32;
@@ -2502,11 +3495,32 @@ extend Blaster {
                 }
             }
         } else if x.op == T_ADD || x.op == T_SUB {
-            self.get(tm, x.a, kk, &mut p);
-            self.get(tm, x.b, kk, &mut q);
-            if x.op == T_SUB {
-                let qp = q.as_mut_ptr();
+            if !self.try_mod_lin(tm, t, kk, &mut r) {
+                self.get(tm, x.a, kk, &mut p);
+                self.get(tm, x.b, kk, &mut q);
+                if x.op == T_SUB {
+                    let qp = q.as_mut_ptr();
+                    let kku = kk as usize;
+                    let ones4 = Simd::<u32, 4>::splat(1);
+                    let mut i: usize = 0;
+                    while i + 4 <= kku {
+                        let v = unsafe simd::load_unaligned::<u32, 4>(qp + i);
+                        unsafe simd::store_unaligned::<u32, 4>(qp + i, v ^ ones4);
+                        i += 4;
+                    }
+                    while i < kku {
+                        unsafe qp[i] = unsafe qp[i] ^ 1;
+                        i += 1;
+                    }
+                }
+                self.add(&p, &q, pick(x.op == T_SUB, L_TRUE, L_FALSE), &mut r);
+            }
+        } else if x.op == T_NEG {
+            if !self.try_mod_lin(tm, t, kk, &mut r) {
+                self.get(tm, x.a, kk, &mut q);
                 let kku = kk as usize;
+                vec_simd_fill_u32(&mut p, kku, L_FALSE);
+                let qp = q.as_mut_ptr();
                 let ones4 = Simd::<u32, 4>::splat(1);
                 let mut i: usize = 0;
                 while i + 4 <= kku {
@@ -2518,25 +3532,8 @@ extend Blaster {
                     unsafe qp[i] = unsafe qp[i] ^ 1;
                     i += 1;
                 }
+                self.add(&p, &q, L_TRUE, &mut r);
             }
-            self.add(&p, &q, pick(x.op == T_SUB, L_TRUE, L_FALSE), &mut r);
-        } else if x.op == T_NEG {
-            self.get(tm, x.a, kk, &mut q);
-            let kku = kk as usize;
-            vec_simd_fill_u32(&mut p, kku, L_FALSE);
-            let qp = q.as_mut_ptr();
-            let ones4 = Simd::<u32, 4>::splat(1);
-            let mut i: usize = 0;
-            while i + 4 <= kku {
-                let v = unsafe simd::load_unaligned::<u32, 4>(qp + i);
-                unsafe simd::store_unaligned::<u32, 4>(qp + i, v ^ ones4);
-                i += 4;
-            }
-            while i < kku {
-                unsafe qp[i] = unsafe qp[i] ^ 1;
-                i += 1;
-            }
-            self.add(&p, &q, L_TRUE, &mut r);
         } else if x.op == T_MUL {
             if self.should_abstract(tm, t, &x, kk) {
                 for _i in 0..kk {
@@ -2544,9 +3541,23 @@ extend Blaster {
                 }
                 self.abst.push(AbstEntry { t: t, kk: kk, start: self.vecs.len() as u32, refined: false });
             } else {
-                self.get(tm, x.a, kk, &mut p);
-                self.get(tm, x.b, kk, &mut q);
-                self.mul(&p, &q, &mut r);
+                let (ka, nba) = self.sym_pow2(tm, x.a, kk);
+                if ka != NONE {
+                    self.get(tm, x.b, kk, &mut p);
+                    self.get(tm, ka, nba, &mut q);
+                    self.barrel(&p, &q, true, false, &mut r);
+                } else {
+                    let (kb, nbb) = self.sym_pow2(tm, x.b, kk);
+                    if kb != NONE {
+                        self.get(tm, x.a, kk, &mut p);
+                        self.get(tm, kb, nbb, &mut q);
+                        self.barrel(&p, &q, true, false, &mut r);
+                    } else {
+                        self.get(tm, x.a, kk, &mut p);
+                        self.get(tm, x.b, kk, &mut q);
+                        self.mul(&p, &q, &mut r);
+                    }
+                }
             }
         } else if x.op == T_BAND || x.op == T_BOR || x.op == T_BXOR {
             self.get(tm, x.a, w, &mut p);
@@ -2772,6 +3783,21 @@ extend Blaster {
     }
 
     fn atom(self: &mut Self, t: u32, sel: u64) u32 {
+        if !self.bits && sel == SEL_ATOM {
+            let ti = t as usize;
+            if ti < self.sk_atom_stamp.len() {
+                if self.sk_atom_stamp[ti] == self.sk_now {
+                    return self.sk_atom_var[ti] << 1;
+                }
+            } else {
+                vec_grow_zero_u16(&mut self.sk_atom_stamp, ti + 1);
+                self.sk_atom_var.resize_default(ti + 1);
+            }
+            let l = self.fresh();
+            self.sk_atom_stamp.set(ti, self.sk_now);
+            self.sk_atom_var.set(ti, l >> 1);
+            return l;
+        }
         let key = t as u64 << 2 | sel;
         let (hit, sv) = self.atoms.probe_or_slot(key);
         if hit {
@@ -2806,17 +3832,24 @@ extend Blaster {
     @always_inline
     const fn and_of(self: &Self, lit: u32) u64 {
         let vi = (lit >> 1) as usize;
-        return if vi < self.var_and.len() {
-            unsafe self.var_and.as_ptr()[vi]
-        } else {
-            0
-        };
+        if vi < self.var_and.len() {
+            return unsafe self.var_and.as_ptr()[vi];
+        }
+        return 0;
     }
 
+    @cold
+    @noinline
+    fn grow_var_and(self: &mut Self, vi: usize) {
+        let nl = (vi + 1).max(self.var_and.len() * 2).max(64);
+        self.var_and.resize_default(nl);
+    }
+
+    @always_inline
     fn set_and(self: &mut Self, v: u32, a: u32, b: u32) {
         let vi = (v >> 1) as usize;
-        if self.var_and.len() <= vi {
-            self.var_and.resize_default(vi + 1);
+        if unlikely(self.var_and.len() <= vi) {
+            self.grow_var_and(vi);
         }
         unsafe self.var_and.as_mut_ptr()[vi] = a as u64 << 32 | b as u64;
     }
@@ -3004,7 +4037,7 @@ extend Blaster {
             let ne = (k == L_TRUE) as u32;
             return self.and2(x ^ ne, y ^ ne) ^ ne;
         }
-        // Structural hashing of `maj(a, b, c)` in `self.muxes` with bit-63 tag (preserving output polarity).
+        // Structural hashing of `maj(a, b, c)` by its sorted inputs.
         let mut mx = a;
         let mut my = b;
         let mut mz = c;
@@ -3060,31 +4093,129 @@ extend Blaster {
         }
     }
 
-    // `x * y` modulo 2^n: 3:2 Wallace carry-save adder tree (O(log n) depth) for `n <= 256`,
-    // falling back to ripple-carry for wider exact products.
+    // Helper: shift bit-vector `x` left by constant `sh` modulo `2^n` into `out`.
+    fn shl_const(x: &Vector<u32>, sh: usize, n: usize, out: &mut Vector<u32>) {
+        out.clear_copy();
+        out.reserve(n);
+        for i in 0..sh.min(n) {
+            out.push(L_FALSE);
+        }
+        for i in sh..n {
+            out.push(x[i - sh]);
+        }
+    }
+
+    // `x * y` modulo 2^n: NAF constant-multiplier reduction for constant operands, then 3:2 Wallace
+    // carry-save adder tree (O(log n) depth) for `n <= 256`, falling back to ripple-carry wider.
     fn mul(self: &mut Self, x0: &Vector<u32>, y0: &Vector<u32>, out: &mut Vector<u32>) {
         let n = x0.len();
         let mut free_x: usize = 0;
         let mut free_y: usize = 0;
+        let mut const_x = true;
+        let mut const_y = true;
         let x0p = x0.as_ptr();
         let y0p = y0.as_ptr();
-        let lf4 = Simd::<u32, 4>::splat(L_FALSE);
-        let mut fi: usize = 0;
-        while fi + 4 <= n {
-            free_x += (unsafe simd::load_unaligned::<u32, 4>(x0p + fi)).not_equal(lf4).to_bits().count_ones();
-            free_y += (unsafe simd::load_unaligned::<u32, 4>(y0p + fi)).not_equal(lf4).to_bits().count_ones();
-            fi += 4;
+        for fi in 0..n {
+            let bx = unsafe x0p[fi];
+            let by = unsafe y0p[fi];
+            free_x += (bx != L_FALSE) as usize;
+            free_y += (by != L_FALSE) as usize;
+            if bx != L_FALSE && bx != L_TRUE {
+                const_x = false;
+            }
+            if by != L_FALSE && by != L_TRUE {
+                const_y = false;
+            }
         }
-        while fi < n {
-            free_x += (unsafe x0p[fi] != L_FALSE) as usize;
-            free_y += (unsafe y0p[fi] != L_FALSE) as usize;
-            fi += 1;
-        }
-        let (x, y) = pick(free_y <= free_x, (x0, y0), (y0, x0));
         if n == 0 || free_x == 0 || free_y == 0 {
             vec_simd_fill_u32(out, n, L_FALSE);
             return;
         }
+        // Fast path when either operand is a bit-constant: single shift for powers of 2, or
+        // Non-Adjacent Form `c ≡ P - M (mod 2^n)` when `|P| + |M| + 1 < popcount(c)` (e.g. `~0`, `2^k - 1`).
+        if n <= 256 && (const_x || const_y) {
+            let (var_v, cst_v, cst_ones) = if const_y && (!const_x || free_y <= free_x) {
+                (x0, y0, free_y)
+            } else {
+                (y0, x0, free_x)
+            };
+            if cst_ones == 1 {
+                for i in 0..n {
+                    if cst_v[i] == L_TRUE {
+                        Blaster::shl_const(var_v, i, n, out);
+                        return;
+                    }
+                }
+            }
+            if cst_ones >= 3 {
+                let mut p_idx: [u16; 256] = [0; 256];
+                let mut m_idx: [u16; 256] = [0; 256];
+                let mut np: usize = 0;
+                let mut nm: usize = 0;
+                let mut carry: u8 = 0;
+                for i in 0..n {
+                    let bit = (cst_v[i] == L_TRUE) as u8 + carry;
+                    if bit == 0 {
+                        carry = 0;
+                    } else if bit == 2 {
+                        carry = 1;
+                    } else {
+                        let nxt: u8 = if i + 1 < n && cst_v[i + 1] == L_TRUE {
+                            1u8
+                        } else {
+                            0u8
+                        };
+                        if nxt != 0 {
+                            m_idx[nm] = i as u16;
+                            nm += 1;
+                            carry = 1;
+                        } else {
+                            p_idx[np] = i as u16;
+                            np += 1;
+                            carry = 0;
+                        }
+                    }
+                }
+                if nm != 0 && np + nm + 1 < cst_ones {
+                    let mut psum = self.take_v();
+                    let mut msum = self.take_v();
+                    if np == 0 {
+                        vec_simd_fill_u32(&mut psum, n, L_FALSE);
+                    } else if np == 1 {
+                        Blaster::shl_const(var_v, p_idx[0] as usize, n, &mut psum);
+                    } else {
+                        let mut pc = self.take_v();
+                        vec_simd_fill_u32(&mut pc, n, L_FALSE);
+                        for k in 0..np {
+                            pc.set(p_idx[k] as usize, L_TRUE);
+                        }
+                        self.mul_wallace(var_v, &pc, &mut psum);
+                        self.put_v(pc);
+                    }
+                    if nm == 1 {
+                        Blaster::shl_const(var_v, m_idx[0] as usize, n, &mut msum);
+                    } else {
+                        let mut mc = self.take_v();
+                        vec_simd_fill_u32(&mut mc, n, L_FALSE);
+                        for k in 0..nm {
+                            mc.set(m_idx[k] as usize, L_TRUE);
+                        }
+                        self.mul_wallace(var_v, &mc, &mut msum);
+                        self.put_v(mc);
+                    }
+                    self.sub(&psum, &msum, out);
+                    self.put_v(msum);
+                    self.put_v(psum);
+                    return;
+                }
+            }
+        }
+        let (x, y) = pick(free_y <= free_x, (x0, y0), (y0, x0));
+        self.mul_wallace(x, y, out);
+    }
+
+    fn mul_wallace(self: &mut Self, x: &Vector<u32>, y: &Vector<u32>, out: &mut Vector<u32>) {
+        let n = x.len();
         out.clear_copy();
         if n <= 256 {
             let mut head: [u32; 257] = [NONE; 257];
@@ -3429,26 +4560,45 @@ extend Blaster {
             w
         };
         let mut sh = self.take_v();
-        self.barrel(&xa, &cb, left, false, &mut sh);
-        self.put_v(xa);
-        sign_of(&mut sh, x.sg);
         let mut neg = L_FALSE;
-        if arith {
+        if arith && n == w {
+            neg = xa[(w - 1) as usize];
+            self.barrel(&xa, &cb, false, true, &mut sh);
+            self.put_v(xa);
+        } else if arith {
             // The pattern's shift read as signed, against the floor of the exact value.
+            // Skip building the dead barrel shifter when the sign bit of `x.a` is statically known.
             let mut aa = self.take_v();
             self.get(tm, x.a, n, &mut aa);
             neg = aa[(n - 1) as usize];
-            for _i in w..n {
-                sh.push(sh[(w - 1) as usize]);
+            if neg == L_TRUE {
+                self.put_v(xa);
+                self.barrel(&aa, &cb, false, true, &mut sh);
+                self.put_v(aa);
+            } else {
+                self.barrel(&xa, &cb, false, false, &mut sh);
+                self.put_v(xa);
+                sign_of(&mut sh, x.sg);
+                for _i in w..n {
+                    sh.push(sh[(w - 1) as usize]);
+                }
+                if neg == L_FALSE {
+                    self.put_v(aa);
+                } else {
+                    let mut fl = self.take_v();
+                    self.barrel(&aa, &cb, false, true, &mut fl);
+                    self.put_v(aa);
+                    let mut m = self.take_v();
+                    self.mux_vec(neg, &fl, &sh, &mut m);
+                    self.put_v(fl);
+                    self.put_v(sh);
+                    sh = m;
+                }
             }
-            let mut fl = self.take_v();
-            self.barrel(&aa, &cb, false, true, &mut fl);
-            self.put_v(aa);
-            let mut m = self.take_v();
-            self.mux_vec(neg, &fl, &sh, &mut m);
-            self.put_v(fl);
-            self.put_v(sh);
-            sh = m;
+        } else {
+            self.barrel(&xa, &cb, left, false, &mut sh);
+            self.put_v(xa);
+            sign_of(&mut sh, x.sg);
         }
         self.put_v(cb);
         if inr == L_TRUE {
@@ -3618,54 +4768,76 @@ extend Blaster {
             self.put_v(ub);
             self.put_v(ua);
         } else {
-            let mut wide_r = self.take_v();
-            let mut negb = self.take_v();
-            let mut diff = self.take_v();
-            for j in 0..b_bits {
-                negb.push(ub[j] ^ 1);
-            }
-            self.put_v(ub);
-            negb.push(L_TRUE);
-            negb.push(L_TRUE);
-            for s in 0..a_bits {
-                if !self.ok {
-                    self.put_v(diff);
-                    self.put_v(negb);
-                    self.put_v(wide_r);
-                    self.put_v(rem);
-                    self.put_v(q0);
-                    self.put_v(ua);
-                    self.put_v(bv);
-                    return;
-                }
-                let i = a_bits - 1 - s;
-                // When `ub` has a known 1-bit at `b_hi_true`, `wide_r < 2^(s+1) <= ub` for `s < b_hi_true`.
-                if b_hi_true < n as usize && s < b_hi_true {
-                    let mut j = s;
-                    while j > 0 {
-                        rem.set(j, rem[j - 1]);
-                        j -= 1;
+            let (kb, nbb) = self.sym_pow2(tm, x.b, n);
+            if kb != NONE {
+                let mut cb = self.take_v();
+                self.get(tm, kb, nbb, &mut cb);
+                self.barrel(&ua, &cb, false, false, &mut q0);
+                self.put_v(cb);
+                if x.op == T_REM {
+                    let mut kv = self.take_v();
+                    let mut mask = self.take_v();
+                    Blaster::kbits(1, n, &mut kv);
+                    self.sub(&ub, &kv, &mut mask);
+                    for j in 0..n as usize {
+                        rem.set(j, self.and2(ua[j], mask[j]));
                     }
-                    rem.set(0, ua[i]);
-                    continue;
+                    self.put_v(mask);
+                    self.put_v(kv);
                 }
-                wide_r.clear_copy();
-                wide_r.push(ua[i]);
+                b_hi_true = 0;
+                self.put_v(ub);
+                self.put_v(ua);
+            } else {
+                let mut wide_r = self.take_v();
+                let mut negb = self.take_v();
+                let mut diff = self.take_v();
                 for j in 0..b_bits {
-                    wide_r.push(rem[j]);
+                    negb.push(ub[j] ^ 1);
                 }
-                wide_r.push(L_FALSE);
-                self.add(&wide_r, &negb, L_TRUE, &mut diff);
-                let ge = diff[b_bits + 1] ^ 1;
-                q0.set(i, ge);
-                for j in 0..b_bits {
-                    rem.set(j, self.mux(ge, diff[j], wide_r[j]));
+                self.put_v(ub);
+                negb.push(L_TRUE);
+                negb.push(L_TRUE);
+                for s in 0..a_bits {
+                    if !self.ok {
+                        self.put_v(diff);
+                        self.put_v(negb);
+                        self.put_v(wide_r);
+                        self.put_v(rem);
+                        self.put_v(q0);
+                        self.put_v(ua);
+                        self.put_v(bv);
+                        return;
+                    }
+                    let i = a_bits - 1 - s;
+                    // When `ub` has a known 1-bit at `b_hi_true`, `wide_r < 2^(s+1) <= ub` for `s < b_hi_true`.
+                    if b_hi_true < n as usize && s < b_hi_true {
+                        let mut j = s;
+                        while j > 0 {
+                            rem.set(j, rem[j - 1]);
+                            j -= 1;
+                        }
+                        rem.set(0, ua[i]);
+                        continue;
+                    }
+                    wide_r.clear_copy();
+                    wide_r.push(ua[i]);
+                    for j in 0..b_bits {
+                        wide_r.push(rem[j]);
+                    }
+                    wide_r.push(L_FALSE);
+                    self.add(&wide_r, &negb, L_TRUE, &mut diff);
+                    let ge = diff[b_bits + 1] ^ 1;
+                    q0.set(i, ge);
+                    for j in 0..b_bits {
+                        rem.set(j, self.mux(ge, diff[j], wide_r[j]));
+                    }
                 }
+                self.put_v(diff);
+                self.put_v(negb);
+                self.put_v(wide_r);
+                self.put_v(ua);
             }
-            self.put_v(diff);
-            self.put_v(negb);
-            self.put_v(wide_r);
-            self.put_v(ua);
         }
         let mut nz = if b_hi_true < n as usize {
             L_TRUE

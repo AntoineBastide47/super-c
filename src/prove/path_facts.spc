@@ -219,60 +219,61 @@ extend PathFacts {
         if cur >= nt {
             return;
         }
-        self.uf_par.reserve(nt - cur);
-        self.uf_sz.reserve(nt - cur);
-        self.c_next.reserve(nt - cur);
-        self.reg_flag.reserve(nt - cur);
-        self.use_head.reserve(nt - cur);
-        self.lin_def.reserve(nt - cur);
-        self.has_lo.reserve(nt - cur);
-        self.has_hi.reserve(nt - cur);
-        self.lo.reserve(nt - cur);
-        self.hi.reserve(nt - cur);
-        self.diff_head.reserve(nt - cur);
-        self.bval.reserve(nt - cur);
+        self.uf_par.resize_default(nt);
+        self.uf_sz.resize_default(nt);
+        self.c_next.resize_default(nt);
+        self.reg_flag.resize_default(nt);
+        self.use_head.resize_default(nt);
+        self.lin_def.resize_default(nt);
+        self.has_lo.resize_default(nt);
+        self.has_hi.resize_default(nt);
+        self.lo.resize_default(nt);
+        self.hi.resize_default(nt);
+        self.diff_head.resize_default(nt);
+        self.bval.resize_default(nt);
+        let up = self.uf_par.as_mut_ptr();
+        let szp = self.uf_sz.as_mut_ptr();
+        let cnp = self.c_next.as_mut_ptr();
+        let uhp = self.use_head.as_mut_ptr();
+        let ldp = self.lin_def.as_mut_ptr();
+        let hlop = self.has_lo.as_mut_ptr();
+        let hhip = self.has_hi.as_mut_ptr();
+        let lop = self.lo.as_mut_ptr();
+        let hip = self.hi.as_mut_ptr();
+        let dhp = self.diff_head.as_mut_ptr();
+        let tsp = tm.ts.as_ptr();
         for i in cur..nt {
-            self.uf_par.push(i as u32);
-            self.uf_sz.push(1);
-            self.c_next.push(i as u32);
-            self.reg_flag.push(false);
-            self.use_head.push(NONE);
-            self.lin_def.push(NONE);
-            let x = tm.ref_at(i as u32);
-            let mut hlo = false;
-            let mut hhi = false;
-            let mut vlo: i64 = 0;
-            let mut vhi: i64 = 0;
+            unsafe up[i] = i as u32;
+            unsafe szp[i] = 1;
+            unsafe cnp[i] = i as u32;
+            unsafe uhp[i] = NONE;
+            unsafe ldp[i] = NONE;
+            unsafe dhp[i] = NONE;
+            let x = unsafe &tsp[i];
             if x.w == W_NAT && tm.nat_valued(i as u32, 0) {
-                hlo = true;
-                vlo = 0;
+                unsafe hlop[i] = true;
+                unsafe lop[i] = 0;
             } else if bounded_atom(x) {
                 if !x.sg {
-                    hlo = true;
-                    vlo = 0;
+                    unsafe hlop[i] = true;
+                    unsafe lop[i] = 0;
                     if x.w <= 62 {
-                        hhi = true;
-                        vhi = (1i64 << x.w as i64) - 1;
+                        unsafe hhip[i] = true;
+                        unsafe hip[i] = (1i64 << x.w as i64) - 1;
                     }
                 } else if x.w <= 64 {
-                    hlo = true;
-                    hhi = true;
+                    unsafe hlop[i] = true;
+                    unsafe hhip[i] = true;
                     if x.w == 64 {
-                        vlo = i64::MIN;
-                        vhi = i64::MAX;
+                        unsafe lop[i] = i64::MIN;
+                        unsafe hip[i] = i64::MAX;
                     } else {
                         let half = 1i64 << x.w as i64 - 1;
-                        vlo = -half;
-                        vhi = half - 1;
+                        unsafe lop[i] = -half;
+                        unsafe hip[i] = half - 1;
                     }
                 }
             }
-            self.has_lo.push(hlo);
-            self.has_hi.push(hhi);
-            self.lo.push(vlo);
-            self.hi.push(vhi);
-            self.diff_head.push(NONE);
-            self.bval.push(0);
         }
     }
 
