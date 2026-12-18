@@ -19,7 +19,7 @@ and determinism across `--jobs`.
 ## Hard Contracts
 
 1. **Fixpoint:** gen-1 and gen-2 native binaries must be byte-identical ([fixpoint-verification.md](../super-c-self-hosting/references/fixpoint-verification.md)).
-2. **Benchmarks:** use `super-c bench --filter=self_compile` (native release) or `--filter=self_transpile` (`--emit-c`), and single-build peak memory for RAM ([measurement.md](references/measurement.md)).
+2. **Benchmarks:** use `super-c bench --filter=self_compile` (native release) or `--filter=self_transpile` (`--emit-c`), `python3 scripts/bench_ab.py` for automated stash/unstash A/B tables, and single-build peak memory for RAM ([measurement.md](references/measurement.md)).
 
 ## Reference files
 
