@@ -32,6 +32,8 @@ import ir::lower as irl;
 import module::loader as loader;
 import utils::errors as diag;
 import utils::diag_codes as dc;
+import std::parallel::data as dpar;
+import std::mem::ptr;
 
 pub(package) const NONE: u32 = 0xFFFFFFFF;
 
@@ -359,17 +361,75 @@ pub(package) fn check_kept(
     comp: &mut Vector<u32>,
 ) bool {
     let g = kept_graph(p, keep, graph, comp);
-    let mut s = Summarizer::new(reported);
-    let mut sums = Vector::<Sums>::with_capacity(p.modules.len());
-    let mut f: usize = 0;
-    for m in 0..p.modules.len() {
-        while f < g.members.len() && g.members[f].module == m as u32 {
-            if g.members[f].cyclic && reported[m] {
-                s.add(p, &keep.kept.at(g.members[f].fi as usize).body);
+    let nmods = p.modules.len();
+    let mut sums = Vector::<Sums>::with_capacity(nmods);
+    if p.jobs > 1 && g.members.len() >= 256 {
+        let mut m_lo = Vector::<usize>::with_capacity(nmods);
+        let mut m_hi = Vector::<usize>::with_capacity(nmods);
+        let mut f: usize = 0;
+        for m in 0..nmods {
+            let lo = f;
+            while f < g.members.len() && g.members[f].module == m as u32 {
+                f += 1;
             }
-            f += 1;
+            m_lo.push(lo);
+            m_hi.push(f);
+            sums.push(Sums::new());
         }
-        sums.push(s.take());
+        let pa = (p as *const loader::Package) as usize;
+        let ka = (keep as *const irl::Keep) as usize;
+        let ga = ((&g) as *const Recur) as usize;
+        let ra = (reported as *const Vector<bool>) as usize;
+        let loa = m_lo.as_ptr() as usize;
+        let hia = m_hi.as_ptr() as usize;
+        let sa = sums.as_mut_ptr() as usize;
+        dpar::range_with(
+            0..nmods,
+            dpar::Options { schedule: dpar::Schedule::Dynamic, grain_size: 1 },
+            |m: usize| {
+                let rep = unsafe &*ptr::from_addr_mut::<Vector<bool>>(ra);
+                if !rep[m] {
+                    return;
+                }
+                let lo = unsafe *(ptr::from_addr_mut::<usize>(loa) + m);
+                let hi = unsafe *(ptr::from_addr_mut::<usize>(hia) + m);
+                if lo >= hi {
+                    return;
+                }
+                let pk = unsafe &*ptr::from_addr_mut::<loader::Package>(pa);
+                let kp = unsafe &*ptr::from_addr_mut::<irl::Keep>(ka);
+                let gr = unsafe &*ptr::from_addr_mut::<Recur>(ga);
+                let mut any = false;
+                for i in lo..hi {
+                    if gr.members[i].cyclic {
+                        any = true;
+                        break;
+                    }
+                }
+                if !any {
+                    return;
+                }
+                let mut s = Summarizer::new(rep);
+                for i in lo..hi {
+                    if gr.members[i].cyclic {
+                        s.add(pk, &kp.kept.at(gr.members[i].fi as usize).body);
+                    }
+                }
+                unsafe *(ptr::from_addr_mut::<Sums>(sa) + m) = s.take();
+            },
+        );
+    } else {
+        let mut s = Summarizer::new(reported);
+        let mut f: usize = 0;
+        for m in 0..nmods {
+            while f < g.members.len() && g.members[f].module == m as u32 {
+                if g.members[f].cyclic && reported[m] {
+                    s.add(p, &keep.kept.at(g.members[f].fi as usize).body);
+                }
+                f += 1;
+            }
+            sums.push(s.take());
+        }
     }
     let reps = check(p, &sums, reported);
     for i in 0..reps.len() {
@@ -390,6 +450,9 @@ pub(package) fn kept_components(p: &loader::Package, keep: &irl::Keep, graph: &V
 // `decreases` reads.
 fn kept_graph(p: &loader::Package, keep: &irl::Keep, graph: &Vector<bool>, comp: &mut Vector<u32>) Recur {
     let mut g = Recur::new();
+    let nk = keep.kept.len();
+    g.members.reserve(nk);
+    g.ix.reserve(nk);
     for m in 0..p.modules.len() {
         if !graph[m] || !p.modules.at(m).has_ast {
             continue;
@@ -407,7 +470,7 @@ fn kept_graph(p: &loader::Package, keep: &irl::Keep, graph: &Vector<bool>, comp:
             }
         }
     }
-    g.link_kept(keep, graph);
+    g.link_kept(p, keep, graph);
     g.components();
     comp.clear();
     for _k in 0..keep.kept.len() {
@@ -509,23 +572,130 @@ extend Recur {
     // The direct-call graph between members whose `fi` is a kept body: every call of a member and,
     // when the pass made one a jump, a call of the member itself; a self call makes the component
     // cyclic.
-    fn link_kept(self: &mut Recur, keep: &irl::Keep, graph: &Vector<bool>) {
-        for f in 0..self.members.len() {
+    fn link_kept(self: &mut Recur, p: &loader::Package, keep: &irl::Keep, graph: &Vector<bool>) {
+        let nm = self.members.len();
+        if p.jobs > 1 && nm >= 512 {
+            let nw = (p.jobs as usize).min(nm / 64).max(1);
+            let mut w_edges = Vector::<Vector<u32>>::with_capacity(nw);
+            for _w in 0..nw {
+                w_edges.push(Vector::<u32>::new());
+            }
+            let mut m_ecnt = Vector::<u32>::new();
+            m_ecnt.resize_default(nm);
+            let mut m_cyc = Vector::<bool>::new();
+            m_cyc.resize_default(nm);
+            let sa = (self as *const Recur) as usize;
+            let ka = (keep as *const irl::Keep) as usize;
+            let ga = (graph as *const Vector<bool>) as usize;
+            let wea = w_edges.as_mut_ptr() as usize;
+            let eca = m_ecnt.as_mut_ptr() as usize;
+            let cya = m_cyc.as_mut_ptr() as usize;
+            dpar::range_with(
+                0..nw,
+                dpar::Options { schedule: dpar::Schedule::Static, grain_size: 1 },
+                |w: usize| {
+                    let lo = w * nm / nw;
+                    let hi = (w + 1) * nm / nw;
+                    let rc = unsafe &*ptr::from_addr_mut::<Recur>(sa);
+                    let kp = unsafe &*ptr::from_addr_mut::<irl::Keep>(ka);
+                    let gr = unsafe &*ptr::from_addr_mut::<Vector<bool>>(ga);
+                    let edges_w = unsafe &mut *(ptr::from_addr_mut::<Vector<u32>>(wea) + w);
+                    let ecnt_p = ptr::from_addr_mut::<u32>(eca);
+                    let cyc_p = ptr::from_addr_mut::<bool>(cya);
+                    edges_w.reserve((hi - lo) * 2);
+                    let mut edge_seen = Vector::<u32>::new();
+                    edge_seen.resize_default(nm);
+                    for f in lo..hi {
+                        let e0 = edges_w.len();
+                        let b = &kp.kept.at(rc.members[f].fi as usize).body;
+                        let mark = (f - lo + 1) as u32;
+                        let mut cyc = false;
+                        if b.tail_jumps.len() != 0 {
+                            edges_w.push(f as u32);
+                            edge_seen.set(f, mark);
+                            cyc = true;
+                        }
+                        let mut last_m: ModuleId = 0xFFFF;
+                        let mut last_n: NodeId = NODE_NONE;
+                        let mut last_g: u32 = NONE;
+                        for k in 0..b.blocks_len() {
+                            let t = &b.block(k as u32).term;
+                            if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE || !gr[t.callee.module as usize] {
+                                continue;
+                            }
+                            let g = if t.callee.node == last_n && t.callee.module == last_m {
+                                last_g
+                            } else {
+                                last_m = t.callee.module;
+                                last_n = t.callee.node;
+                                last_g = rc.member_of(t.callee);
+                                last_g
+                            };
+                            if g == NONE || edge_seen[g as usize] == mark {
+                                continue;
+                            }
+                            edge_seen.set(g as usize, mark);
+                            edges_w.push(g);
+                            if g == f as u32 {
+                                cyc = true;
+                            }
+                        }
+                        unsafe ecnt_p[f] = (edges_w.len() - e0) as u32;
+                        unsafe cyc_p[f] = cyc;
+                    }
+                },
+            );
+            let mut tot: usize = 0;
+            for w in 0..nw {
+                tot += w_edges[w].len();
+            }
+            self.edges.reserve(tot);
+            for w in 0..nw {
+                self.edges.extend_copy(&w_edges[w]);
+            }
+            let mut off: u32 = 0;
+            for f in 0..nm {
+                self.members[f].edge_start = off;
+                off += m_ecnt[f];
+                self.members[f].edge_end = off;
+                if m_cyc[f] {
+                    self.members[f].cyclic = true;
+                }
+            }
+            return;
+        }
+        self.edges.reserve(nm * 2);
+        let mut edge_seen = Vector::<u32>::new();
+        edge_seen.resize_default(nm);
+        for f in 0..nm {
             self.members[f].edge_start = self.edges.len() as u32;
             let b = &keep.kept.at(self.members[f].fi as usize).body;
+            let mark = (f + 1) as u32;
             if b.tail_jumps.len() != 0 {
                 self.edges.push(f as u32);
+                edge_seen.set(f, mark);
                 self.members[f].cyclic = true;
             }
+            let mut last_m: ModuleId = 0xFFFF;
+            let mut last_n: NodeId = NODE_NONE;
+            let mut last_g: u32 = NONE;
             for k in 0..b.blocks_len() {
                 let t = &b.block(k as u32).term;
                 if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE || !graph[t.callee.module as usize] {
                     continue;
                 }
-                let g = self.member_of(t.callee);
-                if g == NONE {
+                let g = if t.callee.node == last_n && t.callee.module == last_m {
+                    last_g
+                } else {
+                    last_m = t.callee.module;
+                    last_n = t.callee.node;
+                    last_g = self.member_of(t.callee);
+                    last_g
+                };
+                if g == NONE || edge_seen[g as usize] == mark {
                     continue;
                 }
+                edge_seen.set(g as usize, mark);
                 self.edges.push(g);
                 if g == f as u32 {
                     self.members[f].cyclic = true;

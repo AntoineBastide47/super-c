@@ -1086,6 +1086,97 @@ extend Sat {
         if raw == 1 {
             return self.load_unit(unsafe clits[s as usize], id);
         }
+        let vp = self.p_val;
+        if raw == 2 {
+            let a = unsafe clits[s as usize];
+            let b = unsafe clits[(s + 1) as usize];
+            if a == (b ^ 1) {
+                return true;
+            }
+            if a == b {
+                return self.load_unit(a, id);
+            }
+            let va = unsafe vp[a as usize];
+            let vb = unsafe vp[b as usize];
+            if va == V_TRUE || vb == V_TRUE {
+                return true;
+            }
+            if va == V_UNSET && vb == V_UNSET {
+                let _ = self.add_binary(a, b, id);
+                return true;
+            }
+            let vd = self.p_vdata;
+            if va == V_UNSET || vb == V_UNSET {
+                let (u0, f0) = pick(va == V_UNSET, (a, b), (b, a));
+                let uid = self.next_id;
+                self.next_id += 1;
+                let need = self.proof_len + 6;
+                if unlikely(need > self.proof_cap) {
+                    self.grow_proof(need);
+                }
+                let pf = self.p_proof;
+                let pw = self.proof_len;
+                unsafe pf[pw] = uid;
+                unsafe pf[pw + 1] = 1;
+                unsafe pf[pw + 2] = u0;
+                unsafe pf[pw + 3] = 2;
+                unsafe pf[pw + 4] = unsafe vd[(f0 >> 1) as usize].aux;
+                unsafe pf[pw + 5] = id;
+                self.proof_len = pw + 6;
+                self.proof_words = self.proof_len;
+                self.assign_no_reason(u0);
+                unsafe vd[(u0 >> 1) as usize].aux = uid;
+                return true;
+            }
+            if unlikely(self.units_cap < 3) {
+                let _ = self.grow_units(3);
+            }
+            let uout = self.p_units;
+            unsafe uout[0] = unsafe vd[(a >> 1) as usize].aux;
+            unsafe uout[1] = unsafe vd[(b >> 1) as usize].aux;
+            unsafe uout[2] = id;
+            self.units_len = 3;
+            self.empty_step();
+            return false;
+        }
+        if raw == 3 {
+            let a = unsafe clits[s as usize];
+            let b = unsafe clits[(s + 1) as usize];
+            let c = unsafe clits[(s + 2) as usize];
+            if a == (b ^ 1) || a == (c ^ 1) || b == (c ^ 1) {
+                return true;
+            }
+            if a != b && a != c && b != c {
+                let va = unsafe vp[a as usize];
+                let vb = unsafe vp[b as usize];
+                let vc = unsafe vp[c as usize];
+                if va == V_TRUE || vb == V_TRUE || vc == V_TRUE {
+                    return true;
+                }
+                let nu = (va == V_UNSET) as u32 + (vb == V_UNSET) as u32 + (vc == V_UNSET) as u32;
+                if nu >= 2 {
+                    let start = self.pool_len;
+                    let lbase = start + HDR_WORDS;
+                    let pp = self.p_pool;
+                    if va == V_UNSET && vb == V_UNSET {
+                        unsafe pp[lbase] = a;
+                        unsafe pp[lbase + 1] = b;
+                        unsafe pp[lbase + 2] = c;
+                    } else if va == V_UNSET {
+                        unsafe pp[lbase] = a;
+                        unsafe pp[lbase + 1] = c;
+                        unsafe pp[lbase + 2] = b;
+                    } else {
+                        unsafe pp[lbase] = b;
+                        unsafe pp[lbase + 1] = c;
+                        unsafe pp[lbase + 2] = a;
+                    }
+                    self.pool_len = lbase + 3;
+                    let _ = self.add_long_clause(start as u32, 3, id, 0);
+                    return true;
+                }
+            }
+        }
         if unlikely(self.lmark.len() < self.nl) {
             vec_grow_zero_u16(&mut self.lmark, self.nl);
             self.p_lmark = self.lmark.as_mut_ptr();
@@ -1100,7 +1191,6 @@ extend Sat {
         let start = self.pool_len;
         let lbase = start + HDR_WORDS;
         let pp = self.p_pool;
-        let vp = self.p_val;
         let mut p = lbase;
         let mut n_unset: usize = 0;
         let mut u0_pos: usize = 0;

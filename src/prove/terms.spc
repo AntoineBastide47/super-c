@@ -1639,6 +1639,9 @@ pub(package) struct Terms {
     ix_dirty_full: bool,
     pub(package) true_id: u32,
     pub(package) false_id: u32,
+    pub(package) seq_len_kix: u32,
+    pub(package) seq_at_kix: u32,
+    pub(package) seq_viewa_kix: u32,
     pub(package) args: Vector<u32>,
     pub(package) nvars: u32,
     // Per term bitflags: bit 0 = bitty (bit/shift/cast/div/rem/ord/float/nonlinear mul),
@@ -1723,6 +1726,9 @@ extend Terms {
             ix_dirty_full: false,
             true_id: NONE,
             false_id: NONE,
+            seq_len_kix: NONE,
+            seq_at_kix: NONE,
+            seq_viewa_kix: NONE,
             args: Vector::<u32>::new(),
             nvars: 0,
             bitty: Vector::<u8>::new(),
@@ -1784,6 +1790,9 @@ extend Terms {
         self.ix_limit = self.ix_ctrl.len() * 4 / 5;
         self.true_id = NONE;
         self.false_id = NONE;
+        self.seq_len_kix = NONE;
+        self.seq_at_kix = NONE;
+        self.seq_viewa_kix = NONE;
         vec_decommit_keep(&mut self.args, KEEP_BYTES, VA_CAP);
         self.nvars = 0;
         vec_decommit_keep(&mut self.bitty, 65536, 4 * 1024 * 1024);
@@ -1831,6 +1840,9 @@ extend Terms {
         }
         self.true_id = NONE;
         self.false_id = NONE;
+        self.seq_len_kix = NONE;
+        self.seq_at_kix = NONE;
+        self.seq_viewa_kix = NONE;
         self.args.clear_copy();
         self.nvars = 0;
         self.bitty.clear_copy();
@@ -2305,8 +2317,36 @@ extend Terms {
             self.args.truncate_copy(a as usize);
             return hit;
         }
-        let k_ix = self.nums.len() as u32;
-        self.nums.push(k);
+        let k_ix = if op == T_CALL && unlikely(k.is_seq_tag()) {
+            let l0 = k.limb(0);
+            if l0 == 2 {
+                if self.seq_len_kix == NONE {
+                    self.seq_len_kix = self.nums.len() as u32;
+                    self.nums.push(k);
+                }
+                self.seq_len_kix
+            } else if l0 == 3 {
+                if self.seq_at_kix == NONE {
+                    self.seq_at_kix = self.nums.len() as u32;
+                    self.nums.push(k);
+                }
+                self.seq_at_kix
+            } else if l0 == 10 {
+                if self.seq_viewa_kix == NONE {
+                    self.seq_viewa_kix = self.nums.len() as u32;
+                    self.nums.push(k);
+                }
+                self.seq_viewa_kix
+            } else {
+                let ix = self.nums.len() as u32;
+                self.nums.push(k);
+                ix
+            }
+        } else {
+            let ix = self.nums.len() as u32;
+            self.nums.push(k);
+            ix
+        };
         return self.insert_new(Term { a: a, b: b, k_ix: k_ix, w: w, op: op, sg: sg }, h, slot);
     }
 
@@ -2446,8 +2486,36 @@ extend Terms {
         if hit != NONE {
             return hit;
         }
-        let k_ix = self.nums.len() as u32;
-        self.nums.push(k);
+        let k_ix = if op == T_CALL && unlikely(k.is_seq_tag()) {
+            let l0 = k.limb(0);
+            if l0 == 2 {
+                if self.seq_len_kix == NONE {
+                    self.seq_len_kix = self.nums.len() as u32;
+                    self.nums.push(k);
+                }
+                self.seq_len_kix
+            } else if l0 == 3 {
+                if self.seq_at_kix == NONE {
+                    self.seq_at_kix = self.nums.len() as u32;
+                    self.nums.push(k);
+                }
+                self.seq_at_kix
+            } else if l0 == 10 {
+                if self.seq_viewa_kix == NONE {
+                    self.seq_viewa_kix = self.nums.len() as u32;
+                    self.nums.push(k);
+                }
+                self.seq_viewa_kix
+            } else {
+                let ix = self.nums.len() as u32;
+                self.nums.push(k);
+                ix
+            }
+        } else {
+            let ix = self.nums.len() as u32;
+            self.nums.push(k);
+            ix
+        };
         return self.insert_new(Term { a: a, b: b, k_ix: k_ix, w: w, op: op, sg: sg }, h, slot);
     }
 
@@ -5534,17 +5602,16 @@ pub(package) fn lin_form(
     stack: &mut Vector<LinTerm>,
 ) bool {
     let x0 = tm.ref_at(t);
-    if x0.op == T_INT {
+    let op0 = x0.op;
+    if op0 == T_INT {
         return add_product(k, c, tm.num(x0));
+    }
+    if op0 != T_ADD && op0 != T_SUB && op0 != T_NEG && !(op0 == T_MUL && (tm.ref_at(x0.a).op == T_INT || tm.ref_at(x0.b).op == T_INT)) {
+        out.push(LinTerm { c: c, atom: t });
+        return true;
     }
     if tm.lf[t as usize] as u32 != NONE {
         return tm.scaled(t, c, k, out);
-    }
-    if x0.op != T_ADD && x0.op != T_SUB && x0.op != T_NEG && !(x0.op == T_MUL && (tm.ref_at(x0.a).op == T_INT || tm.ref_at(
-        x0.b,
-    ).op == T_INT)) {
-        out.push(LinTerm { c: c, atom: t });
-        return true;
     }
     stack.clear_copy();
     stack.push(LinTerm { c: c, atom: t });
@@ -5554,17 +5621,20 @@ pub(package) fn lin_form(
         }
         let e = stack.pop().unwrap();
         let x = tm.ref_at(e.atom);
-        if x.op == T_INT {
+        let xop = x.op;
+        if xop == T_INT {
             if !add_product(k, e.c, tm.num(x)) {
                 return false;
             }
+        } else if xop != T_ADD && xop != T_SUB && xop != T_NEG && xop != T_MUL {
+            out.push(e);
         } else if tm.lf[e.atom as usize] as u32 != NONE {
             if !tm.scaled(e.atom, e.c, k, out) {
                 return false;
             }
-        } else if x.op == T_ADD || x.op == T_SUB {
+        } else if xop == T_ADD || xop == T_SUB {
             stack.push(LinTerm { c: e.c, atom: x.a });
-            let cb = if x.op == T_ADD {
+            let cb = if xop == T_ADD {
                 Some(e.c)
             } else {
                 ck(Num::zero().checked_sub(&e.c))

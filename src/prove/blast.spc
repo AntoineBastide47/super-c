@@ -690,6 +690,7 @@ pub(package) struct Blaster {
     pub(package) ok: bool,
     bits: bool,
     pub(package) abst_on: bool,
+    pub(package) has_nonlin: bool,
     dag: Vector<Gate>, // gates built in topological order (`simulate`)
     var_and: Vector<u64>, // `(a << 32 | b)` for each AND gate output variable, 0 otherwise
     pub(package) abst: Vector<AbstEntry>, // abstracted nonlinear ops awaiting CEGAR refinement
@@ -744,6 +745,7 @@ extend Blaster {
             ok: true,
             bits: false,
             abst_on: false,
+            has_nonlin: false,
             dag: Vector::<Gate>::new(),
             var_and: Vector::<u64>::new(),
             abst: Vector::<AbstEntry>::new(),
@@ -824,6 +826,7 @@ extend Blaster {
         self.ok = true;
         self.bits = bits;
         self.abst_on = false;
+        self.has_nonlin = false;
         self.gates.clear();
         self.muxes.clear();
         self.fm.clear();
@@ -2873,12 +2876,39 @@ extend Blaster {
         return false;
     }
 
+    const fn is_sym_pow2_term(tm: &Terms, t0: u32) bool {
+        let mut t = t0;
+        for _ in 0..4 {
+            let x = tm.ref_at(t);
+            if x.op == T_CAST && !tm.is_bool(x.a) {
+                let xa = tm.ref_at(x.a);
+                if !xa.sg && !exact_w(xa.w) && (exact_w(x.w) || x.w > xa.w || !x.sg && x.w == xa.w) {
+                    t = x.a;
+                    continue;
+                }
+            }
+            break;
+        }
+        let x = tm.ref_at(t);
+        if x.op != T_SHL || x.sg || exact_w(x.w) {
+            return false;
+        }
+        let base = tm.ref_at(x.a);
+        return base.op == T_INT && tm.num(base) == Num::one();
+    }
+
     fn should_abstract(self: &Self, tm: &Terms, t: u32, x: &Term, kk: u32) bool {
         if !self.bits || !self.abst_on {
             return false;
         }
         if x.op == T_DIV || x.op == T_REM {
             return (x.w >= 12 || exact_w(x.w)) && !Blaster::is_pow2_const(tm, x.b) && !self.is_refined(t, kk);
+        }
+        if x.op == T_MUL {
+            return kk >= 64 && tm.ref_at(x.a).op != T_INT && tm.ref_at(x.b).op != T_INT && !Blaster::is_sym_pow2_term(
+                tm,
+                x.a,
+            ) && !Blaster::is_sym_pow2_term(tm, x.b) && !self.is_refined(t, kk);
         }
         return false;
     }
@@ -2912,6 +2942,7 @@ extend Blaster {
             return self.ok;
         }
         self.abst.index_mut(idx).refined = true;
+        self.has_nonlin = true;
         let e = self.abst[idx];
         let x = tm.at(e.t);
         if x.op == T_MUL {
@@ -2960,6 +2991,7 @@ extend Blaster {
     pub(package) fn refine_all_abst(self: &mut Self, tm: &Terms) bool {
         let prev = self.abst_on;
         self.abst_on = false;
+        self.has_nonlin = false;
         let mut i: usize = 0;
         while i < self.abst.len() {
             if !self.abst[i].refined && !self.refine_one(tm, i) {
@@ -3245,10 +3277,58 @@ extend Blaster {
         return self.vk.contains_key(&(t as u64 << 16 | need as u64));
     }
 
+    // If `t` is a constant `T_INT` or already materialized in `self.vk` with all constant bits over
+    // the low `w` bits (`1 <= w <= 64`), return its `w`-bit unsigned value.
+    const fn const_u64(self: &Self, tm: &Terms, t: u32, w: u32) Option<u64> {
+        let full_w: u64 = if w == 64 {
+            ~0u64
+        } else {
+            (1u64 << w as u64) - 1
+        };
+        let x = tm.ref_at(t);
+        if x.op == T_INT {
+            return Some(bits_of(tm.num(x), 64) & full_w);
+        }
+        let n = switch self.nat.get(&t) {
+            Some(v) => *v,
+            None => {
+                return None;
+            },
+        };
+        let kk = if Blaster::cut(x.op) {
+            n.min(w)
+        } else {
+            n
+        };
+        if kk == 0 {
+            return None;
+        }
+        let s = switch self.vk.get(&(t as u64 << 16 | kk as u64)) {
+            Some(v) => (*v) as usize,
+            None => {
+                return None;
+            },
+        };
+        let vp = self.vecs.as_ptr();
+        let mut val: u64 = 0;
+        let last = (kk - 1) as usize;
+        for i in 0..w {
+            let idx = (i as usize).min(last);
+            let lit = unsafe vp[s + idx];
+            if lit > L_FALSE {
+                return None;
+            }
+            if lit == L_TRUE {
+                val |= 1u64 << i as u64;
+            }
+        }
+        return Some(val);
+    }
+
     // Flatten nested modular linear ops (`+`, `-`, unary `-`, widening/exact casts, full masks,
     // sign-bit XOR) modulo `2^kk` (`kk <= 64`) into a canonical sorted sum so cancellations like
     // `(x + y) - x == y`, `x + (-y) == x - y`, and `(a + b) + c == a + (b + c)` hash-cons identically.
-    fn try_mod_lin(self: &mut Self, tm: &Terms, root: u32, kk: u32, out: &mut Vector<u32>) bool {
+    fn try_mod_lin(self: &mut Self, tm: &Terms, root: u32, kk: u32, out: &mut Vector<u32>, force: bool) bool {
         if kk == 0 || kk > 64 {
             return false;
         }
@@ -3287,20 +3367,23 @@ extend Blaster {
                         continue;
                     }
                 } else if cx.op == T_BAND && !exact_w(cx.w) && cx.w as u32 >= kk {
-                    if tm.ref_at(cx.b).op == T_INT && (bits_of(tm.num_at(cx.b), 64) & mask_kk) == mask_kk {
-                        cur = cx.a;
-                        continue;
+                    if let Some(kb) = self.const_u64(tm, cx.b, kk) {
+                        if (kb & mask_kk) == mask_kk {
+                            cur = cx.a;
+                            continue;
+                        }
                     }
-                    if tm.ref_at(cx.a).op == T_INT && (bits_of(tm.num_at(cx.a), 64) & mask_kk) == mask_kk {
-                        cur = cx.b;
-                        continue;
+                    if let Some(ka) = self.const_u64(tm, cx.a, kk) {
+                        if (ka & mask_kk) == mask_kk {
+                            cur = cx.b;
+                            continue;
+                        }
                     }
                 }
                 break;
             }
             let cx = tm.ref_at(cur);
-            if cx.op == T_INT {
-                let kv = bits_of(tm.num(cx), 64);
+            if let Some(kv) = self.const_u64(tm, cur, kk) {
                 cst = if sgn > 0 {
                     cst.wrapping_add(kv)
                 } else {
@@ -3344,10 +3427,17 @@ extend Blaster {
             }
             if cx.op == T_BXOR && !exact_w(cx.w) && cx.w as u32 >= kk {
                 let mut other = NONE;
-                if tm.ref_at(cx.b).op == T_INT && (bits_of(tm.num_at(cx.b), 64) & mask_kk) == sign_bit {
-                    other = cx.a;
-                } else if tm.ref_at(cx.a).op == T_INT && (bits_of(tm.num_at(cx.a), 64) & mask_kk) == sign_bit {
-                    other = cx.b;
+                if let Some(kb) = self.const_u64(tm, cx.b, kk) {
+                    if (kb & mask_kk) == sign_bit {
+                        other = cx.a;
+                    }
+                }
+                if other == NONE {
+                    if let Some(ka) = self.const_u64(tm, cx.a, kk) {
+                        if (ka & mask_kk) == sign_bit {
+                            other = cx.b;
+                        }
+                    }
                 }
                 if other != NONE {
                     if sp + 1 > 24 {
@@ -3397,7 +3487,7 @@ extend Blaster {
             live += 1;
         }
         cst &= mask_kk;
-        if raw_ops < 2 && live >= 2 && cst == 0 {
+        if !force && raw_ops < 2 && live >= 2 && cst == 0 {
             return false;
         }
         // Canonical sort by term id (insertion sort on `live <= 16`).
@@ -3495,7 +3585,26 @@ extend Blaster {
                 }
             }
         } else if x.op == T_ADD || x.op == T_SUB {
-            if !self.try_mod_lin(tm, t, kk, &mut r) {
+            let mut pow2_m1 = false;
+            if x.op == T_SUB && !exact_w(x.w) && !x.sg && kk == w && w <= 64 && tm.ref_at(x.b).op == T_INT && tm.num_at(
+                x.b,
+            ) == Num::one() {
+                let (ka, nba) = self.sym_pow2(tm, x.a, w);
+                if ka != NONE {
+                    let mut ones = self.take_v();
+                    vec_simd_fill_u32(&mut ones, w as usize, L_TRUE);
+                    self.get(tm, ka, nba, &mut q);
+                    self.barrel(&ones, &q, true, false, &mut r);
+                    self.put_v(ones);
+                    let rp = r.as_mut_ptr();
+                    let wu = w as usize;
+                    for i in 0..wu {
+                        unsafe rp[i] = unsafe rp[i] ^ 1;
+                    }
+                    pow2_m1 = true;
+                }
+            }
+            if !pow2_m1 && !self.try_mod_lin(tm, t, kk, &mut r, false) {
                 self.get(tm, x.a, kk, &mut p);
                 self.get(tm, x.b, kk, &mut q);
                 if x.op == T_SUB {
@@ -3516,7 +3625,7 @@ extend Blaster {
                 self.add(&p, &q, pick(x.op == T_SUB, L_TRUE, L_FALSE), &mut r);
             }
         } else if x.op == T_NEG {
-            if !self.try_mod_lin(tm, t, kk, &mut r) {
+            if !self.try_mod_lin(tm, t, kk, &mut r, false) {
                 self.get(tm, x.a, kk, &mut q);
                 let kku = kk as usize;
                 vec_simd_fill_u32(&mut p, kku, L_FALSE);
@@ -3553,6 +3662,9 @@ extend Blaster {
                         self.get(tm, kb, nbb, &mut q);
                         self.barrel(&p, &q, true, false, &mut r);
                     } else {
+                        if kk >= 32 && tm.ref_at(x.a).op != T_INT && tm.ref_at(x.b).op != T_INT {
+                            self.has_nonlin = true;
+                        }
                         self.get(tm, x.a, kk, &mut p);
                         self.get(tm, x.b, kk, &mut q);
                         self.mul(&p, &q, &mut r);
@@ -3560,56 +3672,91 @@ extend Blaster {
                 }
             }
         } else if x.op == T_BAND || x.op == T_BOR || x.op == T_BXOR {
-            self.get(tm, x.a, w, &mut p);
-            self.get(tm, x.b, w, &mut q);
-            let wu = w as usize;
-            vec_prep_u32(&mut r, wu);
-            let rp = r.as_mut_ptr();
-            let pp = p.as_ptr();
-            let qp = q.as_ptr();
-            let ones4 = Simd::<u32, 4>::splat(1);
-            let mut i: usize = 0;
-            while i + 4 <= wu {
-                let vp = unsafe simd::load_unaligned::<u32, 4>(pp + i);
-                let vq = unsafe simd::load_unaligned::<u32, 4>(qp + i);
-                // Fast-path 4 constant bits at once (L_TRUE = 0, L_FALSE = 1): AND=|, OR=&, XOR=(^)^1.
-                if simd::reduce_max(vp | vq) <= L_FALSE {
-                    let res = if x.op == T_BAND {
-                        vp | vq
-                    } else if x.op == T_BOR {
-                        vp & vq
-                    } else {
-                        vp ^ vq ^ ones4
-                    };
-                    unsafe simd::store_unaligned::<u32, 4>(rp + i, res);
+            let mut mod_done = false;
+            if x.op == T_BAND && w <= 64 && !exact_w(x.w) {
+                let full_w: u64 = if w == 64 {
+                    ~0u64
                 } else {
-                    for lane in 0usize..4 {
-                        let a = vp[lane];
-                        let b = vq[lane];
-                        unsafe rp[i + lane] = if x.op == T_BAND {
-                            self.and2(a, b)
-                        } else if x.op == T_BOR {
-                            self.and2(a ^ 1, b ^ 1) ^ 1
-                        } else {
-                            self.xor2(a, b)
-                        };
+                    (1u64 << w as u64) - 1
+                };
+                let (other, mv) = if let Some(kb) = self.const_u64(tm, x.b, w) {
+                    (x.a, kb)
+                } else if let Some(ka) = self.const_u64(tm, x.a, w) {
+                    (x.b, ka)
+                } else {
+                    (NONE, 0u64)
+                };
+                if other != NONE && mv != 0 && (mv & mv.wrapping_add(1)) == 0 {
+                    let oop = tm.ref_at(other).op;
+                    if oop == T_ADD || oop == T_SUB || oop == T_NEG || oop == T_CAST || oop == T_BAND || oop == T_BXOR {
+                        let m = pick(mv == full_w, w, mv.trailing_ones() as u32);
+                        if m != 0 && m <= w && self.try_mod_lin(tm, other, m, &mut r, true) {
+                            let wu = w as usize;
+                            let mu = m as usize;
+                            if wu > mu {
+                                r.reserve(wu - mu);
+                                for _z in mu..wu {
+                                    r.push(L_FALSE);
+                                }
+                            }
+                            sign_of(&mut r, x.sg);
+                            mod_done = true;
+                        }
                     }
                 }
-                i += 4;
             }
-            while i < wu {
-                let a = unsafe pp[i];
-                let b = unsafe qp[i];
-                unsafe rp[i] = if x.op == T_BAND {
-                    self.and2(a, b)
-                } else if x.op == T_BOR {
-                    self.and2(a ^ 1, b ^ 1) ^ 1
-                } else {
-                    self.xor2(a, b)
-                };
-                i += 1;
+            if !mod_done {
+                self.get(tm, x.a, w, &mut p);
+                self.get(tm, x.b, w, &mut q);
+                let wu = w as usize;
+                vec_prep_u32(&mut r, wu);
+                let rp = r.as_mut_ptr();
+                let pp = p.as_ptr();
+                let qp = q.as_ptr();
+                let ones4 = Simd::<u32, 4>::splat(1);
+                let mut i: usize = 0;
+                while i + 4 <= wu {
+                    let vp = unsafe simd::load_unaligned::<u32, 4>(pp + i);
+                    let vq = unsafe simd::load_unaligned::<u32, 4>(qp + i);
+                    // Fast-path 4 constant bits at once (L_TRUE = 0, L_FALSE = 1): AND=|, OR=&, XOR=(^)^1.
+                    if simd::reduce_max(vp | vq) <= L_FALSE {
+                        let res = if x.op == T_BAND {
+                            vp | vq
+                        } else if x.op == T_BOR {
+                            vp & vq
+                        } else {
+                            vp ^ vq ^ ones4
+                        };
+                        unsafe simd::store_unaligned::<u32, 4>(rp + i, res);
+                    } else {
+                        for lane in 0usize..4 {
+                            let a = vp[lane];
+                            let b = vq[lane];
+                            unsafe rp[i + lane] = if x.op == T_BAND {
+                                self.and2(a, b)
+                            } else if x.op == T_BOR {
+                                self.and2(a ^ 1, b ^ 1) ^ 1
+                            } else {
+                                self.xor2(a, b)
+                            };
+                        }
+                    }
+                    i += 4;
+                }
+                while i < wu {
+                    let a = unsafe pp[i];
+                    let b = unsafe qp[i];
+                    unsafe rp[i] = if x.op == T_BAND {
+                        self.and2(a, b)
+                    } else if x.op == T_BOR {
+                        self.and2(a ^ 1, b ^ 1) ^ 1
+                    } else {
+                        self.xor2(a, b)
+                    };
+                    i += 1;
+                }
+                sign_of(&mut r, x.sg);
             }
-            sign_of(&mut r, x.sg);
         } else if x.op == T_CAST && tm.is_bool(x.a) {
             // A boolean as an integer: 1 where it holds, else 0.
             let n = if exact_w(x.w) {
@@ -3630,27 +3777,40 @@ extend Blaster {
             // A value as an `int`: its exact bits.
             self.get(tm, x.a, kk, &mut r);
         } else if x.op == T_BNOT || x.op == T_CAST {
-            self.get(tm, x.a, w, &mut p);
-            let wu = w as usize;
-            vec_prep_u32(&mut r, wu);
-            let rp = r.as_mut_ptr();
-            let pp = p.as_ptr();
-            if x.op == T_BNOT {
-                let ones4 = Simd::<u32, 4>::splat(1);
-                let mut i: usize = 0;
-                while i + 4 <= wu {
-                    let v = unsafe simd::load_unaligned::<u32, 4>(pp + i);
-                    unsafe simd::store_unaligned::<u32, 4>(rp + i, v ^ ones4);
-                    i += 4;
+            let mut cast_done = false;
+            if x.op == T_CAST && w <= 64 {
+                let xa = tm.ref_at(x.a);
+                let aop = xa.op;
+                if (exact_w(xa.w) || xa.w as u32 >= w) && (aop == T_ADD || aop == T_SUB || aop == T_NEG || aop == T_CAST || aop == T_BAND || aop == T_BXOR) {
+                    if self.try_mod_lin(tm, x.a, w, &mut r, true) {
+                        sign_of(&mut r, x.sg);
+                        cast_done = true;
+                    }
                 }
-                while i < wu {
-                    unsafe rp[i] = unsafe pp[i] ^ 1;
-                    i += 1;
-                }
-            } else {
-                simd_copy_u32(rp, pp, wu);
             }
-            sign_of(&mut r, x.sg);
+            if !cast_done {
+                self.get(tm, x.a, w, &mut p);
+                let wu = w as usize;
+                vec_prep_u32(&mut r, wu);
+                let rp = r.as_mut_ptr();
+                let pp = p.as_ptr();
+                if x.op == T_BNOT {
+                    let ones4 = Simd::<u32, 4>::splat(1);
+                    let mut i: usize = 0;
+                    while i + 4 <= wu {
+                        let v = unsafe simd::load_unaligned::<u32, 4>(pp + i);
+                        unsafe simd::store_unaligned::<u32, 4>(rp + i, v ^ ones4);
+                        i += 4;
+                    }
+                    while i < wu {
+                        unsafe rp[i] = unsafe pp[i] ^ 1;
+                        i += 1;
+                    }
+                } else {
+                    simd_copy_u32(rp, pp, wu);
+                }
+                sign_of(&mut r, x.sg);
+            }
         } else if x.op == T_SHL || x.op == T_SHR {
             self.shift(tm, &x, &mut r);
         } else if x.op == T_DIV || x.op == T_REM {
@@ -3664,6 +3824,9 @@ extend Blaster {
                 }
                 self.abst.push(AbstEntry { t: t, kk: kk, start: self.vecs.len() as u32, refined: false });
             } else {
+                if !Blaster::is_pow2_const(tm, x.b) {
+                    self.has_nonlin = true;
+                }
                 self.divide(tm, &x, &mut r);
             }
         } else if x.op == T_CLZ {
@@ -4596,9 +4759,62 @@ extend Blaster {
                 }
             }
         } else {
-            self.barrel(&xa, &cb, left, false, &mut sh);
+            // Algebraic shift-pair canonicalization (in-range `0 <= b < w`):
+            // `(y >> b) << b == y & (~0 << b)` (logical or arithmetic right shift) and
+            // `(y << b) >>l b == y & (~0 >>l b)`, avoiding two cascaded barrel shifters.
+            let mut pair_done = false;
+            if w >= 8 && w <= 64 && (w & w - 1) == 0 {
+                let mut inner_t = x.a;
+                for _p in 0..4 {
+                    let ix = tm.ref_at(inner_t);
+                    if ix.op == T_CAST && !tm.is_bool(ix.a) && ix.w as u32 == w && tm.ref_at(ix.a).w as u32 == w {
+                        inner_t = ix.a;
+                    } else {
+                        break;
+                    }
+                }
+                let ix = tm.ref_at(inner_t);
+                let match_op = if left {
+                    ix.op == T_SHR && ix.w as u32 == w && (!ix.sg || self.nat_of(tm, ix.a) <= w)
+                } else {
+                    ix.op == T_SHL && ix.w as u32 == w
+                };
+                if match_op && self.has_vk_bits(tm, ix.a, w) {
+                    let kb = ix.b;
+                    let xb = x.b;
+                    let kbx = tm.ref_at(kb);
+                    let xbx = tm.ref_at(xb);
+                    let same_k = kb == xb || kbx.op == T_CAST && kbx.a == xb && !tm.is_bool(xb) && (exact_w(kbx.w) || kbx.w as u32 >= w) || xbx.op == T_CAST && xbx.a == kb && !tm.is_bool(
+                        kb,
+                    ) && (exact_w(xbx.w) || xbx.w as u32 >= kbx.w as u32) && (exact_w(kbx.w) || kbx.w as u32 >= w);
+                    if same_k {
+                        let mut yv = self.take_v();
+                        self.get(tm, ix.a, w, &mut yv);
+                        let mut ones = self.take_v();
+                        vec_simd_fill_u32(&mut ones, w as usize, L_TRUE);
+                        let mut mask = self.take_v();
+                        self.barrel(&ones, &cb, left, false, &mut mask);
+                        self.put_v(ones);
+                        let wu = w as usize;
+                        vec_prep_u32(&mut sh, wu);
+                        let shp = sh.as_mut_ptr();
+                        let yvp = yv.as_ptr();
+                        let mp = mask.as_ptr();
+                        for i in 0..wu {
+                            unsafe shp[i] = self.and2(unsafe yvp[i], unsafe mp[i]);
+                        }
+                        self.put_v(mask);
+                        self.put_v(yv);
+                        sign_of(&mut sh, x.sg);
+                        pair_done = true;
+                    }
+                }
+            }
+            if !pair_done {
+                self.barrel(&xa, &cb, left, false, &mut sh);
+                sign_of(&mut sh, x.sg);
+            }
             self.put_v(xa);
-            sign_of(&mut sh, x.sg);
         }
         self.put_v(cb);
         if inr == L_TRUE {
@@ -4632,6 +4848,156 @@ extend Blaster {
     // zeros, right with zeros or (`fill`) the top bit.
     fn barrel(self: &mut Self, v: &Vector<u32>, c: &Vector<u32>, left: bool, fill: bool, out: &mut Vector<u32>) {
         let n = v.len();
+        if !left && fill && n >= 2 {
+            let sign = v[n - 1];
+            if sign == L_FALSE {
+                self.barrel(v, c, false, false, out);
+                return;
+            }
+            if sign != L_TRUE {
+                let mut has_sym_c = false;
+                let mut si: usize = 0;
+                for _s in 0..16 {
+                    if 1usize << si >= n {
+                        break;
+                    }
+                    let sb = c[si.min(c.len() - 1)];
+                    if sb != L_FALSE && sb != L_TRUE {
+                        has_sym_c = true;
+                        break;
+                    }
+                    si += 1;
+                }
+                if has_sym_c {
+                    // `ashr(v, c) == lshr(v, c) | (sign & ~lshr(ones, c))`: shares all `lshr` gates
+                    // and collapses `ashr == lshr` in O(1) unit propagation whenever `sign == 0`.
+                    let mut lshr_v = self.take_v();
+                    self.barrel(v, c, false, false, &mut lshr_v);
+                    let mut ones = self.take_v();
+                    vec_simd_fill_u32(&mut ones, n, L_TRUE);
+                    let mut mask = self.take_v();
+                    self.barrel(&ones, c, false, false, &mut mask);
+                    self.put_v(ones);
+                    vec_prep_u32(out, n);
+                    let op = out.as_mut_ptr();
+                    let lp = lshr_v.as_ptr();
+                    let mp = mask.as_ptr();
+                    for j in 0..n - 1 {
+                        let fbit = self.and2(sign, unsafe mp[j] ^ 1);
+                        unsafe op[j] = self.or2(unsafe lp[j], fbit);
+                    }
+                    unsafe op[n - 1] = sign;
+                    self.put_v(mask);
+                    self.put_v(lshr_v);
+                    return;
+                }
+            }
+        }
+        if n == 128 && !fill {
+            let clen = c.len();
+            let mut sym_lo = false;
+            for i in 0..6usize {
+                let sb = c[i.min(clen - 1)];
+                if sb != L_FALSE && sb != L_TRUE {
+                    sym_lo = true;
+                    break;
+                }
+            }
+            if sym_lo {
+                // Split 128-bit logical shift into 64-bit word shifts so `as128(l, h) >>/<< n`
+                // shares exact gate structure with `(l >> n) | ((h << 1) << (n ^ 63))` and `(h << n) | ((l >> 1) >> (n ^ 63))`.
+                let mut lo = self.take_v();
+                let mut hi = self.take_v();
+                vec_prep_u32(&mut lo, 64);
+                vec_prep_u32(&mut hi, 64);
+                simd_copy_u32(lo.as_mut_ptr(), v.as_ptr(), 64);
+                simd_copy_u32(hi.as_mut_ptr(), unsafe (v.as_ptr() + 64), 64);
+                let mut c6 = self.take_v();
+                let mut inv_c6 = self.take_v();
+                vec_prep_u32(&mut c6, 6);
+                vec_prep_u32(&mut inv_c6, 6);
+                for i in 0..6usize {
+                    let sb = c[i.min(clen - 1)];
+                    c6.set(i, sb);
+                    inv_c6.set(i, sb ^ 1);
+                }
+                let s6 = c[6usize.min(clen - 1)];
+                let mut lo_out = self.take_v();
+                let mut hi_out = self.take_v();
+                if !left {
+                    let mut lo_lo = self.take_v();
+                    self.barrel(&lo, &c6, false, false, &mut lo_lo);
+                    self.barrel(&hi, &c6, false, false, &mut hi_out);
+                    let mut hi_shl1 = self.take_v();
+                    vec_prep_u32(&mut hi_shl1, 64);
+                    hi_shl1.set(0, L_FALSE);
+                    simd_copy_u32(unsafe (hi_shl1.as_mut_ptr() + 1), hi.as_ptr(), 63);
+                    let mut lo_hi = self.take_v();
+                    self.barrel(&hi_shl1, &inv_c6, true, false, &mut lo_hi);
+                    self.put_v(hi_shl1);
+                    vec_prep_u32(&mut lo_out, 64);
+                    for j in 0..64usize {
+                        lo_out.set(j, self.or2(lo_lo[j], lo_hi[j]));
+                    }
+                    self.put_v(lo_hi);
+                    self.put_v(lo_lo);
+                    vec_prep_u32(out, 128);
+                    let op = out.as_mut_ptr();
+                    if s6 == L_FALSE {
+                        simd_copy_u32(op, lo_out.as_ptr(), 64);
+                        simd_copy_u32(unsafe (op + 64), hi_out.as_ptr(), 64);
+                    } else if s6 == L_TRUE {
+                        simd_copy_u32(op, hi_out.as_ptr(), 64);
+                        simd_fill_u32(unsafe (op + 64), 64, L_FALSE);
+                    } else {
+                        let ns6 = s6 ^ 1;
+                        for j in 0..64usize {
+                            unsafe op[j] = self.mux(s6, hi_out[j], lo_out[j]);
+                            unsafe op[64 + j] = self.and2(ns6, hi_out[j]);
+                        }
+                    }
+                } else {
+                    self.barrel(&lo, &c6, true, false, &mut lo_out);
+                    let mut hi_hi = self.take_v();
+                    self.barrel(&hi, &c6, true, false, &mut hi_hi);
+                    let mut lo_shr1 = self.take_v();
+                    vec_prep_u32(&mut lo_shr1, 64);
+                    simd_copy_u32(lo_shr1.as_mut_ptr(), unsafe (lo.as_ptr() + 1), 63);
+                    lo_shr1.set(63, L_FALSE);
+                    let mut hi_lo = self.take_v();
+                    self.barrel(&lo_shr1, &inv_c6, false, false, &mut hi_lo);
+                    self.put_v(lo_shr1);
+                    vec_prep_u32(&mut hi_out, 64);
+                    for j in 0..64usize {
+                        hi_out.set(j, self.or2(hi_hi[j], hi_lo[j]));
+                    }
+                    self.put_v(hi_lo);
+                    self.put_v(hi_hi);
+                    vec_prep_u32(out, 128);
+                    let op = out.as_mut_ptr();
+                    if s6 == L_FALSE {
+                        simd_copy_u32(op, lo_out.as_ptr(), 64);
+                        simd_copy_u32(unsafe (op + 64), hi_out.as_ptr(), 64);
+                    } else if s6 == L_TRUE {
+                        simd_fill_u32(op, 64, L_FALSE);
+                        simd_copy_u32(unsafe (op + 64), lo_out.as_ptr(), 64);
+                    } else {
+                        let ns6 = s6 ^ 1;
+                        for j in 0..64usize {
+                            unsafe op[j] = self.and2(ns6, lo_out[j]);
+                            unsafe op[64 + j] = self.mux(s6, lo_out[j], hi_out[j]);
+                        }
+                    }
+                }
+                self.put_v(hi_out);
+                self.put_v(lo_out);
+                self.put_v(inv_c6);
+                self.put_v(c6);
+                self.put_v(hi);
+                self.put_v(lo);
+                return;
+            }
+        }
         let mut cur = replace(&mut self.s_pp, Vector::<u32>::new());
         let mut nxt = replace(&mut self.s_acc, Vector::<u32>::new());
         cur.clear_copy();

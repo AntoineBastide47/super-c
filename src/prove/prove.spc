@@ -1515,6 +1515,8 @@ struct ProverScratch {
     na_lits_now: u16,
     hyps_stamp: Vector<u16>,
     hyps_now: u16,
+    inst_hstamp: Vector<u16>,
+    inst_hnow: u16,
     s_u64_a: Vector<u64>,
     s_u64_b: Vector<u64>,
     gs_eq: HashU32U32,
@@ -1569,6 +1571,33 @@ extend ProverScratch {
             vec_grow_zero_u16(&mut self.hyps_stamp, i + 1);
         }
         self.hyps_stamp.set(i, now);
+    }
+
+    fn inst_hyps_begin(self: &mut Self, nt: usize) u16 {
+        if self.inst_hstamp.len() < nt {
+            vec_grow_zero_u16(&mut self.inst_hstamp, nt);
+        }
+        self.inst_hnow = self.inst_hnow.wrapping_add(1);
+        if unlikely(self.inst_hnow == 0) {
+            zero_vec(&mut self.inst_hstamp);
+            self.inst_hnow = 1;
+        }
+        return self.inst_hnow;
+    }
+
+    @inline
+    const fn inst_hyps_has(self: &Self, t: u32, now: u16) bool {
+        let i = t as usize;
+        return i < self.inst_hstamp.len() && self.inst_hstamp[i] == now;
+    }
+
+    @inline
+    fn inst_hyps_add(self: &mut Self, t: u32, now: u16) {
+        let i = t as usize;
+        if i >= self.inst_hstamp.len() {
+            vec_grow_zero_u16(&mut self.inst_hstamp, i + 1);
+        }
+        self.inst_hstamp.set(i, now);
     }
 
     fn tw_reset(self: &mut Self, nt: usize) {
@@ -1669,6 +1698,10 @@ extend ProverScratch {
         if self.hyps_stamp.len() > 32768 {
             vec_decommit_keep(&mut self.hyps_stamp, KEEP, VA_CAP);
             self.hyps_now = 0;
+        }
+        if self.inst_hstamp.len() > 32768 {
+            vec_decommit_keep(&mut self.inst_hstamp, KEEP, VA_CAP);
+            self.inst_hnow = 0;
         }
         vec_decommit_keep(&mut self.s_u64_a, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.s_u64_b, KEEP, VA_CAP);
@@ -3119,6 +3152,8 @@ fn impure_consts(p: &loader::Package, keep: &irl::Keep, deps: &mut Map<u64, Vect
     let mut out = Map::<u64, bool>::new();
     let n = keep.kept.len();
     let mut fns = Vector::<usize>::new();
+    let mut fn_keys = Vector::<u64>::new();
+    let mut impure_q = Vector::<usize>::new();
     for k in 0..n {
         let b = &keep.kept.at(k).body;
         let d = b.owner;
@@ -3129,84 +3164,205 @@ fn impure_consts(p: &loader::Package, keep: &irl::Keep, deps: &mut Map<u64, Vect
         if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION || !a.ext(d.node).function.is_const() && !a.ext(d.node).function.is_spec() {
             continue;
         }
+        let key = d.module as u64 << 32 | d.node as u64;
+        let idx = fns.len();
         fns.push(k);
+        fn_keys.push(key);
         if reads_static_mut(p, b) {
-            out.insert(d.module as u64 << 32 | d.node as u64, true);
+            out.insert(key, true);
+            impure_q.push(idx);
         }
     }
-    // The direct `const fn` callees of each, then the ones each reaches (at most every function once).
+    let nf = fns.len();
+    // The direct `const fn` callees of each (deduplicated), plus reverse edges for O(V + E) propagation.
     let mut ix = Map::<u64, usize>::new();
-    for j in 0..fns.len() {
-        let b = &keep.kept.at(fns[j]).body;
-        ix.insert(b.owner.module as u64 << 32 | b.owner.node as u64, j);
+    ix.reserve(nf);
+    for j in 0..nf {
+        ix.insert(fn_keys[j], j);
     }
-    let mut direct = Vector::<Vector<usize>>::with_capacity(fns.len());
-    for j in 0..fns.len() {
-        let b = &keep.kept.at(fns[j]).body;
-        let mut v = Vector::<usize>::new();
-        for bi in 0..b.blocks_len() {
-            let t = b.block(bi as u32).term;
-            if t.kind == ir::TM_CALL {
-                if let Some(c) = ix.get(&(t.callee.module as u64 << 32 | t.callee.node as u64)) {
-                    v.push(*c);
+    let mut direct = Vector::<Vector<usize>>::with_capacity(nf);
+    for _j in 0..nf {
+        direct.push(Vector::<usize>::new());
+    }
+    if p.jobs > 1 && nf >= 256 {
+        let nw = (p.jobs as usize).min(nf / 32).max(1);
+        let ka = (keep as *const irl::Keep) as usize;
+        let fa = fns.as_ptr() as usize;
+        let ixa = ((&ix) as *const Map<u64, usize>) as usize;
+        let da = direct.as_mut_ptr() as usize;
+        dpar::range_with(
+            0..nw,
+            dpar::Options { schedule: dpar::Schedule::Static, grain_size: 1 },
+            |w: usize| {
+                let lo = w * nf / nw;
+                let hi = (w + 1) * nf / nw;
+                let kp = unsafe &*ptr::from_addr_mut::<irl::Keep>(ka);
+                let fp = ptr::from_addr_mut::<usize>(fa);
+                let ixm = unsafe &*ptr::from_addr_mut::<Map<u64, usize>>(ixa);
+                let dp = ptr::from_addr_mut::<Vector<usize>>(da);
+                let mut seen = Vector::<u32>::new();
+                seen.resize_default(nf);
+                for j in lo..hi {
+                    let b = &kp.kept.at(unsafe fp[j]).body;
+                    let v = unsafe &mut *(dp + j);
+                    let mark = (j - lo + 1) as u32;
+                    for bi in 0..b.blocks_len() {
+                        let t = b.block(bi as u32).term;
+                        if t.kind == ir::TM_CALL && t.callee.node != NODE_NONE {
+                            if let Some(c) = ixm.get(&(t.callee.module as u64 << 32 | t.callee.node as u64)) {
+                                let ci = *c;
+                                if ci != j && seen[ci] != mark {
+                                    seen.set(ci, mark);
+                                    v.push(ci);
+                                }
+                            }
+                        }
+                    }
                 }
-            }
+            },
+        );
+        let mut reached_all = Vector::<Vector<u64>>::with_capacity(nf);
+        for _j in 0..nf {
+            reached_all.push(Vector::<u64>::new());
         }
-        direct.push(v);
-    }
-    // `seen[c]` is `j + 1` once function `c` is reached from function `j`.
-    let mut seen = Vector::<usize>::with_capacity(fns.len());
-    for _j in 0..fns.len() {
-        seen.push(0);
-    }
-    for j in 0..fns.len() {
-        if direct[j].len() == 0 {
-            continue;
-        }
-        let mut stack = direct[j].clone();
-        let mut out = Vector::<u64>::new();
-        // Each function enters `stack` once after `seen` marks it: at most `fns.len()` pops past the first ones.
-        for _s in 0..fns.len() + direct[j].len() {
-            if stack.len() == 0 {
-                break;
-            }
-            let c = stack[stack.len() - 1];
-            stack.truncate_copy(stack.len() - 1);
-            if seen[c] == j + 1 || c == j {
-                continue;
-            }
-            seen.set(c, j + 1);
-            let cb = &keep.kept.at(fns[c]).body;
-            out.push(cb.owner.module as u64 << 32 | cb.owner.node as u64);
-            for k in 0..direct[c].len() {
-                if seen[direct[c][k]] != j + 1 {
-                    stack.push(direct[c][k]);
+        let fka = fn_keys.as_ptr() as usize;
+        let ra = reached_all.as_mut_ptr() as usize;
+        dpar::range_with(
+            0..nw,
+            dpar::Options { schedule: dpar::Schedule::Static, grain_size: 1 },
+            |w: usize| {
+                let lo = w * nf / nw;
+                let hi = (w + 1) * nf / nw;
+                let dp = ptr::from_addr_mut::<Vector<usize>>(da);
+                let fkp = ptr::from_addr_mut::<u64>(fka);
+                let rp = ptr::from_addr_mut::<Vector<u64>>(ra);
+                let mut seen = Vector::<u32>::new();
+                seen.resize_default(nf);
+                let mut stack = Vector::<usize>::new();
+                for j in lo..hi {
+                    let dj = unsafe &*(dp + j);
+                    if dj.len() == 0 {
+                        continue;
+                    }
+                    let mark = (j - lo + 1) as u32;
+                    stack.clear_copy();
+                    stack.extend_copy(dj);
+                    let reached = unsafe &mut *(rp + j);
+                    reached.reserve(dj.len());
+                    for _s in 0..nf + dj.len() {
+                        if stack.len() == 0 {
+                            break;
+                        }
+                        let c = stack[stack.len() - 1];
+                        stack.truncate_copy(stack.len() - 1);
+                        if seen[c] == mark || c == j {
+                            continue;
+                        }
+                        seen.set(c, mark);
+                        reached.push(unsafe fkp[c]);
+                        let dc = unsafe &*(dp + c);
+                        for k in 0..dc.len() {
+                            let nc = dc[k];
+                            if seen[nc] != mark && nc != j {
+                                stack.push(nc);
+                            }
+                        }
+                    }
                 }
+            },
+        );
+        deps.reserve(nf);
+        for j in 0..nf {
+            if reached_all[j].len() != 0 {
+                deps.insert(fn_keys[j], replace(reached_all.index_mut(j), Vector::<u64>::new()));
             }
         }
-        let b = &keep.kept.at(fns[j]).body;
-        deps.insert(b.owner.module as u64 << 32 | b.owner.node as u64, out);
-    }
-    // Through calls: each round adds the callers of the ones found, at most once per function.
-    for _r in 0..fns.len() + 1 {
-        let mut changed = false;
-        for j in 0..fns.len() {
+    } else {
+        let mut seen = Vector::<u32>::new();
+        seen.resize_default(nf);
+        for j in 0..nf {
             let b = &keep.kept.at(fns[j]).body;
-            let key = b.owner.module as u64 << 32 | b.owner.node as u64;
-            if out.contains_key(&key) {
-                continue;
-            }
+            let v = direct.index_mut(j);
+            let mark = (j + 1) as u32;
             for bi in 0..b.blocks_len() {
                 let t = b.block(bi as u32).term;
-                if t.kind == ir::TM_CALL && out.contains_key(&(t.callee.module as u64 << 32 | t.callee.node as u64)) {
-                    out.insert(key, true);
-                    changed = true;
-                    break;
+                if t.kind == ir::TM_CALL && t.callee.node != NODE_NONE {
+                    if let Some(c) = ix.get(&(t.callee.module as u64 << 32 | t.callee.node as u64)) {
+                        let ci = *c;
+                        if ci != j && seen[ci] != mark {
+                            seen.set(ci, mark);
+                            v.push(ci);
+                        }
+                    }
                 }
             }
         }
-        if !changed {
-            break;
+        // Transitive `const fn` callees per function, reusing one DFS stack and stamp offset.
+        deps.reserve(nf);
+        let mut stack = Vector::<usize>::new();
+        let stamp_base = (nf + 1) as u32;
+        for j in 0..nf {
+            if direct[j].len() == 0 {
+                continue;
+            }
+            let mark = stamp_base + j as u32;
+            stack.clear_copy();
+            stack.extend_copy(&direct[j]);
+            let mut reached = Vector::<u64>::with_capacity(direct[j].len());
+            for _s in 0..nf + direct[j].len() {
+                if stack.len() == 0 {
+                    break;
+                }
+                let c = stack[stack.len() - 1];
+                stack.truncate_copy(stack.len() - 1);
+                if seen[c] == mark || c == j {
+                    continue;
+                }
+                seen.set(c, mark);
+                reached.push(fn_keys[c]);
+                let dc = &direct[c];
+                for k in 0..dc.len() {
+                    let nc = dc[k];
+                    if seen[nc] != mark && nc != j {
+                        stack.push(nc);
+                    }
+                }
+            }
+            if reached.len() != 0 {
+                deps.insert(fn_keys[j], reached);
+            }
+        }
+    }
+    // Propagate impurity backwards along reverse call edges in O(V + E) only when any `static mut` root exists.
+    if impure_q.len() != 0 {
+        let mut rev = Vector::<Vector<usize>>::with_capacity(nf);
+        for _j in 0..nf {
+            rev.push(Vector::<usize>::new());
+        }
+        for j in 0..nf {
+            let dj = &direct[j];
+            for k in 0..dj.len() {
+                rev.index_mut(dj[k]).push(j);
+            }
+        }
+        let mut is_imp = Vector::<bool>::new();
+        is_imp.resize_default(nf);
+        for i in 0..impure_q.len() {
+            is_imp.set(impure_q[i], true);
+        }
+        let mut qi: usize = 0;
+        while qi < impure_q.len() {
+            let cur = impure_q[qi];
+            qi += 1;
+            let callers = &rev[cur];
+            for k in 0..callers.len() {
+                let caller = callers[k];
+                if !is_imp[caller] {
+                    is_imp.set(caller, true);
+                    out.insert(fn_keys[caller], true);
+                    impure_q.push(caller);
+                }
+            }
         }
     }
     return out;
@@ -9875,7 +10031,9 @@ extend Prover {
                 break;
             }
             let x = self.tm.ref_at(cur);
-            if x.op == T_MUL && self.tm.ref_at(x.a).op != T_INT && self.tm.ref_at(x.b).op != T_INT {
+            if x.op == T_MUL && self.tm.ref_at(x.a).op != T_INT && self.tm.ref_at(x.b).op != T_INT || (x.op == T_DIV || x.op == T_REM) && self.tm.ref_at(
+                x.b,
+            ).op != T_INT {
                 return true;
             }
             w.push_ops(&self.tm, cur);
@@ -9910,6 +10068,9 @@ extend Prover {
         }
         // A version-keyed term the facts state in an earlier version (`ov_frame`): its frames and the held
         // atoms' definitions alone, no invariant's body.
+        if self.lazy_eager_n != 0 {
+            self.materialize_eager_lazy();
+        }
         if self.ov_fr.contains_key(&goal) && self.frame_holds(pc0, goal) {
             return true;
         }
@@ -10755,10 +10916,118 @@ extend Prover {
 
     // Whether `goal` is a `forall` quantifier (or a conjunction of them) that a conjunct of `pc` states as
     // another closure over the same range and body (`quant_same`).
+    fn pf_formula_equiv(self: &mut Self, h: u32, g: u32, depth: u32) bool {
+        if h == g || self.pf.entails_eq(&self.tm, h, g, 0) {
+            return true;
+        }
+        if depth >= 8 {
+            return false;
+        }
+        let hx = self.tm.ref_at(h);
+        let gx = self.tm.ref_at(g);
+        let op = hx.op;
+        if op != gx.op {
+            return false;
+        }
+        let (ha, hb, ga, gb) = (hx.a, hx.b, gx.a, gx.b);
+        if op == T_NOT {
+            return self.pf_formula_equiv(ha, ga, depth + 1);
+        }
+        if op == T_LT || op == T_LE {
+            return self.pf.entails_eq(&self.tm, ha, ga, 0) && self.pf.entails_eq(&self.tm, hb, gb, 0);
+        }
+        if op == T_EQ || op == T_NE {
+            if self.tm.is_bool(ha) && self.tm.is_bool(ga) {
+                return self.pf_formula_equiv(ha, ga, depth + 1) && self.pf_formula_equiv(hb, gb, depth + 1) || self.pf_formula_equiv(
+                    ha,
+                    gb,
+                    depth + 1,
+                ) && self.pf_formula_equiv(hb, ga, depth + 1);
+            }
+            return self.pf.entails_eq(&self.tm, ha, ga, 0) && self.pf.entails_eq(&self.tm, hb, gb, 0) || self.pf.entails_eq(
+                &self.tm,
+                ha,
+                gb,
+                0,
+            ) && self.pf.entails_eq(&self.tm, hb, ga, 0);
+        }
+        if op == T_OR || op == T_AND {
+            return self.pf_formula_equiv(ha, ga, depth + 1) && self.pf_formula_equiv(hb, gb, depth + 1) || self.pf_formula_equiv(
+                ha,
+                gb,
+                depth + 1,
+            ) && self.pf_formula_equiv(hb, ga, depth + 1);
+        }
+        return false;
+    }
+
+    fn pf_body_implies(self: &mut Self, eh: u32, eg: u32) bool {
+        if eh == eg || self.pf_formula_equiv(eh, eg, 0) {
+            return true;
+        }
+        let mut h_parts = self.take_u32();
+        let mut g_parts = self.take_u32();
+        self.conjuncts(eh, &mut h_parts, 0);
+        self.conjuncts(eg, &mut g_parts, 0);
+        let mut ok = true;
+        for gi in 0..g_parts.len() {
+            let g = g_parts[gi];
+            if self.pf.entails(&self.tm, g) {
+                continue;
+            }
+            let mut matched = false;
+            for hi in 0..h_parts.len() {
+                if self.pf_formula_equiv(h_parts[hi], g, 0) {
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                ok = false;
+                break;
+            }
+        }
+        self.put_u32(g_parts);
+        self.put_u32(h_parts);
+        return ok;
+    }
+
+    const fn body_shares_call(self: &Self, eh: u32, eg: u32) bool {
+        let gx = self.tm.ref_at(eg);
+        if gx.op != T_CALL {
+            return false;
+        }
+        let gk = gx.k_ix;
+        let mut cur = eh;
+        for _d in 0..8 {
+            let hx = self.tm.ref_at(cur);
+            if hx.op == T_CALL {
+                return hx.k_ix == gk;
+            }
+            if hx.op == T_AND {
+                if self.tm.ref_at(hx.a).op == T_CALL && self.tm.ref_at(hx.a).k_ix == gk {
+                    return true;
+                }
+                cur = hx.b;
+            } else {
+                return false;
+            }
+        }
+        return false;
+    }
+
     fn quant_stated(self: &mut Self, pc: &Vector<u32>, goal: u32) bool {
+        return self.quant_stated_ex(pc, goal, false);
+    }
+
+    fn quant_stated_fast(self: &mut Self, pc: &Vector<u32>, goal: u32) bool {
+        return self.quant_stated_ex(pc, goal, true);
+    }
+
+    fn quant_stated_ex(self: &mut Self, pc: &Vector<u32>, goal: u32, fast_only: bool) bool {
         let gx = self.tm.at(goal);
         if gx.op == T_AND {
-            return self.quant_stated(pc, gx.a) && self.quant_stated(pc, gx.b);
+            return self.quant_stated_ex(pc, gx.a, fast_only) && self.quant_stated_ex(pc, gx.b, fast_only);
         }
         let cg = switch self.qof.get(&goal) {
             Some(c) => *c,
@@ -10770,74 +11039,160 @@ extend Prover {
         for j in 0..pc.len() {
             self.conjuncts(pc[j], &mut parts, 0);
         }
+        let n_base_parts = parts.len();
+        // Expand assumed struct invariant calls (`TF_INV_TERM`, up to 2 levels for wrapper structs
+        // like `CoreBody` -> `CoreArena`) for zero-SMT `quant_same` and `PathFacts` congruence only.
+        let mut exp_lo: usize = 0;
+        for _lvl in 0..2 {
+            let exp_hi = parts.len();
+            if exp_lo >= exp_hi {
+                break;
+            }
+            for j in exp_lo..exp_hi {
+                let p = parts[j];
+                if self.tflag(p, TF_INV_TERM) {
+                    let db = self.def_body(p);
+                    if db != NONE {
+                        self.conjuncts(db, &mut parts, 0);
+                    }
+                }
+            }
+            exp_lo = exp_hi;
+        }
         // The latest stated closures first: a fact stated for the goal (before a call whose frame it
         // crosses) is among them.
         let mut near = self.take_u32();
         let mut nearq = self.take_u32();
-        let mut ext = self.take_u32();
+        let mut pf_near = self.take_u32();
+        let mut other_q = self.take_u32();
+        let mut ext_cand = self.take_u32();
         let mut hit = false;
+        let g_lo = self.qclo[cg as usize].lo;
+        let g_hi = self.qclo[cg as usize].hi;
+        let g_w = self.qclo[cg as usize].w;
+        let g_sg = self.qclo[cg as usize].sg;
+        let g_flags = (unsafe &*self.qclo[cg as usize].cb).quants[self.qclo[cg as usize].qi as usize].flags;
+        let g_univ = (g_flags & ir::QF_EXISTS) == 0;
+        let g_inc = g_flags & ir::QF_INCLUSIVE;
         for jr in 0..parts.len() {
             let j = parts.len() - 1 - jr;
             if parts[j] == goal {
                 hit = true;
                 break;
             }
-            if let Some(ch) = self.qof.get(&parts[j]) {
-                let ch = *ch;
+            if let Some(ch_p) = self.qof.get(&parts[j]) {
+                let ch = *ch_p;
                 if self.quant_same(cg, ch) {
                     hit = true;
                     break;
                 }
-                if near.len() < QIMP_MAX && self.quant_shape(cg, ch) {
-                    near.push(ch);
-                    nearq.push(parts[j]);
-                }
-                if ext.len() < QIMP_MAX && self.quant_top(cg, ch) {
-                    ext.push(ch);
+                if g_univ {
+                    let cb = &self.qclo[ch as usize];
+                    let qb_flags = (unsafe &*cb.cb).quants[cb.qi as usize].flags;
+                    if (qb_flags & ir::QF_EXISTS) == 0 && cb.w == g_w && cb.sg == g_sg && (qb_flags & ir::QF_INCLUSIVE) == g_inc {
+                        let is_base = j < n_base_parts;
+                        if cb.lo == g_lo && cb.hi == g_hi {
+                            if !fast_only && is_base && near.len() < QIMP_MAX {
+                                near.push(ch);
+                                nearq.push(parts[j]);
+                            }
+                            if pf_near.len() < 16 {
+                                pf_near.push(ch);
+                            }
+                        } else {
+                            if !fast_only && is_base && cb.lo == g_lo && cb.hi != g_hi && g_inc == 0 {
+                                ext_cand.push(ch);
+                            }
+                            if other_q.len() < 32 {
+                                other_q.push(ch);
+                            }
+                        }
+                    }
                 }
             }
         }
         self.put_u32(parts);
         if hit {
-            self.put_u32(ext);
+            self.put_u32(ext_cand);
+            self.put_u32(other_q);
+            self.put_u32(pf_near);
             self.put_u32(nearq);
             self.put_u32(near);
             return true;
         }
         // A stated closure of the goal's body over its range but the top element (a loop's invariant after
-        // the step, `0..i + 1` where the path states `0..i` and `i + 1` as the goal's top): the goal holds
-        // where the body does at the stated closure's top `hi` (within QIMP_STEPS), or `hi` is below the
-        // bottom (both ranges empty). An upper bound that wraps makes the goal's range empty.
-        let (w, sg) = (self.qclo[cg as usize].w, self.qclo[cg as usize].sg);
+        // the step, `0..i + 1` where the path states `0..i` and `i + 1` as the goal's top): check the
+        // `hg == hs + 1` bound condition BEFORE walking the quantifier bodies (`quant_top`).
+        let (w, sg) = (g_w, g_sg);
         let mut pc1 = self.take_u32();
-        for j in 0..ext.len() {
-            let (lo, hg, hs) = (self.qclo[cg as usize].lo, self.qclo[cg as usize].hi, self.qclo[ext[j] as usize].hi);
+        if ext_cand.len() != 0 {
             let one = self.tm.int(Num::one(), w, sg);
-            let top = self.tm.arith(T_ADD, hs, one, w, sg);
-            let eq = self.tm.cmp(T_EQ, hg, top);
-            if hg == top || self.bool_stated(pc, eq, 0) {
-                let f = self.instance(goal, cg, hs);
-                let e = *self.qinst_e.get(&(goal as u64 << 32 | hs as u64)).unwrap();
-                pc1.clear_copy();
-                pc1.extend_copy(pc);
-                pc1.push(f);
-                if self.holds_within(&pc1, self.tm.or(self.tm.cmp(T_LT, hs, lo), e), QIMP_STEPS) {
-                    self.put_u32(pc1);
-                    self.put_u32(ext);
-                    self.put_u32(nearq);
-                    self.put_u32(near);
-                    return true;
+            let mut ext_checked: usize = 0;
+            for j in 0..ext_cand.len() {
+                let ch = ext_cand[j];
+                let hs = self.qclo[ch as usize].hi;
+                let top = self.tm.arith(T_ADD, hs, one, w, sg);
+                let eq = self.tm.cmp(T_EQ, g_hi, top);
+                if (g_hi == top || self.bool_stated(pc, eq, 0)) && self.quant_top(cg, ch) {
+                    let f = self.instance(goal, cg, hs);
+                    let e = *self.qinst_e.get(&(goal as u64 << 32 | hs as u64)).unwrap();
+                    pc1.clear_copy();
+                    pc1.extend_copy(pc);
+                    pc1.push(f);
+                    if self.holds_within(&pc1, self.tm.or(self.tm.cmp(T_LT, hs, g_lo), e), QIMP_STEPS) {
+                        self.put_u32(pc1);
+                        self.put_u32(ext_cand);
+                        self.put_u32(other_q);
+                        self.put_u32(pf_near);
+                        self.put_u32(nearq);
+                        self.put_u32(near);
+                        return true;
+                    }
+                    ext_checked += 1;
+                    if ext_checked >= QIMP_MAX {
+                        break;
+                    }
                 }
             }
         }
-        self.put_u32(ext);
+        self.put_u32(ext_cand);
+        // Fast path via `PathFacts` congruence closure: also recognizes closures whose bounds are equal
+        // under `pc` (e.g. `v_new.len() == v_old.len()`), and proves body implication by e-graph congruence
+        // without unfolding definitions or invoking SMT.
+        if (pf_near.len() != 0 || other_q.len() != 0) && self.steps + self.sv.steps < self.budget {
+            self.pf.sync(&self.tm, pc);
+            if self.pf.unsat {
+                self.put_u32(pc1);
+                self.put_u32(other_q);
+                self.put_u32(pf_near);
+                self.put_u32(nearq);
+                self.put_u32(near);
+                return true;
+            }
+            for j in 0..other_q.len() {
+                if pf_near.len() >= 16 {
+                    break;
+                }
+                let ch = other_q[j];
+                let cb_lo = self.qclo[ch as usize].lo;
+                let cb_hi = self.qclo[ch as usize].hi;
+                if (cb_lo == g_lo || self.pf.entails_eq(&self.tm, cb_lo, g_lo, 0)) && (cb_hi == g_hi || self.pf.entails_eq(
+                    &self.tm,
+                    cb_hi,
+                    g_hi,
+                    0,
+                )) {
+                    pf_near.push(ch);
+                }
+            }
+        }
+        self.put_u32(other_q);
         // A stated closure of the goal's range whose body implies the goal's at a new unknown, under the
-        // path (`hi` for `n + 2` where the path states it): one instance, within QIMP_STEPS. The bodies are
-        // formulas at the new unknown under its range alone, as `quant_same` evaluates them. Each closure
-        // first with no quantifier instances (`no_inst`), within QIMP_FIRST: one that implies the goal's
-        // body at once does not wait for another's full attempt, whose instances may walk many definitions.
-        if near.len() == 0 {
+        // path (`hi` for `n + 2` where the path states it): try `PathFacts` congruence first, then one
+        // instance within `QIMP_FIRST` / `QIMP_STEPS`.
+        if pf_near.len() == 0 && near.len() == 0 {
             self.put_u32(pc1);
+            self.put_u32(pf_near);
             self.put_u32(nearq);
             self.put_u32(near);
             return false;
@@ -10847,7 +11202,50 @@ extend Prover {
         pr.push(self.quant_range(cg, k));
         let eg = self.body_at(cg, k, &pr);
         let pr0 = pr[0];
+        let mut m0 = false;
+        let mut m1 = false;
+        if pf_near.len() != 0 {
+            if self.pf.entails(&self.tm, eg) {
+                self.put_u32(pr);
+                self.put_u32(pc1);
+                self.put_u32(pf_near);
+                self.put_u32(nearq);
+                self.put_u32(near);
+                return true;
+            }
+            for j in 0..pf_near.len() {
+                let eh = self.body_at(pf_near[j], k, &pr);
+                if self.pf_body_implies(eh, eg) {
+                    self.put_u32(pr);
+                    self.put_u32(pc1);
+                    self.put_u32(pf_near);
+                    self.put_u32(nearq);
+                    self.put_u32(near);
+                    return true;
+                }
+                if j == 0 && near.len() >= 1 && pf_near[0] == near[0] {
+                    m0 = self.body_shares_call(eh, eg);
+                } else if j == 1 && near.len() >= 2 && pf_near[1] == near[1] {
+                    m1 = self.body_shares_call(eh, eg);
+                }
+            }
+        }
         self.put_u32(pr);
+        self.put_u32(pf_near);
+        if near.len() == 0 {
+            self.put_u32(pc1);
+            self.put_u32(nearq);
+            self.put_u32(near);
+            return false;
+        }
+        if near.len() == 2 && !m0 && m1 {
+            let t_n = near[0];
+            near.set(0, near[1]);
+            near.set(1, t_n);
+            let t_q = nearq[0];
+            nearq.set(0, nearq[1]);
+            nearq.set(1, t_q);
+        }
         let mut found = false;
         for pass in 0..2 {
             if found {
@@ -11041,6 +11439,9 @@ extend Prover {
         if cx.op == T_AND {
             return self.bool_stated_in(ix, cx.a, depth) && self.bool_stated_in(ix, cx.b, depth);
         }
+        if ix.eq_val.len() == 0 {
+            return false;
+        }
         // `o == c` with `o` stated, or `o == !c` with `!o` stated.
         let h0 = ix.eq_of(c);
         if h0 != NONE {
@@ -11056,19 +11457,29 @@ extend Prover {
                 p = ix.eq_next[p as usize];
             }
         }
-        let nc = self.tm.not(c);
-        let h1 = ix.eq_of(nc);
-        if h1 != NONE {
-            let mut p = h1;
-            for _ in 0..ix.eq_val.len() {
-                if p == NONE {
-                    break;
+        let nc = self.tm.find_not(c);
+        if nc != NONE {
+            let h1 = ix.eq_of(nc);
+            if h1 != NONE {
+                let mut p = h1;
+                for _ in 0..ix.eq_val.len() {
+                    if p == NONE {
+                        break;
+                    }
+                    let ov = ix.eq_val[p as usize];
+                    let no = self.tm.find_not(ov);
+                    let no2 = if no != NONE {
+                        no
+                    } else if ix.eq_of(ov) != NONE {
+                        self.tm.not(ov)
+                    } else {
+                        NONE
+                    };
+                    if no2 != NONE && no2 != c && self.bool_stated_in(ix, no2, depth + 1) {
+                        return true;
+                    }
+                    p = ix.eq_next[p as usize];
                 }
-                let no = self.tm.not(ix.eq_val[p as usize]);
-                if no != c && self.bool_stated_in(ix, no, depth + 1) {
-                    return true;
-                }
-                p = ix.eq_next[p as usize];
             }
         }
         return false;
@@ -11263,7 +11674,11 @@ extend Prover {
             let a = self.decide(pc, x.a, memo, depth + 1);
             let b = self.decide(pc, x.b, memo, depth + 1);
             if a != x.a || b != x.b {
-                r = pick(x.op == T_AND, self.tm.and(a, b), self.tm.or(a, b));
+                r = if x.op == T_AND {
+                    self.tm.and(a, b)
+                } else {
+                    self.tm.or(a, b)
+                };
             }
         } else if x.op == T_NOT {
             let a = self.decide(pc, x.a, memo, depth + 1);
@@ -12300,7 +12715,10 @@ extend Prover {
             if self.pf.entails(&self.tm, b) {
                 return a;
             }
-            return pick(a == x.a && b == x.b, f, self.tm.and(a, b));
+            if a == x.a && b == x.b {
+                return f;
+            }
+            return self.tm.and(a, b);
         }
         if self.pf.refutes(&self.tm, a) {
             return b;
@@ -12308,7 +12726,10 @@ extend Prover {
         if self.pf.refutes(&self.tm, b) {
             return a;
         }
-        return pick(a == x.a && b == x.b, f, self.tm.or(a, b));
+        if a == x.a && b == x.b {
+            return f;
+        }
+        return self.tm.or(a, b);
     }
 
     // Try each side of equality `g_a == g_b` with its definition pruned by `pc0` (via `PathFacts`
@@ -12537,7 +12958,7 @@ extend Prover {
                 pc1.extend_copy(&olds);
                 let mut all = true;
                 for j in 0..rest.len() {
-                    all = all && self.holds_in(&pc1, rest[j]);
+                    all = all && (self.quant_stated_fast(&pc1, rest[j]) || self.holds_in(&pc1, rest[j]));
                 }
                 self.put_u32(pc1);
                 self.put_u32(olds);
@@ -12554,7 +12975,7 @@ extend Prover {
                     self.conjuncts(self.def_body(goal), &mut parts, 0);
                     let mut all = parts.len() > 1;
                     for j in 0..parts.len() {
-                        all = all && self.holds_in(pc0, parts[j]);
+                        all = all && (self.quant_stated_fast(pc0, parts[j]) || self.holds_in(pc0, parts[j]));
                     }
                     if all {
                         self.put_u32(parts);
@@ -12652,12 +13073,15 @@ extend Prover {
                 self.put_u32(cases);
             }
         }
-        // The definitions of the spec function calls the formulas name hold on every path.
-        if self.defs.len() != 0 {
+        // Defer full transitive `withdefs` when quantifiers are present (`!facts_only && qclo != 0`):
+        // the `pc0`-only stages below (capped `pc0`, `own_d`, `QI_TRIG`, `qvalue_big`, `DEFS_QUANTS`)
+        // discharge most obligations without expanding every transitive definition.
+        let defer_defs = !self.facts_only && self.qclo.len() != 0 && self.soft_check_k == 0;
+        if self.defs.len() != 0 && !defer_defs {
             withdefs.extend_copy(pc0);
             self.add_defs(goal, withdefs);
         }
-        let more = withdefs.len() > pc0.len();
+        let mut more = withdefs.len() > pc0.len();
         if self.soft_check_k != 0 && self.qclo.len() == 0 {
             let pc_s = if more {
                 &*withdefs
@@ -12681,7 +13105,7 @@ extend Prover {
             self.put_u32(base);
             return ok;
         }
-        if more {
+        if more || defer_defs && self.defs.len() != 0 {
             // First the path's facts alone: a composition of facts (`a == b`, `b == c`) needs no
             // unfolding, and the definitions only add cases.
             if !skip_def_free && self.capped(pc0, goal) {
@@ -12747,13 +13171,23 @@ extend Prover {
                 if ok_n {
                     return true;
                 }
+            } else if self.tflag(goal, TF_HAS_DEF) {
+                // When the goal itself is a spec-fn call (`blk_term_ok`, `rval_ext_ok`), try its
+                // own definition + `pc0` under a tight cap before expanding quantifiers.
+                let mut own_d = self.take_u32();
+                self.add_defs_of(goal, &mut own_d, DEFS_ALL);
+                if own_d.len() != 0 {
+                    own_d.extend_copy(pc0);
+                    let ok_o = self.capped_at(&own_d, goal, OWN_STEPS / 4);
+                    self.put_u32(own_d);
+                    if ok_o {
+                        return true;
+                    }
+                } else {
+                    self.put_u32(own_d);
+                }
             }
         }
-        let pc = if more {
-            &*withdefs
-        } else {
-            pc0
-        };
         if !self.facts_only && self.qclo.len() != 0 {
             // The quantifiers the formulas name: their instances at the witnesses, then at the terms.
             // The facts that share no unknown with the goal only add case splits: first without them.
@@ -12764,45 +13198,49 @@ extend Prover {
             if self.defs.len() != 0 {
                 let mut first = self.take_u32();
                 first.extend_copy(pc0);
-                if self.instantiate(goal, &mut first, QI_TRIG) {
-                    if self.capped_at(&first, goal, STAGE_STEPS / 4) {
-                        self.put_u32(first);
-                        return true;
-                    }
-                    self.add_defs_of(goal, &mut first, DEFS_NEAR);
-                    if self.sv.implies(&self.tm, &first, goal, false) {
-                        self.put_u32(first);
-                        return true;
-                    }
+                let trig0 = self.instantiate(goal, &mut first, QI_TRIG);
+                if trig0 && self.capped_at(&first, goal, STAGE_STEPS / 4) {
+                    self.put_u32(first);
+                    return true;
                 }
                 if !self.qvalue_big.is_empty() {
-                    first.clear_copy();
-                    first.extend_copy(pc0);
+                    let mut qb_v = self.take_u32();
+                    qb_v.extend_copy(pc0);
                     let mut parts_b = self.take_u32();
                     let mut have_b = false;
                     self.pc_conjuncts(pc0, &mut parts_b, &mut have_b);
-                    let n_b0 = first.len();
+                    let n_b0 = qb_v.len();
                     for qb in 0..parts_b.len() {
                         let pt = parts_b[qb];
                         if self.tflag(pt, TF_INV_TERM) {
                             if let Some(qv) = self.qvalue_big.get(&pt) {
-                                if !first.contains(qv) {
-                                    first.push(*qv);
+                                if !qb_v.contains(qv) {
+                                    qb_v.push(*qv);
                                 }
                             }
                         }
                     }
                     self.put_u32(parts_b);
-                    if first.len() > n_b0 && self.instantiate(goal, &mut first, QI_TRIG) {
-                        if self.capped_at(&first, goal, OWN_STEPS) {
+                    if qb_v.len() > n_b0 && self.instantiate(goal, &mut qb_v, QI_TRIG) {
+                        if self.capped_at(&qb_v, goal, OWN_STEPS) {
+                            self.put_u32(qb_v);
                             self.put_u32(first);
                             return true;
                         }
-                        self.add_defs_of(goal, &mut first, DEFS_NEAR);
-                        if self.capped_at(&first, goal, OWN_STEPS) {
+                        self.add_defs_of(goal, &mut qb_v, DEFS_NEAR);
+                        if self.capped_at(&qb_v, goal, OWN_STEPS) {
+                            self.put_u32(qb_v);
                             self.put_u32(first);
                             return true;
                         }
+                    }
+                    self.put_u32(qb_v);
+                }
+                if trig0 {
+                    self.add_defs_of(goal, &mut first, DEFS_NEAR);
+                    if self.sv.implies(&self.tm, &first, goal, false) {
+                        self.put_u32(first);
+                        return true;
                     }
                 }
                 first.clear_copy();
@@ -12814,6 +13252,16 @@ extend Prover {
                     return true;
                 }
             }
+            if defer_defs && self.defs.len() != 0 {
+                withdefs.extend_copy(pc0);
+                self.add_defs(goal, withdefs);
+                more = withdefs.len() > pc0.len();
+            }
+            let pc = if more {
+                &*withdefs
+            } else {
+                pc0
+            };
             // The facts that share an unknown with the goal, with the instances at its terms, first: the
             // others only add case splits.
             let mut inst0 = self.take_u32();
@@ -12907,6 +13355,11 @@ extend Prover {
             self.put_u32(inst0);
             return false;
         }
+        let pc = if more {
+            &*withdefs
+        } else {
+            pc0
+        };
         let mut n: usize = 0;
         for j in 0..pc.len() {
             n += self.tflag(pc[j], TF_DERIVED) as usize;
@@ -12935,11 +13388,12 @@ extend Prover {
             }
         }
         if n == 0 {
-            let probe = bitty && self.soft_check_k == 0 && self.sv.limit.saturating_sub(self.sv.steps) > 400000;
+            let try_bits0 = bitty && !self.sv.nla_allowed;
+            let probe = try_bits0 && self.soft_check_k == 0 && self.sv.limit.saturating_sub(self.sv.steps) > 400000;
             if probe {
                 self.sv.bits_cap = BITS_PROBE_STEPS;
             }
-            let ok0 = self.sv.implies(&self.tm, pc, goal, bitty);
+            let ok0 = self.sv.implies(&self.tm, pc, goal, try_bits0);
             let probe_aborted = probe && self.sv.bits_aborted;
             self.sv.bits_cap = 0;
             if ok0 {
@@ -12967,8 +13421,15 @@ extend Prover {
                     goal,
                     false,
                 )
+            } else if self.sv.nla_allowed {
+                self.ops_imply(pc, pc, goal) || late0 && self.sv.implies(&self.tm, &full, goal, false) || (bitty || !self.facts_only) && self.sv.implies(
+                    &self.tm,
+                    pc,
+                    goal,
+                    true,
+                )
             } else {
-                self.ops_imply(pc, pc, goal) || late0 && self.capped_at(&full, goal, LATE_STEPS) || !bitty && self.try_nla_before_bits(
+                self.ops_imply(pc, pc, goal) || late0 && self.capped_at(&full, goal, LATE_STEPS) || self.try_nla_before_bits(
                     pc,
                     pc,
                     &full,
@@ -12998,11 +13459,12 @@ extend Prover {
         // The facts of bit splits and products after all the others (`late`), but first those of the goal's
         // own operations, with the path's own facts, within LATE_STEPS: where they decide, the stages between
         // cost more than they do.
-        let probe = bitty && self.soft_check_k == 0 && self.sv.limit.saturating_sub(self.sv.steps) > 400000;
+        let try_bits0 = bitty && !self.sv.nla_allowed;
+        let probe = try_bits0 && self.soft_check_k == 0 && self.sv.limit.saturating_sub(self.sv.steps) > 400000;
         if probe {
             self.sv.bits_cap = BITS_PROBE_STEPS;
         }
-        let ok0 = self.sv.implies(&self.tm, &base, goal, bitty);
+        let ok0 = self.sv.implies(&self.tm, &base, goal, try_bits0);
         let probe_aborted = probe && self.sv.bits_aborted;
         self.sv.bits_cap = 0;
         if ok0 {
@@ -13037,12 +13499,24 @@ extend Prover {
                 goal,
                 true,
             ) || late && self.sv.implies(&self.tm, &full, goal, false)
+        } else if self.sv.nla_allowed {
+            self.sv.implies(&self.tm, &mid, goal, false) || self.ops_imply(&base, &mid, goal) || late && self.sv.implies(
+                &self.tm,
+                &full,
+                goal,
+                false,
+            ) || bitty && self.sv.implies(&self.tm, &base, goal, true) || (!self.facts_only || bitty) && self.sv.implies(
+                &self.tm,
+                &mid,
+                goal,
+                true,
+            )
         } else {
             self.sv.implies(&self.tm, &mid, goal, false) || self.ops_imply(&base, &mid, goal) || late && self.capped_at(
                 &full,
                 goal,
                 LATE_STEPS,
-            ) || !bitty && self.try_nla_before_bits(&base, &mid, &full, goal, late) || (!self.facts_only || bitty) && self.sv.implies(
+            ) || self.try_nla_before_bits(&base, &mid, &full, goal, late) || (!self.facts_only || bitty) && self.sv.implies(
                 &self.tm,
                 &mid,
                 goal,
@@ -13788,6 +14262,10 @@ extend Prover {
             return false;
         }
         let wide = mode != QI_TRIG;
+        let old_el = replace(&mut self.eager_lazy, true);
+        defer {
+            self.eager_lazy = old_el;
+        }
         let mut mv = replace(&mut self.s_mv, Map::<u32, Num>::new());
         mv.clear();
         if mode == QI_MODEL {
@@ -13812,6 +14290,7 @@ extend Prover {
         let mut cands = self.take_u32();
         let mut idle = self.take_u32();
         let mut vals = Vector::<Num>::new();
+        let mut ihnow: u16 = 0;
         for _r in 0..QUANT_ROUNDS {
             let nt = self.tm.ts.len();
             if ps.inst_done.len() < nt {
@@ -13923,7 +14402,12 @@ extend Prover {
                             if let Some(i) = self.def_of.get(&t) {
                                 stack.push(qv as u64 << 2 | p as u64);
                                 let d = self.defs[(*i) as usize];
-                                if !hyps.contains(&d) && !extra.contains(&d) {
+                                let in_hyps = if ihnow != 0 {
+                                    ps.inst_hyps_has(d, ihnow)
+                                } else {
+                                    simd_contains_u32(hyps.as_ptr(), hyps.len(), d)
+                                };
+                                if !in_hyps && !simd_contains_u32(extra.as_ptr(), extra.len(), d) {
                                     extra.push(d);
                                 }
                             }
@@ -14015,7 +14499,12 @@ extend Prover {
                                 let ay = self.seq_at(y, i, tx.w, tx.sg);
                                 let eq = self.tm.cmp(T_EQ, ax, ay);
                                 let f = self.imp(e, eq);
-                                if !self.tm.is_true(f) && !simd_contains_u32(hyps.as_ptr(), hyps.len(), f) && !simd_contains_u32(
+                                let in_hyps = if ihnow != 0 {
+                                    ps.inst_hyps_has(f, ihnow)
+                                } else {
+                                    simd_contains_u32(hyps.as_ptr(), hyps.len(), f)
+                                };
+                                if !self.tm.is_true(f) && !in_hyps && !simd_contains_u32(
                                     sfacts.as_ptr(),
                                     sfacts.len(),
                                     f,
@@ -14050,11 +14539,12 @@ extend Prover {
                         };
                         let eq = self.tm.cmp(T_EQ, ax, ay);
                         let f = self.imp(e, eq);
-                        if !self.tm.is_true(f) && !simd_contains_u32(hyps.as_ptr(), hyps.len(), f) && !simd_contains_u32(
-                            sfacts.as_ptr(),
-                            sfacts.len(),
-                            f,
-                        ) {
+                        let in_hyps = if ihnow != 0 {
+                            ps.inst_hyps_has(f, ihnow)
+                        } else {
+                            simd_contains_u32(hyps.as_ptr(), hyps.len(), f)
+                        };
+                        if !self.tm.is_true(f) && !in_hyps && !simd_contains_u32(sfacts.as_ptr(), sfacts.len(), f) {
                             sfacts.push(f);
                             seqadd = true;
                         }
@@ -14069,14 +14559,24 @@ extend Prover {
                 nd.extend_copy(&sfacts);
                 self.add_defs_of(t0, &mut nd, DEFS_ALL);
                 for j in 0..nd.len() {
-                    if !hyps.contains(&nd[j]) && !extra.contains(&nd[j]) {
-                        extra.push(nd[j]);
+                    let dj = nd[j];
+                    let in_hyps = if ihnow != 0 {
+                        ps.inst_hyps_has(dj, ihnow)
+                    } else {
+                        simd_contains_u32(hyps.as_ptr(), hyps.len(), dj)
+                    };
+                    if !in_hyps && !simd_contains_u32(extra.as_ptr(), extra.len(), dj) {
+                        extra.push(dj);
                     }
                 }
                 self.put_u32(nd);
             }
             for j in 0..extra.len() {
-                hyps.push(extra[j]);
+                let ej = extra[j];
+                hyps.push(ej);
+                if ihnow != 0 {
+                    ps.inst_hyps_add(ej, ihnow);
+                }
                 added = true;
             }
             extra.clear_copy();
@@ -14133,6 +14633,18 @@ extend Prover {
                     unsafe rop[dst] = rx;
                 }
             }
+            if ihnow == 0 && hyps.len() > 24 {
+                ihnow = ps.inst_hyps_begin(self.tm.ts.len());
+                for j in 0..hyps.len() {
+                    ps.inst_hyps_add(hyps[j], ihnow);
+                }
+            }
+            let mut min_idle = NONE;
+            for j in 0..idle.len() {
+                if idle[j] < min_idle {
+                    min_idle = idle[j];
+                }
+            }
             for j in 0..qs.len() {
                 let q = qs[j];
                 let ci = *self.qof.get(&q).unwrap();
@@ -14157,6 +14669,7 @@ extend Prover {
                     let rlen = reach.len();
                     let rp = reach.as_ptr();
                     let rop = reach_by_op.as_ptr();
+                    let t_args = self.tm.args.as_ptr();
                     for g in 0..ntrig {
                         let tg = self.qclo[ci as usize].trig[g];
                         let tgx = self.tm.ref_at(tg);
@@ -14165,18 +14678,106 @@ extend Prover {
                         let tgsg = tgx.sg;
                         if tg == own {
                             for x in 0..rlen {
-                                let t = self.matched(tg, own, unsafe rp[x]);
-                                if t != NONE && !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
+                                let t = unsafe rp[x];
+                                if t != own && !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
                                     cands.push(t);
                                 }
                             }
                         } else {
                             let s0 = op_off[(tgop & 63) as usize] as usize;
                             let s1 = op_off[(tgop & 63) as usize + 1] as usize;
+                            if s0 == s1 {
+                                continue;
+                            }
+                            let tgb = tgx.b;
+                            let tg_pooled = pooled(tgop);
+                            let tgkix = tgx.k_ix;
+                            let tg_num = *self.tm.num_ref(tgx);
+                            let tg_has_base = tgop == T_CALL && self.key_base.contains_key(&tg_num.limb(0));
+                            // Direct single/two-argument trigger match (`f(k)`, `seq_at(s, k)`, `f(k, c)`)
+                            // avoids recursive `match_at` when the fixed argument is older than `own`.
+                            if !tg_has_base && tg_pooled && tgb == 2 {
+                                let ga0 = unsafe t_args[tgx.a as usize];
+                                let ga1 = unsafe t_args[(tgx.a + 1) as usize];
+                                if ga1 == own && ga0 < own {
+                                    for x in s0..s1 {
+                                        let rx = unsafe rop[x];
+                                        if rx == tg {
+                                            continue;
+                                        }
+                                        let ux = self.tm.ref_at(rx);
+                                        if ux.b != 2 || ux.w != tgw || ux.sg != tgsg {
+                                            continue;
+                                        }
+                                        if unsafe t_args[ux.a as usize] != ga0 {
+                                            continue;
+                                        }
+                                        if ux.k_ix != tgkix && *self.tm.num_ref(ux) != tg_num {
+                                            continue;
+                                        }
+                                        let t = unsafe t_args[(ux.a + 1) as usize];
+                                        if !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
+                                            cands.push(t);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if ga0 == own && ga1 < own {
+                                    for x in s0..s1 {
+                                        let rx = unsafe rop[x];
+                                        if rx == tg {
+                                            continue;
+                                        }
+                                        let ux = self.tm.ref_at(rx);
+                                        if ux.b != 2 || ux.w != tgw || ux.sg != tgsg {
+                                            continue;
+                                        }
+                                        if unsafe t_args[(ux.a + 1) as usize] != ga1 {
+                                            continue;
+                                        }
+                                        if ux.k_ix != tgkix && *self.tm.num_ref(ux) != tg_num {
+                                            continue;
+                                        }
+                                        let t = unsafe t_args[ux.a as usize];
+                                        if !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
+                                            cands.push(t);
+                                        }
+                                    }
+                                    continue;
+                                }
+                            } else if !tg_has_base && tg_pooled && tgb == 1 && unsafe t_args[tgx.a as usize] == own {
+                                for x in s0..s1 {
+                                    let rx = unsafe rop[x];
+                                    if rx == tg {
+                                        continue;
+                                    }
+                                    let ux = self.tm.ref_at(rx);
+                                    if ux.b != 1 || ux.w != tgw || ux.sg != tgsg {
+                                        continue;
+                                    }
+                                    if ux.k_ix != tgkix && *self.tm.num_ref(ux) != tg_num {
+                                        continue;
+                                    }
+                                    let t = unsafe t_args[ux.a as usize];
+                                    if !simd_contains_u32(cands.as_ptr(), cands.len(), t) {
+                                        cands.push(t);
+                                    }
+                                }
+                                continue;
+                            }
                             for x in s0..s1 {
                                 let rx = unsafe rop[x];
+                                if rx == tg {
+                                    continue;
+                                }
                                 let ux = self.tm.ref_at(rx);
                                 if ux.w != tgw || ux.sg != tgsg {
+                                    continue;
+                                }
+                                if tg_pooled && ux.b != tgb {
+                                    continue;
+                                }
+                                if !tg_has_base && ux.k_ix != tgkix && *self.tm.num_ref(ux) != tg_num {
                                     continue;
                                 }
                                 let t = self.matched(tg, own, rx);
@@ -14244,15 +14845,17 @@ extend Prover {
                     if other && (!exact_w(w) || tt2.w <= W_BOOL) || t == own || n >= QUANT_TERMS {
                         continue;
                     }
-                    let mut at_idle = false;
-                    for j in 0..idle.len() {
-                        if self.mentions(t, idle[j]) {
-                            at_idle = true;
-                            break;
+                    if t >= min_idle {
+                        let mut at_idle = false;
+                        for j in 0..idle.len() {
+                            if self.mentions(t, idle[j]) {
+                                at_idle = true;
+                                break;
+                            }
                         }
-                    }
-                    if at_idle {
-                        continue;
+                        if at_idle {
+                            continue;
+                        }
                     }
                     n += 1;
                     let mut f = self.instance(q, ci, t);
@@ -14260,10 +14863,26 @@ extend Prover {
                         let fits = self.tm.in_type(t, w, sg);
                         f = self.imp(fits, f);
                     }
-                    if !self.tm.is_true(f) && !hyps.contains(&f) {
-                        hyps.push(f);
-                        self.ueq_into(f, hyps);
-                        added = true;
+                    if !self.tm.is_true(f) {
+                        let in_hyps = if ihnow != 0 {
+                            ps.inst_hyps_has(f, ihnow)
+                        } else {
+                            simd_contains_u32(hyps.as_ptr(), hyps.len(), f)
+                        };
+                        if !in_hyps {
+                            hyps.push(f);
+                            if ihnow != 0 {
+                                ps.inst_hyps_add(f, ihnow);
+                            }
+                            let h0 = hyps.len();
+                            self.ueq_into(f, hyps);
+                            if ihnow != 0 {
+                                for hi in h0..hyps.len() {
+                                    ps.inst_hyps_add(hyps[hi], ihnow);
+                                }
+                            }
+                            added = true;
+                        }
                     }
                 }
                 if !self.spend() {
@@ -14472,18 +15091,28 @@ extend Prover {
             return true;
         }
         *work += 1;
-        if g == u && !self.mentions(g, k) {
-            return true;
-        }
-        let gx = self.tm.ref_at(g);
-        let ux = self.tm.ref_at(u);
-        if *work > MATCH_WORK || gx.op != ux.op || gx.w != ux.w || gx.sg != ux.sg || self.tm.num(gx) != self.tm.num(ux) && !self.same_base(
-            *gx,
-            *ux,
-        ) || !self.mentions(g, k) {
+        if *work > MATCH_WORK {
             return false;
         }
+        let gx = self.tm.ref_at(g);
         let op = gx.op;
+        let leaf = op == T_INT || op == T_BOOL || op == T_VAR || op == T_MREF || op == T_PREF;
+        if g == u {
+            if g < k || leaf || !self.mentions(g, k) {
+                return true;
+            }
+        } else if leaf {
+            return false;
+        }
+        let ux = self.tm.ref_at(u);
+        if op != ux.op || gx.w != ux.w || gx.sg != ux.sg {
+            return false;
+        }
+        if gx.k_ix != ux.k_ix && *self.tm.num_ref(gx) != *self.tm.num_ref(ux) {
+            if !self.same_base(*gx, *ux) || !self.mentions(g, k) {
+                return false;
+            }
+        }
         if pooled(op) {
             if gx.b != ux.b {
                 return false;
@@ -14493,9 +15122,6 @@ extend Prover {
                     return false;
                 }
             }
-            return true;
-        }
-        if op == T_INT || op == T_BOOL || op == T_VAR || op == T_MREF || op == T_PREF {
             return true;
         }
         if !self.match_at(gx.a, k, ux.a, t, work) {
@@ -14524,6 +15150,10 @@ extend Prover {
             return true;
         }
         if t < k {
+            return false;
+        }
+        let tx = self.tm.ref_at(t);
+        if tx.op == T_INT || tx.op == T_BOOL || tx.op == T_VAR || tx.op == T_MREF || tx.op == T_PREF {
             return false;
         }
         let w = unsafe &mut *self.tw2.get();
@@ -15251,7 +15881,10 @@ extend Prover {
             let lf = (spf & 0xFFFFFFFFu64) as usize;
             for q in 0..lf {
                 let x = self.fac_pool[sf + q];
-                let nx = self.tm.not(x);
+                let nx = self.tm.find_not(x);
+                if nx == NONE {
+                    continue;
+                }
                 let mut all = true;
                 for j in span_lo + 1..span_hi {
                     let sp = self.fac_spans[j];
@@ -15402,7 +16035,10 @@ extend Prover {
         let a = self.prune_def(base, x.a, depth + 1);
         let b = self.prune_def(base, x.b, depth + 1);
         if x.op == T_AND {
-            return pick(a == x.a && b == x.b, f, self.tm.and(a, b));
+            if a == x.a && b == x.b {
+                return f;
+            }
+            return self.tm.and(a, b);
         }
         if self.refuted(base, a, 0) {
             return b;
@@ -15410,7 +16046,10 @@ extend Prover {
         if self.refuted(base, b, 0) {
             return a;
         }
-        return pick(a == x.a && b == x.b, f, self.tm.or(a, b));
+        if a == x.a && b == x.b {
+            return f;
+        }
+        return self.tm.or(a, b);
     }
 
     // Whether facts `base` (indexed, `stated_ix`) state the negation of `c`, or of a part of conjunction `c`
@@ -15420,8 +16059,18 @@ extend Prover {
         if x.op == T_AND && depth < PRUNE_DEPTH {
             return self.refuted(base, x.a, depth + 1) || self.refuted(base, x.b, depth + 1);
         }
-        let nc = self.tm.not(c);
-        return self.tm.is_false(c) || self.bool_stated_in(base, nc, 0);
+        if self.tm.is_false(c) {
+            return true;
+        }
+        let nc = self.tm.find_not(c);
+        if nc != NONE {
+            return self.bool_stated_in(base, nc, 0);
+        }
+        if base.eq_val.len() != 0 && base.eq_of(c) != NONE {
+            let nc2 = self.tm.not(c);
+            return self.bool_stated_in(base, nc2, 0);
+        }
+        return false;
     }
 
     // `add_defs` of the kind `mode` names: DEFS_ALL; DEFS_QUANTS, without the definitions of spec
@@ -15452,8 +16101,10 @@ extend Prover {
         if self.defs.len() == 0 {
             return;
         }
-        // Lazily build `base` (`fill_stated_ix`) and the O(1) `hyps` stamp set only on the first matching definition.
+        // Lazily build `hyps` stamp set on first matching definition, and `base` (`fill_stated_ix`)
+        // only when a matching definition has a prunable `T_AND`/`T_OR` root.
         let mut base = replace(&mut self.six, StatedIx::new());
+        let mut hyps_ready = false;
         let mut base_ready = false;
         let mut hnow: u16 = 0;
         let hyps_n0 = hyps.len();
@@ -15473,17 +16124,26 @@ extend Prover {
             if self.tflag(t, TF_HAS_DEF) && (mode != DEFS_QUANTS || !self.tflag(t, TF_SPECD)) {
                 if let Some(d) = self.def_of.get(&t) {
                     let di = *d;
-                    if !base_ready {
-                        self.fill_stated_ix(hyps, hyps_n0, &mut base);
+                    if !hyps_ready {
                         let ps = unsafe &mut *self.ps.get();
                         hnow = ps.hyps_begin(self.tm.ts.len());
                         for j in 0..hyps.len() {
                             ps.hyps_add(hyps[j], hnow);
                         }
-                        base_ready = true;
+                        hyps_ready = true;
                     }
                     let open = mode != DEFS_OPEN || self.has_any_var(t);
-                    let f = self.prune_def(&base, self.defs[di as usize], 0);
+                    let raw_def = self.defs[di as usize];
+                    let dop = self.tm.ref_at(raw_def).op;
+                    let f = if dop == T_OR || dop == T_AND {
+                        if !base_ready {
+                            self.fill_stated_ix(hyps, hyps_n0, &mut base);
+                            base_ready = true;
+                        }
+                        self.prune_def(&base, raw_def, 0)
+                    } else {
+                        raw_def
+                    };
                     let ps = unsafe &mut *self.ps.get();
                     if open && !ps.hyps_has(f, hnow) && (mode != DEFS_REC || self.tflag(t, TF_RECD)) {
                         ps.hyps_add(f, hnow);
@@ -15852,9 +16512,6 @@ extend Prover {
             }
             self.ob_proved = true;
             return None;
-        }
-        if self.lazy_eager_n != 0 {
-            self.materialize_eager_lazy();
         }
         self.pure_body = false;
         self.sv.gave_up = false;
@@ -18082,7 +18739,11 @@ extend Prover {
     fn array_view(self: &mut Self, state: &Vector<u32>, pc: &mut Vector<u32>, x: u32, l: u32, mutable: bool) u32 {
         let sv = self.tm.var(W_OTHER, false);
         let n = self.slice_field(sv, true);
-        let ln = pick(self.tm.at(l).w == self.pw && !self.tm.at(l).sg, l, self.tm.unary(T_CAST, l, self.pw, false));
+        let ln = if self.tm.at(l).w == self.pw && !self.tm.at(l).sg {
+            l
+        } else {
+            self.tm.unary(T_CAST, l, self.pw, false)
+        };
         let e = self.tm.cmp(T_EQ, n, ln);
         // A symbolic length is the cast of an exact expression (`arr_len_term`): the length is its value too.
         let lx = self.tm.at(ln);
@@ -28410,7 +29071,11 @@ extend Prover {
         }
         if op == tt::TokenType::EqualEqual as u8 || op == tt::TokenType::BangEqual as u8 {
             let e = self.tm.fcmp(T_FEQ, x, y, fd);
-            return pick(op == tt::TokenType::EqualEqual as u8, e, self.tm.not(e));
+            return if op == tt::TokenType::EqualEqual as u8 {
+                e
+            } else {
+                self.tm.not(e)
+            };
         }
         return self.tm.var(w, sg);
     }
@@ -29232,7 +29897,11 @@ extend Prover {
                 };
                 xs.push(
                     if o == ir::IR_NONE {
-                        pick(z != NONE, z, self.tm.var(W_OTHER, false))
+                        if z != NONE {
+                            z
+                        } else {
+                            self.tm.var(W_OTHER, false)
+                        }
                     } else if ety != TYPE_NONE && cb.operand(o).kind == ir::OP_CONST {
                         self.constant(cb, cm, cb.operand(o).data, ety)
                     } else {
@@ -29384,7 +30053,11 @@ extend Prover {
             if w > W_BOOL {
                 let l = self.arr_len_place(cb, cm, rv.a);
                 if l != NONE {
-                    return pick(self.tm.at(l).w == w && self.tm.at(l).sg == sg, l, self.tm.unary(T_CAST, l, w, sg));
+                    return if self.tm.at(l).w == w && self.tm.at(l).sg == sg {
+                        l
+                    } else {
+                        self.tm.unary(T_CAST, l, w, sg)
+                    };
                 }
                 if at != TYPE_NONE {
                     let a = self.ast_of(cm);
@@ -29667,7 +30340,11 @@ extend Prover {
                 let (m2, t2) = self.resolve(cm, cb.operand(rv.a).ty);
                 if t2 != TYPE_NONE && self.ast_of(m2).type_at(t2).kind == TypeKind::TYPE_GENERIC {
                     let e = self.equiv_term(m2, t2, x, y);
-                    return pick(op == tt::TokenType::EqualEqual as u8, e, self.tm.not(e));
+                    return if op == tt::TokenType::EqualEqual as u8 {
+                        e
+                    } else {
+                        self.tm.not(e)
+                    };
                 }
             }
             // Equality of other values (ghost code's): a sequence's is extensional.
@@ -29693,7 +30370,11 @@ extend Prover {
                     let (vw, vsg) = self.ty_of(cm, vt);
                     self.dict_ext(cm, kt, e, x, y, kw, ksg, vw, vsg);
                 }
-                return pick(op == tt::TokenType::EqualEqual as u8, e, self.tm.not(e));
+                return if op == tt::TokenType::EqualEqual as u8 {
+                    e
+                } else {
+                    self.tm.not(e)
+                };
             }
             if bools {
                 if op == tt::TokenType::Ampersand as u8 {
@@ -33218,7 +33899,14 @@ extend Prover {
         }
         let mut post = self.tm.boolean(true);
         if axiom {
-            frame.set(0, pick(by_ref, self.tm.unary(T_REF, r, W_OTHER, false), r));
+            frame.set(
+                0,
+                if by_ref {
+                    self.tm.unary(T_REF, r, W_OTHER, false)
+                } else {
+                    r
+                },
+            );
             for j in 0..cb.contracts.len() {
                 if cb.contracts[j].kind == CT_ENSURES {
                     no.clear_copy();
@@ -34040,6 +34728,7 @@ extend Prover {
                 def_bool = nret == 1;
             }
         }
+        let pure_bool_def = !merge_on && s.value == ir::IR_NONE && s.check == NONE && def_bool;
         let bool_merge = !merge_on && s.value == ir::IR_NONE && (s.check != NONE || def_bool);
         let mut has_panics_ct = false;
         if s.check == NONE {
@@ -34065,7 +34754,7 @@ extend Prover {
                 self.put_u32(full);
                 return self.tm.boolean(false), NONE;
             }
-            let mut sb = if merge_on {
+            let mut sb = if merge_on || pure_bool_def {
                 let mut bi: usize = 0;
                 for j in 1..subs.len() {
                     if subs[j].blk < subs[bi].blk {
@@ -34073,12 +34762,25 @@ extend Prover {
                     }
                 }
                 let mut cur = subs.remove(bi).unwrap();
-                let mut j: usize = 0;
-                while j < subs.len() {
-                    if subs[j].blk == cur.blk && self.merge_sub(&mut cur, &subs[j]) {
-                        self.put_sub(subs.remove(j).unwrap());
-                    } else {
-                        j += 1;
+                if merge_on {
+                    let mut j: usize = 0;
+                    while j < subs.len() {
+                        if subs[j].blk == cur.blk && self.merge_sub(&mut cur, &subs[j]) {
+                            self.put_sub(subs.remove(j).unwrap());
+                        } else {
+                            j += 1;
+                        }
+                    }
+                } else {
+                    // Merge all complementary short-circuit paths arriving at `cur.blk` in
+                    // topological (lowest block-id) order so chained `&&`/`||` in `spec fn`s stay O(N).
+                    let mut j: usize = 0;
+                    while j < subs.len() {
+                        if subs[j].blk == cur.blk && self.merge_bool_sub(&mut cur, &subs[j]) {
+                            self.put_sub(subs.remove(j).unwrap());
+                        } else {
+                            j += 1;
+                        }
                     }
                 }
                 cur
@@ -38301,6 +39003,16 @@ extend Prover {
         let defer_rec = !self.eager_lazy && !lit && all_int_xs && !iface_member && t.recv == TYPE_NONE && t.targs_len == 0 && binds.len() == 0 && self.subst.len() == 0 && ghost && bound && !hidden && !by_ref && !ep_keyed && !vkey && muts.len() == 0 && !owns_atom && !ro_ptr && !eq_op && self.tm.is_int(
             r,
         ) && self.has_clause(callee, CT_DECREASES);
+        let mut defer_bool = false;
+        if !defer_rec && !self.eager_lazy && !self.closed_def && !lit && !iface_member && ghost && bound && !hidden && !by_ref && !ep_keyed && !vkey && muts.len() == 0 && !owns_atom && !ro_ptr && !eq_op && self.tm.is_bool(
+            r,
+        ) && !self.has_clause(callee, CT_DECREASES) && !self.has_clause(callee, CT_REQUIRES) {
+            let cbp = self.kept(callee);
+            if cbp != null && unsafe (*cbp).quants.len() == 0 && unsafe (*cbp).blocks_len() >= 6 {
+                defer_bool = true;
+            }
+        }
+        let defer_any = defer_rec || defer_bool;
         if ghost && bound && !hidden && !by_ref && !ep_keyed && !vkey && muts.len() == 0 && !owns_atom && !ro_ptr && !eq_op && self.tm.is_int(
             r,
         ) && binds.len() == 0 && self.subst.len() == 0 && xs.len() <= 8 {
@@ -38339,7 +39051,7 @@ extend Prover {
                 }
             }
         }
-        if unfolds && !defer_rec {
+        if unfolds && !defer_any {
             // The outer unfolding's type arguments after the call's own: a type argument that names one of
             // its parameters (`seq_equiv::<(K, V)>` in a generic `equiv`) reads that parameter's argument.
             let mut nb = self.take_u64();
@@ -38365,12 +39077,12 @@ extend Prover {
             let _ = self.unfolding.pop();
             let used = replace(&mut self.subst, outer);
             self.put_u64(used);
-        } else if !self.facts_only && (defer_rec || ghost && bound && !hidden && !by_ref && !ep_keyed && !vkey && muts.len() == 0 && !self.unfolding.contains(
+        } else if !self.facts_only && (defer_any || ghost && bound && !hidden && !by_ref && !ep_keyed && !vkey && muts.len() == 0 && !self.unfolding.contains(
             &ck,
         ) && !self.has_clause(callee, CT_DECREASES)) && !self.tflag(r, TF_DEFINED) {
             if let Some(ei) = self.lazy_spec.get(&r) {
                 let idx = (*ei) as usize;
-                if unfolds && defer_rec && !self.lazy_specs[idx].eager_ok {
+                if unfolds && defer_any && !self.lazy_specs[idx].eager_ok {
                     let mut ls = self.lazy_specs[idx];
                     ls.eager_ok = true;
                     ls.unfold_at = self.unfold as u8;
@@ -38390,7 +39102,7 @@ extend Prover {
                     self.lazy_binds.push(self.subst[j]);
                 }
                 let idx = self.lazy_specs.len() as u32;
-                let eok = unfolds && defer_rec;
+                let eok = unfolds && defer_any;
                 self.lazy_specs.push(
                     LazySpec {
                         r: r,
@@ -40396,7 +41108,11 @@ extend Prover {
                 }
                 // A literal's length is its member (`slice_field`).
                 let n = self.slice_field(v, true);
-                return pick(w == self.pw && !sg, n, self.tm.unary(T_CAST, n, w, sg));
+                return if w == self.pw && !sg {
+                    n
+                } else {
+                    self.tm.unary(T_CAST, n, w, sg)
+                };
             }
             let i = self.operand(cb, cm, state, cb.oper_arg((t.args_start + 1) as usize), all);
             let (ew, esg) = self.pointee_w(cm, rty);
@@ -43113,25 +43829,25 @@ extend Prover {
         let is_soft = self.soft_kind(kb.owner) != 0;
         let has_q = kb.quants.len() != 0;
         let mut cost: u64 = if cs != 0 || is_inv || is_soft || has_q {
-            4096 + blks * 4 + cs * 64
+            65536 + blks * 32 + cs * 256
         } else if blks >= 80 {
-            8192 + blks * 16
+            4096 + (blks * 8).min(60000)
         } else if blks >= 48 {
-            257 + blks * 16
+            257 + blks * 8
         } else {
             blks.min(256)
         };
         if is_g && cs != 0 {
-            cost += 4096;
+            cost += 16384;
         }
         if is_inv {
-            cost += inv_w * 2048;
+            cost += inv_w * 8192;
         }
         if is_soft {
-            cost += 2048;
+            cost += 16384;
         }
         if has_q {
-            cost += 2048;
+            cost += 16384;
         }
         return cost.min(0xFFFFFFFEu64);
     }
@@ -44343,7 +45059,11 @@ extend Prover {
                 let la = self.simd_lane(a, i, sw, ssg);
                 let lb = self.simd_lane(bv, i, sw, ssg);
                 let le = self.tm.cmp(T_EQ, la, lb);
-                eq = pick(i == 0, le, self.tm.and(eq, le));
+                eq = if i == 0 {
+                    le
+                } else {
+                    self.tm.and(eq, le)
+                };
             }
             return eq;
         }
@@ -44354,7 +45074,11 @@ extend Prover {
                 let la = self.simd_lane(a, i, W_BOOL, false);
                 let lb = self.simd_lane(bv, i, W_BOOL, false);
                 let le = self.tm.cmp(T_EQ, la, lb);
-                eq = pick(i == 0, le, self.tm.and(eq, le));
+                eq = if i == 0 {
+                    le
+                } else {
+                    self.tm.and(eq, le)
+                };
             }
             return eq;
         }
@@ -50617,7 +51341,11 @@ extend Prover {
             if side == 1 && self.tm.is_true(g) {
                 break;
             }
-            let c = pick(side == 0, g, self.tm.not(g));
+            let c = if side == 0 {
+                g
+            } else {
+                self.tm.not(g)
+            };
             let nc = self.tm.not(c);
             let refute = if self.tm.is_true(g) {
                 false
@@ -52289,7 +53017,13 @@ extend Prover {
         } else {
             NONE
         };
-        xs.push(pick(ln != NONE, ln, self.tm.int(wide(self.array_len(m1, t1)), W_NAT, false)));
+        xs.push(
+            if ln != NONE {
+                ln
+            } else {
+                self.tm.int(wide(self.array_len(m1, t1)), W_NAT, false)
+            },
+        );
         return self.seq_make(SQ_VIEWA, &xs);
     }
 
@@ -54309,7 +55043,7 @@ pub(package) fn check_kept(
         let mut inv_types = Map::<u64, u64>::new();
         for k in 0..n {
             let kb = &keep.kept.at(k).body;
-            if kb.args != 0 && pv.is_inv_method(kb.owner) {
+            if kb.args == 1 && kb.returns == 1 && pv.is_inv_method(kb.owner) {
                 let lt = kb.local(kb.returns).ty;
                 if lt != TYPE_NONE {
                     let a = pv.ast_of(kb.module);
@@ -54409,7 +55143,7 @@ pub(package) fn check_kept(
                     let mut q_end: usize = 0;
                     for _i in 0..nq {
                         if q_cur >= q_end {
-                            let step: u64 = if q_cur < single_cut || nq < single_cut * 2 {
+                            let step: u64 = if q_cur < single_cut || nq < single_cut * 2 || od[q_cur.min(nq - 1)] >> 32 < 0xFFFE0000u64 {
                                 1
                             } else {
                                 8
