@@ -1,456 +1,321 @@
-# The permanent probe lane: whatever currently needs proving on a real runner lives here as the job
-# content, run on demand from the Actions tab. Edit the jobs for the next investigation; do not remove
-# the file. Current probe: multi-threaded allocator benchmarks on Linux, Windows, and macOS (local hot
-# cache, libc spill, per-thread Pool upper bound, over-aligned churn, cross-thread producer/consumer,
-# and multi-thread burst RSS retention), plus `alloc_bench` and the freed-block cache test.
-name: Debug
+name: Exp-LLVM 5-Target 2-Stage Benchmark & Profile Probe
+
 on:
-  workflow_dispatch
+  push:
+    branches: ["probe/**"]
+  workflow_dispatch:
+
 permissions:
   contents: read
-concurrency:
-  group: debug-${{ github.ref }}
-  cancel-in-progress: true
+  actions: read
+
 jobs:
-  alloc-mt-probe:
-    name: alloc-mt-probe (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-latest, target: linux }
-          - { os: windows-latest, target: windows }
-          - { os: macos-latest, target: macos }
-    runs-on: ${{ matrix.os }}
+  # =========================================================================
+  # Wave 1: 5 independent prepare jobs (build super-c, emit C -> .ll -> .lir,
+  #         build out-clang & out-lir stripped + sym, upload per-target bundle)
+  # =========================================================================
+  build-linux:
+    name: build (linux x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+        with:
+          target: linux
+      - name: Install LLVM 23.1.8
+        run: |
+          sudo mkdir -p /opt/llvm23
+          curl -fsSL https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.8/LLVM-23.1.8-Linux-X64.tar.xz | sudo tar -xJ --strip-components=1 -C /opt/llvm23
+          echo "/opt/llvm23/bin" >> "$GITHUB_PATH"
+          /opt/llvm23/bin/clang --version
+      - uses: ./.github/actions/bootstrap
+        with:
+          target: linux
+      - name: Build current super-c, verify 2-gen fixpoint, & prepare bundle
+        run: |
+          set -eu
+          ./super-c-boot build --profile=release --bootstrap-tags -fno-prove --out-dir=build/g0 -o build/g0/super-c
+          SC_CG_VERIFY=1 ./build/g0/super-c build --profile=release --bootstrap-tags -fno-prove --out-dir=build/g1 -o super-c
+          ./super-c build --profile=release --bootstrap-tags -fno-prove --out-dir=build/g2 -o build/g2/super-c
+          cmp super-c build/g2/super-c
+          echo "Linux x86-64 2-gen fixpoint IDENTICAL ($(stat -c%s super-c) B)"
+          rm -rf build/g0 build/g1 build/g2
+          python3 ci/exp-llvm/run_probe.py prepare linux "$RUNNER_TEMP/bundle" || (
+            echo "=== PREPARE FAILED: capturing gdb backtrace on --profile=release --no-lint ==="
+            ./build/g0/super-c --version 2>/dev/null || true
+            sudo apt-get update -qq && sudo apt-get install -y -qq gdb >/dev/null 2>&1 || true
+            gdb -batch -ex "run build --profile=release --no-lint --jobs=1 --out-dir=/tmp/dbg_fail" -ex "bt 30" -ex "x/12i \$rip-20" -ex "info reg" ./super-c || true
+            exit 1
+          )
+      - uses: actions/upload-artifact@v7
+        with:
+          name: exp-linux-x86-v3
+          path: ${{ runner.temp }}/bundle
+          retention-days: 1
+
+  build-linux-arm64:
+    name: build (linux arm64)
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+        with:
+          target: linux_arm64
+      - name: Install LLVM 23.1.8 (ARM64)
+        run: |
+          sudo mkdir -p /opt/llvm23
+          curl -fsSL https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.8/LLVM-23.1.8-Linux-ARM64.tar.xz | sudo tar -xJ --strip-components=1 -C /opt/llvm23
+          echo "/opt/llvm23/bin" >> "$GITHUB_PATH"
+          /opt/llvm23/bin/clang --version
+      - uses: ./.github/actions/bootstrap
+        with:
+          target: linux
+      - name: Build current super-c & prepare bundle
+        run: |
+          set -eu
+          ./super-c-boot build --profile=release --bootstrap-tags -fno-prove -o super-c
+          python3 ci/exp-llvm/run_probe.py prepare linux_arm64 "$RUNNER_TEMP/bundle"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: exp-linux_arm64
+          path: ${{ runner.temp }}/bundle
+          retention-days: 1
+
+  build-windows:
+    name: build (windows x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 35
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v7
-
       - uses: ./.github/actions/toolchain
         with:
-          target: ${{ matrix.target }}
-
+          target: windows
       - uses: ./.github/actions/bootstrap
         with:
-          target: ${{ matrix.target }}
-
-      - name: Print runner CPU info
+          target: windows
+      - name: Install MSYS2 clang64 LLVM toolchain
+        run: C:/msys64/usr/bin/pacman.exe -S --noconfirm --needed mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld mingw-w64-clang-x86_64-llvm
+      - name: Build current super-c, verify 2-gen fixpoint, & prepare bundle
         run: |
-          uname -a || true
-          if [ "${{ matrix.target }}" = linux ]; then
-            nproc
-            lscpu | grep -i -E 'model name|cpu\(s\)' || true
-            ldd --version | head -1 || true
-          elif [ "${{ matrix.target }}" = macos ]; then
-            sysctl -n machdep.cpu.brand_string hw.ncpu || true
-          else
-            pwsh -NoProfile -Command "(Get-CimInstance Win32_Processor).Name; [Environment]::ProcessorCount" || true
+          set -eu
+          export MINGW_ROOT="$(cygpath -m "$RUNNER_TEMP")/mingw64"
+          ./super-c-boot.exe build --profile=release --bootstrap-tags -fno-prove --out-dir=build/g0 -o build/g0/super-c.exe
+          ./build/g0/super-c.exe build --profile=release --bootstrap-tags -fno-prove --out-dir=build/g1 -o super-c.exe
+          ./super-c.exe build --profile=release --bootstrap-tags -fno-prove --out-dir=build/g2 -o build/g2/super-c.exe
+          cmp super-c.exe build/g2/super-c.exe
+          echo "Windows x86-64 2-gen fixpoint IDENTICAL ($(stat -c%s super-c.exe) B)"
+          rm -rf build/g0 build/g1 build/g2
+          py=$(command -v python3 || command -v python)
+          "$py" ci/exp-llvm/run_probe.py prepare windows "$(cygpath -m "$RUNNER_TEMP")/bundle"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: exp-windows-x86-v3
+          path: ${{ runner.temp }}/bundle
+          retention-days: 1
+
+  build-macos:
+    name: build (macos arm64)
+    runs-on: macos-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+        with:
+          target: macos
+      - name: Install upstream LLVM
+        run: brew install llvm
+      - uses: ./.github/actions/bootstrap
+        with:
+          target: macos
+      - name: Build current super-c & prepare bundle
+        run: |
+          set -eu
+          ./super-c-boot build --profile=release --bootstrap-tags -fno-prove -o super-c
+          python3 ci/exp-llvm/run_probe.py prepare macos "$RUNNER_TEMP/bundle"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: exp-macos
+          path: ${{ runner.temp }}/bundle
+          retention-days: 1
+
+  build-wasm:
+    name: build (wasm32)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+        with:
+          target: wasm
+      - name: Install wasi-sdk 35 (Clang 23.1.6) + LLVM 23 llvm-link
+        run: |
+          mkdir -p "$RUNNER_TEMP/wasi-sdk-35"
+          curl -fsSL https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/wasi-sdk-35.0-x86_64-linux.tar.gz | tar -xz --strip-components=1 -C "$RUNNER_TEMP/wasi-sdk-35"
+          echo "WASI_SDK_PATH=$RUNNER_TEMP/wasi-sdk-35" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/wasi-sdk-35/bin/clang" --version
+          sudo mkdir -p /opt/llvm23
+          curl -fsSL https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.8/LLVM-23.1.8-Linux-X64.tar.xz | sudo tar -xJ --strip-components=1 -C /opt/llvm23
+          /opt/llvm23/bin/llvm-link --version
+      - uses: ./.github/actions/bootstrap
+        with:
+          target: linux
+      - name: Build current super-c & prepare bundle
+        run: |
+          set -eu
+          ./super-c-boot build --profile=release --bootstrap-tags -fno-prove -o super-c
+          python3 ci/exp-llvm/run_probe.py prepare wasm "$RUNNER_TEMP/bundle"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: exp-wasm
+          path: ${{ runner.temp }}/bundle
+          retention-days: 1
+
+  # =========================================================================
+  # Wave 2: 7 comparison jobs per target (35 total); slot 1 also runs profiler
+  # =========================================================================
+  bench-linux:
+    name: bench linux x86_64 (${{ matrix.slot }}/3)
+    needs: build-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+        with:
+          target: linux
+      - name: Install LLVM 23.1.8 (slot 1)
+        if: matrix.slot == 1
+        run: |
+          sudo mkdir -p /opt/llvm23
+          curl -fsSL https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.8/LLVM-23.1.8-Linux-X64.tar.xz | sudo tar -xJ --strip-components=1 -C /opt/llvm23
+          echo "/opt/llvm23/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v8
+        with:
+          name: exp-linux-x86-v3
+          path: ${{ runner.temp }}/bundle
+      - name: Run Stage 1 + Stage 2 (+ profile on slot 1)
+        run: python3 ci/exp-llvm/run_probe.py bench linux "$RUNNER_TEMP/bundle" "${{ matrix.slot }}"
+
+  bench-linux-arm64:
+    name: bench linux arm64 (${{ matrix.slot }}/3)
+    needs: build-linux-arm64
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+        with:
+          target: linux_arm64
+      - name: Install LLVM 23.1.8 ARM64 (slots 1-2)
+        if: matrix.slot <= 2
+        run: |
+          sudo mkdir -p /opt/llvm23
+          curl -fsSL https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.8/LLVM-23.1.8-Linux-ARM64.tar.xz | sudo tar -xJ --strip-components=1 -C /opt/llvm23
+          echo "/opt/llvm23/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v8
+        with:
+          name: exp-linux_arm64
+          path: ${{ runner.temp }}/bundle
+      - name: Run Stage 1 + Stage 2 (+ profile on slot 1)
+        run: python3 ci/exp-llvm/run_probe.py bench linux_arm64 "$RUNNER_TEMP/bundle" "${{ matrix.slot }}"
+
+  bench-windows:
+    name: bench windows x86_64 (${{ matrix.slot }}/3)
+    needs: build-windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+        with:
+          target: windows
+      - name: Install MSYS2 clang64 LLVM toolchain (slot 1)
+        if: matrix.slot == 1
+        run: C:/msys64/usr/bin/pacman.exe -S --noconfirm --needed mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld mingw-w64-clang-x86_64-llvm
+      - uses: actions/download-artifact@v8
+        with:
+          name: exp-windows-x86-v3
+          path: ${{ runner.temp }}/bundle
+      - name: Run Stage 1 + Stage 2 (+ profile on slot 1)
+        run: |
+          export MINGW_ROOT="$(cygpath -m "$RUNNER_TEMP")/mingw64"
+          py=$(command -v python3 || command -v python)
+          "$py" ci/exp-llvm/run_probe.py bench windows "$(cygpath -m "$RUNNER_TEMP")/bundle" "${{ matrix.slot }}"
+
+  bench-macos:
+    name: bench macos arm64 (${{ matrix.slot }}/3)
+    needs: build-macos
+    runs-on: macos-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        slot: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+        with:
+          target: macos
+      - name: Install LLVM (+ samply on slot 1)
+        run: |
+          brew install llvm
+          if [ "${{ matrix.slot }}" = "1" ]; then
+            brew install samply || true
           fi
+      - uses: actions/download-artifact@v8
+        with:
+          name: exp-macos
+          path: ${{ runner.temp }}/bundle
+      - name: Run Stage 1 + Stage 2 (+ samply profile on slot 1)
+        run: python3 ci/exp-llvm/run_probe.py bench macos "$RUNNER_TEMP/bundle" "${{ matrix.slot }}"
 
-      - name: Build release compiler (stage 0 -> stage 1)
+  bench-wasm:
+    name: bench wasm32 (${{ matrix.slot }}/3)
+    needs: build-wasm
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+        with:
+          target: wasm
+      - name: Install wasi-sdk 35 (Clang 23.1.6)
         run: |
-          set -eu
-          ext="${BINEXT:-}"
-          SC_LEAK_CHECK=fatal "./super-c-boot${ext}" build --bootstrap-tags -fno-prove --out-dir=build/s0 -o "super-c-s0${ext}"
-          SC_LEAK_CHECK=fatal "./super-c-s0${ext}" build --profile=release --out-dir=build/rel -o "super-c${ext}"
-          test -x "./super-c${ext}"
-
-      - name: Verify allocator tests under leak check
-        run: |
-          set -eu
-          ext="${BINEXT:-}"
-          SC_TEST_SUPERC="$PWD/super-c${ext}" SC_LEAK_CHECK=fatal "./super-c${ext}" test --quiet --filter=freed_blocks_return_whole
-          SC_LEAK_CHECK=fatal "./super-c${ext}" test --quiet --filter=alloc_test
-          SC_LEAK_CHECK=fatal "./super-c${ext}" test --quiet --filter=alloc_parallel_test
-
-      - name: Run alloc_bench
-        run: |
-          set -eu
-          ext="${BINEXT:-}"
-          "./super-c${ext}" bench --filter=alloc_bench
-
-      - name: Build and run multi-threaded allocator probe
-        run: |
-          set -eu
-          ext="${BINEXT:-}"
-          mkdir -p probe_mt
-          cat > probe_mt/main.spc <<'SPC'
-          import std::alloc;
-          import std::parallel::channel;
-          import std::parallel::thread;
-          import std::platform::clock;
-          import std::platform::process;
-          @platform(linux | android)
-          import fcntl;
-          @platform(macos | ios | linux | android)
-          import unistd;
-          @platform(windows)
-          import stdlib;
-
-          const BATCH_HOT: usize = 512;
-          const BATCH_SPILL: usize = 4096;
-          const ALIGN_CACHELINE: usize = 64;
-
-          @platform(macos | ios)
-          extern "C" {
-              fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut *mut void) i32;
-          }
-
-          @platform(macos | ios)
-          fn rss_now() u64 {
-              let mut buf: [u64; 37] = [0; 37];
-              if unsafe proc_pid_rusage(unistd::getpid(), 4, ((&mut buf[0]) as *mut u64) as *mut *mut void) != 0 {
-                  return 0;
-              }
-              return buf[8];
-          }
-
-          @platform(linux | android)
-          fn rss_now() u64 {
-              let fd = unsafe fcntl::open("/proc/self/status".ptr() as *const char, fcntl::O_RDONLY);
-              if fd < 0 {
-                  return 0;
-              }
-              let mut buf: [char; 4096] = [0 as char; 4096];
-              let got = unsafe unistd::read(fd, (&mut buf[0]) as *mut char, 4095);
-              let _ = unsafe unistd::close(fd);
-              if got <= 0 {
-                  return 0;
-              }
-              let s = str::from_cbuf(buf);
-              let at = s.find("\nVmRSS:");
-              if at < 0 {
-                  return 0;
-              }
-              let rest = s.slice(at as usize + 7, s.len());
-              let end = rest.find(" kB");
-              if end < 0 {
-                  return 0;
-              }
-              return switch rest.slice(0, end as usize).trim().parse_u64() {
-                  Some(kib) => kib * 1024,
-                  None => 0,
-              };
-          }
-
-          @platform(windows)
-          extern "C" "windows.h" {
-              fn GetCurrentProcess() *mut void;
-          }
-
-          @platform(windows)
-          extern "C" "psapi.h" {
-              @import("PROCESS_MEMORY_COUNTERS")
-              struct ProcessMemoryCounters {
-                  pub cb: stdlib::c_ulong,
-                  @import("PageFaultCount")
-                  pub page_fault_count: stdlib::c_ulong,
-                  @import("PeakWorkingSetSize")
-                  pub peak_working_set_size: usize,
-                  @import("WorkingSetSize")
-                  pub working_set_size: usize,
-                  @import("QuotaPeakPagedPoolUsage")
-                  pub quota_peak_paged_pool_usage: usize,
-                  @import("QuotaPagedPoolUsage")
-                  pub quota_paged_pool_usage: usize,
-                  @import("QuotaPeakNonPagedPoolUsage")
-                  pub quota_peak_non_paged_pool_usage: usize,
-                  @import("QuotaNonPagedPoolUsage")
-                  pub quota_non_paged_pool_usage: usize,
-                  @import("PagefileUsage")
-                  pub pagefile_usage: usize,
-                  @import("PeakPagefileUsage")
-                  pub peak_pagefile_usage: usize,
-              }
-              fn K32GetProcessMemoryInfo(process: *mut void, counters: *mut ProcessMemoryCounters, cb: stdlib::c_ulong) i32;
-          }
-
-          @platform(windows)
-          fn rss_now() u64 {
-              let mut pmc = unsafe Reflect::zeroed::<ProcessMemoryCounters>();
-              if unsafe K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, sizeof(ProcessMemoryCounters) as stdlib::c_ulong) == 0 {
-                  return 0;
-              }
-              return pmc.working_set_size as u64;
-          }
-
-          @platform(wasm)
-          fn rss_now() u64 {
-              return 0;
-          }
-
-          struct Held<H: Allocator>
-              invariant H::owns(self.ptr, self.size, self.align)
-          {
-              ptr: *mut void,
-              size: usize,
-              align: usize,
-          }
-
-          @noinline
-          fn local_churn(size: usize, align: usize, batch: usize, rounds: usize) u64
-              requires size as int <= isize::MAX as int && align != 0 && (align & align - 1) == 0
-              panics if true
-          {
-              let mut g = Global {};
-              let mut ptrs = Vector::<Held<Global>>::with_capacity(batch);
-              let mut acc: u64 = 0;
-              for r in 0..rounds {
-                  for i in 0..batch {
-                      let p = unsafe g.alloc(size, align);
-                      unsafe *(p as *mut u8) = (i + r) as u8;
-                      ptrs.push(Held::<Global> { ptr: p, size: size, align: align });
-                  }
-                  while ptrs.len() > 0 {
-                      let b = ptrs.pop().unwrap();
-                      acc += unsafe *(b.ptr as *mut u8);
-                      unsafe g.dealloc(b.ptr, b.size, b.align);
-                  }
-              }
-              return acc;
-          }
-
-          @noinline
-          fn pool_churn(size: usize, align: usize, batch: usize, rounds: usize) u64
-              requires size as int <= isize::MAX as int && align != 0 && (align & align - 1) == 0
-              panics if true
-          {
-              let pool = alloc::Pool::<Global>::new();
-              let mut h = pool.allocator();
-              let mut ptrs = Vector::<Held<alloc::PoolAlloc<Global>>>::with_capacity(batch);
-              let mut acc: u64 = 0;
-              for r in 0..rounds {
-                  for i in 0..batch {
-                      let p = unsafe h.alloc(size, align);
-                      unsafe *(p as *mut u8) = (i + r) as u8;
-                      ptrs.push(Held::<alloc::PoolAlloc<Global>> { ptr: p, size: size, align: align });
-                  }
-                  while ptrs.len() > 0 {
-                      let b = ptrs.pop().unwrap();
-                      acc += unsafe *(b.ptr as *mut u8);
-                      unsafe h.dealloc(b.ptr, b.size, b.align);
-                  }
-              }
-              return acc;
-          }
-
-          fn run_mt_local(label: str, use_pool: bool, size: usize, align: usize, batch: usize, rounds: usize, nthreads: usize)
-              requires size as int <= isize::MAX as int && align != 0 && (align & align - 1) == 0
-              panics if true
-          {
-              let total_ops = nthreads * rounds * batch * 2;
-              let t0 = clock::monotonic_ns();
-              let mut handles = Vector::<thread::JoinHandle<u64>>::with_capacity(nthreads);
-              for _ in 0..nthreads {
-                  let h = thread::spawn(fn() u64 {
-                      if size > isize::MAX as usize || align == 0 || (align & align - 1) != 0 {
-                          return 0;
-                      }
-                      if use_pool {
-                          return pool_churn(size, align, batch, rounds);
-                      }
-                      return local_churn(size, align, batch, rounds);
-                  });
-                  handles.push(h);
-              }
-              let mut acc: u64 = 0;
-              while handles.len() > 0 {
-                  let h = handles.pop().unwrap();
-                  acc += h.join();
-              }
-              let dt = clock::monotonic_ns() - t0;
-              let ns_per_op_10 = dt * 10 / total_ops as u64;
-              let total_mops = total_ops as u64 * 1000 / if dt == 0 {
-                  1
-              } else {
-                  dt
-              };
-              println(
-                  "{} t={} : {}.{} ns/op (agg {} Mops/s, {} ms, acc={})",
-                  label,
-                  nthreads,
-                  ns_per_op_10 / 10,
-                  ns_per_op_10 % 10,
-                  total_mops,
-                  dt / 1000000,
-                  acc & 0xFF,
-              );
-          }
-
-          fn run_mt_xthread(label: str, size: usize, pairs: usize, batches_per_pair: usize, batch_len: usize) {
-              let total_ops = pairs * batches_per_pair * batch_len * 2;
-              let t0 = clock::monotonic_ns();
-              let mut handles = Vector::<thread::JoinHandle<u64>>::with_capacity(pairs * 2);
-              for _ in 0..pairs {
-                  let ch = channel::Channel::<Vector<Vector<u8>>>::bounded(8);
-                  let tx = ch.sender();
-                  let rx = ch.receiver();
-                  let prod = thread::spawn(fn() u64 {
-                      let mut produced: u64 = 0;
-                      for b in 0..batches_per_pair {
-                          let mut v = Vector::<Vector<u8>>::with_capacity(batch_len);
-                          for i in 0..batch_len {
-                              let mut blk = Vector::<u8>::with_capacity(size);
-                              blk.push((b + i) as u8);
-                              v.push(blk);
-                          }
-                          let _ = tx.send(v);
-                          produced += batch_len as u64;
-                      }
-                      return produced;
-                  });
-                  let cons = thread::spawn(fn() u64 {
-                      let mut acc: u64 = 0;
-                      while let Some(mut v) = rx.recv() {
-                          while v.len() > 0 {
-                              let blk = v.pop().unwrap();
-                              acc += blk[0];
-                          }
-                      }
-                      return acc;
-                  });
-                  handles.push(prod);
-                  handles.push(cons);
-              }
-              let mut acc: u64 = 0;
-              while handles.len() > 0 {
-                  let h = handles.pop().unwrap();
-                  acc += h.join();
-              }
-              let dt = clock::monotonic_ns() - t0;
-              let ns_per_op_10 = dt * 10 / total_ops as u64;
-              let total_mops = total_ops as u64 * 1000 / if dt == 0 {
-                  1
-              } else {
-                  dt
-              };
-              println(
-                  "{} pairs={} : {}.{} ns/op (agg {} Mops/s, {} ms, acc={})",
-                  label,
-                  pairs,
-                  ns_per_op_10 / 10,
-                  ns_per_op_10 % 10,
-                  total_mops,
-                  dt / 1000000,
-                  acc & 0xFF,
-              );
-          }
-
-          fn run_mt_burst_rss(nthreads: usize) {
-              let rss0 = rss_now();
-              let done_ch = channel::Channel::<u64>::bounded(nthreads);
-              let hold_ch = channel::Channel::<u64>::bounded(nthreads);
-              let done_rx = done_ch.receiver();
-              let hold_tx = hold_ch.sender();
-              let mut handles = Vector::<thread::JoinHandle<u64>>::with_capacity(nthreads);
-              let t0 = clock::monotonic_ns();
-              for tid in 0..nthreads {
-                  let dtx = done_ch.sender();
-                  let hrx = hold_ch.receiver();
-                  let h = thread::spawn(fn() u64 {
-                      let mut live = Vector::<Vector<u8>>::with_capacity(24576);
-                      let mut acc: u64 = 0;
-                      let mut h: u64 = (tid as u64 + 1).wrapping_mul(0x9E3779B97F4A7C15);
-                      for i in 0..24576usize {
-                          h = h.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                          let sz = 64 + ((h >> 33) as usize % 2048);
-                          let mut v = Vector::<u8>::with_capacity(sz);
-                          let mut k: usize = 0;
-                          while k < sz {
-                              v.push((i + k) as u8);
-                              k += 64;
-                          }
-                          acc += v[0];
-                          live.push(v);
-                      }
-                      live.clear();
-                      let _ = dtx.send(acc);
-                      let _ = hrx.recv();
-                      return acc;
-                  });
-                  handles.push(h);
-              }
-              let mut acc: u64 = 0;
-              for _ in 0..nthreads {
-                  acc += done_rx.recv().unwrap_or(0);
-              }
-              let dt = clock::monotonic_ns() - t0;
-              let rss_after_drop = rss_now();
-              let rss_peak = process::peak_rss().unwrap_or(0);
-              Global::trim();
-              let rss_after_trim = rss_now();
-              for _ in 0..nthreads {
-                  let _ = hold_tx.send(1);
-              }
-              while handles.len() > 0 {
-                  let h = handles.pop().unwrap();
-                  acc += h.join();
-              }
-              let rss_after_join = rss_now();
-              println(
-                  "mt_burst_rss t={} : {} ms | rss MiB: start={} peak={} after_drop={} after_trim={} after_join={} (acc={})",
-                  nthreads,
-                  dt / 1000000,
-                  rss0 / 1048576,
-                  rss_peak / 1048576,
-                  rss_after_drop / 1048576,
-                  rss_after_trim / 1048576,
-                  rss_after_join / 1048576,
-                  acc & 0xFF,
-              );
-          }
-
-          fn main() i32 {
-              let counts: [usize; 4] = [1, 2, 4, 8];
-              println("=== 1. Local churn inside LK_CACHE (batch=512, 64B, align=8) ===");
-              for i in 0..4usize {
-                  run_mt_local("global_hot_64  ", false, 64, 8, BATCH_HOT, 4000, counts[i]);
-              }
-              println("=== 2. Local churn spilling to OS libc (batch=4096, 64B, align=8) ===");
-              for i in 0..4usize {
-                  run_mt_local("global_spill_64", false, 64, 8, BATCH_SPILL, 500, counts[i]);
-              }
-              println("=== 3. Per-thread Pool baseline (batch=4096, 64B, align=8) ===");
-              for i in 0..4usize {
-                  run_mt_local("pool_64        ", true, 64, 8, BATCH_SPILL, 500, counts[i]);
-              }
-              println("=== 4. Local over-aligned churn (batch=1024, 64B, align=64) ===");
-              for i in 0..4usize {
-                  run_mt_local("global_aln64   ", false, 64, ALIGN_CACHELINE, 1024, 1000, counts[i]);
-              }
-              println("=== 5. Cross-thread producer/consumer (64B and 512B) ===");
-              let pair_counts: [usize; 3] = [1, 2, 4];
-              for i in 0..3usize {
-                  run_mt_xthread("xthread_64 ", 64, pair_counts[i], 2000, 256);
-              }
-              for i in 0..3usize {
-                  run_mt_xthread("xthread_512", 512, pair_counts[i], 1000, 256);
-              }
-              println("=== 6. Multi-thread burst RSS retention ===");
-              run_mt_burst_rss(4);
-              println("=== 7. Medium tier & large slab (16K / 32K / 64K) ===");
-              for i in 0..4usize {
-                  run_mt_local("global_16k     ", false, 16384, 8, 64, 500, counts[i]);
-              }
-              for i in 0..4usize {
-                  run_mt_local("global_32k     ", false, 32768, 8, 32, 500, counts[i]);
-              }
-              for i in 0..4usize {
-                  run_mt_local("global_64k     ", false, 65536, 8, 16, 500, counts[i]);
-              }
-              println("=== 8. Multi-arena working set (12 MiB per thread, 1024B) ===");
-              for i in 0..3usize {
-                  run_mt_local("global_12mb    ", false, 1024, 8, 12288, 25, counts[i]);
-              }
-              return 0;
-          }
-          SPC
-          "./super-c${ext}" build probe_mt/main.spc --profile=release -o "probe_mt/mt_probe${ext}"
-          echo "=== warmup ==="
-          "./probe_mt/mt_probe${ext}" >/dev/null
-          for r in 1 2; do
-            echo "=== round $r ==="
-            "./probe_mt/mt_probe${ext}"
-          done
+          mkdir -p "$RUNNER_TEMP/wasi-sdk-35"
+          curl -fsSL https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/wasi-sdk-35.0-x86_64-linux.tar.gz | tar -xz --strip-components=1 -C "$RUNNER_TEMP/wasi-sdk-35"
+          echo "WASI_SDK_PATH=$RUNNER_TEMP/wasi-sdk-35" >> "$GITHUB_ENV"
+          if [ "${{ matrix.slot }}" -le 2 ]; then
+            sudo mkdir -p /opt/llvm23
+            curl -fsSL https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.8/LLVM-23.1.8-Linux-X64.tar.xz | sudo tar -xJ --strip-components=1 -C /opt/llvm23
+          fi
+      - uses: actions/download-artifact@v8
+        with:
+          name: exp-wasm
+          path: ${{ runner.temp }}/bundle
+      - name: Run Stage 1 + Stage 2 (+ wasmtime guest profile on slot 1)
+        run: python3 ci/exp-llvm/run_probe.py bench wasm "$RUNNER_TEMP/bundle" "${{ matrix.slot }}"

@@ -208,6 +208,7 @@ pub(package) struct Code {
     /// hold values (the legacy encoding beside them costs a state transition or a false dependency).
     pub(package) vex: bool,
     pub(package) rec_ops: bool,
+    pub(package) rec_imm: bool,
     pub(package) rec_pos: u32,
     pub(package) ops: Vector<XOp>,
     rs: Relax,
@@ -265,6 +266,7 @@ extend Code {
             written: 0,
             vex: false,
             rec_ops: false,
+            rec_imm: false,
             rec_pos: 0,
             ops: Vector::<XOp>::new(),
             rs: Relax::new(),
@@ -282,12 +284,14 @@ extend Code {
         self.rbp_at = 0xFFFFFFFF;
         self.landed = 0xFFFFFFFF;
         self.written = 0;
+        self.rec_imm = false;
         self.rec_pos = 0;
         self.ops.truncate(0);
     }
 
     /// Flush any uninstrumented bytes in `[rec_pos .. upto)` as a conservative unknown barrier op.
     pub(package) fn rec_flush(self: &mut Self, upto: u32) {
+        self.rec_imm = false;
         if self.rec_ops && upto > self.rec_pos {
             self.ops.push(
                 XOp {
@@ -312,17 +316,36 @@ extend Code {
         if !self.rec_ops {
             return;
         }
-        self.rec_flush(at);
+        self.rec_imm = false;
+        let mut start = at;
+        let mut op_fl = fl;
+        if self.rec_pos < at && at - self.rec_pos <= 4 {
+            let mut all_pfx = true;
+            for p in self.rec_pos as usize..at as usize {
+                let b = self.b[p];
+                if b != 0xF0 && b != 0x64 && b != 0x65 && b != 0x66 && b != 0x48 {
+                    all_pfx = false;
+                    break;
+                }
+            }
+            if all_pfx {
+                start = self.rec_pos;
+                if (op_fl & (XOP_CALL | XOP_JMP | XOP_JCC | XOP_RET | XOP_NORET)) == 0 {
+                    op_fl = XOP_UNK;
+                }
+            }
+        }
+        self.rec_flush(start);
         let end = self.len();
         self.ops.push(
             XOp {
-                at: at,
+                at: start,
                 end: end,
                 rd: rd,
                 wr: wr,
                 clob: clob,
                 disp: disp,
-                fl: fl,
+                fl: op_fl,
                 reg: reg,
                 src: src,
                 width: width,
@@ -334,6 +357,7 @@ extend Code {
 
     /// Drop any recorded ops extending past truncated code offset `n`.
     pub(package) fn rec_cut(self: &mut Self, n: u32) {
+        self.rec_imm = false;
         if !self.rec_ops {
             return;
         }
@@ -663,6 +687,15 @@ extend Code {
 
     pub(package) fn byte(self: &mut Self, x: u32) {
         self.b.push((x & 0xFF) as u8);
+        if self.rec_imm {
+            self.rec_imm = false;
+            let end = self.b.len() as u32;
+            if self.ops.len() != 0 {
+                let n = self.ops.len() - 1;
+                self.ops.index_mut(n).end = end;
+            }
+            self.rec_pos = end;
+        }
     }
 
     pub(package) fn d32(self: &mut Self, x: u32) {
@@ -1688,6 +1721,9 @@ extend Code {
                 (ast::pick(zr, 0u64, vbit(dst) | vbit(src)), vbit(dst))
             };
             self.rec_push(at, rd, wr, 0, 0, XOP_FP, 0xFF, 0xFF, 16);
+            if op == 0x0F70 || op == 0x0F71 || op == 0x0F72 || op == 0x0F73 || op == 0x0FC2 || op == 0x0FC4 || op == 0x0FC5 || op == 0x0FC6 || (op >> 8) == 0x0F3A {
+                self.rec_imm = true;
+            }
         }
     }
 

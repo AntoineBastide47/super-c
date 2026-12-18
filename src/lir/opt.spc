@@ -17815,18 +17815,16 @@ extend Opt {
             // A constant: one a block that dominates `k` holds.
             let c = b.insts[w as usize];
             w = VNONE;
-            let mut d = k;
-            for _ in 0..b.blocks.len() {
+            for d in [k, 0u32] {
                 let db = b.blocks[d as usize];
                 for x in db.start..db.start + db.len {
                     if w == VNONE && same(b.insts[x as usize], c) {
                         w = x;
                     }
                 }
-                if w != VNONE || d == 0 {
+                if w != VNONE {
                     break;
                 }
-                d = self.idom[d as usize];
             }
             ok = w != VNONE;
         }
@@ -25981,7 +25979,7 @@ extend Opt {
             q -= 1;
             let at = (self.pre[q] >> 32) as u32;
             if at <= s || at > to || self.blk_of[at as usize] != k {
-                break;
+                continue;
             }
             if self.reads(b, self.pre[q] as u32, s) {
                 return;

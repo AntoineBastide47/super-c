@@ -1196,7 +1196,7 @@ extend Live {
     // that only `s` reads, a load or an operation whose operands are `fixed` or, `depth` above 1, such values
     // one level less deep. A vector of at most 16 bytes moves under `FOLD_VSINK`.
     fn sinkable(self: &Self, b: &Body, v: Value, lo: u32, s: u32, depth: u32) bool {
-        if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || v < lo || v >= s || self.count[v as usize] != 1 || self.pfold[v as usize] {
+        if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || v < lo || v >= s || self.count[v as usize] != 1 || self.pfold[v as usize] || self.carry.len() != 0 && self.carry[v as usize] != CARRY_NONE {
             return false;
         }
         let t = b.insts[v as usize];
@@ -6153,6 +6153,9 @@ extend Live {
         self.scan_ops([O_ADD, O_ADDO, O_SUB, O_SUBO]);
         for q in 0..self.scan.len() {
             let i = self.scan[q];
+            if self.pfold[i as usize] {
+                continue;
+            }
             let t = b.insts[i as usize];
             let sub = t.op == O_SUB || t.op == O_SUBO;
             // A link of a chain: its carry joins its folded sum's, or only the next link takes it (`flag_link`).

@@ -2199,7 +2199,7 @@ extend LoopOpt {
             }
             let bk = b.blocks[k];
             for i in bk.start..bk.start + bk.len {
-                lv::uses(b, b.insts[i as usize], &mut self.uses);
+                lv::uses_edges(b, b.insts[i as usize], &mut self.uses);
                 for u_i in 0..self.uses.len() {
                     let v = self.uses[u_i];
                     if (v & VPARAM) != 0 {
@@ -2207,7 +2207,7 @@ extend LoopOpt {
                         if po >= hb.param_start && po < hb.param_start + hb.param_len as u32 {
                             return false;
                         }
-                    } else if (v & VFLAG) == 0 && v != VNONE && v >= hb.start && v < hb.start + hb.len {
+                    } else if v != VNONE && (v & ~VFLAG) >= hb.start && (v & ~VFLAG) < hb.start + hb.len {
                         return false;
                     }
                 }
