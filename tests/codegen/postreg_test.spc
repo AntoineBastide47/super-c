@@ -1,0 +1,1464 @@
+// Unit tests for the Before + After register analysis pipeline:
+//   - Phase 1: per-block `Live.vjcap` and multi-segment `Live::releases_reg`
+//   - Phase 2: `Live.avoid` soft preference and `reggraph::compute` top-down propagation
+//   - Phase 3: shared `postreg::solve` (fast-path skip, forward spill->reg, dead stores, promotion, dead copies)
+//   - Phase 4a: ARM64 `a64mir::optimize` spill promotion + `spill_cleared` + `used_regs`
+//   - Phase 4b: x86-64 `x64gen::Gen` post-RA pass on SysV and Windows x64
+import std::parallel::runtime as rt;
+import lir::ir as *;
+import lir::parse as lparse;
+import lir::verify as lver;
+import codegen::live as lv;
+import codegen::reggraph as rgraph;
+import codegen::postreg as pr;
+import codegen::verify as cgv;
+import codegen::obj as ob;
+import target::a64 as a64;
+import target::a64gen as a64gen;
+import target::a64mir as a64mir;
+import target::x64gen as x64gen;
+import target::wasmgen as wasmgen;
+import target::wasmobj as wo;
+
+fn parse_pkg(text: str) Package {
+    let mut err = String::new();
+    let q = lparse::parse(text, &mut err);
+    assert(q.is_some(), err.as_str());
+    let p = q.unwrap();
+    let mut v = lver::Verifier::new();
+    for i in 0..p.syms.len() {
+        let s = p.syms[i];
+        if s.def != NONE && s.kind == SK_FUNC {
+            assert(v.check(&p, p.spell(s.name), &p.bodies[s.def as usize]), v.err.as_str());
+        }
+    }
+    return p;
+}
+
+@test
+fn live_avoid_mask_steers_softly_and_never_forces_spills() {
+    let src = M"(lir ptr 8
+sym @sum fn global
+fn @sum
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jmp b1(v2, v0)
+b1(v3: i64, v4: i64):
+  v5 = icmp.ult v4, v1
+  br v5, b2, b3
+b2:
+  v6 = add.i64 v3, v4
+  v7 = iconst.i64 1
+  v8 = add.i64 v4, v7
+  jmp b1(v6, v8)
+b3:
+  ret v3
+)";
+    let p = parse_pkg(src);
+    let b = &p.bodies[p.syms[p.find_symbol("sum") as usize].def as usize];
+    let mut live = lv::Live::new();
+    live.run(b);
+    let n = live.end.len();
+    let mut want = Vector::<u8>::new();
+    fill(&mut want, n, lv::WANT_CALLEE | lv::WANT_SCRATCH);
+    let arr = Vector::<u64>::new();
+    let sets = lv::Sets {
+        xc: 0x0FF00000u64, // regs 20..27
+        xs: 0x0000FE00u64, // regs 9..15
+        xw: 0,
+        vc: 0,
+        vs: 0,
+        xa: 0,
+        vu: 0,
+        first: 0,
+        pair: 0,
+    };
+    let caps = lv::Caps { xc: 8, xs: 7, xj: 15, vc: 0, vs: 0, vj: 0, vu: 0 };
+
+    // Avoid regs 20, 21, 9, 10 -> allocator must pick from the non-avoided registers instead.
+    let avoid = 1u64 << 20 | 1u64 << 21 | 1u64 << 9 | 1u64 << 10;
+    live.avoid = avoid;
+    live.assign(b, &want, caps, sets, &arr, 0);
+    assert_eq(cgv::verify_reg_plan(b, &live, sets), "");
+    assert(live.seg_x.len() >= 2, "expected allocated loop segments");
+    let mut used: u64 = 0;
+    for k in 0..live.seg_r.len() {
+        used |= 1u64 << live.seg_r[k] as u64;
+    }
+    assert_eq(used & avoid, 0u64);
+
+    // Avoid EVERY register in the pool -> soft hint must still allocate without spilling.
+    live.avoid = sets.xc | sets.xs;
+    live.assign(b, &want, caps, sets, &arr, 0);
+    assert_eq(cgv::verify_reg_plan(b, &live, sets), "");
+    assert(live.seg_x.len() >= 2, "soft avoid must fall back rather than spill");
+
+    // Verify `releases_reg`: in the loop exit block `b3`, `v3` dies with no successor using its reg.
+    let q3 = live.pos[3] as usize;
+    let s3 = live.sin_at[q3] as usize;
+    let e3 = live.sin_at[q3 + 1] as usize;
+    if s3 < e3 {
+        let seg = live.sin[s3] as usize;
+        assert(
+            live.releases_reg(b, q3 as u32, 3, live.seg_x[seg], live.seg_r[seg]),
+            "exit block should release dying reg",
+        );
+    }
+}
+
+@test
+fn reggraph_propagates_top_down_avoid_mask_deterministically() {
+    let src = M"(lir ptr 8
+sym @leaf_hot fn local
+sym @leaf_cold fn local
+sym @outer fn global
+sym @idle fn global
+fn @leaf_hot
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = add.i64 v0, v1
+  ret v2
+fn @leaf_cold
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 2
+  v2 = add.i64 v0, v1
+  ret v2
+fn @outer
+  sig (i64, i64, i64, i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+  jmp b1(v0)
+b1(v6: i64):
+  v7 = call.i64 @leaf_hot(v6) : (i64) -> i64
+  v8 = add.i64 v7, v1
+  v9 = add.i64 v8, v2
+  v10 = add.i64 v9, v3
+  v11 = add.i64 v10, v4
+  v12 = add.i64 v11, v5
+  v13 = icmp.ult v12, v5
+  br v13, b1(v12), b2
+b2:
+  ret v12
+fn @idle
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = call.i64 @leaf_cold(v0) : (i64) -> i64
+  ret v1
+)";
+    let mut p = parse_pkg(src);
+    let ns = p.syms.len();
+    let s_hot = p.find_symbol("leaf_hot") as usize;
+    let s_cold = p.find_symbol("leaf_cold") as usize;
+    p.syms.index_mut(s_hot).pkg_internal = true;
+    p.syms.index_mut(s_cold).pkg_internal = true;
+    fill(&mut p.ipra_owner, ns, 0u32);
+    // 1 module, 1 piece, SCC tag 0, trailing nmods = 1.
+    p.ipra_scc.push(0);
+    p.ipra_scc.push(0);
+    p.ipra_scc.push(1);
+    let mut share_piece = Vector::<bool>::new();
+    share_piece.push(false);
+    let gp_pool: u64 = 0xFE00u64; // 7 caller-saved GP regs (9..15)
+    let fp_pool: u64 = 0x3FFF000000000000u64;
+
+    rgraph::compute(&mut p, gp_pool, fp_pool, 1, &share_piece, 1);
+    let mut out1 = Vector::<u64>::new();
+    for i in 0..p.ipra_avoid.len() {
+        out1.push(p.ipra_avoid[i]);
+    }
+    rgraph::compute(&mut p, gp_pool, fp_pool, 1, &share_piece, 2);
+    rt::shutdown();
+
+    assert(out1[s_hot] != 0, "hot leaf called across live loop values should receive avoid_mask");
+    assert_eq(out1[s_hot] & ~gp_pool, 0u64);
+    assert((gp_pool & ~out1[s_hot]).count_ones() >= 1, "must leave at least min_free_gp un-avoided");
+    assert_eq(out1[s_cold], 0u64);
+    assert_eq(out1.len(), p.ipra_avoid.len());
+    for i in 0..out1.len() {
+        assert_eq(out1[i], p.ipra_avoid[i]);
+    }
+}
+
+@test
+fn postreg_fast_path_forwarding_dead_stores_promotion_and_dead_copies() {
+    let mut buf = pr::PostBuf::new();
+
+    // 1. O(1) fast-path skip when no spills, no copies, and liveness not requested.
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1,
+            wr: 2,
+            clob: 0,
+            smask: 0,
+            fl: 0,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.blocks.push(
+        pr::CfgBlock { lo: 0, hi: 1, succ0: pr::NONE, succ1: pr::NONE, term: pr::TERM_RET, ind_entry: false },
+    );
+    let skip_cfg = pr::Cfg {
+        all_regs: 0xFFFFu64,
+        ret_live: 1u64,
+        gp_promo_pool: 0xFFFFu64,
+        fp_promo_pool: 0,
+        fp16_call_clob: 0,
+        caller_saved: 0xFFFFu64,
+        saved_csr: 0,
+        avoid_mask: 0,
+        bad_slots: 0,
+        has_spills: false,
+        has_copies: false,
+        want_liveness: false,
+        allow_promote: true,
+        allow_dead_pure: true,
+    };
+    assert(!pr::solve(&mut buf, skip_cfg), "fast-path skip must return false");
+    assert_eq(buf.act.len(), 0);
+
+    // 2. Forward spill->reg across block boundary makes spill store dead; second slot promoted to free reg
+    //    respecting `avoid_mask`; dead pure copy deleted; 32-bit non-pure self-copy preserved.
+    buf.clear();
+    // b0:
+    //   0: str r1, [sp+slot0]        (forwarded in b1 -> becomes dead store -> ACT_DEL)
+    //   1: str r2, [sp+slot1]        (r2 clobbered at op 2 -> cannot forward -> promoted to free reg!)
+    //   2: add r2, r2, r1            (clobbers r2, reads r1 & r2)
+    //   3: mov r4, r1                (dead pure copy: r4 never read -> ACT_DEL)
+    //   4: mov32 r6, r6              (zero-extending self-copy without RF_PURE, r6 live -> KEPT)
+    // b1:
+    //   5: ldr r3, [sp+slot0]        (forwarded from r1 -> ACT_FWD_ST, act_reg = 1)
+    //   6: ldr r5, [sp+slot1]        (promoted from free reg -> ACT_PROMO_LD)
+    //   7: add r0, r3, r5, r6
+    //   8: ret                       (ret_live = r0)
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 1,
+            wr: 0,
+            clob: 0,
+            smask: 1u64,
+            fl: pr::RF_SPILL_ST | pr::RF_FWD_OK | pr::RF_PROMOTE_OK,
+            slot: 0,
+            reg: 1,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 2,
+            wr: 0,
+            clob: 0,
+            smask: 2u64,
+            fl: pr::RF_SPILL_ST | pr::RF_FWD_OK | pr::RF_PROMOTE_OK,
+            slot: 1,
+            reg: 2,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 1 | 1u64 << 2,
+            wr: 1u64 << 2,
+            clob: 0,
+            smask: 0,
+            fl: 0,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 1,
+            wr: 1u64 << 4,
+            clob: 0,
+            smask: 0,
+            fl: pr::RF_COPY | pr::RF_PURE,
+            slot: pr::NO_SLOT,
+            reg: 4,
+            src: 1,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 6,
+            wr: 1u64 << 6,
+            clob: 0,
+            smask: 0,
+            fl: pr::RF_COPY,
+            slot: pr::NO_SLOT,
+            reg: 6,
+            src: 6,
+            width: 4,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 0,
+            wr: 1u64 << 3,
+            clob: 0,
+            smask: 1u64,
+            fl: pr::RF_SPILL_LD | pr::RF_FWD_OK | pr::RF_PROMOTE_OK,
+            slot: 0,
+            reg: 3,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 0,
+            wr: 1u64 << 5,
+            clob: 0,
+            smask: 2u64,
+            fl: pr::RF_SPILL_LD | pr::RF_FWD_OK | pr::RF_PROMOTE_OK,
+            slot: 1,
+            reg: 5,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 3 | 1u64 << 5 | 1u64 << 6,
+            wr: 1u64 << 0,
+            clob: 0,
+            smask: 0,
+            fl: 0,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 0,
+            wr: 0,
+            clob: 0,
+            smask: 0,
+            fl: pr::RF_RET,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 0,
+            _pad: 0,
+        },
+    );
+    buf.blocks.push(
+        pr::CfgBlock { lo: 0, hi: 5, succ0: pr::NONE, succ1: pr::NONE, term: pr::TERM_FALL, ind_entry: false },
+    );
+    buf.blocks.push(
+        pr::CfgBlock { lo: 5, hi: 9, succ0: pr::NONE, succ1: pr::NONE, term: pr::TERM_RET, ind_entry: false },
+    );
+
+    let cfg = pr::Cfg {
+        all_regs: 0xFFFFu64,
+        ret_live: 1u64,
+        gp_promo_pool: 0xFF00u64, // regs 8..15
+        fp_promo_pool: 0,
+        fp16_call_clob: 0,
+        caller_saved: 0xFFFFu64,
+        saved_csr: 0,
+        avoid_mask: 1u64 << 8, // avoid reg 8 -> should pick reg 9
+        bad_slots: 0,
+        has_spills: true,
+        has_copies: true,
+        want_liveness: false,
+        allow_promote: true,
+        allow_dead_pure: true,
+    };
+    assert(pr::solve(&mut buf, cfg), "postreg::solve should optimize spills and dead copy");
+    assert_eq(buf.act[0], pr::ACT_DEL);
+    assert_eq(buf.act[5], pr::ACT_FWD_ST);
+    assert_eq(buf.act_reg[5], 1);
+    assert_eq(buf.act[1], pr::ACT_PROMO_ST);
+    assert_eq(buf.act[6], pr::ACT_PROMO_LD);
+    assert_eq(buf.act_reg[1], 9);
+    assert_eq(buf.act_reg[6], 9);
+    assert_eq(buf.act[3], pr::ACT_DEL);
+    assert_eq(buf.act[4], pr::ACT_NONE);
+    assert_eq(buf.live_slots, 0u64);
+
+    // 3. Negative promotion test: a call clobbering all caller-saved regs blocks promotion when saved_csr == 0.
+    buf.clear();
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 1,
+            wr: 0,
+            clob: 0,
+            smask: 1u64,
+            fl: pr::RF_SPILL_ST | pr::RF_FWD_OK | pr::RF_PROMOTE_OK,
+            slot: 0,
+            reg: 1,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 0,
+            wr: 0,
+            clob: 0xFFFFu64,
+            smask: 0,
+            fl: pr::RF_CALL,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 0,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 0,
+            wr: 1u64 << 0,
+            clob: 0,
+            smask: 1u64,
+            fl: pr::RF_SPILL_LD | pr::RF_FWD_OK | pr::RF_PROMOTE_OK,
+            slot: 0,
+            reg: 0,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 0,
+            wr: 0,
+            clob: 0,
+            smask: 0,
+            fl: pr::RF_RET,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 0,
+            _pad: 0,
+        },
+    );
+    buf.blocks.push(
+        pr::CfgBlock { lo: 0, hi: 4, succ0: pr::NONE, succ1: pr::NONE, term: pr::TERM_RET, ind_entry: false },
+    );
+    let _ = pr::solve(&mut buf, cfg);
+    assert_eq(buf.promoted, 0);
+    assert_eq(buf.live_slots, 1u64);
+}
+
+@test
+fn a64mir_postreg_promotes_spill_and_clears_spill_frame() {
+    // `str x0, [sp, #0]; add x0, x1, x2; ldr x3, [sp, #0]; add x0, x0, x3; ret`
+    // `x0` is clobbered between store and load, so forwarding cannot fire, but `postreg` promotes
+    // `[sp, #0]` into a free caller-saved register and clears the spill frame completely.
+    let code: [u32; 5] = [
+        a64::ldst_uimm(a64::M_X, false, 0, a64::SP, 0),
+        a64::addsub_reg(true, 0, false, 0, 1, 2, 0, 0),
+        a64::ldst_uimm(a64::M_X, true, 3, a64::SP, 0),
+        a64::addsub_reg(true, 0, false, 0, 0, 3, 0, 0),
+        a64::RET,
+    ];
+    let flags: [u8; 5] = [0, 0, 0, 0, 2];
+    let mut buf = a64mir::MirBuf::new();
+    buf.dead_at_ret = 0x3FFFEu64; // only x0 live on ret
+    buf.spill_lo = 0;
+    buf.spill_hi = 8;
+    buf.saved_csr = 0;
+    buf.avoid_mask = 0;
+    let mut out = Vector::<u32>::new();
+    let mut remap = Vector::<u32>::new();
+    remap.resize_default(6);
+    assert(a64mir::optimize(&mut buf, code[0..5], flags[0..5], &mut out, &mut remap), "expected spill promotion");
+    assert(buf.spill_cleared, "all spills should be eliminated");
+    assert((buf.used_regs & 0x1FF80000u64) == 0, "zero CSRs should be used");
+    for k in 0..out.len() {
+        let (sok, _, _, _, srn, _) = a64mir::decode_single_ldst(out[k]);
+        assert(!(sok && srn == a64::SP), "no spill stack access should remain");
+    }
+
+    // Regression: a large frame using shifted `add x17, sp, #0x1000; add x17, x17, #0xc00; stp x11, x15, [x17]`
+    // accesses `[sp + 0x1c00]` indirectly and must NEVER report `spill_cleared = true`.
+    let big_code: [u32; 4] = [
+        a64::addsub_imm(true, 0, false, a64::IP1, a64::SP, 1, true),
+        a64::add_imm(true, a64::IP1, a64::IP1, 0xC00),
+        a64::ldstp(a64::M_X, false, 2, 11, 15, a64::IP1, 0),
+        a64::RET,
+    ];
+    let big_flags: [u8; 4] = [0, 0, 0, 2];
+    let mut big_buf = a64mir::MirBuf::new();
+    big_buf.dead_at_ret = 0x3FFFEu64;
+    big_buf.spill_lo = 0x1C00;
+    big_buf.spill_hi = 0x1C10;
+    big_buf.saved_csr = 0;
+    big_buf.avoid_mask = 0;
+    let mut big_out = Vector::<u32>::new();
+    let mut big_remap = Vector::<u32>::new();
+    big_remap.resize_default(5);
+    let _ = a64mir::optimize(&mut big_buf, big_code[0..4], big_flags[0..4], &mut big_out, &mut big_remap);
+    assert(!big_buf.spill_cleared, "indirect 2-step spill access must not clear spill frame");
+}
+
+@test
+fn x64gen_postreg_compiles_spills_and_calls_cleanly_on_sysv_and_win64() {
+    let src = M"(lir ptr 8
+sym @ext_fn fn global
+sym @work fn global
+fn @work
+  sig (i64, i64, i64, i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+  v6 = add.i64 v0, v1
+  v7 = add.i64 v2, v3
+  v8 = add.i64 v4, v5
+  v9 = mul.i64 v6, v7
+  v10 = mul.i64 v7, v8
+  v11 = add.i64 v9, v10
+  v12 = sub.i64 v9, v10
+  v13 = xor.i64 v11, v8
+  v14 = call.i64 @ext_fn(v6) : (i64) -> i64
+  v15 = add.i64 v14, v7
+  v16 = add.i64 v15, v8
+  v17 = add.i64 v16, v9
+  v18 = add.i64 v17, v10
+  v19 = add.i64 v18, v11
+  v20 = add.i64 v19, v12
+  v21 = add.i64 v20, v13
+  ret v21
+)";
+    for win_i in 0..2u32 {
+        let win = win_i != 0;
+        let mut p = parse_pkg(src);
+        p.tail = true;
+        let mut o1 = ob::Obj::new();
+        let mut g1 = x64gen::Gen::new(&p, &mut o1, win);
+        let s = p.find_symbol("work");
+        assert(g1.func(s, false), "x64gen postreg compile failed");
+        assert(o1.secs[0].bytes.len() > 0, "expected non-empty machine code");
+
+        let mut o2 = ob::Obj::new();
+        let mut g2 = x64gen::Gen::new(&p, &mut o2, win);
+        assert(g2.func(s, false), "x64gen postreg second compile failed");
+        assert_eq(o1.secs[0].bytes.len(), o2.secs[0].bytes.len());
+        for k in 0..o1.secs[0].bytes.len() {
+            assert_eq(o1.secs[0].bytes[k], o2.secs[0].bytes[k]);
+        }
+    }
+}
+
+@test
+fn postreg_wide_fp_call_hazard_case1_priority_and_copy_elim() {
+    let mut buf = pr::PostBuf::new();
+
+    // 1. 16B wide FP spill forwarding + promotion + AAPCS64 `fp16_call_clob` call hazard:
+    //    - slot 0..1 (smask=3): stored from v40 (q8), crosses call with fp16_call_clob bit 40 set -> MUST NOT forward
+    //      or promote into q8..q15 (`40..47`), but CAN promote into a non-clobbered wide FP reg if available (here
+    //      none -> stays spilled).
+    //    - slot 2..3 (smask=12): stored from v48 (q16), no call between -> promoted into free caller-saved v49 (q17).
+    //    - Case 1 priority: slot 4 (GP, 8B) chooses free caller-saved reg (r10) over already-saved CSR (r20),
+    //      and never chooses an unsaved CSR (r21 not in saved_csr).
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 40,
+            wr: 0,
+            clob: 0,
+            smask: 3u64,
+            fl: pr::RF_SPILL_ST | pr::RF_FP | pr::RF_FWD_OK | pr::RF_PROMOTE_OK,
+            slot: 0,
+            reg: 40,
+            src: pr::NO_REG,
+            width: 16,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 0,
+            wr: 0,
+            clob: 1u64 << 0 | 1u64 << 49,
+            smask: 0,
+            fl: pr::RF_CALL,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 0,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 0,
+            wr: 1u64 << 41,
+            clob: 0,
+            smask: 3u64,
+            fl: pr::RF_SPILL_LD | pr::RF_FP | pr::RF_FWD_OK | pr::RF_PROMOTE_OK,
+            slot: 0,
+            reg: 41,
+            src: pr::NO_REG,
+            width: 16,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 48,
+            wr: 0,
+            clob: 0,
+            smask: 3u64 << 2,
+            fl: pr::RF_SPILL_ST | pr::RF_FP | pr::RF_FWD_OK | pr::RF_PROMOTE_OK,
+            slot: 2,
+            reg: 48,
+            src: pr::NO_REG,
+            width: 16,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 48,
+            wr: 1u64 << 48,
+            clob: 0,
+            smask: 0,
+            fl: 0,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 16,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 0,
+            wr: 1u64 << 50,
+            clob: 0,
+            smask: 3u64 << 2,
+            fl: pr::RF_SPILL_LD | pr::RF_FP | pr::RF_FWD_OK | pr::RF_PROMOTE_OK,
+            slot: 2,
+            reg: 50,
+            src: pr::NO_REG,
+            width: 16,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 1,
+            wr: 0,
+            clob: 0,
+            smask: 1u64 << 4,
+            fl: pr::RF_SPILL_ST | pr::RF_FWD_OK | pr::RF_PROMOTE_OK,
+            slot: 4,
+            reg: 1,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 1,
+            wr: 1u64 << 1,
+            clob: 0,
+            smask: 0,
+            fl: 0,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 0,
+            wr: 1u64 << 2,
+            clob: 0,
+            smask: 1u64 << 4,
+            fl: pr::RF_SPILL_LD | pr::RF_FWD_OK | pr::RF_PROMOTE_OK,
+            slot: 4,
+            reg: 2,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    // Dead pure spill load of slot 5 + its dead store -> both deleted by upfront dead-pure cascade.
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 2,
+            wr: 0,
+            clob: 0,
+            smask: 1u64 << 5,
+            fl: pr::RF_SPILL_ST | pr::RF_FWD_OK | pr::RF_PROMOTE_OK,
+            slot: 5,
+            reg: 2,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 0,
+            wr: 1u64 << 3,
+            clob: 0,
+            smask: 1u64 << 5,
+            fl: pr::RF_SPILL_LD | pr::RF_PURE | pr::RF_FWD_OK | pr::RF_PROMOTE_OK,
+            slot: 5,
+            reg: 3,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    // Redundant back-copy across single-predecessor fallthrough: b0 `mov r7, r2`, b1 `mov r2, r7` -> ACT_DEL.
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 2,
+            wr: 1u64 << 7,
+            clob: 0,
+            smask: 0,
+            fl: pr::RF_COPY | pr::RF_PURE | pr::RF_FULL_COPY,
+            slot: pr::NO_SLOT,
+            reg: 7,
+            src: 2,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 7,
+            wr: 1u64 << 2,
+            clob: 0,
+            smask: 0,
+            fl: pr::RF_COPY | pr::RF_PURE | pr::RF_FULL_COPY,
+            slot: pr::NO_SLOT,
+            reg: 2,
+            src: 7,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 2 | 1u64 << 7 | 1u64 << 41 | 1u64 << 50,
+            wr: 1u64 << 0,
+            clob: 0,
+            smask: 0,
+            fl: 0,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 0,
+            wr: 0,
+            clob: 0,
+            smask: 0,
+            fl: pr::RF_RET,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 0,
+            _pad: 0,
+        },
+    );
+    buf.blocks.push(
+        pr::CfgBlock { lo: 0, hi: 12, succ0: pr::NONE, succ1: pr::NONE, term: pr::TERM_FALL, ind_entry: false },
+    );
+    buf.blocks.push(
+        pr::CfgBlock { lo: 12, hi: 15, succ0: pr::NONE, succ1: pr::NONE, term: pr::TERM_RET, ind_entry: false },
+    );
+    let cfg = pr::Cfg {
+        all_regs: 0x003FFFFFu64 | 0xFFFFu64 << 40,
+        ret_live: 1u64,
+        gp_promo_pool: 1u64 << 10 | 1u64 << 20 | 1u64 << 21,
+        fp_promo_pool: 1u64 << 40 | 1u64 << 49,
+        fp16_call_clob: 0xFFu64 << 40,
+        caller_saved: 1u64 << 10 | 0xFFu64 << 48,
+        saved_csr: 1u64 << 20 | 0xFFu64 << 40,
+        avoid_mask: 0,
+        bad_slots: 0,
+        has_spills: true,
+        has_copies: true,
+        want_liveness: false,
+        allow_promote: true,
+        allow_dead_pure: true,
+    };
+    assert(pr::solve(&mut buf, cfg), "expected wide FP + Case 1 + copy elim");
+    // Slot 0..1 crossed call with fp16_call_clob: must NOT forward or promote!
+    assert_eq(buf.act[0], pr::ACT_NONE);
+    assert_eq(buf.act[2], pr::ACT_NONE);
+    // Slot 2..3 (16B wide FP, call-free): promoted into free caller-saved v49!
+    assert_eq(buf.act[3], pr::ACT_PROMO_ST);
+    assert_eq(buf.act[5], pr::ACT_PROMO_LD);
+    assert_eq(buf.act_reg[3], 49);
+    // Slot 4 (GP): Case 1 picks free caller-saved r10 over saved CSR r20 (and never unsaved r21)!
+    assert_eq(buf.act[6], pr::ACT_PROMO_ST);
+    assert_eq(buf.act[8], pr::ACT_PROMO_LD);
+    assert_eq(buf.act_reg[6], 10);
+    // Slot 5: dead pure spill load + its dead store both deleted!
+    assert_eq(buf.act[9], pr::ACT_DEL);
+    assert_eq(buf.act[10], pr::ACT_DEL);
+    // Fallthrough redundant back-copy `mov r2, r7` deleted!
+    assert_eq(buf.act[12], pr::ACT_DEL);
+}
+
+@test
+fn a64mir_unannotated_call_preserves_live_regs_and_cross_bank_forwards() {
+    // 1. Unannotated `blr x16` (no entry in `call_at`/`call_clob`, e.g. custom ABI): `mov x11, x0` BEFORE
+    //    `blr x16` must NOT be deleted as dead by `postreg`, because an unannotated call must conservatively
+    //    read all caller-saved registers!
+    let code: [u32; 4] = [
+        a64::mov_reg(true, 11, 0),
+        a64::blr(a64::IP0), // blr x16 (unannotated!)
+        a64::addsub_reg(true, 0, false, 0, 0, 11, 0, 0),
+        a64::RET,
+    ];
+    let flags: [u8; 4] = [0, 0, 0, 2];
+    let mut buf = a64mir::MirBuf::new();
+    buf.dead_at_ret = 0x3FFFEu64;
+    let mut out = Vector::<u32>::new();
+    let mut remap = Vector::<u32>::new();
+    remap.resize_default(5);
+    let changed = a64mir::optimize(&mut buf, code[0..4], flags[0..4], &mut out, &mut remap);
+    let mut has_mov_x11 = !changed;
+    for k in 0..out.len() {
+        if out[k] == a64::mov_reg(true, 11, 0) {
+            has_mov_x11 = true;
+        }
+    }
+    assert(has_mov_x11, "unannotated blr must not let postreg delete mov x11, x0");
+
+    // 2. Cross-bank spill forward (`str x0, [sp, #0]; ldr d1, [sp, #0]; fadd d0, d1, d2; ret`)
+    //    forwards directly into `fmov d1, x0` with no stack load.
+    let cb_code: [u32; 4] = [
+        a64::ldst_uimm(a64::M_X, false, 0, a64::SP, 0),
+        a64::ldst_uimm(a64::M_VD, true, 1, a64::SP, 0),
+        a64::fmov(true, 0, 1),
+        a64::RET,
+    ];
+    let cb_flags: [u8; 4] = [0, 0, 0, 2];
+    let mut cb_buf = a64mir::MirBuf::new();
+    cb_buf.dead_at_ret = 0xFFFFFFFFu64; // return in d0
+    cb_buf.spill_lo = 0;
+    cb_buf.spill_hi = 8;
+    let mut cb_out = Vector::<u32>::new();
+    let mut cb_remap = Vector::<u32>::new();
+    cb_remap.resize_default(5);
+    assert(
+        a64mir::optimize(&mut cb_buf, cb_code[0..4], cb_flags[0..4], &mut cb_out, &mut cb_remap),
+        "expected cross-bank forward",
+    );
+    let mut has_fmov_d1_x0 = false;
+    for k in 0..cb_out.len() {
+        if cb_out[k] == a64::fmov_gv(true, true, 1, 0) {
+            has_fmov_d1_x0 = true;
+        }
+    }
+    assert(has_fmov_d1_x0, "str x0; ldr d1 should forward to fmov d1, x0");
+}
+
+@test
+fn win64_xmm6_xmm7_csr_saved_and_wasm32_ovf_no_flag_is_clean() {
+    // 1. Win64 ABI requires `xmm6`..`xmm15` callee-saved across calls. A function holding 2 f64 values
+    //    across an external call in a loop on Win64 must allocate and save/restore `xmm6`/`xmm7` (never strip them).
+    let win_src = M"(lir ptr 8
+sym @fext fn global
+sym @win_fp fn global
+fn @win_fp
+  sig (i64, f64, f64, f64) -> f64
+b0(v0: i64, v1: f64, v2: f64, v3: f64):
+  v4 = fadd.f64 v1, v2
+  v5 = fsub.f64 v2, v3
+  jmp b1(v0, v3)
+b1(v6: i64, v7: f64):
+  v8 = call.f64 @fext(v7) : (f64) -> f64
+  v9 = fadd.f64 v8, v4
+  v10 = fadd.f64 v9, v5
+  v11 = iconst.i64 1
+  v12 = sub.i64 v6, v11
+  v13 = iconst.i64 0
+  v14 = icmp.ne v12, v13
+  br v14, b1(v12, v10), b2
+b2:
+  ret v10
+)";
+    let mut wp = parse_pkg(win_src);
+    wp.tail = true;
+    let mut obj = ob::Obj::new();
+    let mut xg = x64gen::Gen::new(&wp, &mut obj, true);
+    let ws = wp.find_symbol("win_fp");
+    assert(xg.func(ws, false), "win64 xmm6/xmm7 compile failed");
+    // Check that Win64 code emits at least one `movdqu`/`movaps`/`movups` store of xmm6 or xmm7
+    // (`F3 0F 7F`, `0F 29`, `0F 11` with ModRM reg field == 6 or 7).
+    let text = &obj.secs[0].bytes;
+    let mut saved_xmm67 = false;
+    for k in 0..text.len() - 3 {
+        if text[k] == 0x0F && (text[k + 1] == 0x7F || text[k + 1] == 0x29 || text[k + 1] == 0x11) && ((text[k + 2] >> 3 & 7) == 6 || (text[k + 2] >> 3 & 7) == 7) {
+            saved_xmm67 = true;
+        }
+    }
+    assert(saved_xmm67, "Win64 must save xmm6/xmm7 when used as CSR across a call");
+
+    // 2. Wasm32 `ovf()` with unused flag must allocate ZERO locals and emit a pure `i32.add` / `i64.mul`.
+    let wasm_src = M"(lir ptr 4
+sym @wrap_ops fn global
+fn @wrap_ops
+  sig (i32, i32) -> i32
+b0(v0: i32, v1: i32):
+  v2, v3 = addo.s.i32 v0, v1
+  v4, v5 = mulo.s.i32 v2, v1
+  ret v4
+)";
+    let wmp = parse_pkg(wasm_src);
+    let mut wobj = wo::WObj::new();
+    let mut wg = wasmgen::Gen::new(&wmp, &mut wobj);
+    let wfs = wmp.find_symbol("wrap_ops");
+    assert(wg.func(wfs, false), "wasm32 wrap_ops compile failed");
+    assert(wobj.funcs.len() == 1, "expected 1 wasm body");
+    // `ovf()` with unused flag allocates ZERO locals and emits direct `i32.add`, `i32.mul`.
+    assert_eq(wobj.funcs[0].locals.len(), 0);
+}
+
+@test
+fn a64_leaf_vec_params_preserve_arrivals_and_vq_call_hazard() {
+    // 1. ARM64 leaf function taking three 128-bit vector parameters (`v0`, `v1`, `v2`):
+    //    `plan_homes_params` (`arrm`) and `arrives()` must track `v0..v2` so `live::assign`
+    //    never assigns one parameter to another's live arrival register and clobbers it at entry.
+    let vec_src = M"(lir ptr 8
+sym @vclamp fn global
+fn @vclamp
+  sig (v4i32, v4i32, v4i32) -> v4i32
+b0(v0: v4i32, v1: v4i32, v2: v4i32):
+  v3 = vop.max.s.v4i32 (v0, v1)
+  v4 = vop.min.s.v4i32 (v3, v2)
+  ret v4
+)";
+    let mut vp = parse_pkg(vec_src);
+    vp.tail = true;
+    let mut obj = ob::Obj::new();
+    let mut ag = a64gen::Gen::new(&vp, &mut obj, true, false);
+    let vs = vp.find_symbol("vclamp");
+    assert(ag.func(vs, false), "a64gen leaf 3-vec compile failed");
+    let text = &obj.secs[0].bytes;
+    assert(text.len() >= 12 && text.len() % 4 == 0, "expected valid ARM64 instructions");
+    // Decode every instruction before the first SIMD min/max: neither `v1` nor `v2` may be written
+    // by a vector ORR (`mov vD.16b, vN.16b`) before being read.
+    let n_words = text.len() / 4;
+    let mut saw_v2_rd = false;
+    let mut clobbered_v2 = false;
+    for k in 0..n_words {
+        let b0 = text[k * 4] as u32;
+        let b1 = text[k * 4 + 1] as u32;
+        let b2 = text[k * 4 + 2] as u32;
+        let b3 = text[k * 4 + 3] as u32;
+        let w = b0 | b1 << 8 | b2 << 16 | b3 << 24;
+        // Vector ORR (mov): `0x0EA01C00` mask `0xBFE0FC00`, Rd = w & 31, Rn = (w >> 5) & 31, Rm = (w >> 16) & 31
+        let is_vmov = (w & 0xBFE0FC00u32) == 0x0EA01C00u32 && (w >> 5 & 31) == (w >> 16 & 31);
+        if is_vmov {
+            let rd = w & 31;
+            let rn = w >> 5 & 31;
+            if rn == 2 {
+                saw_v2_rd = true;
+            }
+            if rd == 2 && rn != 2 && !saw_v2_rd {
+                clobbered_v2 = true;
+            }
+        } else if (w >> 5 & 31) == 2 || (w >> 16 & 31) == 2 {
+            saw_v2_rd = true;
+        }
+    }
+    assert(!clobbered_v2, "ARM64 leaf vector entry must not clobber v2 before reading it");
+
+    // 2. `a64mir` must record byte width 16 (not mode enum 7) for 16-byte `M_VQ` spills so
+    //    `postreg` enforces AAPCS64 `fp16_call_clob` (calls clobber upper 64 bits of q8..q15).
+    let q_code: [u32; 4] = [
+        a64::ldst_uimm(a64::M_VQ, false, 8, a64::SP, 0),
+        a64::bl(0),
+        a64::ldst_uimm(a64::M_VQ, true, 0, a64::SP, 0),
+        a64::RET,
+    ];
+    let q_flags: [u8; 4] = [0, 0, 0, 2];
+    let mut q_buf = a64mir::MirBuf::new();
+    q_buf.dead_at_ret = 0xFFFFFFFEu64;
+    q_buf.spill_lo = 0;
+    q_buf.spill_hi = 16;
+    q_buf.saved_csr = 1u64 << 40; // d8 saved
+    q_buf.call_clob.resize_default(4);
+    q_buf.call_clob[1] = 0x0003FFFFu64 | 0xFFFF00FFu64 << 32; // standard AAPCS64 call clobbers (d8..d15 preserved, q8..q15 hi clobbered)
+    let mut q_out = Vector::<u32>::new();
+    let mut q_remap = Vector::<u32>::new();
+    q_remap.resize_default(5);
+    let q_changed = a64mir::optimize(&mut q_buf, q_code[0..4], q_flags[0..4], &mut q_out, &mut q_remap);
+    assert(!q_changed, "16B M_VQ spill of q8 across a call must NOT forward or promote into q8");
+    assert(!q_buf.spill_cleared, "16B M_VQ spill across call must remain spilled");
+}
+
+@test
+fn postreg_cfg_back_copy_and_join_copy_elim() {
+    // Diamond CFG: b0 sets `r2 <- r1`, b1/b2 both preserve r1 & r2, b3 joins both and emits
+    // a redundant back-copy (`r1 <- r2`) and duplicate copy (`r2 <- r1`). Both must be deleted.
+    let mut buf = pr::PostBuf::new();
+    // b0: 0: mov r2, r1; 1: cond-br to b2 (falls through to b1)
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 1,
+            wr: 1u64 << 2,
+            clob: 0,
+            smask: 0,
+            fl: pr::RF_COPY | pr::RF_PURE | pr::RF_FULL_COPY,
+            slot: pr::NO_SLOT,
+            reg: 2,
+            src: 1,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 3,
+            wr: 0,
+            clob: 0,
+            smask: 0,
+            fl: 0,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 0,
+            _pad: 0,
+        },
+    );
+    // b1: 2: add r4, r4, r3; jmp b3
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 3 | 1u64 << 4,
+            wr: 1u64 << 4,
+            clob: 0,
+            smask: 0,
+            fl: 0,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    // b2: 3: add r5, r5, r3; fallthrough to b3
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 3 | 1u64 << 5,
+            wr: 1u64 << 5,
+            clob: 0,
+            smask: 0,
+            fl: 0,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    // b3: 4: mov r1, r2 (redundant back-copy); 5: mov r2, r1 (duplicate copy); 6: add r0, r1, r2; 7: ret
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 2,
+            wr: 1u64 << 1,
+            clob: 0,
+            smask: 0,
+            fl: pr::RF_COPY | pr::RF_PURE | pr::RF_FULL_COPY,
+            slot: pr::NO_SLOT,
+            reg: 1,
+            src: 2,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 1,
+            wr: 1u64 << 2,
+            clob: 0,
+            smask: 0,
+            fl: pr::RF_COPY | pr::RF_PURE | pr::RF_FULL_COPY,
+            slot: pr::NO_SLOT,
+            reg: 2,
+            src: 1,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 1 | 1u64 << 2,
+            wr: 1u64 << 0,
+            clob: 0,
+            smask: 0,
+            fl: 0,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 0,
+            wr: 0,
+            clob: 0,
+            smask: 0,
+            fl: pr::RF_RET,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 0,
+            _pad: 0,
+        },
+    );
+    buf.blocks.push(pr::CfgBlock { lo: 0, hi: 2, succ0: 2, succ1: pr::NONE, term: pr::TERM_COND, ind_entry: false });
+    buf.blocks.push(pr::CfgBlock { lo: 2, hi: 3, succ0: 3, succ1: pr::NONE, term: pr::TERM_JMP, ind_entry: false });
+    buf.blocks.push(
+        pr::CfgBlock { lo: 3, hi: 4, succ0: pr::NONE, succ1: pr::NONE, term: pr::TERM_FALL, ind_entry: false },
+    );
+    buf.blocks.push(
+        pr::CfgBlock { lo: 4, hi: 8, succ0: pr::NONE, succ1: pr::NONE, term: pr::TERM_RET, ind_entry: false },
+    );
+    let cfg = pr::Cfg {
+        all_regs: 0xFFFFu64,
+        ret_live: 1u64,
+        gp_promo_pool: 0xFFFFu64,
+        fp_promo_pool: 0,
+        fp16_call_clob: 0,
+        caller_saved: 0xFFFFu64,
+        saved_csr: 0,
+        avoid_mask: 0,
+        bad_slots: 0,
+        has_spills: false,
+        has_copies: true,
+        want_liveness: false,
+        allow_promote: false,
+        allow_dead_pure: true,
+    };
+    assert(pr::solve(&mut buf, cfg), "expected CFG join copy elimination");
+    assert_eq(buf.act[4], pr::ACT_DEL);
+    assert_eq(buf.act[5], pr::ACT_DEL);
+
+    // Loop back-edge clobber check: b0 sets `r2 <- r1`, b1 uses `r1 <- r2` then modifies `r2`
+    // and loops back to b1. Because `r2 != r1` on the back-edge, `r1 <- r2` must NOT be deleted.
+    buf.clear();
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 1,
+            wr: 1u64 << 2,
+            clob: 0,
+            smask: 0,
+            fl: pr::RF_COPY | pr::RF_PURE | pr::RF_FULL_COPY,
+            slot: pr::NO_SLOT,
+            reg: 2,
+            src: 1,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 2,
+            wr: 1u64 << 1,
+            clob: 0,
+            smask: 0,
+            fl: pr::RF_COPY | pr::RF_PURE | pr::RF_FULL_COPY,
+            slot: pr::NO_SLOT,
+            reg: 1,
+            src: 2,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 1 | 1u64 << 2,
+            wr: 1u64 << 2,
+            clob: 0,
+            smask: 0,
+            fl: 0,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 1 | 1u64 << 2,
+            wr: 1u64 << 0,
+            clob: 0,
+            smask: 0,
+            fl: 0,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    buf.ops.push(
+        pr::RegOp {
+            rd: 0,
+            wr: 0,
+            clob: 0,
+            smask: 0,
+            fl: pr::RF_RET,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 0,
+            _pad: 0,
+        },
+    );
+    buf.blocks.push(
+        pr::CfgBlock { lo: 0, hi: 1, succ0: pr::NONE, succ1: pr::NONE, term: pr::TERM_FALL, ind_entry: false },
+    );
+    buf.blocks.push(pr::CfgBlock { lo: 1, hi: 3, succ0: 1, succ1: pr::NONE, term: pr::TERM_COND, ind_entry: false });
+    buf.blocks.push(
+        pr::CfgBlock { lo: 3, hi: 5, succ0: pr::NONE, succ1: pr::NONE, term: pr::TERM_RET, ind_entry: false },
+    );
+    let _ = pr::solve(&mut buf, cfg);
+    if buf.act.len() > 1 {
+        assert(buf.act[1] != pr::ACT_DEL, "loop back-edge clobber must block back-copy deletion");
+    }
+}
+
+@test
+fn a64mir_nonadj_pair_bounce_and_pinned_coalesce() {
+    // 1. Non-adjacent 128-bit `q30/q31` bounce: `stp q18,q17,[sp,#0x20]; ldp q30,q31,[sp,#0x20];`
+    //    followed by non-interfering `ldp x22,x1,[sp,#0x80]` and `stp q20,q19,[sp,#0]`, then
+    //    `stp q30,q31,[sp,#0x60]; ret` must fold the second `stp` directly to `q18,q17` and delete the `ldp`.
+    let b_code: [u32; 6] = [
+        a64::ldstp(a64::M_VQ, false, 2, 18, 17, a64::SP, 0x20),
+        a64::ldstp(a64::M_VQ, true, 2, 30, 31, a64::SP, 0x20),
+        a64::ldstp(a64::M_X, true, 2, 22, 1, a64::SP, 0x80),
+        a64::ldstp(a64::M_VQ, false, 2, 20, 19, a64::SP, 0x0),
+        a64::ldstp(a64::M_VQ, false, 2, 30, 31, a64::SP, 0x60),
+        a64::RET,
+    ];
+    let b_flags: [u8; 6] = [0, 0, 0, 0, 0, 2];
+    let mut b_buf = a64mir::MirBuf::new();
+    b_buf.dead_at_ret = 0xFFFFFFFFFFFFFFFEu64;
+    let mut b_out = Vector::<u32>::new();
+    let mut b_remap = Vector::<u32>::new();
+    b_remap.resize_default(7);
+    assert(
+        a64mir::optimize(&mut b_buf, b_code[0..6], b_flags[0..6], &mut b_out, &mut b_remap),
+        "expected non-adjacent q30/q31 pair bounce fold",
+    );
+    let expected_stp = a64::ldstp(a64::M_VQ, false, 2, 18, 17, a64::SP, 0x60);
+    let dead_ldp = a64::ldstp(a64::M_VQ, true, 2, 30, 31, a64::SP, 0x20);
+    let mut saw_folded_stp = false;
+    let mut saw_dead_ldp = false;
+    for k in 0..b_out.len() {
+        if b_out[k] == expected_stp {
+            saw_folded_stp = true;
+        }
+        if b_out[k] == dead_ldp {
+            saw_dead_ldp = true;
+        }
+    }
+    assert(saw_folded_stp, "second stp should be rewritten directly to q18, q17");
+    assert(!saw_dead_ldp, "intermediate ldp q30, q31 bounce must be eliminated");
+
+    // 2. Producer-then-copy across a pinned `adrp` + pinned `add_pageoff` pair:
+    //    `add x11, x14, #7; adrp x13, #0 [PIN]; add x13, x13, #0x48 [PIN]; mov x0, x11; ret`
+    //    must coalesce `add x11` directly into `add x0` and eliminate `mov x0, x11`.
+    let p_code: [u32; 5] = [
+        a64::add_imm(true, 11, 14, 7),
+        a64::adr(true, 13, 0),
+        a64::add_imm(true, 13, 13, 0x48),
+        a64::mov_reg(true, 0, 11),
+        a64::RET,
+    ];
+    let p_flags: [u8; 5] = [0, 2, 2, 0, 2];
+    let mut p_buf = a64mir::MirBuf::new();
+    p_buf.dead_at_ret = 0xFFFFFFFEu64;
+    let mut p_out = Vector::<u32>::new();
+    let mut p_remap = Vector::<u32>::new();
+    p_remap.resize_default(6);
+    assert(
+        a64mir::optimize(&mut p_buf, p_code[0..5], p_flags[0..5], &mut p_out, &mut p_remap),
+        "expected prod->copy coalesce across pinned adrp+add_pageoff",
+    );
+    let expected_add = a64::add_imm(true, 0, 14, 7);
+    let dead_mov = a64::mov_reg(true, 0, 11);
+    let mut saw_add_x0 = false;
+    let mut saw_mov = false;
+    for k in 0..p_out.len() {
+        if p_out[k] == expected_add {
+            saw_add_x0 = true;
+        }
+        if p_out[k] == dead_mov {
+            saw_mov = true;
+        }
+    }
+    assert(saw_add_x0, "add x11 should be retargeted directly to x0 across pinned adrp+add");
+    assert(!saw_mov, "mov x0, x11 must be eliminated");
+}
+
+@test
+fn x64_adjoin_xorl_vflag_cmpb_and_win64_leaf_no_shadow() {
+    // 1. Win64 conditional branch with zero edge-move: `adjoin()` moves `cmp`/`test` past `movl $0`
+    //    and downgrades `movl $0, %r32` (5B/6B) to `xorl %r32, %r32` (2B/3B).
+    let adj_src = M"(lir ptr 8
+sym @adjoin_zero fn global
+fn @adjoin_zero
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp.eq v0, v1
+  br v3, b1(v2), b1(v0)
+b1(v4: i64):
+  ret v4
+)";
+    let mut ap = parse_pkg(adj_src);
+    ap.tail = true;
+    let mut aobj = ob::Obj::new();
+    let mut ag = x64gen::Gen::new(&ap, &mut aobj, true);
+    let asy = ap.find_symbol("adjoin_zero");
+    assert(ag.func(asy, false), "adjoin_zero compile failed");
+    let atext = &aobj.secs[0].bytes;
+    let mut has_movl_zero = false;
+    for k in 0..atext.len() {
+        if k + 5 <= atext.len() && atext[k] >= 0xB8 && atext[k] <= 0xBF && atext[k + 1] == 0 && atext[k + 2] == 0 && atext[k + 3] == 0 && atext[k + 4] == 0 {
+            has_movl_zero = true;
+        }
+    }
+    assert(!has_movl_zero, "adjoin() must downgrade moved movl $0 to xorl");
+
+    // 2. Spilled VFLAG (`addo`) across a call + `load.i8` feeding `select` must compile cleanly
+    //    and test the byte directly in memory (`cmpb $0, ...` opcode `0x80`) rather than `movzbl + testb`.
+    let vf_src = M"(lir ptr 8
+sym @ext fn global
+sym @flag_check fn global
+fn @flag_check
+  sig (i64, i64, ptr) -> i64
+b0(v0: i64, v1: i64, v2: ptr):
+  v3, v4 = addo.s.i64 v0, v1
+  v5 = call.i64 @ext(v3) : (i64) -> i64
+  br v4, b1, b2
+b1:
+  ret v5
+b2:
+  v6 = load.i8 v2 align 0
+  v7 = select.i64 v6, v5, v0
+  ret v7
+)";
+    let mut vp = parse_pkg(vf_src);
+    vp.tail = true;
+    let mut vobj = ob::Obj::new();
+    let mut vg = x64gen::Gen::new(&vp, &mut vobj, true);
+    let vsy = vp.find_symbol("flag_check");
+    assert(vg.func(vsy, false), "flag_check compile failed");
+    let vtext = &vobj.secs[0].bytes;
+    let mut saw_cmpb_zero = false;
+    for k in 0..vtext.len() {
+        // `cmpb $0, disp8(%rsp)` (`80 7C 24 d 00`) or `cmpb $0, (%r)` (`80 38..3F 00`)
+        if k + 5 <= vtext.len() && vtext[k] == 0x80 && vtext[k + 1] == 0x7C && vtext[k + 2] == 0x24 && vtext[k + 4] == 0x00 {
+            saw_cmpb_zero = true;
+        }
+    }
+    assert(saw_cmpb_zero, "spilled VFLAG branch must fold into cmpb $0, off(%rsp)");
+
+    // 3. Win64 pure leaf with a local 8B stack slot and a pure inline `fabs` math intrinsic
+    //    must NOT allocate 32B outgoing shadow space (`out_size == 0`).
+    let leaf_src = M"(lir ptr 8
+sym @fabs fn global
+sym @win_leaf fn global
+fn @win_leaf
+  sig (f64) -> f64
+  slot s0 size 8 align 3
+b0(v0: f64):
+  v1 = slotaddr s0
+  v2 = call.f64 @fabs(v0) : (f64) -> f64
+  store v2, v1 align 3
+  v3 = load.f64 v1 align 3
+  ret v3
+)";
+    let mut lp = parse_pkg(leaf_src);
+    lp.tail = true;
+    let mut lobj = ob::Obj::new();
+    let mut lg = x64gen::Gen::new(&lp, &mut lobj, true);
+    let lsy = lp.find_symbol("win_leaf");
+    assert(lg.func(lsy, false), "win_leaf compile failed");
+    let ltext = &lobj.secs[0].bytes;
+    // Frame size must be < 32B (8B slot + alignment -> `sub $0x18, %rsp` or smaller, never `>= 0x28`).
+    let mut big_sub_rsp = false;
+    for k in 0..ltext.len() {
+        if k + 4 <= ltext.len() && ltext[k] == 0x48 && ltext[k + 1] == 0x83 && ltext[k + 2] == 0xEC && ltext[k + 3] >= 0x28 {
+            big_sub_rsp = true;
+        }
+    }
+    assert(!big_sub_rsp, "Win64 pure leaf with inline fabs must not reserve 32B shadow space");
+}
+
+@test
+fn wasm32_post_cut_local_set_get_and_self_copy_zero() {
+    let wasm_src = M"(lir ptr 4
+sym @chain_locals fn global
+fn @chain_locals
+  sig (i32, i32, i32) -> i32
+b0(v0: i32, v1: i32, v2: i32):
+  v3 = add.i32 v0, v1
+  v4 = icmp.ne v3, v2
+  br v4, b1, b2
+b1:
+  v5 = mul.i32 v3, v2
+  v6 = add.i32 v5, v3
+  ret v6
+b2:
+  v7 = sub.i32 v3, v1
+  ret v7
+)";
+    let wp = parse_pkg(wasm_src);
+    let mut wobj = wo::WObj::new();
+    let mut wg = wasmgen::Gen::new(&wp, &mut wobj);
+    let wfs = wp.find_symbol("chain_locals");
+    assert(wg.func(wfs, false), "wasm32 chain_locals compile failed");
+    assert_eq(wobj.funcs.len(), 1);
+    let code = &wobj.funcs[0].code;
+    // Scan emitted bytecode for any adjacent `local.set L; local.get L`, `local.get L; local.set L`,
+    // or `local.get L; local.tee L` (single-byte local indices < 128).
+    let mut k: usize = 0;
+    while k + 3 < code.len() {
+        let op0 = code[k];
+        if (op0 == 0x20 || op0 == 0x21 || op0 == 0x22) && code[k + 1] < 0x80 {
+            let op1 = code[k + 2];
+            if (op1 == 0x20 || op1 == 0x21 || op1 == 0x22) && code[k + 3] == code[k + 1] {
+                assert(!(op0 == 0x21 && op1 == 0x20), "adjacent local.set L; local.get L must fuse");
+                assert(!(op0 == 0x20 && op1 == 0x21), "adjacent local.get L; local.set L must be deleted");
+                assert(!(op0 == 0x20 && op1 == 0x22), "adjacent local.get L; local.tee L must be deleted");
+            }
+        }
+        k += 1;
+    }
+}

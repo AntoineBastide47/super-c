@@ -44,8 +44,6 @@ const ISB: u32 = 0xD5033FDF;
 import ast::ast as ast;
 
 // `Gen::zero_quads` counts at most this many runs of four stores of 0.
-// Preserve-most save area size on arm64: 7 pairs x2..x15 (112 B).
-const PM_BYTES: u32 = 112;
 const ZERO_QUADS: u32 = 8;
 const V0: u8 = 32; // register number of v0: x registers are 0..31
 
@@ -835,13 +833,13 @@ const PF_NO_LDP: u8 = 64;
 const CJT_CODE: u32 = 0x80000000;
 
 /// The arm64 generator of one object.
-// Registers that any standard AAPCS64 call may clobber: x0..x17, x30, v0..v7, v8..v15 (upper 64 bits), v16..v31.
-const ABI_CLOB: u64 = XSCR_LEAF | 0xFFu64 << 32 | 0xFFu64 << 40 | 0xFFFFu64 << 48 | bit(a::IP0 as u8) | bit(
+// Registers that any standard AAPCS64 call may clobber: x0..x18, x30, v0..v7, v8..v15 (upper 64 bits), v16..v31.
+const ABI_CLOB: u64 = XSCR_LEAF | bit(18) | 0xFFu64 << 32 | 0xFFu64 << 40 | 0xFFFFu64 << 48 | bit(a::IP0 as u8) | bit(
     a::IP1 as u8,
 ) | bit(a::LR as u8);
 
 // Registers that a `preserve_most` callee itself may clobber (it saves and restores x2..x15; vector regs follow AAPCS64).
-const PM_CALLEE_CLOB: u64 = bit(0) | bit(1) | bit(a::IP0 as u8) | bit(a::IP1 as u8) | bit(a::LR as u8) | 0xFFFFFFFFu64 << 32;
+const PM_CALLEE_CLOB: u64 = bit(0) | bit(1) | bit(a::IP0 as u8) | bit(a::IP1 as u8) | bit(18) | bit(a::LR as u8) | 0xFFFFFFFFu64 << 32;
 
 // Whether package symbol `s` is a defined `preserve_most` function (here or in a replayed unit).
 const fn is_pm_sym(p: &Package, s: u32) bool {
@@ -1146,9 +1144,11 @@ pub(package) struct Gen {
     // Returning `const_call` relocations: `(rel_idx << 32 | callee_pkg_sym)` and arg-register clobber mask.
     const_rels: Vector<u64>,
     const_argm: Vector<u64>,
-    // Per-call exact GP read/clobber metadata for `mir_opt`: code index and `(clob_mask << 32 | rd_mask)`.
+    // Per-call exact 64-bit GP+FP read/clobber metadata for `mir_opt`.
     call_at: Vector<u32>,
-    call_rw: Vector<u64>,
+    call_rd: Vector<u64>,
+    call_clob: Vector<u64>,
+    out_size: u32,
     // Reused scratch buffers for the post-ISel per-block peephole pass (`peephole`).
     p_flags: Vector<u8>,
     p_remap: Vector<u32>,
@@ -1674,6 +1674,26 @@ extend Gen {
     // only use: a call's scalar register argument, or the result; or the result part a store before the
     // return moves it into (`ret_part`); so `v` is there for it. NOREG when not, or when a value or the
     // current instruction holds that register (but one in `free`).
+    const fn x18_bit(self: &Self) u64 {
+        return ast::pick(self.elf, bit(18), 0u64);
+    }
+
+    const fn xalloc(self: &Self) u64 {
+        return XALLOC | self.x18_bit();
+    }
+
+    const fn xscr_base(self: &Self) u64 {
+        return XSCR | self.x18_bit();
+    }
+
+    const fn xscr_leaf(self: &Self) u64 {
+        return XSCR_LEAF | self.x18_bit();
+    }
+
+    const fn xscr_rare(self: &Self) u64 {
+        return XSCR_RARE | self.x18_bit();
+    }
+
     fn next_reg(self: &mut Self, v: Value, free: u64) u8 {
         if (v & (VPARAM | VFLAG)) != 0 {
             return NOREG;
@@ -1682,7 +1702,7 @@ extend Gen {
         let bk = b.blocks[self.cr.lv.def_blk[v as usize] as usize];
         let flag = b.insts[v as usize].op == O_ICMP || b.insts[v as usize].op == O_FCMP || self.cr.lv.conj[v as usize] != 0;
         let st = store_returned(b, bk, v);
-        return gc::next_reg_core(self, v, free, XALLOC | valloc(), flag, st, false, false, NONE);
+        return gc::next_reg_core(self, v, free, self.xalloc() | valloc(), flag, st, false, false, NONE);
     }
 
     // `def_step` of instruction `i` into the register the next instruction takes it in (`next_reg`) when a
@@ -1690,17 +1710,18 @@ extend Gen {
     // instruction reads it before it writes. NOREG when not.
     fn take_dying(self: &mut Self, i: u32) u8 {
         let mut free: u64 = 0;
+        let xav = self.xalloc() | valloc();
         for k in 0..self.cr.dying.len() {
             let x = self.cr.dying[k];
             let va = self.cr.va[x as usize];
             // A plan's register is free of the plan's values until the next one is made.
-            if va.reg != NOREG && ((XALLOC | valloc()) & bit(va.reg)) != 0 && self.cr.owner[va.reg as usize] == x {
+            if va.reg != NOREG && (xav & bit(va.reg)) != 0 && self.cr.owner[va.reg as usize] == x {
                 free |= bit(va.reg);
             }
         }
         for k in 0..self.cr.remat.len() {
             let r = self.cr.remat[k] as u8;
-            if (self.cr.tmps & bit(r)) != 0 && ((XALLOC | valloc()) & bit(r)) != 0 {
+            if (self.cr.tmps & bit(r)) != 0 && (xav & bit(r)) != 0 {
                 free |= bit(r);
             }
         }
@@ -1744,20 +1765,23 @@ extend Gen {
         let xa = self.cr.vx(a);
         let t = self.cr.vt(v);
         let fixed = self.cr.va[x as usize].home == H_FIXED || self.cr.homed(x);
-        if fixed || ((XALLOC | valloc()) & bit(ra)) == 0 || (is_v(t) || is_vec(t)) != ra >= V0 {
+        if fixed || ((self.xalloc() | valloc()) & bit(ra)) == 0 || (is_v(t) || is_vec(t)) != ra >= V0 {
             return false;
         }
         let own = self.cr.owner[ra as usize];
         let temp = own == NONE && (self.cr.tmps & bit(ra)) != 0;
-        // A value of the plan gives its register when no other takes it in the block (`lv::Live::solo`).
-        let dies = own == xa && self.cr.lv.uses[xa as usize] == 0 && self.cr.lv.end[xa as usize] == self.cr.pos && (!self.cr.lv.seg_val(
-            xa,
-        ) || (self.cr.lv.solo[self.cr.pos as usize] & bit(ra)) != 0);
+        // A value of the plan gives its register when no later segment or exit edge takes it in the block.
+        let seg = self.cr.lv.seg_val(xa);
+        let rel = seg && self.cr.lv.releases_reg(self.cr.b(), self.cr.pos, self.cr.cur, xa, ra);
+        let dies = own == xa && self.cr.lv.uses[xa as usize] == 0 && self.cr.lv.end[xa as usize] == self.cr.pos && (!seg || rel);
         if !temp && !dies {
             return false;
         }
         if dies {
             self.cr.drop_reg(xa);
+            if rel {
+                self.cr.fixed_busy &= ~bit(ra);
+            }
         }
         self.cr.tmps &= ~bit(ra);
         self.cr.bind(x, ra);
@@ -1929,17 +1953,18 @@ extend Gen {
         for x in 0..ni {
             let t = b.insts[x];
             let calls = self.cr.cret[x];
+            let is_sib = calls && tail && self.cr.call_tail_shape(x as u32, t);
             let other = t.op == O_SYS && !sys_is_light(t.aux) || t.op == O_VASTART || t.op == O_VAARG;
             let getter = t.op == O_SYMADDR && !self.remat_inst(x as u32);
-            leaf = leaf && !calls && !other && !getter;
-            rare = rare && !(calls && !self.cr.rarec[x] && !(tail && self.cr.call_tail_shape(x as u32, t))) && !other;
+            leaf = leaf && !(calls && !is_sib) && !other && !getter;
+            rare = rare && !(calls && !self.cr.rarec[x] && !is_sib) && !other;
         }
         self.scr = if leaf {
-            XSCR_LEAF
+            self.xscr_leaf()
         } else if rare {
-            XSCR_RARE
+            self.xscr_rare()
         } else {
-            XSCR
+            self.xscr_base()
         };
         self.cr.want.truncate(0);
         for x in 0..n {
@@ -1982,13 +2007,15 @@ extend Gen {
         self.cr.plan_want_edges(true, []);
         self.cr.plan_agg_params();
         self.cr.plan_entry_partners([], [], []);
-        // Four+ of x0..x15 stay for temporaries (guarded per-block by `scap`); x9..x15 (7 regs) in call-bearing
-        // bodies, up to 12 in rare-call and leaf bodies (leaving x0, x1 and at least 2 others for temps).
-        let xs: u32 = ast::pick(self.scr == XSCR_LEAF || self.scr == XSCR_RARE, 12u32, 7u32);
-        // Twelve scratch homes of v16..v29 (the others, v30, v31 and v0..v7 stay for temporaries) and eight
-        // callee-saved ones, v8..v15, twenty in all.
-        let (xc, vc, vs) = (10u32, 8u32, 12u32);
-        gc::plan_block_calls(self, 4, 0, XALLOC.count_ones() as u32, true, Gen::clobbers);
+        // Four+ of x0..x15 stay for temporaries (guarded per-block by `scap`); x9..x15 (7 regs, +x18 on Linux)
+        // in call-bearing bodies, up to 12 (+1 on Linux) in rare-call and leaf bodies.
+        let xs: u32 = ast::pick(self.scr == self.xscr_leaf() || self.scr == self.xscr_rare(), 12u32, 7u32) + self.elf as u32;
+        // Scratch FP homes: v16..v29 (12 homes) in call-bearing bodies, plus v0..v7 (18 homes) in leaf bodies;
+        // and eight callee-saved ones, d8..d15.
+        let vs_set = ast::pick(leaf, vscr() | 0xFFu64 << 32, vscr());
+        let (xc, vc, vs) = (10u32, 8u32, ast::pick(leaf, 18u32, 12u32));
+        self.cr.lv.vjcap.truncate(0);
+        gc::plan_block_calls(self, 4, 0, self.xalloc().count_ones() as u32, true, Gen::clobbers);
         self.cr.lv.clob_at.truncate(0);
         let mut any_ipra = false;
         for i in 0..b.insts.len() {
@@ -2036,7 +2063,7 @@ extend Gen {
         if self.cr.lv.rcall.len() != 0 {
             let mut w: usize = 0;
             let nq = self.cr.lv.order.len();
-            let rc_mask = XSCR_LEAF;
+            let rc_mask = self.xscr_leaf();
             for p in 0..nq {
                 let a = self.cr.lv.rat[p] as usize;
                 let e = self.cr.lv.rat[p + 1] as usize;
@@ -2063,15 +2090,24 @@ extend Gen {
         let sets = lv::Sets {
             xc: XFIX,
             xs: self.scr,
-            xw: ast::pick(self.scr == XSCR, XSCR_RARE & ~XSCR, 0u64),
+            xw: ast::pick(self.scr == self.xscr_base(), self.xscr_rare() & ~self.xscr_base(), 0u64),
             vc: vfix(),
-            vs: vscr(),
-            xa: (0xFFu64 | 0xFFu64 << 32) & ~self.scr & ~ast::pick(self.scr == XSCR, XSCR_RARE, 0u64),
+            vs: vs_set,
+            xa: (0xFFu64 | 0xFFu64 << 32) & ~self.scr & ~vs_set & ~ast::pick(
+                self.scr == self.xscr_base(),
+                self.xscr_rare(),
+                0u64,
+            ),
             vu: 0,
             first: 0,
             pair: PAIRS,
         };
         self.cr.lv.greedy = unsafe (*self.cr.pkg).tail;
+        self.cr.lv.avoid = if self.ipra_clob != null && self.self_sym as usize < unsafe (*self.cr.pkg).ipra_avoid.len() {
+            unsafe (*self.cr.pkg).ipra_avoid[self.self_sym as usize]
+        } else {
+            0u64
+        };
         self.cr.lv.assign(
             b,
             &self.cr.want,
@@ -2363,7 +2399,7 @@ extend Gen {
     // Registers clobbered by a preserve-most call whose layout is in `self.cr.lay`: x0, x1, x16, x17,
     // x30, vector registers (standard AAPCS64), plus any GP argument/sret register x2..x8 written by this call.
     const fn pm_clob(self: &Self) u64 {
-        let mut m: u64 = bit(0) | bit(1) | bit(a::IP0 as u8) | bit(a::IP1 as u8) | bit(a::LR as u8) | 0xFFFFFFFFu64 << 32;
+        let mut m: u64 = bit(0) | bit(1) | bit(a::IP0 as u8) | bit(a::IP1 as u8) | self.x18_bit() | bit(a::LR as u8) | 0xFFFFFFFFu64 << 32;
         if self.cr.lay.ret.kind == ab::L_SRET {
             m |= bit(8);
         }
@@ -2384,7 +2420,7 @@ extend Gen {
     // Whether call `t` (preserve-most or IPRA) clobbers no register in `XSCR_RARE`.
     fn preserves_rare(self: &mut Self, t: Inst) bool {
         let clob = self.call_clob(t);
-        return clob != ~0u64 && (clob & XSCR_RARE) == 0;
+        return clob != ~0u64 && (clob & self.xscr_rare()) == 0;
     }
 
     fn call_tables(self: &mut Self) {
@@ -2491,7 +2527,7 @@ extend Gen {
     // The x registers a body whose homes may take x0..x8 (`scr`) holds as its parameters arrive: theirs and
     // the result pointer's.
     const fn entry_pins(self: &Self) u32 {
-        if self.scr == XSCR {
+        if self.scr == self.xscr_base() {
             return 0;
         }
         let b = self.cr.b();
@@ -2825,6 +2861,9 @@ extend Gen {
             self.reloc(a::R_TLSDESC_ADD, os, 0);
             self.emit(a::add_imm(true, 0, 0, 0));
             self.reloc(a::R_TLSDESC_CALL, os, 0);
+            self.call_at.push(self.code.len() as u32);
+            self.call_rd.push(bit(0) | bit(a::IP0 as u8) | bit(29) | bit(30));
+            self.call_clob.push(bit(0) | bit(a::IP0 as u8) | bit(a::IP1 as u8) | bit(30));
             self.emit(a::blr(a::IP0));
             self.emit(a::mrs_tp(a::IP1));
             self.emit(a::addsub_reg(true, 0, false, r, a::IP1, 0, 0, 0));
@@ -2839,6 +2878,9 @@ extend Gen {
             self.reloc(a::R_TLV_PAGEOFF12, os, 0);
             self.emit(a::ldst_uimm(a::M_X, true, 0, 0, 0));
             self.emit(a::ldst_uimm(a::M_X, true, a::IP0, 0, 0));
+            self.call_at.push(self.code.len() as u32);
+            self.call_rd.push(bit(0) | bit(a::IP0 as u8) | bit(29) | bit(30));
+            self.call_clob.push(bit(0) | bit(a::IP0 as u8) | bit(a::IP1 as u8) | bit(30));
             self.emit(a::blr(a::IP0));
             if r != 0 {
                 self.emit(a::mov_reg(true, r, 0));
@@ -2920,7 +2962,7 @@ extend Gen as Mover {
 
     fn scratch(self: &mut Self, m: Mv) Lc {
         let set = if !m.v {
-            XSCR
+            self.xscr_base()
         } else if m.bytes <= 16 {
             vscr()
         } else {
@@ -3094,7 +3136,7 @@ extend Gen as RegGen {
         let set = if vreg {
             valloc()
         } else {
-            XALLOC
+            self.xalloc()
         };
         let open = set & ~(self.cr.held | self.cr.lock | self.cr.tmps | self.cr.fixed_busy | forbid);
         let high = open & vscr();
@@ -3117,12 +3159,33 @@ extend Gen as gc::NativeGen {
         let set = if vreg {
             valloc()
         } else {
-            XALLOC
+            self.xalloc()
         };
         let open = set & ~(self.cr.lock | self.cr.tmps | self.cr.fixed_busy);
+        let av = self.cr.lv.avoid;
         let high = open & ~self.cr.held & vscr();
+        if vreg && (high & ~av) != 0 {
+            return (high & ~av).trailing_zeros() as u8;
+        }
         if vreg && high != 0 {
             return high.trailing_zeros() as u8;
+        }
+        // Prefer free caller-saved v0..v7 for temporaries before touching callee-saved d8..d15 (`loop_csv`).
+        if vreg {
+            let low_v = open & ~self.cr.held & 0xFFu64 << 32;
+            let low_pref = low_v & ~self.rparts;
+            if (low_pref & ~av) != 0 {
+                return (low_pref & ~av).trailing_zeros() as u8;
+            }
+            if low_pref != 0 {
+                return low_pref.trailing_zeros() as u8;
+            }
+            if (low_v & ~av) != 0 {
+                return (low_v & ~av).trailing_zeros() as u8;
+            }
+            if low_v != 0 {
+                return low_v.trailing_zeros() as u8;
+            }
         }
         let cv = if vreg {
             self.loop_csv(0)
@@ -3133,11 +3196,21 @@ extend Gen as gc::NativeGen {
             return cv;
         }
         let pref = open & ~self.cr.held & ~self.rparts;
-        if !vreg && self.scr != XSCR_LEAF && (pref & XSCR) != 0 {
-            return (pref & XSCR).trailing_zeros() as u8;
+        let xscr = self.xscr_base();
+        if !vreg && self.scr != self.xscr_leaf() && (pref & xscr & ~av) != 0 {
+            return (pref & xscr & ~av).trailing_zeros() as u8;
+        }
+        if !vreg && self.scr != self.xscr_leaf() && (pref & xscr) != 0 {
+            return (pref & xscr).trailing_zeros() as u8;
+        }
+        if (pref & ~av) != 0 {
+            return (pref & ~av).trailing_zeros() as u8;
         }
         if pref != 0 {
             return pref.trailing_zeros() as u8;
+        }
+        if (open & ~self.cr.held & ~av) != 0 {
+            return (open & ~self.cr.held & ~av).trailing_zeros() as u8;
         }
         if (open & ~self.cr.held) != 0 {
             return (open & ~self.cr.held).trailing_zeros() as u8;
@@ -3271,7 +3344,7 @@ extend Gen as gc::NativeGen {
             self.cr.va.index_mut(self.cr.cur as usize).clean = true;
         }
         gc::end_inst_pre(self);
-        let used = ((self.cr.lock | self.cr.tmps) & ~self.cr.fixed_busy & XALLOC).count_ones() as u32;
+        let used = ((self.cr.lock | self.cr.tmps) & ~self.cr.fixed_busy & self.xalloc()).count_ones() as u32;
         if used > 4 {
             assert(used <= self.need(self.cr.cur), "a64gen: an instruction takes more registers than `need`");
         }
@@ -3290,7 +3363,7 @@ extend Gen as gc::NativeGen {
             // At function entry before any call/link in an entry block with no loop back-edges,
             // `x30` already holds the return address — avoid the store-to-load forwarding stall
             // on `[x29, #8]` right after `stp x29, x30`.
-            if (self.cr.lv.def_blk[i as usize] == 0 && self.cr.lv.npred[0] == 0 || self.scr == XSCR_LEAF && !self.links()) && (self.cr.opf & lv::OP_ASM) == 0 && !self.calls_before(
+            if (self.cr.lv.def_blk[i as usize] == 0 && self.cr.lv.npred[0] == 0 || self.scr == self.xscr_leaf() && !self.links()) && (self.cr.opf & lv::OP_ASM) == 0 && !self.calls_before(
                 self.code.len() as u32,
             ) {
                 let rd = self.def(i);
@@ -3624,7 +3697,7 @@ extend Gen as gc::NativeGen {
     fn keeps_saved(self: &mut Self, i: u32) bool {
         let t = self.cr.b().insts[i as usize];
         let clob = self.call_clob(t);
-        let m = self.cr.held & self.cr.fixed_busy & (XSCR_LEAF | vscr() | vfix()) & clob;
+        let m = self.cr.held & self.cr.fixed_busy & (self.xscr_leaf() | vscr() | 0xFFu64 << 32 | vfix()) & clob;
         return gc::keeps_saved(&mut self.cr, i, m, vfix() & clob, 8);
     }
 
@@ -3635,7 +3708,11 @@ extend Gen as gc::NativeGen {
         }
         let t = self.cr.b().insts[i as usize];
         let clob = self.call_clob(t);
-        let m = self.cr.held & self.cr.fixed_busy & (XSCR_LEAF | vscr() | ast::pick(all, vfix(), 0u64)) & clob;
+        let m = self.cr.held & self.cr.fixed_busy & (self.xscr_leaf() | vscr() | 0xFFu64 << 32 | ast::pick(
+            all,
+            vfix(),
+            0u64,
+        )) & clob;
         let nx = gc::save_scratch_collect(self, i, m, 0, all);
         let n = self.cr.csave.len();
         if n != 0 {
@@ -4093,6 +4170,12 @@ extend Gen as gc::NativeGen {
         self.emit(a::mov_reg(false, rd, ast::pick(first, a::IP1, a::IP0)));
     }
 
+    fn tick_test_x(self: &mut Self, cmp_inst: u32, eq: bool) {
+        self.emit(a::cmp_imm(false, a::IP0, 0));
+        self.cr.cond = Cond { inst: cmp_inst, cc: ast::pick(eq, a::EQ, a::NE) };
+        self.stepped.push(cmp_inst);
+    }
+
     fn shrink_inst_x(self: &Self, i: u32, t: Inst) bool {
         let b = self.cr.b();
         return (Gen::clobbers(b, t) || t.op == O_VOP && !lv::reduces(t) || t.op == O_PANIC) && !(self.cr.tail_ok && (self.cr.mem_tail_shape(
@@ -4417,7 +4500,8 @@ extend Gen {
         self.const_rels.truncate(0);
         self.const_argm.truncate(0);
         self.call_at.truncate(0);
-        self.call_rw.truncate(0);
+        self.call_rd.truncate(0);
+        self.call_clob.truncate(0);
         self.landed = NONE;
         self.last_goto = NONE;
         self.used_fp_retaddr = false;
@@ -4442,7 +4526,7 @@ extend Gen {
             if self.shrink_tries < 1 && b.insts.len() as u32 <= lv::WARM_SIZE && place::shrink_expand_homeless(
                 &mut self.cr,
                 self.scr,
-                ast::pick(self.scr == XSCR_LEAF || self.scr == XSCR_RARE, 12u32, 7u32),
+                ast::pick(self.scr == self.xscr_leaf() || self.scr == self.xscr_rare(), 12u32, 7u32) + self.elf as u32,
             ) {
                 return self.reshrunk(s, local);
             }
@@ -4451,7 +4535,7 @@ extend Gen {
         // Variadic arguments and an over-aligned frame are reached through x29; inline assembly may name it.
         // `O_RETADDR` reads `x30` directly when in the entry block before any call, and only forces a frame
         // when it falls back to `[x29, #8]` (`used_fp_retaddr`).
-        self.frameless = !self.pm && unsafe (*self.cr.pkg).omit_fp && self.cr.max_align <= 16 && (self.cr.opf & (lv::OP_VASTART | lv::OP_ASM)) == 0;
+        self.frameless = unsafe (*self.cr.pkg).omit_fp && self.cr.max_align <= 16 && (self.cr.opf & (lv::OP_VASTART | lv::OP_ASM)) == 0;
         let mut stacked = false;
         for k in 0..self.cr.self_lay.locs.len() {
             let kd = self.cr.self_lay.locs[k].kind;
@@ -4459,7 +4543,7 @@ extend Gen {
         }
         // A try through sp fails on a frame that already holds slots or spills, or on a call that links
         // (`calls_before`): none is made then.
-        self.sp_args = stacked && self.frameless && !self.no_sp_args && self.cr.canary < 0 && !self.cr.shrink && self.cr.spill_base + self.cr.spill_top == 0 && !self.links();
+        self.sp_args = !self.pm && stacked && self.frameless && !self.no_sp_args && self.cr.canary < 0 && !self.cr.shrink && self.cr.spill_base + self.cr.spill_top == 0 && !self.links();
         self.frameless = self.frameless && (!stacked || self.sp_args);
         // The entry's code runs in the entry block, warm: its frame use fails the shrink-wrapped try.
         self.cr.pos = self.cr.lv.pos[0];
@@ -4679,7 +4763,8 @@ extend Gen {
     fn frame_layout(self: &mut Self) {
         let b = self.cr.b();
         let mut a16 = Vector::<bool>::new();
-        let (_, mut at) = gc::frame_layout_scan(self, &mut a16, false, 0);
+        let (out_sz, mut at) = gc::frame_layout_scan(self, &mut a16, false, 0);
+        self.out_size = out_sz;
         self.va_save = NONE;
         if !self.apple && (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 {
             // x0..x7 (64 bytes), then q0..q7 (128 bytes).
@@ -4730,7 +4815,7 @@ extend Gen {
         for k in 0..np {
             pins |= self.arrives(k);
         }
-        if self.scr != XSCR {
+        if self.scr != self.xscr_base() {
             self.cr.lock |= pins;
         } else {
             self.arr = pins;
@@ -4757,6 +4842,7 @@ extend Gen {
         self.cr.init_slot_aliases(self.cr.sret_off >= 0, 16);
         self.cr.plan_clean_z(true);
         self.arr = 0;
+        self.cr.lock = 0;
         self.cr.arr_at = if self.cr.lv.npred[0] == 0 {
             self.code.len() as u32
         } else {
@@ -4765,16 +4851,14 @@ extend Gen {
         return true;
     }
 
-    // The x registers parameter `k` of the signature arrives in.
+    // The x and v registers parameter `k` of the signature arrives in.
     const fn arrives(self: &Self, k: u32) u64 {
         let loc = self.cr.self_lay.locs[k as usize];
         let mut m: u64 = 0;
         if loc.kind == ab::L_REG || loc.kind == ab::L_REF_REG {
             for q in 0..loc.n as u32 {
                 let pa = self.cr.self_lay.parts[(loc.p0 + q) as usize];
-                if !pa.v {
-                    m |= bit(pa.reg);
-                }
+                m |= bit(pa.reg + ast::pick(pa.v, V0, 0));
             }
         }
         return m;
@@ -8976,25 +9060,30 @@ extend Gen {
 
     fn record_call_rw(self: &mut Self, t: Inst) {
         let b = self.cr.b();
-        let mut rd: u32 = 0x60070000u32 | ast::pick(self.cr.lay.ret.kind == ab::L_SRET, 1u32 << 8, 0u32);
+        let mut rd: u64 = 0x60070000u64 | ast::pick(self.cr.lay.ret.kind == ab::L_SRET, 1u64 << 8, 0u64);
         if self.cr.lay.unknown || (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 {
-            rd |= 0x1FFu32;
+            rd |= 0x1FFu64 | 0xFFu64 << 32;
         } else {
             for k in 0..self.cr.lay.locs.len() {
                 let al = self.cr.lay.locs[k];
                 if al.kind == ab::L_REG || al.kind == ab::L_REF_REG {
                     for q in 0..al.n as u32 {
                         let pa = self.cr.lay.parts[(al.p0 + q) as usize];
-                        if !pa.v && pa.reg < 31 {
-                            rd |= 1u32 << pa.reg as u32;
+                        if pa.v {
+                            if pa.reg < 32 {
+                                rd |= 1u64 << (32 + pa.reg) as u64;
+                            }
+                        } else if pa.reg < 31 {
+                            rd |= 1u64 << pa.reg as u64;
                         }
                     }
                 }
             }
         }
-        let clob = (self.call_clob(t) & 0x3FFFFu64) as u32;
+        let clob = self.call_clob(t) & (0x3FFFFu64 | self.x18_bit() | 0xFFFF00FFu64 << 32);
         self.call_at.push(self.code.len() as u32);
-        self.call_rw.push(clob as u64 << 32 | rd as u64);
+        self.call_rd.push(rd);
+        self.call_clob.push(clob);
     }
 
     fn sibling(self: &mut Self, i: u32, t: Inst) bool {
@@ -10206,9 +10295,9 @@ extend Gen {
                                 a::vmov(true, r2, src_r)
                             };
                         } else if m2 == a::M_VD {
-                            fw = a::fmov(true, r2, src_r);
+                            fw = ast::pick(src_r == r2, 0u32, a::fmov(true, r2, src_r));
                         } else if m2 == a::M_VS {
-                            fw = a::fmov(false, r2, src_r);
+                            fw = ast::pick(src_r == r2, 0u32, a::fmov(false, r2, src_r));
                         }
                         if fw == 0 {
                             self.p_remap[i] = self.p_out.len() as u32;
@@ -10562,27 +10651,53 @@ extend Gen {
         if n < 2 || (self.cr.opf & lv::OP_ASM) != 0 {
             return;
         }
-        // Compute exact mask of caller-saved GP registers dead on function return (`x0..x17` minus ABI return regs).
+        // Compute exact mask of caller-saved GP+FP registers dead on function return (`x0..x17[+x18]`, `v0..v7, v16..v31` minus ABI return regs).
         let rl = self.cr.self_lay.ret;
         let mut ret_gp: u64 = 0;
+        let mut ret_fp: u64 = 0;
         if rl.kind == ab::L_REG {
             for q in 0..rl.n as u32 {
                 let pa = self.cr.self_lay.parts[(rl.p0 + q) as usize];
-                if !pa.v && pa.reg < 31 {
+                if pa.v {
+                    if pa.reg < 32 {
+                        ret_fp |= 1u64 << (32 + pa.reg) as u64;
+                    }
+                } else if pa.reg < 31 {
                     ret_gp |= 1u64 << pa.reg as u64;
                 }
             }
         } else if rl.kind != ab::L_NONE {
             ret_gp = 0xFu64;
+            ret_fp = 0xFu64 << 32;
         }
-        self.mir_buf.dead_at_ret = 0x3FFFFu64 & ~ret_gp;
+        self.mir_buf.dead_at_ret = (0x3FFFFu64 | self.x18_bit()) & ~ret_gp | 0xFFFF00FFu64 << 32 & ~ret_fp;
+        self.mir_buf.is_pm = self.pm;
+        self.mir_buf.is_linux_x18 = self.elf;
         let canary_ok = self.cr.canary < 0 || self.cr.canary < self.cr.spill_base as i64 || self.cr.canary >= (self.cr.spill_base + self.cr.spill_top) as i64;
-        if !self.cr.shrink && (self.cr.opf & (lv::OP_ASM | lv::OP_VASTART)) == 0 && canary_ok && self.cr.spill_top != 0 {
-            self.mir_buf.spill_lo = self.cr.spill_base as i32;
-            self.mir_buf.spill_hi = (self.cr.spill_base + self.cr.spill_top) as i32;
+        if !self.cr.shrink && (self.cr.opf & (lv::OP_ASM | lv::OP_VASTART)) == 0 && self.va_save == NONE && canary_ok {
+            if self.cr.spill_top != 0 {
+                self.mir_buf.spill_lo = self.cr.spill_base as i32;
+                self.mir_buf.spill_hi = (self.cr.spill_base + self.cr.spill_top) as i32;
+            } else {
+                self.mir_buf.spill_lo = 0;
+                self.mir_buf.spill_hi = 0;
+            }
+            let (wlo, whi, wbad) = gc::postreg_slot_window(
+                &self.cr,
+                self.out_size,
+                self.cr.canary,
+                self.dit,
+                self.cr.sret_off,
+            );
+            self.mir_buf.local_lo = wlo;
+            self.mir_buf.local_hi = whi;
+            self.mir_buf.local_bad = wbad;
         } else {
             self.mir_buf.spill_lo = 0;
             self.mir_buf.spill_hi = 0;
+            self.mir_buf.local_lo = 0;
+            self.mir_buf.local_hi = 0;
+            self.mir_buf.local_bad = ~0u64;
         }
         let local_sz = self.cr.spill_base + self.cr.spill_top + 15 & ~15u32;
         let mut fp_np: u32 = 0;
@@ -10607,6 +10722,8 @@ extend Gen {
             0i32
         };
         self.mir_buf.used_fp_frame = false;
+        self.mir_buf.saved_csr = self.cr.csr;
+        self.mir_buf.avoid_mask = self.cr.lv.avoid;
         if self.cjt_hdr.len() == 0 {
             self.cleanup_branches();
         }
@@ -10615,13 +10732,14 @@ extend Gen {
             return;
         }
         self.rebuild_mir_meta(n);
-        fill(&mut self.mir_buf.call_rd, n, 0x600701FFu32);
-        fill(&mut self.mir_buf.call_clob, n, 0u32);
+        fill(&mut self.mir_buf.call_rd, n, 0x600701FFu64 | 0xFFu64 << 32);
+        fill(&mut self.mir_buf.call_clob, n, 0u64);
+        let full_cclob = 0x3FFFFu64 | self.x18_bit() | 0xFFFF00FFu64 << 32;
         for q in 0..self.call_at.len() {
             let at = self.call_at[q] as usize;
             if at < n {
-                self.mir_buf.call_rd[at] = self.call_rw[q] as u32;
-                self.mir_buf.call_clob[at] = (self.call_rw[q] >> 32) as u32;
+                self.mir_buf.call_rd[at] = self.call_rd[q];
+                self.mir_buf.call_clob[at] = self.call_clob[q];
             }
         }
         for q in 0..self.cr.rels.len() {
@@ -10630,18 +10748,23 @@ extend Gen {
             if at < n && r.kind == a::R_BRANCH26 {
                 let nm = self.cr.obj().name_of(r.sym);
                 if nm.starts_with("__sc_tk.") {
-                    self.mir_buf.call_rd[at] = 0x60000000u32;
-                    self.mir_buf.call_clob[at] = 0x30000u32;
+                    self.mir_buf.call_rd[at] = 0x60000000u64;
+                    self.mir_buf.call_clob[at] = 0x30000u64;
                 } else if nm.starts_with("__sc_pk.") {
-                    self.mir_buf.call_rd[at] = 0x60000000u32;
-                    self.mir_buf.call_clob[at] = 0x3FFFFu32;
+                    self.mir_buf.call_rd[at] = 0x60000000u64;
+                    self.mir_buf.call_clob[at] = full_cclob;
                 } else if nm.starts_with("__sc_ct.") {
-                    self.mir_buf.call_rd[at] = 0x60000000u32;
+                    self.mir_buf.call_rd[at] = 0x60000000u64;
                     if (self.p_flags[at] & PF_NORET) != 0 {
-                        self.mir_buf.call_clob[at] = 0x3FFFFu32;
+                        self.mir_buf.call_clob[at] = full_cclob;
                     }
-                } else if self.mir_buf.call_clob[at] == 0 && (nm == "memcpy" || nm == "memset" || nm == "memmove" || nm == "memcmp" || nm == "_memcpy" || nm == "_memset" || nm == "_memmove" || nm == "_memcmp") {
-                    self.mir_buf.call_clob[at] = 0x3FFFFu32;
+                } else if self.mir_buf.call_clob[at] == 0 && (nm == "memcpy" || nm == "memset" || nm == "memmove" || nm == "memcmp" || nm == "_memcpy" || nm == "_memset" || nm == "_memmove" || nm == "_memcmp" || nm.starts_with(
+                    "__sc_out.m",
+                ) || nm.starts_with("___sc_out.m")) {
+                    if nm.starts_with("__sc_out.m") || nm.starts_with("___sc_out.m") {
+                        self.mir_buf.call_rd[at] = 0x60000007u64;
+                    }
+                    self.mir_buf.call_clob[at] = full_cclob;
                 }
             }
         }
@@ -10650,6 +10773,15 @@ extend Gen {
                 self.used_fp_retaddr = true;
             }
             self.apply_code_remap(n);
+        }
+        // Shrink prologue CSR saves and stack frame when post-RA register/spill optimization freed them.
+        if !self.cr.shrink && !self.mir_buf.used_fp_frame && (self.cr.opf & (lv::OP_ASM | lv::OP_VASTART)) == 0 {
+            if self.mir_buf.used_regs != ~0u64 {
+                self.cr.csr &= self.mir_buf.used_regs & (XFIX | vfix());
+            }
+            if !self.pm && self.mir_buf.spill_cleared && self.cr.canary < 0 && self.cr.spill_top != 0 {
+                self.cr.spill_top = 0;
+            }
         }
         self.fold_pageoff();
         if self.cjt_hdr.len() == 0 {
@@ -10710,6 +10842,12 @@ extend Gen {
             let ow = self.cr.rels[q].at as usize;
             if ow <= n {
                 self.cr.rels.index_mut(q).at = self.p_remap[ow];
+            }
+        }
+        for q in 0..self.call_at.len() {
+            let ow = self.call_at[q] as usize;
+            if ow <= n {
+                self.call_at[q] = self.p_remap[ow];
             }
         }
         for q in 0..self.p_ibr.len() {
@@ -13343,11 +13481,33 @@ extend Gen {
         }
         let sw = self.cr.shrink;
         let csr_sw = sw && self.warm_sp;
+        let has_calls = self.calls_before(self.code.len() as u32);
+        // For `preserve_most` leaf bodies without calls or inline asm, save only `x2..x15` pairs written
+        // by the body (non-leaf bodies still save all 7 pairs because callees may clobber any of them).
+        let mut pm_pairs = StaticVector::<u32, 7>::new();
+        if self.pm {
+            let mut pm_wr: u64 = XSCR_RARE;
+            if !has_calls && (self.cr.opf & lv::OP_ASM) == 0 {
+                pm_wr = 0;
+                for k in 0..self.code.len() {
+                    let mi = mir::decode_minst(self.code[k], k as u32, false);
+                    if mi.op == mir::MO_OTHER && (mi.fl & 1) != 0 {
+                        pm_wr = XSCR_RARE;
+                        break;
+                    }
+                    pm_wr |= mi.wr & XSCR_RARE;
+                }
+            }
+            for q in 0..7u32 {
+                if (pm_wr >> (2 + 2 * q) as u64 & 3) != 0 {
+                    pm_pairs.push(2 + 2 * q);
+                }
+            }
+        }
+        let pm_bytes: u32 = 16 * pm_pairs.len() as u32;
         // A leaf body keeps its return address in x30: no frame record, and its frame from sp. The
         // compact unwind encoding's frameless form holds frames up to 65520 bytes.
-        let leaf = !self.pm && !csr_sw && self.frameless && !self.used_fp_retaddr && local <= 32768 && self.cr.canary < 0 && !self.calls_before(
-            self.code.len() as u32,
-        );
+        let leaf = !csr_sw && self.frameless && !self.used_fp_retaddr && local + pm_bytes <= 32768 && self.cr.canary < 0 && !has_calls;
         // The callee-saved registers in the pairs compact unwind names (x19/x20 to x27/x28, d8/d9 to
         // d14/d15), both of a pair when the body uses one: each pair below the last, its lower register 8
         // bytes higher (x19 at x29 - 8), as libunwind reads a frame. `xs` and `vs` hold each pair's lower
@@ -13394,12 +13554,13 @@ extend Gen {
             pro.push(a::add_imm(true, a::FP, a::SP, csr_bytes));
         }
         if leaf {
-            enc |= (csr_bytes + local) / 16 << 12;
+            enc |= (csr_bytes + pm_bytes + local) / 16 << 12;
         }
-        if self.pm {
-            pro.push(a::sub_imm(true, a::SP, a::SP, PM_BYTES));
-            for q in 0..7u32 {
-                pro.push(a::ldstp(a::M_X, false, 2, 2 + 2 * q, 3 + 2 * q, a::SP, 16 * q as i32));
+        if pm_bytes != 0 {
+            pro.push(a::sub_imm(true, a::SP, a::SP, pm_bytes));
+            for q in 0..pm_pairs.len() {
+                let r = pm_pairs[q];
+                pro.push(a::ldstp(a::M_X, false, 2, r, r + 1, a::SP, 16 * q as i32));
             }
         }
         // The locals, a page at a time past 4 KiB so each guard page is touched.
@@ -13493,13 +13654,7 @@ extend Gen {
             self.emit(a::bl(0));
         }
         // The epilogue.
-        if self.pm {
-            epi.push(a::sub_imm(true, a::SP, a::FP, csr_bytes + PM_BYTES));
-            for q in 0..7u32 {
-                epi.push(a::ldstp(a::M_X, true, 2, 2 + 2 * q, 3 + 2 * q, a::SP, 16 * q as i32));
-            }
-            epi.push(a::add_imm(true, a::SP, a::SP, PM_BYTES));
-        } else if leaf {
+        if leaf {
             let mut back = local;
             while back >= 4096 {
                 let pages = (back >> 12).min(4095);
@@ -13509,6 +13664,20 @@ extend Gen {
             if back != 0 {
                 epi.push(a::add_imm(true, a::SP, a::SP, back));
             }
+            if pm_bytes != 0 {
+                for q in 0..pm_pairs.len() {
+                    let r = pm_pairs[q];
+                    epi.push(a::ldstp(a::M_X, true, 2, r, r + 1, a::SP, 16 * q as i32));
+                }
+                epi.push(a::add_imm(true, a::SP, a::SP, pm_bytes));
+            }
+        } else if pm_bytes != 0 {
+            epi.push(a::sub_imm(true, a::SP, a::FP, csr_bytes + pm_bytes));
+            for q in 0..pm_pairs.len() {
+                let r = pm_pairs[q];
+                epi.push(a::ldstp(a::M_X, true, 2, r, r + 1, a::SP, 16 * q as i32));
+            }
+            epi.push(a::add_imm(true, a::SP, a::SP, pm_bytes));
         } else if local != 0 || self.cr.max_align > 16 || (self.cr.opf & lv::OP_ASM) != 0 {
             // `sp` back from x29: past the locals, an over-aligned frame or inline assembly's own moves.
             epi.push(a::sub_imm(true, a::SP, a::FP, csr_bytes));
@@ -15724,7 +15893,7 @@ extend Gen {
         let temp = own == NONE && (self.cr.tmps & bit(ra)) != 0;
         let dies = own == xa && self.cr.lv.uses[xa as usize] == 0 && self.cr.lv.end[xa as usize] == self.cr.pos && (!self.cr.lv.seg_val(
             xa,
-        ) || (self.cr.lv.solo[self.cr.pos as usize] & bit(ra)) != 0);
+        ) || self.cr.lv.releases_reg(self.cr.b(), self.cr.pos, self.cr.cur, xa, ra));
         return temp || dies;
     }
 
@@ -16833,6 +17002,7 @@ extend Gen {
     // output register goes to its address after. A clobbered callee-saved register is saved by the
     // prologue and, when it holds a value, around the statement.
     fn asm_inst(self: &mut Self, i: u32, t: Inst) bool {
+        let xa = self.xalloc();
         return gc::asm_inst(
             self,
             i,
@@ -16840,9 +17010,9 @@ extend Gen {
             false,
             clobber_reg,
             asm_operand_text,
-            XALLOC | valloc(),
+            xa | valloc(),
             XFIX | vfix(),
-            XALLOC,
+            xa,
             valloc(),
             a::IP0 as u8,
             V0 + 31,

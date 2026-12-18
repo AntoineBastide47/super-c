@@ -722,6 +722,17 @@ extend Promoter {
                 }
             }
         }
+        // On 32-bit wasm, promoting a large staging slot (> 64 B) with no scalar reads that is bulk-copied
+        // to an external pointer (e.g. `Box::new`) turns one `memory.copy` into many `v128` locals live
+        // across the allocation call.
+        if self.ptr == 4 {
+            for c in 0..self.copies.len() {
+                let cp = self.copies[c];
+                if cp.size > 64 && cp.sslot != NONE && cp.dslot == NONE && self.cand[cp.sslot as usize] && self.sloads[cp.sslot as usize] == 0 {
+                    self.cand[cp.sslot as usize] = false;
+                }
+            }
+        }
         for s in 0..ns {
             if self.cand[s] {
                 return true;

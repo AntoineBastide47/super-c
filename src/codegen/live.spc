@@ -505,6 +505,8 @@ pub(package) struct Live {
     pub(package) solo: Vector<u64>,
     // `seg_lists`'s scratch: per layout position, the registers more than one value holds or an edge writes.
     multi: Vector<u64>,
+    // Per layout position, the registers held across the block's exit edges (successor params or sunk stores).
+    edge_busy: Vector<u64>,
     /// Per value (the generator's, before `assign`; empty: none), the register an instruction reads it in
     /// (the result's register for a returned value), REG_NONE for none: the plan gives it that one when it
     /// can.
@@ -674,6 +676,11 @@ pub(package) struct Live {
     /// Per layout position, the general caller-saved registers `assign` may give out at once in that block
     /// (`Caps.xs` everywhere when empty).
     pub(package) scap: Vector<u32>,
+    /// Per layout position, the non-upper vector registers `assign` may give out at once in that block
+    /// (`Caps.vj - Caps.vu` everywhere when empty).
+    pub(package) vjcap: Vector<u32>,
+    /// Top-down call-register graph soft register avoidance mask (`codegen::reggraph`, 0: none).
+    pub(package) avoid: u64,
     pub(package) rpo: Vector<u32>, // per block, its reverse postorder number (NONE: unreachable)
     succ: Vector<u32>,
     stack: Vector<u32>,
@@ -2908,7 +2915,8 @@ extend Live {
             let x = b.insts[u as usize];
             let alu = x.op == O_ADD || x.op == O_SUB || x.op == O_AND || x.op == O_OR || x.op == O_XOR || x.op == O_MUL;
             let fp = is_float(t.ty) && x.op >= O_FADD && x.op <= O_FDIV && x.b == i;
-            if fp || !is_float(t.ty) && (x.op == O_ICMP || alu) && (x.a == i || x.b == i) {
+            let br_i8 = t.ty == T_I8 && (x.op == O_BR && x.a == i || x.op == O_SELECT && x.a == i && x.b != i && x.c != i);
+            if fp || br_i8 || !is_float(t.ty) && (x.op == O_ICMP || alu) && (x.a == i || x.b == i) {
                 break;
             }
             if writes_mem(x) {
@@ -2920,6 +2928,20 @@ extend Live {
             return false;
         }
         let x = b.insts[u as usize];
+        if t.ty == T_I8 && x.op == O_BR && x.a == i {
+            // Fold a single-use byte load directly into `cmpb $0, mem` on x86-64 when no edge passes it.
+            for e in [x.b, x.c] {
+                for q in 0..b.edge_nargs(e) {
+                    if self.arg(b, e, q) == i {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        if t.ty == T_I8 && x.op == O_SELECT && x.a == i && x.b != i && x.c != i {
+            return !self.pfold[u as usize];
+        }
         let o = ast::pick(x.a == i, x.b, x.a);
         if is_inst(o) && self.pfold[o as usize] || x.op == O_MUL && (is_const_val(b, o) || o == i) {
             return false;
@@ -6836,6 +6858,7 @@ extend Live {
         self.lcache_x = NONE;
         fill(&mut self.bmask, np, 0);
         fill(&mut self.solo, np, 0);
+        fill(&mut self.edge_busy, np, 0);
         fill(&mut self.base, np + 1, 0);
         for p in 0..np {
             self.base[p + 1] = self.base[p] + b.blocks[self.order[p] as usize].len;
@@ -7303,8 +7326,18 @@ extend Live {
                     }
                 }
                 // What the rare blocks' calls the value lives across cost it in a caller-saved register.
+                let xty = if x < b.insts.len() {
+                    b.insts[x].ty
+                } else if x < b.insts.len() + b.params.len() {
+                    b.params[x - b.insts.len()]
+                } else {
+                    T_I8
+                };
+                // AAPCS64 d8..d15 preserve only the low 8 bytes across calls: allow callee-saved FP/vector
+                // registers in `pick_kept` for scalar FP and <= 8B vectors, never for 16B vectors.
+                let kept_cs = sets.xc | ast::pick(!is_vec(xty) || type_bytes(xty, 8) <= 8, sets.vc, 0u64);
                 let mut rare: u64 = 0;
-                if rares && (pick_all & sets.xc) != 0 {
+                if rares && (pick_all & kept_cs) != 0 {
                     for i in 0..nl {
                         let q = self.lblk[i] as usize;
                         if self.rat[q] != self.rat[q + 1] {
@@ -7315,9 +7348,9 @@ extend Live {
                 // In call-bearing bodies, avoid spending a *fresh* callee-saved register for truly cold
                 // rare-block calls when a caller-saved register is available for the whole live range;
                 // an already-saved CSR (`cused`) costs nothing and saves `save_scratch` spills.
-                let cold_only = self.kc[np] != 0 && (pick_all & (sets.xs | sets.xw)) != 0 && (pick_all & sets.xc & cused) == 0 && rare < FREQ_ENTRY / 4;
+                let cold_only = self.kc[np] != 0 && (pick_all & (sets.xs | sets.xw | sets.vs)) != 0 && (pick_all & kept_cs & cused) == 0 && rare < FREQ_ENTRY / 4;
                 let r = if rare != 0 && !cold_only {
-                    self.pick_kept(pick_all, sets, cused, rare, bare >= self.save, pinm)
+                    self.pick_kept(pick_all, sets, kept_cs, cused, rare, bare >= self.save, pinm)
                 } else {
                     self.pick(pick_all, sets, cused, bare >= self.save, pinm)
                 };
@@ -7889,6 +7922,7 @@ extend Live {
         let ni = b.insts.len() as u32;
         fill(&mut self.sin_at, np + 1, 0);
         fill(&mut self.multi, np, 0);
+        fill(&mut self.edge_busy, np, 0);
         for s in 0..ns {
             let a = self.seg_a[s];
             let bit = 1u64 << self.seg_r[s] as u64;
@@ -7912,6 +7946,7 @@ extend Live {
                 let pp = self.pos[self.preds[i as usize] as usize];
                 if pp != NONE {
                     self.multi[pp as usize] |= bit;
+                    self.edge_busy[pp as usize] |= bit;
                 }
             }
         }
@@ -8103,7 +8138,9 @@ extend Live {
                 let ed = tmp_e[j];
                 let seg = tmp_s[j];
                 let q = tmp_q[j];
-                self.solo[q as usize] &= ~(1u64 << self.seg_r[seg as usize] as u64);
+                let sbit = 1u64 << self.seg_r[seg as usize] as u64;
+                self.solo[q as usize] &= ~sbit;
+                self.edge_busy[q as usize] |= sbit;
                 pairs_q.push(q);
                 pairs_e.push(ed);
                 pairs_s.push(seg);
@@ -8554,15 +8591,50 @@ extend Live {
         return self.wcount[last as usize] - self.wcount[first as usize] == self.ccount[last as usize] - self.ccount[first as usize];
     }
 
+    /// Whether releasing planned value `x` (holding register `r`) at instruction `cur` of block `q`
+    /// frees `r` for temporaries through the rest of block `q`: true for single-owner registers (`solo`),
+    /// and for multi-segment registers once no exit-edge use (`edge_busy`) or later segment in `q` needs `r`.
+    pub(package) const fn releases_reg(self: &Self, b: &Body, q: u32, cur: u32, x: u32, r: u8) bool {
+        let bit = 1u64 << r as u64;
+        if (self.solo[q as usize] & bit) != 0 {
+            return true;
+        }
+        if (self.edge_busy[q as usize] & bit) != 0 || q as usize + 1 >= self.sin_at.len() {
+            return false;
+        }
+        let k = self.order[q as usize];
+        let ni = b.insts.len() as u32;
+        let a = self.sin_at[q as usize];
+        let e = self.sin_at[q as usize + 1];
+        for j in a..e {
+            let s = self.sin[j as usize];
+            if self.seg_r[s as usize] != r {
+                continue;
+            }
+            let y = self.seg_x[s as usize];
+            if y == x {
+                continue;
+            }
+            if self.uses[y as usize] != 0 || self.end[y as usize] > q || y < ni && self.def_blk[y as usize] == k && y >= cur {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // The registers a value may be the first to hold in the block at layout position `q`, with those it
     // holds already (`bmask`): the caller-saved ones while the block's temporaries have theirs left
     // (`scap`) and the class has not its count (`caps`), all of them while the joint count allows.
     const fn addable(self: &Self, q: u32, caps: Caps, sets: Sets) u64 {
         let np = self.order.len();
         let a = self.bmask[q as usize];
+        // Split `sets.xa` into GP (low 32 bits) and FP (high 32 bits) so FP argument homes
+        // (`v0..v7`) neither inflate the GP scratch count `nw` nor get blocked by GP `scap`.
+        let xa_gp = sets.xa & 0xFFFFFFFFu64;
+        let xa_fp = sets.xa & ~0xFFFFFFFFu64;
         let nc = (a & sets.xc).count_ones() as u32;
         let ns = (a & sets.xs).count_ones() as u32;
-        let nw = (a & (sets.xw | sets.xa)).count_ones() as u32;
+        let nw = (a & (sets.xw | xa_gp)).count_ones() as u32;
         let mut m = a;
         let temps = self.scap.len() != np || ns + nw < self.scap[q as usize];
         // The block's own cap, when the generator gives one, stands for the body's.
@@ -8576,7 +8648,7 @@ extend Live {
             m |= sets.xs;
         }
         if temps && (self.jcap.len() != np || nc + ns + nw < self.jcap[q as usize]) {
-            m |= sets.xw | sets.xa;
+            m |= sets.xw | xa_gp;
         }
         if joint && nc < caps.xc {
             m |= sets.xc;
@@ -8584,14 +8656,23 @@ extend Live {
         let vc = (a & sets.vc).count_ones() as u32;
         let vs = (a & sets.vs).count_ones() as u32;
         let vu = (a & sets.vu).count_ones() as u32;
+        let va_fp = (a & xa_fp).count_ones() as u32;
         // The joint cap less the upper registers' is the other registers' own: the upper ones hold only
         // homes, so a home there leaves an instruction none of the registers it takes.
-        if vc + vs < caps.vj - caps.vu {
+        let vjc = if self.vjcap.len() == np {
+            self.vjcap[q as usize]
+        } else {
+            caps.vj - caps.vu
+        };
+        if vc + vs < vjc {
             if vs < caps.vs {
                 m |= sets.vs;
             }
             if vc < caps.vc {
                 m |= sets.vc;
+            }
+            if vc + vs + va_fp < vjc {
+                m |= xa_fp;
             }
         }
         if vu < caps.vu {
@@ -9180,12 +9261,21 @@ extend Live {
             return (best & 0xFF) as u8;
         }
         let s = mask & (sets.xs | sets.vs);
+        if (s & ~pinm & ~self.avoid) != 0 {
+            return (s & ~pinm & ~self.avoid).trailing_zeros() as u8;
+        }
         if (s & ~pinm) != 0 {
             return (s & ~pinm).trailing_zeros() as u8;
         }
         let wd = mask & sets.xw;
+        if (wd & ~pinm & ~self.avoid) != 0 {
+            return (wd & ~pinm & ~self.avoid).trailing_zeros() as u8;
+        }
         if (wd & ~pinm) != 0 {
             return (wd & ~pinm).trailing_zeros() as u8;
+        }
+        if ((s | wd) & ~self.avoid) != 0 {
+            return ((s | wd) & ~self.avoid).trailing_zeros() as u8;
         }
         if (s | wd) != 0 {
             return (s | wd).trailing_zeros() as u8;
@@ -9201,7 +9291,7 @@ extend Live {
             return (c & cused).trailing_zeros() as u8;
         }
         if c == 0 || !pay {
-            let wa = mask & (sets.xa & 0xFFFFFFFFu64);
+            let wa = mask & sets.xa;
             if wa != 0 {
                 return ast::pick((wa & ~pinm) != 0, (wa & ~pinm).trailing_zeros() as u8, wa.trailing_zeros() as u8);
             }
@@ -9211,20 +9301,17 @@ extend Live {
     }
 
     // `pick` for a value that the calls of rare blocks it lives across would save and load back in a
-    // caller-saved register, at `rare` (`rare_cost`): a callee-saved general register of `mask` instead when it
-    // costs less than that less the moves the best hint saves (`hq`); one the body saves already (`cused`)
-    // costs nothing, another `save` (LLVM's greedy allocator weighs a callee-saved register's first use
-    // against the spill weight of a split around a cold call the same way). Not a callee-saved vector
-    // register, whose bits past its low 8 bytes a callee need not keep (AAPCS64 d8..d15), where a rare
-    // call's save keeps the whole register.
-    const fn pick_kept(self: &Self, mask: u64, sets: Sets, cused: u64, rare: u64, pay: bool, pinm: u64) u8 {
+    // caller-saved register, at `rare` (`rare_cost`): a callee-saved register in `kept_cs` (`sets.xc`,
+    // plus `sets.vc` for scalar FP / <= 8B vectors) instead when it costs less than that less the moves
+    // the best hint saves (`hq`); one the body saves already (`cused`) costs nothing, another `save`.
+    const fn pick_kept(self: &Self, mask: u64, sets: Sets, kept_cs: u64, cused: u64, rare: u64, pay: bool, pinm: u64) u8 {
         let mut best: u64 = 0;
         for i in 0..self.hq.len() {
             if (mask >> (self.hq[i] & 0xFF) & 1) != 0 && self.hq[i] > best {
                 best = self.hq[i];
             }
         }
-        let c = mask & sets.xc;
+        let c = mask & kept_cs;
         if best != 0 && (c >> (best & 0xFF) & 1) != 0 {
             return (best & 0xFF) as u8;
         }

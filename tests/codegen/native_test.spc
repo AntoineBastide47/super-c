@@ -6281,9 +6281,9 @@ b4:
     // The whole body: its size (7), no locals, the code.
     let shm: [u8; 8] = [0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x74, 0x0B];
     assert(holds(&obj, shm[0..8]), "shm");
-    // local.get 0, i32.load, local.get 1, i32.load, local.tee, i32.eq.
-    let qeq: [u8; 13] = [0x20, 0x00, 0x28, 0x02, 0x00, 0x20, 0x01, 0x28, 0x02, 0x00, 0x22, 0x03, 0x46];
-    assert(holds(&obj, qeq[0..13]), "qeq");
+    // local.get 0, i32.load, local.get 1, i32.load, i32.eq (no dead `local.tee` on the second load).
+    let qeq: [u8; 11] = [0x20, 0x00, 0x28, 0x02, 0x00, 0x20, 0x01, 0x28, 0x02, 0x00, 0x46];
+    assert(holds(&obj, qeq[0..11]), "qeq");
     let drv = M"(#include <stdint.h>
 int32_t inord(int32_t);
 int32_t rev(int32_t);

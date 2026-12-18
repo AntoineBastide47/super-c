@@ -9,6 +9,7 @@
 //   5. ARM64 macro-op-fusion-safe critical-path local list scheduler
 //   6. Per-CSR shrink-wrap analysis & cross-function machine outlining helpers (Phase-2 hooks)
 import ast::ast as ast;
+import codegen::postreg as pr;
 import target::a64 as a;
 
 // Instruction operation classes (`MInst.op`).
@@ -31,6 +32,8 @@ pub(package) const MO_LDP: u8 = 15;
 pub(package) const MO_STP: u8 = 16;
 pub(package) const MO_FP: u8 = 17;
 pub(package) const MO_BR: u8 = 18;
+pub(package) const MO_ADR: u8 = 19;
+pub(package) const MO_SYS: u8 = 20;
 
 // Instruction property flags (`MInst.fl`).
 const MF_PIN: u16 = 1;
@@ -126,17 +129,22 @@ pub(package) struct MirBuf {
     pub(package) z_dirty: Vector<bool>,
     pub(package) l_in: Vector<u64>,
     pub(package) l_out: Vector<u64>,
-    pub(package) l_gen: Vector<u64>,
-    pub(package) l_pass: Vector<u64>,
-    pub(package) call_rd: Vector<u32>,
-    pub(package) call_clob: Vector<u32>,
+    pub(package) call_rd: Vector<u64>,
+    pub(package) call_clob: Vector<u64>,
     pub(package) spill_lo: i32,
     pub(package) spill_hi: i32,
+    pub(package) local_lo: i32,
+    pub(package) local_hi: i32,
+    pub(package) local_bad: u64,
+    pub(package) is_pm: bool,
+    pub(package) is_linux_x18: bool,
     pub(package) fp_delta: i32,
     pub(package) used_fp_frame: bool,
-    pub(package) sp_in: Vector<u64>,
-    pub(package) sp_out: Vector<u64>,
-    pub(package) sp_val: Vector<u8>,
+    pub(package) post: pr::PostBuf,
+    pub(package) saved_csr: u64,
+    pub(package) avoid_mask: u64,
+    pub(package) used_regs: u64,
+    pub(package) spill_cleared: bool,
 }
 
 extend MirStats {
@@ -185,17 +193,25 @@ extend MirBuf {
             z_bhi: Vector::<u32>::new(),
             z_iblk: Vector::<u32>::new(),
             z_in: Vector::<u8>::new(),
+            z_dirty: Vector::<bool>::new(),
             l_in: Vector::<u64>::new(),
             l_out: Vector::<u64>::new(),
-            call_rd: Vector::<u32>::new(),
-            call_clob: Vector::<u32>::new(),
+            call_rd: Vector::<u64>::new(),
+            call_clob: Vector::<u64>::new(),
             spill_lo: 0,
             spill_hi: 0,
+            local_lo: 0,
+            local_hi: 0,
+            local_bad: ~0u64,
+            is_pm: false,
+            is_linux_x18: false,
             fp_delta: 0,
             used_fp_frame: false,
-            sp_in: Vector::<u64>::new(),
-            sp_out: Vector::<u64>::new(),
-            sp_val: Vector::<u8>::new(),
+            post: pr::PostBuf::new(),
+            saved_csr: 0,
+            avoid_mask: 0,
+            used_regs: ~0u64,
+            spill_cleared: false,
         };
     }
 }
@@ -537,7 +553,7 @@ pub(package) const fn decode_minst(w: u32, src: u32, pinned: bool) MInst {
                 gbit(rt, false),
                 0,
                 MF_PIN | MF_VOL,
-                MO_OTHER,
+                MO_SYS,
                 2,
                 rt as u8,
                 NO_REG,
@@ -711,6 +727,49 @@ pub(package) const fn decode_minst(w: u32, src: u32, pinned: bool) MInst {
                 sub,
             );
         }
+        // Acquire/release atomic loads (`ldapr`, `ldar`) and store (`stlr`).
+        if (w & 0x3FFFFC00) == 0x38BFC000 || (w & 0x3FFFFC00) == 0x08DFFC00 {
+            let rt = w & 31;
+            let rn = w >> 5 & 31;
+            let sz = w >> 30 & 3;
+            return make_inst(
+                w,
+                src,
+                gbit(rn, true),
+                gbit(rt, false),
+                0,
+                MF_PIN | MF_LOAD | MF_VOL | ast::pick(sz == 3, MF_SF64, 0u16),
+                MO_LDR,
+                4,
+                rt as u8,
+                NO_REG,
+                rn as u8,
+                NO_REG,
+                sz as u8,
+                6,
+            );
+        }
+        if (w & 0x3FFFFC00) == 0x089FFC00 {
+            let rt = w & 31;
+            let rn = w >> 5 & 31;
+            let sz = w >> 30 & 3;
+            return make_inst(
+                w,
+                src,
+                gbit(rn, true) | gbit(rt, false),
+                0,
+                0,
+                MF_PIN | MF_STORE | MF_VOL | ast::pick(sz == 3, MF_SF64, 0u16),
+                MO_STR,
+                1,
+                rt as u8,
+                NO_REG,
+                rn as u8,
+                NO_REG,
+                sz as u8,
+                6,
+            );
+        }
         return make_inst(w, src, 0, 0, 0, MF_PIN | MF_VOL, MO_OTHER, 4, NO_REG, NO_REG, NO_REG, NO_REG, 0, 0);
     }
 
@@ -720,7 +779,7 @@ pub(package) const fn decode_minst(w: u32, src: u32, pinned: bool) MInst {
         let rn = w >> 5 & 31;
         let sf = (w & 0x80000000) != 0;
         let sf_fl: u16 = ast::pick(sf, MF_SF64, 0u16);
-        // `adr` / `adrp` (always pinned).
+        // `adr` / `adrp` (always pinned, pure GP reg-def without unknown-mem barrier).
         if (w & 0x1F000000) == 0x10000000 {
             return make_inst(
                 w,
@@ -729,7 +788,7 @@ pub(package) const fn decode_minst(w: u32, src: u32, pinned: bool) MInst {
                 gbit(rd, false),
                 0,
                 MF_PIN | MF_SF64,
-                MO_OTHER,
+                MO_ADR,
                 1,
                 rd as u8,
                 NO_REG,
@@ -1718,7 +1777,7 @@ const fn inst_zbits(mi: MInst, zbits: &[u8; 32]) u8 {
             }
         }
     }
-    if mi.op == MO_OTHER && ((w & 0x3FFFFC00) == 0x38BFC000 || (w & 0x3FFFFC00) == 0x08DFFC00) {
+    if (mi.op == MO_OTHER || mi.op == MO_LDR && mi.sub == 6) && ((w & 0x3FFFFC00) == 0x38BFC000 || (w & 0x3FFFFC00) == 0x08DFFC00) {
         // `ldapr` / `ldar` unsigned atomic loads zero-extend narrow widths.
         let sz = w >> 30;
         if sz == 0 {
@@ -2102,6 +2161,169 @@ const fn decode_mov_const(mi: MInst) (u8, u64, u32) {
     return (0, 0, 0);
 }
 
+const fn kill_vcopy_reg(vcopy_of: &mut [u8; 32], vcopy_w: &mut [u8; 32], r: u32) {
+    vcopy_of[r as usize] = NO_REG;
+    vcopy_w[r as usize] = 0;
+    for k in 0..32usize {
+        if vcopy_of[k] == r as u8 {
+            vcopy_of[k] = NO_REG;
+            vcopy_w[k] = 0;
+        }
+    }
+}
+
+const fn vsub_reg(vcopy_of: &[u8; 32], vcopy_w: &[u8; 32], r: u32, req_w: u8) u32 {
+    let mut cur = r;
+    for _ in 0..4u32 {
+        let p = vcopy_of[cur as usize];
+        if p >= 32 || vcopy_w[cur as usize] < req_w {
+            break;
+        }
+        cur = p;
+    }
+    return cur;
+}
+
+const fn forward_fp_operands(mi: MInst, vcopy_of: &[u8; 32], vcopy_w: &[u8; 32]) (bool, u32) {
+    let mut w = mi.w;
+    let mut ch = false;
+    if mi.op == MO_MOV && (mi.fl & MF_FP) != 0 {
+        if mi.sub == 1 {
+            let rn = w >> 5 & 31;
+            let req_w: u8 = ast::pick((mi.fl & MF_SF64) != 0, 2u8, 1u8);
+            let nr = vsub_reg(vcopy_of, vcopy_w, rn, req_w);
+            if nr != rn {
+                w = w & ~(31u32 << 5) | nr << 5;
+                ch = true;
+            }
+        } else if mi.sub == 2 {
+            let rn = w >> 5 & 31;
+            let req_w: u8 = ast::pick((mi.fl & MF_SF64) != 0, 3u8, 2u8);
+            let nr = vsub_reg(vcopy_of, vcopy_w, rn, req_w);
+            if nr != rn {
+                w = w & ~(31u32 << 5) & ~(31u32 << 16) | nr << 5 | nr << 16;
+                ch = true;
+            }
+        }
+        return (ch, w);
+    }
+    if mi.op == MO_FP {
+        if (mi.sub == 0 || mi.sub == 6) && mi.sz <= 1 {
+            let rn = w >> 5 & 31;
+            let req_w: u8 = ast::pick(mi.sz == 1, 2u8, 1u8);
+            let nr = vsub_reg(vcopy_of, vcopy_w, rn, req_w);
+            if nr != rn {
+                w = w & ~(31u32 << 5) | nr << 5;
+                ch = true;
+            }
+        } else if (mi.sub == 2 || mi.sub == 3) && mi.sz <= 1 {
+            let req_w: u8 = ast::pick(mi.sz == 1, 2u8, 1u8);
+            let rn = w >> 5 & 31;
+            let nr = vsub_reg(vcopy_of, vcopy_w, rn, req_w);
+            if nr != rn {
+                w = w & ~(31u32 << 5) | nr << 5;
+                ch = true;
+            }
+            if mi.rm != NO_REG {
+                let rm = w >> 16 & 31;
+                let nm = vsub_reg(vcopy_of, vcopy_w, rm, req_w);
+                if nm != rm {
+                    w = w & ~(31u32 << 16) | nm << 16;
+                    ch = true;
+                }
+            }
+        } else if mi.sub == 4 && mi.sz <= 1 {
+            let req_w: u8 = ast::pick(mi.sz == 1, 2u8, 1u8);
+            let rn = w >> 5 & 31;
+            let nr = vsub_reg(vcopy_of, vcopy_w, rn, req_w);
+            if nr != rn {
+                w = w & ~(31u32 << 5) | nr << 5;
+                ch = true;
+            }
+            let rm = w >> 16 & 31;
+            let nm = vsub_reg(vcopy_of, vcopy_w, rm, req_w);
+            if nm != rm {
+                w = w & ~(31u32 << 16) | nm << 16;
+                ch = true;
+            }
+            let ra = w >> 10 & 31;
+            let na = vsub_reg(vcopy_of, vcopy_w, ra, req_w);
+            if na != ra {
+                w = w & ~(31u32 << 10) | na << 10;
+                ch = true;
+            }
+        } else if mi.sub == 7 {
+            let rn = w >> 5 & 31;
+            let nr = vsub_reg(vcopy_of, vcopy_w, rn, 3u8);
+            if nr != rn {
+                w = w & ~(31u32 << 5) | nr << 5;
+                ch = true;
+            }
+            let rm = w >> 16 & 31;
+            let nm = vsub_reg(vcopy_of, vcopy_w, rm, 3u8);
+            if nm != rm {
+                w = w & ~(31u32 << 16) | nm << 16;
+                ch = true;
+            }
+        } else if mi.sub == 8 {
+            let rn = w >> 5 & 31;
+            let nr = vsub_reg(vcopy_of, vcopy_w, rn, 3u8);
+            if nr != rn {
+                w = w & ~(31u32 << 5) | nr << 5;
+                ch = true;
+            }
+        }
+        return (ch, w);
+    }
+    if mi.op == MO_CSEL && (mi.fl & MF_FP) != 0 {
+        let fty = w >> 22 & 3;
+        if fty <= 1 {
+            let req_w: u8 = ast::pick(fty == 1, 2u8, 1u8);
+            let rn = w >> 5 & 31;
+            let nr = vsub_reg(vcopy_of, vcopy_w, rn, req_w);
+            if nr != rn {
+                w = w & ~(31u32 << 5) | nr << 5;
+                ch = true;
+            }
+            let rm = w >> 16 & 31;
+            let nm = vsub_reg(vcopy_of, vcopy_w, rm, req_w);
+            if nm != rm {
+                w = w & ~(31u32 << 16) | nm << 16;
+                ch = true;
+            }
+        }
+        return (ch, w);
+    }
+    if (mi.op == MO_STR || mi.op == MO_STP) && (mi.fl & MF_FP) != 0 {
+        let req_w: u8 = if mi.sz == a::M_VS as u8 {
+            1u8
+        } else if mi.sz == a::M_VD as u8 {
+            2u8
+        } else if mi.sz == a::M_VQ as u8 {
+            3u8
+        } else {
+            4u8
+        };
+        if req_w <= 3 {
+            let rt1 = w & 31;
+            let n1 = vsub_reg(vcopy_of, vcopy_w, rt1, req_w);
+            if n1 != rt1 {
+                w = w & ~31u32 | n1;
+                ch = true;
+            }
+            if mi.op == MO_STP {
+                let rt2 = w >> 10 & 31;
+                let n2 = vsub_reg(vcopy_of, vcopy_w, rt2, req_w);
+                if n2 != rt2 {
+                    w = w & ~(31u32 << 10) | n2 << 10;
+                    ch = true;
+                }
+            }
+        }
+    }
+    return (ch, w);
+}
+
 fn pass1_segment(
     insts: &mut Vector<MInst>,
     flags: []u8,
@@ -2118,6 +2340,8 @@ fn pass1_segment(
     let mut changed = false;
     let mut copy_of: [u8; 32] = [NO_REG; 32];
     let mut copy32: [u8; 32] = [NO_REG; 32];
+    let mut vcopy_of: [u8; 32] = [NO_REG; 32];
+    let mut vcopy_w: [u8; 32] = [0; 32];
     let mut zbits: [u8; 32] = *zbits_io;
     let mut zero_mask: u32 = 0;
     let mut k_mask: u32 = 0;
@@ -2152,12 +2376,26 @@ fn pass1_segment(
         // Check redundant self-move / redundant zero-ext / redundant zero-load before rewriting.
         if mi.op == MO_MOV {
             if (mi.fl & MF_FP) != 0 {
-                // 128-bit `vmov vR.16b, vR.16b` is a pure no-op.
-                if mi.sub == 2 && (mi.fl & MF_SF64) != 0 && mi.dst == mi.rn {
+                // 128-bit `vmov vR.16b, vR.16b` is a pure no-op; also eliminate exact duplicate `vmov`/`fmov`.
+                if mi.sub == 2 && (mi.fl & MF_SF64) != 0 && (mi.dst == mi.rn || mi.dst < 32 && mi.rn < 32 && vsub_reg(
+                    &vcopy_of,
+                    &vcopy_w,
+                    mi.dst,
+                    3,
+                ) == vsub_reg(&vcopy_of, &vcopy_w, mi.rn, 3)) {
                     insts.index_mut(i).fl |= MF_DEAD;
                     stats.mov_elim += 1;
                     changed = true;
                     continue;
+                }
+                if mi.sub == 1 && mi.dst < 32 && mi.rn < 32 {
+                    let mw: u8 = ast::pick((mi.fl & MF_SF64) != 0, 2u8, 1u8);
+                    if vcopy_of[mi.dst as usize] == mi.rn && vcopy_w[mi.dst as usize] == mw {
+                        insts.index_mut(i).fl |= MF_DEAD;
+                        stats.mov_elim += 1;
+                        changed = true;
+                        continue;
+                    }
                 }
             } else if (w & 0x7FE0FFE0) == 0x2A0003E0 {
                 let rd = w & 31;
@@ -2386,7 +2624,7 @@ fn pass1_segment(
             }
         }
 
-        // Forward copies and known-zero registers into `mi`'s operands.
+        // Forward copies and known-zero registers into `mi`'s operands (GP and FP/SIMD).
         let (fwd, fw) = forward_operands(mi, &copy_of, &copy32, zero_mask);
         if fwd {
             mi = decode_minst(fw, mi.src, false);
@@ -2398,6 +2636,20 @@ fn pass1_segment(
                 let rd = fw & 31;
                 let rm = fw >> 16 & 31;
                 if rd < 31 && rd == rm && ((mi.fl & MF_SF64) != 0 || zbits[rd as usize] != 0 && zbits[rd as usize] <= 32) {
+                    insts.index_mut(i).fl |= MF_DEAD;
+                    stats.mov_elim += 1;
+                    continue;
+                }
+            }
+        }
+        if mi.rd >> 32 != 0 {
+            let (vfwd, vfw) = forward_fp_operands(mi, &vcopy_of, &vcopy_w);
+            if vfwd {
+                mi = decode_minst(vfw, mi.src, false);
+                insts[i] = mi;
+                stats.copy_prop += 1;
+                changed = true;
+                if mi.op == MO_MOV && (mi.fl & MF_FP) != 0 && mi.sub == 2 && (mi.fl & MF_SF64) != 0 && mi.dst == mi.rn {
                     insts.index_mut(i).fl |= MF_DEAD;
                     stats.mov_elim += 1;
                     continue;
@@ -2508,6 +2760,81 @@ fn pass1_segment(
                 }
             }
         }
+        let fp_wr = (mi.wr >> 32) as u32;
+        if fp_wr != 0 {
+            if mi.op == MO_MOV && (mi.fl & MF_FP) != 0 && (mi.sub == 1 || mi.sub == 2) && mi.dst < 32 && mi.rn < 32 {
+                let rd = mi.dst as u32;
+                let rn = mi.rn as u32;
+                let mw: u8 = if mi.sub == 2 {
+                    ast::pick((mi.fl & MF_SF64) != 0, 3u8, 2u8)
+                } else {
+                    ast::pick((mi.fl & MF_SF64) != 0, 2u8, 1u8)
+                };
+                let root = vsub_reg(&vcopy_of, &vcopy_w, rn, mw);
+                kill_vcopy_reg(&mut vcopy_of, &mut vcopy_w, rd);
+                if root != rd {
+                    vcopy_of[rd as usize] = root as u8;
+                    vcopy_w[rd as usize] = mw;
+                }
+            } else {
+                let mut vm = fp_wr;
+                while vm != 0 {
+                    let vr = vm.trailing_zeros() as u32;
+                    vm &= vm - 1;
+                    kill_vcopy_reg(&mut vcopy_of, &mut vcopy_w, vr);
+                }
+            }
+        }
+    }
+
+    // Demand-driven `mov wA, wA` elimination: delete 32-bit zero-extension self-moves whose upper
+    // 32 bits are never observed before `A` is overwritten or dead.
+    for i in lo..hi {
+        let mi = insts[i];
+        if (mi.fl & (MF_DEAD | MF_PIN | MF_FP | MF_SF64)) != 0 || mi.op != MO_MOV || (mi.w & 0xFFE0FFE0) != 0x2A0003E0 {
+            continue;
+        }
+        let rd = mi.w & 31;
+        let rm = mi.w >> 16 & 31;
+        if rd >= 31 || rd != rm {
+            continue;
+        }
+        let bit_a = gbit(rd, false);
+        let mut ok32 = true;
+        let mut killed = false;
+        for k in i + 1..hi {
+            let mk = insts[k];
+            if (mk.fl & MF_DEAD) != 0 {
+                continue;
+            }
+            if (mk.rd & bit_a) != 0 {
+                let alu32 = (mk.fl & (MF_SF64 | MF_LOAD | MF_STORE | MF_CALL | MF_PIN | MF_FP)) == 0 && (mk.op == MO_MOV || mk.op == MO_ALU_IMM || mk.op == MO_ALU_REG || mk.op == MO_BITF || mk.op == MO_CSEL || mk.op == MO_MUL || mk.op == MO_DP1 || mk.op == MO_DP2);
+                let str32 = mk.op == MO_STR && (mk.fl & (MF_FP | MF_WB | MF_PIN)) == 0 && (mk.sz == a::M_B as u8 || mk.sz == a::M_H as u8 || mk.sz == a::M_W as u8) && mk.rn != rd as u8 && mk.rm != rd as u8;
+                if !alu32 && !str32 {
+                    ok32 = false;
+                    break;
+                }
+            }
+            if (mk.wr & bit_a) != 0 {
+                killed = true;
+                break;
+            }
+        }
+        if ok32 && !killed {
+            if (live_at_hi & bit_a) == 0 {
+                killed = true;
+            } else if hi < insts.len() && (flags[hi] & 1) == 0 {
+                let mh = insts[hi];
+                if mh.op == MO_BR && (mh.sub == 2 || mh.sub == 3) && (mh.fl & MF_SF64) == 0 && mh.dst == rd as u8 && (live_after_br & bit_a) == 0 {
+                    killed = true;
+                }
+            }
+        }
+        if ok32 && killed {
+            insts.index_mut(i).fl |= MF_DEAD;
+            stats.mov_elim += 1;
+            changed = true;
+        }
     }
 
     // Also forward copies into a trailing `cbz`/`cbnz`/`tbz`/`tbnz` at `hi` if it is not a branch target.
@@ -2546,13 +2873,13 @@ fn pass1_segment(
             continue;
         }
         let pure = (mj.fl & (MF_PIN | MF_LOAD | MF_STORE | MF_WB | MF_BRANCH | MF_CALL | MF_VOL)) == 0;
-        let dead_sp_load = (mj.fl & (MF_PIN | MF_LOAD | MF_STORE | MF_WB | MF_BRANCH | MF_CALL | MF_VOL | MF_FP | MF_WFLAGS)) == MF_LOAD && (mj.op == MO_LDR || mj.op == MO_LDP) && (mj.sub == MS_UIMM || mj.sub == MS_UNSC) && mj.rn == a::SP as u8 && mj.wr != 0 && (mj.wr & ~0x7FFFFFFFu64) == 0;
+        let dead_sp_load = (mj.fl & (MF_PIN | MF_LOAD | MF_STORE | MF_WB | MF_BRANCH | MF_CALL | MF_VOL | MF_WFLAGS)) == MF_LOAD && (mj.op == MO_LDR || mj.op == MO_LDP) && (mj.sub == MS_UIMM || mj.sub == MS_UNSC) && mj.rn == a::SP as u8 && mj.wr != 0 && (mj.wr & SP_BIT) == 0;
         let writes_reg = mj.wr != 0;
         let writes_fl = (mj.fl & MF_WFLAGS) != 0;
         let mut reg_dead = !writes_reg || (mj.wr & ~overwritten) == 0;
-        if !reg_dead && (pure || dead_sp_load) && !writes_fl && (mj.wr & SP_BIT) == 0 && (mj.wr & ~0x7FFFFFFFu64) == 0 && (mj.wr & live_rd) == 0 {
+        if !reg_dead && (pure || dead_sp_load) && !writes_fl && (mj.wr & SP_BIT) == 0 && (mj.wr & live_rd) == 0 {
             let single_wr = (mj.wr & mj.wr - 1) == 0;
-            reg_dead = (mj.wr & live_at_hi) == 0 || pure && single_wr && (mj.op == MO_CSEL || mj.op == MO_MOV || mj.op == MO_MOVK) && reg_dead_from(
+            reg_dead = (mj.wr & live_at_hi) == 0 || pure && single_wr && (mj.wr & ~0x7FFFFFFFu64) == 0 && (mj.op == MO_CSEL || mj.op == MO_MOV || mj.op == MO_MOVK) && reg_dead_from(
                 insts,
                 flags,
                 fix_tgt,
@@ -2636,6 +2963,10 @@ fn pass1_segment(
                 continue;
             }
             if (mp.fl & MF_PIN) != 0 {
+                if mp.op == MO_ADR && (mp.wr & (rbit | dbit)) == 0 {
+                    steps += 1;
+                    continue;
+                }
                 break;
             }
             if (mp.wr & rbit) != 0 {
@@ -3372,6 +3703,9 @@ fn pass2_segment(
                 continue;
             }
             if (mp.fl & MF_PIN) != 0 {
+                if mp.op == MO_ADR && (mp.wr & rbit) == 0 {
+                    continue;
+                }
                 break;
             }
             if (mp.wr & rbit) != 0 {
@@ -5064,10 +5398,10 @@ const fn fwd_store_word(m1: u32, r1: u32, r2: u32) u32 {
         return ast::pick(r1 == r2, 0u32, a::vmov(true, r2, r1));
     }
     if m1 == a::M_VD {
-        return a::fmov(true, r2, r1);
+        return ast::pick(r1 == r2, 0u32, a::fmov(true, r2, r1));
     }
     if m1 == a::M_VS {
-        return a::fmov(false, r2, r1);
+        return ast::pick(r1 == r2, 0u32, a::fmov(false, r2, r1));
     }
     return 0xFFFFFFFF;
 }
@@ -5117,6 +5451,7 @@ fn pass3_segment(
     z_iblk: []u32,
     lo: usize,
     hi: usize,
+    live_at_hi: u64,
     stats: &mut MirStats,
 ) (bool, u64) {
     let mut changed = false;
@@ -5187,23 +5522,50 @@ fn pass3_segment(
             if mj.op == MO_BR && (mj.sub == 1 || mj.sub == 2 || mj.sub == 3) {
                 continue;
             }
-            if (mj.fl & MF_PIN) != 0 {
+            if (mj.fl & MF_PIN) != 0 && mj.op != MO_ADR {
                 break;
             }
             if (mj.fl & (MF_LOAD | MF_WB)) == MF_LOAD {
                 let (ok2, m2, load2, r2, rn2, off2) = decode_single_ldst(mj.w);
-                if ok2 && load2 && m2 == m1 && rn2 == rn1 {
+                if ok2 && load2 && rn2 == rn1 && (m2 == m1 || m1 == a::M_X && (m2 == a::M_VD || m2 == a::M_VS) || m1 == a::M_W && m2 == a::M_VS || m1 == a::M_VD && m2 == a::M_X || m1 == a::M_VS && m2 == a::M_W) {
                     let mut hit = false;
                     let mut src_r: u32 = 0;
-                    if alive_a && off2 == off1 {
-                        hit = true;
-                        src_r = r1a;
-                    } else if alive_b && off2 == off1 + sz1 {
-                        hit = true;
-                        src_r = r1b;
+                    let mut xbank_zero_vs = false;
+                    if m2 == m1 || m1 == a::M_X && m2 == a::M_VD || m1 == a::M_W && m2 == a::M_VS || m1 == a::M_VD && m2 == a::M_X || m1 == a::M_VS && m2 == a::M_W {
+                        if alive_a && off2 == off1 {
+                            hit = true;
+                            src_r = r1a;
+                        } else if alive_b && off2 == off1 + sz1 {
+                            hit = true;
+                            src_r = r1b;
+                        }
+                    } else if m1 == a::M_X && m2 == a::M_VS {
+                        if alive_a && r1a == 31 && (off2 == off1 || off2 == off1 + 4) {
+                            hit = true;
+                            src_r = 31;
+                            xbank_zero_vs = true;
+                        } else if alive_b && r1b == 31 && (off2 == off1 + 8 || off2 == off1 + 12) {
+                            hit = true;
+                            src_r = 31;
+                            xbank_zero_vs = true;
+                        }
                     }
                     if hit {
-                        let fw = fwd_store_word(m1, src_r, r2);
+                        let fw = if m2 == m1 {
+                            fwd_store_word(m1, src_r, r2)
+                        } else if xbank_zero_vs {
+                            a::fmov_gv(false, true, r2, a::ZR)
+                        } else if m1 == a::M_X && m2 == a::M_VD {
+                            a::fmov_gv(true, true, r2, src_r)
+                        } else if m1 == a::M_W && m2 == a::M_VS {
+                            a::fmov_gv(false, true, r2, src_r)
+                        } else if m1 == a::M_VD && m2 == a::M_X && r2 < 31 {
+                            a::fmov_gv(true, false, r2, src_r)
+                        } else if m1 == a::M_VS && m2 == a::M_W && r2 < 31 {
+                            a::fmov_gv(false, false, r2, src_r)
+                        } else {
+                            0xFFFFFFFFu32
+                        };
                         let src_bit = if fp {
                             vbit(src_r)
                         } else if src_r < 31 {
@@ -5289,6 +5651,66 @@ fn pass3_segment(
                                 alive_b = false;
                             }
                             continue;
+                        } else if j < hi {
+                            // Fold `stp r1a, r1b, [rn1, #off1]; ldp d1, d2, [rn1, #off1]; ...; stp d1, d2, [rn3, #off3]`
+                            // across up to 16 non-interfering instructions when `d1, d2` are dead after the second `stp`
+                            // (e.g. `q30/q31` aggregate copy bounces).
+                            let d1_bit = ast::pick(fp, vbit(d1), gbit(d1, false));
+                            let d2_bit = ast::pick(fp, vbit(d2), gbit(d2, false));
+                            let src_bits = ra_bit | rb_bit;
+                            let dst_bits = d1_bit | d2_bit;
+                            let mut nk = j + 1;
+                            let mut steps: u32 = 0;
+                            while nk < hi && steps < 16 {
+                                let mk = insts[nk];
+                                if (mk.fl & MF_DEAD) != 0 {
+                                    nk += 1;
+                                    continue;
+                                }
+                                if (mk.fl & (MF_PIN | MF_WB | MF_VOL | MF_STORE)) == MF_STORE {
+                                    let (pok3, pm3, pload3, pr1, pr2, prn3, _) = decode_pair_ldst(mk.w);
+                                    if pok3 && !pload3 && pm3 == m1 && pr1 == d1 && pr2 == d2 && (fp || prn3 != d1 && prn3 != d2) {
+                                        let mut d1_dead = false;
+                                        let mut d2_dead = false;
+                                        let mut d_used = false;
+                                        for m in nk + 1..hi {
+                                            let mm = insts[m];
+                                            if (mm.fl & MF_DEAD) != 0 {
+                                                continue;
+                                            }
+                                            if !d1_dead && (mm.rd & d1_bit) != 0 || !d2_dead && (mm.rd & d2_bit) != 0 {
+                                                d_used = true;
+                                                break;
+                                            }
+                                            if (mm.wr & d1_bit) != 0 {
+                                                d1_dead = true;
+                                            }
+                                            if (mm.wr & d2_bit) != 0 {
+                                                d2_dead = true;
+                                            }
+                                            if d1_dead && d2_dead {
+                                                break;
+                                            }
+                                        }
+                                        if !d_used && (d1_dead || (live_at_hi & d1_bit) == 0) && (d2_dead || (live_at_hi & d2_bit) == 0) {
+                                            let nw = mk.w & ~(31u32 | 31u32 << 10) | r1a | r1b << 10;
+                                            insts[nk] = decode_minst(nw, mk.src, false);
+                                            insts.index_mut(j).fl |= MF_DEAD;
+                                            stats.st_ld_fwd += 1;
+                                            changed = true;
+                                        }
+                                        break;
+                                    }
+                                }
+                                if (mk.fl & (MF_PIN | MF_CALL | MF_BRANCH | MF_VOL)) != 0 || (mk.wr & (src_bits | dst_bits)) != 0 || (mk.rd & dst_bits) != 0 {
+                                    break;
+                                }
+                                steps += 1;
+                                nk += 1;
+                            }
+                            if (insts[j].fl & MF_DEAD) != 0 {
+                                continue;
+                            }
                         }
                     }
                 }
@@ -5402,7 +5824,7 @@ fn pass3_segment(
             if mj.op == MO_BR && (mj.sub == 1 || mj.sub == 2 || mj.sub == 3) {
                 continue;
             }
-            if (mj.fl & MF_PIN) != 0 {
+            if (mj.fl & MF_PIN) != 0 && mj.op != MO_ADR {
                 break;
             }
             if (mj.fl & (MF_LOAD | MF_WB)) == MF_LOAD {
@@ -7395,6 +7817,66 @@ fn compute_cfg_zbits(buf: &mut MirBuf, flags: []u8) {
 // lose live registers) and marks all AAPCS64 arg/special regs (`x0..x8`, `x16..x18`, `fp`, `lr`, `sp`)
 // as read by calls.
 const CALL_GP_RD: u64 = 0x600701FFu64 | SP_BIT;
+const CALL_ALL_RD: u64 = 0x600701FFu64 | SP_BIT | 0xFFu64 << 32;
+const CALL_FP_CLOB: u64 = 0xFFFF00FFu64 << 32;
+
+const fn pair_round_csr(m: u64) u64 {
+    let mut out: u64 = 0;
+    for q in 0..5u32 {
+        let p = 3u64 << (19 + 2 * q) as u64;
+        if (m & p) != 0 {
+            out |= p;
+        }
+    }
+    for q in 0..4u32 {
+        let p = 3u64 << (40 + 2 * q) as u64;
+        if (m & p) != 0 {
+            out |= p;
+        }
+    }
+    return out;
+}
+
+const fn decode_sp_reg_off(insts: &Vector<MInst>, i: usize, rm: u32) (bool, i32) {
+    if i == 0 || rm >= 31 {
+        return (false, 0);
+    }
+    let mut p = i;
+    while p > 0 {
+        p -= 1;
+        let mp = insts[p];
+        if (mp.fl & MF_DEAD) != 0 {
+            continue;
+        }
+        let (ck, cv, csh) = decode_mov_const(mp);
+        if ck == 1 && mp.dst == rm as u8 {
+            if cv <= 0x7FFFFFFFu64 {
+                return (true, cv as i32);
+            }
+            return (false, 0);
+        }
+        if ck == 2 && mp.dst == rm as u8 && csh == 16 && p > 0 {
+            let mut q = p;
+            while q > 0 {
+                q -= 1;
+                let mq = insts[q];
+                if (mq.fl & MF_DEAD) != 0 {
+                    continue;
+                }
+                let (ck0, cv0, _) = decode_mov_const(mq);
+                if ck0 == 1 && mq.dst == rm as u8 {
+                    let full = cv0 & ~(0xFFFFu64 << 16) | cv << 16;
+                    if full <= 0x7FFFFFFFu64 {
+                        return (true, full as i32);
+                    }
+                }
+                break;
+            }
+        }
+        break;
+    }
+    return (false, 0);
+}
 
 const fn live_step_back(mi: MInst, fl: u8, live: u64, dead_at_ret: u64, crd: u64, cclob: u64) u64 {
     if (mi.fl & MF_DEAD) != 0 {
@@ -7402,169 +7884,205 @@ const fn live_step_back(mi: MInst, fl: u8, live: u64, dead_at_ret: u64, crd: u64
     }
     if (fl & 32) != 0 {
         if (mi.fl & MF_CALL) != 0 {
-            return crd | mi.rd & 0xFFFFFFFFu64;
+            return crd | mi.rd;
         }
-        return mi.rd & 0xFFFFFFFFu64;
+        return mi.rd;
     }
     if (mi.fl & MF_CALL) != 0 {
-        return live & ~cclob | crd | mi.rd & 0xFFFFFFFFu64;
+        return live & ~cclob | crd | mi.rd;
     }
     if mi.op == MO_BR {
         if mi.sub == 6 {
-            return ~dead_at_ret & 0xFFFFFFFFu64;
+            return ~dead_at_ret;
         }
-        if mi.sub == 7 {
-            return live | mi.rd & 0xFFFFFFFFu64;
-        }
-        return live | mi.rd & 0xFFFFFFFFu64;
+        return live | mi.rd;
     }
     if (mi.fl & MF_PIN) != 0 && mi.op == MO_OTHER {
-        return 0xFFFFFFFFu64;
+        return ~0u64;
     }
-    return live & ~(mi.wr & 0xFFFFFFFFu64) | mi.rd & 0xFFFFFFFFu64;
+    return live & ~mi.wr | mi.rd;
+}
+
+// Build shared `postreg::CfgBlock` CFG from `z_blo..z_bhi` and branch targets (including switch jump tables).
+fn build_postreg_blocks(buf: &mut MirBuf, flags: []u8) {
+    let n = buf.insts.len();
+    let nb = buf.z_blo.len();
+    let mut has_ind = false;
+    for i in 0..n {
+        let mi = buf.insts[i];
+        if mi.op == MO_BR && mi.sub == 7 || (mi.w & 0x9F000000) == 0x10000000 {
+            has_ind = true;
+            break;
+        }
+    }
+    buf.post.blocks.truncate(0);
+    buf.post.ind_succs.truncate(0);
+    buf.post.blocks.reserve(nb);
+    for b in 0..nb {
+        let blo = buf.z_blo[b];
+        let bhi = buf.z_bhi[b];
+        let last_i = bhi as usize - 1;
+        let ind_entry = has_ind && (flags[blo as usize] & 1) != 0;
+        let mut term: u8 = pr::TERM_FALL;
+        let mut succ0: u32 = pr::NONE;
+        let mut succ1: u32 = pr::NONE;
+        if (flags[last_i] & 32) != 0 {
+            term = pr::TERM_NORET;
+        } else {
+            let ml = buf.insts[last_i];
+            if ml.op == MO_BR && ml.sub != 4 && ml.sub != 5 {
+                if ml.sub == 6 {
+                    term = pr::TERM_RET;
+                } else if ml.sub == 7 {
+                    term = pr::TERM_IND;
+                    // Switch jump table: `adr x16, +12; add x16, x16, xIdx, uxt* #2; br x16` followed
+                    // immediately by contiguous `b L_case` entries -> exact union of case targets.
+                    let is_jt = last_i >= 2 && ml.w == (0xD61F0000u32 | a::IP0 << 5) && buf.insts[last_i - 2].w == a::adr(
+                        false,
+                        a::IP0,
+                        12,
+                    ) && last_i + 1 < n && buf.insts[last_i + 1].op == MO_BR && buf.insts[last_i + 1].sub == 0;
+                    if is_jt {
+                        let s0 = buf.post.ind_succs.len() as u32;
+                        let mut jt_ok = true;
+                        let mut jk = last_i + 1;
+                        while jk < n && (flags[jk] & 1) == 0 {
+                            let mjk = buf.insts[jk];
+                            if mjk.op != MO_BR || mjk.sub != 0 {
+                                break;
+                            }
+                            let tgt = branch_target(&buf.insts, flags, &buf.fix_tgt, jk);
+                            if tgt < n {
+                                buf.post.ind_succs.push(buf.z_iblk[tgt]);
+                            } else if tgt == n {
+                                buf.post.ind_succs.push(pr::NONE);
+                            } else {
+                                jt_ok = false;
+                                break;
+                            }
+                            jk += 1;
+                        }
+                        if jt_ok && jk > last_i + 1 {
+                            succ0 = s0;
+                            succ1 = buf.post.ind_succs.len() as u32;
+                        } else {
+                            buf.post.ind_succs.truncate(s0 as usize);
+                            succ0 = pr::NONE;
+                            succ1 = pr::NONE;
+                        }
+                    }
+                } else if ml.sub == 0 {
+                    term = pr::TERM_JMP;
+                    let tgt = branch_target(&buf.insts, flags, &buf.fix_tgt, last_i);
+                    succ0 = if tgt < n {
+                        buf.z_iblk[tgt]
+                    } else if tgt == n {
+                        pr::NONE
+                    } else {
+                        nb as u32
+                    };
+                } else {
+                    term = pr::TERM_COND;
+                    let tgt = branch_target(&buf.insts, flags, &buf.fix_tgt, last_i);
+                    succ0 = if tgt < n {
+                        buf.z_iblk[tgt]
+                    } else if tgt == n {
+                        pr::NONE
+                    } else {
+                        nb as u32
+                    };
+                }
+            }
+        }
+        buf.post.blocks.push(
+            pr::CfgBlock { lo: blo, hi: bhi, succ0: succ0, succ1: succ1, term: term, ind_entry: ind_entry },
+        );
+    }
 }
 
 fn compute_cfg_liveness(buf: &mut MirBuf, flags: []u8) {
     let n = buf.insts.len();
     let nb = buf.z_blo.len();
-    buf.l_in.truncate(0);
-    buf.l_out.truncate(0);
-    buf.l_in.resize_default(nb);
-    buf.l_out.resize_default(nb);
-    let ret_live = ~buf.dead_at_ret & 0xFFFFFFFFu64;
-    // Precompute per-block affine transfer `(l_gen[b], l_pass[b])` once so the fixpoint loop
-    // evaluates `l_in[b] = l_gen[b] | (out_l & l_pass[b])` in O(1) per block.
-    buf.l_gen.truncate(0);
-    buf.l_pass.truncate(0);
-    buf.l_gen.reserve(nb);
-    buf.l_pass.reserve(nb);
-    for b in 0..nb {
-        let lo = buf.z_blo[b] as usize;
-        let hi = buf.z_bhi[b] as usize;
-        let mut gen: u64 = 0;
-        let mut pass: u64 = 0xFFFFFFFFu64;
-        let mut k = hi;
-        while k > lo {
-            k -= 1;
+    buf.post.clear();
+    build_postreg_blocks(buf, flags);
+    buf.post.ops.reserve(n);
+    for k in 0..n {
+        let mi = buf.insts[k];
+        let fl_k = flags[k];
+        let mut rfl: u16 = 0;
+        let mut rd: u64 = mi.rd;
+        let mut wr: u64 = mi.wr;
+        let mut clob: u64 = 0;
+        if (mi.fl & MF_DEAD) != 0 {
+            rfl |= pr::RF_DEAD;
+        } else if (fl_k & 32) != 0 {
+            rfl |= pr::RF_NORET;
+            if (mi.fl & MF_CALL) != 0 {
+                let crd = if k < buf.call_rd.len() {
+                    buf.call_rd[k] | SP_BIT
+                } else {
+                    CALL_ALL_RD
+                };
+                rd |= crd;
+            }
+        } else if (mi.fl & MF_CALL) != 0 {
+            rfl |= pr::RF_CALL;
             let crd = if k < buf.call_rd.len() {
-                buf.call_rd[k] as u64 | SP_BIT
+                buf.call_rd[k] | SP_BIT
             } else {
-                CALL_GP_RD
+                CALL_ALL_RD
             };
             let cclob = if k < buf.call_clob.len() {
-                buf.call_clob[k] as u64
+                buf.call_clob[k]
             } else {
                 0u64
             };
-            let g0 = live_step_back(buf.insts[k], flags[k], 0u64, buf.dead_at_ret, crd, cclob);
-            let g1 = live_step_back(buf.insts[k], flags[k], 0xFFFFFFFFu64, buf.dead_at_ret, crd, cclob);
-            let kp = g1 & ~g0;
-            gen = g0 | gen & kp;
-            pass &= kp;
-        }
-        buf.l_gen.push(gen);
-        buf.l_pass.push(pass);
-    }
-    let mut converged = false;
-    for _ in 0..64u32 {
-        let mut any = false;
-        let mut b = nb;
-        while b > 0 {
-            b -= 1;
-            let hi = buf.z_bhi[b] as usize;
-            let last_i = hi - 1;
-            let mut out_l: u64 = 0;
-            if (flags[last_i] & 32) == 0 {
-                let ml = buf.insts[last_i];
-                if ml.op == MO_BR && ml.sub != 4 && ml.sub != 5 {
-                    if ml.sub == 6 {
-                        out_l = ret_live;
-                    } else if ml.sub == 7 {
-                        // Switch jump table: `adr x16, +12; add x16, x16, xIdx, uxt* #2; br x16` followed
-                        // immediately by contiguous `b L_case` entries -> exact union of case `l_in`s.
-                        let is_jt = last_i >= 2 && ml.w == (0xD61F0000u32 | a::IP0 << 5) && buf.insts[last_i - 2].w == a::adr(
-                            false,
-                            a::IP0,
-                            12,
-                        ) && last_i + 1 < n && buf.insts[last_i + 1].op == MO_BR && buf.insts[last_i + 1].sub == 0;
-                        if is_jt {
-                            let mut jt_l: u64 = 0;
-                            let mut jt_ok = true;
-                            let mut jk = last_i + 1;
-                            while jk < n && (flags[jk] & 1) == 0 {
-                                let mjk = buf.insts[jk];
-                                if mjk.op != MO_BR || mjk.sub != 0 {
-                                    break;
-                                }
-                                let tgt = branch_target(&buf.insts, flags, &buf.fix_tgt, jk);
-                                if tgt < n {
-                                    jt_l |= buf.l_in[buf.z_iblk[tgt] as usize];
-                                } else if tgt == n {
-                                    jt_l |= ret_live;
-                                } else {
-                                    jt_ok = false;
-                                    break;
-                                }
-                                jk += 1;
-                            }
-                            out_l = ast::pick(jt_ok && jk > last_i + 1, jt_l, 0xFFFFFFFFu64);
-                        } else {
-                            out_l = 0xFFFFFFFFu64;
-                        }
-                    } else if ml.sub == 0 {
-                        let tgt = branch_target(&buf.insts, flags, &buf.fix_tgt, last_i);
-                        if tgt < n {
-                            out_l = buf.l_in[buf.z_iblk[tgt] as usize];
-                        } else if tgt == n {
-                            out_l = ret_live;
-                        } else {
-                            out_l = 0xFFFFFFFFu64;
-                        }
-                    } else {
-                        if b + 1 < nb {
-                            out_l |= buf.l_in[b + 1];
-                        } else {
-                            out_l |= ret_live;
-                        }
-                        let tgt = branch_target(&buf.insts, flags, &buf.fix_tgt, last_i);
-                        if tgt < n {
-                            out_l |= buf.l_in[buf.z_iblk[tgt] as usize];
-                        } else if tgt == n {
-                            out_l |= ret_live;
-                        } else {
-                            out_l = 0xFFFFFFFFu64;
-                        }
-                    }
-                } else if b + 1 < nb {
-                    out_l = buf.l_in[b + 1];
-                } else {
-                    out_l = ret_live;
-                }
+            rd |= crd;
+            wr = 0;
+            clob = cclob;
+        } else if mi.op == MO_BR {
+            if mi.sub == 6 {
+                rfl |= pr::RF_RET;
+                rd = 0;
+                wr = 0;
+            } else {
+                wr = 0;
             }
-            let cur = buf.l_gen[b] | out_l & buf.l_pass[b];
-            if out_l != buf.l_out[b] || cur != buf.l_in[b] {
-                buf.l_out[b] = out_l;
-                buf.l_in[b] = cur;
-                any = true;
-            }
+        } else if (mi.fl & MF_PIN) != 0 && mi.op == MO_OTHER {
+            rd = ~0u64;
+            wr = 0;
         }
-        if !any {
-            converged = true;
-            break;
-        }
+        buf.post.ops.push(
+            pr::RegOp {
+                rd: rd,
+                wr: wr,
+                clob: clob,
+                smask: 0,
+                fl: rfl,
+                slot: pr::NO_SLOT,
+                reg: pr::NO_REG,
+                src: pr::NO_REG,
+                width: 0,
+                _pad: 0,
+            },
+        );
     }
-    if !converged {
-        for b in 0..nb {
-            buf.l_in[b] = 0xFFFFFFFFu64;
-            buf.l_out[b] = 0xFFFFFFFFu64;
-        }
+    let ret_live = ~buf.dead_at_ret;
+    pr::compute_reg_liveness(&mut buf.post, ~0u64, ret_live);
+    buf.l_in.truncate(0);
+    buf.l_out.truncate(0);
+    buf.l_in.reserve(nb);
+    buf.l_out.reserve(nb);
+    for b in 0..nb {
+        buf.l_in.push(buf.post.l_in[b]);
+        buf.l_out.push(buf.post.l_out[b]);
     }
 }
 
 const fn seg_live_at(buf: &MirBuf, flags: []u8, idx: usize) u64 {
     let n = buf.insts.len();
     if idx >= n {
-        return ~buf.dead_at_ret & 0xFFFFFFFFu64;
+        return ~buf.dead_at_ret;
     }
     let b = buf.z_iblk[idx] as usize;
     let bhi = buf.z_bhi[b] as usize;
@@ -7573,12 +8091,12 @@ const fn seg_live_at(buf: &MirBuf, flags: []u8, idx: usize) u64 {
     while k > idx {
         k -= 1;
         let crd = if k < buf.call_rd.len() {
-            buf.call_rd[k] as u64 | SP_BIT
+            buf.call_rd[k] | SP_BIT
         } else {
-            CALL_GP_RD
+            CALL_ALL_RD
         };
         let cclob = if k < buf.call_clob.len() {
-            buf.call_clob[k] as u64
+            buf.call_clob[k]
         } else {
             0u64
         };
@@ -7636,7 +8154,7 @@ fn pass0_fallthrough_copy_prop(buf: &mut MirBuf, flags: []u8) bool {
             }
             if (mi.fl & MF_CALL) != 0 && (flags[i] & 32) == 0 {
                 let raw_clob = if i < buf.call_clob.len() {
-                    buf.call_clob[i]
+                    buf.call_clob[i] as u32
                 } else {
                     0u32
                 };
@@ -7815,197 +8333,6 @@ fn pass0_fallthrough_copy_prop(buf: &mut MirBuf, flags: []u8) bool {
     return changed;
 }
 
-const SP_TOP: u8 = 0xFF;
-const SP_BOT: u8 = 0xDF;
-
-const fn sp_mk_code(m: u32) u8 {
-    if m == a::M_B {
-        return 0;
-    }
-    if m == a::M_H {
-        return 1;
-    }
-    if m == a::M_W {
-        return 2;
-    }
-    if m == a::M_X {
-        return 3;
-    }
-    return 4;
-}
-
-const fn sp_code_mk(c: u8) u8 {
-    if c == 0 {
-        return a::M_B as u8;
-    }
-    if c == 1 {
-        return a::M_H as u8;
-    }
-    if c == 2 {
-        return a::M_W as u8;
-    }
-    return a::M_X as u8;
-}
-
-const fn sp_pack(from_ld: bool, m: u32, r: u32) u8 {
-    let mc = sp_mk_code(m);
-    if mc >= 4 || r > 31 || from_ld && r >= 31 {
-        return SP_BOT;
-    }
-    return from_ld as u8 << 7 | mc << 5 | r as u8;
-}
-
-const fn sp_meet_into(sp_val: &mut Vector<u8>, dst_blk: usize, src: &[u8; 64]) bool {
-    let base = dst_blk * 64;
-    let mut diff = false;
-    for s in 0..64usize {
-        let cur = sp_val[base + s];
-        let v = src[s];
-        let next = if cur == SP_BOT || v == SP_BOT {
-            SP_BOT
-        } else if cur == SP_TOP {
-            v
-        } else if cur == v {
-            cur
-        } else if (cur & 0x7F) == (v & 0x7F) {
-            cur & 0x7F
-        } else {
-            SP_BOT
-        };
-        if next != cur {
-            sp_val[base + s] = next;
-            diff = true;
-        }
-    }
-    return diff;
-}
-
-const fn sp_val_step(mi: MInst, call_clob: []u32, i: usize, lo: i32, hi: i32, bad_slots: u64, st: &mut [u8; 64]) {
-    if (mi.fl & MF_DEAD) != 0 {
-        return;
-    }
-    if (mi.fl & MF_CALL) != 0 {
-        let raw_clob = if i < call_clob.len() {
-            call_clob[i]
-        } else {
-            0u32
-        };
-        let cclob = ast::pick(raw_clob != 0, raw_clob, 0x7FFFFu32);
-        for s in 0..64usize {
-            let v = st[s];
-            if v != SP_BOT {
-                let r = v & 31;
-                if r < 31 && (cclob & 1u32 << r as u32) != 0 {
-                    st[s] = SP_BOT;
-                }
-            }
-        }
-        return;
-    }
-    if (mi.fl & MF_PIN) != 0 && mi.op == MO_OTHER {
-        *st = [SP_BOT; 64];
-        return;
-    }
-    if (mi.fl & (MF_PIN | MF_WB | MF_VOL)) == 0 && (mi.fl & (MF_LOAD | MF_STORE)) != 0 {
-        let (sok, sm, sload, srt, srn, soff) = decode_single_ldst(mi.w);
-        if sok && srn == a::SP && soff >= lo && soff < hi {
-            let sz = 1i32 << a::msize(sm) as i32;
-            let smask = spill_slot_mask(soff, sz, lo, hi);
-            if sload {
-                let nwr = (mi.wr & 0x7FFFFFFFu64) as u32;
-                if nwr != 0 {
-                    for s in 0..64usize {
-                        let v = st[s];
-                        if v != SP_BOT {
-                            let r = v & 31;
-                            if r < 31 && (nwr & 1u32 << r as u32) != 0 {
-                                st[s] = SP_BOT;
-                            }
-                        }
-                    }
-                }
-                if (smask & bad_slots) == 0 && (soff - lo & 7) == 0 && sz <= 8 && sm < a::M_VB && srt < 31 {
-                    let s = (soff - lo >> 3) as usize;
-                    if st[s] == SP_BOT {
-                        st[s] = sp_pack(true, sm, srt);
-                    }
-                }
-                return;
-            }
-            if (smask & bad_slots) == 0 && (soff - lo & 7) == 0 && sz <= 8 && sm < a::M_VB {
-                let s = (soff - lo >> 3) as usize;
-                st[s] = sp_pack(false, sm, srt);
-            } else {
-                let mut m = smask;
-                while m != 0 {
-                    let s = m.trailing_zeros();
-                    m &= m - 1;
-                    st[s] = SP_BOT;
-                }
-            }
-            return;
-        }
-        let (pok, pm, pload, pr1, pr2, prn, poff) = decode_pair_ldst(mi.w);
-        if pok && prn == a::SP && poff >= lo && poff < hi {
-            let esz = 1i32 << a::msize(pm) as i32;
-            let smask = spill_slot_mask(poff, esz * 2, lo, hi);
-            if pload {
-                let nwr = (mi.wr & 0x7FFFFFFFu64) as u32;
-                if nwr != 0 {
-                    for s in 0..64usize {
-                        let v = st[s];
-                        if v != SP_BOT {
-                            let r = v & 31;
-                            if r < 31 && (nwr & 1u32 << r as u32) != 0 {
-                                st[s] = SP_BOT;
-                            }
-                        }
-                    }
-                }
-                if pm == a::M_X && (smask & bad_slots) == 0 && (poff - lo & 7) == 0 {
-                    let s = (poff - lo >> 3) as usize;
-                    if s + 1 < 64 {
-                        if pr1 < 31 && st[s] == SP_BOT {
-                            st[s] = sp_pack(true, a::M_X, pr1);
-                        }
-                        if pr2 < 31 && st[s + 1] == SP_BOT {
-                            st[s + 1] = sp_pack(true, a::M_X, pr2);
-                        }
-                    }
-                }
-                return;
-            }
-            if pm == a::M_X && (smask & bad_slots) == 0 && (poff - lo & 7) == 0 {
-                let s = (poff - lo >> 3) as usize;
-                if s + 1 < 64 {
-                    st[s] = sp_pack(false, a::M_X, pr1);
-                    st[s + 1] = sp_pack(false, a::M_X, pr2);
-                    return;
-                }
-            }
-            let mut m = smask;
-            while m != 0 {
-                let s = m.trailing_zeros();
-                m &= m - 1;
-                st[s] = SP_BOT;
-            }
-            return;
-        }
-    }
-    let gp_wr = (mi.wr & 0x7FFFFFFFu64) as u32;
-    if gp_wr != 0 {
-        for s in 0..64usize {
-            let v = st[s];
-            if v != SP_BOT {
-                let r = v & 31;
-                if r < 31 && (gp_wr & 1u32 << r as u32) != 0 {
-                    st[s] = SP_BOT;
-                }
-            }
-        }
-    }
-}
-
 const fn spill_slot_mask(off: i32, span: i32, lo: i32, hi: i32) u64 {
     if span <= 0 || off + span <= lo || off >= hi {
         return 0;
@@ -8026,15 +8353,17 @@ const fn spill_slot_mask(off: i32, span: i32, lo: i32, hi: i32) u64 {
     return bits << s0 as u64;
 }
 
-// Whole-function non-escaped spill-slot optimization (`[spill_lo .. spill_hi)`):
+// Whole-function non-escaped spill-slot pass via shared `codegen::postreg::solve`:
 //   1. Self-verifying scan proves no instruction modifies `sp` or computes an address into `[lo..hi)`.
-//   2. Cross-call GP forwarding & redundant spill-store elimination (preserving CSRs, `xzr`, and
-//      IPRA-preserved regs across `bl` via `call_clob`).
-//   3. Exact backward CFG spill-slot liveness (`u64`, up to 64 8-byte slots) + dead spill-store elim
-//      (deletes dead `str`/`stp`, narrows half-dead `stp` -> `str`).
-fn pass3_spill_slots(buf: &mut MirBuf, flags: []u8) bool {
-    let mut lo = buf.spill_lo;
-    let mut hi = buf.spill_hi;
+//   2. Delegates forward spill->reg tracking, backward dead spill-store elim, and free-register
+//      spill promotion to `postreg::solve`.
+//   3. Applies ARM64 instruction patches in place (`mov`/`uxt`/`str`/`MF_DEAD`) and records
+//      `buf.spill_cleared` when every spill slot in `[spill_lo..spill_hi)` is eliminated.
+fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleared: bool) bool {
+    let has_local_win = buf.local_hi > buf.local_lo && buf.local_lo >= 0;
+    let mut lo = ast::pick(has_local_win, buf.local_lo, buf.spill_lo);
+    let mut hi = ast::pick(has_local_win, buf.local_hi, buf.spill_hi);
+    let pre_bad = ast::pick(has_local_win, buf.local_bad, 0u64);
     if lo < 0 || hi <= lo {
         return false;
     }
@@ -8044,12 +8373,21 @@ fn pass3_spill_slots(buf: &mut MirBuf, flags: []u8) bool {
     if hi > lo + 512 {
         hi = lo + 512;
     }
+    let has_spill_area = buf.spill_hi > buf.spill_lo && buf.spill_lo >= 0;
+    let mut full_spill_range = has_spill_area && lo <= buf.spill_lo && hi >= buf.spill_hi;
+    let spill_mask = if has_spill_area && buf.spill_lo >= lo && buf.spill_lo < hi {
+        spill_slot_mask(buf.spill_lo, (buf.spill_hi.min(hi) - buf.spill_lo).max(0), lo, hi)
+    } else {
+        0u64
+    };
     let n = buf.insts.len();
     let nb = buf.z_blo.len();
     if n < 2 || nb == 0 {
         return false;
     }
-    // Step 0a: Shrink `hi` below any `add xD, sp, #imm` pointing into `[lo..hi)` and bail on any SP write or unknown SP read.
+    // Step 0a: Inspect SP writes and SP address calculations (`add xD, sp, #imm[, lsl #12]`).
+    // Out-of-window addresses and addresses landing in already-marked escaped slots (`pre_bad`) do not bail.
+    let mut bad_slots: u64 = pre_bad;
     for i in 0..n {
         let mi = buf.insts[i];
         if (mi.fl & MF_DEAD) != 0 {
@@ -8060,21 +8398,61 @@ fn pass3_spill_slots(buf: &mut MirBuf, flags: []u8) bool {
         }
         if (mi.rd & SP_BIT) != 0 && (mi.fl & (MF_LOAD | MF_STORE)) == 0 {
             if (mi.w & 0xFF800000) == 0x91000000 && (mi.w >> 5 & 31) == a::SP {
+                let rd = mi.w & 31;
                 let sh = (mi.w >> 22 & 1) != 0;
-                let imm = ((mi.w >> 10 & 0xFFF) << ast::pick(sh, 12u32, 0u32)) as i32;
-                if imm >= lo && imm < hi {
-                    hi = imm & ~7i32;
-                    if hi <= lo {
-                        return false;
+                if sh {
+                    let page_off = (mi.w >> 10 & 0xFFF) as i32 << 12;
+                    if page_off >= hi || page_off + 4095 < lo {
+                        continue;
                     }
+                    // Check paired `add xD, xD, #low12` immediately following `add xD, sp, #page, lsl #12`.
+                    if i + 1 < n {
+                        let m1 = buf.insts[i + 1];
+                        if (m1.fl & MF_DEAD) == 0 && (m1.w & 0xFFC00000) == 0x91000000 && (m1.w & 31) == rd && (m1.w >> 5 & 31) == rd {
+                            let full_off = page_off + (m1.w >> 10 & 0xFFF) as i32;
+                            if full_off >= hi || full_off < lo {
+                                continue;
+                            }
+                            let bit = 1u64 << (full_off - lo >> 3) as u64;
+                            if (pre_bad & bit) != 0 {
+                                continue;
+                            }
+                        }
+                    }
+                    return false;
+                }
+                let imm = (mi.w >> 10 & 0xFFF) as i32;
+                if imm >= hi || imm < lo {
+                    continue;
+                }
+                let sbit = 1u64 << (imm - lo >> 3) as u64;
+                if (pre_bad & sbit) != 0 {
+                    continue;
+                }
+                if rd == a::IP0 || rd == a::IP1 {
+                    // Unexpected scratch SP address into an unmarked slot: mark tail of local or spill region bad.
+                    if has_spill_area && imm < buf.spill_lo {
+                        bad_slots |= spill_slot_mask(imm, buf.spill_lo - imm, lo, hi);
+                    } else {
+                        bad_slots |= spill_slot_mask(imm, hi - imm, lo, hi);
+                        full_spill_range = false;
+                    }
+                    continue;
+                }
+                if has_spill_area && imm < buf.spill_lo {
+                    bad_slots |= spill_slot_mask(imm, buf.spill_lo - imm, lo, hi);
+                } else {
+                    bad_slots |= spill_slot_mask(imm, hi - imm, lo, hi);
+                    full_spill_range = false;
                 }
                 continue;
             }
             return false;
         }
     }
-    // Step 0b: Verify all direct `[sp, #off]` loads/stores against final `[lo..hi)` and collect `bad_slots`.
-    let mut bad_slots: u64 = 0;
+    // Step 0b: Verify all `[sp, #off]` and `[sp, xM]` loads/stores against `[lo..hi)` and collect `bad_slots`.
+    let mut has_spills = false;
+    let mut local_sz: [u8; 64] = [0; 64];
     for i in 0..n {
         let mi = buf.insts[i];
         if (mi.fl & MF_DEAD) != 0 || (mi.rd & SP_BIT) == 0 || (mi.fl & (MF_LOAD | MF_STORE)) == 0 {
@@ -8087,501 +8465,642 @@ fn pass3_spill_slots(buf: &mut MirBuf, flags: []u8) bool {
         if sok && srn == a::SP {
             let sz = 1i32 << a::msize(sm) as i32;
             if soff < lo && soff + sz > lo || soff < hi && soff + sz > hi {
-                return false;
+                bad_slots |= spill_slot_mask(soff.max(lo), (soff + sz).min(hi) - soff.max(lo), lo, hi);
+                continue;
             }
-            if soff >= lo && soff < hi && ((mi.fl & (MF_PIN | MF_VOL)) != 0 || (soff - lo & 7) != 0) {
-                bad_slots |= spill_slot_mask(soff, sz, lo, hi);
+            if soff >= lo && soff < hi {
+                let smk = spill_slot_mask(soff, sz, lo, hi);
+                if (smk & bad_slots) == 0 {
+                    has_spills = true;
+                }
+                if (mi.fl & (MF_PIN | MF_VOL)) != 0 || (soff - lo & 7) != 0 {
+                    bad_slots |= smk;
+                } else if (!has_spill_area || soff < buf.spill_lo) && sz <= 16 {
+                    let s0 = (soff - lo >> 3) as usize;
+                    if local_sz[s0] == 0 {
+                        local_sz[s0] = sz as u8;
+                    } else if local_sz[s0] != sz as u8 {
+                        bad_slots |= smk;
+                    }
+                    if sz == 16 && s0 + 1 < 64 {
+                        if local_sz[s0 + 1] == 0 {
+                            local_sz[s0 + 1] = 16;
+                        } else if local_sz[s0 + 1] != 16 {
+                            bad_slots |= smk;
+                        }
+                    }
+                }
             }
             continue;
         }
         let (pok, pm, _, _, _, prn, poff) = decode_pair_ldst(mi.w);
         if pok && prn == a::SP {
-            let sz = 2i32 << a::msize(pm) as i32;
+            let esz = 1i32 << a::msize(pm) as i32;
+            let sz = esz * 2;
             if poff < lo && poff + sz > lo || poff < hi && poff + sz > hi {
-                return false;
+                bad_slots |= spill_slot_mask(poff.max(lo), (poff + sz).min(hi) - poff.max(lo), lo, hi);
+                continue;
             }
-            if poff >= lo && poff < hi && ((mi.fl & (MF_PIN | MF_VOL)) != 0 || (poff - lo & 7) != 0) {
-                bad_slots |= spill_slot_mask(poff, sz, lo, hi);
+            if poff >= lo && poff < hi {
+                let smk = spill_slot_mask(poff, sz, lo, hi);
+                if (smk & bad_slots) == 0 {
+                    has_spills = true;
+                }
+                if (mi.fl & (MF_PIN | MF_VOL)) != 0 || (poff - lo & 7) != 0 {
+                    bad_slots |= smk;
+                } else if (!has_spill_area || poff < buf.spill_lo) && esz == 8 {
+                    let s0 = (poff - lo >> 3) as usize;
+                    for q in 0..2usize {
+                        if s0 + q < 64 {
+                            if local_sz[s0 + q] == 0 {
+                                local_sz[s0 + q] = 8;
+                            } else if local_sz[s0 + q] != 8 {
+                                bad_slots |= smk;
+                            }
+                        }
+                    }
+                }
             }
             continue;
+        }
+        if mi.sub == MS_REG && mi.rn == a::SP as u8 && mi.rm < 31 {
+            let (kok, kval) = decode_sp_reg_off(&buf.insts, i, mi.rm);
+            if kok {
+                if kval >= hi || kval + 16 <= lo {
+                    continue;
+                }
+                bad_slots |= spill_slot_mask(kval.max(lo), (kval + 16).min(hi) - kval.max(lo), lo, hi);
+                continue;
+            }
         }
         return false;
     }
     if hi <= lo {
         return false;
     }
-
-    let mut changed = false;
-
-    // Step 1a: Forward CFG dataflow over spill slots `[lo..hi)` when `nb <= 512`.
-    let mut use_cfg_sp = false;
-    if nb <= 512 {
-        let mut has_ind = false;
-        for i in 0..n {
-            let mi = buf.insts[i];
-            if mi.op == MO_BR && mi.sub == 7 || (mi.w & 0x9F000000) == 0x10000000 {
-                has_ind = true;
-                break;
-            }
+    if !has_spills {
+        if record_cleared && full_spill_range && spill_mask != 0 && (bad_slots & spill_mask) == 0 {
+            buf.spill_cleared = true;
         }
-        buf.sp_val.truncate(0);
-        buf.sp_val.resize_default(nb * 64);
-        for b in 0..nb {
-            let blo = buf.z_blo[b] as usize;
-            let init: u8 = if b == 0 || has_ind && (flags[blo] & 1) != 0 {
-                SP_BOT
-            } else {
-                SP_TOP
-            };
-            let base = b * 64;
-            for s in 0..64usize {
-                buf.sp_val[base + s] = init;
-            }
-        }
-        let mut st: [u8; 64] = [SP_BOT; 64];
-        let mut sp_conv = false;
-        for _ in 0..24u32 {
-            let mut any = false;
-            for b in 0..nb {
-                let base = b * 64;
-                if buf.sp_val[base] == SP_TOP {
-                    continue;
-                }
-                for s in 0..64usize {
-                    st[s] = buf.sp_val[base + s];
-                }
-                let blo = buf.z_blo[b] as usize;
-                let bhi = buf.z_bhi[b] as usize;
-                for k in blo..bhi {
-                    sp_val_step(buf.insts[k], &buf.call_clob, k, lo, hi, bad_slots, &mut st);
-                }
-                let last_i = bhi - 1;
-                if (flags[last_i] & 32) != 0 {
-                    continue;
-                }
-                let ml = buf.insts[last_i];
-                if ml.op == MO_BR && ml.sub != 4 && ml.sub != 5 {
-                    if ml.sub == 6 || ml.sub == 7 {
-                        continue;
-                    }
-                    if ml.sub == 0 {
-                        let tgt = branch_target(&buf.insts, flags, &buf.fix_tgt, last_i);
-                        if tgt < n {
-                            any = sp_meet_into(&mut buf.sp_val, buf.z_iblk[tgt] as usize, &st) || any;
-                        }
-                        continue;
-                    }
-                    if b + 1 < nb {
-                        any = sp_meet_into(&mut buf.sp_val, b + 1, &st) || any;
-                    }
-                    let tgt = branch_target(&buf.insts, flags, &buf.fix_tgt, last_i);
-                    if tgt < n {
-                        any = sp_meet_into(&mut buf.sp_val, buf.z_iblk[tgt] as usize, &st) || any;
-                    }
-                } else if b + 1 < nb {
-                    any = sp_meet_into(&mut buf.sp_val, b + 1, &st) || any;
-                }
-            }
-            if !any {
-                sp_conv = true;
-                break;
-            }
-        }
-        if sp_conv {
-            use_cfg_sp = true;
-        }
+        return false;
     }
 
-    // Step 1b: Forward CSR/zero/IPRA-preserved values across CFG & `bl`s and deduplicate redundant spill stores.
-    let mut s_reg: [u8; 64] = [NO_REG; 64];
-    let mut s_mk: [u8; 64] = [0; 64];
-    let mut s_from_ld: [bool; 64] = [false; 64];
-    for b in 0..nb {
-        let blo = buf.z_blo[b] as usize;
-        let bhi = buf.z_bhi[b] as usize;
-        if use_cfg_sp {
-            let base = b * 64;
-            if buf.sp_val[base] == SP_TOP {
-                s_reg = [NO_REG; 64];
-            } else {
-                for s in 0..64usize {
-                    let v = buf.sp_val[base + s];
-                    if v == SP_BOT || v == SP_TOP {
-                        s_reg[s] = NO_REG;
-                    } else {
-                        s_reg[s] = v & 31;
-                        s_mk[s] = sp_code_mk(v >> 5 & 3);
-                        s_from_ld[s] = (v & 0x80) != 0;
-                    }
-                }
-            }
-        } else {
-            let mut keep_state = false;
-            if b > 0 && (flags[blo] & 1) == 0 {
-                let prev_last_i = buf.z_bhi[b - 1] as usize - 1;
-                let pl = buf.insts[prev_last_i];
-                if (flags[prev_last_i] & 32) == 0 && !(pl.op == MO_BR && (pl.sub == 0 || pl.sub == 6 || pl.sub == 7)) {
-                    keep_state = true;
-                }
-            }
-            if !keep_state {
-                s_reg = [NO_REG; 64];
-            }
-        }
-        for i in blo..bhi {
-            let mi = buf.insts[i];
-            if (mi.fl & MF_DEAD) != 0 {
-                continue;
-            }
+    // Build ISA-neutral `postreg` CFG and 64-bit GP+FP instruction stream.
+    buf.post.clear();
+    build_postreg_blocks(buf, flags);
+    buf.post.ops.reserve(n);
+    for i in 0..n {
+        let mi = buf.insts[i];
+        let fl_i = flags[i];
+        let mut rfl: u16 = 0;
+        let mut rd: u64 = mi.rd;
+        let mut wr: u64 = mi.wr;
+        let mut clob: u64 = 0;
+        let mut smask: u64 = 0;
+        let mut slot: i16 = pr::NO_SLOT;
+        let mut reg: u8 = pr::NO_REG;
+        let mut src: u8 = pr::NO_REG;
+        let mut width: u8 = 0;
+        if (mi.fl & MF_DEAD) != 0 {
+            rfl |= pr::RF_DEAD;
+        } else if (fl_i & 32) != 0 {
+            rfl |= pr::RF_NORET;
             if (mi.fl & MF_CALL) != 0 {
-                let raw_clob = if i < buf.call_clob.len() {
-                    buf.call_clob[i]
+                let crd = if i < buf.call_rd.len() {
+                    buf.call_rd[i] | SP_BIT
                 } else {
-                    0u32
+                    CALL_ALL_RD
                 };
-                // `call_clob == 0` is the conservative liveness default for unknown calls -> clobber all caller-saved GP.
-                let cclob = ast::pick(raw_clob != 0, raw_clob, 0x7FFFFu32);
-                for s in 0..64usize {
-                    let r = s_reg[s];
-                    if r < 31 && (cclob & 1u32 << r as u32) != 0 {
-                        s_reg[s] = NO_REG;
-                    }
+                rd |= crd;
+            }
+        } else if (mi.fl & MF_CALL) != 0 {
+            rfl |= pr::RF_CALL;
+            let crd = if i < buf.call_rd.len() {
+                buf.call_rd[i] | SP_BIT
+            } else {
+                CALL_ALL_RD
+            };
+            let raw_clob = if i < buf.call_clob.len() {
+                buf.call_clob[i]
+            } else {
+                0u64
+            };
+            rd |= crd;
+            wr = 0;
+            if raw_clob != 0 {
+                clob = raw_clob;
+            } else {
+                // Unknown/unannotated call: keep all caller-saved registers live across it in backward
+                // liveness (`rd`) while still blocking forward propagation and spill promotion (`clob`).
+                let unk_clob = 0x7FFFFu64 | CALL_FP_CLOB;
+                rd |= unk_clob;
+                clob = unk_clob;
+            }
+        } else if mi.op == MO_BR {
+            if mi.sub == 6 {
+                rfl |= pr::RF_RET;
+                rd = 0;
+                wr = 0;
+            } else {
+                wr = 0;
+            }
+        } else if (mi.fl & MF_PIN) != 0 && mi.op == MO_OTHER {
+            rfl |= pr::RF_UNKNOWN_MEM;
+            rd = ~0u64;
+            wr = 0;
+        } else if (mi.rd & SP_BIT) != 0 && (mi.fl & (MF_LOAD | MF_STORE)) != 0 {
+            let (sok, sm, sload, srt, srn, soff) = decode_single_ldst(mi.w);
+            if sok && srn == a::SP && soff >= lo && soff < hi {
+                let sz = 1i32 << a::msize(sm) as i32;
+                smask = spill_slot_mask(soff, sz, lo, hi);
+                let fp = sm >= a::M_VB;
+                rfl |= ast::pick(sload, pr::RF_SPILL_LD, pr::RF_SPILL_ST);
+                if fp {
+                    rfl |= pr::RF_FP;
                 }
-                continue;
-            }
-            if (mi.fl & MF_PIN) != 0 && mi.op == MO_OTHER {
-                s_reg = [NO_REG; 64];
-                continue;
-            }
-            if (mi.fl & (MF_PIN | MF_WB | MF_VOL)) == 0 && (mi.fl & (MF_LOAD | MF_STORE)) != 0 {
-                let (sok, sm, sload, srt, srn, soff) = decode_single_ldst(mi.w);
-                if sok && srn == a::SP && soff >= lo && soff < hi {
-                    let sz = 1i32 << a::msize(sm) as i32;
-                    let smask = spill_slot_mask(soff, sz, lo, hi);
-                    if (smask & bad_slots) == 0 && (soff - lo & 7) == 0 && sz <= 8 {
-                        let s = (soff - lo >> 3) as usize;
-                        let fp = sm >= a::M_VB;
-                        if sload {
-                            if !fp && s_reg[s] != NO_REG && s_mk[s] == sm as u8 {
-                                let fw = if s_from_ld[s] {
-                                    cse_load_word(sm, s_reg[s], srt)
-                                } else {
-                                    fwd_store_word(sm, s_reg[s], srt)
-                                };
-                                if fw == 0 {
-                                    buf.insts.index_mut(i).fl |= MF_DEAD;
-                                    buf.stats.st_ld_fwd += 1;
-                                    changed = true;
-                                    continue;
-                                } else if fw != 0xFFFFFFFF {
-                                    buf.insts[i] = decode_minst(fw, mi.src, false);
-                                    let nwr = (buf.insts[i].wr & 0x7FFFFFFFu64) as u32;
-                                    for k in 0..64usize {
-                                        let rk = s_reg[k];
-                                        if rk < 31 && (nwr & 1u32 << rk as u32) != 0 {
-                                            s_reg[k] = NO_REG;
-                                        }
-                                    }
-                                    buf.stats.st_ld_fwd += 1;
-                                    changed = true;
-                                    continue;
-                                }
-                            }
-                            let nwr = (mi.wr & 0x7FFFFFFFu64) as u32;
-                            for k in 0..64usize {
-                                let rk = s_reg[k];
-                                if rk < 31 && (nwr & 1u32 << rk as u32) != 0 {
-                                    s_reg[k] = NO_REG;
-                                }
-                            }
-                            if !fp && srt < 31 {
-                                s_reg[s] = srt as u8;
-                                s_mk[s] = sm as u8;
-                                s_from_ld[s] = true;
-                            }
-                            continue;
+                if (mi.fl & (MF_PIN | MF_WB | MF_VOL)) != 0 {
+                    rfl |= pr::RF_PIN;
+                } else if sload {
+                    rfl |= pr::RF_PURE;
+                }
+                if (soff - lo & 7) == 0 && (sz <= 8 || fp && sm == a::M_VQ && soff + 16 <= hi) {
+                    slot = (soff - lo >> 3) as i16;
+                    width = sz as u8;
+                    if !fp {
+                        reg = if sload {
+                            ast::pick(srt < 31, srt as u8, pr::NO_REG)
                         } else {
-                            if !fp && s_reg[s] == srt as u8 && s_mk[s] == sm as u8 {
-                                buf.insts.index_mut(i).fl |= MF_DEAD;
-                                buf.stats.dead_store += 1;
-                                changed = true;
-                                continue;
-                            }
-                            if !fp && (srt < 31 || srt == 31) {
-                                s_reg[s] = srt as u8;
-                                s_mk[s] = sm as u8;
-                                s_from_ld[s] = false;
-                            } else {
-                                s_reg[s] = NO_REG;
-                            }
-                            continue;
+                            ast::pick(srt < 31, srt as u8, pr::ZERO_REG)
+                        };
+                        if sm == a::M_B || sm == a::M_H || sm == a::M_W || sm == a::M_X {
+                            rfl |= pr::RF_FWD_OK;
                         }
-                    } else if !sload {
-                        let mut m = smask;
-                        while m != 0 {
-                            let s = m.trailing_zeros();
-                            m &= m - 1;
-                            s_reg[s] = NO_REG;
+                        if sm == a::M_W || sm == a::M_X {
+                            rfl |= pr::RF_PROMOTE_OK;
                         }
-                    }
-                } else {
-                    let (pok, pm, pload, pr1, pr2, prn, poff) = decode_pair_ldst(mi.w);
-                    if pok && prn == a::SP && poff >= lo && poff < hi {
-                        let esz = 1i32 << a::msize(pm) as i32;
-                        let smask = spill_slot_mask(poff, esz * 2, lo, hi);
-                        let fp = pm >= a::M_VB;
-                        if !fp && pm == a::M_X && (smask & bad_slots) == 0 && (poff - lo & 7) == 0 {
-                            let s = (poff - lo >> 3) as usize;
-                            if s + 1 < 64 {
-                                if !pload {
-                                    if s_reg[s] == pr1 as u8 && s_mk[s] == a::M_X as u8 && s_reg[s + 1] == pr2 as u8 && s_mk[s + 1] == a::M_X as u8 {
-                                        buf.insts.index_mut(i).fl |= MF_DEAD;
-                                        buf.stats.dead_store += 1;
-                                        changed = true;
-                                        continue;
-                                    }
-                                    s_reg[s] = pr1 as u8;
-                                    s_mk[s] = a::M_X as u8;
-                                    s_from_ld[s] = false;
-                                    s_reg[s + 1] = pr2 as u8;
-                                    s_mk[s + 1] = a::M_X as u8;
-                                    s_from_ld[s + 1] = false;
-                                    continue;
-                                } else {
-                                    if s_reg[s] == pr1 as u8 && s_mk[s] == a::M_X as u8 && s_reg[s + 1] == pr2 as u8 && s_mk[s + 1] == a::M_X as u8 {
-                                        buf.insts.index_mut(i).fl |= MF_DEAD;
-                                        buf.stats.st_ld_fwd += 1;
-                                        changed = true;
-                                        continue;
-                                    }
-                                    let nwr = (mi.wr & 0x7FFFFFFFu64) as u32;
-                                    for k in 0..64usize {
-                                        let rk = s_reg[k];
-                                        if rk < 31 && (nwr & 1u32 << rk as u32) != 0 {
-                                            s_reg[k] = NO_REG;
-                                        }
-                                    }
-                                    if pr1 < 31 {
-                                        s_reg[s] = pr1 as u8;
-                                        s_mk[s] = a::M_X as u8;
-                                        s_from_ld[s] = true;
-                                    }
-                                    if pr2 < 31 {
-                                        s_reg[s + 1] = pr2 as u8;
-                                        s_mk[s + 1] = a::M_X as u8;
-                                        s_from_ld[s + 1] = true;
-                                    }
-                                    continue;
-                                }
-                            }
-                        } else if !pload {
-                            let mut m = smask;
-                            while m != 0 {
-                                let s = m.trailing_zeros();
-                                m &= m - 1;
-                                s_reg[s] = NO_REG;
-                            }
-                        }
+                    } else if sm == a::M_VS || sm == a::M_VD || sm == a::M_VQ {
+                        reg = (32 + (srt & 31)) as u8;
+                        rfl |= pr::RF_FWD_OK | pr::RF_PROMOTE_OK;
                     }
                 }
-            }
-            let gp_wr = (mi.wr & 0x7FFFFFFFu64) as u32;
-            if gp_wr != 0 {
-                for s in 0..64usize {
-                    let r = s_reg[s];
-                    if r < 31 && (gp_wr & 1u32 << r as u32) != 0 {
-                        s_reg[s] = NO_REG;
-                    }
-                }
-            }
-        }
-    }
-
-    // Step 2: Exact backward CFG liveness over spill slots `[lo..hi)` + dead spill-store elimination.
-    buf.sp_in.truncate(0);
-    buf.sp_out.truncate(0);
-    buf.sp_in.resize_default(nb);
-    buf.sp_out.resize_default(nb);
-    let mut converged = false;
-    for _ in 0..48u32 {
-        let mut any = false;
-        let mut b = nb;
-        while b > 0 {
-            b -= 1;
-            let blo = buf.z_blo[b] as usize;
-            let bhi = buf.z_bhi[b] as usize;
-            let last_i = bhi - 1;
-            let mut out_s: u64 = 0;
-            if (flags[last_i] & 32) == 0 {
-                let ml = buf.insts[last_i];
-                if ml.op == MO_BR && ml.sub != 4 && ml.sub != 5 {
-                    if ml.sub == 6 {
-                        out_s = 0;
-                    } else if ml.sub == 7 {
-                        out_s = ~0u64;
-                    } else if ml.sub == 0 {
-                        let tgt = branch_target(&buf.insts, flags, &buf.fix_tgt, last_i);
-                        if tgt < n {
-                            out_s = buf.sp_in[buf.z_iblk[tgt] as usize];
-                        } else if tgt == n {
-                            out_s = 0;
-                        } else {
-                            out_s = ~0u64;
-                        }
-                    } else {
-                        if b + 1 < nb {
-                            out_s |= buf.sp_in[b + 1];
-                        }
-                        let tgt = branch_target(&buf.insts, flags, &buf.fix_tgt, last_i);
-                        if tgt < n {
-                            out_s |= buf.sp_in[buf.z_iblk[tgt] as usize];
-                        } else if tgt != n {
-                            out_s = ~0u64;
-                        }
-                    }
-                } else if b + 1 < nb {
-                    out_s = buf.sp_in[b + 1];
-                }
-            }
-            let mut cur = out_s;
-            let mut k = bhi;
-            while k > blo {
-                k -= 1;
-                let mk = buf.insts[k];
-                if (mk.fl & MF_DEAD) != 0 {
-                    continue;
-                }
-                if (flags[k] & 32) != 0 {
-                    cur = 0;
-                    continue;
-                }
-                if (mk.fl & MF_PIN) != 0 && mk.op == MO_OTHER {
-                    cur = ~0u64;
-                    continue;
-                }
-                if (mk.rd & SP_BIT) != 0 && (mk.fl & (MF_LOAD | MF_STORE)) != 0 {
-                    let (sok, sm, sload, _, srn, soff) = decode_single_ldst(mk.w);
-                    if sok && srn == a::SP && soff >= lo && soff < hi {
-                        let sz = 1i32 << a::msize(sm) as i32;
-                        let smask = spill_slot_mask(soff, sz, lo, hi);
-                        if sload {
-                            cur |= smask;
-                        } else if (soff - lo & 7) == 0 && (sz & 7) == 0 && (smask & bad_slots) == 0 {
-                            cur &= ~smask;
-                        }
-                        continue;
-                    }
-                    let (pok, pm, pload, _, _, prn, poff) = decode_pair_ldst(mk.w);
-                    if pok && prn == a::SP && poff >= lo && poff < hi {
-                        let sz = 2i32 << a::msize(pm) as i32;
-                        let smask = spill_slot_mask(poff, sz, lo, hi);
-                        if pload {
-                            cur |= smask;
-                        } else if (poff - lo & 7) == 0 && (sz & 7) == 0 && (smask & bad_slots) == 0 {
-                            cur &= ~smask;
-                        }
-                    }
-                }
-            }
-            if out_s != buf.sp_out[b] || cur != buf.sp_in[b] {
-                buf.sp_out[b] = out_s;
-                buf.sp_in[b] = cur;
-                any = true;
-            }
-        }
-        if !any {
-            converged = true;
-            break;
-        }
-    }
-    if !converged {
-        return changed;
-    }
-
-    // Eliminate dead spill stores (and narrow half-dead `stp` -> `str`).
-    for b in 0..nb {
-        let blo = buf.z_blo[b] as usize;
-        let bhi = buf.z_bhi[b] as usize;
-        let mut cur = buf.sp_out[b];
-        let mut k = bhi;
-        while k > blo {
-            k -= 1;
-            let mk = buf.insts[k];
-            if (mk.fl & MF_DEAD) != 0 {
-                continue;
-            }
-            if (flags[k] & 32) != 0 {
-                cur = 0;
-                continue;
-            }
-            if (mk.fl & MF_PIN) != 0 && mk.op == MO_OTHER {
-                cur = ~0u64;
-                continue;
-            }
-            if (mk.rd & SP_BIT) != 0 && (mk.fl & (MF_LOAD | MF_STORE)) != 0 {
-                let (sok, sm, sload, _, srn, soff) = decode_single_ldst(mk.w);
-                if sok && srn == a::SP && soff >= lo && soff < hi {
-                    let sz = 1i32 << a::msize(sm) as i32;
-                    let smask = spill_slot_mask(soff, sz, lo, hi);
-                    if sload {
-                        cur |= smask;
-                    } else if (mk.fl & (MF_PIN | MF_WB | MF_VOL)) == 0 && (smask & bad_slots) == 0 && (cur & smask) == 0 {
-                        buf.insts.index_mut(k).fl |= MF_DEAD;
-                        buf.stats.dead_store += 1;
-                        changed = true;
-                    } else if (soff - lo & 7) == 0 && (sz & 7) == 0 && (smask & bad_slots) == 0 {
-                        cur &= ~smask;
-                    }
-                    continue;
-                }
-                let (pok, pm, pload, pr1, pr2, prn, poff) = decode_pair_ldst(mk.w);
+            } else {
+                let (pok, pm, pload, pr1, pr2, prn, poff) = decode_pair_ldst(mi.w);
                 if pok && prn == a::SP && poff >= lo && poff < hi {
                     let esz = 1i32 << a::msize(pm) as i32;
-                    let smask = spill_slot_mask(poff, esz * 2, lo, hi);
-                    if pload {
-                        cur |= smask;
-                    } else if (mk.fl & (MF_PIN | MF_WB | MF_VOL)) == 0 && (smask & bad_slots) == 0 {
-                        let m1 = spill_slot_mask(poff, esz, lo, hi);
-                        let m2 = spill_slot_mask(poff + esz, esz, lo, hi);
-                        let live1 = (cur & m1) != 0;
-                        let live2 = (cur & m2) != 0;
-                        if !live1 && !live2 {
-                            buf.insts.index_mut(k).fl |= MF_DEAD;
-                            buf.stats.dead_store += 1;
-                            changed = true;
-                        } else if !live2 && a::uimm_fits(pm, poff) {
-                            buf.insts[k] = decode_minst(a::ldst_uimm(pm, false, pr1, a::SP, poff as u32), mk.src, false);
-                            buf.stats.dead_store += 1;
-                            changed = true;
-                            if (poff - lo & 7) == 0 && (esz & 7) == 0 {
-                                cur &= ~m1;
-                            }
-                        } else if !live1 && a::uimm_fits(pm, poff + esz) {
-                            buf.insts[k] = decode_minst(
-                                a::ldst_uimm(pm, false, pr2, a::SP, (poff + esz) as u32),
-                                mk.src,
-                                false,
-                            );
-                            buf.stats.dead_store += 1;
-                            changed = true;
-                            if (poff + esz - lo & 7) == 0 && (esz & 7) == 0 {
-                                cur &= ~m2;
-                            }
-                        } else if (poff - lo & 7) == 0 && (esz * 2 & 7) == 0 {
-                            cur &= ~smask;
+                    smask = spill_slot_mask(poff, esz * 2, lo, hi);
+                    let fp = pm >= a::M_VB;
+                    rfl |= pr::RF_PAIR | ast::pick(pload, pr::RF_SPILL_LD, pr::RF_SPILL_ST);
+                    if fp {
+                        rfl |= pr::RF_FP;
+                    }
+                    if (mi.fl & (MF_PIN | MF_WB | MF_VOL)) != 0 {
+                        rfl |= pr::RF_PIN;
+                    } else if pload {
+                        rfl |= pr::RF_PURE;
+                    }
+                    if (poff - lo & 7) == 0 && esz == 8 {
+                        slot = (poff - lo >> 3) as i16;
+                        width = esz as u8;
+                        if !fp && pm == a::M_X {
+                            reg = if pload {
+                                ast::pick(pr1 < 31, pr1 as u8, pr::NO_REG)
+                            } else {
+                                ast::pick(pr1 < 31, pr1 as u8, pr::ZERO_REG)
+                            };
+                            src = if pload {
+                                ast::pick(pr2 < 31, pr2 as u8, pr::NO_REG)
+                            } else {
+                                ast::pick(pr2 < 31, pr2 as u8, pr::ZERO_REG)
+                            };
+                        } else if fp && pm == a::M_VD {
+                            reg = (32 + (pr1 & 31)) as u8;
+                            src = (32 + (pr2 & 31)) as u8;
                         }
-                    } else if (poff - lo & 7) == 0 && (esz * 2 & 7) == 0 && (smask & bad_slots) == 0 {
-                        cur &= ~smask;
                     }
                 }
             }
+        } else if mi.op == MO_MOV && (mi.fl & (MF_PIN | MF_WFLAGS)) == 0 {
+            if (mi.fl & MF_FP) == 0 && (mi.w & 0xFFE0FFE0) == 0xAA0003E0 {
+                let mrd = mi.w & 31;
+                let mrm = mi.w >> 16 & 31;
+                if mrd < 31 && mrm < 31 && mrd != mrm {
+                    rfl |= pr::RF_COPY | pr::RF_FULL_COPY | pr::RF_PURE;
+                    reg = mrd as u8;
+                    src = mrm as u8;
+                }
+            } else if (mi.fl & MF_FP) != 0 && mi.dst < 32 && mi.rn < 32 && mi.dst != mi.rn {
+                if mi.sub == 2 && (mi.fl & MF_SF64) != 0 {
+                    rfl |= pr::RF_COPY | pr::RF_FULL_COPY | pr::RF_FP | pr::RF_PURE;
+                    reg = 32 + mi.dst;
+                    src = 32 + mi.rn;
+                } else if mi.sub == 1 {
+                    rfl |= pr::RF_COPY | pr::RF_FP | pr::RF_PURE;
+                    reg = 32 + mi.dst;
+                    src = 32 + mi.rn;
+                }
+            }
         }
+        buf.post.ops.push(
+            pr::RegOp {
+                rd: rd,
+                wr: wr,
+                clob: clob,
+                smask: smask,
+                fl: rfl,
+                slot: slot,
+                reg: reg,
+                src: src,
+                width: width,
+                _pad: 0,
+            },
+        );
     }
 
+    let x18_bit = ast::pick(buf.is_linux_x18, 1u64 << 18, 0u64);
+    let gp_cs = ast::pick(buf.is_pm, 0x3u64, 0xFFFFu64 | x18_bit);
+    let gp_pool = ast::pick(buf.is_pm, 0x1FF80003u64, 0x1FF8FFFFu64 | x18_bit);
+    let cfg = pr::Cfg {
+        all_regs: ~0u64,
+        ret_live: ~buf.dead_at_ret,
+        gp_promo_pool: gp_pool,
+        fp_promo_pool: 0x3FFFFFFFu64 << 32,
+        fp16_call_clob: 0xFFu64 << 40,
+        caller_saved: gp_cs | CALL_FP_CLOB,
+        saved_csr: pair_round_csr(buf.saved_csr),
+        avoid_mask: buf.avoid_mask,
+        bad_slots: bad_slots,
+        has_spills: true,
+        has_copies: true,
+        want_liveness: false,
+        allow_promote: allow_promo,
+        allow_dead_pure: true,
+    };
+    let solved = pr::solve(&mut buf.post, cfg);
+    let mut changed = false;
+    let mut unapplied = false;
+    if solved {
+        for i in 0..n {
+            let a_k = buf.post.act[i];
+            if a_k == pr::ACT_NONE {
+                continue;
+            }
+            let mi = buf.insts[i];
+            if a_k == pr::ACT_DEL {
+                buf.insts.index_mut(i).fl |= MF_DEAD;
+                changed = true;
+            } else if a_k == pr::ACT_FWD_ST || a_k == pr::ACT_FWD_LD {
+                let (sok, sm, sload, srt, _, _) = decode_single_ldst(mi.w);
+                if sok && sload {
+                    let ar = buf.post.act_reg[i];
+                    let is_fp = sm >= a::M_VB;
+                    let r1 = if is_fp {
+                        if ar >= 32 && ar < 64 {
+                            (ar - 32) as u32
+                        } else {
+                            0xFFFFFFFFu32
+                        }
+                    } else if ar == pr::ZERO_REG {
+                        31u32
+                    } else if ar < 31 {
+                        ar as u32
+                    } else {
+                        0xFFFFFFFFu32
+                    };
+                    let fw = if r1 == 0xFFFFFFFFu32 {
+                        0xFFFFFFFFu32
+                    } else if a_k == pr::ACT_FWD_LD {
+                        cse_load_word(sm, r1, srt)
+                    } else {
+                        fwd_store_word(sm, r1, srt)
+                    };
+                    if fw == 0 {
+                        buf.insts.index_mut(i).fl |= MF_DEAD;
+                        changed = true;
+                    } else if fw != 0xFFFFFFFF {
+                        buf.insts[i] = decode_minst(fw, mi.src, false);
+                        changed = true;
+                    } else {
+                        unapplied = true;
+                    }
+                } else {
+                    unapplied = true;
+                }
+            } else if a_k == pr::ACT_HALF_ST1 || a_k == pr::ACT_HALF_ST2 {
+                let (pok, pm, pload, pr1, pr2, _, poff) = decode_pair_ldst(mi.w);
+                if pok && !pload {
+                    let esz = 1i32 << a::msize(pm) as i32;
+                    let (rt, off) = if a_k == pr::ACT_HALF_ST1 {
+                        (pr1, poff)
+                    } else {
+                        (pr2, poff + esz)
+                    };
+                    if a::uimm_fits(pm, off) {
+                        buf.insts[i] = decode_minst(a::ldst_uimm(pm, false, rt, a::SP, off as u32), mi.src, false);
+                        changed = true;
+                    } else {
+                        unapplied = true;
+                    }
+                } else {
+                    unapplied = true;
+                }
+            } else if a_k == pr::ACT_PROMO_ST {
+                let (sok, sm, sload, srt, _, _) = decode_single_ldst(mi.w);
+                let rk = buf.post.act_reg[i] as u32;
+                if sok && !sload {
+                    if sm >= a::M_VB && rk >= 32 && rk < 64 {
+                        let vrk = rk - 32;
+                        if vrk == srt {
+                            buf.insts.index_mut(i).fl |= MF_DEAD;
+                            changed = true;
+                        } else if sm == a::M_VQ {
+                            buf.insts[i] = decode_minst(a::vmov(true, vrk, srt), mi.src, false);
+                            changed = true;
+                        } else if sm == a::M_VD {
+                            buf.insts[i] = decode_minst(a::fmov(true, vrk, srt), mi.src, false);
+                            changed = true;
+                        } else if sm == a::M_VS {
+                            buf.insts[i] = decode_minst(a::fmov(false, vrk, srt), mi.src, false);
+                            changed = true;
+                        } else {
+                            unapplied = true;
+                        }
+                    } else if sm < a::M_VB && rk < 31 {
+                        let rsrc = ast::pick(srt == 31, a::ZR, srt);
+                        if sm == a::M_X && rk == rsrc {
+                            buf.insts.index_mut(i).fl |= MF_DEAD;
+                        } else {
+                            buf.insts[i] = decode_minst(a::mov_reg(sm == a::M_X, rk, rsrc), mi.src, false);
+                        }
+                        changed = true;
+                    } else {
+                        unapplied = true;
+                    }
+                } else {
+                    unapplied = true;
+                }
+            } else if a_k == pr::ACT_PROMO_LD {
+                let (sok, sm, sload, srt, _, _) = decode_single_ldst(mi.w);
+                let rk = buf.post.act_reg[i] as u32;
+                if sok && sload {
+                    if sm >= a::M_VB && rk >= 32 && rk < 64 {
+                        let vrk = rk - 32;
+                        if srt == vrk {
+                            buf.insts.index_mut(i).fl |= MF_DEAD;
+                            changed = true;
+                        } else if sm == a::M_VQ {
+                            buf.insts[i] = decode_minst(a::vmov(true, srt, vrk), mi.src, false);
+                            changed = true;
+                        } else if sm == a::M_VD {
+                            buf.insts[i] = decode_minst(a::fmov(true, srt, vrk), mi.src, false);
+                            changed = true;
+                        } else if sm == a::M_VS {
+                            buf.insts[i] = decode_minst(a::fmov(false, srt, vrk), mi.src, false);
+                            changed = true;
+                        } else {
+                            unapplied = true;
+                        }
+                    } else if sm < a::M_VB && srt < 31 && rk < 31 {
+                        if sm == a::M_X && srt == rk {
+                            buf.insts.index_mut(i).fl |= MF_DEAD;
+                        } else {
+                            buf.insts[i] = decode_minst(a::mov_reg(sm == a::M_X, srt, rk), mi.src, false);
+                        }
+                        changed = true;
+                    } else {
+                        unapplied = true;
+                    }
+                } else {
+                    unapplied = true;
+                }
+            }
+        }
+        buf.stats.st_ld_fwd += buf.post.st_ld_fwd;
+        buf.stats.dead_store += buf.post.dead_store;
+    }
+    // Fold adjacent dead-after-load pair bounces (`stp r1a, r1b, [sp, #off]; ldp d1, d2, [sp, #off]`)
+    // into 2 register moves when exact CFG spill liveness proves the pair slot is dead after `ldp`.
+    if buf.post.sp_out.len() == nb {
+        let mut bounced = false;
+        for b in 0..nb {
+            let bk = buf.post.blocks[b];
+            let mut cur_sp = buf.post.sp_out[b];
+            let mut k = bk.hi as usize;
+            while k > bk.lo as usize {
+                k -= 1;
+                let op = buf.post.ops[k];
+                if (op.fl & pr::RF_DEAD) != 0 || (buf.insts[k].fl & MF_DEAD) != 0 {
+                    continue;
+                }
+                if (op.fl & (pr::RF_RET | pr::RF_NORET)) != 0 {
+                    cur_sp = 0;
+                    continue;
+                }
+                if (op.fl & pr::RF_UNKNOWN_MEM) != 0 {
+                    cur_sp = ~0u64;
+                    continue;
+                }
+                if (op.fl & (pr::RF_PAIR | pr::RF_SPILL_LD | pr::RF_PIN)) == (pr::RF_PAIR | pr::RF_SPILL_LD) && (op.smask & bad_slots) == 0 && (cur_sp & op.smask) == 0 {
+                    let mj = buf.insts[k];
+                    let (pok2, pm2, pload2, d1, d2, rn2, off2) = decode_pair_ldst(mj.w);
+                    if pok2 && pload2 && rn2 == a::SP && d1 != d2 && (pm2 == a::M_X || pm2 == a::M_VD || pm2 == a::M_VQ) {
+                        let mut p = k;
+                        let mut found_p = false;
+                        while p > bk.lo as usize {
+                            p -= 1;
+                            if (buf.insts[p].fl & MF_DEAD) != 0 {
+                                continue;
+                            }
+                            found_p = true;
+                            break;
+                        }
+                        if found_p && (buf.insts[p].fl & (MF_PIN | MF_WB | MF_VOL | MF_STORE)) == MF_STORE {
+                            let mp = buf.insts[p];
+                            let (pok1, pm1, pload1, r1a, r1b, rn1, off1) = decode_pair_ldst(mp.w);
+                            if pok1 && !pload1 && pm1 == pm2 && rn1 == a::SP && off1 == off2 && !(d1 == r1b && d2 == r1a) {
+                                let fw1 = fwd_store_word(pm1, r1a, d1);
+                                let fw2 = fwd_store_word(pm1, r1b, d2);
+                                if fw1 != 0xFFFFFFFF && fw2 != 0xFFFFFFFF {
+                                    let (w_first, w_second) = if d1 != r1b {
+                                        (fw1, fw2)
+                                    } else {
+                                        (fw2, fw1)
+                                    };
+                                    if w_first == 0 {
+                                        buf.insts.index_mut(p).fl |= MF_DEAD;
+                                    } else {
+                                        buf.insts[p] = decode_minst(w_first, mp.src, false);
+                                    }
+                                    if w_second == 0 {
+                                        buf.insts.index_mut(k).fl |= MF_DEAD;
+                                    } else {
+                                        buf.insts[k] = decode_minst(w_second, mj.src, false);
+                                    }
+                                    buf.post.ops.index_mut(p).fl |= pr::RF_DEAD;
+                                    buf.post.ops.index_mut(k).fl |= pr::RF_DEAD;
+                                    buf.stats.st_ld_fwd += 1;
+                                    buf.stats.dead_store += 1;
+                                    changed = true;
+                                    bounced = true;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (op.fl & pr::RF_SPILL_LD) != 0 {
+                    cur_sp |= op.smask;
+                } else if (op.fl & pr::RF_SPILL_ST) != 0 && (op.smask & bad_slots) == 0 && op.slot >= 0 {
+                    cur_sp &= ~op.smask;
+                }
+            }
+        }
+        if bounced {
+            let mut rem: u64 = 0;
+            for i in 0..n {
+                let op = buf.post.ops[i];
+                if (op.fl & pr::RF_DEAD) == 0 && (op.fl & (pr::RF_SPILL_LD | pr::RF_SPILL_ST)) != 0 {
+                    rem |= op.smask;
+                }
+            }
+            buf.post.live_slots = rem;
+        }
+    }
+    if record_cleared && full_spill_range && spill_mask != 0 && (bad_slots & spill_mask) == 0 && !unapplied && (buf.post.live_slots & spill_mask) == 0 {
+        buf.spill_cleared = true;
+    }
     return changed;
 }
 
 // Cross-block fallthrough backward copy coalescing using exact CFG liveness (`l_in`/`l_out`).
+// Fold `stp r1a, r1b, [rn1, #off1]; ...; ldp d1, d2, [rn1, #off1]; ...; stp d1, d2, [rn3, #off3]`
+// after `pass4_pair_segment` forms new pairs (e.g. `str q18; str q17` -> `stp q18, q17` before a
+// `q30/q31` aggregate-copy bounce), rewriting the second `stp` directly to `r1a, r1b` and killing the `ldp`.
+fn pass4_pair_bounce_fold(insts: &mut Vector<MInst>, lo: usize, hi: usize, live_at_hi: u64, stats: &mut MirStats) bool {
+    let mut changed = false;
+    for i in lo..hi {
+        let mi = insts[i];
+        if (mi.fl & (MF_DEAD | MF_PIN | MF_WB | MF_VOL | MF_STORE)) != MF_STORE || mi.op != MO_STP {
+            continue;
+        }
+        let (pok1, m1, pload1, r1a, r1b, rn1, off1) = decode_pair_ldst(mi.w);
+        if !pok1 || pload1 {
+            continue;
+        }
+        let fp = m1 == a::M_VS || m1 == a::M_VD || m1 == a::M_VQ;
+        let sz1 = 1i32 << a::msize(m1) as i32;
+        let bbit = gbit(rn1, true);
+        let ra_bit = if fp {
+            vbit(r1a)
+        } else if r1a < 31 {
+            gbit(r1a, false)
+        } else {
+            0u64
+        };
+        let rb_bit = if fp {
+            vbit(r1b)
+        } else if r1b < 31 {
+            gbit(r1b, false)
+        } else {
+            0u64
+        };
+        let src_bits = ra_bit | rb_bit;
+        let mut j = i + 1;
+        let mut s1: u32 = 0;
+        while j < hi && s1 < 16 {
+            let mj = insts[j];
+            if (mj.fl & MF_DEAD) != 0 {
+                j += 1;
+                continue;
+            }
+            if (mj.fl & (MF_PIN | MF_WB | MF_VOL | MF_LOAD)) == MF_LOAD && mj.op == MO_LDP {
+                let (pok2, pm2, pload2, d1, d2, rn2, off2) = decode_pair_ldst(mj.w);
+                if pok2 && pload2 && pm2 == m1 && rn2 == rn1 && off2 == off1 && d1 != d2 {
+                    let d1_bit = ast::pick(fp, vbit(d1), gbit(d1, false));
+                    let d2_bit = ast::pick(fp, vbit(d2), gbit(d2, false));
+                    let dst_bits = d1_bit | d2_bit;
+                    let mut nk = j + 1;
+                    let mut s2: u32 = 0;
+                    while nk < hi && s2 < 16 {
+                        let mk = insts[nk];
+                        if (mk.fl & MF_DEAD) != 0 {
+                            nk += 1;
+                            continue;
+                        }
+                        if (mk.fl & (MF_PIN | MF_WB | MF_VOL | MF_STORE)) == MF_STORE && mk.op == MO_STP {
+                            let (pok3, pm3, pload3, pr1, pr2, prn3, _) = decode_pair_ldst(mk.w);
+                            if pok3 && !pload3 && pm3 == m1 && pr1 == d1 && pr2 == d2 && (fp || prn3 != d1 && prn3 != d2) {
+                                let mut d1_dead = false;
+                                let mut d2_dead = false;
+                                let mut d_used = false;
+                                for m in nk + 1..hi {
+                                    let mm = insts[m];
+                                    if (mm.fl & MF_DEAD) != 0 {
+                                        continue;
+                                    }
+                                    if !d1_dead && (mm.rd & d1_bit) != 0 || !d2_dead && (mm.rd & d2_bit) != 0 {
+                                        d_used = true;
+                                        break;
+                                    }
+                                    if (mm.wr & d1_bit) != 0 {
+                                        d1_dead = true;
+                                    }
+                                    if (mm.wr & d2_bit) != 0 {
+                                        d2_dead = true;
+                                    }
+                                    if d1_dead && d2_dead {
+                                        break;
+                                    }
+                                }
+                                if !d_used && (d1_dead || (live_at_hi & d1_bit) == 0) && (d2_dead || (live_at_hi & d2_bit) == 0) {
+                                    let nw = mk.w & ~(31u32 | 31u32 << 10) | r1a | r1b << 10;
+                                    insts[nk] = decode_minst(nw, mk.src, false);
+                                    insts.index_mut(j).fl |= MF_DEAD;
+                                    stats.st_ld_fwd += 1;
+                                    changed = true;
+                                }
+                                break;
+                            }
+                        }
+                        if (mk.fl & (MF_PIN | MF_CALL | MF_BRANCH | MF_VOL)) != 0 || (mk.wr & (src_bits | dst_bits)) != 0 || (mk.rd & dst_bits) != 0 {
+                            break;
+                        }
+                        s2 += 1;
+                        nk += 1;
+                    }
+                    if (insts[j].fl & MF_DEAD) != 0 {
+                        j += 1;
+                        continue;
+                    }
+                }
+            }
+            if (mj.fl & (MF_PIN | MF_CALL | MF_BRANCH | MF_VOL)) != 0 || (mj.wr & (bbit | src_bits)) != 0 {
+                break;
+            }
+            if (mj.fl & MF_STORE) != 0 {
+                if rn1 != a::SP {
+                    break;
+                }
+                let (sok, sm, sload, _, srn, soff) = decode_single_ldst(mj.w);
+                if sok && !sload && srn == a::SP && (soff + (1i32 << a::msize(sm) as i32) <= off1 || soff >= off1 + sz1 * 2) {
+                    s1 += 1;
+                    j += 1;
+                    continue;
+                }
+                let (pok, pm, pload, _, _, prn, poff) = decode_pair_ldst(mj.w);
+                if pok && !pload && prn == a::SP && (poff + (2i32 << a::msize(pm) as i32) <= off1 || poff >= off1 + sz1 * 2) {
+                    s1 += 1;
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            s1 += 1;
+            j += 1;
+        }
+    }
+    return changed;
+}
+
 // Walks backward from `mov rd, rs` (with `rs` dead after `i`) across fallthrough conditional branches
 // whose taken targets have both `rs` and `rd` dead, rewriting intervening reads of `rs` to `rd` and
 // retargeting `rs`'s single producer `p` directly to `rd`.
@@ -8618,6 +9137,7 @@ fn pass1_cross_block_coalesce(buf: &mut MirBuf, flags: []u8, allow_local: bool) 
             let mut patches: [usize; 8] = [0; 8];
             let mut np: usize = 0;
             let mut crossed_br = false;
+            let mut crossed_adr = false;
             while p > 0 && steps < 28 {
                 if (flags[p] & 1) != 0 {
                     break;
@@ -8650,11 +9170,19 @@ fn pass1_cross_block_coalesce(buf: &mut MirBuf, flags: []u8, allow_local: bool) 
                     steps += 1;
                     continue;
                 }
-                if (mp.fl & (MF_PIN | MF_CALL)) != 0 || mp.op == MO_BR {
+                if (mp.fl & MF_PIN) != 0 {
+                    if (mp.fl & (MF_CALL | MF_BRANCH | MF_VOL)) != 0 || mp.op == MO_BR || mp.op == MO_OTHER || ((mp.rd | mp.wr) & (rbit | dbit)) != 0 {
+                        break;
+                    }
+                    crossed_adr = true;
+                    steps += 1;
+                    continue;
+                }
+                if (mp.fl & MF_CALL) != 0 || mp.op == MO_BR {
                     break;
                 }
                 if (mp.wr & rbit) != 0 {
-                    if !crossed_br && !allow_local {
+                    if !crossed_br && !crossed_adr && !allow_local {
                         // Local-only cases before the main loop are handled by `1C` inside `pass1_segment`.
                         break;
                     }
@@ -8746,12 +9274,14 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
         buf.fp_delta
     };
     buf.used_fp_frame = false;
+    buf.used_regs = ~0u64;
+    buf.spill_cleared = false;
 
     compute_cfg_zbits(buf, flags);
     let mut changed = pass0_fallthrough_copy_prop(buf, flags);
     compute_cfg_liveness(buf, flags);
     let mut pre_ch = pass1_cross_block_coalesce(buf, flags, false);
-    if pass3_spill_slots(buf, flags) {
+    if pass3_postreg(buf, flags, true, false) {
         pre_ch = true;
     }
     if pre_ch {
@@ -8836,7 +9366,17 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
             live_at_hi = seg_live_at(buf, flags, hi);
         }
         let (c3, c3_live) = if hi - lo >= 1 {
-            pass3_segment(&mut buf.insts, flags, &mut buf.l_in, &mut buf.l_out, &buf.z_iblk, lo, hi, &mut buf.stats)
+            pass3_segment(
+                &mut buf.insts,
+                flags,
+                &mut buf.l_in,
+                &mut buf.l_out,
+                &buf.z_iblk,
+                lo,
+                hi,
+                live_at_hi,
+                &mut buf.stats,
+            )
         } else {
             (false, 0u64)
         };
@@ -8876,6 +9416,11 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
         } else {
             false
         };
+        let c4ab = if c4a && hi - lo >= 3 {
+            pass4_pair_bounce_fold(&mut buf.insts, lo, hi, live_at_hi, &mut buf.stats)
+        } else {
+            false
+        };
         let c4b = if hi - lo >= 2 {
             pass4_fold_index_segment(&mut buf.insts, flags, &buf.fix_tgt, lo, hi, buf.dead_at_ret, &mut buf.stats)
         } else {
@@ -8886,19 +9431,21 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
         } else {
             false
         };
-        if c1 || c2 || c3 || c3b || c40 || c4z || c4a || c4b || c5 {
+        if c1 || c2 || c3 || c3b || c40 || c4z || c4a || c4ab || c4b || c5 {
             changed = true;
         }
     }
 
     let mut post_spill = false;
-    if pass3_spill_slots(buf, flags) {
+    if pass3_postreg(buf, flags, true, true) {
         changed = true;
         post_spill = true;
     }
     if changed {
         compute_cfg_liveness(buf, flags);
-        let _ = pass1_cross_block_coalesce(buf, flags, true);
+    }
+    if pass1_cross_block_coalesce(buf, flags, true) {
+        changed = true;
     }
     // Post-spill pairing, `[x29, #-off]` folding, and OOB `[sp]` base-hoist pass:
     // folds `add xT, sp, #>504; ldp/stp [xT]`, pairs `[sp, #>504]` via `[x29, #(off - fp_delta)]`,
@@ -8943,6 +9490,15 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
                     &mut buf.stats,
                 ) {
                     changed = true;
+                    if phi - plo >= 3 {
+                        if !have_plive {
+                            plive = seg_live_at(buf, flags, phi);
+                            have_plive = true;
+                        }
+                        if pass4_pair_bounce_fold(&mut buf.insts, plo, phi, plive, &mut buf.stats) {
+                            changed = true;
+                        }
+                    }
                 }
                 if !sp_or_fp_wr && phi - plo >= 4 {
                     if !have_plive {
@@ -8955,6 +9511,22 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
             }
         }
     }
+
+    // Summarize exact live GP (`0..31`) + FP/SIMD (`32..63`) registers used by surviving instructions
+    // so `a64gen` can shrink unused callee-saved pairs before `finish()`.
+    let mut final_used: u64 = 0;
+    for ui in 0..n {
+        let mu = buf.insts[ui];
+        if (mu.fl & MF_DEAD) != 0 {
+            continue;
+        }
+        if mu.op == MO_OTHER && (mu.fl & MF_PIN) != 0 {
+            final_used = ~0u64;
+            break;
+        }
+        final_used |= mu.rd | mu.wr;
+    }
+    buf.used_regs = final_used;
 
     if !changed {
         return false;

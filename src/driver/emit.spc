@@ -58,6 +58,7 @@ import lir::inline as il;
 import lir::loops as lu;
 import lir::hold as lhold;
 import lir::ocache as oc;
+import codegen::reggraph as rgraph;
 import utils::opt_report as optr;
 import utils::layout_report as layrep;
 import target::native as nat;
@@ -13068,6 +13069,9 @@ fn nat_piece_key(
         if y.def != lir_ir::NONE {
             if y.kind == lir_ir::SK_FUNC {
                 ch::body_hash(&mut h, pk, &pk.bodies[y.def as usize], true, pk.debug, &mut refs);
+                if s as usize < pk.ipra_avoid.len() && pk.ipra_avoid[s as usize] != 0 {
+                    h.w(pk.ipra_avoid[s as usize]);
+                }
             } else {
                 ch::data_hash(&mut h, pk, y.def, &mut refs);
             }
@@ -14504,6 +14508,15 @@ fn native_plan(
                 }
             }
         }
+        // Top-down call-register graph: propagate hot caller cross-call pressure to package-local
+        // callees (`ipra_avoid`), keeping shared `std` pieces independent of application callers.
+        let mut std_piece = Vector::<bool>::with_capacity(np);
+        for q in 0..np {
+            let mi = (ppart[q] / 2) as usize;
+            std_piece.push(p.in_std(mi) || in_std_tree(p, mi));
+        }
+        let (gp_pool, fp_pool, min_free_gp) = nat::ipra_avoid_pool(p.build_target, p.arch);
+        rgraph::compute(&mut l.pkg, gp_pool, fp_pool, min_free_gp, &std_piece, p.jobs);
     }
     let pk = (&l.pkg) as *const lir_ir::Package;
     let ipra_ptr: *mut u64 = if use_ipra {

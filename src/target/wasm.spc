@@ -239,9 +239,14 @@ extend Code {
     }
 
     pub(package) fn op(self: &mut Self, x: u8) {
-        if x == UNREACHABLE || x >= BLOCK && x <= ELSE || x >= END && x <= RETURN {
+        if x == UNREACHABLE || x >= BLOCK && x <= ELSE || x >= END && x <= RETURN || x == RETURN_CALL || x == RETURN_CALL_INDIRECT {
             self.ctl.push(self.bytes.len() as u32);
         }
+        self.bytes.push(x);
+    }
+
+    /// Append a raw immediate byte (e.g. a SIMD lane index) without recording a control opcode.
+    pub(package) fn byte(self: &mut Self, x: u8) {
         self.bytes.push(x);
     }
 

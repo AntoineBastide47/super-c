@@ -139,6 +139,59 @@ pub(package) const NO_INS: u32 = 0xFFFFFFFF;
 /// the operands based on `IN`; `stack_at`: the first position in an instruction that uses the stack (a
 /// memory operand based on rsp, rbp or `IN`, a push, a pop, a call), 0xFFFFFFFF before
 /// one; `landed`: the position the last jump `land` patched goes to (0xFFFFFFFF: none).
+// Per-instruction metadata recorded by `Code` when `rec_ops == true` (`opt >= 2`) for shared `postreg::solve`.
+pub(package) const XOP_SP_LD: u16 = 1;
+pub(package) const XOP_SP_ST: u16 = 2;
+pub(package) const XOP_SP_ADDR: u16 = 4;
+pub(package) const XOP_COPY: u16 = 8;
+pub(package) const XOP_PURE: u16 = 16;
+pub(package) const XOP_FP: u16 = 32;
+pub(package) const XOP_CALL: u16 = 64;
+pub(package) const XOP_JMP: u16 = 128;
+pub(package) const XOP_JCC: u16 = 256;
+pub(package) const XOP_RET: u16 = 512;
+pub(package) const XOP_NORET: u16 = 1024;
+pub(package) const XOP_UNK: u16 = 2048;
+pub(package) const XOP_SX: u16 = 4096;
+pub(package) const XOP_JBACK: u16 = 8192;
+
+pub(package) const XALL_REGS: u64 = 0x0000FFFFFFFFFFFFu64;
+
+pub(package) struct XOp {
+    pub(package) at: u32,
+    pub(package) end: u32,
+    pub(package) rd: u64,
+    pub(package) wr: u64,
+    pub(package) clob: u64,
+    pub(package) disp: i32,
+    pub(package) fl: u16,
+    pub(package) reg: u8,
+    pub(package) src: u8,
+    pub(package) width: u8,
+    pub(package) _pad: u8,
+}
+
+extend XOp as Copy {}
+
+const fn gbit(r: u8) u64 {
+    return 1u64 << (r as u64 & 15);
+}
+
+const fn vbit(r: u8) u64 {
+    return 1u64 << 16 + (r as u64 & 31);
+}
+
+const fn mem_rd(m: Mem) u64 {
+    let mut r: u64 = 0;
+    if m.base < 16 {
+        r |= 1u64 << m.base as u64;
+    }
+    if m.index < 16 {
+        r |= 1u64 << m.index as u64;
+    }
+    return r;
+}
+
 pub(package) struct Code {
     pub(package) b: Vector<u8>,
     pub(package) rip_at: u32,
@@ -154,6 +207,9 @@ pub(package) struct Code {
     /// The SSE operations take their VEX forms: a body compiled for AVX, whose ymm registers' upper halves
     /// hold values (the legacy encoding beside them costs a state transition or a false dependency).
     pub(package) vex: bool,
+    pub(package) rec_ops: bool,
+    pub(package) rec_pos: u32,
+    pub(package) ops: Vector<XOp>,
     rs: Relax,
 }
 
@@ -208,6 +264,9 @@ extend Code {
             landed: 0xFFFFFFFF,
             written: 0,
             vex: false,
+            rec_ops: false,
+            rec_pos: 0,
+            ops: Vector::<XOp>::new(),
             rs: Relax::new(),
         };
     }
@@ -223,6 +282,118 @@ extend Code {
         self.rbp_at = 0xFFFFFFFF;
         self.landed = 0xFFFFFFFF;
         self.written = 0;
+        self.rec_pos = 0;
+        self.ops.truncate(0);
+    }
+
+    /// Flush any uninstrumented bytes in `[rec_pos .. upto)` as a conservative unknown barrier op.
+    pub(package) fn rec_flush(self: &mut Self, upto: u32) {
+        if self.rec_ops && upto > self.rec_pos {
+            self.ops.push(
+                XOp {
+                    at: self.rec_pos,
+                    end: upto,
+                    rd: XALL_REGS,
+                    wr: 0,
+                    clob: 0,
+                    disp: 0,
+                    fl: XOP_UNK,
+                    reg: 0xFF,
+                    src: 0xFF,
+                    width: 0,
+                    _pad: 0,
+                },
+            );
+            self.rec_pos = upto;
+        }
+    }
+
+    fn rec_push(self: &mut Self, at: u32, rd: u64, wr: u64, clob: u64, disp: i32, fl: u16, reg: u8, src: u8, width: u8) {
+        if !self.rec_ops {
+            return;
+        }
+        self.rec_flush(at);
+        let end = self.len();
+        self.ops.push(
+            XOp {
+                at: at,
+                end: end,
+                rd: rd,
+                wr: wr,
+                clob: clob,
+                disp: disp,
+                fl: fl,
+                reg: reg,
+                src: src,
+                width: width,
+                _pad: 0,
+            },
+        );
+        self.rec_pos = end;
+    }
+
+    /// Drop any recorded ops extending past truncated code offset `n`.
+    pub(package) fn rec_cut(self: &mut Self, n: u32) {
+        if !self.rec_ops {
+            return;
+        }
+        while self.ops.len() != 0 && self.ops[self.ops.len() - 1].end > n {
+            let _ = self.ops.pop();
+        }
+        self.rec_pos = if self.ops.len() != 0 {
+            self.ops[self.ops.len() - 1].end
+        } else {
+            0
+        };
+    }
+
+    /// Attach exact caller-side read/clobber masks to the most recently recorded call instruction.
+    pub(package) fn set_last_call(self: &mut Self, rd: u64, clob: u64) {
+        if self.rec_ops && self.ops.len() != 0 {
+            let idx = self.ops.len() - 1;
+            if (self.ops[idx].fl & XOP_CALL) != 0 {
+                self.ops.index_mut(idx).rd |= rd;
+                self.ops.index_mut(idx).clob = clob;
+            }
+        }
+    }
+
+    /// Fill `self.b[at..end]` with canonical multi-byte x86-64 NOP instructions.
+    pub(package) const fn patch_nop(self: &mut Self, at: u32, end: u32) {
+        let forms: [u64; 9] = [
+            0,
+            0x90,
+            0x9066,
+            0x001F0F,
+            0x00401F0F,
+            0x0000441F0F,
+            0x0000441F0F66,
+            0x00000000801F0F,
+            0x0000000000841F0F,
+        ];
+        let mut p = at;
+        while p < end {
+            let k = (end - p).min(8);
+            for q in 0..k {
+                self.b[(p + q) as usize] = (forms[k as usize] >> 8 * q as u64) as u8;
+            }
+            p += k;
+        }
+    }
+
+    /// Overwrite `self.b[at..end]` with `src` (padding the tail with NOPs); fails if `src` does not fit.
+    pub(package) const fn patch_bytes(self: &mut Self, at: u32, end: u32, src: []u8) bool {
+        let slen = src.len() as u32;
+        if slen > end - at {
+            return false;
+        }
+        for q in 0..src.len() {
+            self.b[at as usize + q] = src[q];
+        }
+        if at + slen < end {
+            self.patch_nop(at + slen, end);
+        }
+        return true;
     }
 
     /// Record additional written register bits (GP 0..15, XMM/YMM/ZMM 16..47) from raw byte sequences.
@@ -728,12 +899,18 @@ extend Code {
 
     /// `dst` = `src` (`sz` 4 zero-extends, 8 copies all).
     pub(package) fn mov_rr(self: &mut Self, sz: u32, dst: u8, src: u8) {
+        let at = self.len();
         self.wgp(dst);
         self.rr_raw(0, 0x89, sz == 8, src, dst, false);
+        if self.rec_ops {
+            let fl = XOP_COPY | ast::pick(sz == 8, XOP_PURE, 0u16);
+            self.rec_push(at, gbit(src), gbit(dst), 0, 0, fl, dst, src, sz as u8);
+        }
     }
 
     /// `dst` = `v`: a 32-bit immediate zero-extends, a negative 32-bit one sign-extends, else 10 bytes.
     pub(package) fn mov_ri(self: &mut Self, dst: u8, v: u64) {
+        let at = self.len();
         self.wgp(dst);
         if v <= 0xFFFFFFFF {
             if dst >= 8 {
@@ -741,23 +918,25 @@ extend Code {
             }
             self.byte(0xB8 + (dst as u32 & 7));
             self.d32(v as u32);
-            return;
-        }
-        if v >= 0xFFFFFFFF80000000 {
+        } else if v >= 0xFFFFFFFF80000000 {
             self.rex_rr(true, 0, dst, false, false);
             self.byte(0xC7);
             self.modrm_rr(0, dst);
             self.d32(v as u32);
-            return;
+        } else {
+            self.byte(0x48 | dst as u32 >> 3 & 1);
+            self.byte(0xB8 + (dst as u32 & 7));
+            self.d64(v);
         }
-        self.byte(0x48 | dst as u32 >> 3 & 1);
-        self.byte(0xB8 + (dst as u32 & 7));
-        self.d64(v);
+        if self.rec_ops {
+            self.rec_push(at, 0, gbit(dst), 0, 0, XOP_PURE, dst, 0xFF, 8);
+        }
     }
 
     /// `dst` = the `sz` bytes at `m`, zero-extended (`sx`: sign-extended) to 64 bits; 4 bytes
     /// zero-extend unless `sx`.
     pub(package) fn load(self: &mut Self, sz: u32, sx: bool, dst: u8, m: Mem) {
+        let at = self.len();
         self.wgp(dst);
         if sz == 1 {
             self.rm_raw(0, ast::pick(sx, 0x0FBEu32, 0x0FB6), sx, dst, m, false);
@@ -768,16 +947,28 @@ extend Code {
         } else {
             self.rm_raw(0, 0x8B, sz == 8, dst, m, false);
         }
+        if self.rec_ops {
+            let is_sp = m.base == RSP && m.index == NOREG;
+            let fl = ast::pick(is_sp, XOP_SP_LD | ast::pick(sx, XOP_SX, 0u16), 0u16);
+            self.rec_push(at, mem_rd(m), gbit(dst), 0, m.disp, fl, dst, 0xFF, sz as u8);
+        }
     }
 
     /// The low `sz` bytes of `src` to `m`.
     pub(package) fn store(self: &mut Self, sz: u32, src: u8, m: Mem) {
+        let at = self.len();
         self.osize(sz);
         self.rm_raw(0, ast::pick(sz == 1, 0x88u32, 0x89u32), sz == 8, src, m, sz == 1);
+        if self.rec_ops {
+            let is_sp = m.base == RSP && m.index == NOREG;
+            let fl = ast::pick(is_sp, XOP_SP_ST, 0u16);
+            self.rec_push(at, mem_rd(m) | gbit(src), 0, 0, m.disp, fl, src, 0xFF, sz as u8);
+        }
     }
 
     /// `sz` bytes of immediate `v` (sign-extended from 32 bits for 8) to `m`.
     pub(package) fn store_i(self: &mut Self, sz: u32, v: i32, m: Mem) {
+        let at = self.len();
         self.osize(sz);
         self.rm_raw(0, ast::pick(sz == 1, 0xC6u32, 0xC7u32), sz == 8, 0, m, false);
         if sz == 1 {
@@ -788,46 +979,67 @@ extend Code {
         } else {
             self.d32(v as u32);
         }
+        if self.rec_ops {
+            let is_sp = m.base == RSP && m.index == NOREG;
+            let fl = ast::pick(is_sp, XOP_SP_ST, 0u16);
+            self.rec_push(at, mem_rd(m), 0, 0, m.disp, fl, 0xFF, 0xFF, sz as u8);
+        }
     }
 
     /// `dst` = the address of `m`.
     pub(package) fn lea(self: &mut Self, dst: u8, m: Mem) {
+        let at = self.len();
         self.wgp(dst);
         self.rm_raw(0, 0x8D, true, dst, m, false);
+        if self.rec_ops {
+            let fl = XOP_PURE | ast::pick(m.base == RSP, XOP_SP_ADDR, 0u16);
+            let disp = ast::pick(m.index == NOREG, m.disp, i32::MIN);
+            self.rec_push(at, mem_rd(m), gbit(dst), 0, disp, fl, dst, 0xFF, 8);
+        }
     }
 
     /// `dst` = `src`'s low `from` bytes (1, 2 or 4) extended to `to` bytes (4 or 8), signed `sx`.
     pub(package) fn ext(self: &mut Self, from: u32, to: u32, sx: bool, dst: u8, src: u8) {
-        self.wgp(dst);
-        if from == 4 {
-            if sx {
-                self.rr_raw(0, 0x63, true, dst, src, false);
-            } else {
-                self.mov_rr(4, dst, src);
-            }
+        if from == 4 && !sx {
+            self.mov_rr(4, dst, src);
             return;
         }
-        let op = if from == 1 && sx {
-            0x0FBEu32
-        } else if from == 1 {
-            0x0FB6u32
-        } else if sx {
-            0x0FBFu32
+        let at = self.len();
+        self.wgp(dst);
+        if from == 4 {
+            self.rr_raw(0, 0x63, true, dst, src, false);
         } else {
-            0x0FB7u32
-        };
-        self.rr_raw(0, op, sx && to == 8, dst, src, from == 1);
+            let op = if from == 1 && sx {
+                0x0FBEu32
+            } else if from == 1 {
+                0x0FB6u32
+            } else if sx {
+                0x0FBFu32
+            } else {
+                0x0FB7u32
+            };
+            self.rr_raw(0, op, sx && to == 8, dst, src, from == 1);
+        }
+        if self.rec_ops {
+            self.rec_push(at, gbit(src), gbit(dst), 0, 0, XOP_PURE, dst, src, to as u8);
+        }
     }
 
     // ---- Integer operations ----
 
     /// `dst` = `dst` op `src` (`ADD` .. `CMP`).
     pub(package) fn alu_rr(self: &mut Self, op: u32, sz: u32, dst: u8, src: u8) {
+        let at = self.len();
         if op != CMP {
             self.wgp(dst);
         }
         self.osize(sz);
         self.rr_both((op << 3) + ast::pick(sz == 1, 0u32, 1u32), sz, src, dst);
+        if self.rec_ops {
+            let rd = ast::pick(op == XOR && dst == src && sz >= 4, 0u64, gbit(dst) | gbit(src));
+            let wr = ast::pick(op == CMP, 0u64, gbit(dst));
+            self.rec_push(at, rd, wr, 0, 0, 0, dst, src, sz as u8);
+        }
     }
 
     // `op r/m, reg` of `sz` bytes where both registers are operands of that size: a byte register
@@ -840,15 +1052,23 @@ extend Code {
 
     /// `dst` = `dst` op `[m]`.
     pub(package) fn alu_rm(self: &mut Self, op: u32, sz: u32, dst: u8, m: Mem) {
+        let at = self.len();
         if op != CMP {
             self.wgp(dst);
         }
         self.osize(sz);
         self.rm_raw(0, (op << 3) + ast::pick(sz == 1, 2u32, 3u32), sz == 8, dst, m, sz == 1);
+        if self.rec_ops {
+            let is_sp = m.base == RSP && m.index == NOREG;
+            let fl = ast::pick(is_sp, XOP_SP_LD, 0u16);
+            let wr = ast::pick(op == CMP, 0u64, gbit(dst));
+            self.rec_push(at, gbit(dst) | mem_rd(m), wr, 0, m.disp, fl, 0xFF, 0xFF, sz as u8);
+        }
     }
 
     /// `dst` = `dst` op `k` (a sign-extended 32-bit immediate; 8 bits when it fits).
     pub(package) fn alu_ri(self: &mut Self, op: u32, sz0: u32, dst: u8, k: i32) {
+        let at = self.len();
         if op != CMP {
             self.wgp(dst);
         }
@@ -863,82 +1083,105 @@ extend Code {
                 self.rr_raw(0, 0x80, false, op as u8, dst, true);
             }
             self.byte(k as u32);
-            return;
-        }
-        if k >= -128 && k < 128 {
+        } else if k >= -128 && k < 128 {
             self.rr_raw(0, 0x83, sz == 8, op as u8, dst, false);
             self.byte(k as u32);
-            return;
-        }
-        if dst == RAX {
-            if sz == 8 {
-                self.byte(0x48);
+        } else {
+            if dst == RAX {
+                if sz == 8 {
+                    self.byte(0x48);
+                }
+                self.byte(op * 8 + 5);
+            } else {
+                self.rr_raw(0, 0x81, sz == 8, op as u8, dst, false);
             }
-            self.byte(op * 8 + 5);
-        } else {
-            self.rr_raw(0, 0x81, sz == 8, op as u8, dst, false);
+            if sz == 2 {
+                self.byte(k as u32);
+                self.byte(k as u32 >> 8);
+            } else {
+                self.d32(k as u32);
+            }
         }
-        if sz == 2 {
-            self.byte(k as u32);
-            self.byte(k as u32 >> 8);
-        } else {
-            self.d32(k as u32);
+        if self.rec_ops {
+            let wr = ast::pick(op == CMP, 0u64, gbit(dst));
+            self.rec_push(at, gbit(dst), wr, 0, 0, 0, dst, 0xFF, sz as u8);
         }
     }
 
     /// `[m]` = `k`, `sz` bytes (a 32-bit immediate sign-extended to 8 bytes).
     pub(package) fn mov_mi(self: &mut Self, sz: u32, m: Mem, k: i32) {
+        let at = self.len();
         self.osize(sz);
         if sz == 1 {
             self.rm_raw(0, 0xC6, false, 0, m, false);
             self.byte(k as u32);
-            return;
-        }
-        self.rm_raw(0, 0xC7, sz == 8, 0, m, false);
-        if sz == 2 {
-            self.byte(k as u32);
-            self.byte(k as u32 >> 8);
         } else {
-            self.d32(k as u32);
+            self.rm_raw(0, 0xC7, sz == 8, 0, m, false);
+            if sz == 2 {
+                self.byte(k as u32);
+                self.byte(k as u32 >> 8);
+            } else {
+                self.d32(k as u32);
+            }
+        }
+        if self.rec_ops {
+            let is_sp = m.base == RSP && m.index == NOREG;
+            let fl = ast::pick(is_sp, XOP_SP_ST, 0u16);
+            self.rec_push(at, mem_rd(m), 0, 0, m.disp, fl, 0xFF, 0xFF, sz as u8);
         }
     }
 
     /// `[m]` op= `src`.
     pub(package) fn alu_mr(self: &mut Self, op: u32, sz: u32, m: Mem, src: u8) {
+        let at = self.len();
         self.osize(sz);
         self.rm_raw(0, (op << 3) + ast::pick(sz == 1, 0u32, 1u32), sz == 8, src, m, sz == 1);
+        if self.rec_ops {
+            let is_sp = m.base == RSP && m.index == NOREG;
+            let fl = ast::pick(is_sp, XOP_SP_LD | ast::pick(op == CMP, 0u16, XOP_SP_ST), 0u16);
+            self.rec_push(at, mem_rd(m) | gbit(src), 0, 0, m.disp, fl, 0xFF, 0xFF, sz as u8);
+        }
     }
 
     /// `[m]` op= `k` (`CMP` compares).
     pub(package) fn alu_mi(self: &mut Self, op: u32, sz: u32, m: Mem, k: i32) {
+        let at = self.len();
         self.osize(sz);
         if sz == 1 {
             self.rm_raw(0, 0x80, false, op as u8, m, false);
             self.byte(k as u32);
-            return;
-        }
-        if k >= -128 && k < 128 {
+        } else if k >= -128 && k < 128 {
             self.rm_raw(0, 0x83, sz == 8, op as u8, m, false);
             self.byte(k as u32);
-            return;
-        }
-        self.rm_raw(0, 0x81, sz == 8, op as u8, m, false);
-        if sz == 2 {
-            self.byte(k as u32);
-            self.byte(k as u32 >> 8);
         } else {
-            self.d32(k as u32);
+            self.rm_raw(0, 0x81, sz == 8, op as u8, m, false);
+            if sz == 2 {
+                self.byte(k as u32);
+                self.byte(k as u32 >> 8);
+            } else {
+                self.d32(k as u32);
+            }
+        }
+        if self.rec_ops {
+            let is_sp = m.base == RSP && m.index == NOREG;
+            let fl = ast::pick(is_sp, XOP_SP_LD | ast::pick(op == CMP, 0u16, XOP_SP_ST), 0u16);
+            self.rec_push(at, mem_rd(m), 0, 0, m.disp, fl, 0xFF, 0xFF, sz as u8);
         }
     }
 
     /// The flags of `a` & `b`.
     pub(package) fn test_rr(self: &mut Self, sz: u32, a: u8, b: u8) {
+        let at = self.len();
         self.osize(sz);
         self.rr_both(ast::pick(sz == 1, 0x84u32, 0x85u32), sz, b, a);
+        if self.rec_ops {
+            self.rec_push(at, gbit(a) | gbit(b), 0, 0, 0, 0, 0xFF, 0xFF, sz as u8);
+        }
     }
 
     /// The flags of `a` & `k` (`sz` 1: the low byte against 8 bits).
     pub(package) fn test_ri(self: &mut Self, sz0: u32, a: u8, k: u32) {
+        let at = self.len();
         // Narrow to 8-bit or 32-bit when the upper immediate bits are zero (`test_ri_narrow_holds`).
         let sz = if sz0 >= 4 && k <= 0x7F {
             1u32
@@ -955,21 +1198,25 @@ extend Code {
                 self.rr_raw(0, 0xF6, false, 0, a, true);
             }
             self.byte(k);
-            return;
-        }
-        if a == RAX {
-            if sz == 8 {
-                self.byte(0x48);
-            }
-            self.byte(0xA9);
         } else {
-            self.rr_raw(0, 0xF7, sz == 8, 0, a, false);
+            if a == RAX {
+                if sz == 8 {
+                    self.byte(0x48);
+                }
+                self.byte(0xA9);
+            } else {
+                self.rr_raw(0, 0xF7, sz == 8, 0, a, false);
+            }
+            self.d32(k);
         }
-        self.d32(k);
+        if self.rec_ops {
+            self.rec_push(at, gbit(a), 0, 0, 0, 0, 0xFF, 0xFF, sz as u8);
+        }
     }
 
     /// The flags of `[m]` & `k` (32-bit zero-extended or sign-extended immediate, narrowed to 1 or 4 bytes when safe).
     pub(package) fn test_mi(self: &mut Self, sz0: u32, m: Mem, k: u32) {
+        let at = self.len();
         let sz = if sz0 >= 4 && k <= 0x7F {
             1u32
         } else if sz0 == 8 && k <= 0x7FFFFFFF {
@@ -980,21 +1227,25 @@ extend Code {
         if sz == 1 {
             self.rm_raw(0, 0xF6, false, 0, m, false);
             self.byte(k);
-            return;
-        }
-        if sz == 2 {
+        } else if sz == 2 {
             self.osize(2);
             self.rm_raw(0, 0xF7, false, 0, m, false);
             self.byte(k);
             self.byte(k >> 8);
-            return;
+        } else {
+            self.rm_raw(0, 0xF7, sz == 8, 0, m, false);
+            self.d32(k);
         }
-        self.rm_raw(0, 0xF7, sz == 8, 0, m, false);
-        self.d32(k);
+        if self.rec_ops {
+            let is_sp = m.base == RSP && m.index == NOREG;
+            let fl = ast::pick(is_sp, XOP_SP_LD, 0u16);
+            self.rec_push(at, mem_rd(m), 0, 0, m.disp, fl, 0xFF, 0xFF, sz as u8);
+        }
     }
 
     /// An `F7` group operation on `r` (`NOT`, `NEG`, `MUL`, `IMUL1`, `DIV`, `IDIV`).
     pub(package) fn unary(self: &mut Self, op: u32, sz: u32, r: u8) {
+        let at = self.len();
         if op == NOT || op == NEG {
             self.wgp(r);
         } else {
@@ -1003,51 +1254,84 @@ extend Code {
         }
         self.osize(sz);
         self.rr_raw(0, ast::pick(sz == 1, 0xF6u32, 0xF7u32), sz == 8, op as u8, r, sz == 1);
+        if self.rec_ops {
+            let (rd, wr) = if op == NOT || op == NEG {
+                (gbit(r), gbit(r))
+            } else if op == MUL || op == IMUL1 {
+                (gbit(r) | gbit(RAX), gbit(RAX) | gbit(RDX))
+            } else {
+                (gbit(r) | gbit(RAX) | gbit(RDX), gbit(RAX) | gbit(RDX))
+            };
+            self.rec_push(at, rd, wr, 0, 0, 0, 0xFF, 0xFF, sz as u8);
+        }
     }
 
     /// `dst` = `dst` * `src` (the low `sz` bytes; sz 4 or 8).
     /// `dst` = `dst` << `k` | `src` >> (width - `k`) (SHLD by an immediate).
     pub(package) fn shld_ri(self: &mut Self, sz: u32, dst: u8, src: u8, k: u32) {
+        let at = self.len();
         self.wgp(dst);
         self.osize(sz);
         self.rr_raw(0, 0x0FA4, sz == 8, src, dst, false);
         self.byte(k);
+        if self.rec_ops {
+            self.rec_push(at, gbit(dst) | gbit(src), gbit(dst), 0, 0, 0, dst, src, sz as u8);
+        }
     }
 
     pub(package) fn imul_rr(self: &mut Self, sz: u32, dst: u8, src: u8) {
+        let at = self.len();
         self.wgp(dst);
         self.osize(sz);
         self.rr_raw(0, 0x0FAF, sz == 8, dst, src, false);
+        if self.rec_ops {
+            self.rec_push(at, gbit(dst) | gbit(src), gbit(dst), 0, 0, 0, dst, src, sz as u8);
+        }
     }
 
     /// `dst` = `dst` * the memory at `m`.
     pub(package) fn imul_rm(self: &mut Self, sz: u32, dst: u8, m: Mem) {
+        let at = self.len();
         self.wgp(dst);
         self.osize(sz);
         self.rm_raw(0, 0x0FAF, sz == 8, dst, m, false);
+        if self.rec_ops {
+            let is_sp = m.base == RSP && m.index == NOREG;
+            let fl = ast::pick(is_sp, XOP_SP_LD, 0u16);
+            self.rec_push(at, gbit(dst) | mem_rd(m), gbit(dst), 0, m.disp, fl, 0xFF, 0xFF, sz as u8);
+        }
     }
 
     /// `dst` = `src` * `k`.
     pub(package) fn imul_ri(self: &mut Self, sz: u32, dst: u8, src: u8, k: i32) {
+        let at = self.len();
         self.wgp(dst);
         if k >= -128 && k < 128 {
             self.rr_raw(0, 0x6B, sz == 8, dst, src, false);
             self.byte(k as u32);
-            return;
+        } else {
+            self.rr_raw(0, 0x69, sz == 8, dst, src, false);
+            self.d32(k as u32);
         }
-        self.rr_raw(0, 0x69, sz == 8, dst, src, false);
-        self.d32(k as u32);
+        if self.rec_ops {
+            self.rec_push(at, gbit(src), gbit(dst), 0, 0, 0, dst, src, sz as u8);
+        }
     }
 
     /// Shift `r` by cl (`SHL`, `SHR`, `SAR`, `ROL`, `ROR`).
     pub(package) fn shift_cl(self: &mut Self, op: u32, sz: u32, r: u8) {
+        let at = self.len();
         self.wgp(r);
         self.osize(sz);
         self.rr_raw(0, ast::pick(sz == 1, 0xD2u32, 0xD3u32), sz == 8, op as u8, r, sz == 1);
+        if self.rec_ops {
+            self.rec_push(at, gbit(r) | gbit(RCX), gbit(r), 0, 0, 0, r, 0xFF, sz as u8);
+        }
     }
 
     /// Shift `r` by `k` (below the width).
     pub(package) fn shift_ri(self: &mut Self, op: u32, sz: u32, r: u8, k: u32) {
+        let at = self.len();
         self.wgp(r);
         self.osize(sz);
         // A shift by 1 has a form without the immediate.
@@ -1067,39 +1351,62 @@ extend Code {
         if k != 1 {
             self.byte(k);
         }
+        if self.rec_ops {
+            self.rec_push(at, gbit(r), gbit(r), 0, 0, 0, r, 0xFF, sz as u8);
+        }
     }
 
     /// shld (`left`) or shrd `dst`, `src`, cl: 64 bits.
     pub(package) fn shd_cl(self: &mut Self, left: bool, dst: u8, src: u8) {
+        let at = self.len();
         self.wgp(dst);
         self.rr_raw(0, ast::pick(left, 0x0FA5u32, 0x0FADu32), true, src, dst, false);
+        if self.rec_ops {
+            self.rec_push(at, gbit(dst) | gbit(src) | gbit(RCX), gbit(dst), 0, 0, 0, dst, src, 8);
+        }
     }
 
     /// rdx:rax = sign extension of rax (`sz` 8: cqo; 4: cdq).
     pub(package) fn cqo(self: &mut Self, sz: u32) {
+        let at = self.len();
         self.wgp(RDX);
         if sz == 8 {
             self.byte(0x48);
         }
         self.byte(0x99);
+        if self.rec_ops {
+            self.rec_push(at, gbit(RAX), gbit(RDX), 0, 0, 0, RDX, RAX, sz as u8);
+        }
     }
 
     /// `dst`'s low byte = condition `cc` (the rest kept).
     pub(package) fn setcc(self: &mut Self, cc: u32, dst: u8) {
+        let at = self.len();
         self.wgp(dst);
         self.rr_raw(0, 0x0F90 + cc, false, 0, dst, true);
+        if self.rec_ops {
+            self.rec_push(at, gbit(dst), gbit(dst), 0, 0, 0, dst, 0xFF, 1);
+        }
     }
 
     /// `dst` = `src` when condition `cc` holds.
     pub(package) fn cmov(self: &mut Self, cc: u32, sz: u32, dst: u8, src: u8) {
+        let at = self.len();
         self.wgp(dst);
         self.rr_raw(0, 0x0F40 + cc, sz == 8, dst, src, false);
+        if self.rec_ops {
+            self.rec_push(at, gbit(dst) | gbit(src), gbit(dst), 0, 0, 0, dst, src, sz as u8);
+        }
     }
 
     /// bsr (`rev`) or bsf `dst`, `src`: the index of the highest (lowest) set bit; ZF when `src` is 0.
     pub(package) fn bsx(self: &mut Self, rev: bool, sz: u32, dst: u8, src: u8) {
+        let at = self.len();
         self.wgp(dst);
         self.rr_raw(0, ast::pick(rev, 0x0FBDu32, 0x0FBCu32), sz == 8, dst, src, false);
+        if self.rec_ops {
+            self.rec_push(at, gbit(src), gbit(dst), 0, 0, 0, dst, src, sz as u8);
+        }
     }
 
     /// BTC: flip bit `k` of 64-bit `r`.
@@ -1206,40 +1513,62 @@ extend Code {
     }
 
     pub(package) fn ud2(self: &mut Self) {
+        let at = self.len();
         self.byte(0x0F);
         self.byte(0x0B);
+        if self.rec_ops {
+            self.rec_push(at, 0, 0, 0, 0, XOP_NORET, 0xFF, 0xFF, 0);
+        }
     }
 
     // ---- Control flow ----
 
     /// A jump of condition `cc` with a 32-bit displacement; the field's position.
     pub(package) fn jcc32(self: &mut Self, cc: u32) u32 {
+        let s0 = self.len();
         self.byte(0x0F);
         self.byte(0x80 + cc);
         let at = self.len();
         self.jumps.push(at);
         self.d32(0);
+        if self.rec_ops {
+            self.rec_push(s0, 0, 0, 0, at as i32, XOP_JCC, 0xFF, 0xFF, 0);
+        }
         return at;
     }
 
     /// A jump of condition `cc` to code position `to` (before it): 2 bytes when it reaches.
     pub(package) fn jcc_back(self: &mut Self, cc: u32, to: u32) {
-        let d = to as i64 - (self.len() as i64 + 2);
+        let s0 = self.len();
+        let d = to as i64 - (s0 as i64 + 2);
         if d >= -128 {
             self.byte(0x70 + cc);
             self.byte(d as u32);
+            if self.rec_ops {
+                self.rec_push(s0, 0, 0, 0, to as i32, XOP_JCC | XOP_JBACK, 0xFF, 0xFF, 0);
+            }
             return;
         }
-        let at = self.jcc32(cc);
-        self.patch32(at, (to as i64 - (at as i64 + 4)) as u32);
+        self.byte(0x0F);
+        self.byte(0x80 + cc);
+        let at = self.len();
+        self.jumps.push(at);
+        self.d32((to as i64 - (at as i64 + 4)) as u32);
+        if self.rec_ops {
+            self.rec_push(s0, 0, 0, 0, to as i32, XOP_JCC | XOP_JBACK, 0xFF, 0xFF, 0);
+        }
     }
 
     /// A jump with a 32-bit displacement; the field's position.
     pub(package) fn jmp32(self: &mut Self) u32 {
+        let s0 = self.len();
         self.byte(0xE9);
         let at = self.len();
         self.jumps.push(at);
         self.d32(0);
+        if self.rec_ops {
+            self.rec_push(s0, 0, 0, 0, at as i32, XOP_JMP, 0xFF, 0xFF, 0);
+        }
         return at;
     }
 
@@ -1275,21 +1604,33 @@ extend Code {
 
     /// A call with a 32-bit displacement (for a relocation); the field's position.
     pub(package) fn call32(self: &mut Self) u32 {
+        let s0 = self.len();
         self.call_use();
         self.byte(0xE8);
         let at = self.len();
         self.d32(0);
+        if self.rec_ops {
+            self.rec_push(s0, gbit(RSP), 0, ~0u64, at as i32, XOP_CALL, 0xFF, 0xFF, 0);
+        }
         return at;
     }
 
     /// A call of the address in `r`.
     pub(package) fn call_r(self: &mut Self, r: u8) {
+        let s0 = self.len();
         self.call_use();
         self.rr_raw(0, 0xFF, false, 2, r, false);
+        if self.rec_ops {
+            self.rec_push(s0, gbit(r) | gbit(RSP), 0, ~0u64, 0, XOP_CALL, r, 0xFF, 0);
+        }
     }
 
     pub(package) fn ret(self: &mut Self) {
+        let s0 = self.len();
         self.byte(0xC3);
+        if self.rec_ops {
+            self.rec_push(s0, 0, 0, 0, 0, XOP_RET, 0xFF, 0xFF, 0);
+        }
     }
 
     pub(package) fn push(self: &mut Self, r: u8) {
@@ -1314,6 +1655,7 @@ extend Code {
     /// An SSE operation `dst` = `dst` op `src` of mandatory prefix `pfx` (0x66, 0xF2, 0xF3 or 0) and
     /// opcode `op` (`0F xx`).
     pub(package) fn sse_rr(self: &mut Self, pfx: u32, op: u32, dst: u8, src: u8) {
+        let at = self.len();
         if op == 0x0F2E || op == 0x0F2F || op == 0x0F3817 {
             // ucomiss/sd, comiss/sd, ptest: flags only
         } else if op == 0x0F71 || op == 0x0F72 || op == 0x0F73 {
@@ -1326,11 +1668,27 @@ extend Code {
             self.wvec(dst);
         }
         self.rr_raw(pfx, op, false, dst, src, false);
+        if self.rec_ops {
+            let (rd, wr) = if op == 0x0F2E || op == 0x0F2F || op == 0x0F3817 {
+                (vbit(dst) | vbit(src), 0u64)
+            } else if op == 0x0F71 || op == 0x0F72 || op == 0x0F73 {
+                (vbit(src), vbit(src))
+            } else if op == 0x0FC5 {
+                (vbit(src), gbit(dst))
+            } else if op == 0x0F3A14 || op == 0x0F3A15 || op == 0x0F3A16 {
+                (vbit(dst), gbit(src))
+            } else {
+                let zr = (op == 0x0FEF || op == 0x0F57) && dst == src;
+                (ast::pick(zr, 0u64, vbit(dst) | vbit(src)), vbit(dst))
+            };
+            self.rec_push(at, rd, wr, 0, 0, XOP_FP, 0xFF, 0xFF, 16);
+        }
     }
 
     /// Load `n` bytes (4, 8, 16, or 32 into a ymm register, 64 into a zmm one) at `m` into xmm `dst` (the
     /// bytes above zeroed).
     pub(package) fn vload(self: &mut Self, n: u32, dst: u8, m: Mem) {
+        let at = self.len();
         self.wvec(dst);
         if n == 64 {
             self.zmov(true, dst, m);
@@ -1343,10 +1701,16 @@ extend Code {
         } else {
             self.rm_raw(0xF3, 0x0F6F, false, dst, m, false);
         }
+        if self.rec_ops {
+            let is_sp = m.base == RSP && m.index == NOREG;
+            let fl = XOP_FP | ast::pick(is_sp, XOP_SP_LD, 0u16);
+            self.rec_push(at, mem_rd(m), vbit(dst), 0, m.disp, fl, 16 + dst, 0xFF, n as u8);
+        }
     }
 
     /// Store the low `n` bytes (4, 8, 16, or 32 of a ymm register, 64 of a zmm one) of xmm `src` to `m`.
     pub(package) fn vstore(self: &mut Self, n: u32, src: u8, m: Mem) {
+        let at = self.len();
         if n == 64 {
             self.zmov(false, src, m);
         } else if n == 32 {
@@ -1357,6 +1721,11 @@ extend Code {
             self.rm_raw(0x66, 0x0FD6, false, src, m, false);
         } else {
             self.rm_raw(0xF3, 0x0F7F, false, src, m, false);
+        }
+        if self.rec_ops {
+            let is_sp = m.base == RSP && m.index == NOREG;
+            let fl = XOP_FP | ast::pick(is_sp, XOP_SP_ST, 0u16);
+            self.rec_push(at, mem_rd(m) | vbit(src), 0, 0, m.disp, fl, 16 + src, 0xFF, n as u8);
         }
     }
 
@@ -1750,48 +2119,72 @@ extend Code {
     /// xmm `dst` = xmm `src` (all 16 bytes).
     pub(package) fn vmov(self: &mut Self, dst: u8, src: u8) {
         if dst != src {
+            let at = self.len();
             self.wvec(dst);
             self.rr_raw(0, 0x0F28, false, dst, src, false);
+            if self.rec_ops {
+                self.rec_push(at, vbit(src), vbit(dst), 0, 0, XOP_COPY | XOP_FP | XOP_PURE, 16 + dst, 16 + src, 16);
+            }
         }
     }
 
     /// xmm `dst` = the low `sz` bytes (4 or 8) of `src`, the rest zeroed.
     pub(package) fn movd_to_x(self: &mut Self, sz: u32, dst: u8, src: u8) {
+        let at = self.len();
         self.wvec(dst);
         self.rr_raw(0x66, 0x0F6E, sz == 8, dst, src, false);
+        if self.rec_ops {
+            self.rec_push(at, gbit(src), vbit(dst), 0, 0, XOP_FP, 16 + dst, src, sz as u8);
+        }
     }
 
     /// `dst` = the low `sz` bytes (4 or 8) of xmm `src`.
     pub(package) fn movd_from_x(self: &mut Self, sz: u32, dst: u8, src: u8) {
+        let at = self.len();
         self.wgp(dst);
         self.rr_raw(0x66, 0x0F7E, sz == 8, src, dst, false);
+        if self.rec_ops {
+            self.rec_push(at, vbit(src), gbit(dst), 0, 0, XOP_FP, dst, 16 + src, sz as u8);
+        }
     }
 
     /// cvtsi2ss or cvtsi2sd (`d`) xmm `dst` = the signed `sz`-byte (4 or 8) integer in `src`.
     pub(package) fn cvtsi2f(self: &mut Self, d: bool, sz: u32, dst: u8, src: u8) {
+        let at = self.len();
         self.wvec(dst);
         self.rr_raw(ast::pick(d, 0xF2u32, 0xF3u32), 0x0F2A, sz == 8, dst, src, false);
+        if self.rec_ops {
+            self.rec_push(at, gbit(src) | vbit(dst), vbit(dst), 0, 0, XOP_FP, 16 + dst, src, sz as u8);
+        }
     }
 
     /// cvttss2si or cvttsd2si (`d`): `dst` = xmm `src` truncated to a signed `sz`-byte integer
     /// (0x80..0 when out of range or NaN).
     pub(package) fn cvtf2si(self: &mut Self, d: bool, sz: u32, dst: u8, src: u8) {
+        let at = self.len();
         self.wgp(dst);
         self.rr_raw(ast::pick(d, 0xF2u32, 0xF3u32), 0x0F2C, sz == 8, dst, src, false);
+        if self.rec_ops {
+            self.rec_push(at, vbit(src), gbit(dst), 0, 0, XOP_FP, dst, 16 + src, sz as u8);
+        }
     }
 
     /// vfmadd231sd (`d`) or vfmadd231ss: xmm `dst` = xmm `a` * xmm `b` + xmm `dst` (VEX.LIG.66.0F38 B9).
     pub(package) fn vfma231(self: &mut Self, d: bool, dst: u8, a: u8, b: u8) {
+        let at = self.len();
         self.wvec(dst);
         if (dst | a | b) >= 16 {
             self.evex_r_raw(0x66, 2, 0xB9, d, 0, dst, a, b);
-            return;
+        } else {
+            self.byte(0xC4);
+            self.byte(inv_bit(dst, 3) << 7 | 1u32 << 6 | inv_bit(b, 3) << 5 | 2);
+            self.byte(ast::pick(d, 0x80u32, 0u32) | inv_vvvv(a) << 3 | 1);
+            self.byte(0xB9);
+            self.modrm_rr(dst, b);
         }
-        self.byte(0xC4);
-        self.byte(inv_bit(dst, 3) << 7 | 1u32 << 6 | inv_bit(b, 3) << 5 | 2);
-        self.byte(ast::pick(d, 0x80u32, 0u32) | inv_vvvv(a) << 3 | 1);
-        self.byte(0xB9);
-        self.modrm_rr(dst, b);
+        if self.rec_ops {
+            self.rec_push(at, vbit(dst) | vbit(a) | vbit(b), vbit(dst), 0, 0, XOP_FP, 16 + dst, 0xFF, 8);
+        }
     }
 
     // ---- Wide vector moves (the AVX forms the C ABI needs) ----
@@ -2209,7 +2602,7 @@ const fn evex_form(pfx: u32, op: u32, dg: u8, w: bool, mem: bool) u32 {
 }
 
 // The little-endian 32 bits of `b` at `at`.
-const fn read32(b: &Vector<u8>, at: u32) u32 {
+pub(package) const fn read32(b: &Vector<u8>, at: u32) u32 {
     let i = at as usize;
     return b[i] as u32 | b[i + 1] as u32 << 8 | b[i + 2] as u32 << 16 | b[i + 3] as u32 << 24;
 }

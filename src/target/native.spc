@@ -32,6 +32,24 @@ pub(package) const fn supports_ipra(os: i32, isa: i32) bool {
     return apple_arm64(os, isa) || linux_arm64(os, isa) || linux_x64(os, isa) || windows_x64(os, isa);
 }
 
+/// Caller-saved register pools `(gp_pool, fp_pool, min_free_gp)` eligible for top-down call-register
+/// avoidance (`codegen::reggraph`) on `(os, isa)`.
+pub(package) const fn ipra_avoid_pool(os: i32, isa: i32) (u64, u64, u32) {
+    if apple_arm64(os, isa) || linux_arm64(os, isa) {
+        // x9..x15 (non-arg GP scratch homes) and v16..v29 (non-arg vector scratch homes).
+        return (0xFE00u64, 0x3FFF0000_00000000u64, 1);
+    }
+    if linux_x64(os, isa) {
+        // r8..r9 (survive 0..4-arg SysV calls) and xmm8..xmm13 (non-arg SysV vector scratch homes).
+        return (0x300u64, 0x3F00_0000u64, 0);
+    }
+    if windows_x64(os, isa) {
+        // r8..r9 (survive 0..2-arg Win64 calls); Win64 uses callee-saved xmm6..xmm15.
+        return (0x300u64, 0u64, 0);
+    }
+    return (0u64, 0u64, 0);
+}
+
 const fn apple_arm64(os: i32, isa: i32) bool {
     return tgt::callconv_of(os, isa).name == "apple-aapcs64" && tgt::obj_of(os).name == "macho";
 }

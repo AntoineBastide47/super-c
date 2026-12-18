@@ -105,8 +105,8 @@ pub(package) struct Run {
 
 // `Run::use_cache` hashes every setting of a package: a field added to it is added there. (The dyn
 // tables' facts, `Package::dyn_used`, `dyn_own` and `dyn_tabs`, and the native IPRA tables,
-// `ipra_clob`, `ipra_owner` and `ipra_scc`, are no setting: no pass reads them.)
-static_assert(sizeof(usize) != 8 || sizeof(Package) == 1136, "use_cache hashes every setting of a package");
+// `ipra_clob`, `ipra_owner`, `ipra_scc` and `ipra_avoid`, are no setting: no pass reads them.)
+static_assert(sizeof(usize) != 8 || sizeof(Package) == 1160, "use_cache hashes every setting of a package");
 
 // The result of an earlier build's job (`Run::cached`): the form callers inline, the final form, the
 // inliner facts, the post-opt summary, the hash of what callers read of them and the entry's place.
@@ -2839,6 +2839,9 @@ fn schedule_fp_chains(b: &mut Body, ptr: u32) bool {
             }
         }
         // Remap every reference to instructions in `[base .. end)` across the body.
+        // Multiple terminators may share an edge record in `b.pool`, so deduplicate pool slots.
+        let mut pool_done = Vector::<bool>::new();
+        fill(&mut pool_done, b.pool.len(), false);
         for i in 0..b.insts.len() {
             let mut t = b.insts[i];
             let f = op_form(t.op);
@@ -2855,12 +2858,18 @@ fn schedule_fp_chains(b: &mut Body, ptr: u32) bool {
             if f == F_CALL || f == F_CALLIND {
                 for q in 0..t.aux as u32 {
                     let idx = (t.c + q) as usize;
-                    b.pool[idx] = fsched_remap_val(b.pool[idx], base, end, &inv);
+                    if !pool_done[idx] {
+                        pool_done[idx] = true;
+                        b.pool[idx] = fsched_remap_val(b.pool[idx], base, end, &inv);
+                    }
                 }
             } else if f == F_VOP || f == F_ASM {
                 for q in 0..t.b {
                     let idx = (t.a + q) as usize;
-                    b.pool[idx] = fsched_remap_val(b.pool[idx], base, end, &inv);
+                    if !pool_done[idx] {
+                        pool_done[idx] = true;
+                        b.pool[idx] = fsched_remap_val(b.pool[idx], base, end, &inv);
+                    }
                 }
             } else if f == F_JMP || f == F_BR || f == F_SWITCH {
                 b.succ_edges(t, &mut edges);
@@ -2868,9 +2877,19 @@ fn schedule_fp_chains(b: &mut Body, ptr: u32) bool {
                     let e = edges[ei];
                     for q in 0..b.edge_nargs(e) {
                         let idx = (e + 2 + q) as usize;
-                        b.pool[idx] = fsched_remap_val(b.pool[idx], base, end, &inv);
+                        if !pool_done[idx] {
+                            pool_done[idx] = true;
+                            b.pool[idx] = fsched_remap_val(b.pool[idx], base, end, &inv);
+                        }
                     }
                 }
+            }
+        }
+        for si in 0..b.scopes.len() {
+            let sc = b.scopes[si];
+            let nr = fsched_remap_val(sc.root, base, end, &inv);
+            if nr != sc.root {
+                b.scopes[si] = Scope { site: sc.site, group: sc.group, root: nr };
             }
         }
         any_changed = true;

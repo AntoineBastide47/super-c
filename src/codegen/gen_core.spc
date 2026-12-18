@@ -93,6 +93,7 @@ pub(package) interface NativeGen {
     fn trap_x(self: &mut Self);
     fn tick_emit_x(self: &mut Self, th: u32, both: bool, i: u32);
     fn tick_move_x(self: &mut Self, rd: u8, first: bool);
+    fn tick_test_x(self: &mut Self, cmp_inst: u32, eq: bool);
     fn shrink_inst_x(self: &Self, i: u32, t: Inst) bool;
     fn asm_emit_x(self: &mut Self, text: str) bool;
     fn emit_naked_obj_x(self: &mut Self, sec: u8, k2: u32, fl: u8);
@@ -220,18 +221,9 @@ pub(package) fn plan_homes_params<G: RegGen + NativeGen>(
         let x = ni + e0 + k;
         let mut m: u64 = 0;
         if loc.kind == ab::L_REG || loc.kind == ab::L_REF_REG {
-            let fl = a64 && loc.kind == ab::L_REG && loc.n == 1 && g.cr_ref().self_lay.parts[loc.p0 as usize].v && !in_mem(
-                g.cr_ref().xty(x),
-            );
-            if fl {
-                m = bit(g.cr_ref().self_lay.parts[loc.p0 as usize].reg + v0);
-            } else {
-                for q in 0..loc.n as u32 {
-                    let pa = g.cr_ref().self_lay.parts[(loc.p0 + q) as usize];
-                    if !a64 || !pa.v {
-                        m |= bit(pa.reg + ast::pick(pa.v, v0, 0));
-                    }
-                }
+            for q in 0..loc.n as u32 {
+                let pa = g.cr_ref().self_lay.parts[(loc.p0 + q) as usize];
+                m |= bit(pa.reg + ast::pick(pa.v, v0, 0));
             }
         }
         g.cr_mut().arrm.push(m);
@@ -284,26 +276,29 @@ pub(package) fn frame_layout_scan<G: RegGen + NativeGen>(
     if mark_a16 {
         fill(a16, b.slots.len(), false);
     }
-    for k in 0..b.insts.len() {
-        let t = b.insts[k];
-        if t.op == O_CALL || t.op == O_CALLIND {
-            g.call_layout(t);
-            if g.cr_ref().lay.unknown {
-                let _ = g.cr_mut().refuse("a call passes an aggregate whose C class is unknown");
-            }
-            if g.cr_ref().lay.stack_bytes > out {
-                out = g.cr_ref().lay.stack_bytes;
-            }
-            if mark_a16 {
-                for q in 0..b.pool[t.b as usize] {
-                    let v = b.pool[(t.c + q) as usize];
-                    let kd = g.cr_ref().lay.locs[q as usize].kind;
-                    let pt = b.pool[(t.b + 3 + q) as usize];
-                    if (kd == ab::L_REF_REG || kd == ab::L_REF_STACK) && (pt & AGG) != 0 && ab::int128(
-                        b,
-                        (pt & ~AGG) as usize,
-                    ) && (v & (VPARAM | VFLAG)) == 0 && b.insts[v as usize].op == O_SLOTADDR {
-                        a16[b.insts[v as usize].a as usize] = true;
+    for q in 0..g.cr_ref().lv.order.len() {
+        let bk = b.blocks[g.cr_ref().lv.order[q] as usize];
+        for k in bk.start..bk.start + bk.len {
+            let t = b.insts[k as usize];
+            if t.op == O_CALL && g.cr_ref().intrinsic(t.a).len() == 0 || t.op == O_CALLIND {
+                g.call_layout(t);
+                if g.cr_ref().lay.unknown {
+                    let _ = g.cr_mut().refuse("a call passes an aggregate whose C class is unknown");
+                }
+                if g.cr_ref().lay.stack_bytes > out {
+                    out = g.cr_ref().lay.stack_bytes;
+                }
+                if mark_a16 {
+                    for j in 0..b.pool[t.b as usize] {
+                        let v = b.pool[(t.c + j) as usize];
+                        let kd = g.cr_ref().lay.locs[j as usize].kind;
+                        let pt = b.pool[(t.b + 3 + j) as usize];
+                        if (kd == ab::L_REF_REG || kd == ab::L_REF_STACK) && (pt & AGG) != 0 && ab::int128(
+                            b,
+                            (pt & ~AGG) as usize,
+                        ) && (v & (VPARAM | VFLAG)) == 0 && b.insts[v as usize].op == O_SLOTADDR {
+                            a16[b.insts[v as usize].a as usize] = true;
+                        }
                     }
                 }
             }
@@ -1414,18 +1409,48 @@ pub(package) fn tick_call<G: RegGen + NativeGen>(g: &mut G, i: u32) bool {
     let th = g.cr_ref().obj().sym(sym);
     let u0 = g.cr_ref().lv.uses[i as usize] != 0;
     let u1 = both && g.cr_ref().lv.uses[i as usize + 1] != 0;
+    // Detect single-use tick result consumed only by an adjacent `icmp eq/ne ..., 0` feeding `br`/`select`:
+    // test the thunk's scratch result (`r11d`/`w16`) directly in flags, skipping destination register alloc + copy.
+    let mut fuse_cmp: u32 = NONE;
+    let mut fuse_eq = false;
+    let prim_idx = ast::pick(both, i + 1, i);
+    let prim_used = ast::pick(both, u1, u0);
+    if prim_used && g.cr_ref().lv.uses[prim_idx as usize] == 1 && g.cr_ref().va[prim_idx as usize].home == H_NONE && !g.cr_ref().homed(
+        prim_idx,
+    ) && g.cr_ref().lv.seen(prim_idx) == prim_idx {
+        let b = g.cr_ref().b();
+        let bk = b.blocks[g.cr_ref().lv.def_blk[i as usize] as usize];
+        let nxt = prim_idx + 1;
+        if nxt < bk.start + bk.len {
+            let u = b.insts[nxt as usize];
+            if u.op == O_ICMP && (u.aux == C_EQ || u.aux == C_NE) && !g.cr_ref().lv.pfold[nxt as usize] && g.cr_ref().lv.conj[nxt as usize] == 0 && g.cr_ref().va[nxt as usize].home == H_NONE && !g.cr_ref().homed(
+                nxt,
+            ) && g.cr_ref().lv.seen(nxt) == nxt && g.cr_ref().fusable(nxt, nxt) {
+                let mut k: u64 = 1;
+                if u.a == prim_idx && g.cr_ref().const_of(u.b, &mut k) && k == 0 || u.b == prim_idx && g.cr_ref().const_of(
+                    u.a,
+                    &mut k,
+                ) && k == 0 {
+                    fuse_cmp = nxt;
+                    fuse_eq = u.aux == C_EQ;
+                }
+            }
+        }
+    }
+    let need_rd0 = u0 && (both || fuse_cmp == NONE);
+    let need_rd1 = u1 && fuse_cmp == NONE;
     // Allocate destination registers before emitting the call so any eviction/spill happens while the
     // thunk's result scratch registers (`IP0`/`IP1` or `r10`/`r11`) are free. Lock `rd0` while allocating
     // `rd1` so `def(i + 1)` cannot evict or alias `rd0` before `tick_emit_x` writes it.
     let l0 = g.cr_ref().lock;
-    let rd0 = if u0 {
+    let rd0 = if need_rd0 {
         let r = g.def(i);
         g.cr_mut().lock |= bit(r);
         r
     } else {
         NOREG
     };
-    let rd1 = if u1 {
+    let rd1 = if need_rd1 {
         g.def(i + 1)
     } else {
         NOREG
@@ -1437,6 +1462,9 @@ pub(package) fn tick_call<G: RegGen + NativeGen>(g: &mut G, i: u32) bool {
     }
     if rd1 != NOREG {
         g.tick_move_x(rd1, false);
+    }
+    if fuse_cmp != NONE {
+        g.tick_test_x(fuse_cmp, fuse_eq);
     }
     return true;
 }
@@ -3247,4 +3275,191 @@ pub(package) fn load_result_at<G: RegGen + NativeGen>(g: &mut G, i: u32, ty: u8,
         let rd = g.def(i);
         g.load_at_x(ty, rd, base, off);
     }
+}
+
+/// Compute a 512-byte-capped stack window `[win_lo..win_hi)` and `pre_bad` slot mask covering
+/// compiler spills `[spill_base..spill_base+spill_top)` plus provably non-escaped LIR local slots
+/// (`O_SLOT`s only accessed via direct `O_LOAD`/`O_STORE`/constant `O_PTRADD`).
+pub(package) fn postreg_slot_window(cr: &place::Core, out_size: u32, excl0: i64, excl1: i64, excl2: i64) (i32, i32, u64) {
+    let b = cr.b();
+    let ns = b.slots.len();
+    let ni = b.insts.len();
+    let base_lo = cr.spill_base as i32 + 7 & ~7i32;
+    let base_hi = if cr.spill_top != 0 {
+        (cr.spill_base + cr.spill_top + 7) as i32 & ~7i32
+    } else {
+        base_lo
+    };
+    let mut escaped = Vector::<bool>::new();
+    fill(&mut escaped, ns, false);
+    for s in 0..ns {
+        let sz = b.slots[s].size;
+        let off = if s < cr.slot_off.len() {
+            cr.slot_off[s]
+        } else {
+            0u32
+        };
+        if sz == 0 || sz > 512 || off < out_size || (off & 7) != 0 || s < cr.salias.len() && cr.salias[s] != NONE || s < cr.rslot.len() && cr.rslot[s] || cr.lv.relays_slot(
+            b,
+            s as u32,
+        ) {
+            escaped[s] = true;
+        }
+    }
+    if ns != 0 {
+        let mut slot_of = Vector::<u32>::new();
+        fill(&mut slot_of, ni, NONE);
+        for j in 0..ni {
+            let t0 = b.insts[j];
+            if t0.op == O_SLOTADDR && t0.a as usize < ns {
+                slot_of[j] = t0.a;
+            }
+        }
+        // Follow constant-offset `O_PTRADD(base, O_ICONST)` chains from `O_SLOTADDR`.
+        for j in 0..ni {
+            let t0 = b.insts[j];
+            if t0.op != O_PTRADD || (t0.a & (VPARAM | VFLAG)) != 0 || (t0.b & (VPARAM | VFLAG)) != 0 {
+                continue;
+            }
+            if b.insts[t0.b as usize].op != O_ICONST {
+                continue;
+            }
+            let mut v = t0.a;
+            for _ in 0..8u32 {
+                let sv = slot_of[v as usize];
+                if sv != NONE {
+                    slot_of[j] = sv;
+                    break;
+                }
+                let tv = b.insts[v as usize];
+                if tv.op != O_PTRADD || (tv.a & (VPARAM | VFLAG)) != 0 || (tv.b & (VPARAM | VFLAG)) != 0 || b.insts[tv.b as usize].op != O_ICONST {
+                    break;
+                }
+                v = tv.a;
+            }
+        }
+        let mut us = Vector::<Value>::new();
+        for j in 0..ni {
+            let t = b.insts[j];
+            let op = t.op;
+            if op == O_SLOTADDR {
+                continue;
+            }
+            if op == O_LOAD {
+                continue;
+            }
+            if op == O_STORE {
+                if (t.b & (VPARAM | VFLAG)) == 0 && slot_of[t.b as usize] != NONE {
+                    escaped[slot_of[t.b as usize] as usize] = true;
+                }
+                continue;
+            }
+            if op == O_PTRADD && slot_of[j] != NONE {
+                if (t.b & (VPARAM | VFLAG)) == 0 && slot_of[t.b as usize] != NONE {
+                    escaped[slot_of[t.b as usize] as usize] = true;
+                }
+                continue;
+            }
+            lv::each_use(b, t, &mut us);
+            for q in 0..us.len() {
+                let v = us[q];
+                if (v & (VPARAM | VFLAG)) == 0 && v as usize < ni && slot_of[v as usize] != NONE {
+                    escaped[slot_of[v as usize] as usize] = true;
+                }
+            }
+        }
+    }
+    let mut min_loc: i32 = 0x7FFFFFFF;
+    let mut max_loc: i32 = 0;
+    for s in 0..ns {
+        if !escaped[s] && s < cr.slot_off.len() {
+            let o = cr.slot_off[s] as i32;
+            let e = (cr.slot_off[s] + b.slots[s].size + 7) as i32 & ~7i32;
+            if o < min_loc {
+                min_loc = o;
+            }
+            if e > max_loc {
+                max_loc = e;
+            }
+        }
+    }
+    let has_loc = min_loc < max_loc;
+    let has_sp = base_hi > base_lo;
+    if !has_loc && !has_sp {
+        return (0, 0, ~0u64);
+    }
+    let mut win_lo: i32 = 0;
+    let mut win_hi: i32 = 0;
+    if has_sp {
+        win_lo = base_lo;
+        win_hi = base_hi.min(base_lo + 512);
+        if has_loc && win_hi - win_lo < 512 && min_loc < base_lo {
+            let want_lo = (min_loc & ~7i32).max((win_hi - 512).max(out_size as i32 + 7 & ~7i32));
+            if want_lo < win_lo {
+                win_lo = want_lo;
+            }
+        }
+    } else {
+        win_lo = min_loc & ~7i32;
+        win_hi = max_loc.min(win_lo + 512);
+    }
+    if win_hi <= win_lo {
+        return (0, 0, ~0u64);
+    }
+    let mut pre_bad: u64 = ~0u64;
+    // Mark compiler spill area valid.
+    if has_sp {
+        let slo = base_lo.max(win_lo);
+        let shi = base_hi.min(win_hi);
+        let mut off = slo;
+        while off < shi {
+            let bit = (off - win_lo >> 3) as u64;
+            if bit < 64 {
+                pre_bad &= ~(1u64 << bit);
+            }
+            off += 8;
+        }
+    }
+    // Mark provably non-escaped local slots valid.
+    for s in 0..ns {
+        if !escaped[s] && s < cr.slot_off.len() {
+            let slo = (cr.slot_off[s] as i32).max(win_lo);
+            let shi = ((cr.slot_off[s] + b.slots[s].size + 7) as i32 & ~7i32).min(win_hi);
+            let mut off = slo;
+            while off < shi {
+                let bit = (off - win_lo >> 3) as u64;
+                if bit < 64 {
+                    pre_bad &= ~(1u64 << bit);
+                }
+                off += 8;
+            }
+        }
+    }
+    // Re-mark any escaped slot (in case `place_slots` overlapped lifetimes at the same offset) as bad.
+    for s in 0..ns {
+        if escaped[s] && s < cr.slot_off.len() && b.slots[s].size != 0 {
+            let slo = (cr.slot_off[s] as i32 & ~7i32).max(win_lo);
+            let shi = ((cr.slot_off[s] + b.slots[s].size + 7) as i32 & ~7i32).min(win_hi);
+            let mut off = slo;
+            while off < shi {
+                let bit = (off - win_lo >> 3) as u64;
+                if bit < 64 {
+                    pre_bad |= 1u64 << bit;
+                }
+                off += 8;
+            }
+        }
+    }
+    // Exclude special frame words (canary, dit, sret_off).
+    let excls: [i64; 3] = [excl0, excl1, excl2];
+    for q in 0..3usize {
+        let ex = excls[q];
+        if ex >= 0 && ex >= win_lo as i64 && ex < win_hi as i64 {
+            let bit = (ex as i32 - win_lo >> 3) as u64;
+            if bit < 64 {
+                pre_bad |= 1u64 << bit;
+            }
+        }
+    }
+    return (win_lo, win_hi, pre_bad);
 }

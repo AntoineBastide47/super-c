@@ -147,6 +147,15 @@ pub(package) struct Gen {
     va_local: u32, // the variadic buffer's pointer (NONE: not variadic)
     sret_local: u32, // the result's prepended pointer (NONE: none)
     res_slot: u32, // the frame offset of an aggregate result passed as one scalar (NONE)
+    res_local: u32, // a wasm local holding a non-escaping single-scalar aggregate result (NONE)
+    res_local_ok: bool, // whether the aggregate result lives in `res_local` instead of `res_slot`
+    v128_dummy: u32, // per-body shared dummy v128 local for single-source `i8x16.shuffle` (NONE)
+    col_on: bool, // `assign`: exact CFG multi-block interference coloring active
+    col_idx: Vector<u32>, // `assign`: per value index, its multi-block id in `0..col_n` (NONE)
+    col_adj: Vector<u64>, // `assign`: 4 x u64 interference bitmask per multi-block value
+    col_holders: Vector<u64>, // `assign`: 4 x u64 active multi-block holders per local
+    col_class: Vector<u8>, // `assign`: wasm class per local
+    col_ok: Vector<bool>, // `assign`: whether local is eligible for multi-block coloring reuse
     canary: u32, // the frame offset of the stack canary above the LIR slots (NONE)
     labels: Vector<Label>,
     brs: Vector<u64>, // per `br` in the code, its code byte << 32 | its depth
@@ -292,6 +301,10 @@ extend Gen {
             va_local: NONE,
             sret_local: NONE,
             res_slot: NONE,
+            res_local: NONE,
+            res_local_ok: false,
+            v128_dummy: NONE,
+            col_on: false,
             canary: NONE,
             pkg_mv: pkg_mv,
             sp_sym: NONE,
@@ -518,6 +531,10 @@ extend Gen {
         self.end_at.truncate(0);
         self.end_lb.truncate(0);
         self.asm_code = false;
+        self.res_local = NONE;
+        self.res_local_ok = false;
+        self.v128_dummy = NONE;
+        self.col_on = false;
         self.ret_end = NONE;
         self.tail_end = NONE;
         self.tail_ret = NONE;
@@ -582,6 +599,9 @@ extend Gen {
         // loop, which ends the code: the loop gives them (a branch to a loop carries no value), no return.
         if self.ret_end == self.c.len() {
             let _ = self.c.bytes.pop();
+            if self.c.ctl.len() != 0 && self.c.ctl[self.c.ctl.len() - 1] == self.c.len() {
+                let _ = self.c.ctl.pop();
+            }
         } else if self.tail_end == self.c.len() {
             // A final `return_call` / `return_call_indirect` already ends the function.
         } else if self.loop_end == self.c.len() && self.ret_end != NONE && self.ret_end + 1 == self.c.len() && self.labels.len() == 0 && (self.me.ret.kind != wa::P_MULTI || self.me.mret_n == 1) {
@@ -607,14 +627,229 @@ extend Gen {
         return self.finish(s);
     }
 
+    // Exact backward bitmask liveness over the emitted structured Wasm CFG. Computes `live_after[i]` for
+    // each active access `i` (`alive.len() == 0 || alive[i]`). Returns false if the function exceeds the
+    // bitmask cap (`nl > 1024` or `m * nw > 65536`) so the caller falls back to `uncov`.
+    fn wasm_cfg_liveness(self: &Self, alive: &Vector<bool>, nl: usize, live_after: &mut Vector<bool>) bool {
+        let n = self.c.acc.len();
+        let m = self.c.ctl.len();
+        if m == 0 || nl == 0 || nl > 1024 {
+            return false;
+        }
+        let nw = (nl + 63) / 64;
+        if m * nw > 65536 {
+            return false;
+        }
+        let bytes = &self.c.bytes;
+        let mut fkind = Vector::<u8>::new();
+        let mut fopen = Vector::<u32>::new();
+        let mut felse = Vector::<u32>::new();
+        let mut fend = Vector::<u32>::new();
+        let mut seg_frame = Vector::<u32>::new();
+        fill(&mut seg_frame, m, NONE);
+        let mut stk = Vector::<u32>::new();
+        let mut br_at = Vector::<u32>::with_capacity(m + 1);
+        let mut br_fr = Vector::<u32>::new();
+        for s in 0..m {
+            br_at.push(br_fr.len() as u32);
+            let pos = self.c.ctl[s] as usize;
+            if pos >= bytes.len() {
+                return false;
+            }
+            let op = bytes[pos];
+            if op == w::BLOCK || op == w::LOOP || op == w::IF {
+                let f = fkind.len() as u32;
+                fkind.push(op);
+                fopen.push(s as u32);
+                felse.push(NONE);
+                fend.push(NONE);
+                seg_frame[s] = f;
+                stk.push(f);
+            } else if op == w::ELSE {
+                if stk.len() == 0 {
+                    return false;
+                }
+                let f = stk[stk.len() - 1];
+                felse[f as usize] = s as u32;
+                seg_frame[s] = f;
+            } else if op == w::END {
+                if stk.len() != 0 {
+                    let f = stk.pop().unwrap();
+                    fend[f as usize] = s as u32;
+                }
+            } else if op == w::BR || op == w::BR_IF {
+                let mut p = pos + 1;
+                let d = read_uleb(bytes, &mut p) as usize;
+                if d < stk.len() {
+                    br_fr.push(stk[stk.len() - 1 - d]);
+                }
+            } else if op == w::BR_TABLE {
+                let mut p = pos + 1;
+                let cnt = read_uleb(bytes, &mut p) as usize;
+                for _ in 0..cnt + 1 {
+                    let d = read_uleb(bytes, &mut p) as usize;
+                    if d < stk.len() {
+                        br_fr.push(stk[stk.len() - 1 - d]);
+                    }
+                }
+            }
+        }
+        br_at.push(br_fr.len() as u32);
+        if stk.len() != 0 {
+            return false;
+        }
+        let mut succ_at = Vector::<u32>::with_capacity(m + 1);
+        let mut succs = Vector::<u32>::with_capacity(m * 2);
+        for s in 0..m {
+            succ_at.push(succs.len() as u32);
+            let op = bytes[self.c.ctl[s] as usize];
+            if op == w::BLOCK || op == w::LOOP || op == w::END {
+                if s + 1 < m {
+                    succs.push((s + 1) as u32);
+                }
+            } else if op == w::IF {
+                if s + 1 < m {
+                    succs.push((s + 1) as u32);
+                }
+                let f = seg_frame[s] as usize;
+                let alt = if felse[f] != NONE {
+                    felse[f] as usize + 1
+                } else if fend[f] != NONE {
+                    fend[f] as usize + 1
+                } else {
+                    m
+                };
+                if alt < m {
+                    succs.push(alt as u32);
+                }
+            } else if op == w::ELSE {
+                let f = seg_frame[s] as usize;
+                if fend[f] != NONE && fend[f] as usize + 1 < m {
+                    succs.push(fend[f] + 1);
+                }
+            } else if op == w::BR || op == w::BR_IF || op == w::BR_TABLE {
+                if op == w::BR_IF && s + 1 < m {
+                    succs.push((s + 1) as u32);
+                }
+                for q in br_at[s]..br_at[s + 1] {
+                    let f = br_fr[q as usize] as usize;
+                    let tg = if fkind[f] == w::LOOP {
+                        fopen[f] as usize + 1
+                    } else if fend[f] != NONE {
+                        fend[f] as usize + 1
+                    } else {
+                        m
+                    };
+                    if tg < m {
+                        succs.push(tg as u32);
+                    }
+                }
+            }
+        }
+        succ_at.push(succs.len() as u32);
+        let mut acc_lo = Vector::<u32>::with_capacity(m);
+        let mut acc_hi = Vector::<u32>::with_capacity(m);
+        let mut ai: usize = 0;
+        for s in 0..m {
+            acc_lo.push(ai as u32);
+            let lim = self.c.ctl[s];
+            while ai < n && (self.c.acc[ai] >> 32) as u32 < lim {
+                ai += 1;
+            }
+            acc_hi.push(ai as u32);
+        }
+        let mut s_use = Vector::<u64>::with_capacity(m * nw);
+        s_use.resize_default(m * nw);
+        let mut s_def = Vector::<u64>::with_capacity(m * nw);
+        s_def.resize_default(m * nw);
+        let mut live_in = Vector::<u64>::with_capacity(m * nw);
+        live_in.resize_default(m * nw);
+        for s in 0..m {
+            let base = s * nw;
+            for i in acc_lo[s]..acc_hi[s] {
+                if alive.len() != 0 && !alive[i as usize] {
+                    continue;
+                }
+                let op = bytes[(self.c.acc[i as usize] >> 32) as usize];
+                let l = (self.c.acc[i as usize] & 0xFFFFFFFF) as usize;
+                let wd = l >> 6;
+                let bit = 1u64 << (l & 63) as u64;
+                if op == w::LOCAL_GET {
+                    if (s_def[base + wd] & bit) == 0 {
+                        s_use[base + wd] |= bit;
+                    }
+                } else if op == w::LOCAL_SET || op == w::LOCAL_TEE {
+                    s_def[base + wd] |= bit;
+                }
+            }
+            for w_i in 0..nw {
+                live_in[base + w_i] = s_use[base + w_i];
+            }
+        }
+        let mut changed = true;
+        let mut iter: usize = 0;
+        let max_iter = m + 8;
+        while changed && iter < max_iter {
+            changed = false;
+            iter += 1;
+            let mut s = m;
+            while s > 0 {
+                s -= 1;
+                let base = s * nw;
+                let sb = succ_at[s];
+                let se = succ_at[s + 1];
+                for w_i in 0..nw {
+                    let mut out_w: u64 = 0;
+                    for q in sb..se {
+                        out_w |= live_in[succs[q as usize] as usize * nw + w_i];
+                    }
+                    let new_in = s_use[base + w_i] | out_w & ~s_def[base + w_i];
+                    if new_in != live_in[base + w_i] {
+                        live_in[base + w_i] = new_in;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        fill(live_after, n, false);
+        let mut cur = Vector::<u64>::with_capacity(nw);
+        cur.resize_default(nw);
+        for s in 0..m {
+            let sb = succ_at[s];
+            let se = succ_at[s + 1];
+            for w_i in 0..nw {
+                let mut out_w: u64 = 0;
+                for q in sb..se {
+                    out_w |= live_in[succs[q as usize] as usize * nw + w_i];
+                }
+                cur[w_i] = out_w;
+            }
+            let mut i = acc_hi[s];
+            while i > acc_lo[s] {
+                i -= 1;
+                if alive.len() != 0 && !alive[i as usize] {
+                    continue;
+                }
+                let op = bytes[(self.c.acc[i as usize] >> 32) as usize];
+                let l = (self.c.acc[i as usize] & 0xFFFFFFFF) as usize;
+                let wd = l >> 6;
+                let bit = 1u64 << (l & 63) as u64;
+                live_after[i as usize] = (cur[wd] & bit) != 0;
+                if op == w::LOCAL_GET {
+                    cur[wd] |= bit;
+                } else if op == w::LOCAL_SET || op == w::LOCAL_TEE {
+                    cur[wd] &= ~bit;
+                }
+            }
+        }
+        return true;
+    }
+
     // The values an instruction or an edge writes to their local that the code reads at once (`local.set l`
     // then `local.get l`, adjacent bytes: the read runs right after the write, and only then) stay on the
-    // operand stack. Both go when one instruction reads the value (VW_ONE) and `l` is not read again, or
-    // its next access in the code writes it with no control instruction between (`Code.ctl`; past one, the
-    // write may not run on the path of a later read): every path from the read runs that write before any
-    // other read of `l`; or when a `return` follows the read, which ends its path. Else the write becomes
-    // `local.tee l`. The scratch locals of one instruction's code, which its own loops may carry, stay. The
-    // relocations and the line rows move with the code.
+    // operand stack. Exact backward CFG liveness (`wasm_cfg_liveness`) determines whether `l` is live after
+    // the read (or falls back to `uncov` past the bitmask cap); a second pass deletes adjacent self-copies
+    // and any `local.tee` / `local.set` whose local is dead on every reachable path.
     fn stack_values(self: &mut Self) {
         let n = self.c.acc.len();
         self.cuts.truncate(0);
@@ -632,31 +867,33 @@ extend Gen {
             self.nxt[i] = self.last_of[l];
             self.last_of[l] = i as u32;
         }
-        // Per local, whether some read of it does not see a write of it in straight-line code (a read
-        // covered so is the access before it, with no control instruction between): only then may a
-        // write's value reach a read past a control instruction.
-        let mut uncov = Vector::<bool>::with_capacity(nl);
-        uncov.resize_default(nl);
-        let mut prev = Vector::<u32>::new();
-        fill(&mut prev, nl, NONE);
-        let mut seen = Vector::<bool>::with_capacity(nl); // per local, whether its last access saw a write so
-        seen.resize_default(nl);
-        for q in 0..n {
-            let l = (self.c.acc[q] & 0xFFFFFFFF) as usize;
-            let p = prev[l];
-            let get = (self.c.acc_op[q] & VW_OP) == w::LOCAL_GET;
-            let cov = p != NONE && seen[l] && !self.ctl_within(
-                (self.c.acc[p as usize] >> 32) as u32,
-                (self.c.acc[q] >> 32) as u32,
-            );
-            if get && !cov {
-                uncov[l] = true;
+        let mut live_after = Vector::<bool>::new();
+        let empty_alive = Vector::<bool>::new();
+        let has_cfg = self.wasm_cfg_liveness(&empty_alive, nl, &mut live_after);
+        // Fallback when `nl > 1024` or CFG bitmask cap exceeded.
+        let mut uncov = Vector::<bool>::new();
+        if !has_cfg {
+            uncov.resize_default(nl);
+            let mut prev = Vector::<u32>::new();
+            fill(&mut prev, nl, NONE);
+            let mut seen = Vector::<bool>::with_capacity(nl);
+            seen.resize_default(nl);
+            for q in 0..n {
+                let l = (self.c.acc[q] & 0xFFFFFFFF) as usize;
+                let p = prev[l];
+                let get = (self.c.acc_op[q] & VW_OP) == w::LOCAL_GET;
+                let cov = p != NONE && seen[l] && !self.ctl_within(
+                    (self.c.acc[p as usize] >> 32) as u32,
+                    (self.c.acc[q] >> 32) as u32,
+                );
+                if get && !cov {
+                    uncov[l] = true;
+                }
+                seen[l] = !get || cov;
+                prev[l] = q as u32;
             }
-            seen[l] = !get || cov;
-            prev[l] = q as u32;
         }
-        // The values `stack_order` holds whose local the whole code (the tasks' too) reads past the read, or
-        // writes past a control instruction, go through it: those and the reader's later held operands.
+        // Stage 1a: held operands (`stack_order`).
         fill(&mut self.is_held, n, false);
         let mut h: usize = 0;
         while h < self.held.len() {
@@ -669,17 +906,17 @@ extend Gen {
                 }
                 continue;
             }
-            // The write goes when one instruction reads the value (VW_ONE) and the local's next access, if
-            // any, writes it with no control instruction between or every read of the local follows its own
-            // write (`uncov`), or a `return` follows the read, which ends its path; else it stays as a
-            // `local.tee`, which leaves the local as it was.
-            let one = (self.c.acc_op[s as usize] & VW_ONE) != 0;
-            let after = gat + 1 + uleb_len((self.c.acc[g as usize] & 0xFFFFFFFF) as u32);
-            let ret = after as usize < self.c.bytes.len() && self.c.bytes[after as usize] == w::RETURN;
-            let keep = !one || !ret && k != NONE && ((self.c.acc_op[k as usize] & VW_OP) == w::LOCAL_GET || self.ctl_within(
-                gat,
-                (self.c.acc[k as usize] >> 32) as u32,
-            ) && uncov[(self.c.acc[g as usize] & 0xFFFFFFFF) as usize]);
+            let keep = if has_cfg {
+                live_after[g as usize]
+            } else {
+                let one = (self.c.acc_op[s as usize] & VW_ONE) != 0;
+                let after = gat + 1 + uleb_len((self.c.acc[g as usize] & 0xFFFFFFFF) as u32);
+                let ret = after as usize < self.c.bytes.len() && self.c.bytes[after as usize] == w::RETURN;
+                !one || !ret && k != NONE && ((self.c.acc_op[k as usize] & VW_OP) == w::LOCAL_GET || self.ctl_within(
+                    gat,
+                    (self.c.acc[k as usize] >> 32) as u32,
+                ) && uncov[(self.c.acc[g as usize] & 0xFFFFFFFF) as usize])
+            };
             self.is_held[s as usize] = true;
             self.is_held[g as usize] = true;
             if keep {
@@ -695,11 +932,19 @@ extend Gen {
                 self.cuts.push(at as u64 << 32 | (at + 1 + uleb_len(l)) as u64);
             }
         }
-        // The first control instruction past the read `stack_values` looks at: reads go in code order.
+        // Stage 1b: adjacent `local.set l; local.get l` (including scratch locals when `has_cfg`).
         let mut cq: usize = 0;
         for i in 0..n - 1 {
             let j = self.nxt[i];
-            if self.is_held[i] || (self.c.acc_op[i] & ~VW_ONE) != (w::LOCAL_SET | VW_VALUE) || j == NONE || (self.c.acc_op[j as usize] & VW_OP) != w::LOCAL_GET {
+            if self.is_held[i] || j == NONE || self.is_held[j as usize] {
+                continue;
+            }
+            let ok_set = if has_cfg {
+                (self.c.acc_op[i] & VW_OP) == w::LOCAL_SET
+            } else {
+                (self.c.acc_op[i] & ~VW_ONE) == (w::LOCAL_SET | VW_VALUE)
+            };
+            if !ok_set || (self.c.acc_op[j as usize] & VW_OP) != w::LOCAL_GET {
                 continue;
             }
             let l = (self.c.acc[i] & 0xFFFFFFFF) as u32;
@@ -709,22 +954,24 @@ extend Gen {
             if jat != at + len {
                 continue;
             }
-            let k = self.nxt[j as usize];
-            while cq < self.c.ctl.len() && self.c.ctl[cq] < jat {
-                cq += 1;
-            }
-            // A write past a control instruction may not run on the path of a later read, unless every read
-            // of the local follows its own write.
-            let past = k != NONE && cq < self.c.ctl.len() && self.c.ctl[cq] < (self.c.acc[k as usize] >> 32) as u32 && uncov[l as usize];
-            // A read a `return` takes next ends its path: nothing reads the write again.
-            if self.c.bytes[(jat + len) as usize] != w::RETURN && ((self.c.acc_op[i] & VW_ONE) == 0 || past || k != NONE && (self.c.acc_op[k as usize] & VW_OP) == w::LOCAL_GET) {
+            let keep = if has_cfg {
+                live_after[j as usize]
+            } else {
+                let k = self.nxt[j as usize];
+                while cq < self.c.ctl.len() && self.c.ctl[cq] < jat {
+                    cq += 1;
+                }
+                let past = k != NONE && cq < self.c.ctl.len() && self.c.ctl[cq] < (self.c.acc[k as usize] >> 32) as u32 && uncov[l as usize];
+                self.c.bytes[(jat + len) as usize] != w::RETURN && ((self.c.acc_op[i] & VW_ONE) == 0 || past || k != NONE && (self.c.acc_op[k as usize] & VW_OP) == w::LOCAL_GET)
+            };
+            if keep {
                 self.c.bytes[at as usize] = w::LOCAL_TEE;
                 self.cuts.push(jat as u64 << 32 | (jat + len) as u64);
             } else {
                 self.cuts.push(at as u64 << 32 | (jat + len) as u64);
             }
         }
-        // A local no access that stays reads: its writes go, a `local.tee` whole, a `local.set` to `drop`.
+        // Compute surviving accesses after Stage 1.
         self.cuts.sort();
         let mut read = Vector::<bool>::with_capacity(nl);
         read.resize_default(nl);
@@ -737,8 +984,23 @@ extend Gen {
             }
             let cut = r < self.cuts.len() && (self.cuts[r] >> 32) as u32 <= at;
             alive.push(!cut);
-            if !cut && self.c.bytes[at as usize] == w::LOCAL_GET {
-                read[(self.c.acc[i] & 0xFFFFFFFF) as usize] = true;
+        }
+        // Stage 1c: post-cut adjacency cleanup over surviving accesses (bounded fixpoint):
+        // fuses any `local.set L; local.get L` that became adjacent after Stage 1a/1b cuts (or non-`VW_VALUE`
+        // pairs when `!has_cfg`) into `local.tee L`, and cuts any adjacent self-copy `local.get L; local.set L`.
+        self.fuse_adj_locals(&mut alive, false, &live_after);
+        // Stage 2: exact CFG liveness on surviving accesses cuts every dead `local.tee` and turns every
+        // dead `local.set` into `drop`.
+        let has_cfg2 = if has_cfg {
+            self.wasm_cfg_liveness(&alive, nl, &mut live_after)
+        } else {
+            false
+        };
+        if !has_cfg2 {
+            for i in 0..n {
+                if alive[i] && self.c.bytes[(self.c.acc[i] >> 32) as usize] == w::LOCAL_GET {
+                    read[(self.c.acc[i] & 0xFFFFFFFF) as usize] = true;
+                }
             }
         }
         self.dead_brs();
@@ -746,18 +1008,30 @@ extend Gen {
         let ncut = self.cuts.len();
         for i in 0..n {
             let l = (self.c.acc[i] & 0xFFFFFFFF) as u32;
-            if !alive[i] || read[l as usize] {
+            if !alive[i] {
+                continue;
+            }
+            let dead = if has_cfg2 {
+                !live_after[i]
+            } else {
+                !read[l as usize]
+            };
+            if !dead {
                 continue;
             }
             let at = (self.c.acc[i] >> 32) as u32;
             let end = at + 1 + uleb_len(l);
             if self.c.bytes[at as usize] == w::LOCAL_TEE {
                 self.cuts.push(at as u64 << 32 | end as u64);
+                alive[i] = false;
             } else if self.c.bytes[at as usize] == w::LOCAL_SET {
                 self.c.bytes[at as usize] = w::DROP;
                 self.cuts.push((at + 1) as u64 << 32 | end as u64);
+                alive[i] = false;
             }
         }
+        // Stage 2b: fuse any `local.set L; local.get L` or self-copy made adjacent by Stage 2 dead-tee cuts.
+        self.fuse_adj_locals(&mut alive, has_cfg2, &live_after);
         if self.cuts.len() == 0 {
             return;
         }
@@ -803,12 +1077,13 @@ extend Gen {
     }
 
     // The locals that no access reads or writes once `stack_values` cut its accesses go; the others keep their
-    // order. Only when every index is one LEB byte (below 128), so the code keeps its length.
+    // order. Rewrites surviving indices in place using their original LEB byte width (valid Wasm because
+    // `to[l] <= l`), keeping code length, relocations, and line rows unchanged even past 128 locals.
     fn drop_locals(self: &mut Self) {
         let nw = self.nwp as usize;
         let nl = nw + self.locals.len();
         let n = self.c.acc.len();
-        if self.locals.len() == 0 || nl > 128 {
+        if self.locals.len() == 0 {
             return;
         }
         let mut used = Vector::<bool>::with_capacity(nl);
@@ -853,7 +1128,14 @@ extend Gen {
                 continue;
             }
             let at = self.moved(&mut cur, (self.c.acc[i] >> 32) as u32);
-            self.c.bytes[at as usize + 1] = to[(self.c.acc[i] & 0xFFFFFFFF) as usize] as u8;
+            let old_l = (self.c.acc[i] & 0xFFFFFFFF) as u32;
+            let wlen = uleb_len(old_l);
+            let mut x = to[old_l as usize];
+            for b in 0..wlen {
+                let last = b + 1 == wlen;
+                self.c.bytes[at as usize + 1 + b as usize] = (x & 0x7F) as u8 | ast::pick(last, 0u8, 0x80u8);
+                x >>= 7;
+            }
         }
         self.locals = kept;
     }
@@ -932,6 +1214,102 @@ extend Gen {
     }
 
     // Whether a control instruction (`Code.ctl`) lies between code bytes `a` and `b`: a binary search.
+    // Whether every byte in `[a..b)` is covered by sorted `self.cuts` (so `a` and `b` are adjacent after cuts).
+    const fn cuts_cover(self: &Self, a: u32, b: u32) bool {
+        if a >= b {
+            return a == b;
+        }
+        let mut lo: usize = 0;
+        let mut hi = self.cuts.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if (self.cuts[mid] & 0xFFFFFFFF) as u32 <= a {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut pos = a;
+        let mut q = lo;
+        while pos < b && q < self.cuts.len() {
+            let cs = (self.cuts[q] >> 32) as u32;
+            let ce = (self.cuts[q] & 0xFFFFFFFF) as u32;
+            if cs > pos {
+                return false;
+            }
+            if ce > pos {
+                pos = ce;
+            }
+            q += 1;
+        }
+        return pos >= b;
+    }
+
+    // Fuse post-cut adjacent `local.set L; local.get L` -> `local.tee L` (or cut both when dead)
+    // and delete post-cut adjacent self-copies `local.get L; local.set L`.
+    fn fuse_adj_locals(self: &mut Self, alive: &mut Vector<bool>, has_cfg: bool, live_after: &Vector<bool>) {
+        let n = self.c.acc.len();
+        for _pass in 0..4usize {
+            self.cuts.sort();
+            let mut did = false;
+            let mut prev = NONE;
+            for i in 0..n {
+                if !alive[i] {
+                    continue;
+                }
+                if prev != NONE {
+                    let p = prev as usize;
+                    let lp = (self.c.acc[p] & 0xFFFFFFFF) as u32;
+                    let li = (self.c.acc[i] & 0xFFFFFFFF) as u32;
+                    if lp == li {
+                        let pat = (self.c.acc[p] >> 32) as u32;
+                        let iat = (self.c.acc[i] >> 32) as u32;
+                        let len = 1 + uleb_len(lp);
+                        if self.cuts_cover(pat + len, iat) && !self.ctl_within(pat, iat) {
+                            let bop = self.c.bytes[pat as usize];
+                            let iop = self.c.bytes[iat as usize];
+                            if bop == w::LOCAL_SET && iop == w::LOCAL_GET {
+                                if has_cfg && !live_after[i] {
+                                    self.cuts.push(pat as u64 << 32 | (pat + len) as u64);
+                                    self.cuts.push(iat as u64 << 32 | (iat + len) as u64);
+                                    alive[p] = false;
+                                    alive[i] = false;
+                                    prev = NONE;
+                                } else {
+                                    self.c.bytes[pat as usize] = w::LOCAL_TEE;
+                                    self.cuts.push(iat as u64 << 32 | (iat + len) as u64);
+                                    alive[i] = false;
+                                    // `p` (now `local.tee`) remains the last surviving access.
+                                }
+                                did = true;
+                                continue;
+                            }
+                            if bop == w::LOCAL_GET && iop == w::LOCAL_SET {
+                                self.cuts.push(pat as u64 << 32 | (pat + len) as u64);
+                                self.cuts.push(iat as u64 << 32 | (iat + len) as u64);
+                                alive[p] = false;
+                                alive[i] = false;
+                                prev = NONE;
+                                did = true;
+                                continue;
+                            }
+                            if bop == w::LOCAL_GET && iop == w::LOCAL_TEE {
+                                self.cuts.push(iat as u64 << 32 | (iat + len) as u64);
+                                alive[i] = false;
+                                did = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                prev = i as u32;
+            }
+            if !did {
+                break;
+            }
+        }
+    }
+
     const fn ctl_within(self: &Self, a: u32, b: u32) bool {
         let mut lo: usize = 0;
         let mut hi = self.c.ctl.len();
@@ -1038,10 +1416,15 @@ extend Gen {
             }
         }
         self.res_slot = NONE;
+        self.res_local_ok = false;
         if (self.me.ret.kind == wa::P_DIRECT || self.me.ret.kind == wa::P_MULTI) && self.me.ret.leaf {
-            at = at + 15 & ~15u32;
-            self.res_slot = at;
-            at += 16;
+            if self.can_res_local() {
+                self.res_local_ok = true;
+            } else {
+                at = at + 15 & ~15u32;
+                self.res_slot = at;
+                at += 16;
+            }
         }
         self.home_base = at + 15 & ~15u32;
         self.home_top = 0;
@@ -1174,9 +1557,323 @@ const fn uleb_len(x: u32) u32 {
     return n;
 }
 
+// Decode an unsigned LEB128 from `bytes` starting at `*p`, advancing `*p`.
+const fn read_uleb(bytes: &Vector<u8>, p: &mut usize) u32 {
+    let mut v: u32 = 0;
+    let mut sh: u32 = 0;
+    while *p < bytes.len() && sh < 35 {
+        let b = bytes[*p];
+        *p += 1;
+        v |= (b & 0x7F) as u32 << sh;
+        if (b & 0x80) == 0 {
+            break;
+        }
+        sh += 7;
+    }
+    return v;
+}
+
+// Whether a line of a Wasm intrinsic template emits a control-flow or local instruction that
+// `Code::op` / `Code::local` would not observe if assembled as raw bytes.
+const fn wasm_ctl_or_local(line: str) bool {
+    let s = line.trim();
+    return s.starts_with("local.") || s.starts_with("block") || s.starts_with("loop") || s.starts_with("if") || s.starts_with(
+        "else",
+    ) || s.starts_with("end") || s.starts_with("br") || s.starts_with("return") || s.starts_with("unreachable");
+}
+
 // ---- Locals and homes ----
 
 extend Gen {
+    // Whether a single-scalar aggregate result (`me.ret.kind == P_DIRECT && me.ret.leaf`) is written only
+    // by plain `O_STORE` of `me.ret.ty` at offset 0 and never escapes, so it can live in `res_local`
+    // instead of linear-memory `res_slot`.
+    const fn can_res_local(self: &Self) bool {
+        let r = self.me.ret;
+        if r.kind != wa::P_DIRECT || !r.leaf || pl::in_mem(r.ty) {
+            return false;
+        }
+        let b = self.b();
+        let rt = b.pool[b.sig as usize + 2];
+        if (rt & AGG) == 0 {
+            return false;
+        }
+        let np = b.pool[b.sig as usize];
+        let rval = VPARAM | b.blocks[0].param_start + np;
+        for k in 0..b.insts.len() {
+            let t = b.insts[k];
+            let us = self.lv.uses_of(k as u32);
+            let mut hit = false;
+            for u in 0..us.len() {
+                if us[u] == rval {
+                    hit = true;
+                    break;
+                }
+            }
+            if !hit {
+                continue;
+            }
+            if t.op != O_STORE || t.a != rval || t.b == rval || t.c != 0 || self.vt(t.b) != r.ty || self.mem_v(t.b) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Build exact per-block CFG interference (`col_idx`, `col_adj`) for multi-block scalar values so
+    // `take()` can color non-interfering values into an existing local of the same wasm type without
+    // inserting any copies. Capped at 256 multi-block values and 512 blocks.
+    fn build_color_graph(self: &mut Self, need: &Vector<bool>, one: &Vector<bool>) {
+        self.col_on = false;
+        let b = self.b();
+        let n = need.len();
+        let nb = b.blocks.len();
+        if nb <= 1 || nb > 512 {
+            return;
+        }
+        fill(&mut self.col_idx, n, NONE);
+        let mut nm: usize = 0;
+        let mut col_val = Vector::<u32>::new();
+        for x in 0..n {
+            if need[x] && !one[x] && !self.mem_x(x as u32) {
+                if nm >= 256 {
+                    return;
+                }
+                self.col_idx[x] = nm as u32;
+                col_val.push(x as u32);
+                nm += 1;
+            }
+        }
+        if nm < 2 {
+            return;
+        }
+        let ni = b.insts.len() as u32;
+        let nw: usize = 4;
+        let mut b_use = Vector::<u64>::with_capacity(nb * nw);
+        b_use.resize_default(nb * nw);
+        let mut b_def = Vector::<u64>::with_capacity(nb * nw);
+        b_def.resize_default(nb * nw);
+        let mut b_in = Vector::<u64>::with_capacity(nb * nw);
+        b_in.resize_default(nb * nw);
+        let mut b_out = Vector::<u64>::with_capacity(nb * nw);
+        b_out.resize_default(nb * nw);
+        for k in 0..nb {
+            let bk = b.blocks[k];
+            let base = k * nw;
+            for p in 0..bk.param_len {
+                let x = (ni + bk.param_start + p) as usize;
+                let ci = self.col_idx[x];
+                if ci != NONE {
+                    b_def[base + (ci as usize >> 6)] |= 1u64 << (ci & 63) as u64;
+                }
+            }
+            for i in bk.start..bk.start + bk.len {
+                let us = self.lv.uses_of(i);
+                for u in 0..us.len() {
+                    let vx = self.vx(us[u]);
+                    if vx != NONE {
+                        let ci = self.col_idx[vx as usize];
+                        if ci != NONE {
+                            let wd = ci as usize >> 6;
+                            let bit = 1u64 << (ci & 63) as u64;
+                            if (b_def[base + wd] & bit) == 0 {
+                                b_use[base + wd] |= bit;
+                            }
+                        }
+                    }
+                }
+                let ci = self.col_idx[i as usize];
+                if ci != NONE {
+                    b_def[base + (ci as usize >> 6)] |= 1u64 << (ci & 63) as u64;
+                }
+            }
+            for w_i in 0..nw {
+                b_in[base + w_i] = b_use[base + w_i];
+            }
+        }
+        let npos = self.lv.order.len();
+        let mut changed = true;
+        let mut iter: usize = 0;
+        let max_iter = nb + 8;
+        while changed && iter < max_iter {
+            changed = false;
+            iter += 1;
+            let mut q = npos;
+            while q > 0 {
+                q -= 1;
+                let k = self.lv.order[q] as usize;
+                let bk = b.blocks[k];
+                b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut self.succ);
+                let base = k * nw;
+                for w_i in 0..nw {
+                    let mut ow: u64 = 0;
+                    for e in 0..self.succ.len() {
+                        let tg = b.edge_target(self.succ[e]) as usize;
+                        ow |= b_in[tg * nw + w_i];
+                    }
+                    b_out[base + w_i] = ow;
+                    let ni_w = b_use[base + w_i] | ow & ~b_def[base + w_i];
+                    if ni_w != b_in[base + w_i] {
+                        b_in[base + w_i] = ni_w;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        // Build symmetric interference matrix `col_adj[nm * 4]`.
+        fill(&mut self.col_adj, nm * nw, 0);
+        // 1. Values co-live in `b_in[k]` or `b_out[k]`, plus values defined in block `k` vs `b_in[k]` and
+        //    vs each other (`b_def[k]`).
+        for k in 0..nb {
+            let base = k * nw;
+            // Co-live in `b_in[k]`.
+            for w_i in 0..nw {
+                let mut m = b_in[base + w_i];
+                while m != 0 {
+                    let bit = m.trailing_zeros();
+                    m &= m - 1;
+                    let a = (w_i << 6) + bit;
+                    for w_j in 0..nw {
+                        self.col_adj[a * nw + w_j] |= b_in[base + w_j];
+                    }
+                }
+            }
+            // Co-live in `b_out[k]`.
+            for w_i in 0..nw {
+                let mut m = b_out[base + w_i];
+                while m != 0 {
+                    let bit = m.trailing_zeros();
+                    m &= m - 1;
+                    let a = (w_i << 6) + bit;
+                    for w_j in 0..nw {
+                        self.col_adj[a * nw + w_j] |= b_out[base + w_j];
+                    }
+                }
+            }
+            // Values defined in block `k` interfere with each other and with `b_in[k]` / `b_out[k]`.
+            for w_i in 0..nw {
+                let mut m = b_def[base + w_i];
+                while m != 0 {
+                    let bit = m.trailing_zeros();
+                    m &= m - 1;
+                    let a = (w_i << 6) + bit;
+                    for w_j in 0..nw {
+                        let mask = b_def[base + w_j] | b_in[base + w_j] | b_out[base + w_j];
+                        self.col_adj[a * nw + w_j] |= mask;
+                    }
+                }
+            }
+        }
+        // 2. Block parameters interfere with values live-out of any predecessor edge and edge arguments.
+        for k in 0..nb {
+            let bk = b.blocks[k];
+            let base = k * nw;
+            b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut self.succ);
+            for e in 0..self.succ.len() {
+                let ed = self.succ[e];
+                let tg = b.edge_target(ed) as usize;
+                let ps = ni + b.blocks[tg].param_start;
+                let na = b.edge_nargs(ed);
+                let mut emask: [u64; 4] = [0; 4];
+                for w_i in 0..nw {
+                    emask[w_i] = b_out[base + w_i];
+                }
+                for a in 0..na {
+                    let vx = self.vx(b.edge_arg(ed, a));
+                    if vx != NONE {
+                        let ci = self.col_idx[vx as usize];
+                        if ci != NONE {
+                            emask[ci as usize >> 6] |= 1u64 << (ci & 63) as u64;
+                        }
+                    }
+                }
+                for a in 0..na {
+                    let px = (ps + a) as usize;
+                    let ci = self.col_idx[px];
+                    if ci != NONE {
+                        for w_i in 0..nw {
+                            self.col_adj[ci as usize * nw + w_i] |= emask[w_i];
+                        }
+                    }
+                }
+            }
+        }
+        // Symmetrize `col_adj` and clear self-bits.
+        for a in 0..nm {
+            self.col_adj[a * nw + (a >> 6)] &= ~(1u64 << (a & 63) as u64);
+            for w_i in 0..nw {
+                let mut m = self.col_adj[a * nw + w_i];
+                while m != 0 {
+                    let bit = m.trailing_zeros();
+                    m &= m - 1;
+                    let c = (w_i << 6) + bit;
+                    self.col_adj[c * nw + (a >> 6)] |= 1u64 << (a & 63) as u64;
+                }
+            }
+        }
+        let nwp = self.nwp as usize;
+        fill(&mut self.col_holders, nwp * nw, 0);
+        fill(&mut self.col_class, nwp, 255);
+        fill(&mut self.col_ok, nwp, false);
+        self.col_on = true;
+    }
+
+    // Ensure `col_holders`/`col_class`/`col_ok` cover local `l`.
+    fn col_ensure(self: &mut Self, l: u32) {
+        let need = l as usize + 1;
+        while self.col_ok.len() < need {
+            self.col_ok.push(false);
+            self.col_class.push(255);
+            for _ in 0..4usize {
+                self.col_holders.push(0);
+            }
+        }
+    }
+
+    // Record that value `x` now holds local `l` (class `k`).
+    fn col_bind(self: &mut Self, x: u32, l: u32, k: u8) {
+        if !self.col_on {
+            return;
+        }
+        self.col_ensure(l);
+        let ci = self.col_idx[x as usize];
+        if ci == NONE {
+            self.col_ok[l as usize] = false;
+            return;
+        }
+        if self.lref[l as usize] == 1 {
+            self.col_class[l as usize] = k;
+            self.col_ok[l as usize] = true;
+        }
+        self.col_holders[l as usize * 4 + (ci as usize >> 6)] |= 1u64 << (ci & 63) as u64;
+    }
+
+    // Find an already-active local of class `k` whose current multi-block holders do not interfere with `x`.
+    const fn col_find(self: &Self, x: u32, k: u8) u32 {
+        if !self.col_on {
+            return NONE;
+        }
+        let ci = self.col_idx[x as usize];
+        if ci == NONE {
+            return NONE;
+        }
+        let ab = ci as usize * 4;
+        let a0 = self.col_adj[ab];
+        let a1 = self.col_adj[ab + 1];
+        let a2 = self.col_adj[ab + 2];
+        let a3 = self.col_adj[ab + 3];
+        for l in 0..self.col_ok.len() {
+            if !self.col_ok[l] || self.col_class[l] != k || self.lref[l] == 0 {
+                continue;
+            }
+            let hb = l * 4;
+            if (a0 & self.col_holders[hb] | a1 & self.col_holders[hb + 1] | a2 & self.col_holders[hb + 2] | a3 & self.col_holders[hb + 3]) == 0 {
+                return l as u32;
+            }
+        }
+        return NONE;
+    }
+
     // The local or home of every value: the entry's parameters at their wasm parameters, the others in
     // live-range order (see the file comment).
     fn assign(self: &mut Self) {
@@ -1219,9 +1916,15 @@ extend Gen {
                 continue;
             }
             if self.local_of[x] != NONE {
-                need[x] = x as u32 >= e0 && x as u32 < e1;
-                if need[x] {
-                    self.lref[self.local_of[x] as usize] = 1;
+                if x as u32 >= e0 && x as u32 < e1 {
+                    if self.lv.uses[x] == 0 && self.lv.reads(x as u32) == 0 {
+                        // Dead entry parameter: free its wasm parameter local immediately for reuse.
+                        self.gone[x] = true;
+                        self.free.index_mut(class_of(self.wty(x as u32)) as usize).push(self.local_of[x]);
+                    } else {
+                        need[x] = true;
+                        self.lref[self.local_of[x] as usize] = 1;
+                    }
                 }
                 continue;
             }
@@ -1232,7 +1935,7 @@ extend Gen {
                     x as u32,
                 ));
             } else {
-                need[x] = self.lv.uses[x] != 0 || x < (ni + b.params.len() as u32) as usize;
+                need[x] = (self.lv.uses[x] != 0 || x < (ni + b.params.len() as u32) as usize) && !(self.res_local_ok && x as u32 == e1);
             }
         }
         // A value whose range is one position is freed at its last use (`one`) when it is an instruction's
@@ -1245,6 +1948,15 @@ extend Gen {
                 x as u32,
             ) == self.lv.uses[x];
             one[x] = need[x] && start[x] == end[x] && (x < ni as usize || ep);
+        }
+        self.build_color_graph(&need, &one);
+        if self.col_on {
+            for x in e0..e1 {
+                if need[x as usize] && !one[x as usize] && self.local_of[x as usize] != NONE {
+                    let l = self.local_of[x as usize];
+                    self.col_bind(x, l, class_of(self.wty(x)) as u8);
+                }
+            }
         }
         let mut by_start = Vector::<u32>::new();
         let mut by_end = Vector::<u32>::new();
@@ -1402,6 +2114,7 @@ extend Gen {
         }
         self.lref[l as usize] += 1;
         self.local_of[i as usize] = l;
+        self.col_bind(i, l, class_of(self.wty(i)) as u8);
         return true;
     }
 
@@ -1428,12 +2141,18 @@ extend Gen {
             l = (if let Some(f) = self.free.index_mut(k).pop() {
                 f
             } else {
-                self.lref.push(0);
-                self.new_local(wt)
+                let c = self.col_find(x, k as u8);
+                if c != NONE {
+                    c
+                } else {
+                    self.lref.push(0);
+                    self.new_local(wt)
+                }
             });
         }
         self.lref[l as usize] += 1;
         self.local_of[x as usize] = l;
+        self.col_bind(x, l, k as u8);
     }
 
     // For block parameter `x` (class `k`), the local of an argument an edge into its block passes it, so
@@ -1532,6 +2251,18 @@ extend Gen {
         }
         self.gone[x as usize] = true;
         self.lref[l as usize] -= 1;
+        if self.col_on && l as usize < self.col_ok.len() {
+            let ci = self.col_idx[x as usize];
+            if ci != NONE {
+                self.col_holders[l as usize * 4 + (ci as usize >> 6)] &= ~(1u64 << (ci & 63) as u64);
+            }
+            if self.lref[l as usize] == 0 {
+                self.col_ok[l as usize] = false;
+                for w_i in 0..4usize {
+                    self.col_holders[l as usize * 4 + w_i] = 0;
+                }
+            }
+        }
         if self.lref[l as usize] == 0 {
             self.free.index_mut(class_of(self.wty(x)) as usize).push(l);
         }
@@ -1614,6 +2345,9 @@ extend Gen {
     // The frame and the entry's parameters that do not arrive as their own wasm value.
     fn prologue(self: &mut Self) {
         let b = self.b();
+        if self.res_local_ok {
+            self.res_local = self.new_local(wa::wtype(self.me.ret.ty));
+        }
         self.frame = self.home_base + self.home_top + 15 & ~15u32;
         let needs_frame = self.frame != 0;
         self.fp = NONE;
@@ -2258,7 +2992,7 @@ extend Gen {
         if op == O_VEXTRACT && !self.mem_v(t.a) {
             self.vget(t.a);
             self.lane_op(VL_EXTRACT, t.ty);
-            self.c.op(t.aux as u8);
+            self.c.byte(t.aux as u8);
             self.put(i);
             return true;
         }
@@ -2758,30 +3492,50 @@ extend Gen {
             self.local_of[fx as usize]
         };
         if ty == T_I64 && op == O_MULO {
-            return self.mulo64(i, t, signed, fl);
+            return self.mulo64(i, t, signed, fx, fl);
         }
         let wide = ty == T_I64;
         let bits = type_bits(ty, 4);
         // An i32 product is exact in 64 bits.
         let big = op == O_MULO && bits == 32;
+        // Fast path: overflow flag is unused, so emit the plain wrapped operation with zero scratch locals.
+        if fl == NONE {
+            if self.local_of[i as usize] == NONE {
+                return true;
+            }
+            self.get(t.a);
+            self.get(t.b);
+            let o = if op == O_ADDO {
+                w::I32_ADD
+            } else if op == O_SUBO {
+                w::I32_SUB
+            } else {
+                w::I32_MUL
+            };
+            let d = if wide {
+                w::I64_ADD - w::I32_ADD
+            } else {
+                0u8
+            };
+            self.c.op(o + d);
+            if bits < 32 {
+                self.canon(ty);
+            }
+            self.put(i);
+            return true;
+        }
         let wt = ast::pick(wide || big, w::I64, w::I32);
-        let ra = self.tmp(wt);
-        let rb = self.tmp(wt);
-        let r = self.tmp(wt);
         if bits < 32 || big {
             // In 32 bits (a narrow type) or 64 (an i32 product): exact, then compared with its truncation.
+            let x = self.tmp(wt);
+            let big_r = big;
             for q in 0..2 {
                 let v = ast::pick(q == 0, t.a, t.b);
                 self.get_ext(v, signed);
-                if big {
+                if big_r {
                     self.c.op(ast::pick(signed, w::I64_EXTEND_I32_S, w::I64_EXTEND_I32_U));
                 }
-                self.c.local(w::LOCAL_SET, ast::pick(q == 0, ra, rb));
             }
-            let x = r;
-            let big_r = big;
-            self.c.local(w::LOCAL_GET, ra);
-            self.c.local(w::LOCAL_GET, rb);
             let o = if op == O_ADDO {
                 w::I32_ADD
             } else if op == O_SUBO {
@@ -2797,24 +3551,6 @@ extend Gen {
                 },
             );
             self.c.local(w::LOCAL_SET, x);
-            if fl != NONE {
-                // The exact value against its truncation, extended back.
-                self.c.local(w::LOCAL_GET, x);
-                if big_r {
-                    self.c.local(w::LOCAL_GET, x);
-                    self.c.op(w::I32_WRAP_I64);
-                    self.c.op(ast::pick(signed, w::I64_EXTEND_I32_S, w::I64_EXTEND_I32_U));
-                    self.c.op(w::I64_NE);
-                } else {
-                    self.c.local(w::LOCAL_GET, x);
-                    self.canon(ty);
-                    if signed {
-                        self.sx(ty);
-                    }
-                    self.c.op(w::I32_NE);
-                }
-                self.c.local(w::LOCAL_SET, fl);
-            }
             if self.local_of[i as usize] != NONE {
                 self.c.local(w::LOCAL_GET, x);
                 if big_r {
@@ -2823,7 +3559,25 @@ extend Gen {
                     self.canon(ty);
                 }
                 self.c.local(w::LOCAL_SET, self.local_of[i as usize]);
+                self.value_write(i);
             }
+            // Emit the overflow flag last so an immediately following `O_BR` / `O_SELECT` fuses `local.set fl; local.get fl`.
+            self.c.local(w::LOCAL_GET, x);
+            if big_r {
+                self.c.local(w::LOCAL_GET, x);
+                self.c.op(w::I32_WRAP_I64);
+                self.c.op(ast::pick(signed, w::I64_EXTEND_I32_S, w::I64_EXTEND_I32_U));
+                self.c.op(w::I64_NE);
+            } else {
+                self.c.local(w::LOCAL_GET, x);
+                self.canon(ty);
+                if signed {
+                    self.sx(ty);
+                }
+                self.c.op(w::I32_NE);
+            }
+            self.c.local(w::LOCAL_SET, fl);
+            self.value_write(fx);
             return true;
         }
         // 32 or 64 bits, add or subtract: the wrapped value, and the flag from its operands. An operand in a
@@ -2836,6 +3590,7 @@ extend Gen {
         let xa = if la != NONE {
             la
         } else {
+            let ra = self.tmp(wt);
             self.c.local(w::LOCAL_TEE, ra);
             ra
         };
@@ -2843,11 +3598,16 @@ extend Gen {
         let xb = if lb != NONE || add && !signed {
             lb
         } else {
+            let rb = self.tmp(wt);
             self.c.local(w::LOCAL_TEE, rb);
             rb
         };
         let li = self.local_of[i as usize];
-        let x = ast::pick(li != NONE && li != la && (li != lb || add && !signed), li, r);
+        let x = if li != NONE && li != la && (li != lb || add && !signed) {
+            li
+        } else {
+            self.tmp(wt)
+        };
         let o = ast::pick(add, w::I32_ADD, w::I32_SUB);
         let d = if wide {
             w::I64_ADD - w::I32_ADD
@@ -2858,18 +3618,21 @@ extend Gen {
         self.c.local(w::LOCAL_SET, x);
         // A flag that only the next instruction reads, a select, with nothing written between: computed
         // there (`lazy`), from the value's and the operands' own locals (an unsigned sum reads no second).
-        if fl != NONE && x == li && la != NONE && (add && !signed || lb != NONE) && self.next_reads_flag(i) {
+        if x == li && la != NONE && (add && !signed || lb != NONE) && self.next_reads_flag(i) {
             self.value_write(i);
             self.lazy = (i, x, xa, xb);
             return true;
         }
-        if fl != NONE {
-            self.ovf_flag(add, signed, wide, x, xa, xb);
-            self.c.local(w::LOCAL_SET, fl);
+        if x == li && li != NONE {
+            self.value_write(i);
         }
+        self.ovf_flag(add, signed, wide, x, xa, xb);
+        self.c.local(w::LOCAL_SET, fl);
+        self.value_write(fx);
         if li != NONE && x != li {
             self.c.local(w::LOCAL_GET, x);
             self.c.local(w::LOCAL_SET, li);
+            self.value_write(i);
         }
         return true;
     }
@@ -2927,7 +3690,16 @@ extend Gen {
     }
 
     // A checked 64-bit product through compiler-rt: `__mulodi4` (signed), or the high word of `__multi3`.
-    fn mulo64(self: &mut Self, i: u32, t: Inst, signed: bool, fl: u32) bool {
+    fn mulo64(self: &mut Self, i: u32, t: Inst, signed: bool, fx: u32, fl: u32) bool {
+        if fl == NONE {
+            if self.local_of[i as usize] != NONE {
+                self.get(t.a);
+                self.get(t.b);
+                self.c.op(w::I64_MUL);
+                self.put(i);
+            }
+            return true;
+        }
         let area = 0u32;
         if signed {
             self.get(t.a);
@@ -2939,13 +3711,12 @@ extend Gen {
             }
             self.call_rt("__mulodi4", [w::I64, w::I64, w::I32], [w::I64]);
             self.put(i);
-            if fl != NONE {
-                self.c.local(w::LOCAL_GET, self.fp);
-                self.load_op(T_I32, area);
-                self.c.i32_const(0);
-                self.c.op(w::I32_NE);
-                self.c.local(w::LOCAL_SET, fl);
-            }
+            self.c.local(w::LOCAL_GET, self.fp);
+            self.load_op(T_I32, area);
+            self.c.i32_const(0);
+            self.c.op(w::I32_NE);
+            self.c.local(w::LOCAL_SET, fl);
+            self.value_write(fx);
             return true;
         }
         self.c.local(w::LOCAL_GET, self.fp);
@@ -2958,14 +3729,14 @@ extend Gen {
             self.c.local(w::LOCAL_GET, self.fp);
             self.load_op(T_I64, area);
             self.c.local(w::LOCAL_SET, self.local_of[i as usize]);
+            self.value_write(i);
         }
-        if fl != NONE {
-            self.c.local(w::LOCAL_GET, self.fp);
-            self.load_op(T_I64, area + 8);
-            self.c.i64_const(0);
-            self.c.op(w::I64_NE);
-            self.c.local(w::LOCAL_SET, fl);
-        }
+        self.c.local(w::LOCAL_GET, self.fp);
+        self.load_op(T_I64, area + 8);
+        self.c.i64_const(0);
+        self.c.op(w::I64_NE);
+        self.c.local(w::LOCAL_SET, fl);
+        self.value_write(fx);
         return true;
     }
 
@@ -3317,7 +4088,7 @@ extend Gen {
                 self.vpost(i);
             } else {
                 self.lane_op(VL_EXTRACT, lt);
-                self.c.op(0);
+                self.c.byte(0);
                 self.put(i);
             }
             return true;
@@ -3749,6 +4520,18 @@ extend Gen {
     fn store(self: &mut Self, t: Inst) bool {
         let off = t.c as i32;
         let vt = self.vt(t.b);
+        if self.res_local != NONE && t.op == O_STORE && off == 0 {
+            let b = self.b();
+            let rval = VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize];
+            if t.a == rval {
+                self.get(t.b);
+                if vt == T_I8 || vt == T_I16 {
+                    self.canon(vt);
+                }
+                self.c.local(w::LOCAL_SET, self.res_local);
+                return true;
+            }
+        }
         let al = if t.op == O_STORE {
             (t.aux & 15) as u32
         } else {
@@ -3775,7 +4558,7 @@ extend Gen {
             self.sop(ast::pick(n == 16, w::V128_STORE, ast::pick(n == 8, 0x5Bu32, 0x5A)));
             self.c.memarg(ast::pick(al < log2u(n), al, log2u(n)), o);
             if n != 16 {
-                self.c.op(0);
+                self.c.byte(0);
             }
             return true;
         }
@@ -3798,29 +4581,44 @@ extend Gen {
         } else {
             0
         };
+        let used = self.lv.uses[i as usize] != 0;
         let a = self.tmp(w::I32);
         self.addr_into(t.a, off, a);
-        let old = self.tmp(wt);
-        self.c.local(w::LOCAL_GET, a);
-        self.load_op(ty, 0);
-        self.c.local(w::LOCAL_SET, old);
         if t.op == O_ACAS {
-            let hit = self.tmp(w::I32);
-            self.c.local(w::LOCAL_GET, old);
+            self.c.local(w::LOCAL_GET, a);
+            self.load_op(ty, 0);
             self.get(t.b);
             self.c.op(ast::pick(wide, w::I64_EQ, w::I32_EQ));
-            self.c.local(w::LOCAL_TEE, hit);
+            let hit = if used {
+                let h = self.tmp(w::I32);
+                self.c.local(w::LOCAL_TEE, h);
+                h
+            } else {
+                NONE
+            };
             self.open_if();
             self.c.op(w::BLOCK_EMPTY);
             self.c.local(w::LOCAL_GET, a);
             self.get(t.c);
             self.store_op(ty, 0);
             self.c.op(w::END);
-            self.c.local(w::LOCAL_GET, hit);
-            self.put(i);
+            if used {
+                self.c.local(w::LOCAL_GET, hit);
+                self.put(i);
+            }
             return true;
         }
         let r = t.aux >> 4;
+        if r == RMW_XCHG && !used {
+            self.c.local(w::LOCAL_GET, a);
+            self.get(t.b);
+            self.store_op(ty, 0);
+            return true;
+        }
+        let old = self.tmp(wt);
+        self.c.local(w::LOCAL_GET, a);
+        self.load_op(ty, 0);
+        self.c.local(w::LOCAL_SET, old);
         self.c.local(w::LOCAL_GET, a);
         if r == RMW_XCHG {
             self.get(t.b);
@@ -3847,8 +4645,10 @@ extend Gen {
             );
         }
         self.store_op(ty, 0);
-        self.c.local(w::LOCAL_GET, old);
-        self.put(i);
+        if used {
+            self.c.local(w::LOCAL_GET, old);
+            self.put(i);
+        }
         return true;
     }
 
@@ -4393,8 +5193,14 @@ extend Gen {
 
     // Edge `e` of block `s`: the target's parameters, then a `br`, or the target's code inline.
     fn edge(self: &mut Self, s: u32, e: u32) bool {
+        return self.edge_after(s, e, NONE);
+    }
+
+    // Like `edge(s, e)`, skipping any scalar move that `prev_e` (hoisted before a preceding `br_if`)
+    // already performed with the identical source value and destination local.
+    fn edge_after(self: &mut Self, s: u32, e: u32, prev_e: u32) bool {
         let t = self.b().edge_target(e);
-        self.moves(e);
+        self.moves_after(e, prev_e);
         if self.brable(s, t) {
             let d = self.depth(t, self.sh.back(s, t));
             self.brs.push(self.c.len() as u64 << 32 | d as u64);
@@ -4406,9 +5212,33 @@ extend Gen {
         return true;
     }
 
+    // Whether edge `prev_e` already wrote destination local `dst_l` with identical value `a`.
+    const fn done_by_prev(self: &Self, prev_e: u32, a: Value, dst_l: u32) bool {
+        if prev_e == NONE || dst_l == NONE {
+            return false;
+        }
+        let b = self.b();
+        let pt = b.edge_target(prev_e);
+        let pblk = b.blocks[pt as usize];
+        let ni = b.insts.len() as u32;
+        let pn = b.edge_nargs(prev_e);
+        for j in 0..pn {
+            let pa = b.edge_arg(prev_e, j);
+            let pl = self.local_of[(ni + pblk.param_start + j) as usize];
+            if pl == dst_l && pa == a && !self.mem_v(pa) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // The arguments of edge `e` into its target's parameters, as one parallel move: the scalars through the
     // stack, the memory values through the call area when several move.
     fn moves(self: &mut Self, e: u32) {
+        self.moves_after(e, NONE);
+    }
+
+    fn moves_after(self: &mut Self, e: u32, prev_e: u32) {
         let b = self.b();
         let t = b.edge_target(e);
         let blk = b.blocks[t as usize];
@@ -4422,7 +5252,8 @@ extend Gen {
         }
         for k in 0..n {
             let a = b.edge_arg(e, k);
-            if !self.mem_v(a) && !self.in_place(a, ni + blk.param_start + k) {
+            let x = ni + blk.param_start + k;
+            if !self.mem_v(a) && !self.in_place(a, x) && !self.done_by_prev(prev_e, a, self.local_of[x as usize]) {
                 self.get(a);
             }
         }
@@ -4431,10 +5262,10 @@ extend Gen {
             k -= 1;
             let a = b.edge_arg(e, k);
             let x = ni + blk.param_start + k;
-            if self.mem_v(a) || self.in_place(a, x) {
+            let l = self.local_of[x as usize];
+            if self.mem_v(a) || self.in_place(a, x) || self.done_by_prev(prev_e, a, l) {
                 continue;
             }
-            let l = self.local_of[x as usize];
             if l == NONE {
                 self.c.op(w::DROP);
             } else {
@@ -4631,7 +5462,7 @@ extend Gen {
                 let d = self.depth(tg, self.sh.back(x, tg));
                 self.c.op(w::BR_IF);
                 self.c.uleb(d);
-                return self.edge(x, o);
+                return self.edge_after(x, o, e);
             }
             // The true edge inside an `if`; the false one after it.
             self.get(t.a);
@@ -4823,8 +5654,12 @@ extend Gen {
                 self.sx(r.ty);
             }
         } else if r.kind == wa::P_DIRECT {
-            self.c.local(w::LOCAL_GET, self.fp);
-            self.load_op(r.ty, self.res_slot);
+            if self.res_local != NONE {
+                self.c.local(w::LOCAL_GET, self.res_local);
+            } else {
+                self.c.local(w::LOCAL_GET, self.fp);
+                self.load_op(r.ty, self.res_slot);
+            }
         } else if r.kind == wa::P_MULTI && !r.leaf {
             self.mword(t.a, 0);
             self.mword(t.a, 1);
@@ -4905,30 +5740,43 @@ extend Gen {
         }
         let mut body = String::new();
         if lead == args.len() && !rest {
+            let mut has_ctl = false;
             for q in lead..lines.len() {
+                has_ctl = has_ctl || wasm_ctl_or_local(lines[q]);
                 body.push_str(lines[q]);
                 body.push_byte(b'\n');
             }
-        } else {
-            let mut tmps = Vector::<u32>::new();
-            fill(&mut tmps, np as usize, NONE);
-            for q in 0..args.len() {
-                let k = args[q];
-                // A vector on the stack is a v128 (`wtype` gives a vector's by-reference form).
-                let pa = self.cs.params[k as usize];
-                tmps[k as usize] = self.tmp(
-                    if pa.kind == wa::P_V128 {
-                        w::V128
-                    } else {
-                        wa::wtype(pa.ty)
-                    },
-                );
+            self.obj().simd = true;
+            return self.asm_text_opt(&body, has_ctl);
+        }
+        let mut tmps = Vector::<u32>::new();
+        fill(&mut tmps, np as usize, NONE);
+        for q in 0..args.len() {
+            let k = args[q];
+            // A vector on the stack is a v128 (`wtype` gives a vector's by-reference form).
+            let pa = self.cs.params[k as usize];
+            tmps[k as usize] = self.tmp(
+                if pa.kind == wa::P_V128 {
+                    w::V128
+                } else {
+                    wa::wtype(pa.ty)
+                },
+            );
+        }
+        let mut q = args.len();
+        while q > 0 {
+            q -= 1;
+            self.c.local(w::LOCAL_SET, tmps[args[q] as usize]);
+        }
+        let mut has_ctl = false;
+        for q in 0..lines.len() {
+            let l = lines[q];
+            if !l.starts_with("local.get ") {
+                has_ctl = has_ctl || wasm_ctl_or_local(l);
             }
-            let mut q = args.len();
-            while q > 0 {
-                q -= 1;
-                self.c.local(w::LOCAL_SET, tmps[args[q] as usize]);
-            }
+        }
+        self.obj().simd = true;
+        if !has_ctl {
             for q in 0..lines.len() {
                 let l = lines[q];
                 if l.starts_with("local.get ") {
@@ -4937,14 +5785,29 @@ extend Gen {
                         n >= 0 && n < np as i64 && tmps[n as usize] != NONE,
                         "wasm: an intrinsic reads its arguments alone",
                     );
-                    body.format_into("local.get {}\n", tmps[n as usize]);
-                } else {
-                    body.push_str(l);
-                    body.push_byte(b'\n');
+                    self.c.local(w::LOCAL_GET, tmps[n as usize]);
+                } else if l.trim().len() != 0 {
+                    if !self.asm_text_opt(l, false) {
+                        return false;
+                    }
                 }
             }
+            return true;
         }
-        self.obj().simd = true;
+        for q in 0..lines.len() {
+            let l = lines[q];
+            if l.starts_with("local.get ") {
+                let n = l.slice(10, l.len()).parse_i64().unwrap_or(-1);
+                assert(
+                    n >= 0 && n < np as i64 && tmps[n as usize] != NONE,
+                    "wasm: an intrinsic reads its arguments alone",
+                );
+                body.format_into("local.get {}\n", tmps[n as usize]);
+            } else {
+                body.push_str(l);
+                body.push_byte(b'\n');
+            }
+        }
         return self.asm_text(&body);
     }
 
@@ -5835,7 +6698,7 @@ extend Gen {
     fn shuffle(self: &mut Self, idx: &[u8; 16]) {
         self.sop(w::I8X16_SHUFFLE);
         for j in 0..16usize {
-            self.c.op(idx[j]);
+            self.c.byte(idx[j]);
         }
     }
 
@@ -5851,12 +6714,23 @@ extend Gen {
         self.c.memarg(4, h);
     }
 
-    // Push 16-byte value `v`, then a second operand for a shuffle that reads no lane of it: a scratch local
-    // (wasm locals start as zero).
+    // Push 16-byte value `v`, then a second operand for a shuffle that reads no lane of it: reuse `v`'s
+    // own v128 local when it has one, else a single per-body dummy v128 local (wasm locals start as zero).
     fn vget_one(self: &mut Self, v: Value) {
         self.vget(v);
-        let x = self.tmp(w::V128);
-        self.c.local(w::LOCAL_GET, x);
+        let l = if !self.mem_v(v) {
+            self.plain_local(v)
+        } else {
+            NONE
+        };
+        if l != NONE {
+            self.c.local(w::LOCAL_GET, l);
+            return;
+        }
+        if self.v128_dummy == NONE {
+            self.v128_dummy = self.new_local(w::V128);
+        }
+        self.c.local(w::LOCAL_GET, self.v128_dummy);
     }
 
     // Before a 16-byte result of instruction `i` on the stack: its home's base, when it has one.
@@ -5959,7 +6833,7 @@ extend Gen {
         }
         self.vget(v);
         self.lane_op(VL_EXTRACT, lt);
-        self.c.op(0);
+        self.c.byte(0);
         if lt == T_I64 {
             self.c.op(w::I32_WRAP_I64);
         }
@@ -5993,7 +6867,7 @@ extend Gen {
             self.vget(t.a);
             self.get(t.b);
             self.lane_op(VL_REPLACE, lt);
-            self.c.op(t.aux as u8);
+            self.c.byte(t.aux as u8);
         } else if op == O_VSEL {
             self.vget(t.b);
             self.vget(t.c);
@@ -6446,7 +7320,7 @@ extend Gen {
                 self.sop(ast::pick(every, w::V128_STORE, 0x58 + lane));
                 self.c.memarg(0, k * eb);
                 if !every {
-                    self.c.op(k as u8);
+                    self.c.byte(k as u8);
                 }
             }
             return;
@@ -6465,7 +7339,7 @@ extend Gen {
                 if (km >> k as u64 & 1) != 0 {
                     self.sop(0x54 + lane);
                     self.c.memarg(0, k * eb);
-                    self.c.op(k as u8);
+                    self.c.byte(k as u8);
                 }
             }
         }
@@ -6856,7 +7730,7 @@ extend Gen {
             h /= 2;
         }
         self.lane_op(VL_EXTRACT, lt);
-        self.c.op(0);
+        self.c.byte(0);
         self.put(i);
     }
 }
@@ -6883,7 +7757,13 @@ extend Gen {
 
     // Assemble template `text` onto the code, its symbols as relocations.
     fn asm_text(self: &mut Self, text: str) bool {
-        self.asm_code = true;
+        return self.asm_text_opt(text, true);
+    }
+
+    fn asm_text_opt(self: &mut Self, text: str, mark_asm: bool) bool {
+        if mark_asm {
+            self.asm_code = true;
+        }
         let mut sts = Vector::<asmr::Stmt>::new();
         asmr::statements(text, true, &mut sts);
         let none = Vector::<asmr::WasmType>::new();

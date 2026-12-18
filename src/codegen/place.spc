@@ -1367,7 +1367,7 @@ extend Core {
         // of the plan takes there (`lv::Live::solo`): a temporary may then.
         if va.reg != NOREG && self.owner[va.reg as usize] == x {
             self.set_owner(va.reg, NONE);
-            if va.home == H_FIXED && self.lv.seg_val(x) && (self.lv.solo[self.pos as usize] & 1u64 << va.reg as u64) != 0 {
+            if va.home == H_FIXED && self.lv.seg_val(x) && self.lv.releases_reg(self.b(), self.pos, self.cur, x, va.reg) {
                 self.fixed_busy &= ~(1u64 << va.reg as u64);
             }
         }
