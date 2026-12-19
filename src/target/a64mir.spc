@@ -146,6 +146,9 @@ pub(package) struct MirBuf {
     pub(package) avoid_mask: u64,
     pub(package) used_regs: u64,
     pub(package) spill_cleared: bool,
+    pub(package) new_spill_top: u32,
+    pub(package) sym_mat_key: Vector<u64>,
+    pub(package) drop_rel_at: Vector<u32>,
 }
 
 extend MirStats {
@@ -213,6 +216,9 @@ extend MirBuf {
             avoid_mask: 0,
             used_regs: ~0u64,
             spill_cleared: false,
+            new_spill_top: pr::NONE,
+            sym_mat_key: Vector::<u64>::new(),
+            drop_rel_at: Vector::<u32>::new(),
         };
     }
 }
@@ -356,6 +362,47 @@ const fn decode_pair_ldst(w: u32) (bool, u32, bool, u32, u32, u32, i32) {
     let imm7 = sext(w >> 15 & 0x7F, 7);
     let off = imm7 << a::msize(m) as i32;
     return (true, m, load, rt1, rt2, rn, off);
+}
+
+// Rewrite the byte offset of a single (`ldr`/`str`/`ldur`/`stur`) or signed-offset pair (`ldp`/`stp`)
+// instruction word `w` to `new_off`. Returns `(ok, new_word)`.
+const fn rewrite_sp_off(w: u32, new_off: i32) (bool, u32) {
+    let (sok, sm, _, _, srn, _) = decode_single_ldst(w);
+    if sok && srn == a::SP {
+        if (w & 0x3B000000) == 0x39000000 {
+            let sh = a::msize(sm) as i32;
+            let mask = (1i32 << sh) - 1;
+            if new_off < 0 || (new_off & mask) != 0 {
+                return (false, w);
+            }
+            let imm = new_off >> sh;
+            if imm > 0xFFF {
+                return (false, w);
+            }
+            return (true, w & ~(0xFFFu32 << 10) | (imm as u32 & 0xFFF) << 10);
+        }
+        if (w & 0x3B200C00) == 0x38000000 {
+            if new_off < -256 || new_off > 255 {
+                return (false, w);
+            }
+            return (true, w & ~(0x1FFu32 << 12) | (new_off as u32 & 0x1FF) << 12);
+        }
+        return (false, w);
+    }
+    let (pok, pm, _, _, _, prn, _) = decode_pair_ldst(w);
+    if pok && prn == a::SP {
+        let sh = a::msize(pm) as i32;
+        let mask = (1i32 << sh) - 1;
+        if (new_off & mask) != 0 {
+            return (false, w);
+        }
+        let imm7 = new_off >> sh;
+        if imm7 < -64 || imm7 > 63 {
+            return (false, w);
+        }
+        return (true, w & ~(0x7Fu32 << 15) | (imm7 as u32 & 0x7F) << 15);
+    }
+    return (false, w);
 }
 
 // Decode a non-writeback memory access base + byte span `(ok, rn, off, size)` for exact disjoint-offset checks.
@@ -8378,84 +8425,138 @@ const fn spill_slot_mask(off: i32, span: i32, lo: i32, hi: i32) u64 {
     return bits << s0 as u64;
 }
 
-// Whole-function non-escaped spill-slot pass via shared `codegen::postreg::solve`:
+// Decode an ARM64 `movz`/`movn` immediate materialization word `w` into `(ok, is_64, rd, val)`.
+const fn decode_mov_imm_head(w: u32) (bool, bool, u32, u64) {
+    let op = w & 0x7F800000;
+    if op != 0x52800000 && op != 0x12800000 {
+        return (false, false, 0, 0);
+    }
+    let rd = w & 31;
+    if rd >= 31 {
+        return (false, false, 0, 0);
+    }
+    let sf = (w >> 31 & 1) != 0;
+    let hw = (w >> 21 & 3) as u64;
+    if !sf && hw >= 2 {
+        return (false, false, 0, 0);
+    }
+    let imm16 = (w >> 5 & 0xFFFF) as u64;
+    let shifted = imm16 << hw * 16;
+    let val = if op == 0x52800000 {
+        shifted
+    } else if sf {
+        ~shifted
+    } else {
+        ~shifted & 0xFFFFFFFFu64
+    };
+    return (true, sf, rd, val);
+}
+
+// Apply an ARM64 `movk` word `w` onto `(sf, rd, val)`. Returns `(ok, new_val)`.
+const fn decode_movk_step(w: u32, sf: bool, rd: u32, val: u64) (bool, u64) {
+    if (w & 0x7F800000) != 0x72800000 || (w & 31) != rd || (w >> 31 & 1) != 0 != sf {
+        return (false, val);
+    }
+    let hw = (w >> 21 & 3) as u64;
+    if !sf && hw >= 2 {
+        return (false, val);
+    }
+    let imm16 = (w >> 5 & 0xFFFF) as u64;
+    let sh = hw * 16;
+    let nv = val & ~(0xFFFFu64 << sh) | imm16 << sh;
+    return (true, ast::pick(sf, nv, nv & 0xFFFFFFFFu64));
+}
+
+// Whole-function non-escaped spill-slot & constant/symbol CSE pass via shared `codegen::postreg::solve`:
 //   1. Self-verifying scan proves no instruction modifies `sp` or computes an address into `[lo..hi)`.
-//   2. Delegates forward spill->reg tracking, backward dead spill-store elim, and free-register
-//      spill promotion to `postreg::solve`.
+//   2. Delegates forward spill->reg tracking, backward dead spill-store elim, free-register
+//      spill promotion, and constant/symbol-address CSE to `postreg::solve`.
 //   3. Applies ARM64 instruction patches in place (`mov`/`uxt`/`str`/`MF_DEAD`) and records
-//      `buf.spill_cleared` when every spill slot in `[spill_lo..spill_hi)` is eliminated.
+//      `buf.spill_cleared` / `buf.new_spill_top` when spill slots in `[spill_lo..spill_hi)` are eliminated.
 fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleared: bool) bool {
+    let n = buf.insts.len();
+    let nb = buf.z_blo.len();
+    if n < 2 || nb == 0 {
+        return false;
+    }
     let has_local_win = buf.local_hi > buf.local_lo && buf.local_lo >= 0;
     let mut lo = ast::pick(has_local_win, buf.local_lo, buf.spill_lo);
     let mut hi = ast::pick(has_local_win, buf.local_hi, buf.spill_hi);
     let pre_bad = ast::pick(has_local_win, buf.local_bad, 0u64);
-    if lo < 0 || hi <= lo {
-        return false;
+    let mut sp_win_ok = lo >= 0 && hi > lo;
+    if sp_win_ok {
+        if (lo & 7) != 0 {
+            lo = lo + 7 & ~7i32;
+        }
+        if hi > lo + 512 {
+            hi = lo + 512;
+        }
+        sp_win_ok = hi > lo;
     }
-    if (lo & 7) != 0 {
-        lo = lo + 7 & ~7i32;
-    }
-    if hi > lo + 512 {
-        hi = lo + 512;
-    }
-    let has_spill_area = buf.spill_hi > buf.spill_lo && buf.spill_lo >= 0;
+    let has_spill_area = sp_win_ok && buf.spill_hi > buf.spill_lo && buf.spill_lo >= 0;
     let mut full_spill_range = has_spill_area && lo <= buf.spill_lo && hi >= buf.spill_hi;
     let spill_mask = if has_spill_area && buf.spill_lo >= lo && buf.spill_lo < hi {
         spill_slot_mask(buf.spill_lo, (buf.spill_hi.min(hi) - buf.spill_lo).max(0), lo, hi)
     } else {
         0u64
     };
-    let n = buf.insts.len();
-    let nb = buf.z_blo.len();
-    if n < 2 || nb == 0 {
-        return false;
-    }
     // Step 0a: Inspect SP writes and SP address calculations (`add xD, sp, #imm[, lsl #12]`).
     // Out-of-window addresses and addresses landing in already-marked escaped slots (`pre_bad`) do not bail.
     let mut bad_slots: u64 = pre_bad;
-    for i in 0..n {
-        let mi = buf.insts[i];
-        if (mi.fl & MF_DEAD) != 0 {
-            continue;
-        }
-        if (mi.wr & SP_BIT) != 0 {
-            return false;
-        }
-        if (mi.rd & SP_BIT) != 0 && (mi.fl & (MF_LOAD | MF_STORE)) == 0 {
-            if (mi.w & 0xFF800000) == 0x91000000 && (mi.w >> 5 & 31) == a::SP {
-                let rd = mi.w & 31;
-                let sh = (mi.w >> 22 & 1) != 0;
-                if sh {
-                    let page_off = (mi.w >> 10 & 0xFFF) as i32 << 12;
-                    if page_off >= hi || page_off + 4095 < lo {
-                        continue;
-                    }
-                    // Check paired `add xD, xD, #low12` immediately following `add xD, sp, #page, lsl #12`.
-                    if i + 1 < n {
-                        let m1 = buf.insts[i + 1];
-                        if (m1.fl & MF_DEAD) == 0 && (m1.w & 0xFFC00000) == 0x91000000 && (m1.w & 31) == rd && (m1.w >> 5 & 31) == rd {
-                            let full_off = page_off + (m1.w >> 10 & 0xFFF) as i32;
-                            if full_off >= hi || full_off < lo {
-                                continue;
-                            }
-                            let bit = 1u64 << (full_off - lo >> 3) as u64;
-                            if (pre_bad & bit) != 0 {
-                                continue;
+    if sp_win_ok {
+        for i in 0..n {
+            let mi = buf.insts[i];
+            if (mi.fl & MF_DEAD) != 0 {
+                continue;
+            }
+            if (mi.wr & SP_BIT) != 0 {
+                sp_win_ok = false;
+                break;
+            }
+            if (mi.rd & SP_BIT) != 0 && (mi.fl & (MF_LOAD | MF_STORE)) == 0 {
+                if (mi.w & 0xFF800000) == 0x91000000 && (mi.w >> 5 & 31) == a::SP {
+                    let rd = mi.w & 31;
+                    let sh = (mi.w >> 22 & 1) != 0;
+                    if sh {
+                        let page_off = (mi.w >> 10 & 0xFFF) as i32 << 12;
+                        if page_off >= hi || page_off + 4095 < lo {
+                            continue;
+                        }
+                        // Check paired `add xD, xD, #low12` immediately following `add xD, sp, #page, lsl #12`.
+                        if i + 1 < n {
+                            let m1 = buf.insts[i + 1];
+                            if (m1.fl & MF_DEAD) == 0 && (m1.w & 0xFFC00000) == 0x91000000 && (m1.w & 31) == rd && (m1.w >> 5 & 31) == rd {
+                                let full_off = page_off + (m1.w >> 10 & 0xFFF) as i32;
+                                if full_off >= hi || full_off < lo {
+                                    continue;
+                                }
+                                let bit = 1u64 << (full_off - lo >> 3) as u64;
+                                if (pre_bad & bit) != 0 {
+                                    continue;
+                                }
                             }
                         }
+                        sp_win_ok = false;
+                        break;
                     }
-                    return false;
-                }
-                let imm = (mi.w >> 10 & 0xFFF) as i32;
-                if imm >= hi || imm < lo {
-                    continue;
-                }
-                let sbit = 1u64 << (imm - lo >> 3) as u64;
-                if (pre_bad & sbit) != 0 {
-                    continue;
-                }
-                if rd == a::IP0 || rd == a::IP1 {
-                    // Unexpected scratch SP address into an unmarked slot: mark tail of local or spill region bad.
+                    let imm = (mi.w >> 10 & 0xFFF) as i32;
+                    if imm >= hi || imm < lo {
+                        continue;
+                    }
+                    let sbit = 1u64 << (imm - lo >> 3) as u64;
+                    if (pre_bad & sbit) != 0 {
+                        continue;
+                    }
+                    if rd == a::IP0 || rd == a::IP1 {
+                        // Unexpected scratch SP address into an unmarked slot: mark tail of local or spill region bad.
+                        if has_spill_area && imm < buf.spill_lo {
+                            bad_slots |= spill_slot_mask(imm, buf.spill_lo - imm, lo, hi);
+                        } else {
+                            bad_slots |= spill_slot_mask(imm, hi - imm, lo, hi);
+                            full_spill_range = false;
+                        }
+                        continue;
+                    }
                     if has_spill_area && imm < buf.spill_lo {
                         bad_slots |= spill_slot_mask(imm, buf.spill_lo - imm, lo, hi);
                     } else {
@@ -8464,108 +8565,131 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
                     }
                     continue;
                 }
-                if has_spill_area && imm < buf.spill_lo {
-                    bad_slots |= spill_slot_mask(imm, buf.spill_lo - imm, lo, hi);
-                } else {
-                    bad_slots |= spill_slot_mask(imm, hi - imm, lo, hi);
-                    full_spill_range = false;
-                }
-                continue;
+                sp_win_ok = false;
+                break;
             }
-            return false;
         }
     }
     // Step 0b: Verify all `[sp, #off]` and `[sp, xM]` loads/stores against `[lo..hi)` and collect `bad_slots`.
     let mut has_spills = false;
     let mut local_sz: [u8; 64] = [0; 64];
-    for i in 0..n {
-        let mi = buf.insts[i];
-        if (mi.fl & MF_DEAD) != 0 || (mi.rd & SP_BIT) == 0 || (mi.fl & (MF_LOAD | MF_STORE)) == 0 {
-            continue;
-        }
-        if (mi.fl & MF_WB) != 0 {
-            return false;
-        }
-        let (sok, sm, _, _, srn, soff) = decode_single_ldst(mi.w);
-        if sok && srn == a::SP {
-            let sz = 1i32 << a::msize(sm) as i32;
-            if soff < lo && soff + sz > lo || soff < hi && soff + sz > hi {
-                bad_slots |= spill_slot_mask(soff.max(lo), (soff + sz).min(hi) - soff.max(lo), lo, hi);
+    if sp_win_ok {
+        for i in 0..n {
+            let mi = buf.insts[i];
+            if (mi.fl & MF_DEAD) != 0 || (mi.rd & SP_BIT) == 0 || (mi.fl & (MF_LOAD | MF_STORE)) == 0 {
                 continue;
             }
-            if soff >= lo && soff < hi {
-                let smk = spill_slot_mask(soff, sz, lo, hi);
-                if (smk & bad_slots) == 0 {
-                    has_spills = true;
+            if (mi.fl & MF_WB) != 0 {
+                sp_win_ok = false;
+                break;
+            }
+            let (sok, sm, _, _, srn, soff) = decode_single_ldst(mi.w);
+            if sok && srn == a::SP {
+                let sz = 1i32 << a::msize(sm) as i32;
+                if soff < lo && soff + sz > lo || soff < hi && soff + sz > hi {
+                    bad_slots |= spill_slot_mask(soff.max(lo), (soff + sz).min(hi) - soff.max(lo), lo, hi);
+                    continue;
                 }
-                if (mi.fl & (MF_PIN | MF_VOL)) != 0 || (soff - lo & 7) != 0 {
-                    bad_slots |= smk;
-                } else if (!has_spill_area || soff < buf.spill_lo) && sz <= 16 {
-                    let s0 = (soff - lo >> 3) as usize;
-                    if local_sz[s0] == 0 {
-                        local_sz[s0] = sz as u8;
-                    } else if local_sz[s0] != sz as u8 {
-                        bad_slots |= smk;
+                if soff >= lo && soff < hi {
+                    let smk = spill_slot_mask(soff, sz, lo, hi);
+                    if (smk & bad_slots) == 0 {
+                        has_spills = true;
                     }
-                    if sz == 16 && s0 + 1 < 64 {
-                        if local_sz[s0 + 1] == 0 {
-                            local_sz[s0 + 1] = 16;
-                        } else if local_sz[s0 + 1] != 16 {
+                    if (mi.fl & (MF_PIN | MF_VOL)) != 0 || (soff - lo & 7) != 0 {
+                        bad_slots |= smk;
+                    } else if (!has_spill_area || soff < buf.spill_lo) && sz <= 16 {
+                        let s0 = (soff - lo >> 3) as usize;
+                        if local_sz[s0] == 0 {
+                            local_sz[s0] = sz as u8;
+                        } else if local_sz[s0] != sz as u8 {
                             bad_slots |= smk;
                         }
-                    }
-                }
-            }
-            continue;
-        }
-        let (pok, pm, _, _, _, prn, poff) = decode_pair_ldst(mi.w);
-        if pok && prn == a::SP {
-            let esz = 1i32 << a::msize(pm) as i32;
-            let sz = esz * 2;
-            if poff < lo && poff + sz > lo || poff < hi && poff + sz > hi {
-                bad_slots |= spill_slot_mask(poff.max(lo), (poff + sz).min(hi) - poff.max(lo), lo, hi);
-                continue;
-            }
-            if poff >= lo && poff < hi {
-                let smk = spill_slot_mask(poff, sz, lo, hi);
-                if (smk & bad_slots) == 0 {
-                    has_spills = true;
-                }
-                if (mi.fl & (MF_PIN | MF_VOL)) != 0 || (poff - lo & 7) != 0 {
-                    bad_slots |= smk;
-                } else if (!has_spill_area || poff < buf.spill_lo) && esz == 8 {
-                    let s0 = (poff - lo >> 3) as usize;
-                    for q in 0..2usize {
-                        if s0 + q < 64 {
-                            if local_sz[s0 + q] == 0 {
-                                local_sz[s0 + q] = 8;
-                            } else if local_sz[s0 + q] != 8 {
+                        if sz == 16 && s0 + 1 < 64 {
+                            if local_sz[s0 + 1] == 0 {
+                                local_sz[s0 + 1] = 16;
+                            } else if local_sz[s0 + 1] != 16 {
                                 bad_slots |= smk;
                             }
                         }
                     }
                 }
-            }
-            continue;
-        }
-        if mi.sub == MS_REG && mi.rn == a::SP as u8 && mi.rm < 31 {
-            let (kok, kval) = decode_sp_reg_off(&buf.insts, i, mi.rm);
-            if kok {
-                if kval >= hi || kval + 16 <= lo {
-                    continue;
-                }
-                bad_slots |= spill_slot_mask(kval.max(lo), (kval + 16).min(hi) - kval.max(lo), lo, hi);
                 continue;
             }
+            let (pok, pm, _, _, _, prn, poff) = decode_pair_ldst(mi.w);
+            if pok && prn == a::SP {
+                let esz = 1i32 << a::msize(pm) as i32;
+                let sz = esz * 2;
+                if poff < lo && poff + sz > lo || poff < hi && poff + sz > hi {
+                    bad_slots |= spill_slot_mask(poff.max(lo), (poff + sz).min(hi) - poff.max(lo), lo, hi);
+                    continue;
+                }
+                if poff >= lo && poff < hi {
+                    let smk = spill_slot_mask(poff, sz, lo, hi);
+                    if (smk & bad_slots) == 0 {
+                        has_spills = true;
+                    }
+                    if (mi.fl & (MF_PIN | MF_VOL)) != 0 || (poff - lo & 7) != 0 {
+                        bad_slots |= smk;
+                    } else if (!has_spill_area || poff < buf.spill_lo) && esz == 8 {
+                        let s0 = (poff - lo >> 3) as usize;
+                        for q in 0..2usize {
+                            if s0 + q < 64 {
+                                if local_sz[s0 + q] == 0 {
+                                    local_sz[s0 + q] = 8;
+                                } else if local_sz[s0 + q] != 8 {
+                                    bad_slots |= smk;
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if mi.sub == MS_REG && mi.rn == a::SP as u8 && mi.rm < 31 {
+                let (kok, kval) = decode_sp_reg_off(&buf.insts, i, mi.rm);
+                if kok {
+                    if kval >= hi || kval + 16 <= lo {
+                        continue;
+                    }
+                    bad_slots |= spill_slot_mask(kval.max(lo), (kval + 16).min(hi) - kval.max(lo), lo, hi);
+                    continue;
+                }
+            }
+            sp_win_ok = false;
+            break;
         }
-        return false;
     }
-    if hi <= lo {
-        return false;
+    if !sp_win_ok {
+        has_spills = false;
+        full_spill_range = false;
     }
-    if !has_spills {
-        if record_cleared && full_spill_range && spill_mask != 0 && (bad_slots & spill_mask) == 0 {
+    // Check whether constant/symbol materialization CSE has >= 2 candidates on the first pass (`allow_promo`).
+    let mut mat_cnt: u32 = 0;
+    if allow_promo {
+        let mut i_m: usize = 0;
+        while i_m < n && mat_cnt < 2 {
+            let mi = buf.insts[i_m];
+            if (mi.fl & MF_DEAD) == 0 {
+                if i_m < buf.sym_mat_key.len() && buf.sym_mat_key[i_m] != 0 && i_m + 1 < n && (buf.insts[i_m + 1].fl & MF_DEAD) == 0 && (mi.w & 0x9F000000) == 0x90000000 {
+                    mat_cnt += 1;
+                    i_m += 2;
+                    continue;
+                }
+                if (mi.fl & MF_PIN) == 0 {
+                    let (mok, _, _, _) = decode_mov_imm_head(mi.w);
+                    if mok {
+                        mat_cnt += 1;
+                    }
+                }
+            }
+            i_m += 1;
+        }
+    }
+    let has_mats = mat_cnt >= 2;
+    if !has_spills && !has_mats {
+        if record_cleared && sp_win_ok && full_spill_range && spill_mask != 0 && (bad_slots & spill_mask) == 0 {
             buf.spill_cleared = true;
+            buf.new_spill_top = 0;
         }
         return false;
     }
@@ -8635,7 +8759,7 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
             wr = 0;
         } else if (mi.rd & SP_BIT) != 0 && (mi.fl & (MF_LOAD | MF_STORE)) != 0 {
             let (sok, sm, sload, srt, srn, soff) = decode_single_ldst(mi.w);
-            if sok && srn == a::SP && soff >= lo && soff < hi {
+            if sp_win_ok && sok && srn == a::SP && soff >= lo && soff < hi {
                 let sz = 1i32 << a::msize(sm) as i32;
                 smask = spill_slot_mask(soff, sz, lo, hi);
                 let fp = sm >= a::M_VB;
@@ -8670,7 +8794,7 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
                 }
             } else {
                 let (pok, pm, pload, pr1, pr2, prn, poff) = decode_pair_ldst(mi.w);
-                if pok && prn == a::SP && poff >= lo && poff < hi {
+                if sp_win_ok && pok && prn == a::SP && poff >= lo && poff < hi {
                     let esz = 1i32 << a::msize(pm) as i32;
                     smask = spill_slot_mask(poff, esz * 2, lo, hi);
                     let fp = pm >= a::M_VB;
@@ -8741,6 +8865,69 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
         );
     }
 
+    if has_mats {
+        buf.post.mat_key.resize_default(n);
+        buf.post.mat_cost.resize_default(n);
+        buf.post.mat_span.resize_default(n);
+        for b in 0..nb {
+            let bk = buf.post.blocks[b];
+            let mut i = bk.lo as usize;
+            let bhi = bk.hi as usize;
+            while i < bhi {
+                let mi = buf.insts[i];
+                if (mi.fl & MF_DEAD) != 0 {
+                    i += 1;
+                    continue;
+                }
+                if i < buf.sym_mat_key.len() && buf.sym_mat_key[i] != 0 && i + 1 < bhi && (flags[i + 1] & 1) == 0 && (buf.insts[i + 1].fl & MF_DEAD) == 0 && (mi.w & 0x9F000000) == 0x90000000 {
+                    let rd = mi.w & 31;
+                    if rd < 31 {
+                        let p0 = buf.post.ops.index_mut(i);
+                        p0.fl = pr::RF_MAT;
+                        p0.rd = 0;
+                        p0.wr = 1u64 << rd as u64;
+                        p0.clob = 0;
+                        p0.reg = rd as u8;
+                        let p1 = buf.post.ops.index_mut(i + 1);
+                        p1.fl &= ~(pr::RF_PIN | pr::RF_PURE | pr::RF_UNKNOWN_MEM);
+                        buf.post.mat_key[i] = buf.sym_mat_key[i];
+                        buf.post.mat_cost[i] = 2;
+                        buf.post.mat_span[i] = 2;
+                        i += 2;
+                        continue;
+                    }
+                }
+                if (mi.fl & MF_PIN) == 0 {
+                    let (mok, sf, rd, mut val) = decode_mov_imm_head(mi.w);
+                    if mok {
+                        let mut span: usize = 1;
+                        while i + span < bhi && span < 4 && (flags[i + span] & 1) == 0 {
+                            let mj = buf.insts[i + span];
+                            if (mj.fl & (MF_DEAD | MF_PIN)) != 0 {
+                                break;
+                            }
+                            let (kok, nv) = decode_movk_step(mj.w, sf, rd, val);
+                            if !kok {
+                                break;
+                            }
+                            val = nv;
+                            span += 1;
+                        }
+                        let p0 = buf.post.ops.index_mut(i);
+                        p0.fl |= pr::RF_MAT;
+                        p0.reg = rd as u8;
+                        buf.post.mat_key[i] = pr::mat_const_key(val);
+                        buf.post.mat_cost[i] = span as u8;
+                        buf.post.mat_span[i] = span as u8;
+                        i += span;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+
     let x18_bit = ast::pick(buf.is_linux_x18, 1u64 << 18, 0u64);
     let gp_cs = ast::pick(buf.is_pm, 0x3u64, 0xFFFFu64 | x18_bit);
     let gp_pool = ast::pick(buf.is_pm, 0x1FF80003u64, 0x1FF8FFFFu64 | x18_bit);
@@ -8754,8 +8941,9 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
         saved_csr: pair_round_csr(buf.saved_csr),
         avoid_mask: buf.avoid_mask,
         bad_slots: bad_slots,
-        has_spills: true,
+        has_spills: has_spills,
         has_copies: true,
+        has_mats: has_mats,
         want_liveness: false,
         allow_promote: allow_promo,
         allow_dead_pure: true,
@@ -8771,8 +8959,27 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
             }
             let mi = buf.insts[i];
             if a_k == pr::ACT_DEL {
-                buf.insts.index_mut(i).fl |= MF_DEAD;
+                buf.insts.index_mut(i).fl = buf.insts[i].fl & ~MF_PIN | MF_DEAD;
+                if i < buf.sym_mat_key.len() && (buf.sym_mat_key[i] != 0 || i > 0 && buf.sym_mat_key[i - 1] != 0) {
+                    buf.drop_rel_at.push(i as u32);
+                }
                 changed = true;
+            } else if a_k == pr::ACT_CSE_MAT {
+                let src_r = buf.post.act_reg[i] as u32;
+                let dst_r = buf.post.ops[i].reg as u32;
+                if src_r < 31 && dst_r < 31 {
+                    if src_r == dst_r {
+                        buf.insts.index_mut(i).fl = buf.insts[i].fl & ~MF_PIN | MF_DEAD;
+                    } else {
+                        buf.insts[i] = decode_minst(a::mov_reg(true, dst_r, src_r), mi.src, false);
+                    }
+                    if i < buf.sym_mat_key.len() && buf.sym_mat_key[i] != 0 {
+                        buf.drop_rel_at.push(i as u32);
+                    }
+                    changed = true;
+                } else {
+                    unapplied = true;
+                }
             } else if a_k == pr::ACT_FWD_ST || a_k == pr::ACT_FWD_LD {
                 let (sok, sm, sload, srt, _, _) = decode_single_ldst(mi.w);
                 if sok && sload {
@@ -8990,8 +9197,138 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
             buf.post.live_slots = rem;
         }
     }
-    if record_cleared && full_spill_range && spill_mask != 0 && (bad_slots & spill_mask) == 0 && !unapplied && (buf.post.live_slots & spill_mask) == 0 {
-        buf.spill_cleared = true;
+    if buf.drop_rel_at.len() != 0 && buf.sym_mat_key.len() != 0 {
+        for q in 0..buf.drop_rel_at.len() {
+            let at = buf.drop_rel_at[q] as usize;
+            if at < buf.sym_mat_key.len() {
+                buf.sym_mat_key[at] = 0;
+            }
+        }
+    }
+    if record_cleared && full_spill_range && spill_mask != 0 && (bad_slots & spill_mask) == 0 && !unapplied {
+        let mut live_sp = buf.post.live_slots & spill_mask;
+        if live_sp == 0 {
+            buf.spill_cleared = true;
+            buf.new_spill_top = 0;
+        } else if buf.spill_hi > buf.spill_lo {
+            let spill_top = (buf.spill_hi - buf.spill_lo) as u32;
+            let mut link_next: u64 = 0;
+            let mut align16: u64 = 0;
+            let mut can_compact = true;
+            for i in 0..n {
+                let mi = buf.insts[i];
+                if (mi.fl & MF_DEAD) != 0 || (mi.rd & SP_BIT) == 0 || (mi.fl & (MF_LOAD | MF_STORE)) == 0 {
+                    continue;
+                }
+                let (sok, sm, _, _, srn, soff) = decode_single_ldst(mi.w);
+                if sok && srn == a::SP {
+                    let span = 1i32 << a::msize(sm) as i32;
+                    if soff + span > buf.spill_lo && soff < buf.spill_hi {
+                        if soff < buf.spill_lo || soff + span > buf.spill_hi || (soff - lo & 7) != 0 || span > 16 {
+                            can_compact = false;
+                            break;
+                        }
+                        live_sp |= spill_slot_mask(soff, span, lo, hi) & spill_mask;
+                        let s0 = (soff - lo >> 3) as u64;
+                        if span == 16 {
+                            align16 |= 1u64 << s0;
+                            link_next |= 1u64 << s0;
+                        }
+                    }
+                    continue;
+                }
+                let (pok, pm, _, _, _, prn, poff) = decode_pair_ldst(mi.w);
+                if pok && prn == a::SP {
+                    let span = 2i32 << a::msize(pm) as i32;
+                    if poff + span > buf.spill_lo && poff < buf.spill_hi {
+                        if poff < buf.spill_lo || poff + span > buf.spill_hi || (poff - lo & 7) != 0 {
+                            can_compact = false;
+                            break;
+                        }
+                        live_sp |= spill_slot_mask(poff, span, lo, hi) & spill_mask;
+                        let s0 = (poff - lo >> 3) as u64;
+                        let nslots = (span + 7 >> 3) as u64;
+                        if a::msize(pm) >= 4 {
+                            align16 |= 1u64 << s0;
+                        }
+                        for k in 0..nslots - 1 {
+                            link_next |= 1u64 << s0 + k;
+                        }
+                    }
+                    continue;
+                }
+                can_compact = false;
+                break;
+            }
+            if can_compact && live_sp != 0 && live_sp != spill_mask {
+                let mut remap: [i32; 64] = [-1; 64];
+                let (shrinks, new_top) = pr::plan_spill_compact(
+                    live_sp,
+                    link_next,
+                    align16,
+                    lo,
+                    buf.spill_lo,
+                    spill_top,
+                    &mut remap,
+                );
+                if shrinks {
+                    let mut all_ok = true;
+                    for i in 0..n {
+                        let mi = buf.insts[i];
+                        if (mi.fl & MF_DEAD) != 0 || (mi.rd & SP_BIT) == 0 || (mi.fl & (MF_LOAD | MF_STORE)) == 0 {
+                            continue;
+                        }
+                        let (sok, _, _, _, srn, soff) = decode_single_ldst(mi.w);
+                        if sok && srn == a::SP && soff >= buf.spill_lo && soff < buf.spill_hi {
+                            let noff = remap[(soff - lo >> 3) as usize];
+                            let (ok, _) = rewrite_sp_off(mi.w, noff);
+                            if noff < 0 || !ok {
+                                all_ok = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        let (pok, _, _, _, _, prn, poff) = decode_pair_ldst(mi.w);
+                        if pok && prn == a::SP && poff >= buf.spill_lo && poff < buf.spill_hi {
+                            let noff = remap[(poff - lo >> 3) as usize];
+                            let (ok, _) = rewrite_sp_off(mi.w, noff);
+                            if noff < 0 || !ok {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_ok {
+                        for i in 0..n {
+                            let mi = buf.insts[i];
+                            if (mi.fl & MF_DEAD) != 0 || (mi.rd & SP_BIT) == 0 || (mi.fl & (MF_LOAD | MF_STORE)) == 0 {
+                                continue;
+                            }
+                            let (sok, _, _, _, srn, soff) = decode_single_ldst(mi.w);
+                            if sok && srn == a::SP && soff >= buf.spill_lo && soff < buf.spill_hi {
+                                let noff = remap[(soff - lo >> 3) as usize];
+                                if noff != soff {
+                                    let (_, nw) = rewrite_sp_off(mi.w, noff);
+                                    buf.insts.index_mut(i).w = nw;
+                                    changed = true;
+                                }
+                                continue;
+                            }
+                            let (pok, _, _, _, _, prn, poff) = decode_pair_ldst(mi.w);
+                            if pok && prn == a::SP && poff >= buf.spill_lo && poff < buf.spill_hi {
+                                let noff = remap[(poff - lo >> 3) as usize];
+                                if noff != poff {
+                                    let (_, nw) = rewrite_sp_off(mi.w, noff);
+                                    buf.insts.index_mut(i).w = nw;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        buf.new_spill_top = new_top;
+                    }
+                }
+            }
+        }
     }
     return changed;
 }
@@ -9301,6 +9638,8 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
     buf.used_fp_frame = false;
     buf.used_regs = ~0u64;
     buf.spill_cleared = false;
+    buf.new_spill_top = pr::NONE;
+    buf.drop_rel_at.truncate(0);
 
     compute_cfg_zbits(buf, flags);
     let mut changed = pass0_fallthrough_copy_prop(buf, flags);

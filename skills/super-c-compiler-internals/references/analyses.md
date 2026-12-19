@@ -62,7 +62,7 @@ Per-package facts (`Run::new`, chunk-parallel collection with serial effect fixp
 |---|---|---|---|
 | Call sites, identical instance body classes (`duplicates`), Tarjan SCC call-graph levels/job edges | `calls_of`, `duplicates`, `levels` | `Calls`, `Run.dup`, `Run.level`/`edges`/`order` | end of run / build |
 | Interprocedural memory effects, escaping parameters, and post-opt return summaries (`BodySum`) | `effects`, `own_effects`, `own_escapes`, `Opt::compute_summary` | `Sym.fx`, `Sym.esc`, `Run.wargs`, `Package.sums` / `Reads::summary` | end of build (`dead_args` updates `wargs`) |
-| Whole-package internal/rare-callee flags | `internalize_and_prune`, `mark_rare_callees` | `Sym.pkg_internal`, `Sym.rare_callee`, `Held.pm_calls` | end of build |
+| Whole-package internal/rare-callee flags and top-down scalar/length arg facts | `internalize_and_prune`, `pre_rare_callees`, `prop_top_down`, `mark_rare_callees` | `Sym.pkg_internal`, `Sym.rare_callee`, `Run.pre_rare`, `Held.pm_calls`, entry `O_ASSUME` | end of build |
 | Inliner shape and finished body facts | `Run::new`, `il::facts` | `Run.shape`, `Run.ok` | end of build |
 | Optimizer cache symbol/body/output hashes | `lir::ocache::Cache` | `Run.oc`, `.opt_cache/pack` and `index` | next optimizing build |
 
@@ -96,7 +96,8 @@ pass returning `false` leaves the body unchanged and stamps its `cl_*` epoch):
 | Join-block inherited register state and active segment state | `place::Core::join_tables`, `seg_reset` | `Core` | each body compilation |
 | Call tables (returning, clobbering, rare, register-preserving tick thunks), call-arg register hints, per-block register caps (`jcap`/`scap`/`vjcap`/`tcap`), intrinsic register overrides | generator `call_tables`, `gc::plan_call_hints` (`src/codegen/gen_core.spc`), `needs`/`plan_homes`, `call_over` | `Gen` / `Live` (`cfirst`/`clast`, `ch_at`/`ch_val`, `jcap`/`scap`/`vjcap`, `cover`) | body / plan |
 | Top-down call-register pressure & hotness avoidance masks (`ipra_avoid`) | `codegen::reggraph::compute` (`src/codegen/reggraph.spc`) | `Package.ipra_avoid`, copied into `Live.avoid` | module emission |
-| Post-RA CFG physical-register liveness, spill forwarding/CSE, dead spill-store elim, free-register spill promotion, dead pure copy elim, `used_regs`/`live_slots` summary | `codegen::postreg::solve` (`src/codegen/postreg.spc`), called by `a64mir` and `x64gen` (`postreg_opt`) | `PostBuf` (`l_in`/`l_out`, `sp_in`/`sp_out`, `act`, `used_regs`, `live_slots`) | before `finish` |
+| Post-RA CFG physical-register liveness, spill forwarding/CSE, dead spill-store elim, free-register spill promotion, const/symaddr CSE (`cse_mats`), partial spill-frame compaction (`plan_spill_compact`), dead pure copy elim, `used_regs`/`live_slots` summary | `codegen::postreg::solve`, `plan_spill_compact` (`src/codegen/postreg.spc`), called by `a64mir` and `x64gen` (`postreg_opt`) | `PostBuf` (`l_in`/`l_out`, `sp_in`/`sp_out`, `act`, `used_regs`, `live_slots`) | before `finish` |
+| Post-emission CFG branch threading, trace block ordering, and tail-merge bucketing | `codegen::postcfg` (`resolve_fwd`, `plan_order`, `tail_bkey`/`tail_push` in `src/codegen/postcfg.spc`), called by `a64gen` and `x64gen` | ISA branch/tail buffers | end of `finish` |
 | Narrow zero-extension CFG fixpoint (`clean_z`) | `place::Core::plan_clean_z` (`src/codegen/place.spc`) | `Core.clean_z` | body |
 | Special op flags, stack canary, ABI call layouts, intrinsic templates, object symbols | `lv::op_flags`, `lver::protected`, `cc::classify`, `intrin::of_symbols`, `osym_of` | `Gen` (`place::Osyms` pooled per object) | body / object |
 | Wasm structured control flow (idom, loop headers, forward edges) | `codegen::structure::Shape::run` | `Shape` | body |

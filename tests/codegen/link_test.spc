@@ -7,6 +7,7 @@ import driver::util as dutil;
 import tests::cli_harness as cli;
 import codegen::obj as ob;
 import target::assembler as asmr;
+import target::a64 as a64;
 import target::coff as coff;
 import target::elf as telf;
 import link::elf as lelf;
@@ -1332,4 +1333,156 @@ fn elf_splits_text_hot_and_unlikely_per_function() {
         }
         assert(found, want);
     }
+}
+
+// Shared `lu::CallBuckets` orders each bucket independently, ELF `code_order` falls back to static
+// direct call relocations when an object has no `ob::CALLS_ELF` section, and ICF-folded call targets
+// remap to their canonical surviving section so caller/callee clustering is preserved.
+@test
+fn call_buckets_icf_remap_and_static_reloc_fallback() {
+    // 1. Direct `lu::CallBuckets`: 2 buckets `{0, 2}` (`0 -> 2`) and `{1, 3}` (`3 -> 1`).
+    let mut bkt = Vector::<u32>::new();
+    bkt.push(0);
+    bkt.push(1);
+    bkt.push(0);
+    bkt.push(1);
+    let mut cb = lu::CallBuckets::new(4, 2, bkt);
+    cb.edge(0, 16, 2, 16, 100);
+    cb.edge(3, 16, 1, 16, 100);
+    let mut text = Vector::<bool>::new();
+    for _ in 0..4 {
+        text.push(true);
+    }
+    let seq = cb.seq(&text);
+    assert_eq(seq.len(), 4);
+    assert(seq[0] == 0 && seq[1] == 2, "bucket 0 orders caller 0 before callee 2");
+    assert(seq[2] == 3 && seq[3] == 1, "bucket 1 orders caller 3 before callee 1");
+    let rank = cb.rank();
+    assert(rank[0] < rank[2], "rank preserves bucket 0 call order");
+    assert(rank[3] < rank[1], "rank preserves bucket 1 call order");
+
+    let p = cli::proj_new();
+    let dir = p.dir();
+    let empty_libc = ar_of([]);
+    assert(fs::publish(format("{}/libc.a", dir).as_str(), &empty_libc).is_ok(), "stub libc archive");
+    let mut err = String::new();
+
+    // 2. Static call-relocation fallback: no `o.calls` (`ob::CALLS_ELF` omitted).
+    // Input order: `caller`, 516B `cold_pad`, `callee`. `caller` calls `callee` via `bl`.
+    let mut o_fb = ob::Obj::new();
+    let k_caller = o_fb.sym("fb_caller");
+    let k_pad = o_fb.sym("fb_cold_pad");
+    let k_callee = o_fb.sym("fb_callee");
+    o_fb.define(k_caller, ob::S_TEXT, 2, 8, ob::SF_GLOBAL | ob::SF_FUNC);
+    let off_bl = o_fb.secs[ob::S_TEXT as usize].bytes.len() as u32;
+    o_fb.put_words(ob::S_TEXT, [0x94000000u32, 0xD65F03C0u32]); // bl 0; ret
+    o_fb.reloc(ob::S_TEXT, a64::R_BRANCH26, off_bl, k_callee, 0);
+    o_fb.define(k_pad, ob::S_TEXT, 2, 516, ob::SF_GLOBAL | ob::SF_FUNC);
+    for _ in 0..128 {
+        o_fb.put_words(ob::S_TEXT, [0xD503201Fu32]); // nop
+    }
+    o_fb.put_words(ob::S_TEXT, [0xD65F03C0u32]); // ret
+    o_fb.define(k_callee, ob::S_TEXT, 2, 4, ob::SF_GLOBAL | ob::SF_FUNC);
+    o_fb.put_words(ob::S_TEXT, [0xD65F03C0u32]); // ret
+    let mut fb_bytes = Vector::<u8>::new();
+    telf::write(&o_fb, true, ob::SPLIT_FUNCS, &mut fb_bytes);
+    let mut mem_fb = lu::Mem::new();
+    mem_fb.objs.insert(String::from_str("fb.o"), fb_bytes);
+    let fb_so = format("{}/fb.so", dir);
+    let mut fb_objs = Vector::<String>::new();
+    fb_objs.push(String::from_str("fb.o"));
+    let mut fb_dirs = Vector::<String>::new();
+    fb_dirs.push(String::from_str(dir));
+    let fb_opts = lelf::Opts {
+        out: fb_so.clone(),
+        kind: lelf::K_SHARED,
+        objs: fb_objs,
+        libs: Vector::<String>::new(),
+        dirs: fb_dirs,
+        sysroot: String::new(),
+        a64: true,
+        strip: false,
+        soname: String::new(),
+        gc: false,
+        fold: false,
+        exports: None,
+        mem: &mut mem_fb,
+        jobs: 1,
+    };
+    assert(lelf::link(&fb_opts, &mut err), err.as_str());
+    let fb_img = loader::read_file(&fb_so).unwrap();
+    let (mut a_caller, mut a_callee) = (Vector::<u64>::new(), Vector::<u64>::new());
+    assert(symbol_addrs(&fb_img, "fb_caller", &mut a_caller), "fb_caller present");
+    assert(symbol_addrs(&fb_img, "fb_callee", &mut a_callee), "fb_callee present");
+    assert(a_caller.len() == 1 && a_callee.len() == 1, "each fallback symbol once");
+    let fb_dist = if a_callee[0] >= a_caller[0] {
+        a_callee[0] - a_caller[0]
+    } else {
+        a_caller[0] - a_callee[0]
+    };
+    assert(fb_dist < 64, "static call reloc fallback clusters caller and callee past 516B cold_pad");
+
+    // 3. ICF-folded call-edge remap: `caller` calls identical local `twin_a` and `twin_b`,
+    // separated by 516B `cold_pad`. `o.calls` only records `caller -> twin_b` (folded away).
+    let mut o_icf = ob::Obj::new();
+    let i_caller = o_icf.sym("icf_caller");
+    let i_pad = o_icf.sym("icf_cold_pad");
+    let i_ta = o_icf.sym("icf_local_a");
+    let i_tb = o_icf.sym("icf_local_b");
+    o_icf.define(i_caller, ob::S_TEXT, 2, 12, ob::SF_GLOBAL | ob::SF_FUNC);
+    let off_a = o_icf.secs[ob::S_TEXT as usize].bytes.len() as u32;
+    o_icf.put_words(ob::S_TEXT, [0x94000000u32]); // bl twin_a
+    o_icf.reloc(ob::S_TEXT, a64::R_BRANCH26, off_a, i_ta, 0);
+    let off_b = o_icf.secs[ob::S_TEXT as usize].bytes.len() as u32;
+    o_icf.put_words(ob::S_TEXT, [0x94000000u32, 0xD65F03C0u32]); // bl twin_b; ret
+    o_icf.reloc(ob::S_TEXT, a64::R_BRANCH26, off_b, i_tb, 0);
+    o_icf.define(i_pad, ob::S_TEXT, 2, 516, ob::SF_GLOBAL | ob::SF_FUNC);
+    for _ in 0..128 {
+        o_icf.put_words(ob::S_TEXT, [0xD503201Fu32]); // nop
+    }
+    o_icf.put_words(ob::S_TEXT, [0xD65F03C0u32]); // ret
+    o_icf.define(i_ta, ob::S_TEXT, 2, 8, ob::SF_FUNC);
+    o_icf.put_words(ob::S_TEXT, [0xD28000E0u32, 0xD65F03C0u32]); // mov x0, #7; ret
+    o_icf.define(i_tb, ob::S_TEXT, 2, 8, ob::SF_FUNC);
+    o_icf.put_words(ob::S_TEXT, [0xD28000E0u32, 0xD65F03C0u32]); // mov x0, #7; ret
+    o_icf.calls.push(ob::OCall { from: i_caller, to: i_tb, w: 1000 });
+    let mut icf_bytes = Vector::<u8>::new();
+    telf::write(&o_icf, true, ob::SPLIT_FUNCS, &mut icf_bytes);
+    let mut mem_icf = lu::Mem::new();
+    mem_icf.objs.insert(String::from_str("icf.o"), icf_bytes);
+    let icf_so = format("{}/icf.so", dir);
+    let mut icf_objs = Vector::<String>::new();
+    icf_objs.push(String::from_str("icf.o"));
+    let mut icf_dirs = Vector::<String>::new();
+    icf_dirs.push(String::from_str(dir));
+    let icf_opts = lelf::Opts {
+        out: icf_so.clone(),
+        kind: lelf::K_SHARED,
+        objs: icf_objs,
+        libs: Vector::<String>::new(),
+        dirs: icf_dirs,
+        sysroot: String::new(),
+        a64: true,
+        strip: false,
+        soname: String::new(),
+        gc: true,
+        fold: true,
+        exports: None,
+        mem: &mut mem_icf,
+        jobs: 1,
+    };
+    err.clear();
+    assert(lelf::link(&icf_opts, &mut err), err.as_str());
+    let icf_img = loader::read_file(&icf_so).unwrap();
+    let (mut c_addr, mut ta_addr, mut tb_addr) = (Vector::<u64>::new(), Vector::<u64>::new(), Vector::<u64>::new());
+    assert(symbol_addrs(&icf_img, "icf_caller", &mut c_addr), "icf_caller present");
+    assert(symbol_addrs(&icf_img, "icf_local_a", &mut ta_addr), "icf_local_a present");
+    assert(symbol_addrs(&icf_img, "icf_local_b", &mut tb_addr), "icf_local_b present");
+    assert_eq(ta_addr[0], tb_addr[0]);
+    let icf_dist = if ta_addr[0] >= c_addr[0] {
+        ta_addr[0] - c_addr[0]
+    } else {
+        c_addr[0] - ta_addr[0]
+    };
+    assert(icf_dist < 64, "ICF-folded call target clusters caller and canonical twin past 516B cold_pad");
 }

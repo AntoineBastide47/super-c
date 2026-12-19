@@ -1221,6 +1221,8 @@ struct PureCallee {
     rsg: bool,
     is_rec: bool,
     arity: u8,
+    rd_st: u32,
+    rd_len: u32,
 }
 
 // Compiled template for pure, non-generic, scalar-parameter lemmas and pure recursive `spec fn`s.
@@ -2737,12 +2739,15 @@ struct Prover {
     eager_lazy: bool,
     key_to_def: Map<u64, DefId>,
     spec_tmpls: Map<u64, u32>,
+    spec_tmpl_rd: Map<u64, u64>,
     spec_tmpl_list: Vector<SpecTmpl>,
     tmpl_leaves: Vector<u64>,
     tmpl_nodes: Vector<TmplNode>,
     tmpl_args: Vector<u32>,
+    tmpl_reads: Vector<u64>,
     pure_callee: Map<u64, PureCallee>,
     pure_lemmas: Map<u64, u32>,
+    pure_lemma_rd: Map<u64, u64>,
     pure_lemma_list: Vector<PureLemma>,
     pure_lemma_ens: Vector<u32>,
     // Per-body scratch buffers and obligation-free `ensures` memo.
@@ -3729,12 +3734,15 @@ extend Prover {
             eager_lazy: false,
             key_to_def: Map::<u64, DefId>::new(),
             spec_tmpls: Map::<u64, u32>::new(),
+            spec_tmpl_rd: Map::<u64, u64>::new(),
             spec_tmpl_list: Vector::<SpecTmpl>::new(),
             tmpl_leaves: Vector::<u64>::new(),
             tmpl_nodes: Vector::<TmplNode>::new(),
             tmpl_args: Vector::<u32>::new(),
+            tmpl_reads: Vector::<u64>::new(),
             pure_callee: Map::<u64, PureCallee>::new(),
             pure_lemmas: Map::<u64, u32>::new(),
+            pure_lemma_rd: Map::<u64, u64>::new(),
             pure_lemma_list: Vector::<PureLemma>::new(),
             pure_lemma_ens: Vector::<u32>::new(),
             gbits_buf: Vector::<u64>::new(),
@@ -3941,6 +3949,55 @@ extend Prover {
         if unsafe (*self.rd_seen.get()).insert_if_new(k, 1) {
             unsafe (*self.rd.get()).push(k);
         }
+    }
+
+    // Record a pre-normalized read key `(module << 32 | node)` when read tracking is active.
+    fn note_read_key(self: &Self, k: u64) {
+        if !self.rd_on {
+            return;
+        }
+        if unsafe (*self.rd_seen.get()).insert_if_new(k, 1) {
+            unsafe (*self.rd.get()).push(k);
+        }
+    }
+
+    // Replay reads captured for a persistent per-worker template/callee cache entry (`st << 32 | len`).
+    fn replay_tmpl_reads(self: &Self, span: u64) {
+        if !self.rd_on || span == 0 {
+            return;
+        }
+        let st = (span >> 32) as usize;
+        let len = (span & 0xFFFFFFFFu64) as usize;
+        for i in st..st + len {
+            self.note_read_key(self.tmpl_reads[i]);
+        }
+    }
+
+    // Isolate `rd`/`rd_seen` and body-scoped memo maps (`ends_memo`, `owns_m`, `raw_m`) while compiling a
+    // persistent per-worker cache entry so its recorded read set is independent of earlier jobs on this worker.
+    fn cap_reads_begin(self: &mut Self) (Vector<u64>, HashU64U32, Map<u64, bool>, Map<u64, u8>, Map<u64, u8>) {
+        let rd = replace(self.rd.get_mut(), Vector::<u64>::new());
+        let seen = replace(self.rd_seen.get_mut(), HashU64U32::new());
+        let em = replace(&mut self.ends_memo, Map::<u64, bool>::new());
+        let om = replace(&mut self.owns_m, Map::<u64, u8>::new());
+        let rm = replace(&mut self.raw_m, Map::<u64, u8>::new());
+        return (rd, seen, em, om, rm);
+    }
+
+    fn cap_reads_end(self: &mut Self, saved: (Vector<u64>, HashU64U32, Map<u64, bool>, Map<u64, u8>, Map<u64, u8>)) u64 {
+        let (rd, seen, em, om, rm) = saved;
+        let cap = replace(self.rd.get_mut(), rd);
+        *self.rd_seen.get_mut() = seen;
+        self.ends_memo = em;
+        self.owns_m = om;
+        self.raw_m = rm;
+        let st = self.tmpl_reads.len() as u64;
+        let len = cap.len() as u64;
+        if len != 0 {
+            self.tmpl_reads.extend_copy(&cap);
+            self.replay_tmpl_reads(st << 32 | len);
+        }
+        return st << 32 | len;
     }
 
     /// The functions whose bodies the jobs since the last call read (`rd`), each once, sorted. The answers
@@ -16999,8 +17056,20 @@ extend Prover {
     // Compile a persistent 1-step WHNF template for a pure non-generic integer `spec fn` once per worker.
     fn compile_spec_tmpl(self: &mut Self, call_key: u64) u32 {
         if let Some(v) = self.spec_tmpls.get(&call_key) {
+            if let Some(sp) = self.spec_tmpl_rd.get(&call_key) {
+                self.replay_tmpl_reads(*sp);
+            }
             return *v;
         }
+        let saved = self.cap_reads_begin();
+        let out_idx = self.compile_spec_tmpl_body(call_key);
+        let span = self.cap_reads_end(saved);
+        self.spec_tmpls.insert(call_key, out_idx);
+        self.spec_tmpl_rd.insert(call_key, span);
+        return out_idx;
+    }
+
+    fn compile_spec_tmpl_body(self: &mut Self, call_key: u64) u32 {
         let callee = switch self.key_to_def.get(&call_key) {
             Some(d) => *d,
             None => {
@@ -17230,8 +17299,20 @@ extend Prover {
     // Compile a persistent template for a pure non-generic scalar-arg lemma or pure recursive `spec fn` once per worker.
     fn compile_pure_lemma(self: &mut Self, callee: DefId, ck: u64) u32 {
         if let Some(v) = self.pure_lemmas.get(&ck) {
+            if let Some(sp) = self.pure_lemma_rd.get(&ck) {
+                self.replay_tmpl_reads(*sp);
+            }
             return *v;
         }
+        let saved = self.cap_reads_begin();
+        let out_idx = self.compile_pure_lemma_body(callee, ck);
+        let span = self.cap_reads_end(saved);
+        self.pure_lemmas.insert(ck, out_idx);
+        self.pure_lemma_rd.insert(ck, span);
+        return out_idx;
+    }
+
+    fn compile_pure_lemma_body(self: &mut Self, callee: DefId, ck: u64) u32 {
         let cb = switch self.kept(callee) {
             Some(b) => b,
             None => {
@@ -17664,6 +17745,9 @@ extend Prover {
         if kn.is_inline() && !kn.is_negative() {
             let ck = kn.limb(0);
             let ti = if let Some(v) = self.spec_tmpls.get(&ck) {
+                if let Some(sp) = self.spec_tmpl_rd.get(&ck) {
+                    self.replay_tmpl_reads(*sp);
+                }
                 *v
             } else if !self.def_walk && self.unfold == 0 && self.key_to_def.contains_key(&ck) {
                 self.compile_spec_tmpl(ck)
@@ -38409,6 +38493,7 @@ extend Prover {
             if let Some(pc_ref) = self.pure_callee.get(&ck) {
                 let pc = *pc_ref;
                 if pc.arity as u32 == t.args_len {
+                    self.replay_tmpl_reads(pc.rd_st as u64 << 32 | pc.rd_len as u64);
                     self.call_seq += 1;
                     let id = self.call_seq;
                     let mut xs: [u32; 8] = [0; 8];
@@ -39145,9 +39230,22 @@ extend Prover {
                         }
                     }
                     if all_int_p {
+                        let saved = self.cap_reads_begin();
+                        let _ = self.kept(callee);
+                        let _ = self.mentions_owns(callee);
+                        let _ = self.reads_raw(callee);
+                        let span = self.cap_reads_end(saved);
                         self.pure_callee.insert(
                             ck,
-                            PureCallee { key: key, rw: vw, rsg: vsg, is_rec: true, arity: xs.len() as u8 },
+                            PureCallee {
+                                key: key,
+                                rw: vw,
+                                rsg: vsg,
+                                is_rec: true,
+                                arity: xs.len() as u8,
+                                rd_st: (span >> 32) as u32,
+                                rd_len: (span & 0xFFFFFFFFu64) as u32,
+                            },
                         );
                     }
                 }
@@ -46621,6 +46719,9 @@ extend Prover {
         if !memo_hit && can_memo_ens && !self.refining && self.subst.len() == 0 && self.is_lemma(b.owner) {
             let ock = b.owner.module as u64 << 32 | b.owner.node as u64;
             if let Some(piv) = self.pure_lemmas.get(&ock) {
+                if let Some(sp) = self.pure_lemma_rd.get(&ock) {
+                    self.replay_tmpl_reads(*sp);
+                }
                 let pi = *piv;
                 if pi != NONE {
                     let pl = self.pure_lemma_list[pi as usize];
@@ -50459,6 +50560,9 @@ extend Prover {
         ) || (self.ghost_fn || self.in_ghost) && !self.eager_lazy && t.dests_len == 1 && self.is_ghost(t.callee)) {
             let ck = t.callee.module as u64 << 32 | t.callee.node as u64;
             let pi = if let Some(v) = self.pure_lemmas.get(&ck) {
+                if let Some(sp) = self.pure_lemma_rd.get(&ck) {
+                    self.replay_tmpl_reads(*sp);
+                }
                 *v
             } else {
                 self.compile_pure_lemma(t.callee, ck)

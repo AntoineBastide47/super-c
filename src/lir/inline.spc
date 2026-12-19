@@ -1400,8 +1400,9 @@ extend Inliner {
                         },
                     );
                 }
-                size += e.insts.len() as u32;
-                ni += 1; // the jump to the copy
+                let extra = Inliner::site_assume_insts(c, e, k, i, t);
+                size += e.insts.len() as u32 + extra;
+                ni += extra + 1; // emitted entry-contract assumes + the jump to the copy
                 let s = Site {
                     inst: i,
                     cold: bk.flags & BLOCK_RARE,
@@ -1499,6 +1500,7 @@ extend Inliner {
                         let a = self.cval(c.pool[(t.c + q) as usize]);
                         self.args.push(a);
                     }
+                    Inliner::emit_site_assumes(c, e, k, i, t, &self.args, o);
                     let edge = o.edge(s.bbase, &self.args);
                     o.insts.push(Inst { op: O_JMP, ty: T_NONE, aux: 0, a: edge, b: 0, c: 0 });
                     o.locs.push(c.locs[i as usize]);
@@ -1663,6 +1665,168 @@ extend Inliner {
             }
         }
         return true;
+    }
+
+    // Whether raw caller value `v` in `c` is an entry parameter of `c`.
+    const fn is_entry_param(c: &Body, v: Value) bool {
+        if (v & VPARAM) == 0 || (v & VFLAG) != 0 || c.blocks.len() == 0 {
+            return false;
+        }
+        let c0 = c.blocks[0];
+        let p = v & ~VPARAM;
+        return p >= c0.param_start && p < c0.param_start + c0.param_len as u32;
+    }
+
+    // Count (when `emit == false`) or emit (when `emit == true`) zero-cost `O_ASSUME` instructions
+    // right before an inlined call's jump so proved callee `ranges`/`rels` survive inlining at
+    // non-entry sites and on non-entry-param arguments (slice lengths, struct fields, captures).
+    fn site_assumes(c: &Body, e: &Body, k: usize, i: u32, t: Inst, args: []Value, o: Option<&mut Body>) u32 {
+        if c.ct || e.ct || e.ranges.len() == 0 && e.rels.len() == 0 || e.blocks.len() == 0 {
+            return 0;
+        }
+        let na = t.aux as u32;
+        let e0 = e.blocks[0];
+        let at_entry = k == 0 && Inliner::entry_reaches(c, i);
+        let loc = c.locs[i as usize];
+        let inl_s = site_of(c, i, false);
+        let mut nfacts: u32 = 0;
+        let mut ninsts: u32 = 0;
+        let mut ob = o;
+        for r in 0..e.ranges.len() / 3 {
+            if nfacts >= 4 {
+                break;
+            }
+            let head = e.ranges[3 * r];
+            if head >> 1 == RET_RANGE_PARAM {
+                continue;
+            }
+            let q = (head >> 1) as u32;
+            if q >= na || q >= e0.param_len as u32 {
+                continue;
+            }
+            let raw_a = c.pool[(t.c + q) as usize];
+            if raw_a == VNONE || (raw_a & VFLAG) != 0 || int_bits(c, raw_a).is_some() {
+                continue;
+            }
+            if at_entry && Inliner::is_entry_param(c, raw_a) {
+                continue;
+            }
+            let ty = e.params[(e0.param_start + q) as usize];
+            if ty != T_I8 && ty != T_I16 && ty != T_I32 && ty != T_I64 {
+                continue;
+            }
+            let w = type_bits(ty, 8);
+            let um = mask_of(w);
+            let sg = (head & 1) != 0;
+            let lo = e.ranges[3 * r + 1];
+            let hi = e.ranges[3 * r + 2];
+            let need_lo = if sg {
+                let smin = if w >= 64 {
+                    i64::MIN
+                } else {
+                    -(1i64 << w - 1)
+                };
+                lo as i64 > smin
+            } else {
+                (lo & um) > 0
+            };
+            let need_hi = if sg {
+                let smax = if w >= 64 {
+                    i64::MAX
+                } else {
+                    (1i64 << w - 1) - 1
+                };
+                hi as i64 < smax
+            } else {
+                (hi & um) < um
+            };
+            if need_lo && nfacts < 4 {
+                nfacts += 1;
+                ninsts += 3;
+                if let Some(out) = &mut ob {
+                    let av = args[q as usize];
+                    let kv = out.insts.len() as u32;
+                    out.insts.push(iconst(ty, lo & um));
+                    out.locs.push(loc);
+                    out.inl.push(inl_s);
+                    let cv = out.insts.len() as u32;
+                    out.insts.push(Inst { op: O_ICMP, ty: T_I8, aux: ast::pick(sg, C_SGE, C_UGE), a: av, b: kv, c: 0 });
+                    out.locs.push(loc);
+                    out.inl.push(inl_s);
+                    out.insts.push(Inst { op: O_ASSUME, ty: T_NONE, aux: AK_COND, a: cv, b: VNONE, c: VNONE });
+                    out.locs.push(loc);
+                    out.inl.push(inl_s);
+                }
+            }
+            if need_hi && nfacts < 4 {
+                nfacts += 1;
+                ninsts += 3;
+                if let Some(out) = &mut ob {
+                    let av = args[q as usize];
+                    let kv = out.insts.len() as u32;
+                    out.insts.push(iconst(ty, hi & um));
+                    out.locs.push(loc);
+                    out.inl.push(inl_s);
+                    let cv = out.insts.len() as u32;
+                    out.insts.push(Inst { op: O_ICMP, ty: T_I8, aux: ast::pick(sg, C_SLE, C_ULE), a: av, b: kv, c: 0 });
+                    out.locs.push(loc);
+                    out.inl.push(inl_s);
+                    out.insts.push(Inst { op: O_ASSUME, ty: T_NONE, aux: AK_COND, a: cv, b: VNONE, c: VNONE });
+                    out.locs.push(loc);
+                    out.inl.push(inl_s);
+                }
+            }
+        }
+        for r in 0..e.rels.len() {
+            if nfacts >= 4 {
+                break;
+            }
+            let rec = e.rels[r];
+            let q1 = (rec >> 36 & 0xFFFFFF) as u32;
+            let q2 = (rec >> 12 & 0xFFFFFF) as u32;
+            if q1 as u64 == REL_RET_PARAM || q2 as u64 == REL_RET_PARAM || q1 >= na || q2 >= na || q1 >= e0.param_len as u32 || q2 >= e0.param_len as u32 {
+                continue;
+            }
+            let raw1 = c.pool[(t.c + q1) as usize];
+            let raw2 = c.pool[(t.c + q2) as usize];
+            if raw1 == VNONE || raw2 == VNONE || raw1 == raw2 || (raw1 & VFLAG) != 0 || (raw2 & VFLAG) != 0 {
+                continue;
+            }
+            if at_entry && Inliner::is_entry_param(c, raw1) && Inliner::is_entry_param(c, raw2) {
+                continue;
+            }
+            let sg = (rec >> 8 & 1) != 0;
+            let op = rec & 0xFF;
+            let cc: u16 = if op == REL_EQ {
+                C_EQ
+            } else if op == REL_LT {
+                ast::pick(sg, C_SLT, C_ULT)
+            } else if op == REL_LE {
+                ast::pick(sg, C_SLE, C_ULE)
+            } else {
+                continue;
+            };
+            nfacts += 1;
+            ninsts += 2;
+            if let Some(out) = &mut ob {
+                let cv = out.insts.len() as u32;
+                out.insts.push(Inst { op: O_ICMP, ty: T_I8, aux: cc, a: args[q1 as usize], b: args[q2 as usize], c: 0 });
+                out.locs.push(loc);
+                out.inl.push(inl_s);
+                out.insts.push(Inst { op: O_ASSUME, ty: T_NONE, aux: AK_COND, a: cv, b: VNONE, c: VNONE });
+                out.locs.push(loc);
+                out.inl.push(inl_s);
+            }
+        }
+        return ninsts;
+    }
+
+    fn site_assume_insts(c: &Body, e: &Body, k: usize, i: u32, t: Inst) u32 {
+        return Inliner::site_assumes(c, e, k, i, t, [], Option::<&mut Body>::None);
+    }
+
+    fn emit_site_assumes(c: &Body, e: &Body, k: usize, i: u32, t: Inst, args: &Vector<Value>, o: &mut Body) {
+        let _ = Inliner::site_assumes(c, e, k, i, t, args.as_slice(), Some(o));
     }
 
     // Transfer callee `e`'s `bools` and `ranges` for parameters passed directly from caller `c`'s entry

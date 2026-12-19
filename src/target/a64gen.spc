@@ -17,6 +17,8 @@
 import lir::ir as *;
 import lir::ir as ir;
 import codegen::live as lv;
+import codegen::postcfg as pcfg;
+import codegen::postreg as pr;
 import codegen::verify as cgv;
 import lir::switches as sws;
 import codegen::place;
@@ -10775,9 +10777,14 @@ extend Gen {
                 self.mir_buf.call_clob[at] = self.call_clob[q];
             }
         }
+        self.mir_buf.sym_mat_key.truncate(0);
+        let mut n_page21: u32 = 0;
         for q in 0..self.cr.rels.len() {
             let r = self.cr.rels[q];
             let at = r.at as usize;
+            if at < n && r.kind == a::R_PAGE21 {
+                n_page21 += 1;
+            }
             if at < n && r.kind == a::R_BRANCH26 {
                 let nm = self.cr.obj().name_of(r.sym);
                 if nm == place::TK_PRE_GP_SYM || nm == place::TK_BOTH_GP_SYM {
@@ -10804,6 +10811,46 @@ extend Gen {
                 }
             }
         }
+        if n_page21 >= 2 {
+            self.mir_buf.sym_mat_key.resize_default(n);
+            let nrels = self.cr.rels.len();
+            for q0 in 0..nrels {
+                let r0 = self.cr.rels[q0];
+                let at = r0.at as usize;
+                if r0.kind != a::R_PAGE21 || at + 1 >= n || (self.p_flags[at + 1] & 1) != 0 {
+                    continue;
+                }
+                let w0 = self.code[at];
+                let w1 = self.code[at + 1];
+                let rd = w0 & 31;
+                if rd >= 31 || (w0 & 0x9F000000) != 0x90000000 || (w1 & 0xFFC00000) != 0x91000000 || (w1 & 31) != rd || (w1 >> 5 & 31) != rd {
+                    continue;
+                }
+                let mut hit_off = false;
+                let mut conflict = false;
+                for q1 in 0..nrels {
+                    if q1 == q0 {
+                        continue;
+                    }
+                    let r1 = self.cr.rels[q1];
+                    if r1.at as usize == at {
+                        conflict = true;
+                        break;
+                    }
+                    if r1.at as usize == at + 1 {
+                        if !hit_off && r1.kind == a::R_PAGEOFF12 && r1.sym == r0.sym && r1.addend == r0.addend {
+                            hit_off = true;
+                        } else {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                }
+                if hit_off && !conflict {
+                    self.mir_buf.sym_mat_key[at] = pr::mat_sym_key(r0.sym, r0.addend);
+                }
+            }
+        }
         if mir::optimize(&mut self.mir_buf, self.code[0..n], self.p_flags[0..n], &mut self.p_out, &mut self.p_remap) {
             if self.mir_buf.used_fp_frame {
                 self.used_fp_retaddr = true;
@@ -10815,8 +10862,12 @@ extend Gen {
             if self.mir_buf.used_regs != ~0u64 {
                 self.cr.csr &= self.mir_buf.used_regs & (XFIX | vfix());
             }
-            if !self.pm && self.mir_buf.spill_cleared && self.cr.canary < 0 && self.cr.spill_top != 0 {
-                self.cr.spill_top = 0;
+            if !self.pm && self.cr.canary < 0 && self.cr.spill_top != 0 {
+                if self.mir_buf.spill_cleared {
+                    self.cr.spill_top = 0;
+                } else if self.mir_buf.new_spill_top != NONE && self.mir_buf.new_spill_top < self.cr.spill_top {
+                    self.cr.spill_top = self.mir_buf.new_spill_top;
+                }
             }
         }
         self.fold_pageoff();
@@ -11299,119 +11350,26 @@ extend Gen {
             } else {
                 3500
             };
-            fill(&mut placed, nc, false);
-            in_deg.truncate(0);
-            in_deg.extend_copy(&in_deg0);
-            order.truncate(0);
-            if pin_last_c < nc {
-                placed[pin_last_c] = true;
-            }
-            for z in 0..3u8 {
-                let mut z_lo: usize = nc;
-                let mut z_hi: usize = 0;
-                for c in 0..nc {
-                    if c_zone[c] == z {
-                        if z_lo == nc {
-                            z_lo = c;
-                        }
-                        z_hi = c + 1;
-                    }
-                }
-                if z_lo == nc {
-                    continue;
-                }
-                let mut cur: usize = nc;
-                // Zone 0 (or zone 1 when `fat == 0`) starts at entry chain `0`; zone 1 with `fat != 0` starts at `fat_chain`.
-                let z_start = if z_lo == 0 {
-                    0usize
-                } else if fat != 0 && z == 1 && fat_chain != NONE {
-                    fat_chain as usize
-                } else {
-                    nc
-                };
-                if z_start < nc && !placed[z_start] {
-                    cur = z_start;
-                    placed[cur] = true;
-                    order.push(cur as u32);
-                    if succ1[cur] != NONE {
-                        in_deg[succ1[cur] as usize] = in_deg[succ1[cur] as usize].saturating_sub(1);
-                    }
-                }
-                let z_cnt = z_hi - z_lo;
-                for _ in 0..z_cnt {
-                    let mut pick: usize = nc;
-                    if cur < nc {
-                        let cur_lo = c_lo[cur] as i64;
-                        let s1 = succ1[cur];
-                        if s1 != NONE && !placed[s1 as usize] {
-                            let d1 = c_lo[s1 as usize] as i64 - cur_lo;
-                            if d1 <= max_jump && d1 >= -max_jump {
-                                pick = s1 as usize;
-                            }
-                        }
-                        if pick == nc {
-                            let s2 = succ2[cur];
-                            if s2 != NONE && !placed[s2 as usize] {
-                                let d2 = c_lo[s2 as usize] as i64 - cur_lo;
-                                if d2 <= max_jump && d2 >= -max_jump {
-                                    pick = s2 as usize;
-                                }
-                            }
-                        }
-                    }
-                    if pick == nc {
-                        // Pick the first unplaced head (`in_deg == 0 && !has_pred2`, then `in_deg == 0`), else first unplaced.
-                        let mut head2: usize = nc;
-                        let mut fallback: usize = nc;
-                        for c in z_lo..z_hi {
-                            if !placed[c] {
-                                if fallback == nc {
-                                    fallback = c;
-                                }
-                                if in_deg[c] == 0 {
-                                    if !has_pred2[c] {
-                                        pick = c;
-                                        break;
-                                    }
-                                    if head2 == nc {
-                                        head2 = c;
-                                    }
-                                }
-                            }
-                        }
-                        if pick == nc {
-                            pick = if head2 != nc {
-                                head2
-                            } else {
-                                fallback
-                            };
-                        }
-                    }
-                    if pick == nc {
-                        break;
-                    }
-                    placed[pick] = true;
-                    order.push(pick as u32);
-                    if succ1[pick] != NONE {
-                        in_deg[succ1[pick] as usize] = in_deg[succ1[pick] as usize].saturating_sub(1);
-                    }
-                    cur = pick;
-                }
-            }
-            if pin_last_c < nc {
-                order.push(pin_last_c as u32);
-            }
-            if order.len() != nc {
-                return false;
-            }
-            let mut changed = false;
-            for i in 0..nc {
-                if order[i] != i as u32 {
-                    changed = true;
-                    break;
-                }
-            }
-            if !changed {
+            let pin_z1 = if fat != 0 {
+                fat_chain
+            } else {
+                pcfg::NONE
+            };
+            if !pcfg::plan_order(
+                nc,
+                &c_lo,
+                &c_zone,
+                &succ1,
+                &succ2,
+                &in_deg0,
+                &has_pred2,
+                pin_z1,
+                pin_last_c,
+                max_jump,
+                &mut placed,
+                &mut in_deg,
+                &mut order,
+            ) {
                 return false;
             }
             // Build `p_remap` and verify every internal branch stays within range before committing.
@@ -12455,17 +12413,8 @@ extend Gen {
             } else {
                 0u64
             };
-            let bkey = tkey.wrapping_mul(0x9E3779B97F4A7C15u64) ^ (pw as u64).wrapping_mul(0xBF58476D1CE4E5B9u64) ^ rsym.wrapping_mul(
-                0x94D049BB133111EBu64,
-            );
-            let id = c_info.len() as u32;
-            let head = switch buckets.get(&bkey) {
-                Some(x) => *x,
-                None => 0x3FFFFFFFu32,
-            };
-            c_info.push(t as u64 << 32 | 1u64 << 31 | (head & 0x3FFFFFFFu32) as u64);
-            c_tkey.push(tkey);
-            buckets.insert(bkey, id);
+            let bkey = pcfg::tail_bkey(tkey, pw, rsym);
+            pcfg::tail_push(&mut c_info, &mut c_tkey, &mut buckets, bkey, tkey, t as u32, true);
         }
 
         rel_dead.truncate(0);
@@ -12584,16 +12533,7 @@ extend Gen {
                 continue;
             }
 
-            let id = c_info.len() as u32;
-            if id < 0x3FFFFFFFu32 {
-                let head = switch buckets.get(&bkey) {
-                    Some(x) => *x,
-                    None => 0x3FFFFFFFu32,
-                };
-                c_info.push(i as u64 << 32 | (head & 0x3FFFFFFFu32) as u64);
-                c_tkey.push(tkey);
-                buckets.insert(bkey, id);
-            }
+            pcfg::tail_push(&mut c_info, &mut c_tkey, &mut buckets, bkey, tkey, i as u32, false);
         }
 
         if !changed {
@@ -13317,6 +13257,20 @@ extend Gen {
         let new_n = self.p_out.len();
         self.p_remap[n] = new_n as u32;
 
+        if self.mir_buf.drop_rel_at.len() != 0 {
+            self.mir_buf.drop_rel_at.sort();
+            let mut wr: usize = 0;
+            for q in 0..self.cr.rels.len() {
+                let ow = self.cr.rels[q].at;
+                if self.mir_buf.drop_rel_at.binary_search(&ow).is_ok() {
+                    continue;
+                }
+                self.cr.rels[wr] = self.cr.rels[q];
+                wr += 1;
+            }
+            self.cr.rels.truncate(wr);
+            self.mir_buf.drop_rel_at.truncate(0);
+        }
         if new_n != n {
             for k in 0..self.cr.blk_at.len() {
                 let at = self.cr.blk_at[k];

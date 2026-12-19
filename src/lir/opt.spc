@@ -42248,6 +42248,7 @@ pub(package) fn duplicates(
     shape: &Vector<bool>,
     always: &Vector<bool>,
     sole: &Vector<bool>,
+    pre_rare: &Vector<bool>,
     bunit: &Vector<u32>,
     unit: &Vector<u32>,
     level: &Vector<u32>,
@@ -42284,7 +42285,7 @@ pub(package) fn duplicates(
         for f in firsts.iter() {
             let c = (*f) as usize;
             let o = p.syms[owner[c] as usize];
-            if level[c] == level[k] && shape[c] == shape[k] && always[c] == always[k] && sole[c] == sole[k] && bunit[c] == bunit[k] && unit[c] == unit[k] && o.linkage == a.linkage && o.sect == a.sect && o.used == a.used && o.no_retain == a.no_retain && o.noinline == a.noinline && o.cold == a.cold && o.sec == a.sec && o.internal == a.internal && o.pkg_internal == a.pkg_internal && o.ext == a.ext && bodies[c].same(
+            if level[c] == level[k] && shape[c] == shape[k] && always[c] == always[k] && sole[c] == sole[k] && pre_rare[c] == pre_rare[k] && bunit[c] == bunit[k] && unit[c] == unit[k] && o.linkage == a.linkage && o.sect == a.sect && o.used == a.used && o.no_retain == a.no_retain && o.noinline == a.noinline && o.cold == a.cold && o.sec == a.sec && o.internal == a.internal && o.pkg_internal == a.pkg_internal && o.ext == a.ext && bodies[c].same(
                 &bodies[k],
             ) {
                 d = c as u32;

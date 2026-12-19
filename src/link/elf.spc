@@ -1831,13 +1831,24 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     }
 }
 
+// Follow identical-code-folding redirects (`fold_code`) to the canonical surviving input section.
+const fn canon_sec(l: &L, mut sec: u32) u32 {
+    for _ in 0..4u32 {
+        if sec == lu::NONE || l.secs[sec as usize].fold == lu::NONE {
+            break;
+        }
+        sec = l.secs[sec as usize].fold;
+    }
+    return sec;
+}
+
 // The order the layout places the input sections in (`L.seq`): their input order, but the code that goes
-// to `.text` in the order of the calls between the functions (`lu::order`, from the objects' `ob::CALLS_ELF`
-// records): `.text.hot`, `.text`, and `.text.unlikely` ordered independently so Ext-TSP distances inside
-// hot or warm code are never distorted by cold sections.
+// to `.text` in the order of the calls between the functions (`lu::CallBuckets`, from `ob::CALLS_ELF`
+// records or static call-relocation fallback for objects without `ob::CALLS_ELF`): `.text.hot`, `.text`,
+// and `.text.unlikely` ordered independently so Ext-TSP distances inside hot or warm code are never
+// distorted by cold sections. Resolves ICF-folded endpoints to their canonical surviving section.
 fn code_order(l: &L, b: []u8) Vector<u32> {
     let ns = l.secs.len();
-    // Per section, whether it is code of `.text`, and its text class (0 hot, 1 normal, 2 unlikely).
     let mut text = Vector::<bool>::with_capacity(ns);
     let mut cls = Vector::<u8>::with_capacity(ns);
     let mut cmask: u32 = 0;
@@ -1854,78 +1865,75 @@ fn code_order(l: &L, b: []u8) Vector<u32> {
             cls.push(3);
         }
     }
-    if cmask.count_ones() <= 1 {
-        let mut g = lu::CallGraph::new(ns);
-        for s in 0..ns {
-            let sc = l.secs[s];
-            if sc.ty == SHT_PROGBITS && l.sn.spell(sc.name) == ob::CALLS_ELF {
-                g.read_records(
-                    b,
-                    sc.off,
-                    sc.size,
-                    l.files[sc.file as usize].sym0,
-                    &text,
-                    |k: u32| {
-                        let sec = def_section(l, k);
-                        return (
-                            sec,
-                            if sec == lu::NONE {
-                                0u64
-                            } else {
-                                l.secs[sec as usize].size
-                            }
-                        );
-                    },
-                );
-            }
+    let mut cl_bkt: [u32; 3] = [lu::NONE; 3];
+    let mut nb: usize = 0;
+    for cl in 0..3usize {
+        if (cmask & 1u32 << cl as u32) != 0 {
+            cl_bkt[cl] = nb as u32;
+            nb += 1;
         }
-        let mut placed = g.sections();
-        for s in 0..ns {
-            if text[s] && !g.named(s) {
-                placed.push(s as u32);
-            }
-        }
-        return lu::place_seq(&text, &placed);
     }
-    let mut gs = Vector::<lu::CallGraph>::with_capacity(3);
-    for _ in 0..3 {
-        gs.push(lu::CallGraph::new(ns));
+    let mut bucket = Vector::<u32>::with_capacity(ns);
+    for s in 0..ns {
+        bucket.push(
+            if text[s] {
+                cl_bkt[cls[s] as usize]
+            } else {
+                lu::NONE
+            },
+        );
+    }
+    let mut cb = lu::CallBuckets::new(ns, nb, bucket);
+    let mut has_calls = Vector::<bool>::new();
+    for _ in 0..l.files.len() {
+        has_calls.push(false);
     }
     for s in 0..ns {
         let sc = l.secs[s];
-        if sc.ty == SHT_PROGBITS && l.sn.spell(sc.name) == ob::CALLS_ELF {
-            let sym0 = l.files[sc.file as usize].sym0;
-            for e in 0..(sc.size / 12) as usize {
-                let at = sc.off + 12 * e;
-                let from = def_section(l, sym0 + lu::r32(b, at));
-                let to = def_section(l, sym0 + lu::r32(b, at + 4));
-                if from != lu::NONE && to != lu::NONE && text[from as usize] && text[to as usize] && cls[from as usize] == cls[to as usize] {
-                    let cl = cls[from as usize] as usize;
-                    gs.index_mut(cl).call(
-                        from,
-                        l.secs[from as usize].size,
-                        to,
-                        l.secs[to as usize].size,
-                        lu::r32(b, at + 8),
+        if sc.ty == SHT_PROGBITS && sc.size >= 12 && l.sn.spell(sc.name) == ob::CALLS_ELF {
+            has_calls[sc.file as usize] = true;
+            cb.read_records(
+                b,
+                sc.off,
+                sc.size,
+                l.files[sc.file as usize].sym0,
+                |k: u32| {
+                    let sec = canon_sec(l, def_section(l, k));
+                    return (
+                        sec,
+                        if sec == lu::NONE {
+                            0u64
+                        } else {
+                            l.secs[sec as usize].size
+                        }
                     );
+                },
+            );
+        }
+    }
+    // Fallback for objects without `ob::CALLS_ELF` (e.g. C runtime/stdlib or -O0 objects): derive unit-weight
+    // edges from direct call relocations (`call_rel`), following ICF folds.
+    for s in 0..ns {
+        if !text[s] {
+            continue;
+        }
+        let sc = l.secs[s];
+        if has_calls[sc.file as usize] || sc.rela == lu::NONE {
+            continue;
+        }
+        let rs = l.secs[sc.rela as usize];
+        let f = l.files[sc.file as usize];
+        for i in 0..(rs.size / 24) as usize {
+            let r = rel_at(b, rs, i);
+            if call_rel(l, r.ty) {
+                let to = canon_sec(l, def_section(l, f.sym0 + r.sym));
+                if to != lu::NONE {
+                    cb.edge(s as u32, sc.size, to, l.secs[to as usize].size, ob::CALL_UNIT);
                 }
             }
         }
     }
-    let mut placed = Vector::<u32>::new();
-    for cl in 0..3usize {
-        if (cmask & 1u32 << cl as u32) == 0 {
-            continue;
-        }
-        let ord = gs[cl].sections();
-        placed.extend_copy(&ord);
-        for s in 0..ns {
-            if text[s] && cls[s] == cl as u8 && !gs[cl].named(s) {
-                placed.push(s as u32);
-            }
-        }
-    }
-    return lu::place_seq(&text, &placed);
+    return cb.seq(&text);
 }
 
 // The class of a section of code by its name: 0 `.text.hot`, 2 `.text.unlikely` (each with `.` and a

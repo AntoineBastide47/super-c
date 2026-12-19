@@ -29838,3 +29838,258 @@ fn u128_widening_mul_boundaries() {
         assert_eq(a.wrapping_mul(&b), want_lo);
     }
 }
+
+@test
+fn top_down_scalar_and_nonnull_arg_propagation() {
+    let lir = M"(lir ptr 8
+sym @helper fn local noinline
+sym @exported fn global noinline
+sym @drive fn global
+fn @helper
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 100
+  v3 = icmp.ult v0, v2
+  br v3, b1, b4
+b1:
+  v4 = iconst.i64 0
+  v5 = inttoptr.ptr v4
+  v6 = icmp.ne v1, v5
+  br v6, b2, b3
+b2:
+  v7 = load.i64 v1 align 8
+  v8 = add.i64 v7, v0
+  ret v8
+b3:
+  v9 = iconst.i64 999
+  ret v9
+b4:
+  v10 = iconst.i64 777
+  ret v10
+fn @exported
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 100
+  v2 = icmp.ult v0, v1
+  br v2, b1, b2
+b1:
+  ret v0
+b2:
+  v3 = iconst.i64 777
+  ret v3
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 8 align 8
+b0(v0: i64):
+  v1 = slotaddr s0
+  store v0, v1 align 8
+  v2 = iconst.i64 5
+  v3 = iconst.i64 20
+  v4 = iconst.i64 0
+  v5 = icmp.eq v0, v4
+  br v5, b1, b2
+b1:
+  v6 = call.i64 @helper(v2, v1) : (i64, ptr) -> i64
+  v7 = call.i64 @exported(v2) : (i64) -> i64
+  v8 = add.i64 v6, v7
+  ret v8
+b2:
+  v9 = call.i64 @helper(v3, v1) : (i64, ptr) -> i64
+  ret v9
+)";
+    let (before, after) = optimized(lir);
+    verified(&after);
+    let th = text_of(&after, "helper");
+    // Top-down propagation proves v0 in [5, 20] (< 100) and v1 non-null across all callers of local @helper.
+    assert(!th.contains("777"), th.as_str());
+    assert(!th.contains("999"), th.as_str());
+    // Global @exported must NOT be specialized by internal call sites.
+    let te = text_of(&after, "exported");
+    assert(te.contains("777"), te.as_str());
+    let a0: []u64 = [0];
+    let a1: []u64 = [42];
+    same_result(&before, &after, "drive", a0, 10);
+    same_result(&before, &after, "drive", a1, 62);
+}
+
+@test
+fn top_down_pre_rare_skips_speed_unroll_on_cold_callee() {
+    let lir = M"(lir ptr 8
+sym @cold_loop fn local noinline
+sym @warm_loop fn local noinline
+sym @drive fn global
+fn @cold_loop
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = iconst.i64 0
+  jmp b1(v1, v1)
+b1(v2: i64, v3: i64):
+  v4 = iconst.i64 8
+  v5 = icmp.ult v2, v4
+  br v5, b2, b3
+b2:
+  v6 = ptradd v0, v2 * 8
+  v7 = load.i64 v6 align 8
+  v8 = add.i64 v3, v7
+  v9 = iconst.i64 1
+  v10 = add.i64 v2, v9
+  jmp b1(v10, v8)
+b3:
+  ret v3
+fn @warm_loop
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = iconst.i64 0
+  jmp b1(v1, v1)
+b1(v2: i64, v3: i64):
+  v4 = iconst.i64 8
+  v5 = icmp.ult v2, v4
+  br v5, b2, b3
+b2:
+  v6 = ptradd v0, v2 * 8
+  v7 = load.i64 v6 align 8
+  v8 = add.i64 v3, v7
+  v9 = iconst.i64 1
+  v10 = add.i64 v2, v9
+  jmp b1(v10, v8)
+b3:
+  ret v3
+fn @drive
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 0
+  v3 = icmp.eq v0, v2
+  br v3, b1, b2
+b1: cold
+  v4 = call.i64 @cold_loop(v1) : (ptr) -> i64
+  ret v4
+b2:
+  v5 = call.i64 @warm_loop(v1) : (ptr) -> i64
+  ret v5
+)";
+    let (before, after) = optimized_loops(
+        lir,
+        0,
+        false,
+        lu::Budgets {
+            peel: 64,
+            partial: 0,
+            version: 0,
+            version_checks: 0,
+            unswitch: 0,
+            rotate: 0,
+            vector: 0,
+            interleave: 0,
+            fin: 0,
+        },
+    );
+    verified(&after);
+    let tc = text_of(&after, "cold_loop");
+    let tw = text_of(&after, "warm_loop");
+    // Cold-only callee skips full peeling/unrolling (keeps its loop back-edge); warm callee peels completely.
+    assert(tc.contains("icmp.ult"), tc.as_str());
+    assert(!tw.contains("icmp.ult"), tw.as_str());
+    let _ = before;
+}
+
+@test
+fn bounded_addo_eliminates_overflow_via_caller_range_and_inlined_loop() {
+    let lir = M"(lir ptr 8
+sym @sum_u8 fn local
+sym @drive fn global
+fn @sum_u8
+  sig (ptr, i64) -> i32
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i32 0
+  jmp b1(v2, v3)
+b1(v4: i64, v5: i32):
+  v6 = icmp.ult v4, v1
+  br v6, b2, b4
+b2:
+  v7 = ptradd v0, v4 * 1
+  v8 = load.i8 v7 align 1
+  v9 = zext.i32 v8
+  v10, v11 = addo.u.i32 v5, v9
+  br v11, b3, b5
+b3: cold
+  panic "overflow"
+b4:
+  ret v5
+b5:
+  v12 = iconst.i64 1
+  v13 = add.i64 v4, v12
+  jmp b1(v13, v10)
+fn @drive
+  sig (ptr, i64) -> i32
+  range p1 u 0 1000
+b0(v0: ptr, v1: i64):
+  v2 = call.i32 @sum_u8(v0, v1) : (ptr, i64) -> i32
+  ret v2
+)";
+    let (before, after) = optimized_loops(
+        lir,
+        0,
+        false,
+        lu::Budgets {
+            peel: 0,
+            partial: 2,
+            version: 0,
+            version_checks: 0,
+            unswitch: 0,
+            rotate: 0,
+            vector: 0,
+            interleave: 0,
+            fin: 1,
+        },
+    );
+    verified(&after);
+    let td = text_of(&after, "drive");
+    // Caller range `v1 <= 1000` + `zext.i32(load.i8) <= 255` proves `1000 * 255 <= u32::MAX`,
+    // eliminating `addo.u.i32` and the overflow panic inside the inlined loop.
+    assert(!td.contains("addo"), td.as_str());
+    assert(!td.contains("panic"), td.as_str());
+    let _ = before;
+}
+
+@test
+fn inlined_non_entry_callee_ranges_fold_caller_check() {
+    let lir = M"(lir ptr 8
+sym @bounded_step fn local always
+sym @drive fn global
+fn @bounded_step
+  sig (i64) -> i64
+  range p0 u 0 50
+b0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = add.i64 v0, v1
+  ret v2
+fn @drive
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp.ne v0, v2
+  br v3, b1, b4
+b1:
+  v4 = call.i64 @bounded_step(v1) : (i64) -> i64
+  v5 = iconst.i64 100
+  v6 = icmp.ult v1, v5
+  br v6, b2, b3
+b2:
+  ret v4
+b3:
+  v7 = iconst.i64 999
+  ret v7
+b4:
+  ret v2
+)";
+    let (before, after) = optimized(lir);
+    verified(&after);
+    let td = text_of(&after, "drive");
+    // Non-entry call site in `b1` emits `O_ASSUME(v1 <= 50)`, folding `v1 < 100` and eliminating `999`.
+    assert(!td.contains("999"), td.as_str());
+    let a0: []u64 = [1, 10];
+    let a1: []u64 = [0, 200];
+    same_result(&before, &after, "drive", a0, 11);
+    same_result(&before, &after, "drive", a1, 0);
+}

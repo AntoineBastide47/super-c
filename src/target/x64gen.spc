@@ -19,6 +19,7 @@
 import lir::ir as *;
 import lir::ir as ir;
 import codegen::live as lv;
+import codegen::postcfg as pcfg;
 import codegen::postreg as pr;
 import codegen::verify as cgv;
 import lir::switches as sws;
@@ -10999,6 +11000,15 @@ extend Gen {
         }
 
         self.post.ops.reserve(n);
+        let nrels = self.cr.rels.len();
+        let mut rel_of_op = Vector::<u32>::new();
+        let mut mat_cnt: u32 = 0;
+        self.post.mat_key.resize_default(n);
+        self.post.mat_cost.resize_default(n);
+        self.post.mat_span.resize_default(n);
+        if nrels != 0 {
+            fill(&mut rel_of_op, n, NONE);
+        }
         for i in 0..n {
             let op = self.c.ops[i];
             let mut rfl: u16 = 0;
@@ -11082,8 +11092,52 @@ extend Gen {
                     rfl |= pr::RF_PIN;
                 }
             } else if (op.fl & x::XOP_PURE) != 0 && op.wr != 0 && op.reg != x::RSP && !(self.fb != x::IN && op.reg == x::RBP) {
-                rfl = pr::RF_PURE;
                 reg = op.reg;
+                // Check if this pure op contains any relocation (e.g. `lea r64, [rip + sym]`).
+                let mut hit_rel = NONE;
+                let mut rel_cnt: u32 = 0;
+                for q in 0..nrels {
+                    let rat = self.cr.rels[q].at;
+                    if rat >= op.at && rat < op.end {
+                        hit_rel = q as u32;
+                        rel_cnt += 1;
+                    }
+                }
+                if rel_cnt == 0 {
+                    rfl = pr::RF_PURE;
+                    if op.rd == 0 && op.reg < 16 {
+                        let (mok, mval, mcost) = x64_decode_mov_imm(&self.c.b, op.at, op.end, op.reg);
+                        if mok {
+                            rfl |= pr::RF_MAT;
+                            self.post.mat_key[i] = pr::mat_const_key(mval);
+                            self.post.mat_cost[i] = mcost;
+                            self.post.mat_span[i] = 1;
+                            mat_cnt += 1;
+                        }
+                    }
+                } else if rel_cnt == 1 && op.rd == 0 && op.reg < 16 && op.end - op.at == 7 {
+                    let r = self.cr.rels[hit_rel as usize];
+                    let b0 = self.c.b[op.at as usize];
+                    let b1 = self.c.b[op.at as usize + 1];
+                    let b2 = self.c.b[op.at as usize + 2];
+                    let want_rex = if op.reg >= 8 {
+                        0x4Cu8
+                    } else {
+                        0x48u8
+                    };
+                    if r.kind == x::R_PC32 && r.at == op.at + 3 && b0 == want_rex && b1 == 0x8D && b2 == ((op.reg & 7) << 3 | 5) {
+                        rfl = pr::RF_MAT;
+                        self.post.mat_key[i] = pr::mat_sym_key(r.sym, r.addend);
+                        self.post.mat_cost[i] = 2;
+                        self.post.mat_span[i] = 1;
+                        rel_of_op[i] = hit_rel;
+                        mat_cnt += 1;
+                    } else {
+                        rfl = pr::RF_PIN;
+                    }
+                } else {
+                    rfl = pr::RF_PIN;
+                }
             }
             self.post.ops.push(
                 pr::RegOp {
@@ -11119,6 +11173,7 @@ extend Gen {
             bad_slots: bad_slots,
             has_spills: has_spills,
             has_copies: has_copies,
+            has_mats: mat_cnt >= 2,
             want_liveness: false,
             allow_promote: sp_ok && has_spills,
             allow_dead_pure: true,
@@ -11126,6 +11181,8 @@ extend Gen {
         let solved = pr::solve(&mut self.post, cfg);
         let mut unapplied = false;
         let mut enc: [u8; 8] = [0; 8];
+        let mut drop_rel = Vector::<bool>::new();
+        let mut any_drop_rel = false;
         if solved {
             for i in 0..n {
                 let a_k = self.post.act[i];
@@ -11135,6 +11192,42 @@ extend Gen {
                 let op = self.c.ops[i];
                 if a_k == pr::ACT_DEL {
                     self.c.patch_nop(op.at, op.end);
+                    if nrels != 0 && rel_of_op[i] != NONE {
+                        if drop_rel.len() == 0 {
+                            fill(&mut drop_rel, nrels, false);
+                        }
+                        drop_rel[rel_of_op[i] as usize] = true;
+                        any_drop_rel = true;
+                    }
+                } else if a_k == pr::ACT_CSE_MAT {
+                    let rk = self.post.act_reg[i];
+                    if rk < 16 && op.reg < 16 {
+                        if rk == op.reg {
+                            self.c.patch_nop(op.at, op.end);
+                            if nrels != 0 && rel_of_op[i] != NONE {
+                                if drop_rel.len() == 0 {
+                                    fill(&mut drop_rel, nrels, false);
+                                }
+                                drop_rel[rel_of_op[i] as usize] = true;
+                                any_drop_rel = true;
+                            }
+                        } else {
+                            let el = encode_mov_rr(&mut enc, 8, op.reg, rk);
+                            if self.c.patch_bytes(op.at, op.end, enc[0..el]) {
+                                if nrels != 0 && rel_of_op[i] != NONE {
+                                    if drop_rel.len() == 0 {
+                                        fill(&mut drop_rel, nrels, false);
+                                    }
+                                    drop_rel[rel_of_op[i] as usize] = true;
+                                    any_drop_rel = true;
+                                }
+                            } else {
+                                unapplied = true;
+                            }
+                        }
+                    } else {
+                        unapplied = true;
+                    }
                 } else if a_k == pr::ACT_FWD_ST || a_k == pr::ACT_FWD_LD {
                     let cur = self.post.act_reg[i];
                     let is_fp = (op.fl & x::XOP_FP) != 0;
@@ -11225,6 +11318,16 @@ extend Gen {
                     }
                 }
             }
+            if any_drop_rel {
+                let mut wr: usize = 0;
+                for q in 0..nrels {
+                    if !drop_rel[q] {
+                        self.cr.rels[wr] = self.cr.rels[q];
+                        wr += 1;
+                    }
+                }
+                self.cr.rels.truncate(wr);
+            }
         }
         if !self.pm && !has_unk && !unapplied {
             let mut used = self.post.used_regs;
@@ -11232,9 +11335,904 @@ extend Gen {
                 used |= bit(x::RBP);
             }
             self.cr.csr &= used & (self.xfix | self.vsave());
-            if sp_ok && full_spill_range && (bad_slots & spill_mask) == 0 && self.cr.canary < 0 && (self.post.live_slots & spill_mask) == 0 && self.cr.spill_top != 0 {
-                self.cr.spill_top = 0;
+            if sp_ok && full_spill_range && (bad_slots & spill_mask) == 0 && self.cr.canary < 0 && self.cr.spill_top != 0 {
+                let mut live_sp = self.post.live_slots & spill_mask;
+                if live_sp == 0 {
+                    self.cr.spill_top = 0;
+                } else if !self.cr.shrink && self.fb == x::IN {
+                    let mut link_next: u64 = 0;
+                    let mut align16: u64 = 0;
+                    let mut can_compact = true;
+                    for i in 0..n {
+                        if (self.post.ops[i].fl & pr::RF_DEAD) != 0 || self.post.act[i] != pr::ACT_NONE {
+                            continue;
+                        }
+                        let op = self.c.ops[i];
+                        if (op.fl & (x::XOP_SP_LD | x::XOP_SP_ST)) == 0 {
+                            continue;
+                        }
+                        let sz = op.width as i32;
+                        let d = op.disp;
+                        if d + sz > orig_lo && d < orig_hi {
+                            if d < orig_lo || d + sz > orig_hi || (d - lo & 7) != 0 || sz <= 0 || sz > 16 {
+                                can_compact = false;
+                                break;
+                            }
+                            live_sp |= x64_spill_mask(d, sz, lo, hi) & spill_mask;
+                            let s0 = (d - lo >> 3) as u64;
+                            if sz == 16 {
+                                align16 |= 1u64 << s0;
+                                link_next |= 1u64 << s0;
+                            }
+                        }
+                    }
+                    if can_compact && live_sp != 0 && live_sp != spill_mask {
+                        let mut remap: [i32; 64] = [-1; 64];
+                        let (shrinks, new_top) = pr::plan_spill_compact(
+                            live_sp,
+                            link_next,
+                            align16,
+                            lo,
+                            orig_lo,
+                            self.cr.spill_top,
+                            &mut remap,
+                        );
+                        if shrinks {
+                            let mut all_ok = true;
+                            for i in 0..n {
+                                if (self.post.ops[i].fl & pr::RF_DEAD) != 0 || self.post.act[i] != pr::ACT_NONE {
+                                    continue;
+                                }
+                                let op = self.c.ops[i];
+                                if (op.fl & (x::XOP_SP_LD | x::XOP_SP_ST)) == 0 || op.disp < orig_lo || op.disp >= orig_hi {
+                                    continue;
+                                }
+                                let noff = remap[(op.disp - lo >> 3) as usize];
+                                if noff < 0 {
+                                    all_ok = false;
+                                    break;
+                                }
+                                if noff != op.disp {
+                                    let (dok, _, dlen) = x64_find_rsp_disp(&self.c.b, op.at, op.end, op.disp);
+                                    if !dok || dlen == 0 || dlen == 1 && (noff < -128 || noff > 127) {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if all_ok {
+                                for i in 0..n {
+                                    if (self.post.ops[i].fl & pr::RF_DEAD) != 0 || self.post.act[i] != pr::ACT_NONE {
+                                        continue;
+                                    }
+                                    let op = self.c.ops[i];
+                                    if (op.fl & (x::XOP_SP_LD | x::XOP_SP_ST)) == 0 || op.disp < orig_lo || op.disp >= orig_hi {
+                                        continue;
+                                    }
+                                    let noff = remap[(op.disp - lo >> 3) as usize];
+                                    if noff != op.disp {
+                                        let (_, dat, dlen) = x64_find_rsp_disp(&self.c.b, op.at, op.end, op.disp);
+                                        if dlen == 1 {
+                                            self.c.b[dat as usize] = noff as u8;
+                                        } else if dlen == 4 {
+                                            self.c.patch32(dat, noff as u32);
+                                        }
+                                        self.c.ops.index_mut(i).disp = noff;
+                                    }
+                                }
+                                self.cr.spill_top = new_top;
+                            }
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    // Post-emission x86-64 within-function tail merging (`codegen::postcfg`): deduplicate identical
+    // position-independent instruction suffixes ending in the same unconditional `jmp` (`fix` or `epi`)
+    // when matched bytes >= 6 (strictly shrinking code vs the 5-byte `E9 rel32` jump).
+    fn postcfg_merge_tails(self: &mut Self) {
+        let p = unsafe &*self.cr.pkg;
+        let body_n = self.c.len();
+        if !p.tail || p.debug || self.cr.shrink || self.pm || self.cr.canary >= 0 || self.c.dead.len() != 0 || self.jt.len() != 0 || self.cjt.len() != 0 || (self.cr.opf & lv::OP_ASM) != 0 || body_n < 16 || body_n > 128000 {
+            return;
+        }
+        self.c.rec_flush(body_n);
+        // Build `op_end` capped to `body_n`, plus per-byte unsafe-for-merge flags (relocs, IN-based, jumps, targets).
+        let mut raw_nops = self.c.ops.len();
+        while raw_nops > 0 && self.c.ops[raw_nops - 1].end > body_n {
+            raw_nops -= 1;
+        }
+        if raw_nops < 2 {
+            return;
+        }
+        let mut pinned = Vector::<bool>::new();
+        fill(&mut pinned, body_n as usize + 1, false);
+        for q in 0..self.cr.rels.len() {
+            let at = self.cr.rels[q].at as usize;
+            if at < body_n as usize {
+                pinned[at] = true;
+            }
+        }
+        for q in 0..self.c.in_at.len() {
+            let at = self.c.in_at[q] as usize;
+            if at < body_n as usize {
+                pinned[at] = true;
+            }
+        }
+        for q in 0..self.c.jumps.len() {
+            let at = self.c.jumps[q] as usize;
+            if at < body_n as usize {
+                pinned[at] = true;
+            }
+        }
+        let mut is_target = Vector::<bool>::new();
+        fill(&mut is_target, body_n as usize + 1, false);
+        is_target[0] = true;
+        for k in 0..self.cr.blk_at.len() {
+            let at = self.cr.blk_at[k];
+            if at != NONE && at <= body_n {
+                is_target[at as usize] = true;
+            }
+        }
+        let mut known_j = Vector::<u32>::with_capacity(self.cr.fix.len() + self.cr.epi.len() + self.cr.tails.len());
+        for q in 0..self.cr.fix.len() {
+            known_j.push((self.cr.fix[q] >> 32) as u32);
+        }
+        for q in 0..self.cr.epi.len() {
+            known_j.push(self.cr.epi[q]);
+        }
+        for q in 0..self.cr.tails.len() {
+            known_j.push((self.cr.tails[q] >> 32) as u32);
+        }
+        known_j.sort();
+        let mut intern_j = Vector::<u32>::new();
+        for ji in 0..self.c.jumps.len() {
+            let j = self.c.jumps[ji];
+            if j + 4 <= body_n && known_j.binary_search(&j).is_err() {
+                intern_j.push(j);
+                let disp = x::read32(&self.c.b, j) as i32;
+                let tgt = (j as i64 + 4 + disp as i64) as u32;
+                if tgt <= body_n {
+                    is_target[tgt as usize] = true;
+                }
+            }
+        }
+        if self.stop != NONE && self.stop <= body_n {
+            is_target[self.stop as usize] = true;
+        }
+        // Split any `XOP_UNK` span that straddles a branch target so block boundaries stay exact
+        // even when `postreg_run` took its O(1) no-spill/no-copy fast path.
+        let mut ops = Vector::<x::XOp>::with_capacity(raw_nops + 8);
+        for i in 0..raw_nops {
+            let mut cur = self.c.ops[i];
+            if (cur.fl & x::XOP_UNK) != 0 && cur.end > cur.at + 1 {
+                let mut pos = cur.at + 1;
+                while pos < cur.end {
+                    if is_target[pos as usize] {
+                        let mut head = cur;
+                        head.end = pos;
+                        ops.push(head);
+                        cur.at = pos;
+                    }
+                    pos += 1;
+                }
+            }
+            ops.push(cur);
+        }
+        let nops = ops.len();
+        if nops < 4 {
+            return;
+        }
+        // Per-op merge eligibility: pure position-independent instruction span with no pinned byte
+        // inside `[at..end)` and no branch target strictly inside `(at..end)`.
+        let mut op_ok = Vector::<bool>::with_capacity(nops);
+        let mut op_hash = Vector::<u64>::with_capacity(nops);
+        for i in 0..nops {
+            let op = ops[i];
+            let mut ok = op.at < op.end && op.end <= body_n && (op.fl & (x::XOP_CALL | x::XOP_JMP | x::XOP_JCC | x::XOP_RET | x::XOP_NORET)) == 0;
+            if ok {
+                for b in op.at as usize..op.end as usize {
+                    if pinned[b] || b > op.at as usize && is_target[b] {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            op_ok.push(ok);
+            let mut h: u64 = op.end - op.at;
+            if ok {
+                for b in op.at as usize..op.end as usize {
+                    h = h.wrapping_mul(0x9E3779B97F4A7C15u64) ^ self.c.b[b] as u64;
+                }
+            }
+            op_hash.push(h);
+        }
+        // Map trailing `E9 rel32` jumps (`fix` and `epi`) to their op index.
+        let mut fix_by_disp = Map::<u32, u32>::new();
+        for q in 0..self.cr.fix.len() {
+            let at = (self.cr.fix[q] >> 32) as u32;
+            if at >= 1 && at + 4 <= body_n && self.c.b[(at - 1) as usize] == 0xE9 {
+                fix_by_disp.insert(at, q as u32);
+            }
+        }
+        let mut epi_by_disp = Map::<u32, u32>::new();
+        for q in 0..self.cr.epi.len() {
+            let at = self.cr.epi[q];
+            if at >= 1 && at + 4 <= body_n && self.c.b[(at - 1) as usize] == 0xE9 {
+                epi_by_disp.insert(at, q as u32);
+            }
+        }
+        let mut c_info = Vector::<u64>::new();
+        let mut c_tkey = Vector::<u64>::new();
+        let mut buckets = Map::<u64, u32>::new();
+        let mut locked = Vector::<bool>::new();
+        fill(&mut locked, nops, false);
+        // Seed canonical fallthrough predecessors of blocks (`blk_at[k]`) and epilogue (`body_n`)
+        // so `tail; jmp T` merges directly into `tail; <fallthrough to T>` (zero extra jump).
+        for k in 0..self.cr.blk_at.len() {
+            let at = self.cr.blk_at[k];
+            if at != NONE && at > 0 && at < body_n {
+                let bi = x64_find_op(&ops, at);
+                if bi != NONE && bi > 0 && op_ok[bi as usize - 1] && ops[bi as usize - 1].end == at {
+                    let tkey = 1u64 << 60 | k as u64;
+                    let bkey = pcfg::tail_bkey(tkey, op_hash[bi as usize - 1], 0);
+                    pcfg::tail_push(&mut c_info, &mut c_tkey, &mut buckets, bkey, tkey, bi, true);
+                }
+            }
+        }
+        if nops > 0 && op_ok[nops - 1] && ops[nops - 1].end == body_n {
+            let tkey = 2u64 << 60;
+            let bkey = pcfg::tail_bkey(tkey, op_hash[nops - 1], 0);
+            pcfg::tail_push(&mut c_info, &mut c_tkey, &mut buckets, bkey, tkey, nops as u32, true);
+        }
+        // Recorded merges: `(a_op_start, a_jmp_op, b_byte_start, fix_or_epi_or_ret_tag)`.
+        let mut merges = Vector::<(u32, u32, u32, u64)>::new();
+        for i in 1..nops {
+            let op = ops[i];
+            if locked[i] {
+                continue;
+            }
+            let mut tkey: u64 = 0;
+            let mut rec_tag: u64 = 0;
+            if (op.fl & x::XOP_JMP) != 0 && op.end - op.at == 5 && self.c.b[op.at as usize] == 0xE9 {
+                let disp = op.at + 1;
+                if let Some(fq) = fix_by_disp.get(&disp) {
+                    let tgt_blk = (self.cr.fix[(*fq) as usize] & 0xFFFFFFFF) as u32;
+                    tkey = 1u64 << 60 | tgt_blk as u64;
+                    rec_tag = *fq;
+                } else if let Some(eq) = epi_by_disp.get(&disp) {
+                    tkey = 2u64 << 60;
+                    rec_tag = 1u64 << 63 | (*eq) as u64;
+                } else {
+                    continue;
+                }
+            } else if (op.fl & x::XOP_RET) != 0 && op.end - op.at == 1 && self.c.b[op.at as usize] == 0xC3 {
+                tkey = 3u64 << 60;
+                rec_tag = 3u64 << 62;
+            } else {
+                continue;
+            }
+            if !op_ok[i - 1] || is_target[op.at as usize] {
+                continue;
+            }
+            let bkey = pcfg::tail_bkey(tkey, op_hash[i - 1], 0);
+            let mut best_b: u32 = NONE;
+            let mut best_fall = false;
+            let mut best_cnt: usize = 0;
+            let mut best_bytes: u32 = 0;
+            if let Some(h0) = buckets.get(&bkey) {
+                let mut cur = *h0;
+                for _ in 0..16u32 {
+                    if cur == pcfg::TAIL_END {
+                        break;
+                    }
+                    let info = c_info[cur as usize];
+                    if c_tkey[cur as usize] == tkey {
+                        let bi = (info >> 32) as usize;
+                        let is_fall = (info >> 31 & 1) != 0;
+                        let b_ok = if is_fall {
+                            bi > 0 && !locked[bi - 1]
+                        } else {
+                            bi < i && !locked[bi]
+                        };
+                        if bi != i && b_ok {
+                            let mut ia = i;
+                            let mut ib = bi;
+                            let mut cnt: usize = 0;
+                            let mut nbytes: u32 = 0;
+                            while ia > 0 && ib > 0 && cnt < 32 {
+                                ia -= 1;
+                                ib -= 1;
+                                if ia == ib || locked[ia] || locked[ib] || !op_ok[ia] || !op_ok[ib] || op_hash[ia] != op_hash[ib] {
+                                    break;
+                                }
+                                let oa = ops[ia];
+                                let ob = ops[ib];
+                                let b_next_at = if ib + 1 < nops {
+                                    ops[ib + 1].at
+                                } else {
+                                    body_n
+                                };
+                                if oa.end - oa.at != ob.end - ob.at || oa.end != ops[ia + 1].at || ob.end != b_next_at {
+                                    break;
+                                }
+                                if cnt != 0 && (is_target[ops[ia + 1].at as usize] || is_target[b_next_at as usize]) {
+                                    break;
+                                }
+                                let mut eq_b = true;
+                                for k in 0..(oa.end - oa.at) as usize {
+                                    if self.c.b[oa.at as usize + k] != self.c.b[ob.at as usize + k] {
+                                        eq_b = false;
+                                        break;
+                                    }
+                                }
+                                if !eq_b {
+                                    break;
+                                }
+                                cnt += 1;
+                                nbytes += oa.end - oa.at;
+                            }
+                            if cnt >= 1 && nbytes >= 6 && nbytes > best_bytes {
+                                let a_start = i - cnt;
+                                let b_start = bi - cnt;
+                                let b_end = if is_fall {
+                                    bi - 1
+                                } else {
+                                    bi
+                                };
+                                if i < b_start || a_start > b_end {
+                                    best_b = bi as u32;
+                                    best_fall = is_fall;
+                                    best_cnt = cnt;
+                                    best_bytes = nbytes;
+                                }
+                            }
+                        }
+                    }
+                    cur = (info & pcfg::TAIL_END as u64) as u32;
+                }
+            }
+            if best_b != NONE {
+                let a_start = i - best_cnt;
+                let b_start = best_b as usize - best_cnt;
+                let b_lock_hi = if best_fall {
+                    best_b as usize
+                } else {
+                    best_b as usize + 1
+                };
+                for k in b_start..b_lock_hi {
+                    locked[k] = true;
+                }
+                for k in a_start..i + 1 {
+                    locked[k] = true;
+                }
+                merges.push((a_start as u32, i as u32, ops[b_start].at, rec_tag));
+                continue;
+            }
+            pcfg::tail_push(&mut c_info, &mut c_tkey, &mut buckets, bkey, tkey, i as u32, false);
+        }
+        if merges.len() == 0 {
+            return;
+        }
+        // Compact code bytes, replacing each merged suffix `[a_byte_start .. a_jmp_end)` with one 5-byte `E9 rel32`.
+        let mut cut_at = Vector::<u32>::new();
+        fill(&mut cut_at, body_n as usize, NONE);
+        let mut dead_fix = Vector::<bool>::new();
+        fill(&mut dead_fix, self.cr.fix.len(), false);
+        let mut dead_epi = Vector::<bool>::new();
+        fill(&mut dead_epi, self.cr.epi.len(), false);
+        let mut dead_jmp = Vector::<u32>::new();
+        for m in 0..merges.len() {
+            let (a_start, a_jmp, _, rtag) = merges[m];
+            let lo = ops[a_start as usize].at;
+            cut_at[lo as usize] = m as u32;
+            if rtag != 3u64 << 62 {
+                dead_jmp.push(ops[a_jmp as usize].at + 1);
+                if (rtag & 1u64 << 63) != 0 {
+                    dead_epi[(rtag & 0x7FFFFFFFFFFFFFFFu64) as usize] = true;
+                } else {
+                    dead_fix[rtag as usize] = true;
+                }
+            }
+        }
+        dead_jmp.sort();
+        let mut nb = Vector::<u8>::with_capacity(body_n as usize);
+        let mut bmap = Vector::<u32>::new();
+        fill(&mut bmap, body_n as usize + 1, 0u32);
+        let mut new_fix_pairs = Vector::<(u32, u32)>::with_capacity(merges.len());
+        let mut pos: u32 = 0;
+        while pos < body_n {
+            let mid = cut_at[pos as usize];
+            if mid != NONE {
+                let (_, a_jmp, b_byte, _) = merges[mid as usize];
+                let hi = ops[a_jmp as usize].end;
+                let npos = nb.len() as u32;
+                for x in pos..hi {
+                    bmap[x as usize] = npos;
+                }
+                nb.push(0xE9);
+                let ndisp = nb.len() as u32;
+                nb.push(0);
+                nb.push(0);
+                nb.push(0);
+                nb.push(0);
+                new_fix_pairs.push((ndisp, b_byte));
+                pos = hi;
+            } else {
+                bmap[pos as usize] = nb.len() as u32;
+                nb.push(self.c.b[pos as usize]);
+                pos += 1;
+            }
+        }
+        bmap[body_n as usize] = nb.len() as u32;
+        // Remap internal jumps' displacements before updating `c.b`.
+        for ji in 0..intern_j.len() {
+            let j = intern_j[ji];
+            let disp = x::read32(&self.c.b, j) as i32;
+            let tgt = (j as i64 + 4 + disp as i64) as u32;
+            let nj = bmap[j as usize];
+            let nt = bmap[tgt as usize];
+            let nd = (nt as i64 - (nj as i64 + 4)) as i32;
+            nb[nj as usize] = nd as u8;
+            nb[nj as usize + 1] = (nd >> 8) as u8;
+            nb[nj as usize + 2] = (nd >> 16) as u8;
+            nb[nj as usize + 3] = (nd >> 24) as u8;
+        }
+        for k in 0..self.cr.blk_at.len() {
+            let at = self.cr.blk_at[k];
+            if at != NONE && at <= body_n {
+                self.cr.blk_at[k] = bmap[at as usize];
+            }
+        }
+        let mut wf: usize = 0;
+        for q in 0..self.cr.fix.len() {
+            if dead_fix[q] {
+                continue;
+            }
+            let f = self.cr.fix[q];
+            let at = (f >> 32) as u32;
+            self.cr.fix[wf] = bmap[at as usize] as u64 << 32 | f & 0xFFFFFFFF;
+            wf += 1;
+        }
+        self.cr.fix.truncate(wf);
+        let mut we: usize = 0;
+        for q in 0..self.cr.epi.len() {
+            if dead_epi[q] {
+                continue;
+            }
+            self.cr.epi[we] = bmap[self.cr.epi[q] as usize];
+            we += 1;
+        }
+        self.cr.epi.truncate(we);
+        let mut wj: usize = 0;
+        for ji in 0..self.c.jumps.len() {
+            let j = self.c.jumps[ji];
+            if dead_jmp.binary_search(&j).is_ok() {
+                continue;
+            }
+            self.c.jumps[wj] = bmap[j as usize];
+            wj += 1;
+        }
+        self.c.jumps.truncate(wj);
+        for m in 0..new_fix_pairs.len() {
+            let (ndisp, b_byte) = new_fix_pairs[m];
+            let new_blk = self.cr.blk_at.len() as u32;
+            self.cr.blk_at.push(bmap[b_byte as usize]);
+            self.cr.fix.push(ndisp as u64 << 32 | new_blk as u64);
+            self.c.jumps.push(ndisp);
+        }
+        self.c.jumps.sort();
+        if self.cr.epi.len() > 1 {
+            self.cr.epi.sort();
+        }
+        for q in 0..self.cr.tails.len() {
+            let t = self.cr.tails[q];
+            let at = (t >> 32) as u32;
+            self.cr.tails[q] = bmap[at as usize] as u64 << 32 | t & 0xFFFFFFFF;
+        }
+        for q in 0..self.cr.rels.len() {
+            let at = self.cr.rels[q].at;
+            if at <= body_n {
+                self.cr.rels.index_mut(q).at = bmap[at as usize];
+            }
+        }
+        for q in 0..self.cr.rows.len() {
+            let r = self.cr.rows[q];
+            let at = (r >> 32) as u32;
+            if at <= body_n {
+                self.cr.rows[q] = bmap[at as usize] as u64 << 32 | r & 0xFFFFFFFF;
+            }
+        }
+        for q in 0..self.c.in_at.len() {
+            let at = self.c.in_at[q];
+            if at <= body_n {
+                self.c.in_at[q] = bmap[at as usize];
+            }
+        }
+        if self.stop != NONE && self.stop <= body_n {
+            self.stop = bmap[self.stop as usize];
+        }
+        self.c.b = nb;
+    }
+
+    // Post-emission x86-64 block reordering (`codegen::postcfg::plan_order`): partition `0..body_n`
+    // into maximal fallthrough chains split after unconditional jumps (`fix`/`epi`/`tails`) and
+    // greedily chain `jmp T` / `jcc T1; jmp T2` into fallthroughs so jumps elide and `jcc` inverts.
+    fn postcfg_reorder(self: &mut Self) bool {
+        let p = unsafe &*self.cr.pkg;
+        let body_n = self.c.len();
+        if !p.tail || p.debug || self.cr.shrink || self.pm || self.cr.canary >= 0 || self.c.dead.len() != 0 || self.jt.len() != 0 || self.cjt.len() != 0 || (self.cr.opf & lv::OP_ASM) != 0 || body_n < 16 || body_n > 128000 {
+            return false;
+        }
+        // Collect all unconditional `E9` jumps (disp_at + 4 == chain end) and all `0F 8x` conditional `fix` jumps.
+        let mut known_j = Vector::<u32>::with_capacity(self.cr.fix.len() + self.cr.epi.len() + self.cr.tails.len());
+        let mut split_end = Vector::<u32>::new();
+        let mut fix_e9 = Map::<u32, u32>::new(); // end_byte -> target_blk
+        let mut fix_jcc = Map::<u32, u32>::new(); // end_byte -> target_blk
+        let mut is_epi_end = Map::<u32, bool>::new();
+        for q in 0..self.cr.fix.len() {
+            let f = self.cr.fix[q];
+            let at = (f >> 32) as u32;
+            let tgt = (f & 0xFFFFFFFF) as u32;
+            known_j.push(at);
+            if at >= 1 && at + 4 <= body_n && self.c.b[(at - 1) as usize] == 0xE9 {
+                split_end.push(at + 4);
+                fix_e9.insert(at + 4, tgt);
+            } else if at >= 2 && at + 4 <= body_n && self.c.b[(at - 2) as usize] == 0x0F && (self.c.b[(at - 1) as usize] & 0xF0) == 0x80 {
+                fix_jcc.insert(at + 4, tgt);
+            }
+        }
+        for q in 0..self.cr.epi.len() {
+            let at = self.cr.epi[q];
+            known_j.push(at);
+            if at >= 1 && at + 4 <= body_n && self.c.b[(at - 1) as usize] == 0xE9 {
+                split_end.push(at + 4);
+                is_epi_end.insert(at + 4, true);
+            }
+        }
+        for q in 0..self.cr.tails.len() {
+            let at = (self.cr.tails[q] >> 32) as u32;
+            known_j.push(at);
+            if at >= 1 && at + 4 <= body_n && self.c.b[(at - 1) as usize] == 0xE9 {
+                split_end.push(at + 4);
+            }
+        }
+        if self.stop != NONE && self.stop > 0 && self.stop < body_n {
+            split_end.push(self.stop);
+        }
+        if split_end.len() < 2 {
+            return false;
+        }
+        known_j.sort();
+        split_end.sort();
+        let mut blk_starts = Vector::<u32>::new();
+        for k in 0..self.cr.blk_at.len() {
+            let at = self.cr.blk_at[k];
+            if at != NONE && at <= body_n {
+                blk_starts.push(at);
+            }
+        }
+        blk_starts.sort();
+        let mut c_lo = Vector::<u32>::new();
+        let mut c_hi = Vector::<u32>::new();
+        let mut cur_lo: u32 = 0;
+        for i in 0..split_end.len() {
+            let e = split_end[i];
+            if e <= cur_lo || e > body_n {
+                continue;
+            }
+            if e < body_n && blk_starts.binary_search(&e).is_err() {
+                continue;
+            }
+            c_lo.push(cur_lo);
+            c_hi.push(e);
+            cur_lo = e;
+        }
+        if cur_lo < body_n {
+            c_lo.push(cur_lo);
+            c_hi.push(body_n);
+        }
+        let nc = c_lo.len();
+        if nc < 3 {
+            return false;
+        }
+        // Abort if any internal non-`fix` jump crosses a chain boundary so relative disps stay invariant.
+        for ji in 0..self.c.jumps.len() {
+            let j = self.c.jumps[ji];
+            if j + 4 <= body_n && known_j.binary_search(&j).is_err() {
+                let disp = x::read32(&self.c.b, j) as i32;
+                let tgt = (j as i64 + 4 + disp as i64) as u32;
+                let c1 = x64_chain_of(&c_lo, j);
+                let c2 = x64_chain_of(&c_lo, tgt);
+                if c1 == NONE || c2 == NONE || c1 != c2 {
+                    return false;
+                }
+            }
+        }
+        let mut c_zone = Vector::<u8>::with_capacity(nc);
+        for _ in 0..nc {
+            c_zone.push(0);
+        }
+        // Pin the last chain if it falls through to the epilogue, or pick one chain ending in `jmp epilogue`.
+        let mut pin_last: usize = nc;
+        let last_hi = c_hi[nc - 1];
+        if fix_e9.get(&last_hi).is_none() && is_epi_end.get(&last_hi).is_none() && (self.stop == NONE || self.stop != last_hi) {
+            pin_last = nc - 1;
+        } else {
+            for c in 1..nc {
+                if is_epi_end.get(&c_hi[c]).is_some() {
+                    pin_last = c;
+                    break;
+                }
+            }
+        }
+        let mut succ1 = Vector::<u32>::new();
+        let mut succ2 = Vector::<u32>::new();
+        let mut in_deg0 = Vector::<u32>::new();
+        let mut has_pred2 = Vector::<bool>::new();
+        fill(&mut succ1, nc, pcfg::NONE);
+        fill(&mut succ2, nc, pcfg::NONE);
+        fill(&mut in_deg0, nc, 0u32);
+        fill(&mut has_pred2, nc, false);
+        for c in 0..nc {
+            let lo = c_lo[c];
+            let hi = c_hi[c];
+            if let Some(t2) = fix_e9.get(&hi) {
+                let tb = self.cr.blk_at[(*t2) as usize];
+                if tb != NONE && tb < body_n {
+                    let tc = x64_chain_start(&c_lo, tb);
+                    if tc != NONE && tc != c as u32 && tc != 0 && tc as usize != pin_last {
+                        succ1[c] = tc;
+                        in_deg0[tc as usize] += 1;
+                    }
+                }
+                if hi >= lo + 11 && blk_starts.binary_search(&(hi - 5)).is_err() {
+                    if let Some(t1) = fix_jcc.get(&(hi - 5)) {
+                        let tb1 = self.cr.blk_at[(*t1) as usize];
+                        if tb1 != NONE && tb1 < body_n {
+                            let tc1 = x64_chain_start(&c_lo, tb1);
+                            if tc1 != NONE && tc1 != c as u32 && tc1 != 0 && tc1 as usize != pin_last {
+                                succ2[c] = tc1;
+                                has_pred2[tc1 as usize] = true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                if is_epi_end.get(&hi).is_some() && hi >= lo + 11 && blk_starts.binary_search(&(hi - 5)).is_err() {
+                    if let Some(t1) = fix_jcc.get(&(hi - 5)) {
+                        let tb1 = self.cr.blk_at[(*t1) as usize];
+                        if tb1 != NONE && tb1 < body_n {
+                            let tc1 = x64_chain_start(&c_lo, tb1);
+                            if tc1 != NONE && tc1 != c as u32 && tc1 != 0 && tc1 as usize != pin_last {
+                                succ2[c] = tc1;
+                                has_pred2[tc1 as usize] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut placed = Vector::<bool>::new();
+        let mut in_deg = Vector::<u32>::new();
+        let mut order = Vector::<u32>::new();
+        if !pcfg::plan_order(
+            nc,
+            &c_lo,
+            &c_zone,
+            &succ1,
+            &succ2,
+            &in_deg0,
+            &has_pred2,
+            pcfg::NONE,
+            pin_last,
+            1i64 << 30,
+            &mut placed,
+            &mut in_deg,
+            &mut order,
+        ) {
+            return false;
+        }
+        let mut delta = Vector::<i64>::new();
+        fill(&mut delta, nc, 0i64);
+        let mut nb = Vector::<u8>::with_capacity(body_n as usize);
+        for oi in 0..nc {
+            let c = order[oi] as usize;
+            delta[c] = nb.len() as i64 - c_lo[c] as i64;
+            nb.extend_from_slice(self.c.b[c_lo[c] as usize..c_hi[c] as usize]);
+        }
+        for k in 0..self.cr.blk_at.len() {
+            let at = self.cr.blk_at[k];
+            if at != NONE && at < body_n {
+                self.cr.blk_at[k] = x64_map_chain(&c_lo, &delta, body_n, at);
+            }
+        }
+        for q in 0..self.cr.fix.len() {
+            let f = self.cr.fix[q];
+            let at = (f >> 32) as u32;
+            self.cr.fix[q] = x64_map_chain(&c_lo, &delta, body_n, at) as u64 << 32 | f & 0xFFFFFFFF;
+        }
+        for q in 0..self.cr.epi.len() {
+            self.cr.epi[q] = x64_map_chain(&c_lo, &delta, body_n, self.cr.epi[q]);
+        }
+        if self.cr.epi.len() > 1 {
+            self.cr.epi.sort();
+        }
+        for q in 0..self.cr.tails.len() {
+            let t = self.cr.tails[q];
+            let at = (t >> 32) as u32;
+            self.cr.tails[q] = x64_map_chain(&c_lo, &delta, body_n, at) as u64 << 32 | t & 0xFFFFFFFF;
+        }
+        for q in 0..self.cr.rels.len() {
+            let at = self.cr.rels[q].at;
+            if at < body_n {
+                self.cr.rels.index_mut(q).at = x64_map_chain(&c_lo, &delta, body_n, at);
+            }
+        }
+        for q in 0..self.cr.rows.len() {
+            let r = self.cr.rows[q];
+            let at = (r >> 32) as u32;
+            if at < body_n {
+                self.cr.rows[q] = x64_map_chain(&c_lo, &delta, body_n, at) as u64 << 32 | r & 0xFFFFFFFF;
+            }
+        }
+        for ji in 0..self.c.jumps.len() {
+            let j = self.c.jumps[ji];
+            if j < body_n {
+                self.c.jumps[ji] = x64_map_chain(&c_lo, &delta, body_n, j);
+            }
+        }
+        self.c.jumps.sort();
+        for q in 0..self.c.in_at.len() {
+            let at = self.c.in_at[q];
+            if at < body_n {
+                self.c.in_at[q] = x64_map_chain(&c_lo, &delta, body_n, at);
+            }
+        }
+        if self.stop != NONE && self.stop > 0 && self.stop <= body_n {
+            let c = x64_chain_of(&c_lo, self.stop - 1);
+            self.stop = (self.stop as i64 + delta[c as usize]) as u32;
+        }
+        self.c.b = nb;
+        return true;
+    }
+
+    // Post-emission x86-64 jump threading (`postcfg::resolve_fwd`) and conditional-branch inversion
+    // (`jcc T1; jmp T2; T1:` -> `j!cc T2; T1:`, marking the deleted `jmp` in `self.c.dead` for `Code::relax`).
+    fn postcfg_cleanup_branches(self: &mut Self) {
+        let p = unsafe &*self.cr.pkg;
+        let body_n = self.c.len();
+        if !p.tail || p.debug || self.cr.shrink || self.pm || self.cr.canary >= 0 || self.jt.len() != 0 || self.cjt.len() != 0 || (self.cr.opf & lv::OP_ASM) != 0 || body_n < 11 {
+            return;
+        }
+        let nb_blks = self.cr.blk_at.len();
+        if nb_blks == 0 || self.cr.fix.len() == 0 {
+            return;
+        }
+        // 1. Build forwarding map for single-`E9` forwarding blocks and thread all `fix` targets.
+        let mut blk_starts = Vector::<u32>::with_capacity(nb_blks);
+        for k in 0..nb_blks {
+            let at = self.cr.blk_at[k];
+            if at != NONE && at <= body_n {
+                blk_starts.push(at);
+            }
+        }
+        blk_starts.sort();
+        let mut e9_at = Map::<u32, u32>::new(); // op_byte -> fix_idx
+        for q in 0..self.cr.fix.len() {
+            let at = (self.cr.fix[q] >> 32) as u32;
+            if at >= 1 && at + 4 <= body_n && self.c.b[(at - 1) as usize] == 0xE9 {
+                e9_at.insert(at - 1, q as u32);
+            }
+        }
+        let mut fwd = Vector::<u32>::new();
+        fill(&mut fwd, nb_blks, pcfg::NONE);
+        for k in 0..nb_blks {
+            let at = self.cr.blk_at[k];
+            if at == NONE || at + 5 > body_n {
+                continue;
+            }
+            if let Some(fq) = e9_at.get(&at) {
+                let tgt = (self.cr.fix[(*fq) as usize] & 0xFFFFFFFF) as u32;
+                if tgt != k as u32 {
+                    fwd[k] = tgt;
+                }
+            }
+        }
+        for q in 0..self.cr.fix.len() {
+            let f = self.cr.fix[q];
+            let tgt = (f & 0xFFFFFFFF) as u32;
+            let nt = pcfg::resolve_fwd(&fwd, tgt);
+            if nt != tgt {
+                self.cr.fix[q] = f & ~0xFFFFFFFFu64 | nt as u64;
+            }
+        }
+        // 2. Invert `0F 8x rel32 (to T1); E9 rel32 (to T2); T1:` -> `0F 8(x^1) rel32 (to T2); T1:`.
+        let mut targets = Vector::<u32>::new();
+        targets.push(0);
+        for q in 0..self.cr.fix.len() {
+            let tgt = (self.cr.fix[q] & 0xFFFFFFFF) as u32;
+            if tgt < nb_blks as u32 {
+                let at = self.cr.blk_at[tgt as usize];
+                if at != NONE {
+                    targets.push(at);
+                }
+            }
+        }
+        let mut known_j = Vector::<u32>::with_capacity(self.cr.fix.len() + self.cr.epi.len() + self.cr.tails.len());
+        for q in 0..self.cr.fix.len() {
+            known_j.push((self.cr.fix[q] >> 32) as u32);
+        }
+        for q in 0..self.cr.epi.len() {
+            known_j.push(self.cr.epi[q]);
+        }
+        for q in 0..self.cr.tails.len() {
+            known_j.push((self.cr.tails[q] >> 32) as u32);
+        }
+        known_j.sort();
+        for ji in 0..self.c.jumps.len() {
+            let j = self.c.jumps[ji];
+            if j + 4 <= body_n && known_j.binary_search(&j).is_err() {
+                let disp = x::read32(&self.c.b, j) as i32;
+                let tgt = (j as i64 + 4 + disp as i64) as u32;
+                targets.push(tgt);
+            }
+        }
+        targets.sort();
+        let mut dead_fix = Vector::<bool>::new();
+        fill(&mut dead_fix, self.cr.fix.len(), false);
+        let mut any_dead = false;
+        for q in 0..self.cr.fix.len() {
+            if dead_fix[q] {
+                continue;
+            }
+            let f = self.cr.fix[q];
+            let d1 = (f >> 32) as u32;
+            let t1 = (f & 0xFFFFFFFF) as u32;
+            if d1 < 2 || d1 + 9 > body_n || self.c.b[(d1 - 2) as usize] != 0x0F || (self.c.b[(d1 - 1) as usize] & 0xF0) != 0x80 {
+                continue;
+            }
+            let j2_op = d1 + 4;
+            if targets.binary_search(&j2_op).is_ok() {
+                continue;
+            }
+            let t1_at = if t1 < nb_blks as u32 {
+                self.cr.blk_at[t1 as usize]
+            } else {
+                NONE
+            };
+            if t1_at != j2_op + 5 {
+                continue;
+            }
+            if let Some(q2_ref) = e9_at.get(&j2_op) {
+                let q2 = (*q2_ref) as usize;
+                if q2 == q || dead_fix[q2] {
+                    continue;
+                }
+                let d2 = j2_op + 1;
+                if self.c.dead.binary_search(&d1).is_ok() || self.c.dead.binary_search(&d2).is_ok() {
+                    continue;
+                }
+                let t2 = (self.cr.fix[q2] & 0xFFFFFFFF) as u32;
+                self.c.b[(d1 - 1) as usize] ^= 1;
+                self.cr.fix[q] = d1 as u64 << 32 | t2 as u64;
+                dead_fix[q2] = true;
+                self.c.dead.push(d2);
+                any_dead = true;
+            }
+        }
+        if any_dead {
+            self.c.dead.sort();
+            let mut wf: usize = 0;
+            for q in 0..self.cr.fix.len() {
+                if !dead_fix[q] {
+                    self.cr.fix[wf] = self.cr.fix[q];
+                    wf += 1;
+                }
+            }
+            self.cr.fix.truncate(wf);
         }
     }
 
@@ -11678,7 +12676,17 @@ extend Gen {
             self.cut(nc as usize - 5);
         }
         let mut rotated_to = Vector::<u32>::new();
+        self.postcfg_merge_tails();
+        if self.postcfg_reorder() {
+            while self.cr.epi.len() != 0 && self.cr.epi[self.cr.epi.len() - 1] + 4 == self.c.len() {
+                let _ = self.cr.epi.pop();
+                let _ = self.c.jumps.pop();
+                let nc = self.c.len();
+                self.cut(nc as usize - 5);
+            }
+        }
         self.rotate_latches(&mut rotated_to);
+        self.postcfg_cleanup_branches();
         // Microsoft x64 unwinds an rsp the prologue moves by constants only, or one a frame register gives
         // back: an over-aligned frame keeps the allocated frame's bottom in a callee-saved register the body
         // leaves alone (the unwind information's frame register), then aligns rsp.
@@ -17566,6 +18574,155 @@ const fn x64_find_u32(v: &Vector<u32>, key: u32) u32 {
         }
     }
     return NONE;
+}
+
+const fn x64_chain_start(c_lo: &Vector<u32>, pos: u32) u32 {
+    return x64_find_u32(c_lo, pos);
+}
+
+const fn x64_chain_of(c_lo: &Vector<u32>, pos: u32) u32 {
+    let mut lo: usize = 0;
+    let mut hi = c_lo.len();
+    while lo < hi {
+        let mid = lo + (hi - lo >> 1);
+        if c_lo[mid] <= pos {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return if lo == 0 {
+        NONE
+    } else {
+        (lo - 1) as u32
+    };
+}
+
+const fn x64_map_chain(c_lo: &Vector<u32>, delta: &Vector<i64>, body_n: u32, x: u32) u32 {
+    if x >= body_n {
+        return x;
+    }
+    let c = x64_chain_of(c_lo, x);
+    return (x as i64 + delta[c as usize]) as u32;
+}
+
+// Locate the `[rsp + disp]` displacement field inside encoded instruction bytes `b[at..end)`.
+// Returns `(ok, disp_byte_offset, disp_len)` verifying the existing displacement matches `want`.
+const fn x64_find_rsp_disp(b: []u8, at: u32, end: u32, want: i32) (bool, u32, u8) {
+    let mut p = at as usize;
+    let hi = end as usize;
+    if p >= hi || hi > b.len() {
+        return (false, 0, 0);
+    }
+    // Skip legacy operand-size / SSE repeat prefixes.
+    while p < hi && (b[p] == 0x66 || b[p] == 0xF2 || b[p] == 0xF3) {
+        p += 1;
+    }
+    if p >= hi {
+        return (false, 0, 0);
+    }
+    let b0 = b[p];
+    if b0 == 0xC5 {
+        p += 3; // 2-byte VEX + 1-byte opcode
+    } else if b0 == 0xC4 {
+        p += 4; // 3-byte VEX + 1-byte opcode
+    } else if b0 == 0x62 {
+        p += 5; // 4-byte EVEX + 1-byte opcode
+    } else {
+        if b0 >= 0x40 && b0 <= 0x4F {
+            p += 1;
+            if p >= hi {
+                return (false, 0, 0);
+            }
+        }
+        if b[p] == 0x0F {
+            p += 1;
+            if p >= hi {
+                return (false, 0, 0);
+            }
+            if b[p] == 0x38 || b[p] == 0x3A {
+                p += 2;
+            } else {
+                p += 1;
+            }
+        } else {
+            p += 1;
+        }
+    }
+    if p + 2 > hi {
+        return (false, 0, 0);
+    }
+    let modrm = b[p];
+    let md = modrm >> 6;
+    let rm = modrm & 7;
+    if rm != 4 || b[p + 1] != 0x24 {
+        return (false, 0, 0);
+    }
+    let dp = p + 2;
+    if md == 0 {
+        return (want == 0, dp as u32, 0);
+    }
+    if md == 1 {
+        if dp + 1 > hi {
+            return (false, 0, 0);
+        }
+        let cur = (b[dp] as i8) as i32;
+        return (cur == want, dp as u32, 1);
+    }
+    if md == 2 {
+        if dp + 4 > hi {
+            return (false, 0, 0);
+        }
+        let cur = (b[dp] as u32 | b[dp + 1] as u32 << 8 | b[dp + 2] as u32 << 16 | b[dp + 3] as u32 << 24) as i32;
+        return (cur == want, dp as u32, 4);
+    }
+    return (false, 0, 0);
+}
+
+// Decode an x86-64 integer immediate materialization (`mov r32, imm32`, `mov r64, simm32`, or
+// 10-byte `movabs r64, imm64`) at `b[at..end)` targeting `reg < 16`.
+// Returns `(ok, full_64bit_val, cost)` where `cost == 2` for 10-byte `movabs` and `1` otherwise.
+const fn x64_decode_mov_imm(b: []u8, at: u32, end: u32, reg: u8) (bool, u64, u8) {
+    let p = at as usize;
+    let hi = end as usize;
+    if p >= hi || hi > b.len() || reg >= 16 {
+        return (false, 0, 0);
+    }
+    let len = hi - p;
+    let lo3 = reg & 7;
+    if len == 10 {
+        let want_rex = if reg >= 8 {
+            0x49u8
+        } else {
+            0x48u8
+        };
+        if b[p] == want_rex && b[p + 1] == 0xB8 + lo3 {
+            let lo = b[p + 2] as u64 | b[p + 3] as u64 << 8 | b[p + 4] as u64 << 16 | b[p + 5] as u64 << 24;
+            let hiw = b[p + 6] as u64 | b[p + 7] as u64 << 8 | b[p + 8] as u64 << 16 | b[p + 9] as u64 << 24;
+            return (true, lo | hiw << 32, 2);
+        }
+    } else if len == 5 && reg < 8 {
+        if b[p] == 0xB8 + lo3 {
+            let v = b[p + 1] as u64 | b[p + 2] as u64 << 8 | b[p + 3] as u64 << 16 | b[p + 4] as u64 << 24;
+            return (true, v, 1);
+        }
+    } else if len == 6 && reg >= 8 {
+        if b[p] == 0x41 && b[p + 1] == 0xB8 + lo3 {
+            let v = b[p + 2] as u64 | b[p + 3] as u64 << 8 | b[p + 4] as u64 << 16 | b[p + 5] as u64 << 24;
+            return (true, v, 1);
+        }
+    } else if len == 7 {
+        let want_rex = if reg >= 8 {
+            0x49u8
+        } else {
+            0x48u8
+        };
+        if b[p] == want_rex && b[p + 1] == 0xC7 && b[p + 2] == 0xC0 + lo3 {
+            let u = b[p + 3] as u32 | b[p + 4] as u32 << 8 | b[p + 5] as u32 << 16 | b[p + 6] as u32 << 24;
+            return (true, ((u as i32) as i64) as u64, 1);
+        }
+    }
+    return (false, 0, 0);
 }
 
 const fn encode_mov_rr(out: &mut [u8; 8], sz: u8, dst: u8, src: u8) usize {

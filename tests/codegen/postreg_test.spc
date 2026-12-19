@@ -10,6 +10,7 @@ import lir::parse as lparse;
 import lir::verify as lver;
 import codegen::live as lv;
 import codegen::reggraph as rgraph;
+import codegen::postcfg as pcfg;
 import codegen::postreg as pr;
 import codegen::verify as cgv;
 import codegen::obj as ob;
@@ -217,6 +218,7 @@ fn postreg_fast_path_forwarding_dead_stores_promotion_and_dead_copies() {
         bad_slots: 0,
         has_spills: false,
         has_copies: false,
+        has_mats: false,
         want_liveness: false,
         allow_promote: true,
         allow_dead_pure: true,
@@ -383,6 +385,7 @@ fn postreg_fast_path_forwarding_dead_stores_promotion_and_dead_copies() {
         bad_slots: 0,
         has_spills: true,
         has_copies: true,
+        has_mats: false,
         want_liveness: false,
         allow_promote: true,
         allow_dead_pure: true,
@@ -804,6 +807,7 @@ fn postreg_wide_fp_call_hazard_case1_priority_and_copy_elim() {
         bad_slots: 0,
         has_spills: true,
         has_copies: true,
+        has_mats: false,
         want_liveness: false,
         allow_promote: true,
         allow_dead_pure: true,
@@ -1159,6 +1163,7 @@ fn postreg_cfg_back_copy_and_join_copy_elim() {
         bad_slots: 0,
         has_spills: false,
         has_copies: true,
+        has_mats: false,
         want_liveness: false,
         allow_promote: false,
         allow_dead_pure: true,
@@ -1711,4 +1716,431 @@ b0(v0: i64):
     assert(pool1.as_slice() == fresh1.as_slice(), "pooled wasm object 1 must match fresh object byte-for-byte");
     assert(pool2.as_slice() == fresh2.as_slice(), "pooled wasm object 2 must match fresh object byte-for-byte");
     assert(pool1_again.as_slice() == fresh1.as_slice(), "rebound wasm object 1 must match fresh object byte-for-byte");
+}
+
+@test
+fn postcfg_shared_primitives_and_x64_a64_tail_and_branch_cleanup() {
+    // 1. Direct unit test of `postcfg::resolve_fwd` (chain resolution + cycle stop).
+    let mut fwd = Vector::<u32>::new();
+    fwd.push(1); // 0 -> 1 -> 2
+    fwd.push(2);
+    fwd.push(pcfg::NONE);
+    fwd.push(4); // 3 <-> 4 cycle
+    fwd.push(3);
+    assert_eq(pcfg::resolve_fwd(&fwd, 0), 2u32);
+    assert_eq(pcfg::resolve_fwd(&fwd, 2), 2u32);
+    let cyc = pcfg::resolve_fwd(&fwd, 3);
+    assert(cyc == 3 || cyc == 4, "cycle in resolve_fwd must terminate safely");
+
+    // 2. Direct unit test of `postcfg::plan_order` (zone separation + greedy chaining).
+    let c_lo: []u32 = [0, 16, 32, 48];
+    let zone: []u8 = [0, 1, 0, 0];
+    let succ1: []u32 = [2, pcfg::NONE, 3, pcfg::NONE];
+    let succ2: []u32 = [pcfg::NONE, pcfg::NONE, pcfg::NONE, pcfg::NONE];
+    let in_deg0: []u32 = [0, 0, 1, 1];
+    let has_pred2: []bool = [false, false, false, false];
+    let mut placed = Vector::<bool>::new();
+    let mut in_deg = Vector::<u32>::new();
+    let mut order = Vector::<u32>::new();
+    assert(
+        pcfg::plan_order(
+            4,
+            c_lo,
+            zone,
+            succ1,
+            succ2,
+            in_deg0,
+            has_pred2,
+            pcfg::NONE,
+            4,
+            100000,
+            &mut placed,
+            &mut in_deg,
+            &mut order,
+        ),
+        "plan_order should reorder hot chains ahead of cold",
+    );
+    assert_eq(order.len(), 4usize);
+    assert_eq(order[0], 0u32);
+    assert_eq(order[1], 2u32);
+    assert_eq(order[2], 3u32);
+    assert_eq(order[3], 1u32);
+
+    // 3. Direct unit test of `postcfg::tail_bkey` and `postcfg::tail_push`.
+    let k1 = pcfg::tail_bkey(1, 0x1234, 0x5678);
+    let k2 = pcfg::tail_bkey(2, 0x1234, 0x5678);
+    assert(k1 != k2, "distinct targets must hash to distinct bucket keys");
+    let mut buckets = Map::<u64, u32>::new();
+    let mut c_info = Vector::<u64>::new();
+    let mut c_tkey = Vector::<u64>::new();
+    pcfg::tail_push(&mut c_info, &mut c_tkey, &mut buckets, k1, 1, 10, false);
+    pcfg::tail_push(&mut c_info, &mut c_tkey, &mut buckets, k1, 1, 20, true);
+    let h = *buckets.get(&k1).unwrap();
+    assert_eq(h, 1u32);
+    assert_eq((c_info[1] >> 32) as u32, 20u32);
+    assert_eq(c_info[1] >> 31 & 1u64, 1u64);
+    assert_eq((c_info[1] & 0x3FFFFFFFu64) as u32, 0u32);
+
+    // 4. End-to-end x86-64 and ARM64 codegen with identical branch tails jumping to the same join.
+    let src = M"(lir ptr 8
+sym @merge_and_thread fn global
+fn @merge_and_thread
+  sig (i64, i64, ptr) -> i64
+b0(v0: i64, v1: i64, v2: ptr):
+  v3 = icmp.eq v0, v1
+  br v3, b1, b2
+b1:
+  v4 = iconst.i64 19088743
+  v5 = add.i64 v0, v4
+  v6 = xor.i64 v5, v1
+  store v6, v2 align 3
+  v7 = add.i64 v6, v4
+  jmp b5(v7)
+b2:
+  v8 = icmp.ult v0, v1
+  br v8, b3, b4
+b3:
+  v9 = iconst.i64 19088743
+  v10 = add.i64 v0, v9
+  v11 = xor.i64 v10, v1
+  store v11, v2 align 3
+  v12 = add.i64 v11, v9
+  jmp b5(v12)
+b4:
+  v13 = sub.i64 v0, v1
+  store v13, v2 align 3
+  jmp b5(v13)
+b5(v14: i64):
+  v15 = xor.i64 v14, v0
+  v16 = add.i64 v15, v1
+  ret v16
+)";
+    let mut p_off = parse_pkg(src);
+    p_off.tail = false;
+    let mut p_on = parse_pkg(src);
+    p_on.tail = true;
+
+    let sym = p_on.find_symbol("merge_and_thread");
+    // x86-64 SysV: `tail = true` activates `postcfg` tail merging + branch cleanup and shrinks bytes.
+    let mut ox0 = ob::Obj::new();
+    let mut gx0 = x64gen::Gen::new(&p_off, &mut ox0, false);
+    assert(gx0.func(sym, false), "x64 tail=false compile failed");
+    let mut ox1 = ob::Obj::new();
+    let mut gx1 = x64gen::Gen::new(&p_on, &mut ox1, false);
+    assert(gx1.func(sym, false), "x64 tail=true compile failed");
+    assert(
+        ox1.secs[0].bytes.len() < ox0.secs[0].bytes.len(),
+        "x64 postcfg should shrink code size via tail merge / branch cleanup",
+    );
+
+    // ARM64: shared `postcfg::plan_order` + `tail_push` path compiles cleanly and shrinks code size.
+    let mut oa0 = ob::Obj::new();
+    let mut ga0 = a64gen::Gen::new(&p_off, &mut oa0, true, false);
+    assert(ga0.func(sym, false), "a64 tail=false compile failed");
+    let mut oa1 = ob::Obj::new();
+    let mut ga1 = a64gen::Gen::new(&p_on, &mut oa1, true, false);
+    assert(ga1.func(sym, false), "a64 tail=true compile failed");
+    assert(oa1.secs[0].bytes.len() <= oa0.secs[0].bytes.len(), "a64 postcfg must not grow code size");
+}
+
+@test
+fn postreg_partial_spill_compaction_plan_and_a64mir_rewrite() {
+    // 1. Direct unit test of `postreg::plan_spill_compact`: holes, 16B alignment + gap8 fill, and pairs.
+    let mut remap: [i32; 64] = [-1; 64];
+    let (sh1, top1) = pr::plan_spill_compact(1u64 << 0 | 1u64 << 2 | 1u64 << 4, 0, 0, 0, 0, 40, &mut remap);
+    assert(sh1, "should compact interior spill holes");
+    assert_eq(top1, 24u32);
+    assert_eq(remap[0], 0i32);
+    assert_eq(remap[2], 8i32);
+    assert_eq(remap[4], 16i32);
+
+    // 16B aligned vector spill at slot 2..3 (off 16..24) with 8B slot 0 (off 0) and 8B slot 4 (off 32):
+    // slot 4 packs into the 8B alignment gap at off 8, keeping slots 2..3 16B-aligned at 16..24!
+    let live2: u64 = 1u64 << 0 | 1u64 << 2 | 1u64 << 3 | 1u64 << 4;
+    let (sh2, top2) = pr::plan_spill_compact(live2, 1u64 << 2, 1u64 << 2, 0, 0, 40, &mut remap);
+    assert(sh2, "should shrink spill frame by packing 8B slot into alignment gap");
+    assert_eq(top2, 32u32);
+    assert_eq(remap[0], 0i32);
+    assert_eq(remap[2], 16i32);
+    assert_eq(remap[3], 24i32);
+    assert_eq(remap[4], 8i32);
+
+    // Pair at slots 2..3 with dead slots 0..1 shifts cleanly down to 0..8.
+    let (sh3, top3) = pr::plan_spill_compact(1u64 << 2 | 1u64 << 3, 1u64 << 2, 0, 0, 0, 32, &mut remap);
+    assert(sh3, "should shift surviving pair down");
+    assert_eq(top3, 16u32);
+    assert_eq(remap[2], 0i32);
+    assert_eq(remap[3], 8i32);
+
+    // 2. End-to-end ARM64 `a64mir::optimize` partial spill compaction:
+    //    slot [sp, #0] is dead/forwarded; slot [sp, #16] survives across an external `bl` (cannot promote
+    //    because all CSRs are live/saved=0 and caller-saved regs are clobbered by `bl`).
+    //    `optimize` must rewrite [sp, #16] -> [sp, #0] and report `new_spill_top == 8` (< 24).
+    let mut code = Vector::<u32>::new();
+    let mut flags = Vector::<u8>::new();
+    // str x0, [sp, #0]  (dead store to slot 0)
+    code.push(0xF90003E0u32);
+    flags.push(1); // block entry
+    // str x1, [sp, #16] (live store to slot 2; imm12 = 16/8 = 2 -> bits [21:10] = 2 << 10)
+    code.push(0xF9000BE1u32);
+    flags.push(0);
+    // bl #0 (call clobbers caller-saved x0..x18; pinned)
+    code.push(0x94000000u32);
+    flags.push(2); // PF_PIN
+    // ldr x0, [sp, #16] (reload surviving slot 2)
+    code.push(0xF9400BE0u32);
+    flags.push(0);
+    // ret
+    code.push(a64::RET);
+    flags.push(0);
+
+    let mut buf = a64mir::MirBuf::new();
+    buf.spill_lo = 0;
+    buf.spill_hi = 24;
+    buf.local_lo = 0;
+    buf.local_hi = 24;
+    buf.local_bad = 0;
+    buf.saved_csr = 0;
+    buf.dead_at_ret = ~1u64; // only x0 live at ret
+    buf.call_rd.resize_default(code.len());
+    buf.call_clob.resize_default(code.len());
+    buf.call_clob[2] = 0x4007FFFFu64; // x0..x18 + x30
+    let mut out = Vector::<u32>::new();
+    let mut remap_out = Vector::<u32>::new();
+    remap_out.resize_default(code.len() + 1);
+    assert(
+        a64mir::optimize(&mut buf, &code, &flags, &mut out, &mut remap_out),
+        "a64mir::optimize should eliminate dead slot 0 and compact slot 2",
+    );
+    assert(!buf.spill_cleared, "slot 2 must survive across call");
+    assert_eq(buf.new_spill_top, 8u32);
+    // Verify rewritten `str x1, [sp, #0]` (0xF90003E1) and `ldr x0, [sp, #0]` (0xF94003E0) in `out`.
+    let mut saw_str0 = false;
+    let mut saw_ldr0 = false;
+    for k in 0..out.len() {
+        if out[k] == 0xF90003E1u32 {
+            saw_str0 = true;
+        }
+        if out[k] == 0xF94003E0u32 {
+            saw_ldr0 = true;
+        }
+    }
+    assert(saw_str0 && saw_ldr0, "surviving [sp, #16] accesses must rewrite to [sp, #0]");
+}
+
+@test
+fn postreg_const_and_symaddr_cse_cfg_a64_and_x64() {
+    // 1. Direct `postreg::solve` CFG test:
+    //    b0 defines 2-inst const C in r1 -> loop b1 (with backedge b1 -> b1) does NOT clobber r1,
+    //    and rematerializes C into r2 (cost 2, span 2) and re-rematerializes C into r1 (cost 1, span 1).
+    //    `cse_mats` must rewrite r2's 2-inst chain to `ACT_CSE_MAT(r1)` + `ACT_DEL` and delete r1's dup!
+    let mut pb = pr::PostBuf::new();
+    let k_c = pr::mat_const_key(0x123456789ABCDEF0u64);
+    // b0: op 0..1 = movz+movk r1, C (span 2)
+    pb.ops.push(
+        pr::RegOp {
+            rd: 0,
+            wr: 1u64 << 1,
+            clob: 0,
+            smask: 0,
+            fl: pr::RF_MAT,
+            slot: pr::NO_SLOT,
+            reg: 1,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    pb.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 1,
+            wr: 1u64 << 1,
+            clob: 0,
+            smask: 0,
+            fl: 0,
+            slot: pr::NO_SLOT,
+            reg: 1,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    // b1 (loop): op 2..3 = movz+movk r2, C (span 2); op 4 = movz r1, C (same reg, span 1); op 5 = use r1+r2; op 6 = ret r0
+    pb.ops.push(
+        pr::RegOp {
+            rd: 0,
+            wr: 1u64 << 2,
+            clob: 0,
+            smask: 0,
+            fl: pr::RF_MAT,
+            slot: pr::NO_SLOT,
+            reg: 2,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    pb.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 2,
+            wr: 1u64 << 2,
+            clob: 0,
+            smask: 0,
+            fl: 0,
+            slot: pr::NO_SLOT,
+            reg: 2,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    pb.ops.push(
+        pr::RegOp {
+            rd: 0,
+            wr: 1u64 << 1,
+            clob: 0,
+            smask: 0,
+            fl: pr::RF_MAT,
+            slot: pr::NO_SLOT,
+            reg: 1,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    pb.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 1 | 1u64 << 2,
+            wr: 1u64 << 0,
+            clob: 0,
+            smask: 0,
+            fl: 0,
+            slot: pr::NO_SLOT,
+            reg: 0,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    pb.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 0,
+            wr: 0,
+            clob: 0,
+            smask: 0,
+            fl: pr::RF_RET,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 0,
+            _pad: 0,
+        },
+    );
+    let mkeys: []u64 = [k_c, 0, k_c, 0, k_c, 0, 0];
+    let mcosts: []u8 = [2, 0, 2, 0, 1, 0, 0];
+    let mspans: []u8 = [2, 0, 2, 0, 1, 0, 0];
+    for q in 0..7usize {
+        pb.mat_key.push(mkeys[q]);
+        pb.mat_cost.push(mcosts[q]);
+        pb.mat_span.push(mspans[q]);
+    }
+    pb.blocks.push(
+        pr::CfgBlock { lo: 0, hi: 2, succ0: pr::NONE, succ1: pr::NONE, term: pr::TERM_FALL, ind_entry: false },
+    );
+    pb.blocks.push(pr::CfgBlock { lo: 2, hi: 6, succ0: 1, succ1: pr::NONE, term: pr::TERM_COND, ind_entry: false });
+    pb.blocks.push(
+        pr::CfgBlock { lo: 6, hi: 7, succ0: pr::NONE, succ1: pr::NONE, term: pr::TERM_RET, ind_entry: false },
+    );
+    let cfg = pr::Cfg {
+        all_regs: ~0u64,
+        ret_live: 1u64 << 0,
+        gp_promo_pool: 0xFFFFu64,
+        fp_promo_pool: 0,
+        fp16_call_clob: 0,
+        caller_saved: 0xFFFFu64,
+        saved_csr: 0,
+        avoid_mask: 0,
+        bad_slots: 0,
+        has_spills: false,
+        has_copies: false,
+        has_mats: true,
+        want_liveness: false,
+        allow_promote: false,
+        allow_dead_pure: true,
+    };
+    assert(pr::solve(&mut pb, cfg), "cse_mats should optimize repeated loop materializations");
+    assert_eq(pb.mat_cse, 2u32);
+    assert_eq(pb.act[0], pr::ACT_NONE);
+    assert_eq(pb.act[1], pr::ACT_NONE);
+    assert_eq(pb.act[2], pr::ACT_CSE_MAT);
+    assert_eq(pb.act_reg[2], 1u8);
+    assert_eq(pb.act[3], pr::ACT_DEL);
+    assert_eq(pb.act[4], pr::ACT_DEL);
+
+    // 2. ARM64 `a64mir::optimize` direct test: repeated `movz+movk` in x1 and x2 + repeated `adrp+add`.
+    let mut code = Vector::<u32>::new();
+    let mut flags = Vector::<u8>::new();
+    // movz x1, #0x5678
+    code.push(0xD28ACF01u32);
+    flags.push(1);
+    // movk x1, #0x1234, lsl #16
+    code.push(0xF2A24681u32);
+    flags.push(0);
+    // movz x2, #0x5678 (same 32-bit constant into x2 -> should CSE to `mov x2, x1`!)
+    code.push(0xD28ACF02u32);
+    flags.push(0);
+    // movk x2, #0x1234, lsl #16
+    code.push(0xF2A24682u32);
+    flags.push(0);
+    // add x0, x1, x2
+    code.push(0x8B020020u32);
+    flags.push(0);
+    // ret
+    code.push(a64::RET);
+    flags.push(0);
+
+    let mut buf = a64mir::MirBuf::new();
+    buf.dead_at_ret = ~1u64;
+    let mut out = Vector::<u32>::new();
+    let mut remap = Vector::<u32>::new();
+    remap.resize_default(code.len() + 1);
+    assert(
+        a64mir::optimize(&mut buf, &code, &flags, &mut out, &mut remap),
+        "a64mir::optimize should CSE repeated movz+movk chain",
+    );
+    assert(out.len() < code.len(), "CSE should shrink movz+movk pair down to a single mov or direct add");
+
+    // 3. ARM64 `adrp+add` CSE with `drop_rel_at`:
+    let mut scode = Vector::<u32>::new();
+    let mut sflags = Vector::<u8>::new();
+    // adrp x1, sym@PAGE ; add x1, x1, sym@PAGEOFF
+    scode.push(0x90000001u32);
+    sflags.push(3); // block entry + pinned
+    scode.push(0x91000021u32);
+    sflags.push(2); // pinned
+    // adrp x2, sym@PAGE ; add x2, x2, sym@PAGEOFF (duplicate symbol address!)
+    scode.push(0x90000002u32);
+    sflags.push(2);
+    scode.push(0x91000042u32);
+    sflags.push(2);
+    // add x0, x1, x2 ; ret
+    scode.push(0x8B020020u32);
+    sflags.push(0);
+    scode.push(a64::RET);
+    sflags.push(0);
+    let mut sbuf = a64mir::MirBuf::new();
+    sbuf.dead_at_ret = ~1u64;
+    sbuf.sym_mat_key.resize_default(scode.len());
+    let sk = pr::mat_sym_key(7, 16);
+    sbuf.sym_mat_key[0] = sk;
+    sbuf.sym_mat_key[2] = sk;
+    let mut sout = Vector::<u32>::new();
+    let mut sremap = Vector::<u32>::new();
+    sremap.resize_default(scode.len() + 1);
+    assert(
+        a64mir::optimize(&mut sbuf, &scode, &sflags, &mut sout, &mut sremap),
+        "a64mir::optimize should CSE duplicate adrp+add pair",
+    );
+    assert(sout.len() < scode.len(), "duplicate adrp+add should shrink");
+    assert_eq(sbuf.drop_rel_at.len(), 2usize);
 }

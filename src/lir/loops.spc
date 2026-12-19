@@ -18490,9 +18490,6 @@ extend LoopOpt {
         if self.grev || self.hn.len() != 0 || self.ginv.len() != 0 || self.cap_len.len() != 0 || self.gx.len() == 0 || self.gcond != C_ULE {
             return false;
         }
-        if b.rels.len() == 0 && b.field_rels.len() == 0 {
-            return false;
-        }
         for k in 0..self.gx.len() {
             let x = self.gx[k];
             let y = self.gy[k];
@@ -22324,7 +22321,7 @@ extend LoopOpt {
     // or a carried modular-step `rem <= r0 + k`) over `T` trips with `acc0 + max_sum <= type_max`, rewrite
     // `O_ADDO` to `O_ADD nuw` and fold every `O_BR` on its overflow flag to `O_JMP` to the non-trap target.
     fn prove_bounded_addo(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32) bool {
-        let (ok, is_top, entry_ed, back_ed, back_is_b, _) = self.linear_trap_loop(b, h, p, u);
+        let (ok, is_top, entry_ed, back_ed, back_is_b, _) = self.linear_trap_chain(b, h, p, u, false);
         if !ok {
             return false;
         }
@@ -22370,15 +22367,28 @@ extend LoopOpt {
                 not_cc(cmp.aux)
             };
             let mut bound_v = VNONE;
-            if cmp.a == cmp_lhs && (cc == C_ULT || cc == C_NE) && is_const(b, cmp.b) {
+            let mut is_ne = false;
+            if cmp.a == cmp_lhs && (cc == C_ULT || cc == C_NE) {
                 bound_v = cmp.b;
-            } else if cmp.b == cmp_lhs && (cc == C_UGT || cc == C_NE) && is_const(b, cmp.a) {
+                is_ne = cc == C_NE;
+            } else if cmp.b == cmp_lhs && (cc == C_UGT || cc == C_NE) {
                 bound_v = cmp.a;
+                is_ne = cc == C_NE;
             }
             if bound_v == VNONE {
                 continue;
             }
-            let nb_val = raw_const(b, bound_v) & max_v;
+            let nb_val = if is_const(b, bound_v) {
+                raw_const(b, bound_v) & max_v
+            } else if !is_ne || start == 0 {
+                let ub = Self::value_ubound(b, p, bound_v, 4);
+                if ub >= max_v {
+                    continue;
+                }
+                ub
+            } else {
+                continue;
+            };
             if nb_val > start {
                 iv = pv;
                 iv_ty = ty;
@@ -22401,7 +22411,7 @@ extend LoopOpt {
             }
             let init_v = b.edge_arg(entry_ed, q);
             let nx = b.edge_arg(back_ed, q);
-            if !is_const(b, init_v) || nx == VNONE || (nx & (VPARAM | VFLAG)) != 0 {
+            if nx == VNONE || (nx & (VPARAM | VFLAG)) != 0 {
                 continue;
             }
             let nt = b.insts[nx as usize];
@@ -22413,7 +22423,15 @@ extend LoopOpt {
             }
             let step = ast::pick(nt.a == acc, nt.b, nt.a);
             let max_v = mask_of(type_bits(ty, 8));
-            let acc0 = (raw_const(b, init_v) & max_v) as u128;
+            let acc0_u64 = if is_const(b, init_v) {
+                raw_const(b, init_v) & max_v
+            } else {
+                Self::value_ubound(b, p, init_v, 4)
+            };
+            if acc0_u64 > max_v {
+                continue;
+            }
+            let acc0 = acc0_u64 as u128;
             let max_u128 = max_v as u128;
             let mut bound_ok = false;
             let mut max_sum: u128 = 0;
@@ -22483,6 +22501,16 @@ extend LoopOpt {
                                 }
                             }
                         }
+                    }
+                }
+            }
+            if !bound_ok {
+                let s_ub = Self::value_ubound(b, p, step, 4);
+                if s_ub < max_v {
+                    let c = s_ub as u128;
+                    if c == 0 || t128 <= (max_u128 - acc0) / c {
+                        max_sum = t128 * c;
+                        bound_ok = true;
                     }
                 }
             }
@@ -22563,51 +22591,166 @@ extend LoopOpt {
         return changed;
     }
 
-    // Static unsigned upper bound for a non-negative summand `v` (`u64::MAX` when unknown). Recognizes
-    // constants, `zext` from narrower widths, bitwise `and` masks, `lshr`, `|a - b|` via signed `select`,
-    // `a >u b ? a - b : b - a`, and bounded `select` arms.
-    fn step_ubound(b: &Body, v: Value, depth: u32) u64 {
-        if depth == 0 || v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+    // Static unsigned upper bound for a non-negative summand `v` (`u64::MAX` when unknown).
+    const fn step_ubound(b: &Body, v: Value, depth: u32) u64 {
+        return Self::value_ubound(b, NONE, v, depth);
+    }
+
+    // Proved unsigned upper bound for integer value `v` (`u64::MAX` when unknown), combining
+    // `Body.bools`, `Body.ranges`, `Body.field_ranges`, dominating `O_ASSUME` in block 0 / preheader
+    // `p`, and structural bounds (`iconst`, `zext`, `and`, `urem`, `lshr`, `|a - b|`, `select`).
+    const fn value_ubound(b: &Body, p: u32, v: Value, depth: u32) u64 {
+        if depth == 0 || v == VNONE || (v & VFLAG) != 0 {
             return u64::MAX;
+        }
+        let ty = b.type_of(v);
+        if !is_int(ty) || ty == T_I128 || is_vec(ty) {
+            return u64::MAX;
+        }
+        let bits = type_bits(ty, 8);
+        let max_v = mask_of(bits);
+        let mut best = u64::MAX;
+        // 1. Entry parameter ranges & bools.
+        let pk = entry_param_idx(b, v);
+        if pk != NONE {
+            if pk < 64 && (b.bools >> pk as u64 & 1) != 0 {
+                best = best.min(1);
+            }
+            let mut k: usize = 0;
+            while k + 2 < b.ranges.len() {
+                let hdr = b.ranges[k];
+                if hdr >> 1 == pk as u64 {
+                    if (hdr & 1) == 0 {
+                        best = best.min(b.ranges[k + 2] & max_v);
+                    } else if b.ranges[k + 1] as i64 >= 0 {
+                        best = best.min(b.ranges[k + 2] & max_v);
+                    }
+                }
+                k += 3;
+            }
+        }
+        // 2. Entry field ranges (e.g. slice length or struct bound from `requires`).
+        if b.field_ranges.len() != 0 && pk == NONE {
+            let (ef, fk, foff, fmty) = entry_field_of(b, v);
+            if ef && fmty == ty {
+                let mut k: usize = 0;
+                while k + 2 < b.field_ranges.len() {
+                    let head = b.field_ranges[k];
+                    if (head >> 40) as u32 == fk && (head >> 8 & 0xFFFFFFFF) as u32 == foff && (head >> 1 & 0x7F) as u8 == fmty {
+                        if (head & 1) == 0 {
+                            best = best.min(b.field_ranges[k + 2] & max_v);
+                        } else if b.field_ranges[k + 1] as i64 >= 0 {
+                            best = best.min(b.field_ranges[k + 2] & max_v);
+                        }
+                    }
+                    k += 3;
+                }
+            }
+        }
+        // 3. Dominating `O_ASSUME(AK_COND, icmp)` in block 0 and preheader `p`.
+        for pass in 0..2u32 {
+            let blk = if pass == 0 {
+                0u32
+            } else if p != NONE && p != 0 && p as usize < b.blocks.len() {
+                p
+            } else {
+                continue;
+            };
+            if blk as usize >= b.blocks.len() {
+                continue;
+            }
+            let bk = b.blocks[blk as usize];
+            for ii in bk.start..bk.start + bk.len {
+                let at = b.insts[ii as usize];
+                if at.op != O_ASSUME || at.aux != AK_COND || at.a == VNONE || (at.a & (VPARAM | VFLAG)) != 0 {
+                    continue;
+                }
+                let cmp = b.insts[at.a as usize];
+                if cmp.op != O_ICMP {
+                    continue;
+                }
+                if cmp.a == v && is_const(b, cmp.b) {
+                    let c = raw_const(b, cmp.b) & max_v;
+                    if cmp.aux == C_ULE || cmp.aux == C_EQ {
+                        best = best.min(c);
+                    } else if cmp.aux == C_ULT && c > 0 {
+                        best = best.min(c - 1);
+                    } else if (cmp.aux == C_SLE || cmp.aux == C_SLT) && sign_extend(c, bits) >= 0 && assumed_ge_zero(
+                        b,
+                        p,
+                        v,
+                    ) {
+                        let sc = sign_extend(c, bits) as u64;
+                        if cmp.aux == C_SLE {
+                            best = best.min(sc);
+                        } else if sc > 0 {
+                            best = best.min(sc - 1);
+                        }
+                    }
+                } else if cmp.b == v && is_const(b, cmp.a) {
+                    let c = raw_const(b, cmp.a) & max_v;
+                    if cmp.aux == C_UGE || cmp.aux == C_EQ {
+                        best = best.min(c);
+                    } else if cmp.aux == C_UGT && c > 0 {
+                        best = best.min(c - 1);
+                    } else if (cmp.aux == C_SGE || cmp.aux == C_SGT) && sign_extend(c, bits) >= 0 && assumed_ge_zero(
+                        b,
+                        p,
+                        v,
+                    ) {
+                        let sc = sign_extend(c, bits) as u64;
+                        if cmp.aux == C_SGE {
+                            best = best.min(sc);
+                        } else if sc > 0 {
+                            best = best.min(sc - 1);
+                        }
+                    }
+                }
+            }
+        }
+        if (v & VPARAM) != 0 {
+            return best;
         }
         let t = b.insts[v as usize];
-        if !is_int(t.ty) || t.ty == T_I128 || is_vec(t.ty) {
-            return u64::MAX;
-        }
-        let bits = type_bits(t.ty, 8);
-        let max_v = mask_of(bits);
         if t.op == O_ICONST {
-            return raw_const(b, v) & max_v;
+            return best.min(raw_const(b, v) & max_v);
         }
         if t.op == O_ZEXT {
             let st = b.type_of(t.a);
             if is_int(st) && !is_vec(st) {
-                return mask_of(type_bits(st, 8));
+                let zm = mask_of(type_bits(st, 8));
+                let inner = Self::value_ubound(b, p, t.a, depth - 1);
+                return best.min(zm.min(inner));
             }
-            return u64::MAX;
+            return best;
         }
         if t.op == O_AND {
             if is_const(b, t.a) {
-                return raw_const(b, t.a) & max_v;
+                return best.min(raw_const(b, t.a) & max_v);
             }
             if is_const(b, t.b) {
-                return raw_const(b, t.b) & max_v;
+                return best.min(raw_const(b, t.b) & max_v);
             }
-            return u64::MAX;
+            return best;
+        }
+        if t.op == O_UREM && is_const(b, t.b) {
+            let c = raw_const(b, t.b) & max_v;
+            if c > 0 {
+                return best.min(c - 1);
+            }
+            return best;
         }
         if t.op == O_LSHR && is_const(b, t.b) {
             let sh = raw_const(b, t.b);
             if sh < bits as u64 {
-                return max_v >> sh;
+                return best.min(max_v >> sh);
             }
-            return u64::MAX;
+            return best;
         }
         if t.op == O_SELECT && t.a != VNONE && (t.a & (VPARAM | VFLAG)) == 0 {
             let c = b.insts[t.a as usize];
             if c.op == O_ICMP && bits >= 2 {
                 let half = 1u64 << (bits - 1) as u64;
-                // `d = a - b` with `0 <= a <= Ma < 2^(bits-1)` and `0 <= b <= Mb < 2^(bits-1)`:
-                // `select(d <s 0, -d, d)` (or equivalent polarity) equals `|a - b| <= max(Ma, Mb)`.
                 let (d_val, neg_true) = if is_const(b, c.b) && raw_const(b, c.b) == 0 && (c.aux == C_SLT || c.aux == C_SLE) {
                     (c.a, true)
                 } else if is_const(b, c.b) && raw_const(b, c.b) == 0 && (c.aux == C_SGT || c.aux == C_SGE) {
@@ -22630,35 +22773,120 @@ extend LoopOpt {
                         ) && raw_const(b, nt.a) == 0;
                         if is_neg {
                             let dt = b.insts[d_val as usize];
-                            let ma = Self::step_ubound(b, dt.a, depth - 1);
-                            let mb = Self::step_ubound(b, dt.b, depth - 1);
+                            let ma = Self::value_ubound(b, p, dt.a, depth - 1);
+                            let mb = Self::value_ubound(b, p, dt.b, depth - 1);
                             if ma < half && mb < half {
-                                return ma.max(mb);
+                                return best.min(ma.max(mb));
                             }
                         }
                     }
                 }
-                // Unsigned `a >u b ? a - b : b - a` (or `>=`, `<`, `<=`) -> `max(Ma, Mb)`.
                 if (c.aux == C_UGT || c.aux == C_UGE || c.aux == C_ULT || c.aux == C_ULE) && t.b != VNONE && t.c != VNONE && (t.b & (VPARAM | VFLAG)) == 0 && (t.c & (VPARAM | VFLAG)) == 0 {
                     let gt = c.aux == C_UGT || c.aux == C_UGE;
                     let ab = b.insts[ast::pick(gt, t.b, t.c) as usize];
                     let ba = b.insts[ast::pick(gt, t.c, t.b) as usize];
                     if ab.op == O_SUB && ba.op == O_SUB && ab.a == c.a && ab.b == c.b && ba.a == c.b && ba.b == c.a {
-                        let ma = Self::step_ubound(b, c.a, depth - 1);
-                        let mb = Self::step_ubound(b, c.b, depth - 1);
+                        let ma = Self::value_ubound(b, p, c.a, depth - 1);
+                        let mb = Self::value_ubound(b, p, c.b, depth - 1);
                         if ma != u64::MAX && mb != u64::MAX {
-                            return ma.max(mb);
+                            return best.min(ma.max(mb));
                         }
                     }
                 }
             }
-            let ub_b = Self::step_ubound(b, t.b, depth - 1);
-            let ub_c = Self::step_ubound(b, t.c, depth - 1);
+            let ub_b = Self::value_ubound(b, p, t.b, depth - 1);
+            let ub_c = Self::value_ubound(b, p, t.c, depth - 1);
             if ub_b != u64::MAX && ub_c != u64::MAX {
-                return ub_b.max(ub_c);
+                return best.min(ub_b.max(ub_c));
             }
         }
-        return u64::MAX;
+        return best;
+    }
+
+    // Proved unsigned lower bound for integer value `v` (`0` when unknown).
+    const fn value_lbound(b: &Body, p: u32, v: Value) u64 {
+        if v == VNONE || (v & VFLAG) != 0 {
+            return 0;
+        }
+        let ty = b.type_of(v);
+        if !is_int(ty) || ty == T_I128 || is_vec(ty) {
+            return 0;
+        }
+        let max_v = mask_of(type_bits(ty, 8));
+        if is_const(b, v) {
+            return raw_const(b, v) & max_v;
+        }
+        let mut best: u64 = 0;
+        let pk = entry_param_idx(b, v);
+        if pk != NONE {
+            let mut k: usize = 0;
+            while k + 2 < b.ranges.len() {
+                let hdr = b.ranges[k];
+                if hdr >> 1 == pk as u64 {
+                    if (hdr & 1) == 0 {
+                        best = best.max(b.ranges[k + 1] & max_v);
+                    } else if b.ranges[k + 1] as i64 >= 0 {
+                        best = best.max(b.ranges[k + 1] & max_v);
+                    }
+                }
+                k += 3;
+            }
+        } else if b.field_ranges.len() != 0 {
+            let (ef, fk, foff, fmty) = entry_field_of(b, v);
+            if ef && fmty == ty {
+                let mut k: usize = 0;
+                while k + 2 < b.field_ranges.len() {
+                    let head = b.field_ranges[k];
+                    if (head >> 40) as u32 == fk && (head >> 8 & 0xFFFFFFFF) as u32 == foff && (head >> 1 & 0x7F) as u8 == fmty {
+                        if (head & 1) == 0 {
+                            best = best.max(b.field_ranges[k + 1] & max_v);
+                        } else if b.field_ranges[k + 1] as i64 >= 0 {
+                            best = best.max(b.field_ranges[k + 1] & max_v);
+                        }
+                    }
+                    k += 3;
+                }
+            }
+        }
+        for pass in 0..2u32 {
+            let blk = if pass == 0 {
+                0u32
+            } else if p != NONE && p != 0 && p as usize < b.blocks.len() {
+                p
+            } else {
+                continue;
+            };
+            if blk as usize >= b.blocks.len() {
+                continue;
+            }
+            let bk = b.blocks[blk as usize];
+            for ii in bk.start..bk.start + bk.len {
+                let at = b.insts[ii as usize];
+                if at.op != O_ASSUME || at.aux != AK_COND || at.a == VNONE || (at.a & (VPARAM | VFLAG)) != 0 {
+                    continue;
+                }
+                let cmp = b.insts[at.a as usize];
+                if cmp.op != O_ICMP {
+                    continue;
+                }
+                if cmp.a == v && is_const(b, cmp.b) {
+                    let c = raw_const(b, cmp.b) & max_v;
+                    if cmp.aux == C_UGE || cmp.aux == C_EQ {
+                        best = best.max(c);
+                    } else if cmp.aux == C_UGT && c < max_v {
+                        best = best.max(c + 1);
+                    }
+                } else if cmp.b == v && is_const(b, cmp.a) {
+                    let c = raw_const(b, cmp.a) & max_v;
+                    if cmp.aux == C_ULE || cmp.aux == C_EQ {
+                        best = best.max(c);
+                    } else if cmp.aux == C_ULT && c < max_v {
+                        best = best.max(c + 1);
+                    }
+                }
+            }
+        }
+        return best;
     }
 
     // Find a `+1` unsigned IV `(iv, iv_ty, j0, bound)` in a `linear_trap_chain` loop.
@@ -26049,51 +26277,99 @@ const fn assumed_rel_holds(b: &Body, p: u32, v1: Value, v2: Value, signed: bool,
             }
         }
     }
-    if b.field_rels.len() == 0 {
-        return false;
+    if b.field_rels.len() != 0 {
+        let (ef1, fk1, off1, mty1) = if p1 == NONE {
+            entry_field_of(b, v1)
+        } else {
+            (false, p1, 0u32, b.type_of(v1))
+        };
+        let (ef2, fk2, off2, mty2) = if p2 == NONE {
+            entry_field_of(b, v2)
+        } else {
+            (false, p2, 0u32, b.type_of(v2))
+        };
+        if !(p1 == NONE && !ef1 || p2 == NONE && !ef2 || mty1 != mty2 || mty1 == T_NONE) {
+            for x in 0..b.field_rels.len() / 2 {
+                let w0 = b.field_rels[2 * x];
+                let w1 = b.field_rels[2 * x + 1];
+                if (w0 >> 9 & 0x7F) as u8 != mty1 {
+                    continue;
+                }
+                let rf1 = (w0 & FREL_IS_FIELD) != 0;
+                let rf2 = (w1 & FREL_IS_FIELD) != 0;
+                let rk1 = (w0 >> FREL_K_SHIFT & FREL_K_MASK) as u32;
+                let rk2 = (w1 >> FREL_K_SHIFT & FREL_K_MASK) as u32;
+                let ro1 = (w0 >> FREL_OFF_SHIFT & FREL_OFF_MASK) as u32;
+                let ro2 = (w1 >> FREL_OFF_SHIFT & FREL_OFF_MASK) as u32;
+                let sg = (w0 >> 8 & 1) != 0;
+                let op = w0 & 0xFF;
+                let m_fwd = rf1 == ef1 && rk1 == fk1 && (!rf1 || ro1 == off1) && rf2 == ef2 && rk2 == fk2 && (!rf2 || ro2 == off2);
+                if m_fwd {
+                    if !need_strict && op == REL_EQ {
+                        return true;
+                    }
+                    let ok_op = op == REL_LT || !need_strict && op == REL_LE;
+                    if ok_op && (sg == signed || !signed && sg && assumed_ge_zero(b, p, v1)) {
+                        return true;
+                    }
+                } else if !need_strict && op == REL_EQ {
+                    let m_rev = rf1 == ef2 && rk1 == fk2 && (!rf1 || ro1 == off2) && rf2 == ef1 && rk2 == fk1 && (!rf2 || ro2 == off1);
+                    if m_rev {
+                        return true;
+                    }
+                }
+            }
+        }
     }
-    let (ef1, fk1, off1, mty1) = if p1 == NONE {
-        entry_field_of(b, v1)
-    } else {
-        (false, p1, 0u32, b.type_of(v1))
-    };
-    if p1 == NONE && !ef1 {
-        return false;
-    }
-    let (ef2, fk2, off2, mty2) = if p2 == NONE {
-        entry_field_of(b, v2)
-    } else {
-        (false, p2, 0u32, b.type_of(v2))
-    };
-    if p2 == NONE && !ef2 || mty1 != mty2 || mty1 == T_NONE {
-        return false;
-    }
-    for x in 0..b.field_rels.len() / 2 {
-        let w0 = b.field_rels[2 * x];
-        let w1 = b.field_rels[2 * x + 1];
-        if (w0 >> 9 & 0x7F) as u8 != mty1 {
+    // Check dominating `O_ASSUME(AK_COND, icmp)` in block 0 / preheader `p` directly relating `v1` and `v2`.
+    for pass in 0..2u32 {
+        let blk = if pass == 0 {
+            0u32
+        } else if p != NONE && p != 0 && p as usize < b.blocks.len() {
+            p
+        } else {
+            continue;
+        };
+        if blk as usize >= b.blocks.len() {
             continue;
         }
-        let rf1 = (w0 & FREL_IS_FIELD) != 0;
-        let rf2 = (w1 & FREL_IS_FIELD) != 0;
-        let rk1 = (w0 >> FREL_K_SHIFT & FREL_K_MASK) as u32;
-        let rk2 = (w1 >> FREL_K_SHIFT & FREL_K_MASK) as u32;
-        let ro1 = (w0 >> FREL_OFF_SHIFT & FREL_OFF_MASK) as u32;
-        let ro2 = (w1 >> FREL_OFF_SHIFT & FREL_OFF_MASK) as u32;
-        let sg = (w0 >> 8 & 1) != 0;
-        let op = w0 & 0xFF;
-        let m_fwd = rf1 == ef1 && rk1 == fk1 && (!rf1 || ro1 == off1) && rf2 == ef2 && rk2 == fk2 && (!rf2 || ro2 == off2);
-        if m_fwd {
-            if !need_strict && op == REL_EQ {
-                return true;
+        let bk = b.blocks[blk as usize];
+        for ii in bk.start..bk.start + bk.len {
+            let at = b.insts[ii as usize];
+            if at.op != O_ASSUME || at.aux != AK_COND || at.a == VNONE || (at.a & (VPARAM | VFLAG)) != 0 {
+                continue;
             }
-            let ok_op = op == REL_LT || !need_strict && op == REL_LE;
-            if ok_op && (sg == signed || !signed && sg && assumed_ge_zero(b, p, v1)) {
-                return true;
+            let cmp = b.insts[at.a as usize];
+            if cmp.op != O_ICMP {
+                continue;
             }
-        } else if !need_strict && op == REL_EQ {
-            let m_rev = rf1 == ef2 && rk1 == fk2 && (!rf1 || ro1 == off2) && rf2 == ef1 && rk2 == fk1 && (!rf2 || ro2 == off1);
-            if m_rev {
+            if cmp.a == v1 && cmp.b == v2 {
+                if !need_strict && cmp.aux == C_EQ {
+                    return true;
+                }
+                let ok_u = cmp.aux == C_ULT || !need_strict && cmp.aux == C_ULE;
+                let ok_s = cmp.aux == C_SLT || !need_strict && cmp.aux == C_SLE;
+                if !signed && ok_u || signed && ok_s || !signed && ok_s && assumed_ge_zero(b, p, v1) {
+                    return true;
+                }
+            } else if cmp.a == v2 && cmp.b == v1 {
+                if !need_strict && cmp.aux == C_EQ {
+                    return true;
+                }
+                let ok_u = cmp.aux == C_UGT || !need_strict && cmp.aux == C_UGE;
+                let ok_s = cmp.aux == C_SGT || !need_strict && cmp.aux == C_SGE;
+                if !signed && ok_u || signed && ok_s || !signed && ok_s && assumed_ge_zero(b, p, v1) {
+                    return true;
+                }
+            }
+        }
+    }
+    // Unsigned interval separation via `Body.ranges`, `Body.field_ranges`, constants, and `O_ASSUME`.
+    if !signed {
+        let ub1 = LoopOpt::value_ubound(b, p, v1, 3);
+        if ub1 != u64::MAX {
+            let lb2 = LoopOpt::value_lbound(b, p, v2);
+            if need_strict && ub1 < lb2 || !need_strict && ub1 <= lb2 {
                 return true;
             }
         }

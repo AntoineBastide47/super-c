@@ -32,6 +32,7 @@ pub(package) const RF_UNKNOWN_MEM: u16 = 2048;
 pub(package) const RF_PROMOTE_OK: u16 = 4096;
 pub(package) const RF_FWD_OK: u16 = 8192;
 pub(package) const RF_FULL_COPY: u16 = 16384;
+pub(package) const RF_MAT: u16 = 32768;
 
 // Block terminator kinds (`CfgBlock.term`).
 pub(package) const TERM_FALL: u8 = 0;
@@ -50,6 +51,28 @@ pub(package) const ACT_HALF_ST1: u8 = 4; // narrow pair store to first slot only
 pub(package) const ACT_HALF_ST2: u8 = 5; // narrow pair store to second slot only
 pub(package) const ACT_PROMO_ST: u8 = 6; // replace spill store with `mov act_reg, reg`
 pub(package) const ACT_PROMO_LD: u8 = 7; // replace spill load with `mov reg, act_reg`
+pub(package) const ACT_CSE_MAT: u8 = 8; // replace materialization with `mov reg, act_reg`
+
+/// Deterministic non-zero 64-bit key for an integer constant materialization.
+pub(package) const fn mat_const_key(val: u64) u64 {
+    let h = (val ^ 0x517CC1B727220A95u64).wrapping_mul(0x9E3779B97F4A7C15u64) ^ val >> 31;
+    return if h == 0 {
+        1u64
+    } else {
+        h | 1u64
+    };
+}
+
+/// Deterministic non-zero 64-bit key for a symbol-address `(sym, addend)` materialization.
+pub(package) const fn mat_sym_key(sym: u32, addend: i64) u64 {
+    let a = (sym as u64).wrapping_mul(0xBF58476D1CE4E5B9u64) ^ (addend as u64).wrapping_mul(0x94D049BB133111EBu64);
+    let h = (a ^ a >> 29).wrapping_mul(0x9E3779B97F4A7C15u64) & ~1u64;
+    return if h == 0 {
+        2u64
+    } else {
+        h
+    };
+}
 
 /// One ISA-neutral machine instruction record for post-RA CFG register analysis.
 pub(package) struct RegOp {
@@ -92,6 +115,7 @@ pub(package) struct Cfg {
     pub(package) bad_slots: u64, // spill slots unsafe to forward/eliminate/promote
     pub(package) has_spills: bool, // whether any spill slot access exists in `ops`
     pub(package) has_copies: bool, // whether any removable copy/pure write exists
+    pub(package) has_mats: bool, // whether any constant/symbol materialization exists in `ops`
     pub(package) want_liveness: bool, // compute `l_in`/`l_out` even when no spills/copies
     pub(package) allow_promote: bool, // enable free-register spill promotion
     pub(package) allow_dead_pure: bool, // enable dead pure copy/write elimination in Step 5
@@ -104,6 +128,10 @@ pub(package) struct PostBuf {
     pub(package) ops: Vector<RegOp>,
     pub(package) blocks: Vector<CfgBlock>,
     pub(package) ind_succs: Vector<u32>,
+    // Optional materialization side tables (populated only when `cfg.has_mats`):
+    pub(package) mat_key: Vector<u64>,
+    pub(package) mat_cost: Vector<u8>,
+    pub(package) mat_span: Vector<u8>,
     // Outputs per instruction:
     pub(package) act: Vector<u8>,
     pub(package) act_reg: Vector<u8>,
@@ -120,6 +148,7 @@ pub(package) struct PostBuf {
     pub(package) dead_store: u32,
     pub(package) promoted: u32,
     pub(package) dead_copy: u32,
+    pub(package) mat_cse: u32,
     // Internal scratch (reused across bodies):
     pub(package) l_gen: Vector<u64>,
     pub(package) l_pass: Vector<u64>,
@@ -139,6 +168,11 @@ pub(package) struct PostBuf {
     pub(package) eq_pred_off: Vector<u32>,
     pub(package) eq_preds: Vector<u32>,
     pub(package) eq_pred_cur: Vector<u32>,
+    pub(package) mc_in_mask: Vector<u64>,
+    pub(package) mc_out_mask: Vector<u64>,
+    pub(package) mc_in_key: Vector<u64>,
+    pub(package) mc_out_key: Vector<u64>,
+    pub(package) mc_inited: Vector<bool>,
 }
 
 const SP_WIDE_HI: u8 = 0xFC;
@@ -151,6 +185,9 @@ extend PostBuf {
             ops: Vector::<RegOp>::new(),
             blocks: Vector::<CfgBlock>::new(),
             ind_succs: Vector::<u32>::new(),
+            mat_key: Vector::<u64>::new(),
+            mat_cost: Vector::<u8>::new(),
+            mat_span: Vector::<u8>::new(),
             act: Vector::<u8>::new(),
             act_reg: Vector::<u8>::new(),
             l_in: Vector::<u64>::new(),
@@ -164,6 +201,7 @@ extend PostBuf {
             dead_store: 0,
             promoted: 0,
             dead_copy: 0,
+            mat_cse: 0,
             l_gen: Vector::<u64>::new(),
             l_pass: Vector::<u64>::new(),
             sp_reg: Vector::<u8>::new(),
@@ -182,6 +220,11 @@ extend PostBuf {
             eq_pred_off: Vector::<u32>::new(),
             eq_preds: Vector::<u32>::new(),
             eq_pred_cur: Vector::<u32>::new(),
+            mc_in_mask: Vector::<u64>::new(),
+            mc_out_mask: Vector::<u64>::new(),
+            mc_in_key: Vector::<u64>::new(),
+            mc_out_key: Vector::<u64>::new(),
+            mc_inited: Vector::<bool>::new(),
         };
     }
 
@@ -189,6 +232,9 @@ extend PostBuf {
         self.ops.truncate(0);
         self.blocks.truncate(0);
         self.ind_succs.truncate(0);
+        self.mat_key.truncate(0);
+        self.mat_cost.truncate(0);
+        self.mat_span.truncate(0);
         self.act.truncate(0);
         self.act_reg.truncate(0);
         self.used_regs = 0;
@@ -198,6 +244,7 @@ extend PostBuf {
         self.dead_store = 0;
         self.promoted = 0;
         self.dead_copy = 0;
+        self.mat_cse = 0;
     }
 }
 
@@ -1768,6 +1815,345 @@ fn elim_dead_pure(buf: &mut PostBuf, cfg: Cfg) (bool, bool) {
     return (changed, killed_ld);
 }
 
+// Post-RA constant and symbol-address materialization CSE (`RF_MAT`).
+// Reuses physical registers proven to hold an identical `mat_key` across all incoming paths:
+//   - Same register (`d` already holds `key`): deletes all `span` ops (`ACT_DEL`), even at `cost == 1`.
+//   - Different register in same bank (`cost >= 2`, multi-inst `movz+movk`/`adrp+add` or 10B `movabs`/
+//     `lea [rip+sym]`): replaces chain head with `mov d, r` (`ACT_CSE_MAT`) and deletes tail ops.
+// Never invents a spill and never allocates a new callee-saved register.
+fn cse_mats(buf: &mut PostBuf, cfg: Cfg) bool {
+    let n = buf.ops.len();
+    let nb = buf.blocks.len();
+    if !cfg.has_mats || buf.mat_key.len() != n || buf.mat_cost.len() != n || buf.mat_span.len() != n {
+        return false;
+    }
+    let mut n_mats: u32 = 0;
+    for i in 0..n {
+        let op = buf.ops[i];
+        if (op.fl & (RF_DEAD | RF_PIN | RF_MAT)) == RF_MAT && op.reg < 64 && buf.mat_key[i] != 0 {
+            n_mats += 1;
+            if n_mats >= 2 {
+                break;
+            }
+        }
+    }
+    if n_mats < 2 {
+        return false;
+    }
+    let use_cfg = nb > 1 && nb <= 256;
+    let mut converged = false;
+    if use_cfg {
+        // Build predecessor adjacency list reusing `eq_pred_*` scratch (same `CfgBlock` edge
+        // convention as `elim_red_copies`: implicit fallthrough `b -> b + 1` on `TERM_FALL`/`TERM_COND`,
+        // explicit branch `b -> succ0` on `TERM_JMP`/`TERM_COND`, indirect targets marked `eq_bad_in`).
+        buf.eq_pred_cnt.truncate(0);
+        buf.eq_sole_pred.truncate(0);
+        buf.eq_bad_in.truncate(0);
+        buf.eq_pred_cnt.resize_default(nb);
+        buf.eq_sole_pred.resize_default(nb);
+        buf.eq_bad_in.resize_default(nb);
+        buf.eq_bad_in.set(0, true);
+        let mut n_edges: usize = 0;
+        for b in 0..nb {
+            let bk = buf.blocks[b];
+            if bk.ind_entry {
+                buf.eq_bad_in.set(b, true);
+            }
+            if (bk.term == TERM_FALL || bk.term == TERM_COND) && b + 1 < nb {
+                buf.eq_pred_cnt.set(b + 1, buf.eq_pred_cnt[b + 1] + 1);
+                buf.eq_sole_pred.set(b + 1, b as u32);
+                n_edges += 1;
+            }
+            if (bk.term == TERM_JMP || bk.term == TERM_COND) && bk.succ0 != NONE && bk.succ0 as usize < nb {
+                let s = bk.succ0 as usize;
+                buf.eq_pred_cnt.set(s, buf.eq_pred_cnt[s] + 1);
+                buf.eq_sole_pred.set(s, b as u32);
+                n_edges += 1;
+            } else if bk.term == TERM_IND && bk.succ0 != NONE {
+                for j in bk.succ0..bk.succ1 {
+                    let t = buf.ind_succs[j as usize];
+                    if t != NONE && t as usize < nb {
+                        buf.eq_bad_in.set(t as usize, true);
+                    }
+                }
+            }
+        }
+        buf.eq_pred_off.truncate(0);
+        buf.eq_pred_off.resize_default(nb + 1);
+        for b in 0..nb {
+            buf.eq_pred_off.set(b + 1, buf.eq_pred_off[b] + buf.eq_pred_cnt[b]);
+        }
+        buf.eq_preds.truncate(0);
+        buf.eq_pred_cur.truncate(0);
+        buf.eq_preds.resize_default(n_edges);
+        buf.eq_pred_cur.resize_default(nb);
+        for b in 0..nb {
+            buf.eq_pred_cur.set(b, buf.eq_pred_off[b]);
+        }
+        for b in 0..nb {
+            let bk = buf.blocks[b];
+            if (bk.term == TERM_FALL || bk.term == TERM_COND) && b + 1 < nb {
+                let p = buf.eq_pred_cur[b + 1] as usize;
+                buf.eq_preds.set(p, b as u32);
+                buf.eq_pred_cur.set(b + 1, p as u32 + 1);
+            }
+            if (bk.term == TERM_JMP || bk.term == TERM_COND) && bk.succ0 != NONE && bk.succ0 as usize < nb {
+                let s = bk.succ0 as usize;
+                let p = buf.eq_pred_cur[s] as usize;
+                buf.eq_preds.set(p, b as u32);
+                buf.eq_pred_cur.set(s, p as u32 + 1);
+            }
+        }
+        buf.mc_in_mask.truncate(0);
+        buf.mc_out_mask.truncate(0);
+        buf.mc_in_key.truncate(0);
+        buf.mc_out_key.truncate(0);
+        buf.mc_inited.truncate(0);
+        buf.mc_in_mask.resize_default(nb);
+        buf.mc_out_mask.resize_default(nb);
+        buf.mc_in_key.resize_default(nb * 64);
+        buf.mc_out_key.resize_default(nb * 64);
+        buf.mc_inited.resize_default(nb);
+        let mut cur_key: [u64; 64] = [0; 64];
+        for _ in 0..6u32 {
+            let mut fp_ch = false;
+            for b in 0..nb {
+                let bk = buf.blocks[b];
+                let mut cur_mask: u64 = 0;
+                if buf.eq_bad_in[b] || buf.eq_pred_cnt[b] == 0 {
+                    cur_mask = 0;
+                } else {
+                    let p_lo = buf.eq_pred_off[b] as usize;
+                    let p_hi = buf.eq_pred_off[b + 1] as usize;
+                    let mut have_any = false;
+                    for pi in p_lo..p_hi {
+                        let p = buf.eq_preds[pi] as usize;
+                        if !buf.mc_inited[p] {
+                            continue;
+                        }
+                        let pm = buf.mc_out_mask[p];
+                        let pbase = p * 64;
+                        if !have_any {
+                            have_any = true;
+                            cur_mask = pm;
+                            let mut m = pm;
+                            while m != 0 {
+                                let r = m.trailing_zeros();
+                                cur_key[r] = buf.mc_out_key[pbase + r];
+                                m &= m - 1;
+                            }
+                        } else {
+                            cur_mask &= pm;
+                            let mut m = cur_mask;
+                            while m != 0 {
+                                let r = m.trailing_zeros();
+                                if buf.mc_out_key[pbase + r] != cur_key[r] {
+                                    cur_mask &= ~(1u64 << r as u64);
+                                }
+                                m &= m - 1;
+                            }
+                        }
+                    }
+                    if !have_any {
+                        continue;
+                    }
+                }
+                let ibase = b * 64;
+                buf.mc_in_mask[b] = cur_mask;
+                let mut im = cur_mask;
+                while im != 0 {
+                    let r = im.trailing_zeros();
+                    buf.mc_in_key[ibase + r] = cur_key[r];
+                    im &= im - 1;
+                }
+                let mut i = bk.lo as usize;
+                let hi = bk.hi as usize;
+                while i < hi {
+                    let op = buf.ops[i];
+                    if (op.fl & RF_DEAD) != 0 {
+                        i += 1;
+                        continue;
+                    }
+                    if (op.fl & (RF_UNKNOWN_MEM | RF_RET | RF_NORET)) != 0 {
+                        cur_mask = 0;
+                        i += 1;
+                        continue;
+                    }
+                    if (op.fl & (RF_PIN | RF_MAT)) == RF_MAT && op.reg < 64 && buf.mat_key[i] != 0 {
+                        let sp = (buf.mat_span[i] as usize).max(1).min(hi - i);
+                        let mut kill: u64 = 0;
+                        for k in i..i + sp {
+                            kill |= buf.ops[k].wr | buf.ops[k].clob;
+                        }
+                        cur_mask &= ~kill;
+                        let d = op.reg as usize;
+                        cur_key[d] = buf.mat_key[i];
+                        cur_mask |= 1u64 << d as u64;
+                        i += sp;
+                        continue;
+                    }
+                    if (op.fl & (RF_COPY | RF_FULL_COPY)) == (RF_COPY | RF_FULL_COPY) && op.reg < 64 && op.src < 64 {
+                        let d = op.reg as usize;
+                        let s = op.src as usize;
+                        let had = (cur_mask >> s as u64 & 1) != 0;
+                        let sk = cur_key[s];
+                        cur_mask &= ~(op.wr | op.clob);
+                        if had {
+                            cur_key[d] = sk;
+                            cur_mask |= 1u64 << d as u64;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    cur_mask &= ~(op.wr | op.clob);
+                    i += 1;
+                }
+                let mut diff = !buf.mc_inited[b] || buf.mc_out_mask[b] != cur_mask;
+                if !diff {
+                    let mut m = cur_mask;
+                    while m != 0 {
+                        let r = m.trailing_zeros();
+                        if buf.mc_out_key[ibase + r] != cur_key[r] {
+                            diff = true;
+                            break;
+                        }
+                        m &= m - 1;
+                    }
+                }
+                if diff {
+                    buf.mc_inited[b] = true;
+                    buf.mc_out_mask[b] = cur_mask;
+                    let mut m = cur_mask;
+                    while m != 0 {
+                        let r = m.trailing_zeros();
+                        buf.mc_out_key[ibase + r] = cur_key[r];
+                        m &= m - 1;
+                    }
+                    fp_ch = true;
+                }
+            }
+            if !fp_ch {
+                converged = true;
+                break;
+            }
+        }
+    }
+
+    // Phase 2: Rewrite redundant materializations using converged CFG entry facts (or block-local if large/unconverged).
+    let mut changed = false;
+    let mut cur_key: [u64; 64] = [0; 64];
+    for b in 0..nb {
+        let bk = buf.blocks[b];
+        let mut cur_mask: u64 = 0;
+        if use_cfg && converged && buf.mc_inited[b] {
+            cur_mask = buf.mc_in_mask[b];
+            let ibase = b * 64;
+            let mut m = cur_mask;
+            while m != 0 {
+                let r = m.trailing_zeros();
+                cur_key[r] = buf.mc_in_key[ibase + r];
+                m &= m - 1;
+            }
+        }
+        let mut i = bk.lo as usize;
+        let hi = bk.hi as usize;
+        while i < hi {
+            let op = buf.ops[i];
+            if (op.fl & RF_DEAD) != 0 {
+                i += 1;
+                continue;
+            }
+            if (op.fl & (RF_UNKNOWN_MEM | RF_RET | RF_NORET)) != 0 {
+                cur_mask = 0;
+                i += 1;
+                continue;
+            }
+            if (op.fl & (RF_PIN | RF_MAT)) == RF_MAT && op.reg < 64 && buf.mat_key[i] != 0 {
+                let sp = (buf.mat_span[i] as usize).max(1).min(hi - i);
+                let d = op.reg as usize;
+                let key = buf.mat_key[i];
+                let cost = buf.mat_cost[i];
+                if (cur_mask >> d as u64 & 1) != 0 && cur_key[d] == key {
+                    for k in i..i + sp {
+                        buf.act.set(k, ACT_DEL);
+                        buf.ops.index_mut(k).fl |= RF_DEAD;
+                    }
+                    buf.mat_cse += 1;
+                    changed = true;
+                    i += sp;
+                    continue;
+                }
+                if cost >= 2 {
+                    let bank_mask = if d < 32 {
+                        0xFFFFFFFFu64
+                    } else {
+                        ~0xFFFFFFFFu64
+                    };
+                    let mut best_r: usize = 64;
+                    let mut m = cur_mask & bank_mask;
+                    while m != 0 {
+                        let r = m.trailing_zeros();
+                        if cur_key[r] == key {
+                            if best_r == 64 || (cfg.avoid_mask >> best_r as u64 & 1) != 0 && (cfg.avoid_mask >> r as u64 & 1) == 0 {
+                                best_r = r;
+                                if (cfg.avoid_mask >> r as u64 & 1) == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        m &= m - 1;
+                    }
+                    if best_r < 64 {
+                        buf.act.set(i, ACT_CSE_MAT);
+                        buf.act_reg.set(i, best_r as u8);
+                        let p = buf.ops.index_mut(i);
+                        p.rd = 1u64 << best_r as u64;
+                        p.wr = 1u64 << d as u64;
+                        p.clob = 0;
+                        p.fl = RF_COPY | RF_FULL_COPY | RF_PURE | ast::pick(d >= 32, RF_FP, 0u16);
+                        p.src = best_r as u8;
+                        for k in i + 1..i + sp {
+                            buf.act.set(k, ACT_DEL);
+                            buf.ops.index_mut(k).fl |= RF_DEAD;
+                        }
+                        cur_key[d] = key;
+                        cur_mask |= 1u64 << d as u64;
+                        buf.mat_cse += 1;
+                        changed = true;
+                        i += sp;
+                        continue;
+                    }
+                }
+                let mut kill: u64 = 0;
+                for k in i..i + sp {
+                    kill |= buf.ops[k].wr | buf.ops[k].clob;
+                }
+                cur_mask &= ~kill;
+                cur_key[d] = key;
+                cur_mask |= 1u64 << d as u64;
+                i += sp;
+                continue;
+            }
+            if (op.fl & (RF_COPY | RF_FULL_COPY)) == (RF_COPY | RF_FULL_COPY) && op.reg < 64 && op.src < 64 {
+                let d = op.reg as usize;
+                let s = op.src as usize;
+                let had = (cur_mask >> s as u64 & 1) != 0;
+                let sk = cur_key[s];
+                cur_mask &= ~(op.wr | op.clob);
+                if had {
+                    cur_key[d] = sk;
+                    cur_mask |= 1u64 << d as u64;
+                }
+                i += 1;
+                continue;
+            }
+            cur_mask &= ~(op.wr | op.clob);
+            i += 1;
+        }
+    }
+    return changed;
+}
+
 /// Run the shared post-RA CFG register & spill-slot solver on `buf`.
 /// Populates `buf.act`/`buf.act_reg`, `buf.l_in`/`buf.l_out`, `buf.used_regs`, and `buf.live_slots`.
 pub(package) fn solve(buf: &mut PostBuf, cfg: Cfg) bool {
@@ -1780,13 +2166,14 @@ pub(package) fn solve(buf: &mut PostBuf, cfg: Cfg) bool {
     buf.dead_store = 0;
     buf.promoted = 0;
     buf.dead_copy = 0;
+    buf.mat_cse = 0;
     if n == 0 || nb == 0 {
         buf.used_regs = 0;
         buf.live_slots = 0;
         return false;
     }
-    // O(1) fast-path skip when body has no spills, no removable copies, and does not request liveness.
-    if !cfg.want_liveness && !cfg.has_spills && !cfg.has_copies {
+    // O(1) fast-path skip when body has no spills, no removable copies, no materializations, and does not request liveness.
+    if !cfg.want_liveness && !cfg.has_spills && !cfg.has_copies && !cfg.has_mats {
         return false;
     }
     buf.act.resize_default(n);
@@ -1829,6 +2216,12 @@ pub(package) fn solve(buf: &mut PostBuf, cfg: Cfg) bool {
             }
         }
     }
+    if cfg.has_mats {
+        if cse_mats(buf, cfg) {
+            changed = true;
+            compute_reg_liveness(buf, cfg.all_regs, cfg.ret_live);
+        }
+    }
     if cfg.allow_dead_pure && (cfg.has_copies || changed) {
         if elim_red_copies(buf) {
             changed = true;
@@ -1866,4 +2259,87 @@ pub(package) fn solve(buf: &mut PostBuf, cfg: Cfg) bool {
     buf.live_slots = final_slots;
     buf.changed = changed;
     return changed;
+}
+
+/// Plan dense contiguous spill-slot compaction for surviving spill bits `live_sp = live_slots & spill_mask`.
+/// Groups overlapping multi-slot accesses via `link_next` (bit `s` links `s` and `s + 1`), preserves
+/// 16-byte alignment for every bit in `align16`, and guarantees `spill_lo <= remap[s] <= old_off` for
+/// every live slot so ISA displacements never grow past existing encoding widths (`disp8`, `imm12`, `imm7`).
+/// Returns `(shrinks, new_spill_top)` and writes each live slot's new byte offset into `remap[s]` (`-1` if dead).
+pub(package) const fn plan_spill_compact(
+    live_sp: u64,
+    link_next: u64,
+    align16: u64,
+    lo: i32,
+    spill_lo: i32,
+    spill_top: u32,
+    remap: &mut [i32; 64],
+) (bool, u32) {
+    for k in 0..64usize {
+        remap[k] = -1;
+    }
+    if live_sp == 0 || spill_top == 0 || spill_lo < lo || (spill_lo - lo & 7) != 0 {
+        return (false, spill_top);
+    }
+    let base_slot = (spill_lo - lo >> 3) as usize;
+    let end_i = spill_lo + spill_top as i32 - lo + 7 >> 3;
+    if base_slot >= 64 || end_i <= base_slot as i32 || end_i > 64 {
+        return (false, spill_top);
+    }
+    let end_slot = end_i as usize;
+    let mut cur_off = spill_lo;
+    let mut gap8_off: i32 = -1;
+    let mut s = base_slot;
+    while s < end_slot {
+        if (live_sp >> s as u64 & 1) == 0 {
+            s += 1;
+            continue;
+        }
+        let g_lo = s;
+        let mut g_hi = s;
+        while g_hi + 1 < end_slot && (link_next >> g_hi as u64 & 1) != 0 && (live_sp >> (g_hi + 1) as u64 & 1) != 0 {
+            g_hi += 1;
+        }
+        let mut req_mod: i32 = -1;
+        for k in g_lo..g_hi + 1 {
+            if (align16 >> k as u64 & 1) != 0 {
+                let want: i32 = if (k - g_lo & 1) == 0 {
+                    0
+                } else {
+                    8
+                };
+                if req_mod != -1 && req_mod != want {
+                    return (false, spill_top);
+                }
+                req_mod = want;
+            }
+        }
+        let g_len = (g_hi - g_lo + 1) as i32;
+        let g_bytes = g_len * 8;
+        let old_lo = lo + g_lo as i32 * 8;
+        let new_lo = if g_len == 1 && req_mod == -1 && gap8_off >= 0 && gap8_off < old_lo {
+            let g = gap8_off;
+            gap8_off = -1;
+            g
+        } else {
+            let mut cand = cur_off;
+            if req_mod != -1 && (cand & 15) != req_mod {
+                if gap8_off < 0 {
+                    gap8_off = cand;
+                }
+                cand += 8;
+            }
+            cur_off = cand + g_bytes;
+            cand
+        };
+        if new_lo < spill_lo || new_lo > old_lo {
+            return (false, spill_top);
+        }
+        for k in g_lo..g_hi + 1 {
+            remap[k] = new_lo + (k - g_lo) as i32 * 8;
+        }
+        s = g_hi + 1;
+    }
+    let new_top = (cur_off - spill_lo).max(0) as u32;
+    return (new_top < spill_top, new_top);
 }

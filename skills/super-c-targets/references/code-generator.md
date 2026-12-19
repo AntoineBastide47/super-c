@@ -109,8 +109,7 @@ function. Never emit wrong machine code.
 - **arm64:** `tst` for power-of-two bounds, `eor` for the top bit, zero-register stores,
   per-physical-register clean-bit tracking (`RegTrack.zbits[32]`) plus CFG-wide narrow
   zero-extension analysis (`Core::plan_clean_z` in `src/codegen/place.spc`) to skip redundant
-  zero extensions and narrow masks, post-RA block layout (`reorder_blocks`), branch cleanup with
-  conditional epilogue branches (`cleanup_branches`), within-function tail merging (`merge_tails`),
+  zero extensions and narrow masks, conditional epilogue branch cleanup,
   bottom-up IPRA across module SCCs and same-part pieces (`src/driver/emit.spc`, `a64gen.spc`),
   and at `opt >= 2` a release-only flat-array MIR optimizer (`src/target/a64mir.spc`: copy/zero
   prop, CFG branch-narrowed `zbits`, dead-write elim, flag/branch/`ccmp` fusion, store-to-load
@@ -127,7 +126,11 @@ function. Never emit wrong machine code.
   clean-bit tracking, `add`/`sub` countdown and 8-bit logic `zf` reuse, CSR-base `H_REMAT`
   rematerialization, post-RA loop latch rotation (`rotate_latches`), Win64 leaf shadow-space
   elision (`win_leaf`), `LDOP_REACH = 32` load-op folding, and rewind emitted code only through `cut`.
-- **Both:** redundant copy-backs are skipped.
+- **Both:** redundant copy-backs are skipped; post-RA `codegen::postreg` (`src/codegen/postreg.spc`)
+  runs CFG spill forwarding/promotion, constant/symbol-address CSE (`cse_mats`), and partial
+  spill-frame compaction (`plan_spill_compact`); post-emission `codegen::postcfg`
+  (`src/codegen/postcfg.spc`) runs branch threading/cleanup, trace block reordering, and
+  within-function tail merging on both arm64 (`a64gen.spc`) and x86-64 (`x64gen.spc`).
 
 ## Target-Specific Folds and Notes
 

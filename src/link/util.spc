@@ -962,27 +962,6 @@ extend CallGraph {
         self.cs.push(OrderCall { from: self.node[from as usize], to: self.node[to as usize], w: w });
     }
 
-    /// Decode 12-byte `OCall` records at `b[off..off+size]` (symbol base `sym0`), resolving each symbol to
-    /// `(section, size)` with `resolve` (`NONE` for none) and recording calls between `text` sections.
-    pub(package) fn read_records<F: fn(u32) (u32, u64)>(
-        self: &mut Self,
-        b: []u8,
-        off: usize,
-        size: u64,
-        sym0: u32,
-        text: &Vector<bool>,
-        resolve: F,
-    ) {
-        for e in 0..(size / 12) as usize {
-            let at = off + 12 * e;
-            let (from, fs) = resolve(sym0 + r32(b, at));
-            let (to, ts) = resolve(sym0 + r32(b, at + 4));
-            if from != NONE && to != NONE && text[from as usize] && text[to as usize] {
-                self.call(from, fs, to, ts, r32(b, at + 8));
-            }
-        }
-    }
-
     /// Whether a record names input section `s`.
     pub(package) const fn named(self: &Self, s: usize) bool {
         return self.node[s] != ob::NONE32;
@@ -994,6 +973,89 @@ extend CallGraph {
         let mut out = Vector::<u32>::with_capacity(ord.len());
         for i in 0..ord.len() {
             out.push(self.of[ord[i] as usize]);
+        }
+        return out;
+    }
+}
+
+/// Bucketed inter-function call-graph layout shared by ELF, Mach-O, and PE linkers.
+/// Orders each code bucket (e.g. hot / normal / cold) independently via `CallGraph` + Ext-TSP
+/// (`order`) so distances inside hot or warm code are never distorted by cold sections.
+pub(package) struct CallBuckets {
+    gs: Vector<CallGraph>,
+    bucket: Vector<u32>, // per input section: dense bucket index 0..gs.len(), or NONE if not live code
+}
+
+extend CallBuckets {
+    pub(package) fn new(ns: usize, nb: usize, bucket: Vector<u32>) CallBuckets {
+        let mut gs = Vector::<CallGraph>::with_capacity(nb);
+        for _ in 0..nb {
+            gs.push(CallGraph::new(ns));
+        }
+        return CallBuckets { gs: gs, bucket: bucket };
+    }
+
+    /// Record one intra-bucket call edge `from -> to` of weight `w` between live code sections.
+    pub(package) fn edge(self: &mut Self, from: u32, fs: u64, to: u32, ts: u64, w: u32) {
+        if from == NONE || to == NONE || from == to || w == 0 {
+            return;
+        }
+        let bf = self.bucket[from as usize];
+        if bf != NONE && bf == self.bucket[to as usize] {
+            self.gs.index_mut(bf as usize).call(from, fs, to, ts, w);
+        }
+    }
+
+    /// Decode 12-byte `OCall` records at `b[off..off+size]` (symbol base `sym0`), resolving each
+    /// symbol to its canonical surviving `(section, size)` with `resolve` (`NONE` for none).
+    pub(package) fn read_records<F: fn(u32) (u32, u64)>(
+        self: &mut Self,
+        b: []u8,
+        off: usize,
+        size: u64,
+        sym0: u32,
+        resolve: F,
+    ) {
+        for e in 0..(size / 12) as usize {
+            let at = off + 12 * e;
+            let (from, fs) = resolve(sym0 + r32(b, at));
+            let (to, ts) = resolve(sym0 + r32(b, at + 4));
+            self.edge(from, fs, to, ts, r32(b, at + 8));
+        }
+    }
+
+    /// Build the full input-section layout sequence (`L.seq`), ordering each bucket independently
+    /// and keeping unnamed code sections of each bucket in input order.
+    pub(package) fn seq(self: &Self, text: &Vector<bool>) Vector<u32> {
+        let ns = text.len();
+        let nb = self.gs.len();
+        let mut placed = Vector::<u32>::new();
+        for bi in 0..nb {
+            let ord = self.gs[bi].sections();
+            placed.extend_copy(&ord);
+            for s in 0..ns {
+                if text[s] && self.bucket[s] == bi as u32 && !self.gs[bi].named(s) {
+                    placed.push(s as u32);
+                }
+            }
+        }
+        return place_seq(text, &placed);
+    }
+
+    /// Build per-section layout ranks (used by PE COFF), assigning dense ranks `0..ord.len()` per
+    /// bucket and stable input-order ranks `ns + s` to unreferenced sections.
+    pub(package) fn rank(self: &Self) Vector<u64> {
+        let ns = self.bucket.len();
+        let nb = self.gs.len();
+        let mut out = Vector::<u64>::with_capacity(ns);
+        for s in 0..ns {
+            out.push(ns as u64 + s as u64);
+        }
+        for bi in 0..nb {
+            let ord = self.gs[bi].sections();
+            for i in 0..ord.len() {
+                out[ord[i] as usize] = i as u64;
+            }
         }
         return out;
     }
