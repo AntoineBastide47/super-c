@@ -47,7 +47,7 @@ pub const CYC_EXISTING: i32 = 4;
 @platform(windows)
 pub unsafe fn sc_bs_cycles() i64 {
     let mut c: u64 = 0;
-    if unsafe QueryProcessCycleTime(GetCurrentProcess(), &mut c) == 0 {
+    if QueryProcessCycleTime(GetCurrentProcess(), &mut c) == 0 {
         return 0;
     }
     return c as i64;
@@ -91,7 +91,7 @@ static mut MAC_SCOPE: i32 = -1;
 /// work.
 @platform(macos | ios)
 pub unsafe fn sc_bs_cycles_scope() i32 {
-    let s0 = unsafe atomic::load_i32(&MAC_SCOPE, ACQUIRE);
+    let s0 = atomic::load_i32(&MAC_SCOPE, ACQUIRE);
     if s0 >= 0 {
         return s0;
     }
@@ -103,13 +103,13 @@ pub unsafe fn sc_bs_cycles_scope() i32 {
         for i in 0..steps {
             x = x.wrapping_mul(6364136223846793005u64).wrapping_add(i as u64);
             // Each step reaches memory, so the whole chain runs.
-            unsafe sc_bs_sink(x);
+            sc_bs_sink(x);
         }
         if mac_cycles() - c0 >= steps {
             s = CYC_ALL | CYC_KERNEL | CYC_EXISTING;
         }
     }
-    unsafe atomic::store_i32(&mut MAC_SCOPE, s, RELEASE);
+    atomic::store_i32(&mut MAC_SCOPE, s, RELEASE);
     return s;
 }
 
@@ -127,13 +127,13 @@ fn mac_cycles() i64 {
 /// Cumulative CPU cycles of the scope `sc_bs_cycles_scope` reports; 0 and meaningless when that is 0.
 @platform(linux | android)
 pub unsafe fn sc_bs_cycles() i64 {
-    if unsafe sc_bs_cycles_scope() == 0 {
+    if sc_bs_cycles_scope() == 0 {
         return 0;
     }
     let mut total: i64 = 0;
-    for i in 0..unsafe PERF_NFD {
+    for i in 0..PERF_NFD {
         let mut v: i64 = 0;
-        if unsafe unistd::read(PERF_FDS[i as usize], (&mut v) as *mut i64, 8) != 8 {
+        if unistd::read(PERF_FDS[i as usize], (&mut v) as *mut i64, 8) != 8 {
             return 0;
         }
         total = total.wrapping_add(v);
@@ -150,10 +150,10 @@ pub unsafe fn sc_bs_cycles() i64 {
 /// must not race another call: it belongs in `main` before any thread starts.
 @platform(linux | android)
 pub unsafe fn sc_bs_cycles_scope() i32 {
-    if unsafe PERF_SCOPE < 0 {
-        unsafe PERF_SCOPE = perf_open();
+    if PERF_SCOPE < 0 {
+        PERF_SCOPE = perf_open();
     }
-    return unsafe PERF_SCOPE;
+    return PERF_SCOPE;
 }
 
 // ---- Linux perf events ------------------------------------------------------------------------------------
@@ -343,7 +343,7 @@ pub unsafe fn sc_bs_cpu_ns() i64 {
     let mut e = FileTime { low: 0, high: 0 };
     let mut k = FileTime { low: 0, high: 0 };
     let mut u = FileTime { low: 0, high: 0 };
-    if unsafe GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) == 0 {
+    if GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) == 0 {
         return -1;
     }
     return ((k.ticks() + u.ticks()) * 100) as i64; // FILETIME counts 100 ns intervals
@@ -358,8 +358,8 @@ pub unsafe fn sc_bs_cpu_ns() i64 {
 /// User plus system CPU time of every thread of the process, in nanoseconds; -1 when unavailable.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_bs_cpu_ns() i64 {
-    let mut ru = unsafe zeroed::<rusage>();
-    if unsafe getrusage(RUSAGE_SELF, &mut ru) != 0 {
+    let mut ru = zeroed::<rusage>();
+    if getrusage(RUSAGE_SELF, &mut ru) != 0 {
         return -1;
     }
     let sec = ru.ru_utime.tv_sec as i64 + ru.ru_stime.tv_sec as i64;
@@ -617,9 +617,9 @@ pub unsafe const fn sc_bs_alloc_supported() i32 {
 
 /// Turn allocation accounting on (`on` nonzero) or off. Off, a call costs one relaxed load and a branch.
 pub unsafe fn sc_bs_alloc_enable(on: i32) {
-    unsafe atomic::store_i32(&mut ACCT_ON, (on != 0 && counted()) as i32, RELAXED);
+    atomic::store_i32(&mut ACCT_ON, (on != 0 && counted()) as i32, RELAXED);
     // Each request reaches the C allocator while counted: the runtime's cache of freed blocks holds.
-    unsafe sc_lk_cache_hold(on);
+    sc_lk_cache_hold(on);
 }
 
 extern "C" {
@@ -628,20 +628,20 @@ extern "C" {
 
 /// Whether accounting is on: 1, else 0.
 pub unsafe fn sc_bs_alloc_enabled() i32 {
-    return unsafe atomic::load_i32(&ACCT_ON, RELAXED);
+    return atomic::load_i32(&ACCT_ON, RELAXED);
 }
 
 /// `out[0]` calls, `out[1]` bytes requested, `out[2]` threads that allocated, `out[3]` 1 when more threads
 /// allocated than have private lines (the excess shared one contended line). All 0 where nothing is counted.
 pub unsafe fn sc_bs_alloc_snapshot(out: *mut i64) {
-    let n = unsafe atomic::load_u32(&LINE_N, RELAXED);
-    let mut calls = unsafe atomic::load_u64(&OVER.calls, RELAXED);
-    let mut bytes = unsafe atomic::load_u64(&OVER.bytes, RELAXED);
+    let n = atomic::load_u32(&LINE_N, RELAXED);
+    let mut calls = atomic::load_u64(&OVER.calls, RELAXED);
+    let mut bytes = atomic::load_u64(&OVER.bytes, RELAXED);
     for i in 0..n.min(ACCT_THREADS) {
-        calls = calls.wrapping_add(unsafe atomic::load_u64(&LINES[i as usize].calls, RELAXED));
-        bytes = bytes.wrapping_add(unsafe atomic::load_u64(&LINES[i as usize].bytes, RELAXED));
+        calls = calls.wrapping_add(atomic::load_u64(&LINES[i as usize].calls, RELAXED));
+        bytes = bytes.wrapping_add(atomic::load_u64(&LINES[i as usize].bytes, RELAXED));
     }
-    unsafe {
+    {
         out[0] = calls as i64;
         out[1] = bytes as i64;
         out[2] = n;
@@ -652,14 +652,14 @@ pub unsafe fn sc_bs_alloc_snapshot(out: *mut i64) {
 /// Cumulative counted allocation calls.
 pub unsafe fn sc_bs_alloc_calls() i64 {
     let mut v: [i64; 4] = [0; 4];
-    unsafe sc_bs_alloc_snapshot(&mut v[0]);
+    sc_bs_alloc_snapshot(&mut v[0]);
     return v[0];
 }
 
 /// Cumulative bytes those calls requested.
 pub unsafe fn sc_bs_alloc_bytes() i64 {
     let mut v: [i64; 4] = [0; 4];
-    unsafe sc_bs_alloc_snapshot(&mut v[0]);
+    sc_bs_alloc_snapshot(&mut v[0]);
     return v[1];
 }
 
@@ -747,7 +747,7 @@ fn zone0() *mut Zone {
 unsafe fn counted_malloc(n: usize) *mut void {
     note(n);
     let z = zone0();
-    return unsafe (*z).malloc(z, n);
+    return (*z).malloc(z, n);
 }
 
 /// C `calloc`: counted with the product of its arguments, then the default zone's.
@@ -756,7 +756,7 @@ unsafe fn counted_malloc(n: usize) *mut void {
 unsafe fn counted_calloc(c: usize, n: usize) *mut void {
     note(c.wrapping_mul(n));
     let z = zone0();
-    return unsafe (*z).calloc(z, c, n);
+    return (*z).calloc(z, c, n);
 }
 
 /// C `realloc`: counted with the new size, then the zone that owns `p`.
@@ -766,12 +766,12 @@ unsafe fn counted_realloc(p: *mut void, n: usize) *mut void {
     note(n);
     let mut z: *mut Zone = null;
     if p != null {
-        z = unsafe malloc_zone_from_ptr(p);
+        z = malloc_zone_from_ptr(p);
     }
     if z == null {
         z = zone0();
     }
-    return unsafe (*z).realloc(z, p, n);
+    return (*z).realloc(z, p, n);
 }
 
 /// C11 `aligned_alloc`: counted, then the default zone's `memalign`.
@@ -784,7 +784,7 @@ unsafe fn counted_aligned_alloc(align: usize, n: usize) *mut void {
     } else {
         align
     };
-    return unsafe malloc_zone_memalign(zone0(), a, n);
+    return malloc_zone_memalign(zone0(), a, n);
 }
 
 /// C `free`: the zone that owns `p`; a pointer of no zone is ignored.
@@ -794,9 +794,9 @@ unsafe fn counted_free(p: *mut void) {
     if p == null {
         return;
     }
-    let z = unsafe malloc_zone_from_ptr(p);
+    let z = malloc_zone_from_ptr(p);
     if z != null {
-        unsafe (*z).free(z, p);
+        (*z).free(z, p);
     }
 }
 
@@ -815,7 +815,7 @@ extern "C" {
 @export("malloc")
 unsafe fn counted_malloc(n: usize) *mut void {
     note(n);
-    return unsafe __libc_malloc(n);
+    return __libc_malloc(n);
 }
 
 /// C `calloc`: counted with the product of its arguments, then glibc's.
@@ -823,7 +823,7 @@ unsafe fn counted_malloc(n: usize) *mut void {
 @export("calloc")
 unsafe fn counted_calloc(c: usize, n: usize) *mut void {
     note(c.wrapping_mul(n));
-    return unsafe __libc_calloc(c, n);
+    return __libc_calloc(c, n);
 }
 
 /// C `realloc`: counted with the new size, then glibc's.
@@ -831,7 +831,7 @@ unsafe fn counted_calloc(c: usize, n: usize) *mut void {
 @export("realloc")
 unsafe fn counted_realloc(p: *mut void, n: usize) *mut void {
     note(n);
-    return unsafe __libc_realloc(p, n);
+    return __libc_realloc(p, n);
 }
 
 /// C11 `aligned_alloc`: counted, then glibc's `__libc_memalign`.
@@ -839,14 +839,14 @@ unsafe fn counted_realloc(p: *mut void, n: usize) *mut void {
 @export("aligned_alloc")
 unsafe fn counted_aligned_alloc(align: usize, n: usize) *mut void {
     note(n);
-    return unsafe __libc_memalign(align, n);
+    return __libc_memalign(align, n);
 }
 
 /// C `free`: glibc's.
 @platform(linux)
 @export("free")
 unsafe fn counted_free(p: *mut void) {
-    unsafe __libc_free(p);
+    __libc_free(p);
 }
 
 // The universal C runtime's allocator under the names its `malloc` family forwards to (ucrtbase.dll exports
@@ -866,7 +866,7 @@ extern "C" {
 @export("malloc")
 unsafe fn counted_malloc(n: usize) *mut void {
     note(n);
-    return unsafe _malloc_base(n);
+    return _malloc_base(n);
 }
 
 /// C `calloc`: counted with the product of its arguments, then the C runtime's.
@@ -874,7 +874,7 @@ unsafe fn counted_malloc(n: usize) *mut void {
 @export("calloc")
 unsafe fn counted_calloc(c: usize, n: usize) *mut void {
     note(c.wrapping_mul(n));
-    return unsafe _calloc_base(c, n);
+    return _calloc_base(c, n);
 }
 
 /// C `realloc`: counted with the new size, then the C runtime's.
@@ -882,7 +882,7 @@ unsafe fn counted_calloc(c: usize, n: usize) *mut void {
 @export("realloc")
 unsafe fn counted_realloc(p: *mut void, n: usize) *mut void {
     note(n);
-    return unsafe _realloc_base(p, n);
+    return _realloc_base(p, n);
 }
 
 /// UCRT `_aligned_malloc`: counted, then the C runtime's `_aligned_offset_malloc`.
@@ -890,14 +890,14 @@ unsafe fn counted_realloc(p: *mut void, n: usize) *mut void {
 @export("_aligned_malloc")
 unsafe fn counted_aligned_malloc(n: usize, align: usize) *mut void {
     note(n);
-    return unsafe _aligned_offset_malloc(n, align, 0);
+    return _aligned_offset_malloc(n, align, 0);
 }
 
 /// C `free`: the C runtime's.
 @platform(windows)
 @export("free")
 unsafe fn counted_free(p: *mut void) {
-    unsafe _free_base(p);
+    _free_base(p);
 }
 
 // ---- resident memory -------------------------------------------------------------------------------------
@@ -913,8 +913,8 @@ pub unsafe fn sc_bs_rss_peak() i64 {
 /// Current resident set, bytes; -1 when unavailable.
 @platform(windows)
 pub unsafe fn sc_bs_rss_now() i64 {
-    let mut pmc = unsafe zeroed::<ProcessMemoryCounters>();
-    if !memory_counters(unsafe GetCurrentProcess(), &mut pmc) {
+    let mut pmc = zeroed::<ProcessMemoryCounters>();
+    if !memory_counters(GetCurrentProcess(), &mut pmc) {
         return -1;
     }
     return pmc.working_set_size as i64;
@@ -929,7 +929,7 @@ pub unsafe fn sc_bs_rss_now() i64 {
 /// Current resident set, bytes; -1 when unavailable.
 @platform(macos | ios)
 pub unsafe fn sc_bs_rss_now() i64 {
-    let mut ri = unsafe zeroed::<RusageInfoV4>();
+    let mut ri = zeroed::<RusageInfoV4>();
     if !rusage_info(unistd::getpid(), &mut ri) {
         return -1;
     }
@@ -947,13 +947,13 @@ extern "C" "unistd.h" {
 @platform(linux | android)
 pub unsafe fn sc_bs_rss_now() i64 {
     // /proc/self/statm: "size resident shared text lib data dt", in pages.
-    let fd = unsafe fcntl::open("/proc/self/statm".ptr() as *const char, fcntl::O_RDONLY);
+    let fd = fcntl::open("/proc/self/statm".ptr() as *const char, fcntl::O_RDONLY);
     if fd < 0 {
         return -1;
     }
     let mut buf: [u8; 128] = [0; 128];
-    let got = unsafe unistd::read(fd, (&mut buf[0]) as *mut u8, 128);
-    unsafe unistd::close(fd);
+    let got = unistd::read(fd, (&mut buf[0]) as *mut u8, 128);
+    unistd::close(fd);
     if got <= 0 {
         return -1;
     }
@@ -964,7 +964,7 @@ pub unsafe fn sc_bs_rss_now() i64 {
     if size < 0 || resident < 0 {
         return -1;
     }
-    return resident * (unsafe sysconf(_SC_PAGESIZE)) as i64;
+    return resident * sysconf(_SC_PAGESIZE) as i64;
 }
 
 // The unsigned decimal after the blanks at `*at` of `s[0..n]`, which `*at` then passes; -1 when there is
@@ -994,7 +994,7 @@ fn decimal_at(s: []u8, n: usize, at: &mut usize) i64 {
 pub unsafe fn sc_bs_cpu_model(buf: *mut char, cap: usize) i32 {
     // RegGetValueA nul-terminates and fails cleanly on overflow.
     let mut len = cap as stdlib::c_ulong;
-    let rc = unsafe RegGetValueA(
+    let rc = RegGetValueA(
         ptr::from_addr_mut::<void>(HKEY_LOCAL_MACHINE as usize),
         "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0".ptr() as *const char,
         "ProcessorNameString".ptr() as *const char,
@@ -1020,7 +1020,7 @@ pub unsafe fn sc_bs_cpu_model(_buf: *mut char, _cap: usize) i32 {
 @platform(macos | ios)
 pub unsafe fn sc_bs_cpu_model(buf: *mut char, cap: usize) i32 {
     let mut l = cap;
-    if unsafe sysctlbyname("machdep.cpu.brand_string".ptr() as *const char, buf, &mut l, null, 0) != 0 {
+    if sysctlbyname("machdep.cpu.brand_string".ptr() as *const char, buf, &mut l, null, 0) != 0 {
         return -1;
     }
     return 0;
@@ -1039,7 +1039,7 @@ pub unsafe fn sc_bs_cpu_model(buf: *mut char, cap: usize) i32 {
     if cap == 0 {
         return -1;
     }
-    let fd = unsafe fcntl::open("/proc/cpuinfo".ptr() as *const char, fcntl::O_RDONLY);
+    let fd = fcntl::open("/proc/cpuinfo".ptr() as *const char, fcntl::O_RDONLY);
     if fd < 0 {
         return -1;
     }
@@ -1048,7 +1048,7 @@ pub unsafe fn sc_bs_cpu_model(buf: *mut char, cap: usize) i32 {
     let mut n: usize = 0;
     let mut rc: i32 = -2;
     while rc == -2 {
-        let got = unsafe unistd::read(fd, (&mut chunk[0]) as *mut u8, 4096);
+        let got = unistd::read(fd, (&mut chunk[0]) as *mut u8, 4096);
         if got <= 0 {
             if n != 0 {
                 rc = cpu_model_line(line, n, buf, cap);
@@ -1069,7 +1069,7 @@ pub unsafe fn sc_bs_cpu_model(buf: *mut char, cap: usize) i32 {
             }
         }
     }
-    unsafe unistd::close(fd);
+    unistd::close(fd);
     return if rc == 0 {
         0
     } else {
@@ -1104,9 +1104,9 @@ unsafe fn cpu_model_line(line: []u8, n: usize, buf: *mut char, cap: usize) i32 {
     }
     let k = (e - a).min(cap - 1);
     for i in 0..k {
-        unsafe buf[i] = line[a + i] as char;
+        buf[i] = line[a + i] as char;
     }
-    unsafe buf[k] = 0 as char;
+    buf[k] = 0 as char;
     return 0;
 }
 
@@ -1153,22 +1153,22 @@ pub unsafe fn sc_bs_wait(_pid: i64) i32 {
 @platform(windows)
 pub unsafe fn sc_bs_wait_peak(pid: i64, peak: &mut i64) i32 {
     *peak = -1;
-    let h = unsafe OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as stdlib::c_ulong);
+    let h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as stdlib::c_ulong);
     if h == null {
         return -1;
     }
     let mut code: i32 = -1;
-    if unsafe WaitForSingleObject(h, INFINITE) == WAIT_OBJECT_0 {
-        let mut pmc = unsafe zeroed::<ProcessMemoryCounters>();
+    if WaitForSingleObject(h, INFINITE) == WAIT_OBJECT_0 {
+        let mut pmc = zeroed::<ProcessMemoryCounters>();
         if memory_counters(h, &mut pmc) {
             *peak = pmc.peak_working_set_size as i64;
         }
         let mut ec: stdlib::c_ulong = 0;
-        if unsafe GetExitCodeProcess(h, &mut ec) != 0 {
+        if GetExitCodeProcess(h, &mut ec) != 0 {
             code = ec as i32;
         }
     }
-    let _ = unsafe CloseHandle(h);
+    let _ = CloseHandle(h);
     return code;
 }
 
@@ -1184,11 +1184,11 @@ pub unsafe fn sc_bs_wait_peak(_pid: i64, peak: &mut i64) i32 {
 /// on its first `sc_bs_cycles` call; the Apple counters are the calling process's own.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_bs_fork() i64 {
-    let pid = unsafe unistd::fork();
+    let pid = unistd::fork();
     if PLATFORM == Platform::Linux || PLATFORM == Platform::Android {
         if pid == 0 {
             perf_close_all();
-            unsafe PERF_SCOPE = -1;
+            PERF_SCOPE = -1;
         }
     }
     return pid;
@@ -1220,7 +1220,7 @@ extern "C" "sys/wait.h" {
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_bs_wait(pid: i64) i32 {
     let mut st: i32 = 0;
-    if (unsafe waitpid(pid as i32, &mut st, 0)) as i64 != pid {
+    if waitpid(pid as i32, &mut st, 0) as i64 != pid {
         return -1;
     }
     // The status word of <sys/wait.h> on Apple and Linux: the low 7 bits hold the terminating signal, 0 for
@@ -1242,12 +1242,12 @@ pub unsafe fn sc_bs_wait(pid: i64) i32 {
 @platform(macos | ios)
 pub unsafe fn sc_bs_wait_peak(pid: i64, peak: &mut i64) i32 {
     *peak = -1;
-    let mut si = unsafe zeroed::<siginfo_t>();
-    let mut ri = unsafe zeroed::<RusageInfoV4>();
-    if unsafe waitid(IdType::P_PID, pid as u32, &mut si, WEXITED | WNOWAIT) == 0 && rusage_info(pid as i32, &mut ri) {
+    let mut si = zeroed::<siginfo_t>();
+    let mut ri = zeroed::<RusageInfoV4>();
+    if waitid(IdType::P_PID, pid as u32, &mut si, WEXITED | WNOWAIT) == 0 && rusage_info(pid as i32, &mut ri) {
         *peak = ri.ri_lifetime_max_phys_footprint as i64;
     }
-    return unsafe sc_bs_wait(pid);
+    return sc_bs_wait(pid);
 }
 
 /// Wait for child `pid`: its exit code as `sc_bs_wait` gives it; `peak` is -1. Linux and Android: the
@@ -1256,12 +1256,12 @@ pub unsafe fn sc_bs_wait_peak(pid: i64, peak: &mut i64) i32 {
 @platform(linux | android)
 pub unsafe fn sc_bs_wait_peak(pid: i64, peak: &mut i64) i32 {
     *peak = -1;
-    return unsafe sc_bs_wait(pid);
+    return sc_bs_wait(pid);
 }
 
 /// Flush every stdio stream (before a fork, so the child does not carry the parent's unwritten output).
 pub unsafe fn sc_bs_flush() {
-    unsafe stdio::fflush(null);
+    stdio::fflush(null);
 }
 
 // ---- optimisation barrier ----------------------------------------------------------------------------------
@@ -1278,7 +1278,7 @@ extern "C" {
 /// Store `v` where the compiler must assume it is read: the computation producing `v` cannot be deleted or
 /// folded across this call, however hard link-time optimization tries.
 pub unsafe fn sc_bs_sink(v: u64) {
-    unsafe {
+    {
         atomic::store_u64(&mut SINK_CELL, v, RELAXED);
         sc_sys_barrier();
     }
@@ -1286,8 +1286,8 @@ pub unsafe fn sc_bs_sink(v: u64) {
 
 /// The last value `sc_bs_sink` stored, read from memory: how a test proves the store happened.
 pub unsafe fn sc_bs_sunk() u64 {
-    unsafe sc_sys_barrier();
-    return unsafe atomic::load_u64(&SINK_CELL, RELAXED);
+    sc_sys_barrier();
+    return atomic::load_u64(&SINK_CELL, RELAXED);
 }
 
 @platform(windows)

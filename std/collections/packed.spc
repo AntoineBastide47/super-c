@@ -168,10 +168,10 @@ extend<E, A: Allocator> PackedEnums<E, A> {
         requires off <= end && end <= self.cap
         panics if false
     {
-        let mut v = unsafe zeroed::<E>();
+        let mut v = zeroed::<E>();
         let n = (end - off).min(sizeof(E));
         if n > 0 {
-            unsafe memcpy((&mut v) as *mut E, self.ptr + off, n);
+            memcpy((&mut v) as *mut E, self.ptr + off, n);
         }
         let k = packed_size(&v);
         return (v, k);

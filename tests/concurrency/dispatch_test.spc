@@ -23,20 +23,20 @@ struct Tracked {
 
 extend Tracked as Free {
     pub fn free(self: &mut Tracked) {
-        let _ = unsafe atomic::add_i64(&mut unsafe G_FREES, 1, 0);
+        let _ = unsafe atomic::add_i64(&mut G_FREES, 1, 0);
     }
 }
 
 fn frees() i64 {
-    return unsafe atomic::load_i64(&mut unsafe G_FREES, 1);
+    return unsafe atomic::load_i64(&mut G_FREES, 1);
 }
 
 fn runs() i64 {
-    return unsafe atomic::load_i64(&mut unsafe G_RUNS, 1);
+    return unsafe atomic::load_i64(&mut G_RUNS, 1);
 }
 
 fn ran(n: i64) {
-    let _ = unsafe atomic::add_i64(&mut unsafe G_RUNS, n, 0);
+    let _ = unsafe atomic::add_i64(&mut G_RUNS, n, 0);
 }
 
 // --- captures of every shape ------------------------------------------------------------------------------
@@ -147,7 +147,7 @@ static mut G_FRAME: usize = 0;
 fn deep(n: u64, acc: u64) u64 {
     let mut pad = Array::<u64, 8>::new();
     pad[7] = n;
-    unsafe atomic::store_usize(&mut unsafe G_FRAME, ((&mut pad[0]) as *mut u64) as usize, 0);
+    unsafe atomic::store_usize(&mut G_FRAME, ((&mut pad[0]) as *mut u64) as usize, 0);
     if n == 0 {
         return acc + pad[7];
     }
@@ -158,9 +158,9 @@ fn deep(n: u64, acc: u64) u64 {
 // makes.
 fn deep_frame_bytes() usize {
     let _ = deep(0, 0);
-    let outer = unsafe atomic::load_usize(&mut unsafe G_FRAME, 0);
+    let outer = unsafe atomic::load_usize(&mut G_FRAME, 0);
     let _ = deep(1, 0);
-    let inner = unsafe atomic::load_usize(&mut unsafe G_FRAME, 0);
+    let inner = unsafe atomic::load_usize(&mut G_FRAME, 0);
     return outer - inner;
 }
 
@@ -194,7 +194,7 @@ fn forever(n: u64) u64 {
     }
     let mut pad = Array::<u64, 32>::new();
     pad[31] = n;
-    unsafe atomic::store_usize(&mut unsafe G_FRAME, ((&mut pad[0]) as *mut u64) as usize, 0);
+    unsafe atomic::store_usize(&mut G_FRAME, ((&mut pad[0]) as *mut u64) as usize, 0);
     return forever(n + 1) + pad[31];
 }
 

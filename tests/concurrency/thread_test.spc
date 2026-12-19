@@ -28,12 +28,12 @@ struct Tracked {
 
 extend Tracked as Free {
     pub fn free(self: &mut Tracked) {
-        let _ = unsafe atomic::add_i64(&mut unsafe G_FREES, 1, 0);
+        let _ = unsafe atomic::add_i64(&mut G_FREES, 1, 0);
     }
 }
 
 fn frees() i64 {
-    return unsafe atomic::load_i64(&mut unsafe G_FREES, 1);
+    return unsafe atomic::load_i64(&mut G_FREES, 1);
 }
 
 // Wait, bounded, until `frees()` reaches `want`.
@@ -65,7 +65,7 @@ static mut G_GATE: i64 = 0;
 
 fn gate_wait() {
     let deadline = platform::now_ns() + 5000000000;
-    while unsafe atomic::load_i64(&mut unsafe G_GATE, 1) == 0 && platform::now_ns() < deadline {
+    while unsafe atomic::load_i64(&mut G_GATE, 1) == 0 && platform::now_ns() < deadline {
         rt::sleep_ns(200000);
     }
 }
@@ -141,7 +141,7 @@ fn drop_before_completion_detaches_and_the_thread_frees() {
         );
     }
     assert_eq(frees(), 0); // still running at the gate when the handle went
-    unsafe atomic::store_i64(&mut unsafe G_GATE, 1, 2);
+    unsafe atomic::store_i64(&mut G_GATE, 1, 2);
     assert(wait_frees(1), "the detached thread destroys its unclaimed result");
     rt::sleep_ns(10000000);
     assert_eq(frees(), 1);
@@ -171,7 +171,7 @@ fn zero_sized_result() {
         // leak check sees a finished thread rather than one still holding its payload.
         let _d = thread::spawn(
             || {
-                let _ = unsafe atomic::add_i64(&mut unsafe G_FREES, 1, 0);
+                let _ = unsafe atomic::add_i64(&mut G_FREES, 1, 0);
             },
         );
     }

@@ -178,7 +178,7 @@ fn build_captured(fx: &Fx) (Result<bld::Report, ApiError>, String) {
     let err_fd = unsafe _fileno(stdio::stderr());
     let saved = unsafe _dup(err_fd);
     assert(saved >= 0, "stderr duplicates");
-    assert(unsafe _dup2(unsafe _fileno(f), err_fd) == 0, "stderr redirects");
+    assert(unsafe _dup2(_fileno(f), err_fd) == 0, "stderr redirects");
     let res = build(fx);
     let _ = unsafe stdio::fflush(stdio::stderr());
     assert(unsafe _dup2(saved, err_fd) == 0, "stderr restores");

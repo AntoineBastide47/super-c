@@ -160,24 +160,24 @@ pub fn invalid_handle() *mut void {
 
 @platform(windows)
 pub unsafe fn sc_iocp_new() *mut void {
-    return unsafe CreateIoCompletionPort(invalid_handle(), null, 0, 1);
+    return CreateIoCompletionPort(invalid_handle(), null, 0, 1);
 }
 
 @platform(windows)
 pub unsafe fn sc_iocp_free(iocp: *mut void) {
     if iocp != null {
-        let _ = unsafe CloseHandle(iocp);
+        let _ = CloseHandle(iocp);
     }
 }
 
 /// Associate an OS handle (file or socket) with `iocp`. Returns true on success (or if already bound).
 @platform(windows)
 pub unsafe fn sc_iocp_attach_handle(iocp: *mut void, h: *mut void, key: usize) bool {
-    let r = unsafe CreateIoCompletionPort(h, iocp, key, 0);
+    let r = CreateIoCompletionPort(h, iocp, key, 0);
     if r != null {
         return true;
     }
-    return (unsafe GetLastError()) as i32 == ERROR_INVALID_PARAMETER;
+    return GetLastError() as i32 == ERROR_INVALID_PARAMETER;
 }
 
 @platform(windows)
@@ -186,13 +186,13 @@ pub unsafe fn sc_iocp_attach_socket(iocp: *mut void, fd: i32, key: usize) bool {
         return false;
     }
     let h = ptr::from_addr_mut::<void>((fd as u32) as usize);
-    return unsafe sc_iocp_attach_handle(iocp, h, key);
+    return sc_iocp_attach_handle(iocp, h, key);
 }
 
 @platform(windows)
 pub unsafe fn sc_iocp_wake(iocp: *mut void) {
     if iocp != null {
-        let _ = unsafe PostQueuedCompletionStatus(iocp, 0, WAKE_KEY, null);
+        let _ = PostQueuedCompletionStatus(iocp, 0, WAKE_KEY, null);
     }
 }
 
@@ -206,11 +206,11 @@ pub unsafe fn sc_iocp_wait(iocp: *mut void, entries: *mut OverlappedEntry, max: 
     } else {
         timeout_ms as u32
     };
-    let ok = unsafe GetQueuedCompletionStatusEx(iocp, entries, max, (&mut removed) as *mut u32, ms, 0);
+    let ok = GetQueuedCompletionStatusEx(iocp, entries, max, (&mut removed) as *mut u32, ms, 0);
     if ok != 0 {
         return removed as i32;
     }
-    if (unsafe GetLastError()) as i32 == WAIT_TIMEOUT {
+    if GetLastError() as i32 == WAIT_TIMEOUT {
         return 0;
     }
     return -1;
@@ -218,7 +218,7 @@ pub unsafe fn sc_iocp_wait(iocp: *mut void, entries: *mut OverlappedEntry, max: 
 
 @platform(windows)
 pub unsafe fn sc_iocp_cancel(h: *mut void, ov: *mut Overlapped) bool {
-    return unsafe CancelIoEx(h, ov) != 0;
+    return CancelIoEx(h, ov) != 0;
 }
 
 @platform(windows)
@@ -227,22 +227,22 @@ pub unsafe fn sc_iocp_cancel_socket(fd: i32, ov: *mut Overlapped) bool {
         return false;
     }
     let h = ptr::from_addr_mut::<void>((fd as u32) as usize);
-    return unsafe CancelIoEx(h, ov) != 0;
+    return CancelIoEx(h, ov) != 0;
 }
 
 /// Start an overlapped `WSARecv` on `fd`. Returns 0 if a completion packet will arrive on the IOCP,
 /// or a negative Winsock error code if no completion packet was queued.
 @platform(windows)
 pub unsafe fn sc_iocp_wsa_recv(fd: i32, wbuf: *mut WsaBuf, flags_out: *mut u32, ov: *mut Overlapped) i32 {
-    unsafe {
+    {
         *ov = Reflect::zeroed::<Overlapped>();
         *flags_out = 0;
     }
-    let rc = unsafe WSARecv((fd as u32) as usize, wbuf, 1, null, flags_out, ov, null);
+    let rc = WSARecv((fd as u32) as usize, wbuf, 1, null, flags_out, ov, null);
     if rc == 0 {
         return 0;
     }
-    let e = unsafe WSAGetLastError();
+    let e = WSAGetLastError();
     if e == WSA_IO_PENDING {
         return 0;
     }
@@ -257,14 +257,14 @@ pub unsafe fn sc_iocp_wsa_recv(fd: i32, wbuf: *mut WsaBuf, flags_out: *mut u32, 
 /// or a negative Winsock error code if no completion packet was queued.
 @platform(windows)
 pub unsafe fn sc_iocp_wsa_send(fd: i32, wbuf: *mut WsaBuf, ov: *mut Overlapped) i32 {
-    unsafe {
+    {
         *ov = Reflect::zeroed::<Overlapped>();
     }
-    let rc = unsafe WSASend((fd as u32) as usize, wbuf, 1, null, 0, ov, null);
+    let rc = WSASend((fd as u32) as usize, wbuf, 1, null, 0, ov, null);
     if rc == 0 {
         return 0;
     }
-    let e = unsafe WSAGetLastError();
+    let e = WSAGetLastError();
     if e == WSA_IO_PENDING {
         return 0;
     }
@@ -294,7 +294,7 @@ pub unsafe fn sc_iocp_open_file(path_utf16: *const u16, read: bool, write: bool,
     } else {
         OPEN_EXISTING
     };
-    return unsafe CreateFileW(
+    return CreateFileW(
         path_utf16,
         access,
         FILE_SHARE_ALL,
@@ -310,7 +310,7 @@ pub unsafe fn sc_iocp_close_file(h: *mut void) i32 {
     if h == null || h == invalid_handle() {
         return 0;
     }
-    return if unsafe CloseHandle(h) != 0 {
+    return if CloseHandle(h) != 0 {
         0
     } else {
         -1
@@ -320,7 +320,7 @@ pub unsafe fn sc_iocp_close_file(h: *mut void) i32 {
 @platform(windows)
 pub unsafe fn sc_iocp_file_size(h: *mut void) i64 {
     let mut sz: i64 = 0;
-    if unsafe GetFileSizeEx(h, (&mut sz) as *mut i64) == 0 {
+    if GetFileSizeEx(h, (&mut sz) as *mut i64) == 0 {
         return -1;
     }
     return sz;
@@ -328,10 +328,10 @@ pub unsafe fn sc_iocp_file_size(h: *mut void) i64 {
 
 @platform(windows)
 pub unsafe fn sc_iocp_file_flush(h: *mut void) i32 {
-    return if unsafe FlushFileBuffers(h) != 0 {
+    return if FlushFileBuffers(h) != 0 {
         0
     } else {
-        -((unsafe GetLastError()) as i32)
+        -(GetLastError() as i32)
     };
 }
 
@@ -339,16 +339,16 @@ pub unsafe fn sc_iocp_file_flush(h: *mut void) i32 {
 /// 1 if immediate EOF (no packet queued), or negative Win32 error code (no packet queued).
 @platform(windows)
 pub unsafe fn sc_iocp_read_file(h: *mut void, buf: *mut u8, len: u32, offset: u64, ov: *mut Overlapped) i32 {
-    unsafe {
+    {
         *ov = Reflect::zeroed::<Overlapped>();
         (*ov).offset = (offset & 0xFFFFFFFFu64) as u32;
         (*ov).offset_high = (offset >> 32) as u32;
     }
-    let ok = unsafe ReadFile(h, buf, len, null, ov);
+    let ok = ReadFile(h, buf, len, null, ov);
     if ok != 0 {
         return 0;
     }
-    let e = (unsafe GetLastError()) as i32;
+    let e = GetLastError() as i32;
     if e == ERROR_IO_PENDING {
         return 0;
     }
@@ -366,16 +366,16 @@ pub unsafe fn sc_iocp_read_file(h: *mut void, buf: *mut u8, len: u32, offset: u6
 /// or negative Win32 error code (no packet queued).
 @platform(windows)
 pub unsafe fn sc_iocp_write_file(h: *mut void, buf: *const u8, len: u32, offset: u64, ov: *mut Overlapped) i32 {
-    unsafe {
+    {
         *ov = Reflect::zeroed::<Overlapped>();
         (*ov).offset = (offset & 0xFFFFFFFFu64) as u32;
         (*ov).offset_high = (offset >> 32) as u32;
     }
-    let ok = unsafe WriteFile(h, buf, len, null, ov);
+    let ok = WriteFile(h, buf, len, null, ov);
     if ok != 0 {
         return 0;
     }
-    let e = (unsafe GetLastError()) as i32;
+    let e = GetLastError() as i32;
     if e == ERROR_IO_PENDING {
         return 0;
     }
@@ -390,9 +390,9 @@ pub unsafe fn sc_iocp_write_file(h: *mut void, buf: *const u8, len: u32, offset:
 /// (0 on EOF), or negative error code on failure.
 @platform(windows)
 pub unsafe fn sc_iocp_decode_entry(h: *mut void, entry: *const OverlappedEntry) isize {
-    let status = (unsafe (*entry).internal) as u32;
+    let status = (*entry).internal as u32;
     if status == 0 {
-        return (unsafe (*entry).bytes_transferred) as isize;
+        return (*entry).bytes_transferred as isize;
     }
     if status == STATUS_END_OF_FILE {
         return 0;
@@ -401,10 +401,10 @@ pub unsafe fn sc_iocp_decode_entry(h: *mut void, entry: *const OverlappedEntry) 
         return (-ERROR_OPERATION_ABORTED) as isize;
     }
     let mut bytes: u32 = 0;
-    if unsafe GetOverlappedResult(h, (*entry).overlapped, (&mut bytes) as *mut u32, 0) != 0 {
+    if GetOverlappedResult(h, (*entry).overlapped, (&mut bytes) as *mut u32, 0) != 0 {
         return bytes as isize;
     }
-    let e = (unsafe GetLastError()) as i32;
+    let e = GetLastError() as i32;
     if e == ERROR_HANDLE_EOF {
         return 0;
     }
@@ -419,23 +419,23 @@ pub unsafe fn sc_iocp_decode_entry(h: *mut void, entry: *const OverlappedEntry) 
 /// `OVERLAPPED.hEvent` so Windows suppresses IOCP completion notification for this operation.
 @platform(windows)
 pub unsafe fn sc_iocp_read_file_sync(h: *mut void, buf: *mut u8, len: u32, offset: u64) isize {
-    let ev = unsafe CreateEventW(null, 1, 0, null);
+    let ev = CreateEventW(null, 1, 0, null);
     if ev == null {
-        return -((unsafe GetLastError()) as isize);
+        return -(GetLastError() as isize);
     }
-    let mut ov = unsafe Reflect::zeroed::<Overlapped>();
+    let mut ov = Reflect::zeroed::<Overlapped>();
     ov.offset = (offset & 0xFFFFFFFFu64) as u32;
     ov.offset_high = (offset >> 32) as u32;
     ov.h_event = ptr::from_addr_mut::<void>(ev as usize | 1usize);
-    let ok = unsafe ReadFile(h, buf, len, null, (&mut ov) as *mut Overlapped);
+    let ok = ReadFile(h, buf, len, null, (&mut ov) as *mut Overlapped);
     if ok == 0 {
-        let e = (unsafe GetLastError()) as i32;
+        let e = GetLastError() as i32;
         if e == ERROR_HANDLE_EOF {
-            let _ = unsafe CloseHandle(ev);
+            let _ = CloseHandle(ev);
             return 0;
         }
         if e != ERROR_IO_PENDING {
-            let _ = unsafe CloseHandle(ev);
+            let _ = CloseHandle(ev);
             return if e > 0 {
                 -(e as isize)
             } else {
@@ -444,13 +444,13 @@ pub unsafe fn sc_iocp_read_file_sync(h: *mut void, buf: *mut u8, len: u32, offse
         }
     }
     let mut bytes: u32 = 0;
-    let res = unsafe GetOverlappedResult(h, (&mut ov) as *mut Overlapped, (&mut bytes) as *mut u32, 1);
+    let res = GetOverlappedResult(h, (&mut ov) as *mut Overlapped, (&mut bytes) as *mut u32, 1);
     let err = if res == 0 {
-        (unsafe GetLastError()) as i32
+        GetLastError() as i32
     } else {
         0
     };
-    let _ = unsafe CloseHandle(ev);
+    let _ = CloseHandle(ev);
     if res != 0 {
         return bytes as isize;
     }
@@ -468,19 +468,19 @@ pub unsafe fn sc_iocp_read_file_sync(h: *mut void, buf: *mut u8, len: u32, offse
 /// `OVERLAPPED.hEvent` so Windows suppresses IOCP completion notification for this operation.
 @platform(windows)
 pub unsafe fn sc_iocp_write_file_sync(h: *mut void, buf: *const u8, len: u32, offset: u64) isize {
-    let ev = unsafe CreateEventW(null, 1, 0, null);
+    let ev = CreateEventW(null, 1, 0, null);
     if ev == null {
-        return -((unsafe GetLastError()) as isize);
+        return -(GetLastError() as isize);
     }
-    let mut ov = unsafe Reflect::zeroed::<Overlapped>();
+    let mut ov = Reflect::zeroed::<Overlapped>();
     ov.offset = (offset & 0xFFFFFFFFu64) as u32;
     ov.offset_high = (offset >> 32) as u32;
     ov.h_event = ptr::from_addr_mut::<void>(ev as usize | 1usize);
-    let ok = unsafe WriteFile(h, buf, len, null, (&mut ov) as *mut Overlapped);
+    let ok = WriteFile(h, buf, len, null, (&mut ov) as *mut Overlapped);
     if ok == 0 {
-        let e = (unsafe GetLastError()) as i32;
+        let e = GetLastError() as i32;
         if e != ERROR_IO_PENDING {
-            let _ = unsafe CloseHandle(ev);
+            let _ = CloseHandle(ev);
             return if e > 0 {
                 -(e as isize)
             } else {
@@ -489,13 +489,13 @@ pub unsafe fn sc_iocp_write_file_sync(h: *mut void, buf: *const u8, len: u32, of
         }
     }
     let mut bytes: u32 = 0;
-    let res = unsafe GetOverlappedResult(h, (&mut ov) as *mut Overlapped, (&mut bytes) as *mut u32, 1);
+    let res = GetOverlappedResult(h, (&mut ov) as *mut Overlapped, (&mut bytes) as *mut u32, 1);
     let err = if res == 0 {
-        (unsafe GetLastError()) as i32
+        GetLastError() as i32
     } else {
         0
     };
-    let _ = unsafe CloseHandle(ev);
+    let _ = CloseHandle(ev);
     if res != 0 {
         return bytes as isize;
     }

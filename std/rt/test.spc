@@ -1022,7 +1022,7 @@ const fn run_one(_t: &Table, _o: &Opts) i32 {
 
 @platform(macos | ios | linux | android)
 unsafe fn chdir_to(dir: *const char) i32 {
-    return unsafe unistd::chdir(dir);
+    return unistd::chdir(dir);
 }
 
 @platform(macos | ios | linux | android)
@@ -1217,7 +1217,7 @@ fn js_lock(i: i32, lock: bool) i32 {
     fl.l_start = i;
     fl.l_len = 1;
     loop {
-        if unsafe fcntl::fcntl(unsafe JS_FD, F_SETLK, &mut fl) == 0 {
+        if unsafe fcntl::fcntl(JS_FD, F_SETLK, &mut fl) == 0 {
             return 1;
         }
         let e = errno::errno();
@@ -1872,7 +1872,7 @@ fn win_arg(a: str<'static>, o: &mut Opts) bool {
 
 @platform(windows)
 unsafe fn chdir_to(dir: *const char) i32 {
-    return unsafe _chdir(dir);
+    return _chdir(dir);
 }
 
 @platform(windows)
@@ -1930,13 +1930,13 @@ fn js_lock(i: i32, lock: bool) i32 {
     ov[4] = i as u32;
     let p = ((&mut ov[0]) as *mut u32) as *mut void;
     if !lock {
-        return if unsafe UnlockFileEx(unsafe JS_H, 0, 1, 0, p) != 0 {
+        return if unsafe UnlockFileEx(JS_H, 0, 1, 0, p) != 0 {
             1
         } else {
             -1
         };
     }
-    if unsafe LockFileEx(unsafe JS_H, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, p) != 0 {
+    if unsafe LockFileEx(JS_H, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, p) != 0 {
         return 1;
     }
     return if unsafe GetLastError() == ERROR_LOCK_VIOLATION {
@@ -2006,7 +2006,7 @@ fn run_one(t: &Table, o: &Opts) i32 {
             unsafe stdio::perror(p.cstr());
             return BROKEN;
         }
-        if unsafe _dup2(unsafe _fileno(stdio::stdout()), unsafe _fileno(stdio::stderr())) != 0 {
+        if unsafe _dup2(_fileno(stdio::stdout()), _fileno(stdio::stderr())) != 0 {
             unsafe stdio::perror("dup2".ptr() as *const char);
             return BROKEN;
         }
@@ -2218,7 +2218,7 @@ fn run_one(_t: &Table, _o: &Opts) i32 {
 
 @platform(wasm)
 unsafe fn chdir_to(dir: *const char) i32 {
-    return unsafe unistd::chdir(dir);
+    return unistd::chdir(dir);
 }
 
 @platform(wasm)

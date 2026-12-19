@@ -665,7 +665,7 @@ pub fn sc_io_would_block() i32 {
 @platform(windows)
 pub unsafe fn sc_io_set_nonblocking(fd: i32) i32 {
     let mut on: u32 = 1;
-    return if unsafe ioctlsocket(sock_of(fd), FIONBIO as i32, &mut on) == 0 {
+    return if ioctlsocket(sock_of(fd), FIONBIO as i32, &mut on) == 0 {
         0
     } else {
         -1
@@ -675,47 +675,47 @@ pub unsafe fn sc_io_set_nonblocking(fd: i32) i32 {
 /// Put `fd` in non-blocking mode; 0 or -1.
 @platform(!windows)
 pub unsafe fn sc_io_set_nonblocking(fd: i32) i32 {
-    let fl = unsafe fcntl::fcntl(fd, F_GETFL, 0);
+    let fl = fcntl::fcntl(fd, F_GETFL, 0);
     if fl < 0 {
         return -1;
     }
-    return unsafe fcntl::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    return fcntl::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
 /// Close a socket; 0 or -1.
 @platform(windows)
 pub unsafe fn sc_io_close(fd: i32) i32 {
-    return unsafe closesocket(sock_of(fd));
+    return closesocket(sock_of(fd));
 }
 
 /// close(2); 0 or -1.
 @platform(!windows)
 pub unsafe fn sc_io_close(fd: i32) i32 {
-    return unsafe unistd::close(fd);
+    return unistd::close(fd);
 }
 
 /// recv on a socket: bytes read, 0 at EOF, -1 and the error (see sc_io_would_block).
 @platform(windows)
 pub unsafe fn sc_io_read(fd: i32, buf: *mut void, n: usize) isize {
-    return (unsafe recv(sock_of(fd), buf, n as i32, 0)) as isize;
+    return recv(sock_of(fd), buf, n as i32, 0) as isize;
 }
 
 /// read(2): bytes read, 0 at EOF, -1 and errno (see sc_io_would_block).
 @platform(!windows)
 pub unsafe fn sc_io_read(fd: i32, buf: *mut void, n: usize) isize {
-    return unsafe unistd::read(fd, buf, n);
+    return unistd::read(fd, buf, n);
 }
 
 /// send on a socket: bytes written, -1 and the error.
 @platform(windows)
 pub unsafe fn sc_io_write(fd: i32, buf: *const void, n: usize) isize {
-    return (unsafe send(sock_of(fd), buf, n as i32, 0)) as isize;
+    return send(sock_of(fd), buf, n as i32, 0) as isize;
 }
 
 /// write(2): bytes written, -1 and errno.
 @platform(!windows)
 pub unsafe fn sc_io_write(fd: i32, buf: *const void, n: usize) isize {
-    return unsafe unistd::write(fd, buf, n);
+    return unistd::write(fd, buf, n);
 }
 
 // ---- readiness poller ------------------------------------------------------------------------------------
@@ -779,19 +779,19 @@ struct Poller {
 
 @platform(linux | android)
 unsafe fn uring_lock(p: *mut Poller) {
-    while !unsafe atomic::cas_i32(&mut (*p).sq_lock, 0, 1, false, 1, 0) {
+    while !atomic::cas_i32(&mut (*p).sq_lock, 0, 1, false, 1, 0) {
         sc_runtime::sc_rt_cpu_relax();
     }
 }
 
 @platform(linux | android)
 unsafe fn uring_unlock(p: *mut Poller) {
-    unsafe atomic::store_i32(&mut (*p).sq_lock, 0, 2);
+    atomic::store_i32(&mut (*p).sq_lock, 0, 2);
 }
 
 @platform(linux | android)
 unsafe fn uring_enter(ring_fd: i32, to_submit: u32, min_complete: u32, flags: u32, arg: *const void, sz: usize) i32 {
-    return (unsafe syscall(
+    return syscall(
         SYS_IO_URING_ENTER,
         ring_fd as stdlib::c_long,
         to_submit as stdlib::c_long,
@@ -799,13 +799,13 @@ unsafe fn uring_enter(ring_fd: i32, to_submit: u32, min_complete: u32, flags: u3
         flags as stdlib::c_long,
         arg,
         sz,
-    )) as i32;
+    ) as i32;
 }
 
 // Push one POLL_ADD SQE while `sq_lock` is held. Returns 1 if queued, 0 if the SQ ring is full.
 @platform(linux | android)
 unsafe fn uring_push_poll_locked(p: *mut Poller, fd: i32, poll_mask: u32, user_data: u64) u32 {
-    unsafe {
+    {
         let tail = atomic::load_u32((*p).sq_tail, 0);
         let head = atomic::load_u32((*p).sq_head, 1);
         if tail - head >= (*p).sq_entries {
@@ -836,7 +836,7 @@ unsafe fn uring_push_poll_locked(p: *mut Poller, fd: i32, poll_mask: u32, user_d
 // closed socket stays open and never sends TCP FIN until the ring is destroyed).
 @platform(linux | android)
 unsafe fn uring_push_poll_remove_locked(p: *mut Poller, target_ud: u64) u32 {
-    unsafe {
+    {
         let tail = atomic::load_u32((*p).sq_tail, 0);
         let head = atomic::load_u32((*p).sq_head, 1);
         if tail - head >= (*p).sq_entries {
@@ -865,7 +865,7 @@ unsafe fn uring_push_poll_remove_locked(p: *mut Poller, target_ud: u64) u32 {
 // Try to initialize io_uring on `p` with wake eventfd `w`. Returns true on success (setting `use_uring = 1`).
 @platform(linux | android)
 unsafe fn uring_init(p: *mut Poller, w: i32) bool {
-    unsafe {
+    {
         if stdlib::getenv("SC_IO_NO_URING") != null {
             return false;
         }
@@ -968,7 +968,7 @@ unsafe fn uring_harvest(p: *mut Poller, out: *mut i32, lim: i32, saw_wake: &mut 
     } else {
         lim as usize
     };
-    unsafe {
+    {
         let mut head = atomic::load_u32((*p).cq_head, 0);
         let tail = atomic::load_u32((*p).cq_tail, 1);
         let mask = (*p).cq_mask;
@@ -1046,7 +1046,7 @@ fn cloexec(fd: i32) {
 /// and `wake` may come from any thread.
 @platform(macos | ios)
 pub unsafe fn sc_io_new() *mut void {
-    unsafe {
+    {
         let p = stdlib::calloc(1, sizeof(Poller)) as *mut Poller;
         if p == null {
             return null;
@@ -1083,7 +1083,7 @@ pub unsafe fn sc_io_new() *mut void {
 /// and `wake` may come from any thread.
 @platform(linux | android)
 pub unsafe fn sc_io_new() *mut void {
-    unsafe {
+    {
         let p = stdlib::calloc(1, sizeof(Poller)) as *mut Poller;
         if p == null {
             return null;
@@ -1129,7 +1129,7 @@ pub unsafe fn sc_io_free(ptr: *mut void) {
     if p == null {
         return;
     }
-    unsafe {
+    {
         unistd::close((*p).wake[0]);
         if (*p).wake[1] != (*p).wake[0] {
             unistd::close((*p).wake[1]);
@@ -1146,7 +1146,7 @@ pub unsafe fn sc_io_free(ptr: *mut void) {
     if p == null {
         return;
     }
-    unsafe {
+    {
         if (*p).use_uring != 0 {
             if (*p).sqes != null {
                 let _ = munmap((*p).sqes, (*p).sqe_sz);
@@ -1170,7 +1170,7 @@ pub unsafe fn sc_io_free(ptr: *mut void) {
 /// be polled and is always ready, -1 with errno on failure. Callable from any thread.
 @platform(macos | ios)
 pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, _known: i32) i32 {
-    let p = unsafe *(ptr as *const Poller);
+    let p = *(ptr as *const Poller);
     // A number that names the poller's own descriptors is a closed file's, taken by a poller created after
     // the close. Registered, the wake pipe's read end would become one-shot and every later wake would be
     // lost: refused, so the wait settles as not ready, the answer a closed descriptor gets.
@@ -1180,20 +1180,20 @@ pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, _known: i32) i32 {
     // Read and write are separate knotes: add what is wanted (EV_ADD on an existing knote refreshes it, so
     // a descriptor reused under the reactor is registered afresh). With no event list, a change that fails
     // makes the call fail with its errno, and nothing pending is drained.
-    let mut ch = unsafe zeroed::<[kevent; 2]>();
+    let mut ch = zeroed::<[kevent; 2]>();
     let mut n: usize = 0;
     if (want & RD) != 0 {
         ch[0] = kevent { ident: fd as usize, filter: EVFILT_READ, flags: EV_ADD | EV_ONESHOT };
         n = 1;
     }
     if (want & WR) != 0 {
-        unsafe ch[n] = kevent { ident: fd as usize, filter: EVFILT_WRITE, flags: EV_ADD | EV_ONESHOT };
+        ch[n] = kevent { ident: fd as usize, filter: EVFILT_WRITE, flags: EV_ADD | EV_ONESHOT };
         n = n + 1;
     }
     if n == 0 {
         return 0;
     }
-    return if unsafe kevent_call(p.q, &ch[0], n as i32, null, 0, null) < 0 {
+    return if kevent_call(p.q, &ch[0], n as i32, null, 0, null) < 0 {
         -1
     } else {
         0
@@ -1207,14 +1207,14 @@ pub unsafe fn sc_io_forget(_ptr: *mut void, _fd: i32) {}
 /// Whether `fd` collides with the poller's own internal descriptors (the kqueue or wake pipe).
 @platform(macos | ios)
 pub unsafe fn sc_io_is_internal(ptr: *mut void, fd: i32) bool {
-    let p = unsafe *(ptr as *const Poller);
+    let p = *(ptr as *const Poller);
     return fd == p.q || fd == p.wake[0] || fd == p.wake[1];
 }
 
 /// Whether `fd` collides with the poller's own internal descriptors (the ring/epoll or wake eventfd).
 @platform(linux | android)
 pub unsafe fn sc_io_is_internal(ptr: *mut void, fd: i32) bool {
-    let p = unsafe *(ptr as *const Poller);
+    let p = *(ptr as *const Poller);
     return fd == p.q || fd == p.wake[0];
 }
 
@@ -1230,7 +1230,7 @@ pub unsafe fn sc_io_is_internal(_ptr: *mut void, _fd: i32) bool {
 @platform(linux | android)
 pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, known: i32) i32 {
     let pm = ptr as *mut Poller;
-    let p = unsafe *pm;
+    let p = *pm;
     // A number that names the poller's own descriptors is a closed file's (see the macOS backend).
     if fd == p.q || fd == p.wake[0] {
         return -1;
@@ -1240,24 +1240,24 @@ pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, known: i32) i32 {
         return -1;
     }
     if p.use_uring != 0 {
-        let gen = unsafe atomic::load_u32(p.gens + fd as usize, 4);
+        let gen = atomic::load_u32(p.gens + fd as usize, 4);
         let mut pushed: u32 = 0;
-        unsafe uring_lock(pm);
+        uring_lock(pm);
         if (want & RD) != 0 {
             let ud = fd as u64 | RD as u64 << 24 | gen as u64 << 32;
-            if unsafe uring_push_poll_locked(pm, fd, POLL_IN_U32 | POLL_RDHUP_U32, ud) == 1 {
-                let _ = unsafe atomic::or_u8(p.want + fd as usize, RD as u8, 4);
+            if uring_push_poll_locked(pm, fd, POLL_IN_U32 | POLL_RDHUP_U32, ud) == 1 {
+                let _ = atomic::or_u8(p.want + fd as usize, RD as u8, 4);
                 pushed = pushed + 1;
             }
         }
         if (want & WR) != 0 {
             let ud = fd as u64 | WR as u64 << 24 | gen as u64 << 32;
-            if unsafe uring_push_poll_locked(pm, fd, POLL_OUT_U32, ud) == 1 {
-                let _ = unsafe atomic::or_u8(p.want + fd as usize, WR as u8, 4);
+            if uring_push_poll_locked(pm, fd, POLL_OUT_U32, ud) == 1 {
+                let _ = atomic::or_u8(p.want + fd as usize, WR as u8, 4);
                 pushed = pushed + 1;
             }
         }
-        unsafe uring_unlock(pm);
+        uring_unlock(pm);
         if pushed == 0 {
             return if (want & (RD | WR)) == 0 {
                 0
@@ -1265,7 +1265,7 @@ pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, known: i32) i32 {
                 -1
             };
         }
-        return if unsafe uring_enter(p.q, pushed, 0, 0, null, 0) < 0 {
+        return if uring_enter(p.q, pushed, 0, 0, null, 0) < 0 {
             -1
         } else {
             0
@@ -1280,8 +1280,8 @@ pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, known: i32) i32 {
     // disabled, not gone, so it is modified rather than added; a descriptor closed and reused under the
     // reactor has no registration any more (ENOENT), and the fresh add takes over. EPERM is a descriptor
     // epoll cannot watch (a regular file): it is always ready, which is what 1 tells the reactor.
-    let u = unsafe (p.want + fd as usize);
-    let mut m = (unsafe atomic::or_u8(u, want as u8, 4) | want as u8) as i32;
+    let u = p.want + fd as usize;
+    let mut m = (atomic::or_u8(u, want as u8, 4) | want as u8) as i32;
     let mut kn = known != 0;
     loop {
         let mut events = EPOLLONESHOT;
@@ -1293,14 +1293,14 @@ pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, known: i32) i32 {
         }
         let mut ev = epoll_event { events: events, data: epoll_data { fd: fd } };
         let mut rc = 0;
-        if kn && unsafe epoll_ctl(p.q, EPOLL_CTL_MOD, fd, &mut ev) == 0 {
+        if kn && epoll_ctl(p.q, EPOLL_CTL_MOD, fd, &mut ev) == 0 {
             rc = 0;
         } else if kn && errno::errno() != ENOENT {
             rc = unwatchable_or_failed();
-        } else if unsafe epoll_ctl(p.q, EPOLL_CTL_ADD, fd, &mut ev) == 0 {
+        } else if epoll_ctl(p.q, EPOLL_CTL_ADD, fd, &mut ev) == 0 {
             rc = 0;
         } else if errno::errno() == EEXIST {
-            rc = if unsafe epoll_ctl(p.q, EPOLL_CTL_MOD, fd, &mut ev) == 0 {
+            rc = if epoll_ctl(p.q, EPOLL_CTL_MOD, fd, &mut ev) == 0 {
                 0
             } else {
                 -1
@@ -1308,7 +1308,7 @@ pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, known: i32) i32 {
         } else {
             rc = unwatchable_or_failed();
         }
-        let now = (unsafe atomic::load_u8(u, 4)) as i32;
+        let now = atomic::load_u8(u, 4) as i32;
         if rc != 0 || (now & ~m) == 0 {
             return rc;
         }
@@ -1326,30 +1326,30 @@ pub unsafe fn sc_io_forget(ptr: *mut void, fd: i32) {
         return;
     }
     let pm = ptr as *mut Poller;
-    let p = unsafe *pm;
+    let p = *pm;
     if p.use_uring != 0 {
-        let old_gen = unsafe atomic::add_u32(unsafe (p.gens + fd as usize), 1, 4);
-        let armed = unsafe atomic::swap_u8(unsafe (p.want + fd as usize), 0, 4);
+        let old_gen = atomic::add_u32(p.gens + fd as usize, 1, 4);
+        let armed = atomic::swap_u8(p.want + fd as usize, 0, 4);
         if armed != 0 {
-            unsafe uring_lock(pm);
+            uring_lock(pm);
             let mut pushed: u32 = 0;
             if (armed & RD as u8) != 0 {
                 let ud = fd as u64 | RD as u64 << 24 | old_gen as u64 << 32;
-                pushed = pushed + unsafe uring_push_poll_remove_locked(pm, ud);
+                pushed = pushed + uring_push_poll_remove_locked(pm, ud);
             }
             if (armed & WR as u8) != 0 {
                 let ud = fd as u64 | WR as u64 << 24 | old_gen as u64 << 32;
-                pushed = pushed + unsafe uring_push_poll_remove_locked(pm, ud);
+                pushed = pushed + uring_push_poll_remove_locked(pm, ud);
             }
-            let pending = unsafe atomic::load_u32((*pm).sq_tail, 0) - unsafe atomic::load_u32((*pm).sq_head, 1);
-            unsafe uring_unlock(pm);
+            let pending = atomic::load_u32((*pm).sq_tail, 0) - atomic::load_u32((*pm).sq_head, 1);
+            uring_unlock(pm);
             if pushed > 0 {
-                let _ = unsafe uring_enter(p.q, pending, 0, 0, null, 0);
-                unsafe sc_io_wake(ptr);
+                let _ = uring_enter(p.q, pending, 0, 0, null, 0);
+                sc_io_wake(ptr);
             }
         }
     } else {
-        unsafe atomic::store_u8(unsafe (p.want + fd as usize), 0, 4);
+        atomic::store_u8(p.want + fd as usize, 0, 4);
     }
 }
 
@@ -1370,13 +1370,13 @@ pub unsafe fn sc_io_wake(ptr: *mut void) {
     if p == null {
         return;
     }
-    if !unsafe atomic::cas_i32(&mut (*p).wake_pending, 0, 1, false, 4, 0) {
+    if !atomic::cas_i32(&mut (*p).wake_pending, 0, 1, false, 4, 0) {
         return;
     }
     // Eight bytes: an eventfd takes exactly a u64 counter increment, and a pipe takes any length. A failed
     // write is a full pipe, so a wake is already pending.
     let one: u64 = 1;
-    let _ = unsafe unistd::write((*p).wake[1], &one, 8);
+    let _ = unistd::write((*p).wake[1], &one, 8);
 }
 
 /// Submit up to `EV_MAX` one-shot registrations and block up to `timeout_ms` (-1 = forever) in one
@@ -1393,7 +1393,7 @@ pub unsafe fn sc_io_wait_batch(
     timeout_ms: i32,
 ) i32 {
     let pm = ptr as *mut Poller;
-    let p = unsafe *pm;
+    let p = *pm;
     let lim = if max > EV_MAX {
         EV_MAX
     } else {
@@ -1409,14 +1409,14 @@ pub unsafe fn sc_io_wait_batch(
             nch as usize
         };
         while i < limit {
-            let fd = unsafe ch_fds[i];
-            let dir = unsafe ch_dirs[i];
+            let fd = ch_fds[i];
+            let dir = ch_dirs[i];
             let filt = if dir == WR {
                 EVFILT_WRITE
             } else {
                 EVFILT_READ
             };
-            unsafe ch.value[i] = kevent { ident: fd as usize, filter: filt, flags: EV_ADD | EV_ONESHOT };
+            ch.value[i] = kevent { ident: fd as usize, filter: filt, flags: EV_ADD | EV_ONESHOT };
             i = i + 1;
         }
         nchanges = limit as i32;
@@ -1433,7 +1433,7 @@ pub unsafe fn sc_io_wait_batch(
     } else {
         null
     };
-    let n = unsafe kevent_call(p.q, ch_ptr, nchanges, &mut evs.value[0], lim, tp);
+    let n = kevent_call(p.q, ch_ptr, nchanges, &mut evs.value[0], lim, tp);
     if n < 0 {
         return if errno::errno() == EINTR {
             0
@@ -1443,11 +1443,11 @@ pub unsafe fn sc_io_wait_batch(
     }
     let mut k: usize = 0;
     for i in 0..n as usize {
-        let e = unsafe evs.value[i];
+        let e = evs.value[i];
         let fd = e.ident as i32;
         if fd == p.wake[0] {
             drain(fd);
-            unsafe atomic::store_i32(&mut (*pm).wake_pending, 0, 4);
+            atomic::store_i32(&mut (*pm).wake_pending, 0, 4);
             continue;
         }
         let dropped = if e.filter == EVFILT_WRITE {
@@ -1459,7 +1459,7 @@ pub unsafe fn sc_io_wait_batch(
             if e.data == 0 {
                 continue;
             }
-            unsafe {
+            {
                 out[3 * k] = fd;
                 out[3 * k + 1] = ERR;
                 out[3 * k + 2] = dropped;
@@ -1471,7 +1471,7 @@ pub unsafe fn sc_io_wait_batch(
         if (e.flags & EV_EOF) != 0 {
             ready = RD | WR;
         }
-        unsafe {
+        {
             out[3 * k] = fd;
             out[3 * k + 1] = ready;
             out[3 * k + 2] = dropped;
@@ -1499,12 +1499,12 @@ pub unsafe fn sc_io_wait_batch(
     } else {
         max
     };
-    if unsafe (*pm).use_uring != 0 {
+    if (*pm).use_uring != 0 {
         let mut err_k: usize = 0;
         let mut to_submit: u32 = 0;
-        unsafe uring_lock(pm);
-        if unsafe (*pm).wake_armed == 0 && unsafe uring_push_poll_locked(pm, (*pm).wake[0], POLL_IN_U32, URING_WAKE_TAG) == 1 {
-            unsafe (*pm).wake_armed = 1;
+        uring_lock(pm);
+        if (*pm).wake_armed == 0 && uring_push_poll_locked(pm, (*pm).wake[0], POLL_IN_U32, URING_WAKE_TAG) == 1 {
+            (*pm).wake_armed = 1;
             to_submit = to_submit + 1;
         }
         if nch > 0 {
@@ -1514,11 +1514,11 @@ pub unsafe fn sc_io_wait_batch(
                 nch as usize
             };
             for i in 0..limit {
-                let fd = unsafe ch_fds[i];
-                let dir = unsafe ch_dirs[i];
-                if fd < 0 || fd as usize >= FD_CAP || fd == unsafe (*pm).q || fd == unsafe (*pm).wake[0] {
+                let fd = ch_fds[i];
+                let dir = ch_dirs[i];
+                if fd < 0 || fd as usize >= FD_CAP || fd == (*pm).q || fd == (*pm).wake[0] {
                     if err_k < lim as usize {
-                        unsafe {
+                        {
                             out[3 * err_k] = fd;
                             out[3 * err_k + 1] = ERR;
                             out[3 * err_k + 2] = dir;
@@ -1527,18 +1527,18 @@ pub unsafe fn sc_io_wait_batch(
                     }
                     continue;
                 }
-                let gen = unsafe atomic::load_u32((*pm).gens + fd as usize, 4);
+                let gen = atomic::load_u32((*pm).gens + fd as usize, 4);
                 let mask = if dir == WR {
                     POLL_OUT_U32
                 } else {
                     POLL_IN_U32 | POLL_RDHUP_U32
                 };
                 let ud = fd as u64 | dir as u64 << 24 | gen as u64 << 32;
-                if unsafe uring_push_poll_locked(pm, fd, mask, ud) == 1 {
-                    let _ = unsafe atomic::or_u8((*pm).want + fd as usize, dir as u8, 4);
+                if uring_push_poll_locked(pm, fd, mask, ud) == 1 {
+                    let _ = atomic::or_u8((*pm).want + fd as usize, dir as u8, 4);
                     to_submit = to_submit + 1;
                 } else if err_k < lim as usize {
-                    unsafe {
+                    {
                         out[3 * err_k] = fd;
                         out[3 * err_k + 1] = ERR;
                         out[3 * err_k + 2] = dir;
@@ -1547,10 +1547,10 @@ pub unsafe fn sc_io_wait_batch(
                 }
             }
         }
-        unsafe uring_unlock(pm);
+        uring_unlock(pm);
         if timeout_ms == 0 || err_k > 0 {
             if to_submit > 0 {
-                let rc = unsafe uring_enter((*pm).q, to_submit, 0, 0, null, 0);
+                let rc = uring_enter((*pm).q, to_submit, 0, 0, null, 0);
                 if rc < 0 && errno::errno() != EINTR {
                     return if err_k > 0 {
                         err_k as i32
@@ -1560,20 +1560,20 @@ pub unsafe fn sc_io_wait_batch(
                 }
             }
             let mut saw_wake = false;
-            let got = unsafe uring_harvest(pm, unsafe (out + 3 * err_k), lim - err_k as i32, &mut saw_wake);
+            let got = uring_harvest(pm, out + 3 * err_k, lim - err_k as i32, &mut saw_wake);
             return err_k as i32 + got;
         }
         // Check userspace CQ ring first: if completions or a wake are already ready, skip blocking enter.
         let mut saw_wake = false;
-        let ready0 = unsafe uring_harvest(pm, out, lim, &mut saw_wake);
+        let ready0 = uring_harvest(pm, out, lim, &mut saw_wake);
         if ready0 > 0 || saw_wake {
             if to_submit > 0 {
-                let _ = unsafe uring_enter((*pm).q, to_submit, 0, 0, null, 0);
+                let _ = uring_enter((*pm).q, to_submit, 0, 0, null, 0);
             }
             return ready0;
         }
         let rc = if timeout_ms < 0 {
-            unsafe uring_enter((*pm).q, to_submit, 1, IORING_ENTER_GETEVENTS, null, 0)
+            uring_enter((*pm).q, to_submit, 1, IORING_ENTER_GETEVENTS, null, 0)
         } else {
             let ts = KernelTimespec { tv_sec: timeout_ms as i64 / 1000, tv_nsec: timeout_ms as i64 % 1000 * 1000000 };
             let arg = IoUringGetEventsArg {
@@ -1582,7 +1582,7 @@ pub unsafe fn sc_io_wait_batch(
                 pad: 0,
                 ts: (((&ts) as *const KernelTimespec) as usize) as u64,
             };
-            unsafe uring_enter(
+            uring_enter(
                 (*pm).q,
                 to_submit,
                 1,
@@ -1597,7 +1597,7 @@ pub unsafe fn sc_io_wait_batch(
                 return -1;
             }
         }
-        return unsafe uring_harvest(pm, out, lim, &mut saw_wake);
+        return uring_harvest(pm, out, lim, &mut saw_wake);
     }
     // epoll fallback: apply any changelist registrations, then wait if requested.
     let mut k: usize = 0;
@@ -1608,11 +1608,11 @@ pub unsafe fn sc_io_wait_batch(
             nch as usize
         };
         for i in 0..limit {
-            let fd = unsafe ch_fds[i];
-            let dir = unsafe ch_dirs[i];
-            let rc = unsafe sc_io_set(ptr, fd, dir, 1);
+            let fd = ch_fds[i];
+            let dir = ch_dirs[i];
+            let rc = sc_io_set(ptr, fd, dir, 1);
             if rc != 0 && k < lim as usize {
-                unsafe {
+                {
                     out[3 * k] = fd;
                     out[3 * k + 1] = if rc > 0 {
                         dir
@@ -1628,7 +1628,7 @@ pub unsafe fn sc_io_wait_batch(
             return k as i32;
         }
     }
-    return unsafe epoll_wait_impl(ptr, out, lim, timeout_ms);
+    return epoll_wait_impl(ptr, out, lim, timeout_ms);
 }
 
 /// WASI fallback for `sc_io_wait_batch`: delegates straight to `sc_io_wait`.
@@ -1642,7 +1642,7 @@ pub unsafe fn sc_io_wait_batch(
     max: i32,
     timeout_ms: i32,
 ) i32 {
-    return unsafe sc_io_wait(ptr, out, max, timeout_ms);
+    return sc_io_wait(ptr, out, max, timeout_ms);
 }
 
 /// Block up to `timeout_ms` (-1 = forever) and collect up to `max` events into `out`, three `i32` each:
@@ -1650,14 +1650,14 @@ pub unsafe fn sc_io_wait_batch(
 /// dropped by reporting it. The count, 0 on timeout, -1 on error. Wake events never appear in `out`.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_io_wait(ptr: *mut void, out: *mut i32, max: i32, timeout_ms: i32) i32 {
-    return unsafe sc_io_wait_batch(ptr, null, null, 0, out, max, timeout_ms);
+    return sc_io_wait_batch(ptr, null, null, 0, out, max, timeout_ms);
 }
 
 @platform(linux | android)
 unsafe fn epoll_wait_impl(ptr: *mut void, out: *mut i32, lim: i32, timeout_ms: i32) i32 {
-    let p = unsafe *(ptr as *const Poller);
+    let p = *(ptr as *const Poller);
     let mut evs = Uninit::<[epoll_event; EV_MAX as usize]> { none: 0 };
-    let n = unsafe epoll_wait(p.q, &mut evs.value[0], lim, timeout_ms);
+    let n = epoll_wait(p.q, &mut evs.value[0], lim, timeout_ms);
     if n < 0 {
         return if errno::errno() == EINTR {
             0
@@ -1667,15 +1667,15 @@ unsafe fn epoll_wait_impl(ptr: *mut void, out: *mut i32, lim: i32, timeout_ms: i
     }
     let mut k: usize = 0;
     for i in 0..n as usize {
-        let e = unsafe evs.value[i];
+        let e = evs.value[i];
         let fd = e.data.fd;
         if fd == p.wake[0] {
             drain(fd);
-            unsafe atomic::store_i32(&mut (*(ptr as *mut Poller)).wake_pending, 0, 4);
+            atomic::store_i32(&mut (*(ptr as *mut Poller)).wake_pending, 0, 4);
             continue;
         }
         // The one-shot fired and holds nothing now: the next registration starts a new union.
-        unsafe atomic::store_u8(unsafe (p.want + fd as usize), 0, 4);
+        atomic::store_u8(p.want + fd as usize, 0, 4);
         let mut ready = 0;
         if (e.events & (EPOLLIN | EPOLLRDHUP)) != 0 {
             ready = ready | RD;
@@ -1686,7 +1686,7 @@ unsafe fn epoll_wait_impl(ptr: *mut void, out: *mut i32, lim: i32, timeout_ms: i
         if (e.events & (EPOLLERR | EPOLLHUP)) != 0 {
             ready = RD | WR;
         }
-        unsafe {
+        {
             out[3 * k] = fd;
             out[3 * k + 1] = ready;
             // One-shot disables the whole registration.
@@ -1721,7 +1721,7 @@ pub unsafe fn sc_io_wait_fd(fd: i32, write: i32, timeout_ms: i32) i32 {
     let t0 = sc_runtime::sc_rt_now_ns();
     let mut left = timeout_ms;
     loop {
-        let r = unsafe poll(&mut p, 1, left);
+        let r = poll(&mut p, 1, left);
         if r >= 0 || errno::errno() != EINTR {
             return r;
         }
@@ -1912,7 +1912,7 @@ fn sock_alive(s: usize) bool {
 
 @platform(windows)
 unsafe fn reg_add(p: *mut WinPoller, s: usize, want: i32) i32 {
-    unsafe {
+    {
         let n = (*p).n;
         for i in 0..n {
             if (*((*p).regs + i)).s == s {
@@ -1945,7 +1945,7 @@ unsafe fn reg_add(p: *mut WinPoller, s: usize, want: i32) i32 {
 @platform(windows)
 pub unsafe fn sc_io_new() *mut void {
     startup();
-    unsafe {
+    {
         let p = stdlib::calloc(1, sizeof(WinPoller)) as *mut WinPoller;
         if p == null {
             return null;
@@ -1983,7 +1983,7 @@ pub unsafe fn sc_io_free(ptr: *mut void) {
     if p == null {
         return;
     }
-    unsafe {
+    {
         closesocket((*p).wake_r);
         closesocket((*p).wake_w);
         DeleteCriticalSection(&mut (*p).lock);
@@ -1998,7 +1998,7 @@ pub unsafe fn sc_io_free(ptr: *mut void) {
 pub unsafe fn sc_io_is_internal(ptr: *mut void, fd: i32) bool {
     let p = ptr as *const WinPoller;
     let s = sock_of(fd);
-    return unsafe (s == (*p).wake_r || s == (*p).wake_w);
+    return s == (*p).wake_r || s == (*p).wake_w;
 }
 
 /// Interrupt a concurrent sc_io_wait; null is ignored. Callable from any thread.
@@ -2008,13 +2008,13 @@ pub unsafe fn sc_io_wake(ptr: *mut void) {
     if p == null {
         return;
     }
-    if !unsafe atomic::cas_i32(&mut (*p).wake_pending, 0, 1, false, 4, 0) {
+    if !atomic::cas_i32(&mut (*p).wake_pending, 0, 1, false, 4, 0) {
         return;
     }
     // A failed send is safe to drop: it fails only on a full buffer, which is unread wake bytes, so a wake
     // is already pending.
     let b: u8 = 1;
-    let _ = unsafe send((*p).wake_w, &b, 1, 0);
+    let _ = send((*p).wake_w, &b, 1, 0);
 }
 
 /// Add the ONE-SHOT `want` bits to the interest in `fd`. 0 on success, -1 on failure. Callable from any thread.
@@ -2022,7 +2022,7 @@ pub unsafe fn sc_io_wake(ptr: *mut void) {
 pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, _known: i32) i32 {
     let p = ptr as *mut WinPoller;
     let s = sock_of(fd);
-    if !sock_alive(s) || s == unsafe (*p).wake_r || s == unsafe (*p).wake_w {
+    if !sock_alive(s) || s == (*p).wake_r || s == (*p).wake_w {
         return -1;
     }
     let bits = want & (RD | WR);
@@ -2030,7 +2030,7 @@ pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, _known: i32) i32 {
         return 0;
     }
     let mut rc = 0;
-    unsafe {
+    {
         EnterCriticalSection(&mut (*p).lock);
         rc = reg_add(p, s, bits);
         LeaveCriticalSection(&mut (*p).lock);
@@ -2051,7 +2051,7 @@ pub unsafe fn sc_io_forget(ptr: *mut void, fd: i32) {
     }
     let p = ptr as *mut WinPoller;
     let s = sock_of(fd);
-    unsafe {
+    {
         EnterCriticalSection(&mut (*p).lock);
         let mut i: usize = 0;
         while i < (*p).n {
@@ -2070,7 +2070,7 @@ pub unsafe fn sc_io_forget(ptr: *mut void, fd: i32) {
 @platform(windows)
 unsafe fn reap_dead(p: *mut WinPoller, out: *mut i32, max: i32) i32 {
     let mut k: usize = 0;
-    unsafe {
+    {
         EnterCriticalSection(&mut (*p).lock);
         let mut i: usize = 0;
         while i < (*p).n && k < max as usize {
@@ -2116,7 +2116,7 @@ pub unsafe fn sc_io_wait_batch(
         } else {
             nch as usize
         };
-        unsafe {
+        {
             EnterCriticalSection(&mut (*p).lock);
             for i in 0..limit {
                 let fd = ch_fds[i];
@@ -2140,12 +2140,12 @@ pub unsafe fn sc_io_wait_batch(
             return k as i32;
         }
     }
-    return unsafe wsa_wait(p, out, lim, timeout_ms);
+    return wsa_wait(p, out, lim, timeout_ms);
 }
 
 @platform(windows)
 unsafe fn wsa_wait(p: *mut WinPoller, out: *mut i32, lim: i32, timeout_ms: i32) i32 {
-    unsafe {
+    {
         EnterCriticalSection(&mut (*p).lock);
         let n = (*p).n;
         let nfds = n + 1;
@@ -2283,7 +2283,7 @@ unsafe fn wsa_wait(p: *mut WinPoller, out: *mut i32, lim: i32, timeout_ms: i32) 
 /// timeout. Wake events never appear in `out`.
 @platform(windows)
 pub unsafe fn sc_io_wait(ptr: *mut void, out: *mut i32, max: i32, timeout_ms: i32) i32 {
-    return unsafe sc_io_wait_batch(ptr, null, null, 0, out, max, timeout_ms);
+    return sc_io_wait_batch(ptr, null, null, 0, out, max, timeout_ms);
 }
 
 /// One socket, no poller object: what a plain thread waits on. >0 ready, 0 timed out, -1 error;
@@ -2300,12 +2300,12 @@ pub unsafe fn sc_io_wait_fd(fd: i32, write: i32, timeout_ms: i32) i32 {
         },
         revents: 0,
     };
-    let r = unsafe WSAPoll(&mut p, 1, timeout_ms);
+    let r = WSAPoll(&mut p, 1, timeout_ms);
     if r == SOCKET_ERROR {
         return -1;
     }
     if r > 0 && (p.revents & POLLNVAL) != 0 {
-        unsafe WSASetLastError(WSAENOTSOCK);
+        WSASetLastError(WSAENOTSOCK);
         return -1;
     }
     return r;
@@ -2394,38 +2394,38 @@ const fn startup() {}
 @platform(windows)
 unsafe fn open_socket(family: i32, kind: i32, proto: i32) usize {
     // WSA_FLAG_OVERLAPPED is what socket() sets; NO_HANDLE_INHERIT keeps the handle out of children.
-    return unsafe WSASocketW(family, kind, proto, null, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    return WSASocketW(family, kind, proto, null, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
 }
 
 @platform(linux | android)
 unsafe fn open_socket(family: i32, kind: i32, proto: i32) i32 {
-    return unsafe socket(family, kind | SOCK_CLOEXEC, proto);
+    return socket(family, kind | SOCK_CLOEXEC, proto);
 }
 
 @platform(macos | ios)
 unsafe fn open_socket(family: i32, kind: i32, proto: i32) i32 {
-    let s = unsafe socket(family, kind, proto);
+    let s = socket(family, kind, proto);
     cloexec(s);
     return s;
 }
 
 @platform(windows)
 unsafe fn accept_socket(l: usize) usize {
-    let s = unsafe accept(l, null, null);
+    let s = accept(l, null, null);
     if s != INVALID_SOCKET {
-        let _ = unsafe SetHandleInformation(ptr::from_addr_mut::<void>(s), HANDLE_FLAG_INHERIT, 0);
+        let _ = SetHandleInformation(ptr::from_addr_mut::<void>(s), HANDLE_FLAG_INHERIT, 0);
     }
     return s;
 }
 
 @platform(linux | android)
 unsafe fn accept_socket(l: i32) i32 {
-    return unsafe accept4(l, null, null, SOCK_CLOEXEC);
+    return accept4(l, null, null, SOCK_CLOEXEC);
 }
 
 @platform(macos | ios)
 unsafe fn accept_socket(l: i32) i32 {
-    let s = unsafe accept(l, null, null);
+    let s = accept(l, null, null);
     cloexec(s);
     return s;
 }
@@ -2436,7 +2436,7 @@ unsafe fn accept_socket(l: i32) i32 {
 @platform(windows)
 unsafe fn resolve(host: *const char, svc: *const char, hints: &addrinfo) *mut addrinfo {
     let mut out: *mut addrinfo = null;
-    if unsafe getaddrinfo(host, svc, hints, &mut out) == 0 {
+    if getaddrinfo(host, svc, hints, &mut out) == 0 {
         return out;
     }
     set_err(WSAEHOSTUNREACH);
@@ -2446,7 +2446,7 @@ unsafe fn resolve(host: *const char, svc: *const char, hints: &addrinfo) *mut ad
 @platform(macos | ios | linux | android)
 unsafe fn resolve(host: *const char, svc: *const char, hints: &addrinfo) *mut addrinfo {
     let mut out: *mut addrinfo = null;
-    let r = unsafe getaddrinfo(host, svc, hints, &mut out);
+    let r = getaddrinfo(host, svc, hints, &mut out);
     if r == 0 {
         return out;
     }
@@ -2494,7 +2494,7 @@ const fn port_text(port: i32) [char; 12] {
 // Resolve host:port for a local socket of `kind` and hand back the list. `host` null or empty means "any".
 @platform(!wasm)
 unsafe fn resolve_local(host: *const char, port: i32, kind: i32) *mut addrinfo {
-    let any = host == null || (unsafe host[0]) as u8 == 0;
+    let any = host == null || host[0] as u8 == 0;
     let svc = port_text(port);
     let hints = addrinfo {
         ai_flags: if any {
@@ -2510,7 +2510,7 @@ unsafe fn resolve_local(host: *const char, port: i32, kind: i32) *mut addrinfo {
     } else {
         host
     };
-    return unsafe resolve(node, &svc[0], &hints);
+    return resolve(node, &svc[0], &hints);
 }
 
 // "Let me have this port if nobody is really using it." The two systems spell that differently, and the
@@ -2607,12 +2607,12 @@ fn unix_addr(path: *const u8, n: usize, a: &mut sockaddr_un) bool {
 /// takes the process's file-creation mask: create it in an owner-only directory.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_unix_listen(path: *const u8, n: usize, backlog: i32) i32 {
-    let mut a = unsafe zeroed::<sockaddr_un>();
+    let mut a = zeroed::<sockaddr_un>();
     if !unix_addr(path, n, &mut a) {
         set_err(EINVAL);
         return -1;
     }
-    unsafe {
+    {
         let s = open_socket(AF_UNIX, SOCK_STREAM, 0);
         if s < 0 {
             return -1;
@@ -2630,18 +2630,18 @@ pub unsafe fn sc_unix_listen(path: *const u8, n: usize, backlog: i32) i32 {
 /// Accept one connection on blocking Unix-domain socket `lfd`: the new blocking descriptor, or -1.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_unix_accept(lfd: i32) i32 {
-    return unsafe accept_socket(lfd);
+    return accept_socket(lfd);
 }
 
 /// A blocking Unix-domain stream socket connected to path `path[0..n]`, or -1.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_unix_connect(path: *const u8, n: usize) i32 {
-    let mut a = unsafe zeroed::<sockaddr_un>();
+    let mut a = zeroed::<sockaddr_un>();
     if !unix_addr(path, n, &mut a) {
         set_err(EINVAL);
         return -1;
     }
-    unsafe {
+    {
         let s = open_socket(AF_UNIX, SOCK_STREAM, 0);
         if s < 0 {
             return -1;
@@ -2657,7 +2657,7 @@ pub unsafe fn sc_unix_connect(path: *const u8, n: usize) i32 {
 @platform(macos | ios)
 pub unsafe fn sc_peer_uid(fd: i32, uid: *mut u32) i32 {
     let mut gid: u32 = 0;
-    return unsafe getpeereid(fd, uid, &mut gid);
+    return getpeereid(fd, uid, &mut gid);
 }
 
 /// The user ID of the process at the other end of connected Unix-domain socket `fd` into `*uid`: 0, or -1.
@@ -2665,10 +2665,10 @@ pub unsafe fn sc_peer_uid(fd: i32, uid: *mut u32) i32 {
 pub unsafe fn sc_peer_uid(fd: i32, uid: *mut u32) i32 {
     let mut c = PeerCred { pid: 0, uid: 0, gid: 0 };
     let mut n = sizeof(PeerCred) as socklen_t;
-    if unsafe getsockopt(fd, SOL_SOCKET, SO_PEERCRED, (&mut c) as *mut PeerCred, &mut n) != 0 {
+    if getsockopt(fd, SOL_SOCKET, SO_PEERCRED, (&mut c) as *mut PeerCred, &mut n) != 0 {
         return -1;
     }
-    unsafe *uid = c.uid;
+    *uid = c.uid;
     return 0;
 }
 
@@ -2690,12 +2690,12 @@ fn fail_close(s: Sock) i32 {
 // The address length of a resolved address, as the socket calls take it.
 @platform(windows)
 unsafe fn addr_len(ai: *const addrinfo) socklen_t {
-    return (unsafe (*ai).ai_addrlen) as socklen_t;
+    return (*ai).ai_addrlen as socklen_t;
 }
 
 @platform(macos | ios | linux | android)
 unsafe const fn addr_len(ai: *const addrinfo) socklen_t {
-    return unsafe (*ai).ai_addrlen;
+    return (*ai).ai_addrlen;
 }
 
 // A buffer length as recv, send, sendto and recvfrom take it: an int on Windows.
@@ -2731,11 +2731,11 @@ const CONNECT_PENDING: i32 = EINPROGRESS;
 @platform(!wasm)
 pub unsafe fn sc_tcp_listen(host: *const char, port: i32, backlog: i32) i32 {
     startup();
-    let ai = unsafe resolve_local(host, port, SOCK_STREAM);
+    let ai = resolve_local(host, port, SOCK_STREAM);
     if ai == null {
         return -1;
     }
-    unsafe {
+    {
         let s = open_socket((*ai).ai_family, (*ai).ai_socktype, (*ai).ai_protocol);
         if fd_of(s) < 0 {
             let e = last_err();
@@ -2762,18 +2762,18 @@ pub unsafe fn sc_tcp_listen(host: *const char, port: i32, backlog: i32) i32 {
 /// The local port a socket is bound to, or -1: how a caller learns the port after binding to 0.
 @platform(!wasm)
 pub unsafe fn sc_tcp_port(fd: i32) i32 {
-    let mut ss = unsafe zeroed::<sockaddr_storage>();
+    let mut ss = zeroed::<sockaddr_storage>();
     let sa = ((&mut ss) as *mut sockaddr_storage) as *mut sockaddr;
     let mut len = sizeof(sockaddr_storage) as socklen_t;
-    if unsafe getsockname(sock_of(fd), sa, &mut len) != 0 {
+    if getsockname(sock_of(fd), sa, &mut len) != 0 {
         return -1;
     }
-    let family = (unsafe (*sa).sa_family) as i32;
+    let family = (*sa).sa_family as i32;
     if family == AF_INET {
-        return ntohs(unsafe (*(sa as *const sockaddr_in)).sin_port);
+        return ntohs((*(sa as *const sockaddr_in)).sin_port);
     }
     if family == AF_INET6 {
-        return ntohs(unsafe (*(sa as *const sockaddr_in6)).sin6_port);
+        return ntohs((*(sa as *const sockaddr_in6)).sin6_port);
     }
     return -1;
 }
@@ -2782,11 +2782,11 @@ pub unsafe fn sc_tcp_port(fd: i32) i32 {
 /// sc_io_would_block() meaning "not yet").
 @platform(!wasm)
 pub unsafe fn sc_tcp_accept(lfd: i32) i32 {
-    let s = unsafe accept_socket(sock_of(lfd));
+    let s = accept_socket(sock_of(lfd));
     if fd_of(s) < 0 {
         return -1; // nothing ran since the failure, so the error is still the caller's
     }
-    if unsafe sc_io_set_nonblocking(fd_of(s)) != 0 {
+    if sc_io_set_nonblocking(fd_of(s)) != 0 {
         return fail_close(s);
     }
     no_delay(s);
@@ -2798,11 +2798,11 @@ pub unsafe fn sc_tcp_accept(lfd: i32) i32 {
 @platform(!wasm)
 pub unsafe fn sc_tcp_connect(host: *const char, port: i32) i32 {
     startup();
-    let ai = unsafe resolve_local(host, port, SOCK_STREAM);
+    let ai = resolve_local(host, port, SOCK_STREAM);
     if ai == null {
         return -1;
     }
-    unsafe {
+    {
         let s = open_socket((*ai).ai_family, (*ai).ai_socktype, (*ai).ai_protocol);
         if fd_of(s) < 0 {
             let e = last_err();
@@ -2836,7 +2836,7 @@ pub unsafe fn sc_tcp_connect(host: *const char, port: i32) i32 {
 pub unsafe fn sc_tcp_connect_result(fd: i32) i32 {
     let mut err: i32 = 0;
     let mut len = sizeof(i32) as socklen_t;
-    if unsafe getsockopt(sock_of(fd), SOL_SOCKET, SO_ERROR, &mut err, &mut len) != 0 {
+    if getsockopt(sock_of(fd), SOL_SOCKET, SO_ERROR, &mut err, &mut len) != 0 {
         return -1;
     }
     return err;
@@ -2847,11 +2847,11 @@ pub unsafe fn sc_tcp_connect_result(fd: i32) i32 {
 @platform(!wasm)
 pub unsafe fn sc_udp_bind(host: *const char, port: i32) i32 {
     startup();
-    let ai = unsafe resolve_local(host, port, SOCK_DGRAM);
+    let ai = resolve_local(host, port, SOCK_DGRAM);
     if ai == null {
         return -1;
     }
-    unsafe {
+    {
         let s = open_socket((*ai).ai_family, (*ai).ai_socktype, (*ai).ai_protocol);
         if fd_of(s) < 0 {
             let e = last_err();
@@ -2882,11 +2882,11 @@ pub unsafe fn sc_udp_bind(host: *const char, port: i32) i32 {
 pub unsafe fn sc_udp_send_to(fd: i32, buf: *const void, n: usize, host: *const char, port: i32) isize {
     let svc = port_text(port);
     let hints = addrinfo { ai_family: AF_UNSPEC, ai_socktype: SOCK_DGRAM };
-    let ai = unsafe resolve(host, &svc[0], &hints);
+    let ai = resolve(host, &svc[0], &hints);
     if ai == null {
         return -1;
     }
-    unsafe {
+    {
         let r = ssize(sendto(sock_of(fd), buf, buf_len(n), 0, (*ai).ai_addr, addr_len(ai)));
         let e = last_err(); // freeaddrinfo below would reset it
         freeaddrinfo(ai);
@@ -2899,5 +2899,5 @@ pub unsafe fn sc_udp_send_to(fd: i32, buf: *const void, n: usize, host: *const c
 /// waiting"). The sender's address is discarded.
 @platform(!wasm)
 pub unsafe fn sc_udp_recv(fd: i32, buf: *mut void, n: usize) isize {
-    return ssize(unsafe recvfrom(sock_of(fd), buf, buf_len(n), 0, null, null));
+    return ssize(recvfrom(sock_of(fd), buf, buf_len(n), 0, null, null));
 }

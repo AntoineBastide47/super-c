@@ -246,31 +246,31 @@ pub fn capabilities() IoCaps {
 // Acquire an SQE on `wr.ring`, flushing pending SQEs (and reaping CQEs on overflow) if full.
 @platform(linux)
 unsafe fn wr_get_sqe(wr: *mut WorkerRing) *mut sc_uring::IoUringSqe {
-    let sqe = unsafe sc_uring::sc_uring_get_sqe(&mut (*wr).ring);
+    let sqe = sc_uring::sc_uring_get_sqe(&mut (*wr).ring);
     if sqe != null {
         return sqe;
     }
-    let _ = unsafe sc_uring::sc_uring_submit_and_wait(&mut (*wr).ring, 0, false, 0);
-    let sqe2 = unsafe sc_uring::sc_uring_get_sqe(&mut (*wr).ring);
+    let _ = sc_uring::sc_uring_submit_and_wait(&mut (*wr).ring, 0, false, 0);
+    let sqe2 = sc_uring::sc_uring_get_sqe(&mut (*wr).ring);
     if sqe2 != null {
         return sqe2;
     }
-    let _ = unsafe wr_reap_cqes(wr);
-    let _ = unsafe sc_uring::sc_uring_submit_and_wait(&mut (*wr).ring, 0, false, 0);
-    return unsafe sc_uring::sc_uring_get_sqe(&mut (*wr).ring);
+    let _ = wr_reap_cqes(wr);
+    let _ = sc_uring::sc_uring_submit_and_wait(&mut (*wr).ring, 0, false, 0);
+    return sc_uring::sc_uring_get_sqe(&mut (*wr).ring);
 }
 
 // Arm the `eventfd` poll SQE on `wr` so cross-thread wakes interrupt `io_uring_enter`.
 @platform(linux)
 unsafe fn wr_arm_wake(wr: *mut WorkerRing) {
-    if unsafe (*wr).ring.wake_armed != 0 {
+    if (*wr).ring.wake_armed != 0 {
         return;
     }
-    let sqe = unsafe wr_get_sqe(wr);
+    let sqe = wr_get_sqe(wr);
     if sqe == null {
         return;
     }
-    unsafe {
+    {
         (*sqe).opcode = sc_uring::IORING_OP_POLL_ADD;
         (*sqe).fd = (*wr).ring.wake_efd;
         (*sqe).op_flags = sc_uring::POLLIN_MASK;
@@ -284,7 +284,7 @@ unsafe fn wr_arm_wake(wr: *mut WorkerRing) {
 
 @platform(linux)
 unsafe fn wr_unlink_op(wr: *mut WorkerRing, op: *mut UringOp) {
-    unsafe {
+    {
         let prev = (*op).aprev;
         let next = (*op).anext;
         if prev != null {
@@ -302,7 +302,7 @@ unsafe fn wr_unlink_op(wr: *mut WorkerRing, op: *mut UringOp) {
 
 @platform(linux)
 unsafe fn wr_link_op(wr: *mut WorkerRing, op: *mut UringOp) {
-    unsafe {
+    {
         let head = (*wr).active_head;
         (*op).aprev = null;
         (*op).anext = head;
@@ -315,11 +315,11 @@ unsafe fn wr_link_op(wr: *mut WorkerRing, op: *mut UringOp) {
 
 @platform(linux)
 unsafe fn wr_submit_cancel_ud(wr: *mut WorkerRing, ud: u64) {
-    let sqe = unsafe wr_get_sqe(wr);
+    let sqe = wr_get_sqe(wr);
     if sqe == null {
         return;
     }
-    unsafe {
+    {
         (*sqe).opcode = sc_uring::IORING_OP_ASYNC_CANCEL;
         (*sqe).addr = ud;
         (*sqe).user_data = UD_CANCEL;
@@ -328,11 +328,11 @@ unsafe fn wr_submit_cancel_ud(wr: *mut WorkerRing, ud: u64) {
 
 @platform(linux)
 unsafe fn wr_submit_cancel_fd(wr: *mut WorkerRing, fd: i32) {
-    let sqe = unsafe wr_get_sqe(wr);
+    let sqe = wr_get_sqe(wr);
     if sqe == null {
         return;
     }
-    unsafe {
+    {
         (*sqe).opcode = sc_uring::IORING_OP_ASYNC_CANCEL;
         (*sqe).fd = fd;
         (*sqe).op_flags = sc_uring::IORING_ASYNC_CANCEL_FD | sc_uring::IORING_ASYNC_CANCEL_ALL;
@@ -344,10 +344,10 @@ unsafe fn wr_submit_cancel_fd(wr: *mut WorkerRing, fd: i32) {
 unsafe fn wr_submit_cancel_all(wr: *mut WorkerRing) {
     // Cancel all in-flight ops (including batches) on kernels supporting ANY (5.19+), plus
     // explicitly cancel each tracked single-shot op for Linux 5.5-5.18 compatibility.
-    if (unsafe (*wr).ring.caps & sc_uring::CAP_COOP_TASKRUN) != 0 {
-        let sqe = unsafe wr_get_sqe(wr);
+    if ((*wr).ring.caps & sc_uring::CAP_COOP_TASKRUN) != 0 {
+        let sqe = wr_get_sqe(wr);
         if sqe != null {
-            unsafe {
+            {
                 (*sqe).opcode = sc_uring::IORING_OP_ASYNC_CANCEL;
                 (*sqe).op_flags = sc_uring::IORING_ASYNC_CANCEL_ANY | sc_uring::IORING_ASYNC_CANCEL_ALL;
                 (*sqe).user_data = UD_CANCEL;
@@ -355,10 +355,10 @@ unsafe fn wr_submit_cancel_all(wr: *mut WorkerRing) {
             return;
         }
     }
-    let mut cur = unsafe (*wr).active_head;
+    let mut cur = (*wr).active_head;
     while cur != null {
-        let nxt = unsafe (*cur).anext;
-        unsafe wr_submit_cancel_ud(wr, (cur as usize) as u64);
+        let nxt = (*cur).anext;
+        wr_submit_cancel_ud(wr, (cur as usize) as u64);
         cur = nxt;
     }
 }
@@ -367,38 +367,38 @@ unsafe fn wr_submit_cancel_all(wr: *mut WorkerRing) {
 unsafe fn wr_drain_cancels(wr: *mut WorkerRing) bool {
     let mut woke = false;
     // Drain single-shot op disarms.
-    let raw = unsafe atomic::swap_usize(&mut (*wr).cancel_head, 0, 4);
+    let raw = atomic::swap_usize(&mut (*wr).cancel_head, 0, 4);
     let mut cur = ptr::from_addr_mut::<UringOp>(raw);
     let mut need_flush = false;
     while cur != null {
-        let nxt = ptr::from_addr_mut::<UringOp>(unsafe (*cur).cnext);
-        unsafe (*cur).cnext = 0;
-        let st = unsafe (*cur).state;
+        let nxt = ptr::from_addr_mut::<UringOp>((*cur).cnext);
+        (*cur).cnext = 0;
+        let st = (*cur).state;
         if st == OP_DONE {
-            let _ = unsafe runtime::wake_as((*cur).co, (*cur).ack, runtime::WR_IO);
+            let _ = runtime::wake_as((*cur).co, (*cur).ack, runtime::WR_IO);
             woke = true;
         } else if st == OP_INFLIGHT {
-            unsafe (*cur).state = OP_CANCELLED;
-            unsafe wr_submit_cancel_ud(wr, (cur as usize) as u64);
+            (*cur).state = OP_CANCELLED;
+            wr_submit_cancel_ud(wr, (cur as usize) as u64);
             need_flush = true;
         }
         cur = nxt;
     }
     // Drain batch disarms.
-    let braw = unsafe atomic::swap_usize(&mut (*wr).bcancel_head, 0, 4);
+    let braw = atomic::swap_usize(&mut (*wr).bcancel_head, 0, 4);
     let mut bcur = ptr::from_addr_mut::<BatchWait>(braw);
     while bcur != null {
-        let nxt = ptr::from_addr_mut::<BatchWait>(unsafe (*bcur).cnext);
-        unsafe (*bcur).cnext = 0;
-        if unsafe (*bcur).done >= (*bcur).total {
-            let _ = unsafe runtime::wake_as((*bcur).co, (*bcur).ack, runtime::WR_IO);
+        let nxt = ptr::from_addr_mut::<BatchWait>((*bcur).cnext);
+        (*bcur).cnext = 0;
+        if (*bcur).done >= (*bcur).total {
+            let _ = runtime::wake_as((*bcur).co, (*bcur).ack, runtime::WR_IO);
             woke = true;
         } else {
-            unsafe (*bcur).cancelled = 1;
-            let total = unsafe (*bcur).total;
+            (*bcur).cancelled = 1;
+            let total = (*bcur).total;
             for i in 0..total {
-                let slot = unsafe ((*bcur).slots + i);
-                unsafe wr_submit_cancel_ud(wr, (slot as usize) as u64 | UD_BATCH_TAG);
+                let slot = (*bcur).slots + i;
+                wr_submit_cancel_ud(wr, (slot as usize) as u64 | UD_BATCH_TAG);
             }
             need_flush = true;
         }
@@ -408,40 +408,40 @@ unsafe fn wr_drain_cancels(wr: *mut WorkerRing) bool {
     // `close_done_gen` so `close(fd)` never races ahead of `IORING_OP_ASYNC_CANCEL`.
     let mut close_target: u64 = 0;
     let mut have_close = false;
-    if unsafe atomic::load_u64(&mut (*wr).close_req_gen, 1) != unsafe (*wr).close_done_gen {
+    if atomic::load_u64(&mut (*wr).close_req_gen, 1) != (*wr).close_done_gen {
         let mut fds: [i32; CLOSE_FD_CAP] = [0; CLOSE_FD_CAP];
         let mut nclose: usize = 0;
         let mut overflow = false;
-        unsafe sc_runtime::sc_rt_spin_lock(&mut (*wr).close_spin);
-        close_target = unsafe (*wr).close_req_gen;
-        nclose = unsafe (*wr).close_n;
-        overflow = unsafe (*wr).close_overflow != 0;
+        sc_runtime::sc_rt_spin_lock(&mut (*wr).close_spin);
+        close_target = (*wr).close_req_gen;
+        nclose = (*wr).close_n;
+        overflow = (*wr).close_overflow != 0;
         for i in 0..nclose {
-            fds[i] = unsafe (*wr).close_fds[i];
+            fds[i] = (*wr).close_fds[i];
         }
-        unsafe {
+        {
             (*wr).close_n = 0;
             (*wr).close_overflow = 0;
         }
-        unsafe sc_runtime::sc_rt_spin_unlock(&mut (*wr).close_spin);
+        sc_runtime::sc_rt_spin_unlock(&mut (*wr).close_spin);
         have_close = true;
-        if unsafe (*wr).inflight > 0 {
+        if (*wr).inflight > 0 {
             if overflow {
-                unsafe wr_submit_cancel_all(wr);
+                wr_submit_cancel_all(wr);
                 need_flush = true;
             } else {
                 for i in 0..nclose {
-                    unsafe wr_submit_cancel_fd(wr, fds[i]);
+                    wr_submit_cancel_fd(wr, fds[i]);
                     need_flush = true;
                 }
             }
         }
     }
     if need_flush {
-        let _ = unsafe sc_uring::sc_uring_submit_and_wait(&mut (*wr).ring, 0, false, 0);
+        let _ = sc_uring::sc_uring_submit_and_wait(&mut (*wr).ring, 0, false, 0);
     }
     if have_close {
-        unsafe atomic::store_u64(&mut (*wr).close_done_gen, close_target, 2);
+        atomic::store_u64(&mut (*wr).close_done_gen, close_target, 2);
     }
     return woke;
 }
@@ -449,13 +449,13 @@ unsafe fn wr_drain_cancels(wr: *mut WorkerRing) bool {
 @platform(linux)
 unsafe fn wr_reap_cqes(wr: *mut WorkerRing) bool {
     let mut woke = false;
-    let mut cqe = unsafe Reflect::zeroed::<sc_uring::IoUringCqe>();
-    while unsafe sc_uring::sc_uring_peek_cqe(&mut (*wr).ring, &mut cqe) {
+    let mut cqe = Reflect::zeroed::<sc_uring::IoUringCqe>();
+    while sc_uring::sc_uring_peek_cqe(&mut (*wr).ring, &mut cqe) {
         let ud = cqe.user_data;
         if ud == UD_WAKE {
-            unsafe sc_uring::sc_uring_drain_wake(&mut (*wr).ring);
+            sc_uring::sc_uring_drain_wake(&mut (*wr).ring);
             if (cqe.flags & sc_uring::IORING_CQE_F_MORE) == 0 {
-                unsafe (*wr).ring.wake_armed = 0;
+                (*wr).ring.wake_armed = 0;
             }
             continue;
         }
@@ -464,52 +464,52 @@ unsafe fn wr_reap_cqes(wr: *mut WorkerRing) bool {
         }
         if (ud & UD_TAG_MASK) == UD_BATCH_TAG {
             let slot = ptr::from_addr_mut::<BatchSlot>((ud & ~UD_TAG_MASK) as usize);
-            let bw = unsafe (*slot).parent;
-            let idx = unsafe (*slot).index;
-            unsafe (*bw).results[idx] = cqe.res;
-            unsafe (*bw).done = (*bw).done + 1;
-            if unsafe (*wr).inflight > 0 {
-                unsafe (*wr).inflight = (*wr).inflight - 1;
+            let bw = (*slot).parent;
+            let idx = (*slot).index;
+            (*bw).results[idx] = cqe.res;
+            (*bw).done = (*bw).done + 1;
+            if (*wr).inflight > 0 {
+                (*wr).inflight = (*wr).inflight - 1;
             }
-            if unsafe (*bw).done == (*bw).total {
-                if unsafe (*bw).cancelled != 0 {
-                    let _ = unsafe runtime::wake_as((*bw).co, (*bw).ack, runtime::WR_IO);
+            if (*bw).done == (*bw).total {
+                if (*bw).cancelled != 0 {
+                    let _ = runtime::wake_as((*bw).co, (*bw).ack, runtime::WR_IO);
                 } else {
-                    let _ = unsafe runtime::wake_as((*bw).co, (*bw).token, runtime::WR_IO);
+                    let _ = runtime::wake_as((*bw).co, (*bw).token, runtime::WR_IO);
                 }
                 woke = true;
             }
             continue;
         }
         let op = ptr::from_addr_mut::<UringOp>(ud as usize);
-        if unsafe (*op).need_notif != 0 {
+        if (*op).need_notif != 0 {
             if (cqe.flags & sc_uring::IORING_CQE_F_NOTIF) != 0 {
-                unsafe (*op).got_notif = 1;
+                (*op).got_notif = 1;
             } else {
-                unsafe (*op).result = cqe.res;
-                unsafe (*op).cqe_flags = cqe.flags;
-                unsafe (*op).got_data = 1;
+                (*op).result = cqe.res;
+                (*op).cqe_flags = cqe.flags;
+                (*op).got_data = 1;
                 if (cqe.flags & sc_uring::IORING_CQE_F_MORE) == 0 {
-                    unsafe (*op).got_notif = 1;
+                    (*op).got_notif = 1;
                 }
             }
-            if unsafe (*op).got_data == 0 || (*op).got_notif == 0 {
+            if (*op).got_data == 0 || (*op).got_notif == 0 {
                 continue;
             }
         } else {
-            unsafe (*op).result = cqe.res;
-            unsafe (*op).cqe_flags = cqe.flags;
+            (*op).result = cqe.res;
+            (*op).cqe_flags = cqe.flags;
         }
-        unsafe wr_unlink_op(wr, op);
-        if unsafe (*wr).inflight > 0 {
-            unsafe (*wr).inflight = (*wr).inflight - 1;
+        wr_unlink_op(wr, op);
+        if (*wr).inflight > 0 {
+            (*wr).inflight = (*wr).inflight - 1;
         }
-        if unsafe (*op).state == OP_CANCELLED {
-            let _ = unsafe runtime::wake_as((*op).co, (*op).ack, runtime::WR_IO);
+        if (*op).state == OP_CANCELLED {
+            let _ = runtime::wake_as((*op).co, (*op).ack, runtime::WR_IO);
             woke = true;
         } else {
-            unsafe (*op).state = OP_DONE;
-            if unsafe runtime::wake_as((*op).co, (*op).token, runtime::WR_IO) {
+            (*op).state = OP_DONE;
+            if runtime::wake_as((*op).co, (*op).token, runtime::WR_IO) {
                 woke = true;
             }
         }
@@ -522,7 +522,7 @@ fn uring_load_wr(me: usize) *mut WorkerRing {
     if me >= MAX_WRINGS {
         return null;
     }
-    let p = unsafe atomic::load_usize(((&mut unsafe G_WRINGS[me]) as *mut *mut WorkerRing) as *mut usize, 1);
+    let p = unsafe atomic::load_usize(((&mut G_WRINGS[me]) as *mut *mut WorkerRing) as *mut usize, 1);
     return ptr::from_addr_mut::<WorkerRing>(p);
 }
 
@@ -533,7 +533,7 @@ fn uring_poll_worker(me: usize) bool {
         return false;
     }
     let mut woke = unsafe wr_drain_cancels(wr);
-    if unsafe atomic::load_i32(&mut unsafe G_PROACTOR_STOPPING, 1) != 0 && unsafe (*wr).inflight > 0 {
+    if unsafe atomic::load_i32(&mut G_PROACTOR_STOPPING, 1) != 0 && unsafe (*wr).inflight > 0 {
         unsafe wr_submit_cancel_all(wr);
         let _ = unsafe sc_uring::sc_uring_submit_and_wait(&mut (*wr).ring, 0, false, 0);
     } else if unsafe (*wr).ring.pending_sqes > 0 {
@@ -570,7 +570,7 @@ fn uring_park_wait(me: usize, timeout_ns: i64) bool {
         &mut (*wr).bcancel_head,
         4,
     ) != 0 || unsafe atomic::load_u64(&mut (*wr).close_req_gen, 4) != unsafe (*wr).close_done_gen {
-        return uring_poll_worker(me) || unsafe atomic::load_i32(&mut unsafe G_PROACTOR_STOPPING, 1) != 0;
+        return uring_poll_worker(me) || unsafe atomic::load_i32(&mut G_PROACTOR_STOPPING, 1) != 0;
     }
     let has_to = timeout_ns >= 0;
     let to_ns = if has_to {
@@ -580,7 +580,7 @@ fn uring_park_wait(me: usize, timeout_ns: i64) bool {
     };
     let _ = unsafe sc_uring::sc_uring_submit_and_wait(&mut (*wr).ring, 1, has_to, to_ns);
     let woke = uring_poll_worker(me);
-    return woke || unsafe atomic::load_i32(&mut unsafe G_PROACTOR_STOPPING, 1) != 0;
+    return woke || unsafe atomic::load_i32(&mut G_PROACTOR_STOPPING, 1) != 0;
 }
 
 @platform(linux)
@@ -616,20 +616,20 @@ fn uring_worker_exit(me: usize) {
     let _ = unsafe wr_drain_cancels(wr);
     unsafe sc_uring::sc_uring_destroy(&mut (*wr).ring);
     unsafe stdlib::free(ptr::from_addr_mut::<void>(wr as usize));
-    let _ = unsafe atomic::sub_i32(&mut unsafe G_ACTIVE_RINGS, 1, 4);
+    let _ = unsafe atomic::sub_i32(&mut G_ACTIVE_RINGS, 1, 4);
 }
 
 @platform(linux)
 fn ensure_uring_hooks() {
-    if unsafe atomic::load_i32(&mut unsafe G_HOOKS_INSTALLED, 1) == 2 {
+    if unsafe atomic::load_i32(&mut G_HOOKS_INSTALLED, 1) == 2 {
         return;
     }
-    if unsafe atomic::cas_i32(&mut unsafe G_HOOKS_INSTALLED, 0, 1, false, 4, 0) {
+    if unsafe atomic::cas_i32(&mut G_HOOKS_INSTALLED, 0, 1, false, 4, 0) {
         unsafe runtime::set_io_hooks(uring_poll_worker, uring_pending, uring_park_wait, uring_wake, uring_worker_exit);
-        unsafe atomic::store_i32(&mut unsafe G_HOOKS_INSTALLED, 2, 2);
+        unsafe atomic::store_i32(&mut G_HOOKS_INSTALLED, 2, 2);
         return;
     }
-    while unsafe atomic::load_i32(&mut unsafe G_HOOKS_INSTALLED, 1) != 2 {
+    while unsafe atomic::load_i32(&mut G_HOOKS_INSTALLED, 1) != 2 {
         sc_runtime::sc_rt_cpu_relax();
     }
 }
@@ -658,7 +658,7 @@ fn ensure_worker_ring(me: usize) *mut WorkerRing {
         return null;
     }
     unsafe wr_arm_wake(wr);
-    let _ = unsafe atomic::add_i32(&mut unsafe G_ACTIVE_RINGS, 1, 4);
+    let _ = unsafe atomic::add_i32(&mut G_ACTIVE_RINGS, 1, 4);
     let slot = ((&mut unsafe G_WRINGS[me]) as *mut *mut WorkerRing) as *mut usize;
     unsafe atomic::store_usize(slot, wr as usize, 2);
     return wr;
@@ -668,7 +668,7 @@ fn ensure_worker_ring(me: usize) *mut WorkerRing {
 fn commit_uring_op(p: *mut void) {
     let op = p as *mut UringOp;
     let me = sc_runtime::sc_rt_widx_get();
-    if me < 0 || unsafe atomic::load_i32(&mut unsafe G_PROACTOR_STOPPING, 4) != 0 {
+    if me < 0 || unsafe atomic::load_i32(&mut G_PROACTOR_STOPPING, 4) != 0 {
         unsafe (*op).result = -125; // -ECANCELED
         unsafe (*op).state = OP_DONE;
         let _ = unsafe runtime::wake_as((*op).co, (*op).token, runtime::WR_IO);
@@ -739,10 +739,10 @@ pub unsafe fn uring_submit_sqe(sqe: sc_uring::IoUringSqe, fd_note: i32, deadline
     if co == null {
         return (false, -38, 0);
     }
-    unsafe runtime::wait_note_co(co, runtime::WK_IO, fd_note as usize);
+    runtime::wait_note_co(co, runtime::WK_IO, fd_note as usize);
     atomic::fence(4);
-    if unsafe atomic::load_i32(&mut unsafe G_PROACTOR_STOPPING, 4) != 0 {
-        unsafe runtime::wait_clear_co(co);
+    if atomic::load_i32(&mut G_PROACTOR_STOPPING, 4) != 0 {
+        runtime::wait_clear_co(co);
         return (false, -125, 0);
     }
     let mut op = UringOp {
@@ -766,19 +766,19 @@ pub unsafe fn uring_submit_sqe(sqe: sc_uring::IoUringSqe, fd_note: i32, deadline
         anext: null,
         aprev: null,
     };
-    let token = unsafe runtime::park_begin(co);
+    let token = runtime::park_begin(co);
     op.token = token;
-    let reason = unsafe runtime::park_timed(token, deadline, commit_uring_op, &mut op, true);
+    let reason = runtime::park_timed(token, deadline, commit_uring_op, &mut op, true);
     if deadline != 0 {
-        unsafe runtime::cancel_timer(co);
+        runtime::cancel_timer(co);
     }
     let ok = reason == runtime::WR_IO;
     if !ok {
-        op.ack = unsafe runtime::park_begin(co);
-        let _ = unsafe runtime::park_timed(op.ack, 0, commit_uring_disarm, &mut op, false);
+        op.ack = runtime::park_begin(co);
+        let _ = runtime::park_timed(op.ack, 0, commit_uring_disarm, &mut op, false);
     }
-    unsafe runtime::wait_clear_co(co);
-    unsafe runtime::park_done(co);
+    runtime::wait_clear_co(co);
+    runtime::park_done(co);
     if runtime::cancel_after_wait(true) {
         return (false, -125, 0);
     }
@@ -789,7 +789,7 @@ pub unsafe fn uring_submit_sqe(sqe: sc_uring::IoUringSqe, fd_note: i32, deadline
 fn commit_uring_batch(p: *mut void) {
     let bw = p as *mut BatchWait;
     let me = sc_runtime::sc_rt_widx_get();
-    if me < 0 || unsafe atomic::load_i32(&mut unsafe G_PROACTOR_STOPPING, 4) != 0 {
+    if me < 0 || unsafe atomic::load_i32(&mut G_PROACTOR_STOPPING, 4) != 0 {
         let total = unsafe (*bw).total;
         for i in 0..total {
             unsafe (*bw).results[i] = -125;
@@ -874,7 +874,7 @@ pub unsafe fn uring_submit_batch(sqes: *const sc_uring::IoUringSqe, results: *mu
     for i in 0..count {
         slots.push(BatchSlot { parent: null, index: i });
     }
-    unsafe runtime::wait_note_co(co, runtime::WK_IO, 0);
+    runtime::wait_note_co(co, runtime::WK_IO, 0);
     atomic::fence(4);
     let mut bw = BatchWait {
         co: co,
@@ -889,16 +889,16 @@ pub unsafe fn uring_submit_batch(sqes: *const sc_uring::IoUringSqe, results: *mu
         slots: slots.as_mut_ptr(),
         cnext: 0,
     };
-    let token = unsafe runtime::park_begin(co);
+    let token = runtime::park_begin(co);
     bw.token = token;
-    let reason = unsafe runtime::park_timed(token, 0, commit_uring_batch, &mut bw, true);
+    let reason = runtime::park_timed(token, 0, commit_uring_batch, &mut bw, true);
     let ok = reason == runtime::WR_IO;
     if !ok {
-        bw.ack = unsafe runtime::park_begin(co);
-        let _ = unsafe runtime::park_timed(bw.ack, 0, commit_uring_batch_disarm, &mut bw, false);
+        bw.ack = runtime::park_begin(co);
+        let _ = runtime::park_timed(bw.ack, 0, commit_uring_batch_disarm, &mut bw, false);
     }
-    unsafe runtime::wait_clear_co(co);
-    unsafe runtime::park_done(co);
+    runtime::wait_clear_co(co);
+    runtime::park_done(co);
     if runtime::cancel_after_wait(true) {
         return false;
     }
@@ -910,7 +910,7 @@ pub unsafe fn uring_submit_batch(sqes: *const sc_uring::IoUringSqe, results: *mu
 @platform(linux)
 pub unsafe fn uring_read(fd: i32, buf: *mut u8, len: usize, offset: i64, deadline: u64) isize {
     loop {
-        let mut sqe = unsafe Reflect::zeroed::<sc_uring::IoUringSqe>();
+        let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
         sqe.opcode = sc_uring::IORING_OP_READ;
         sqe.fd = fd;
         sqe.addr = (buf as usize) as u64;
@@ -920,7 +920,7 @@ pub unsafe fn uring_read(fd: i32, buf: *mut u8, len: usize, offset: i64, deadlin
             len as u32
         };
         sqe.off = offset as u64;
-        let (ok, res, _) = unsafe uring_submit_sqe(sqe, fd, deadline, false);
+        let (ok, res, _) = uring_submit_sqe(sqe, fd, deadline, false);
         if !ok {
             return -1;
         }
@@ -928,7 +928,7 @@ pub unsafe fn uring_read(fd: i32, buf: *mut u8, len: usize, offset: i64, deadlin
             continue;
         }
         if res == -11 {
-            if !unsafe uring_poll(fd, false, deadline) {
+            if !uring_poll(fd, false, deadline) {
                 return -1;
             }
             continue;
@@ -944,7 +944,7 @@ pub unsafe fn uring_read(fd: i32, buf: *mut u8, len: usize, offset: i64, deadlin
 @platform(linux)
 pub unsafe fn uring_write(fd: i32, buf: *const u8, len: usize, offset: i64, deadline: u64) isize {
     loop {
-        let mut sqe = unsafe Reflect::zeroed::<sc_uring::IoUringSqe>();
+        let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
         sqe.opcode = sc_uring::IORING_OP_WRITE;
         sqe.fd = fd;
         sqe.addr = (buf as usize) as u64;
@@ -954,7 +954,7 @@ pub unsafe fn uring_write(fd: i32, buf: *const u8, len: usize, offset: i64, dead
             len as u32
         };
         sqe.off = offset as u64;
-        let (ok, res, _) = unsafe uring_submit_sqe(sqe, fd, deadline, false);
+        let (ok, res, _) = uring_submit_sqe(sqe, fd, deadline, false);
         if !ok {
             return -1;
         }
@@ -962,7 +962,7 @@ pub unsafe fn uring_write(fd: i32, buf: *const u8, len: usize, offset: i64, dead
             continue;
         }
         if res == -11 {
-            if !unsafe uring_poll(fd, true, deadline) {
+            if !uring_poll(fd, true, deadline) {
                 return -1;
             }
             continue;
@@ -978,7 +978,7 @@ pub unsafe fn uring_write(fd: i32, buf: *const u8, len: usize, offset: i64, dead
 @platform(linux)
 pub unsafe fn uring_recv(fd: i32, buf: *mut u8, len: usize, flags: u32, deadline: u64) isize {
     loop {
-        let mut sqe = unsafe Reflect::zeroed::<sc_uring::IoUringSqe>();
+        let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
         sqe.opcode = sc_uring::IORING_OP_RECV;
         sqe.fd = fd;
         sqe.addr = (buf as usize) as u64;
@@ -988,7 +988,7 @@ pub unsafe fn uring_recv(fd: i32, buf: *mut u8, len: usize, flags: u32, deadline
             len as u32
         };
         sqe.op_flags = flags;
-        let (ok, res, _) = unsafe uring_submit_sqe(sqe, fd, deadline, false);
+        let (ok, res, _) = uring_submit_sqe(sqe, fd, deadline, false);
         if !ok {
             return -1;
         }
@@ -996,7 +996,7 @@ pub unsafe fn uring_recv(fd: i32, buf: *mut u8, len: usize, flags: u32, deadline
             continue;
         }
         if res == -11 {
-            if !unsafe uring_poll(fd, false, deadline) {
+            if !uring_poll(fd, false, deadline) {
                 return -1;
             }
             continue;
@@ -1012,7 +1012,7 @@ pub unsafe fn uring_recv(fd: i32, buf: *mut u8, len: usize, flags: u32, deadline
 @platform(linux)
 pub unsafe fn uring_send(fd: i32, buf: *const u8, len: usize, flags: u32, deadline: u64) isize {
     loop {
-        let mut sqe = unsafe Reflect::zeroed::<sc_uring::IoUringSqe>();
+        let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
         sqe.opcode = sc_uring::IORING_OP_SEND;
         sqe.fd = fd;
         sqe.addr = (buf as usize) as u64;
@@ -1022,7 +1022,7 @@ pub unsafe fn uring_send(fd: i32, buf: *const u8, len: usize, flags: u32, deadli
             len as u32
         };
         sqe.op_flags = flags | sc_uring::MSG_NOSIGNAL;
-        let (ok, res, _) = unsafe uring_submit_sqe(sqe, fd, deadline, false);
+        let (ok, res, _) = uring_submit_sqe(sqe, fd, deadline, false);
         if !ok {
             return -1;
         }
@@ -1030,7 +1030,7 @@ pub unsafe fn uring_send(fd: i32, buf: *const u8, len: usize, flags: u32, deadli
             continue;
         }
         if res == -11 {
-            if !unsafe uring_poll(fd, true, deadline) {
+            if !uring_poll(fd, true, deadline) {
                 return -1;
             }
             continue;
@@ -1046,10 +1046,10 @@ pub unsafe fn uring_send(fd: i32, buf: *const u8, len: usize, flags: u32, deadli
 @platform(linux)
 pub unsafe fn uring_send_zc(fd: i32, buf: *const u8, len: usize, flags: u32, deadline: u64) isize {
     if (probe_uring_once() & sc_uring::CAP_SEND_ZC) == 0 {
-        return unsafe uring_send(fd, buf, len, flags, deadline);
+        return uring_send(fd, buf, len, flags, deadline);
     }
     loop {
-        let mut sqe = unsafe Reflect::zeroed::<sc_uring::IoUringSqe>();
+        let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
         sqe.opcode = sc_uring::IORING_OP_SEND_ZC;
         sqe.fd = fd;
         sqe.addr = (buf as usize) as u64;
@@ -1059,7 +1059,7 @@ pub unsafe fn uring_send_zc(fd: i32, buf: *const u8, len: usize, flags: u32, dea
             len as u32
         };
         sqe.op_flags = flags | sc_uring::MSG_NOSIGNAL;
-        let (ok, res, _) = unsafe uring_submit_sqe(sqe, fd, deadline, true);
+        let (ok, res, _) = uring_submit_sqe(sqe, fd, deadline, true);
         if !ok {
             return -1;
         }
@@ -1067,7 +1067,7 @@ pub unsafe fn uring_send_zc(fd: i32, buf: *const u8, len: usize, flags: u32, dea
             continue;
         }
         if res == -11 {
-            if !unsafe uring_poll(fd, true, deadline) {
+            if !uring_poll(fd, true, deadline) {
                 return -1;
             }
             continue;
@@ -1083,11 +1083,11 @@ pub unsafe fn uring_send_zc(fd: i32, buf: *const u8, len: usize, flags: u32, dea
 @platform(linux)
 pub unsafe fn uring_accept(lfd: i32, deadline: u64) i32 {
     loop {
-        let mut sqe = unsafe Reflect::zeroed::<sc_uring::IoUringSqe>();
+        let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
         sqe.opcode = sc_uring::IORING_OP_ACCEPT;
         sqe.fd = lfd;
         sqe.op_flags = sc_uring::SOCK_NONBLOCK | sc_uring::SOCK_CLOEXEC;
-        let (ok, res, _) = unsafe uring_submit_sqe(sqe, lfd, deadline, false);
+        let (ok, res, _) = uring_submit_sqe(sqe, lfd, deadline, false);
         if !ok {
             errno::set_errno(125); // ECANCELED
             return -1;
@@ -1096,7 +1096,7 @@ pub unsafe fn uring_accept(lfd: i32, deadline: u64) i32 {
             continue;
         }
         if res == -11 {
-            if !unsafe uring_poll(lfd, false, deadline) {
+            if !uring_poll(lfd, false, deadline) {
                 errno::set_errno(125);
                 return -1;
             }
@@ -1107,7 +1107,7 @@ pub unsafe fn uring_accept(lfd: i32, deadline: u64) i32 {
             return -1;
         }
         let one: i32 = 1;
-        let _ = unsafe setsockopt(res, IPPROTO_TCP_SOL, TCP_NODELAY_OPT, (&one) as *const i32, sizeof(i32) as u32);
+        let _ = setsockopt(res, IPPROTO_TCP_SOL, TCP_NODELAY_OPT, (&one) as *const i32, sizeof(i32) as u32);
         return res;
     }
 }
@@ -1115,7 +1115,7 @@ pub unsafe fn uring_accept(lfd: i32, deadline: u64) i32 {
 @platform(linux)
 pub unsafe fn uring_poll(fd: i32, write: bool, deadline: u64) bool {
     loop {
-        let mut sqe = unsafe Reflect::zeroed::<sc_uring::IoUringSqe>();
+        let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
         sqe.opcode = sc_uring::IORING_OP_POLL_ADD;
         sqe.fd = fd;
         sqe.op_flags = if write {
@@ -1123,7 +1123,7 @@ pub unsafe fn uring_poll(fd: i32, write: bool, deadline: u64) bool {
         } else {
             sc_uring::POLLIN_MASK | sc_uring::POLLERR_MASK | sc_uring::POLLHUP_MASK
         };
-        let (ok, res, _) = unsafe uring_submit_sqe(sqe, fd, deadline, false);
+        let (ok, res, _) = uring_submit_sqe(sqe, fd, deadline, false);
         if !ok {
             return false;
         }
@@ -1136,13 +1136,13 @@ pub unsafe fn uring_poll(fd: i32, write: bool, deadline: u64) bool {
 
 @platform(linux)
 pub unsafe fn uring_readv(fd: i32, iovs: *const sc_uring::Iovec, iovcnt: u32, offset: i64) isize {
-    let mut sqe = unsafe Reflect::zeroed::<sc_uring::IoUringSqe>();
+    let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
     sqe.opcode = sc_uring::IORING_OP_READV;
     sqe.fd = fd;
     sqe.addr = (iovs as usize) as u64;
     sqe.len = iovcnt;
     sqe.off = offset as u64;
-    let (ok, res, _) = unsafe uring_submit_sqe(sqe, fd, 0, false);
+    let (ok, res, _) = uring_submit_sqe(sqe, fd, 0, false);
     if !ok {
         return -1;
     }
@@ -1155,13 +1155,13 @@ pub unsafe fn uring_readv(fd: i32, iovs: *const sc_uring::Iovec, iovcnt: u32, of
 
 @platform(linux)
 pub unsafe fn uring_writev(fd: i32, iovs: *const sc_uring::Iovec, iovcnt: u32, offset: i64) isize {
-    let mut sqe = unsafe Reflect::zeroed::<sc_uring::IoUringSqe>();
+    let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
     sqe.opcode = sc_uring::IORING_OP_WRITEV;
     sqe.fd = fd;
     sqe.addr = (iovs as usize) as u64;
     sqe.len = iovcnt;
     sqe.off = offset as u64;
-    let (ok, res, _) = unsafe uring_submit_sqe(sqe, fd, 0, false);
+    let (ok, res, _) = uring_submit_sqe(sqe, fd, 0, false);
     if !ok {
         return -1;
     }
@@ -1175,15 +1175,15 @@ pub unsafe fn uring_writev(fd: i32, iovs: *const sc_uring::Iovec, iovcnt: u32, o
 @platform(linux)
 pub unsafe fn uring_openat(path_cstr: *const char, flags: u32, mode: u32) i32 {
     if (probe_uring_once() & sc_uring::CAP_OPENAT) == 0 || runtime::current() == null {
-        return unsafe fcntl::open(path_cstr, flags as i32, mode);
+        return fcntl::open(path_cstr, flags as i32, mode);
     }
-    let mut sqe = unsafe Reflect::zeroed::<sc_uring::IoUringSqe>();
+    let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
     sqe.opcode = sc_uring::IORING_OP_OPENAT;
     sqe.fd = sc_uring::AT_FDCWD;
     sqe.addr = (path_cstr as usize) as u64;
     sqe.len = mode;
     sqe.op_flags = flags;
-    let (ok, res, _) = unsafe uring_submit_sqe(sqe, -1, 0, false);
+    let (ok, res, _) = uring_submit_sqe(sqe, -1, 0, false);
     if !ok {
         errno::set_errno(125);
         return -1;
@@ -1198,14 +1198,14 @@ pub unsafe fn uring_openat(path_cstr: *const char, flags: u32, mode: u32) i32 {
 @platform(linux)
 pub unsafe fn uring_close(fd: i32) i32 {
     if runtime::current() == null {
-        return unsafe unistd::close(fd);
+        return unistd::close(fd);
     }
-    let mut sqe = unsafe Reflect::zeroed::<sc_uring::IoUringSqe>();
+    let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
     sqe.opcode = sc_uring::IORING_OP_CLOSE;
     sqe.fd = fd;
-    let (ok, res, _) = unsafe uring_submit_sqe(sqe, fd, 0, false);
+    let (ok, res, _) = uring_submit_sqe(sqe, fd, 0, false);
     if !ok {
-        return unsafe unistd::close(fd);
+        return unistd::close(fd);
     }
     if res < 0 {
         errno::set_errno(-res);
@@ -1216,7 +1216,7 @@ pub unsafe fn uring_close(fd: i32) i32 {
 
 @platform(linux)
 pub unsafe fn uring_fsync(fd: i32, datasync: bool) i32 {
-    let mut sqe = unsafe Reflect::zeroed::<sc_uring::IoUringSqe>();
+    let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
     sqe.opcode = sc_uring::IORING_OP_FSYNC;
     sqe.fd = fd;
     sqe.op_flags = if datasync {
@@ -1224,7 +1224,7 @@ pub unsafe fn uring_fsync(fd: i32, datasync: bool) i32 {
     } else {
         0u32
     };
-    let (ok, res, _) = unsafe uring_submit_sqe(sqe, fd, 0, false);
+    let (ok, res, _) = uring_submit_sqe(sqe, fd, 0, false);
     if !ok {
         errno::set_errno(125);
         return -1;
@@ -1241,16 +1241,16 @@ pub unsafe fn uring_statx_size(fd: i32) i64 {
     if (probe_uring_once() & sc_uring::CAP_STATX) == 0 || runtime::current() == null {
         return -1;
     }
-    let mut stx = unsafe Reflect::zeroed::<sc_uring::StatxBuf>();
+    let mut stx = Reflect::zeroed::<sc_uring::StatxBuf>();
     let empty: [u8; 1] = [0u8];
-    let mut sqe = unsafe Reflect::zeroed::<sc_uring::IoUringSqe>();
+    let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
     sqe.opcode = sc_uring::IORING_OP_STATX;
     sqe.fd = fd;
     sqe.addr = (((&empty[0]) as *const u8) as usize) as u64;
     sqe.off = (((&mut stx) as *mut sc_uring::StatxBuf) as usize) as u64;
     sqe.len = sc_uring::STATX_BASIC_STATS;
     sqe.op_flags = sc_uring::AT_EMPTY_PATH;
-    let (ok, res, _) = unsafe uring_submit_sqe(sqe, fd, 0, false);
+    let (ok, res, _) = uring_submit_sqe(sqe, fd, 0, false);
     if !ok || res < 0 {
         return -1;
     }
@@ -1259,14 +1259,14 @@ pub unsafe fn uring_statx_size(fd: i32) i64 {
 
 @platform(linux)
 pub unsafe fn uring_splice(fd_in: i32, off_in: i64, fd_out: i32, off_out: i64, len: u32) isize {
-    let mut sqe = unsafe Reflect::zeroed::<sc_uring::IoUringSqe>();
+    let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
     sqe.opcode = sc_uring::IORING_OP_SPLICE;
     sqe.fd = fd_out;
     sqe.off = off_out as u64;
     sqe.addr = off_in as u64;
     sqe.len = len;
     sqe.splice_fd_in = fd_in;
-    let (ok, res, _) = unsafe uring_submit_sqe(sqe, fd_out, 0, false);
+    let (ok, res, _) = uring_submit_sqe(sqe, fd_out, 0, false);
     if !ok {
         return -1;
     }
@@ -1280,7 +1280,7 @@ pub unsafe fn uring_splice(fd_in: i32, off_in: i64, fd_out: i32, off_out: i64, l
 /// Cancel any in-flight `io_uring` operations on `fd` across all active worker rings before close.
 @platform(linux)
 pub fn cancel_fd(fd: i32) {
-    if unsafe atomic::load_i32(&mut unsafe G_ACTIVE_RINGS, 1) == 0 {
+    if unsafe atomic::load_i32(&mut G_ACTIVE_RINGS, 1) == 0 {
         return;
     }
     if runtime::tasks_waiting(runtime::WK_IO) == 0 {
@@ -1364,10 +1364,10 @@ pub fn cancel_fd(fd: i32) {
 /// Cancel and settle all in-flight operations across every active per-worker `io_uring` ring.
 @platform(linux)
 pub fn shutdown() {
-    if unsafe atomic::load_i32(&mut unsafe G_ACTIVE_RINGS, 1) == 0 {
+    if unsafe atomic::load_i32(&mut G_ACTIVE_RINGS, 1) == 0 {
         return;
     }
-    unsafe atomic::store_i32(&mut unsafe G_PROACTOR_STOPPING, 1, 4);
+    unsafe atomic::store_i32(&mut G_PROACTOR_STOPPING, 1, 4);
     unsafe runtime::wake_all_workers();
     let mut spins: i32 = 0;
     while runtime::tasks_waiting(runtime::WK_IO) != 0 && spins < 200000 {
@@ -1377,7 +1377,7 @@ pub fn shutdown() {
         sc_runtime::sc_rt_thread_yield();
         spins = spins + 1;
     }
-    unsafe atomic::store_i32(&mut unsafe G_PROACTOR_STOPPING, 0, 4);
+    unsafe atomic::store_i32(&mut G_PROACTOR_STOPPING, 0, 4);
 }
 
 // ==========================================================================================================
@@ -1638,10 +1638,10 @@ unsafe fn iocp_run_op(kind: i32, fd: i32, handle: *mut void, buf: *mut u8, len: 
     } else {
         len as u32
     };
-    unsafe runtime::wait_note_co(co, runtime::WK_IO, fd as usize);
+    runtime::wait_note_co(co, runtime::WK_IO, fd as usize);
     atomic::fence(4);
     let mut op = IocpOp {
-        ov: unsafe Reflect::zeroed::<sc_iocp::Overlapped>(),
+        ov: Reflect::zeroed::<sc_iocp::Overlapped>(),
         wbuf: sc_iocp::WsaBuf { len: clamped, pad: 0, buf: buf },
         wsa_flags: 0,
         kind: kind,
@@ -1657,19 +1657,19 @@ unsafe fn iocp_run_op(kind: i32, fd: i32, handle: *mut void, buf: *mut u8, len: 
         ack: 0,
         result: -1,
     };
-    let token = unsafe runtime::park_begin(co);
+    let token = runtime::park_begin(co);
     op.token = token;
-    let reason = unsafe runtime::park_timed(token, deadline, commit_iocp_op, &mut op, true);
+    let reason = runtime::park_timed(token, deadline, commit_iocp_op, &mut op, true);
     if deadline != 0 {
-        unsafe runtime::cancel_timer(co);
+        runtime::cancel_timer(co);
     }
     let ok = reason == runtime::WR_IO;
     if !ok {
-        op.ack = unsafe runtime::park_begin(co);
-        let _ = unsafe runtime::park_timed(op.ack, 0, commit_iocp_cancel, &mut op, false);
+        op.ack = runtime::park_begin(co);
+        let _ = runtime::park_timed(op.ack, 0, commit_iocp_cancel, &mut op, false);
     }
-    unsafe runtime::wait_clear_co(co);
-    unsafe runtime::park_done(co);
+    runtime::wait_clear_co(co);
+    runtime::park_done(co);
     if runtime::cancel_after_wait(true) {
         return -1;
     }
@@ -1682,12 +1682,12 @@ unsafe fn iocp_run_op(kind: i32, fd: i32, handle: *mut void, buf: *mut u8, len: 
 
 @platform(windows)
 pub unsafe fn iocp_socket_read(fd: i32, buf: *mut u8, len: usize, deadline: u64) isize {
-    return unsafe iocp_run_op(IOCP_OP_RECV, fd, null, buf, len, 0, deadline);
+    return iocp_run_op(IOCP_OP_RECV, fd, null, buf, len, 0, deadline);
 }
 
 @platform(windows)
 pub unsafe fn iocp_socket_write(fd: i32, buf: *const u8, len: usize, deadline: u64) isize {
-    return unsafe iocp_run_op(IOCP_OP_SEND, fd, null, ptr::cast_mut::<u8>(buf), len, 0, deadline);
+    return iocp_run_op(IOCP_OP_SEND, fd, null, ptr::cast_mut::<u8>(buf), len, 0, deadline);
 }
 
 @platform(windows)
@@ -1698,11 +1698,11 @@ pub unsafe fn iocp_file_open(path: str, read: bool, write: bool, create: bool, t
             return sc_iocp::invalid_handle();
         },
     };
-    let h = unsafe sc_iocp::sc_iocp_open_file(np.ptr(), read, write, create, truncate);
+    let h = sc_iocp::sc_iocp_open_file(np.ptr(), read, write, create, truncate);
     if h != sc_iocp::invalid_handle() {
         let eng = ensure_iocp();
         if eng != null {
-            let _ = unsafe sc_iocp::sc_iocp_attach_handle((*eng).port, h, 1);
+            let _ = sc_iocp::sc_iocp_attach_handle((*eng).port, h, 1);
         }
     }
     return h;
@@ -1710,17 +1710,17 @@ pub unsafe fn iocp_file_open(path: str, read: bool, write: bool, create: bool, t
 
 @platform(windows)
 pub unsafe fn iocp_file_read_at(h: *mut void, offset: u64, buf: *mut u8, len: usize, deadline: u64) isize {
-    return unsafe iocp_run_op(IOCP_OP_READ_FILE, -1, h, buf, len, offset, deadline);
+    return iocp_run_op(IOCP_OP_READ_FILE, -1, h, buf, len, offset, deadline);
 }
 
 @platform(windows)
 pub unsafe fn iocp_file_write_at(h: *mut void, offset: u64, buf: *const u8, len: usize, deadline: u64) isize {
-    return unsafe iocp_run_op(IOCP_OP_WRITE_FILE, -1, h, ptr::cast_mut::<u8>(buf), len, offset, deadline);
+    return iocp_run_op(IOCP_OP_WRITE_FILE, -1, h, ptr::cast_mut::<u8>(buf), len, offset, deadline);
 }
 
 @platform(windows)
 pub fn cancel_fd(fd: i32) {
-    if fd >= 0 && unsafe atomic::load_i32(&mut unsafe G_IOCP_STATE, 1) == 2 {
+    if fd >= 0 && unsafe atomic::load_i32(&mut G_IOCP_STATE, 1) == 2 {
         let _ = unsafe sc_iocp::sc_iocp_cancel_socket(fd, null);
     }
 }

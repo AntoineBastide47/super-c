@@ -70,19 +70,19 @@ extend<'a, A: Allocator> SyncPoolAlloc<'a, A> as Allocator {
     pub unsafe fn alloc(self: &mut Self, size: usize, align: usize) *mut void {
         let g = self.pool.lock();
         let mut h = g.get().allocator();
-        return unsafe h.alloc(size, align);
+        return h.alloc(size, align);
     }
 
     pub unsafe fn realloc(self: &mut Self, ptr: *mut void, old_size: usize, new_size: usize, align: usize) *mut void {
         let g = self.pool.lock();
         let mut h = g.get().allocator();
-        return unsafe h.realloc(ptr, old_size, new_size, align);
+        return h.realloc(ptr, old_size, new_size, align);
     }
 
     pub unsafe fn dealloc(self: &mut Self, ptr: *mut void, size: usize, align: usize) {
         let g = self.pool.lock();
         let mut h = g.get().allocator();
-        unsafe h.dealloc(ptr, size, align);
+        h.dealloc(ptr, size, align);
     }
 }
 

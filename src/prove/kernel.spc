@@ -376,9 +376,9 @@ fn add_le(tm: &Terms, st: &mut Stated, a: u32, b: u32, off: i64, lin: &mut Vecto
         },
     };
     let start = st.pool.len() as u32;
-    let lp = lin.as_ptr();
+    let ls = lin.as_slice();
     for j in 0..e {
-        let lt = unsafe lp[j];
+        let lt = ls[j];
         st.pool.push(lt);
         mark_atom_flags(tm, st, lt.atom);
     }
@@ -403,7 +403,7 @@ fn add_eq_rows(tm: &Terms, st: &mut Stated, a: u32, b: u32, lin: &mut Vector<Lin
     let start2 = st.pool.len() as u32;
     st.pool.reserve(len);
     for j in 0..len {
-        let lt = unsafe st.pool.as_ptr()[r0.start as usize + j];
+        let lt = st.pool[r0.start as usize + j];
         let nc = if likely((lt.c.raw & 1) == 0 && lt.c.raw != 1u64 << 63) {
             Num { raw: 0u64.wrapping_sub(lt.c.raw) }
         } else if let Some(v) = ck(Num::zero().checked_sub(&lt.c)) {
@@ -625,13 +625,12 @@ extend Lrat {
         if !self.core_valid || c0 >= c1 {
             return false;
         }
-        let n = self.orig_used.len();
-        let hi = (c1 as usize).min(n);
-        let p = self.orig_used.as_ptr();
+        let s = self.orig_used.as_slice();
+        let hi = (c1 as usize).min(s.len());
         let st = self.core_stamp;
         let mut i = c0 as usize;
         while i < hi {
-            if unsafe p[i] == st {
+            if s[i] == st {
                 return true;
             }
             i += 1;
@@ -767,7 +766,7 @@ extend Lrat {
             return;
         }
         if self.core_valid && h <= m && h as usize < self.orig_used.len() {
-            unsafe self.orig_used.as_mut_ptr()[h as usize] = self.core_stamp;
+            self.orig_used[h as usize] = self.core_stamp;
         }
         if unlikely(res == NONE) {
             self.step_holds = true;
@@ -1039,32 +1038,32 @@ extend Lrat {
                 // Backward reachability from the empty clause over verified LRAT hints -> exact UNSAT core.
                 let nsteps = self.spans.len();
                 let now = self.bump_core_stamp(m as usize, nsteps);
-                let oup = self.orig_used.as_mut_ptr();
-                let sup = self.step_used.as_mut_ptr();
+                let oup = self.orig_used.as_mut_slice();
+                let sup = self.step_used.as_mut_slice();
                 for j in hs..hs + used_nh {
                     let h = pf[j];
                     if h <= m {
-                        unsafe oup[h as usize] = now;
+                        oup[h as usize] = now;
                     } else {
-                        unsafe sup[(h - m - 1) as usize] = now;
+                        sup[(h - m - 1) as usize] = now;
                     }
                 }
-                let shp = self.step_hints.as_ptr();
+                let shp = self.step_hints.as_slice();
                 let mut si = nsteps;
                 while si > 0 {
                     si -= 1;
-                    if unsafe sup[si] != now {
+                    if sup[si] != now {
                         continue;
                     }
-                    let sh = unsafe shp[si];
+                    let sh = shp[si];
                     let sh_hs = (sh >> 32) as usize;
                     let sh_nh = (sh & 0xFFFFFFFFu64) as usize;
                     for j in sh_hs..sh_hs + sh_nh {
                         let h = pf[j];
                         if h <= m {
-                            unsafe oup[h as usize] = now;
+                            oup[h as usize] = now;
                         } else {
-                            unsafe sup[(h - m - 1) as usize] = now;
+                            sup[(h - m - 1) as usize] = now;
                         }
                     }
                 }
@@ -1690,12 +1689,12 @@ extend Kernel {
                 if self.lwatch_h_now == 0 {
                     self.lwatch_h_now = 1;
                 }
-                let hp = self.lwatch_h.as_mut_ptr();
-                let cur_h = unsafe hp[ki];
+                let hs = self.lwatch_h.as_mut_slice();
+                let cur_h = hs[ki];
                 if (cur_h >> 32) as u32 == self.lwatch_h_now {
                     prev = cur_h as u32;
                 }
-                unsafe hp[ki] = self.lwatch_h_now as u64 << 32 | id as u64;
+                hs[ki] = self.lwatch_h_now as u64 << 32 | id as u64;
             } else {
                 prev = (switch self.lwatch_head.get(&k0) {
                     Some(v) => *v,
@@ -1917,9 +1916,8 @@ extend Kernel {
                     if self.lused_stamp.len() <= id {
                         vec_grow_zero_u16(&mut self.lused_stamp, nlem);
                     }
-                    let lup = self.lused_stamp.as_mut_ptr();
-                    if unsafe lup[id] != self.lused_now {
-                        unsafe lup[id] = self.lused_now;
+                    if self.lused_stamp[id] != self.lused_now {
+                        self.lused_stamp[id] = self.lused_now;
                         self.lused.push(idu);
                     }
                     found = true;

@@ -82,8 +82,7 @@ const APP: str = "/virtual/app/main.spc";
 
 // The little-endian u32 at byte `o` of `p`.
 const fn get_u32(p: &Vector<u8>, o: usize) u32 {
-    let b = p.as_ptr();
-    return (unsafe b[o]) as u32 | (unsafe b[o + 1]) as u32 << 8 | (unsafe b[o + 2]) as u32 << 16 | (unsafe b[o + 3]) as u32 << 24;
+    return p[o] as u32 | p[o + 1] as u32 << 8 | p[o + 2] as u32 << 16 | p[o + 3] as u32 << 24;
 }
 
 // The item count of `locations.1` batch `p` that reply `r` announces, decoded as a client does; 0 when its

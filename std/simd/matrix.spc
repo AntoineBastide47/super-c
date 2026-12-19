@@ -127,7 +127,7 @@ static mut MUL_BF16: detect::Dispatch = detect::Dispatch::new();
 @arch(aarch64)
 fn mul_f32_on(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize) {
     let f = unsafe detect::dispatch::<fn([]mut f32, []f32, []f32, usize, usize, usize), 1>(
-        &mut unsafe MUL_F32,
+        &mut MUL_F32,
         [(cpu::Feature::Sme2, mul_f32_sme)],
         mul_f32_lanes,
     );
@@ -142,7 +142,7 @@ fn mul_f32_on(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize) {
 @arch(aarch64)
 fn mul_add_f32_on(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize) {
     let f = unsafe detect::dispatch::<fn([]mut f32, []f32, []f32, usize, usize, usize), 1>(
-        &mut unsafe MUL_ADD_F32,
+        &mut MUL_ADD_F32,
         [(cpu::Feature::Sme2, mul_add_f32_sme)],
         mul_add_f32_lanes,
     );
@@ -157,7 +157,7 @@ fn mul_add_f32_on(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize
 @arch(aarch64)
 fn mul_i16_on(c: []mut i32, a: []i16, b: []i16, m: usize, k: usize, n: usize) {
     let f = unsafe detect::dispatch::<fn([]mut i32, []i16, []i16, usize, usize, usize), 1>(
-        &mut unsafe MUL_I16,
+        &mut MUL_I16,
         [(cpu::Feature::Sme2, mul_i16_sme)],
         mul_i16_lanes,
     );
@@ -172,7 +172,7 @@ fn mul_i16_on(c: []mut i32, a: []i16, b: []i16, m: usize, k: usize, n: usize) {
 @arch(aarch64)
 fn mul_f64_on(c: []mut f64, a: []f64, b: []f64, m: usize, k: usize, n: usize) {
     let f = unsafe detect::dispatch::<fn([]mut f64, []f64, []f64, usize, usize, usize), 1>(
-        &mut unsafe MUL_F64,
+        &mut MUL_F64,
         [(cpu::Feature::SmeF64f64, mul_f64_sme)],
         mul_f64_lanes,
     );
@@ -187,7 +187,7 @@ fn mul_f64_on(c: []mut f64, a: []f64, b: []f64, m: usize, k: usize, n: usize) {
 @arch(aarch64)
 fn mul_i8_on(c: []mut i32, a: []i8, b: []i8, m: usize, k: usize, n: usize) {
     let f = unsafe detect::dispatch::<fn([]mut i32, []i8, []i8, usize, usize, usize), 1>(
-        &mut unsafe MUL_I8,
+        &mut MUL_I8,
         [(cpu::Feature::Sme2, mul_i8_sme)],
         mul_i8_lanes,
     );
@@ -212,7 +212,7 @@ fn mul_i8_on(c: []mut i32, a: []i8, b: []i8, m: usize, k: usize, n: usize) {
 @arch(aarch64)
 fn transpose_f32_on(dst: []mut f32, src: []f32, m: usize, n: usize) {
     let f = unsafe detect::dispatch::<fn([]mut f32, []f32, usize, usize), 1>(
-        &mut unsafe TRANSPOSE_F32,
+        &mut TRANSPOSE_F32,
         [(cpu::Feature::Sme2, transpose_f32_sme)],
         transpose_f32_blocks,
     );
@@ -227,7 +227,7 @@ fn transpose_f32_on(dst: []mut f32, src: []f32, m: usize, n: usize) {
 @arch(aarch64)
 fn mul_u8i8_on(c: []mut i32, a: []u8, b: []i8, m: usize, k: usize, n: usize) {
     let f = unsafe detect::dispatch::<fn([]mut i32, []u8, []i8, usize, usize, usize), 1>(
-        &mut unsafe MUL_U8I8,
+        &mut MUL_U8I8,
         [(cpu::Feature::Sme2, mul_u8i8_sme)],
         mul_u8i8_lanes,
     );
@@ -252,7 +252,7 @@ fn mul_u8i8_on(c: []mut i32, a: []u8, b: []i8, m: usize, k: usize, n: usize) {
 @arch(aarch64)
 fn mul_f16_on(c: []mut f32, a: []f16, b: []f16, m: usize, k: usize, n: usize) {
     let f = unsafe detect::dispatch::<fn([]mut f32, []f16, []f16, usize, usize, usize), 1>(
-        &mut unsafe MUL_F16,
+        &mut MUL_F16,
         [(cpu::Feature::Sme2, mul_f16_sme)],
         mul_widened::<5, 10>,
     );
@@ -267,7 +267,7 @@ fn mul_f16_on(c: []mut f32, a: []f16, b: []f16, m: usize, k: usize, n: usize) {
 @arch(aarch64)
 fn mul_bf16_on(c: []mut f32, a: []bf16, b: []bf16, m: usize, k: usize, n: usize) {
     let f = unsafe detect::dispatch::<fn([]mut f32, []bf16, []bf16, usize, usize, usize), 1>(
-        &mut unsafe MUL_BF16,
+        &mut MUL_BF16,
         [(cpu::Feature::Sme2, mul_bf16_sme)],
         mul_widened::<8, 7>,
     );
@@ -1120,7 +1120,7 @@ fn transpose_f32_nt(dst: []mut f32, src: []f32, m: usize, n: usize) {
                 let dp = unsafe (dst.as_mut_ptr() + drow);
                 let aligned = (dp as usize & 15) == 0;
                 while r + 4 <= rows {
-                    let v = unsafe simd::load_unaligned::<f32, 4>(&tile[c * 16 + r]);
+                    let v = simd::load::<f32, 4>(tile, c * 16 + r);
                     if aligned {
                         unsafe simd::store_nt::<f32, 4>(dp + r, v);
                     } else {

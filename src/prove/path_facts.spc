@@ -231,46 +231,46 @@ extend PathFacts {
         self.hi.resize_default(nt);
         self.diff_head.resize_default(nt);
         self.bval.resize_default(nt);
-        let up = self.uf_par.as_mut_ptr();
-        let szp = self.uf_sz.as_mut_ptr();
-        let cnp = self.c_next.as_mut_ptr();
-        let uhp = self.use_head.as_mut_ptr();
-        let ldp = self.lin_def.as_mut_ptr();
-        let hlop = self.has_lo.as_mut_ptr();
-        let hhip = self.has_hi.as_mut_ptr();
-        let lop = self.lo.as_mut_ptr();
-        let hip = self.hi.as_mut_ptr();
-        let dhp = self.diff_head.as_mut_ptr();
-        let tsp = tm.ts.as_ptr();
+        let up = self.uf_par.as_mut_slice();
+        let szp = self.uf_sz.as_mut_slice();
+        let cnp = self.c_next.as_mut_slice();
+        let uhp = self.use_head.as_mut_slice();
+        let ldp = self.lin_def.as_mut_slice();
+        let hlop = self.has_lo.as_mut_slice();
+        let hhip = self.has_hi.as_mut_slice();
+        let lop = self.lo.as_mut_slice();
+        let hip = self.hi.as_mut_slice();
+        let dhp = self.diff_head.as_mut_slice();
+        let ts = tm.ts.as_slice();
         for i in cur..nt {
-            unsafe up[i] = i as u32;
-            unsafe szp[i] = 1;
-            unsafe cnp[i] = i as u32;
-            unsafe uhp[i] = NONE;
-            unsafe ldp[i] = NONE;
-            unsafe dhp[i] = NONE;
-            let x = unsafe &tsp[i];
+            up[i] = i as u32;
+            szp[i] = 1;
+            cnp[i] = i as u32;
+            uhp[i] = NONE;
+            ldp[i] = NONE;
+            dhp[i] = NONE;
+            let x = &ts[i];
             if x.w == W_NAT && tm.nat_valued(i as u32, 0) {
-                unsafe hlop[i] = true;
-                unsafe lop[i] = 0;
+                hlop[i] = true;
+                lop[i] = 0;
             } else if bounded_atom(x) {
                 if !x.sg {
-                    unsafe hlop[i] = true;
-                    unsafe lop[i] = 0;
+                    hlop[i] = true;
+                    lop[i] = 0;
                     if x.w <= 62 {
-                        unsafe hhip[i] = true;
-                        unsafe hip[i] = (1i64 << x.w as i64) - 1;
+                        hhip[i] = true;
+                        hip[i] = (1i64 << x.w as i64) - 1;
                     }
                 } else if x.w <= 64 {
-                    unsafe hlop[i] = true;
-                    unsafe hhip[i] = true;
+                    hlop[i] = true;
+                    hhip[i] = true;
                     if x.w == 64 {
-                        unsafe lop[i] = i64::MIN;
-                        unsafe hip[i] = i64::MAX;
+                        lop[i] = i64::MIN;
+                        hip[i] = i64::MAX;
                     } else {
                         let half = 1i64 << x.w as i64 - 1;
-                        unsafe lop[i] = -half;
-                        unsafe hip[i] = half - 1;
+                        lop[i] = -half;
+                        hip[i] = half - 1;
                     }
                 }
             }

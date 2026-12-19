@@ -336,6 +336,7 @@ pub(package) struct FeatureRow {
 pub(package) struct UnsafeLint {
     pub(package) start: u32,
     pub(package) fix_end: u32,
+    pub(package) nested: bool,
 }
 
 /// A `where` predicate (`pred`) of the function `func`, recorded at parse time. `Ast::where_scope`
@@ -3291,13 +3292,25 @@ extend<T: Copy> ChunkPool<T> {
         return ChunkPool::<T> { tab: Vector::<Vector<T>>::new(), nchunks: 0, n: 0 };
     }
 
+    // Concurrent readers index `tab`'s fixed-capacity buffer directly (bounded by atomic `n`) without
+    // reading `tab.len()`, which `push` mutates on another thread.
+    @always_inline
+    const fn tab_ptr(self: &Self) *const Vector<T> {
+        return self.tab.as_ptr();
+    }
+
+    @always_inline
+    const fn tab_mut_ptr(self: &mut Self) *mut Vector<T> {
+        return self.tab.as_mut_ptr();
+    }
+
     // The entries of chunk `c` (below `nchunks`).
     const fn chunk(self: &Self, c: usize) *const T {
-        return unsafe (*(self.tab.as_ptr() + c)).as_ptr();
+        return unsafe (*(self.tab_ptr() + c)).as_ptr();
     }
 
     const fn chunk_mut(self: &mut Self, c: usize) *mut T {
-        return unsafe (*(self.tab.as_mut_ptr() + c)).as_mut_ptr();
+        return unsafe (*(self.tab_mut_ptr() + c)).as_mut_ptr();
     }
 
     pub(package) fn len(self: &Self) usize {
@@ -3427,7 +3440,7 @@ extend<T: Copy> SplitVec<T> {
             self.fast_len
         };
         if i < n {
-            return unsafe &*(self.base.as_ptr() + i);
+            return unsafe &*(self.base_ptr() + i);
         }
         return self.at_slow(i);
     }
@@ -3441,7 +3454,7 @@ extend<T: Copy> SplitVec<T> {
             self.fast_len
         };
         if i < n {
-            return unsafe *(self.base.as_ptr() + i);
+            return unsafe *(self.base_ptr() + i);
         }
         return self.get_or_slow(i, def);
     }
@@ -3456,7 +3469,7 @@ extend<T: Copy> SplitVec<T> {
             if i >= unsafe atomic::load_usize(&self.blen, 1) {
                 panic("SplitVec::at: index out of bounds");
             }
-            return unsafe &*(self.base.as_ptr() + i);
+            return unsafe &*(self.base_ptr() + i);
         }
         return self.ovf.at(i - self.split);
     }
@@ -3468,7 +3481,7 @@ extend<T: Copy> SplitVec<T> {
         }
         if i < self.split {
             if i < unsafe atomic::load_usize(&self.blen, 1) {
-                return unsafe *(self.base.as_ptr() + i);
+                return unsafe *(self.base_ptr() + i);
             }
             return def;
         }
@@ -4314,8 +4327,10 @@ pub(package) struct Ast {
     pub(package) feature_calls: Vector<FeatureCall>,
     /// The `(feature, f)` tuple rows of functions that need CPU features (`FeatureRow`).
     pub(package) feature_rows: Vector<FeatureRow>,
-    /// The `unsafe` markers whose only reason is such a call.
+    /// The `unsafe` markers whose necessity depends on CPU features or borrowck E0507 moves.
     pub(package) unsafe_lints: Vector<UnsafeLint>,
+    /// Start offsets of `unsafe` markers that borrowck actually used to exempt an E0507 move.
+    pub(package) unsafe_e0507_used: Vector<u32>,
     /// The module declares a register type (`@value`).
     pub(package) has_c_value: bool,
     /// A field of the module pins its C member name (`@import` on a header type's field).
@@ -4497,6 +4512,7 @@ extend Ast as Free {
         self.assert_fns.free();
         self.feature_calls.free();
         self.unsafe_lints.free();
+        self.unsafe_e0507_used.free();
         self.call_info.free();
         self.path_bindings.free();
         self.call_lts.free();
@@ -4811,6 +4827,7 @@ extend Ast {
         self.feature_calls = Vector::<FeatureCall>::new();
         self.feature_rows = Vector::<FeatureRow>::new();
         self.unsafe_lints = Vector::<UnsafeLint>::new();
+        self.unsafe_e0507_used = Vector::<u32>::new();
         self.proj_obs = Vector::<ProjOb>::new();
         self.ob_seen = Map::<u32, u32>::new();
         self.frame_uses = Vector::<FrameUse>::new();
@@ -4920,6 +4937,7 @@ extend Ast {
         self.feature_calls = Vector::<FeatureCall>::new();
         self.feature_rows = Vector::<FeatureRow>::new();
         self.unsafe_lints = Vector::<UnsafeLint>::new();
+        self.unsafe_e0507_used = Vector::<u32>::new();
         self.proj_obs = Vector::<ProjOb>::new();
         self.ob_seen = Map::<u32, u32>::new();
         self.frame_uses = Vector::<FrameUse>::new();

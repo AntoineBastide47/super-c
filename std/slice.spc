@@ -9220,89 +9220,91 @@ const fn stable_rotate_trinity_l<T>(v: []mut T, lo: usize, hi: usize, left: usiz
     ghost let s0 = v.view();
     let n = hi - lo;
     let right = n - left;
-    unsafe {
-        let mut a: usize = 0;
-        let mut b = left;
-        let mut c = left;
-        let mut d = n;
-        let m1 = left / 2;
-        for step in 0..m1
-            invariant a == step && b == left - step && c == left + step && d == n - step
-            invariant v.view().len() == s0.len()
-            invariant forall k in 0..lo as int { v.view()[k] == s0[k] }
-            invariant forall k in hi as int..s0.len() as int { v.view()[k] == s0[k] }
-            invariant forall k in lo as int..lo as int + a as int {
-                v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, k - lo as int)
-            }
-            invariant forall k in lo as int + d as int..hi as int {
-                v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, k - lo as int)
-            }
-            invariant forall k in lo as int + a as int..lo as int + b as int { v.view()[k] == s0[k] }
-            invariant forall k in lo as int + b as int..lo as int + c as int {
-                v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, hi as int - 1 - k)
-            }
-            invariant forall k in lo as int + c as int..lo as int + d as int { v.view()[k] == s0[k] }
-        {
-            b -= 1;
-            d -= 1;
-            rot_at_lo(s0, lo as int, hi as int, left as int, a as int);
-            rot_at_hi(s0, lo as int, hi as int, left as int, d as int);
-            rot_at_hi(s0, lo as int, hi as int, left as int, hi as int - 1 - (lo as int + b as int));
-            rot_at_lo(s0, lo as int, hi as int, left as int, hi as int - 1 - (lo as int + c as int));
+    let mut a: usize = 0;
+    let mut b = left;
+    let mut c = left;
+    let mut d = n;
+    let m1 = left / 2;
+    for step in 0..m1
+        invariant a == step && b == left - step && c == left + step && d == n - step
+        invariant v.view().len() == s0.len()
+        invariant forall k in 0..lo as int { v.view()[k] == s0[k] }
+        invariant forall k in hi as int..s0.len() as int { v.view()[k] == s0[k] }
+        invariant forall k in lo as int..lo as int + a as int {
+            v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, k - lo as int)
+        }
+        invariant forall k in lo as int + d as int..hi as int {
+            v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, k - lo as int)
+        }
+        invariant forall k in lo as int + a as int..lo as int + b as int { v.view()[k] == s0[k] }
+        invariant forall k in lo as int + b as int..lo as int + c as int {
+            v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, hi as int - 1 - k)
+        }
+        invariant forall k in lo as int + c as int..lo as int + d as int { v.view()[k] == s0[k] }
+    {
+        b -= 1;
+        d -= 1;
+        rot_at_lo(s0, lo as int, hi as int, left as int, a as int);
+        rot_at_hi(s0, lo as int, hi as int, left as int, d as int);
+        rot_at_hi(s0, lo as int, hi as int, left as int, hi as int - 1 - (lo as int + b as int));
+        rot_at_lo(s0, lo as int, hi as int, left as int, hi as int - 1 - (lo as int + c as int));
+        unsafe {
             let t = v.ptr[lo + b];
             v.ptr[lo + b] = v.ptr[lo + a];
             v.ptr[lo + a] = v.ptr[lo + c];
             v.ptr[lo + c] = v.ptr[lo + d];
             v.ptr[lo + d] = t;
-            a += 1;
-            c += 1;
         }
+        a += 1;
+        c += 1;
+    }
 
-        assert forall k in lo as int + a as int..lo as int + c as int {
+    assert forall k in lo as int + a as int..lo as int + c as int {
+        v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, hi as int - 1 - k)
+    } by {
+        if a < b {
+            assert b as int == a as int + 1 && hi as int - 1 - (lo as int + a as int) == right as int + a as int by {};
+            rot_at_hi(s0, lo as int, hi as int, left as int, hi as int - 1 - (lo as int + a as int));
+        }
+    };
+    let m2 = (d - c) / 2;
+    ghost let a0 = a;
+    ghost let c0 = c;
+    ghost let d0 = d;
+    for step in 0..m2
+        invariant a == a0 + step && c == c0 + step && d == d0 - step
+        invariant a as int + d as int == n as int && c as int == a as int + left as int && c <= d
+        invariant v.view().len() == s0.len()
+        invariant forall k in 0..lo as int { v.view()[k] == s0[k] }
+        invariant forall k in hi as int..s0.len() as int { v.view()[k] == s0[k] }
+        invariant forall k in lo as int..lo as int + a as int {
+            v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, k - lo as int)
+        }
+        invariant forall k in lo as int + d as int..hi as int {
+            v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, k - lo as int)
+        }
+        invariant forall k in lo as int + a as int..lo as int + c as int {
             v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, hi as int - 1 - k)
-        } by {
-            if a < b {
-                assert b as int == a as int + 1 && hi as int - 1 - (lo as int + a as int) == right as int + a as int by {};
-                rot_at_hi(s0, lo as int, hi as int, left as int, hi as int - 1 - (lo as int + a as int));
-            }
-        };
-        let m2 = (d - c) / 2;
-        ghost let a0 = a;
-        ghost let c0 = c;
-        ghost let d0 = d;
-        for step in 0..m2
-            invariant a == a0 + step && c == c0 + step && d == d0 - step
-            invariant a as int + d as int == n as int && c as int == a as int + left as int && c <= d
-            invariant v.view().len() == s0.len()
-            invariant forall k in 0..lo as int { v.view()[k] == s0[k] }
-            invariant forall k in hi as int..s0.len() as int { v.view()[k] == s0[k] }
-            invariant forall k in lo as int..lo as int + a as int {
-                v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, k - lo as int)
-            }
-            invariant forall k in lo as int + d as int..hi as int {
-                v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, k - lo as int)
-            }
-            invariant forall k in lo as int + a as int..lo as int + c as int {
-                v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, hi as int - 1 - k)
-            }
-            invariant forall k in lo as int + c as int..lo as int + d as int { v.view()[k] == s0[k] }
-        {
-            d -= 1;
-            rot_at_lo(s0, lo as int, hi as int, left as int, a as int);
-            rot_at_lo(s0, lo as int, hi as int, left as int, hi as int - 1 - (lo as int + c as int));
-            assert hi as int - 1 - (lo as int + a as int) == d as int by {};
+        }
+        invariant forall k in lo as int + c as int..lo as int + d as int { v.view()[k] == s0[k] }
+    {
+        d -= 1;
+        rot_at_lo(s0, lo as int, hi as int, left as int, a as int);
+        rot_at_lo(s0, lo as int, hi as int, left as int, hi as int - 1 - (lo as int + c as int));
+        assert hi as int - 1 - (lo as int + a as int) == d as int by {};
+        unsafe {
             let t = v.ptr[lo + c];
             v.ptr[lo + c] = v.ptr[lo + d];
             v.ptr[lo + d] = v.ptr[lo + a];
             v.ptr[lo + a] = t;
-            a += 1;
-            c += 1;
         }
-        ghost let sb = v.view();
-        rot_trinity_mid_l(s0, sb, lo as int, hi as int, left as int, a as int, c as int, d as int);
-        seq_reverse_slice(v, lo + a, lo + d);
-        rot_trinity_after_rev(s0, sb, v.view(), lo as int, hi as int, left as int, a as int, d as int);
+        a += 1;
+        c += 1;
     }
+    ghost let sb = v.view();
+    rot_trinity_mid_l(s0, sb, lo as int, hi as int, left as int, a as int, c as int, d as int);
+    seq_reverse_slice(v, lo + a, lo + d);
+    rot_trinity_after_rev(s0, sb, v.view(), lo as int, hi as int, left as int, a as int, d as int);
 }
 
 const fn stable_rotate_trinity_r<T>(v: []mut T, lo: usize, hi: usize, left: usize)
@@ -9319,89 +9321,91 @@ const fn stable_rotate_trinity_r<T>(v: []mut T, lo: usize, hi: usize, left: usiz
     ghost let s0 = v.view();
     let n = hi - lo;
     let right = n - left;
-    unsafe {
-        let mut a: usize = 0;
-        let mut b = left;
-        let mut c = left;
-        let mut d = n;
-        let m1 = right / 2;
-        for step in 0..m1
-            invariant a == step && b == left - step && c == left + step && d == n - step
-            invariant v.view().len() == s0.len()
-            invariant forall k in 0..lo as int { v.view()[k] == s0[k] }
-            invariant forall k in hi as int..s0.len() as int { v.view()[k] == s0[k] }
-            invariant forall k in lo as int..lo as int + a as int {
-                v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, k - lo as int)
-            }
-            invariant forall k in lo as int + d as int..hi as int {
-                v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, k - lo as int)
-            }
-            invariant forall k in lo as int + a as int..lo as int + b as int { v.view()[k] == s0[k] }
-            invariant forall k in lo as int + b as int..lo as int + c as int {
-                v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, hi as int - 1 - k)
-            }
-            invariant forall k in lo as int + c as int..lo as int + d as int { v.view()[k] == s0[k] }
-        {
-            b -= 1;
-            d -= 1;
-            rot_at_lo(s0, lo as int, hi as int, left as int, a as int);
-            rot_at_hi(s0, lo as int, hi as int, left as int, d as int);
-            rot_at_hi(s0, lo as int, hi as int, left as int, hi as int - 1 - (lo as int + b as int));
-            rot_at_lo(s0, lo as int, hi as int, left as int, hi as int - 1 - (lo as int + c as int));
+    let mut a: usize = 0;
+    let mut b = left;
+    let mut c = left;
+    let mut d = n;
+    let m1 = right / 2;
+    for step in 0..m1
+        invariant a == step && b == left - step && c == left + step && d == n - step
+        invariant v.view().len() == s0.len()
+        invariant forall k in 0..lo as int { v.view()[k] == s0[k] }
+        invariant forall k in hi as int..s0.len() as int { v.view()[k] == s0[k] }
+        invariant forall k in lo as int..lo as int + a as int {
+            v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, k - lo as int)
+        }
+        invariant forall k in lo as int + d as int..hi as int {
+            v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, k - lo as int)
+        }
+        invariant forall k in lo as int + a as int..lo as int + b as int { v.view()[k] == s0[k] }
+        invariant forall k in lo as int + b as int..lo as int + c as int {
+            v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, hi as int - 1 - k)
+        }
+        invariant forall k in lo as int + c as int..lo as int + d as int { v.view()[k] == s0[k] }
+    {
+        b -= 1;
+        d -= 1;
+        rot_at_lo(s0, lo as int, hi as int, left as int, a as int);
+        rot_at_hi(s0, lo as int, hi as int, left as int, d as int);
+        rot_at_hi(s0, lo as int, hi as int, left as int, hi as int - 1 - (lo as int + b as int));
+        rot_at_lo(s0, lo as int, hi as int, left as int, hi as int - 1 - (lo as int + c as int));
+        unsafe {
             let t = v.ptr[lo + b];
             v.ptr[lo + b] = v.ptr[lo + a];
             v.ptr[lo + a] = v.ptr[lo + c];
             v.ptr[lo + c] = v.ptr[lo + d];
             v.ptr[lo + d] = t;
-            a += 1;
-            c += 1;
         }
+        a += 1;
+        c += 1;
+    }
 
-        assert forall k in lo as int + b as int..lo as int + d as int {
+    assert forall k in lo as int + b as int..lo as int + d as int {
+        v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, hi as int - 1 - k)
+    } by {
+        if c < d {
+            assert d as int == c as int + 1 && hi as int - 1 - (lo as int + c as int) == c as int - left as int by {};
+            rot_at_lo(s0, lo as int, hi as int, left as int, hi as int - 1 - (lo as int + c as int));
+        }
+    };
+    let m2 = (b - a) / 2;
+    ghost let a0 = a;
+    ghost let b0 = b;
+    ghost let d0 = d;
+    for step in 0..m2
+        invariant a == a0 + step && b == b0 - step && d == d0 - step
+        invariant a as int + d as int == n as int && d as int == b as int + right as int && a <= b
+        invariant v.view().len() == s0.len()
+        invariant forall k in 0..lo as int { v.view()[k] == s0[k] }
+        invariant forall k in hi as int..s0.len() as int { v.view()[k] == s0[k] }
+        invariant forall k in lo as int..lo as int + a as int {
+            v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, k - lo as int)
+        }
+        invariant forall k in lo as int + d as int..hi as int {
+            v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, k - lo as int)
+        }
+        invariant forall k in lo as int + a as int..lo as int + b as int { v.view()[k] == s0[k] }
+        invariant forall k in lo as int + b as int..lo as int + d as int {
             v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, hi as int - 1 - k)
-        } by {
-            if c < d {
-                assert d as int == c as int + 1 && hi as int - 1 - (lo as int + c as int) == c as int - left as int by {};
-                rot_at_lo(s0, lo as int, hi as int, left as int, hi as int - 1 - (lo as int + c as int));
-            }
-        };
-        let m2 = (b - a) / 2;
-        ghost let a0 = a;
-        ghost let b0 = b;
-        ghost let d0 = d;
-        for step in 0..m2
-            invariant a == a0 + step && b == b0 - step && d == d0 - step
-            invariant a as int + d as int == n as int && d as int == b as int + right as int && a <= b
-            invariant v.view().len() == s0.len()
-            invariant forall k in 0..lo as int { v.view()[k] == s0[k] }
-            invariant forall k in hi as int..s0.len() as int { v.view()[k] == s0[k] }
-            invariant forall k in lo as int..lo as int + a as int {
-                v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, k - lo as int)
-            }
-            invariant forall k in lo as int + d as int..hi as int {
-                v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, k - lo as int)
-            }
-            invariant forall k in lo as int + a as int..lo as int + b as int { v.view()[k] == s0[k] }
-            invariant forall k in lo as int + b as int..lo as int + d as int {
-                v.view()[k] == rot_at(s0, lo as int, hi as int, left as int, hi as int - 1 - k)
-            }
-        {
-            b -= 1;
-            d -= 1;
-            rot_at_hi(s0, lo as int, hi as int, left as int, d as int);
-            rot_at_hi(s0, lo as int, hi as int, left as int, hi as int - 1 - (lo as int + b as int));
-            assert hi as int - 1 - (lo as int + d as int) == a as int by {};
+        }
+    {
+        b -= 1;
+        d -= 1;
+        rot_at_hi(s0, lo as int, hi as int, left as int, d as int);
+        rot_at_hi(s0, lo as int, hi as int, left as int, hi as int - 1 - (lo as int + b as int));
+        assert hi as int - 1 - (lo as int + d as int) == a as int by {};
+        unsafe {
             let t = v.ptr[lo + b];
             v.ptr[lo + b] = v.ptr[lo + a];
             v.ptr[lo + a] = v.ptr[lo + d];
             v.ptr[lo + d] = t;
-            a += 1;
         }
-        ghost let sb = v.view();
-        rot_trinity_mid_r(s0, sb, lo as int, hi as int, left as int, a as int, b as int, d as int);
-        seq_reverse_slice(v, lo + a, lo + d);
-        rot_trinity_after_rev(s0, sb, v.view(), lo as int, hi as int, left as int, a as int, d as int);
+        a += 1;
     }
+    ghost let sb = v.view();
+    rot_trinity_mid_r(s0, sb, lo as int, hi as int, left as int, a as int, b as int, d as int);
+    seq_reverse_slice(v, lo + a, lo + d);
+    rot_trinity_after_rev(s0, sb, v.view(), lo as int, hi as int, left as int, a as int, d as int);
 }
 
 const fn stable_rotate_bridge_r<T>(v: []mut T, lo: usize, hi: usize, left: usize, buf: []mut T)

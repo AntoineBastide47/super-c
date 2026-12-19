@@ -121,11 +121,11 @@ pub fn spawn_latency(b: &mut bench::Bencher) {
             let w = wg.clone();
             let t0 = platform::now_ns();
             launch || {
-                unsafe atomic::store_u64(&mut unsafe G_FIRST_RUN, platform::now_ns(), 2);
+                unsafe atomic::store_u64(&mut G_FIRST_RUN, platform::now_ns(), 2);
                 w.done();
             };
             wg.wait();
-            let t1 = unsafe atomic::load_u64(&mut unsafe G_FIRST_RUN, 1);
+            let t1 = unsafe atomic::load_u64(&mut G_FIRST_RUN, 1);
             lat.push((t1 - t0) as f64);
         }
         b.tally(LATENCY_SPAWNS, LATENCY_SPAWNS);

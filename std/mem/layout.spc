@@ -73,7 +73,7 @@ pub unsafe fn dealloc_layout<A: Allocator>(a: &mut A, p: *mut void, l: Layout)
     if l.size() == 0 {
         return;
     }
-    unsafe a.dealloc(p, l.size(), l.align());
+    a.dealloc(p, l.size(), l.align());
 }
 
 extend Layout {

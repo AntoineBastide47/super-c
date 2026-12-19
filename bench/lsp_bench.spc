@@ -525,7 +525,7 @@ fn report(out: &Vector<Vector<Sample>>) {
         }
         unsafe stdio::printf(
             "  %-28s %3zu %10.2f %10.2f %10.2f %9.1f %9.1f %9.2f\n".ptr() as *const char,
-            (unsafe STEPS[k].ptr()) as *const char,
+            STEPS[k].ptr() as *const char,
             v.len(),
             median(&mut ns),
             max,
@@ -654,8 +654,8 @@ fn session() bool {
     report(&out);
     unsafe stdio::printf(
         "\n  resident: peak %.1f MiB, end %.1f MiB (process: server, driver and %.0f MiB reply buffer)\n".ptr() as *const char,
-        mib(unsafe sys::sc_bs_rss_peak()),
-        mib(unsafe sys::sc_bs_rss_now()),
+        mib(sys::sc_bs_rss_peak()),
+        mib(sys::sc_bs_rss_now()),
         mib(BUF_CAP as i64),
     );
     return true;
@@ -798,7 +798,7 @@ fn reuse() bool {
         settle(&mut p, &ovf, &mut diags);
         unsafe stdio::printf(
             "  %-17s %8u %9u %5u/%-3zu %6u %11u %7u %9.1f\n".ptr() as *const char,
-            (unsafe REUSE_STEPS[k].ptr()) as *const char,
+            REUSE_STEPS[k].ptr() as *const char,
             st.reparsed,
             st.body_only,
             st.analyzed,

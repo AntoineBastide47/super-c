@@ -44,7 +44,7 @@ pub fn fill(buf: []mut u8) Result<Unit, IoError>
         invariant off <= buf.len()
     {
         let rem = buf.len() - off;
-        let r = unsafe getrandom(unsafe (buf.as_mut_ptr() + off), rem, 0);
+        let r = unsafe getrandom(buf.as_mut_ptr() + off, rem, 0);
         if r < 0 {
             if error::interrupted() {
                 continue;
@@ -83,12 +83,7 @@ pub fn fill(buf: []mut u8) Result<Unit, IoError>
         invariant off <= buf.len()
     {
         let n = (buf.len() - off).min(1 << 30);
-        let st = unsafe BCryptGenRandom(
-            null,
-            unsafe (buf.as_mut_ptr() + off),
-            n as u32,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        );
+        let st = unsafe BCryptGenRandom(null, buf.as_mut_ptr() + off, n as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
         if st != 0 {
             return Err(IoError { kind: Other, code: st, op: Entropy });
         }

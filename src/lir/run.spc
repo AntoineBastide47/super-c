@@ -1031,12 +1031,12 @@ extend Run {
     // Lockless acquire load of whether body `c`'s job has finished.
     @always_inline
     fn is_done(self: &Self, c: u32) bool {
-        return unsafe atomic::load_u8(unsafe ((*self.fin.get()).as_ptr() + c as usize), 1) != 0;
+        return unsafe atomic::load_u8((*self.fin.get()).as_ptr() + c as usize, 1) != 0;
     }
 
     // Body `j`'s body, facts and final form are written: the bodies waiting to inline it go on.
     fn done(self: &Self, j: u32) {
-        unsafe atomic::store_u8(unsafe ((*self.fin.get()).as_mut_ptr() + j as usize), 1u8, 4);
+        unsafe atomic::store_u8((*self.fin.get()).as_mut_ptr() + j as usize, 1u8, 4);
         if self.fin_waiters.load(atm::MemoryOrder::SeqCst) != 0 {
             let _g = self.fin_mu.lock();
             self.fin_cv.notify_all();

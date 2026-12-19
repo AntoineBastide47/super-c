@@ -3405,12 +3405,12 @@ extend Blaster {
                 return None;
             },
         };
-        let vp = self.vecs.as_ptr();
+        let vs = self.vecs.as_slice();
         let mut val: u64 = 0;
         let last = (kk - 1) as usize;
         for i in 0..w {
             let idx = (i as usize).min(last);
-            let lit = unsafe vp[s + idx];
+            let lit = vs[s + idx];
             if lit > L_FALSE {
                 return None;
             }
@@ -3692,10 +3692,10 @@ extend Blaster {
                     self.get(tm, ka, nba, &mut q);
                     self.barrel(&ones, &q, true, false, &mut r);
                     self.put_v(ones);
-                    let rp = r.as_mut_ptr();
+                    let rs = r.as_mut_slice();
                     let wu = w as usize;
                     for i in 0..wu {
-                        unsafe rp[i] = unsafe rp[i] ^ 1;
+                        rs[i] = rs[i] ^ 1;
                     }
                     pow2_m1 = true;
                 }
@@ -4890,11 +4890,11 @@ extend Blaster {
                         self.put_v(ones);
                         let wu = w as usize;
                         vec_prep_u32(&mut sh, wu);
-                        let shp = sh.as_mut_ptr();
-                        let yvp = yv.as_ptr();
-                        let mp = mask.as_ptr();
+                        let shs = sh.as_mut_slice();
+                        let yvs = yv.as_slice();
+                        let ms = mask.as_slice();
                         for i in 0..wu {
-                            unsafe shp[i] = self.and2(unsafe yvp[i], unsafe mp[i]);
+                            shs[i] = self.and2(yvs[i], ms[i]);
                         }
                         self.put_v(mask);
                         self.put_v(yv);
@@ -4972,14 +4972,14 @@ extend Blaster {
                     self.barrel(&ones, c, false, false, &mut mask);
                     self.put_v(ones);
                     vec_prep_u32(out, n);
-                    let op = out.as_mut_ptr();
-                    let lp = lshr_v.as_ptr();
-                    let mp = mask.as_ptr();
+                    let os = out.as_mut_slice();
+                    let ls = lshr_v.as_slice();
+                    let ms = mask.as_slice();
                     for j in 0..n - 1 {
-                        let fbit = self.and2(sign, unsafe mp[j] ^ 1);
-                        unsafe op[j] = self.or2(unsafe lp[j], fbit);
+                        let fbit = self.and2(sign, ms[j] ^ 1);
+                        os[j] = self.or2(ls[j], fbit);
                     }
-                    unsafe op[n - 1] = sign;
+                    os[n - 1] = sign;
                     self.put_v(mask);
                     self.put_v(lshr_v);
                     return;

@@ -64,7 +64,7 @@ pub unsafe fn spawn(entry: fn(*mut void) *mut void, arg: *mut void) Result<Threa
     panics if true
 {
     let mut h: *mut void = null;
-    let rc = unsafe sc_runtime::sc_rt_thread_create(&mut h, entry, arg);
+    let rc = sc_runtime::sc_rt_thread_create(&mut h, entry, arg);
     if rc != 0 {
         return Err(thread_error(rc, IoOp::ThreadCreate));
     }
@@ -100,18 +100,18 @@ pub fn yield_now() {
 /// again in a loop. On WASI nothing can change the word, so the call returns after the timeout.
 /// Safety: `word` is valid and aligned for an atomic access while the call runs.
 pub unsafe fn park(word: *mut i32, expected: i32, timeout_ns: i64) {
-    unsafe sc_runtime::sc_rt_park(word, expected, timeout_ns);
+    sc_runtime::sc_rt_park(word, expected, timeout_ns);
 }
 
 /// Wake one thread parked on `word`. The address is not read: it may name a frame its owner has left.
 /// Safety: the caller published the new state to `*word` before the call.
 pub unsafe fn unpark_one(word: *mut i32) {
-    unsafe sc_runtime::sc_rt_unpark_one(word);
+    sc_runtime::sc_rt_unpark_one(word);
 }
 
 /// Wake every thread parked on `word`. Safety: as `unpark_one`.
 pub unsafe fn unpark_all(word: *mut i32) {
-    unsafe sc_runtime::sc_rt_unpark_all(word);
+    sc_runtime::sc_rt_unpark_all(word);
 }
 
 extend Thread {

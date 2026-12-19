@@ -151,7 +151,7 @@ pub unsafe fn advise(ptr: *mut u8, len: usize, advice: Advice) Result<Unit, IoEr
     if ptr == null || len == 0 {
         return Err(IoError::new(IoErrorKind::InvalidInput, IoOp::Advise));
     }
-    return unsafe os_advise(ptr, len, advice);
+    return os_advise(ptr, len, advice);
 }
 
 @platform(macos | ios)
@@ -167,7 +167,7 @@ unsafe fn os_advise(ptr: *mut u8, len: usize, advice: Advice) Result<Unit, IoErr
     if code < 0 {
         return Err(error::unsupported(IoOp::Advise));
     }
-    if unsafe madvise(ptr, len, code) != 0 {
+    if madvise(ptr, len, code) != 0 {
         return Err(error::last_error(IoOp::Advise));
     }
     return Ok(Unit {});
@@ -184,7 +184,7 @@ unsafe fn os_advise(ptr: *mut u8, len: usize, advice: Advice) Result<Unit, IoErr
         HugePage => MADV_HUGEPAGE,
         NoHugePage => MADV_NOHUGEPAGE,
     };
-    if unsafe madvise(ptr, len, code) != 0 {
+    if madvise(ptr, len, code) != 0 {
         return Err(error::last_error(IoOp::Advise));
     }
     return Ok(Unit {});
@@ -197,7 +197,7 @@ unsafe fn os_advise(ptr: *mut u8, len: usize, advice: Advice) Result<Unit, IoErr
             return Ok(Unit {});
         },
         DontNeed => {
-            if unsafe VirtualAlloc(ptr, len, MEM_RESET, PAGE_READWRITE) == null {
+            if VirtualAlloc(ptr, len, MEM_RESET, PAGE_READWRITE) == null {
                 return Err(error::last_error(IoOp::Advise));
             }
             return Ok(Unit {});
@@ -427,7 +427,7 @@ extend Mapping {
         if len == 0 {
             return Ok(Unit {});
         }
-        return unsafe os_advise(unsafe (self.ptr + offset), len, advice);
+        return unsafe os_advise(self.ptr + offset, len, advice);
     }
     /// Apply paging `advice` to the entire mapping (works for both page-aligned anonymous mappings and
     /// arbitrary-length read-only file mappings).
@@ -451,7 +451,7 @@ extend Mapping {
     }
     @platform(windows)
     fn os_commit(self: &mut Mapping, offset: usize, len: usize) Result<Unit, IoError> {
-        if unsafe VirtualAlloc(unsafe (self.ptr + offset), len, MEM_COMMIT, PAGE_READWRITE) == null {
+        if unsafe VirtualAlloc(self.ptr + offset, len, MEM_COMMIT, PAGE_READWRITE) == null {
             return Err(error::last_error(IoOp::Commit));
         }
         return Ok(Unit {});
@@ -468,7 +468,7 @@ extend Mapping {
             Read => PROT_READ,
             ReadWrite => PROT_READ | PROT_WRITE,
         };
-        if unsafe mprotect(unsafe (self.ptr + offset), len, p) != 0 {
+        if unsafe mprotect(self.ptr + offset, len, p) != 0 {
             return Err(error::last_error(IoOp::Protect));
         }
         return Ok(Unit {});
@@ -481,7 +481,7 @@ extend Mapping {
             ReadWrite => PAGE_READWRITE,
         };
         let mut old: u32 = 0;
-        if unsafe VirtualProtect(unsafe (self.ptr + offset), len, p, &mut old) == 0 {
+        if unsafe VirtualProtect(self.ptr + offset, len, p, &mut old) == 0 {
             return Err(error::last_error(IoOp::Protect));
         }
         return Ok(Unit {});

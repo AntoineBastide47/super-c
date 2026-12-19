@@ -674,12 +674,12 @@ extend Global as Allocator {
             size
         };
         let p = if align > MALLOC_ALIGN {
-            unsafe sc_lk_aligned_alloc(n, align)
+            sc_lk_aligned_alloc(n, align)
         } else {
-            unsafe malloc(n)
+            malloc(n)
         };
         if p == null {
-            unsafe abort();
+            abort();
         }
         return p;
     }
@@ -687,15 +687,15 @@ extend Global as Allocator {
     pub unsafe const fn realloc(self: &mut Global, ptr: *mut void, old_size: usize, new_size: usize, align: usize) *mut void {
         if align > MALLOC_ALIGN {
             // `realloc` keeps only malloc's alignment, so the block moves to a fresh aligned one.
-            let p = unsafe self.alloc(new_size, align);
+            let p = self.alloc(new_size, align);
             if ptr != null {
                 let n = if old_size < new_size {
                     old_size
                 } else {
                     new_size
                 };
-                unsafe memcpy(p, ptr, n);
-                unsafe sc_lk_aligned_free(ptr);
+                memcpy(p, ptr, n);
+                sc_lk_aligned_free(ptr);
             }
             return p;
         }
@@ -705,19 +705,19 @@ extend Global as Allocator {
         } else {
             new_size
         };
-        let p = unsafe realloc(ptr, n);
+        let p = realloc(ptr, n);
         if p == null {
-            unsafe abort();
+            abort();
         }
         return p;
     }
     @always_inline
     pub unsafe const fn dealloc(self: &mut Global, ptr: *mut void, size: usize, align: usize) {
         if align > MALLOC_ALIGN {
-            unsafe sc_lk_aligned_free(ptr);
+            sc_lk_aligned_free(ptr);
             return;
         }
-        unsafe sc_lk_free_sized(ptr, size);
+        sc_lk_free_sized(ptr, size);
     }
 }
 

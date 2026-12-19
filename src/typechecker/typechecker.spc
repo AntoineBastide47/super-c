@@ -525,6 +525,10 @@ pub(package) struct TypeChecker<'a> {
     ghost: u32,
     // The call an expression statement holds, under check: only such a call may call a lemma.
     stmt_call: NodeId,
+    stmt_unsafe_blk: NodeId,
+    unsafe_blk_id: NodeId,
+    unsafe_blk_total: u32,
+    unsafe_blk_used: u32,
     // The depth of `assert .. by` blocks around the check (closures start at 0): such a block cannot
     // leave by `return` or `?` (nor by `break` or `continue`: its loops are a floor, `loop_floor`).
     ghost_blk: u32,
@@ -772,6 +776,8 @@ pub(package) struct TypeChecker<'a> {
     // Unsafe-expression span ranges (start<<32|end) the walk records per function; the Core IR
     // free-move rules consult them in place of the walk's unsafe_depth.
     pub(package) bc_unsafe_spans: Vector<u64>,
+    // `(module << 32 | unsafe_start)` for `unsafe` markers that actually exempted a borrowck E0507 move.
+    pub(package) bc_e0507_used: Vector<u64>,
     pub(package) derive_busy: Vector<u64>, // `tc_type_is_free`'s walk stack: the types entered, by id
     pub(package) bin_spine: Vector<NodeId>, // `check_binary`'s stack of left-nested binary nodes (shared by nested checks)
     pub(package) derive_low: i64, // lowest `derive_busy` index the walk assumed false (FREE_BUSY_NONE: none)
@@ -1637,6 +1643,10 @@ extend<'a> TypeChecker<'a> {
             icx: inf::InferenceContext::new(),
             package: package,
             stmt_call: NODE_NONE,
+            stmt_unsafe_blk: NODE_NONE,
+            unsafe_blk_id: NODE_NONE,
+            unsafe_blk_total: 0,
+            unsafe_blk_used: 0,
             old_sp: tok::Span { start: 0, end: 0 },
             clos_ret: TYPE_NONE,
             region_next: 1,
@@ -5692,7 +5702,7 @@ extend<'a> TypeChecker<'a> {
     fn tc_sig_classes(self: &mut Self, y: &Ty, cls: &mut Vector<u8>, fl: &mut Vector<u8>, nres: &mut u32) {
         let pkg = self.package;
         let a = self.ast;
-        unsafe (*pkg).sig_classes(unsafe &*a, y, cls, fl, nres, self);
+        unsafe (*pkg).sig_classes(&*a, y, cls, fl, nres, self);
     }
 
     /// Whether function value `acid` (a function, a closure or a function pointer whose slot types
@@ -18666,7 +18676,7 @@ extend<'a> TypeChecker<'a> {
             if y.kind == TypeKind::TYPE_BUILTIN {
                 return y.builtin() == BuiltinType::BT_BOOL;
             }
-            if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE {
+            if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE || y.kind == TypeKind::TYPE_GENERIC {
                 return true;
             }
             if y.kind == TypeKind::TYPE_ENUM {
@@ -24003,14 +24013,30 @@ extend TypeChecker {
         if op == TokenType::Ampersand {
             self.icx.addr_ctx = true;
         }
+        let outer_depth = self.icx.unsafe_depth;
         let outer_unsafe_used = self.icx.unsafe_used;
         let outer_at = self.icx.unsafe_at;
         let outer_feat = self.icx.unsafe_feat;
+        let mut prev_ub_id = NODE_NONE;
+        let mut prev_ub_tot: u32 = 0;
+        let mut prev_ub_used: u32 = 0;
+        let mut track_ub = false;
         if op == TokenType::Unsafe {
-            self.icx.unsafe_depth = self.icx.unsafe_depth + 1;
+            self.icx.unsafe_depth = outer_depth + 1;
             self.icx.unsafe_used = 0;
-            self.icx.unsafe_at = self.ast_ref().at_const(id).span.start + 1;
+            if outer_depth == 0 {
+                self.icx.unsafe_at = self.ast_ref().at_const(id).span.start + 1;
+            }
             self.icx.unsafe_feat = 0;
+            if outer_depth == 0 && self.lint && self.ast_ref().at_const(operand).kind == NodeKind::NODE_BLOCK {
+                prev_ub_id = self.unsafe_blk_id;
+                prev_ub_tot = self.unsafe_blk_total;
+                prev_ub_used = self.unsafe_blk_used;
+                self.unsafe_blk_id = operand;
+                self.unsafe_blk_total = 0;
+                self.unsafe_blk_used = 0;
+                track_ub = true;
+            }
         }
         // `&e` / `&mut e` expecting a reference or pointer: `e` expects the pointee; `unsafe e`
         // expects what the whole does.
@@ -24027,50 +24053,90 @@ extend TypeChecker {
         let opnd = self.check_expr_w(operand, owant);
         self.icx.write_node = outer_write;
         if op == TokenType::Unsafe {
-            self.icx.unsafe_depth = self.icx.unsafe_depth - 1;
-            // An `unsafe` take of a Free field through a reference is CONSUMED by the borrow
-            // checker's E0507 exemption (a later pass this lint cannot see): count it as used.
-            if self.icx.unsafe_used == 0 {
-                let w = self.ast_ref().peel(operand, false);
-                let wk = self.ast_ref().at_const(w).kind;
-                if (wk == NodeKind::NODE_MEMBER && !self.ast_ref().at_const(w).as_member().path || wk == NodeKind::NODE_INDEX) && self.tc_type_is_free(
-                    opnd,
-                ) {
-                    self.icx.unsafe_used = 1;
+            let ub_tot = self.unsafe_blk_total;
+            let ub_used = self.unsafe_blk_used;
+            if track_ub {
+                self.unsafe_blk_id = prev_ub_id;
+                self.unsafe_blk_total = prev_ub_tot;
+                self.unsafe_blk_used = prev_ub_used;
+            }
+            self.icx.unsafe_depth = outer_depth;
+            let inner_used = self.icx.unsafe_used;
+            let inner_feat = self.icx.unsafe_feat;
+            let w = self.ast_ref().peel(operand, false);
+            let wn = *self.ast_ref().at_const(w);
+            let is_blk = self.ast_ref().at_const(operand).kind == NodeKind::NODE_BLOCK;
+            // An `unsafe` take of an owning field/element/deref (or an `unsafe` block) may be
+            // consumed by borrowck's E0507 exemption; defer the warning until after borrowck.
+            let e0507_shape = is_blk || (wn.kind == NodeKind::NODE_MEMBER && !wn.as_member().path || wn.kind == NodeKind::NODE_INDEX || wn.kind == NodeKind::NODE_UNARY && wn.as_unary().op == TokenType::Star) && (self.tc_type_is_free(
+                opnd,
+            ) || !untyped(opnd) && self.type_at(opnd).kind == TypeKind::TYPE_GENERIC);
+            let e0507_cand = inner_used == 0 && e0507_shape;
+            let usp = self.ast_ref().at_const(id).span;
+            // Prefix form or bare statement-position `unsafe { ... }` (without trailing `;`) can
+            // drop the keyword + trailing blanks.
+            let mut fe: u32 = 0;
+            if (!is_blk || id == self.stmt_unsafe_blk) && usp.start as usize + 6 <= self.source.len() && self.source.slice(
+                usp.start as usize,
+                usp.start as usize + 6,
+            ) == "unsafe" {
+                fe = usp.start + 6;
+                while fe as usize < self.source.len() && (self.source[fe as usize] == b' ' || self.source[fe as usize] == b'\t') {
+                    fe = fe + 1;
                 }
             }
-            // Code the platform filter removed inside the operand may be what needs `unsafe`.
-            if self.lint && self.icx.unsafe_used == 0 && !self.ast_ref().bc_cut_at(id, self.ast_ref().at_const(id).span) {
-                let usp = self.ast_ref().at_const(id).span;
-                // Prefix form only: a bare block is not an expression, so `unsafe { .. }` keeps its marker.
-                // Delete only the keyword + trailing blanks: the operand span excludes dropped grouping
-                // parens, so deleting up to it would swallow a '(' (`unsafe (a + 1)`).
-                let mut fe: u32 = 0;
-                if self.ast_ref().at_const(operand).kind != NodeKind::NODE_BLOCK {
-                    fe = usp.start + 6;
-                    while fe as usize < self.source.len() && (self.source[fe as usize] == b' ' || self.source[fe as usize] == b'\t') {
-                        fe = fe + 1;
+            if outer_depth > 0 {
+                if self.lint && !self.ast_ref().bc_cut_at(id, usp) {
+                    if e0507_shape {
+                        self.ast_mut().unsafe_lints.push(UnsafeLint { start: usp.start, fix_end: fe, nested: true });
+                    } else {
+                        self.errors.warn(
+                            dc::REDUNDANT_NESTED_UNSAFE,
+                            usp.start,
+                            6,
+                            format("unnecessary 'unsafe': already inside an unsafe context"),
+                        );
+                        if fe != 0 {
+                            self.errors.fix(usp.start, fe, 0);
+                        }
                     }
                 }
-                if self.icx.unsafe_feat != 0 {
-                    // A call that needs CPU features needs `unsafe` only where the caller lacks them,
-                    // known once every module is typed (`lint_feature_unsafe`).
-                    self.ast_mut().unsafe_lints.push(UnsafeLint { start: usp.start, fix_end: fe });
-                } else {
+                self.icx.unsafe_used = outer_unsafe_used + inner_used + e0507_cand as u32;
+                self.icx.unsafe_feat = outer_feat + inner_feat;
+                self.icx.unsafe_at = outer_at;
+            } else {
+                // Code the platform filter removed inside the operand may be what needs `unsafe`.
+                if self.lint && inner_used == 0 && !self.ast_ref().bc_cut_at(id, usp) {
+                    if inner_feat != 0 || e0507_cand {
+                        // Resolved once every module is typed and borrow-checked (`feature_lints`).
+                        self.ast_mut().unsafe_lints.push(UnsafeLint { start: usp.start, fix_end: fe, nested: false });
+                    } else {
+                        self.errors.warn(
+                            dc::UNNECESSARY_UNSAFE_NOTHING_INSIDE_REQUIRES,
+                            usp.start,
+                            6,
+                            format("unnecessary 'unsafe': nothing inside requires it"),
+                        );
+                        if fe != 0 {
+                            self.errors.fix(usp.start, fe, 0);
+                        }
+                    }
+                } else if self.lint && track_ub && !self.ast_ref().bc_cut_at(id, usp) && (ub_tot >= 4 && ub_used == 1 || ub_tot >= 6 && ub_used * 3 <= ub_tot) {
                     self.errors.warn(
-                        dc::UNNECESSARY_UNSAFE_NOTHING_INSIDE_REQUIRES,
+                        dc::WIDE_UNSAFE_BLOCK,
                         usp.start,
                         6,
-                        format("unnecessary 'unsafe': nothing inside requires it"),
+                        format(
+                            "wide 'unsafe' block: only {} of {} statements use unsafe; narrow 'unsafe' to the unsafe operations",
+                            ub_used,
+                            ub_tot,
+                        ),
                     );
-                    if fe != 0 {
-                        self.errors.fix(usp.start, fe, 0);
-                    }
                 }
+                self.icx.unsafe_used = outer_unsafe_used;
+                self.icx.unsafe_at = outer_at;
+                self.icx.unsafe_feat = outer_feat;
             }
-            self.icx.unsafe_used = outer_unsafe_used;
-            self.icx.unsafe_at = outer_at;
-            self.icx.unsafe_feat = outer_feat;
         }
         let sp = self.ast_ref().at_const(id).span;
         if op == TokenType::Minus {
@@ -35768,9 +35834,12 @@ extend TypeChecker {
 
     fn check_block_value(self: &mut Self, id: NodeId, expected: TypeId) TypeId {
         let stmts = self.ast_ref().at_const(id).as_data.block.statements;
+        let ub_track = id == self.unsafe_blk_id;
         for i in 0..stmts.len {
             let sid = self.ast_ref().list(stmts)[i as usize];
             let tv = tail_value(self.ast_ref().at_const(sid), sid);
+            let ub_u0 = self.icx.unsafe_used;
+            let ub_f0 = self.icx.unsafe_feat;
             if i == stmts.len - 1 && tv != NODE_NONE {
                 // The tail is this block's value: it sees the context type directly, and as a value it
                 // cannot be a call with several results.
@@ -35778,6 +35847,12 @@ extend TypeChecker {
                 let _bt = self.check_expr_w(tv, expected);
             } else {
                 self.check_stmt(sid);
+            }
+            if ub_track {
+                self.unsafe_blk_total += 1;
+                if self.icx.unsafe_used != ub_u0 || self.icx.unsafe_feat != ub_f0 {
+                    self.unsafe_blk_used += 1;
+                }
             }
         }
         if stmts.len > 0 {
@@ -38438,7 +38513,10 @@ extend TypeChecker {
                 let mok = replace(&mut self.icx.mret_ok, self.unsafe_core(v));
                 let osm = replace(&mut self.icx.stmt_match, v);
                 let osc = replace(&mut self.stmt_call, pick(nk == NodeKind::NODE_EXPRESSION_STATEMENT, v, NODE_NONE));
+                let is_stmt_no_semi = nk == NodeKind::NODE_EXPRESSION_STATEMENT && !self.ast_ref().at_const(id).as_single().semi;
+                let osub = replace(&mut self.stmt_unsafe_blk, pick(is_stmt_no_semi, v, NODE_NONE));
                 let _es = self.check_expr(v);
+                self.stmt_unsafe_blk = osub;
                 self.stmt_call = osc;
                 self.icx.stmt_match = osm;
                 self.icx.mret_ok = mok;

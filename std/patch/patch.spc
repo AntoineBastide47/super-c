@@ -31,7 +31,7 @@ pub(package) const fn opt_is_some<V>(o: &Option<V>) bool {
 
 @always_inline
 pub(package) unsafe const fn apply_slot<V>(slot_ptr: *mut u8, dst: &mut V) {
-    let slot = unsafe &mut *(slot_ptr as *mut Option<V>);
+    let slot = &mut *(slot_ptr as *mut Option<V>);
     if let Some(v) = slot.take() {
         *dst = v;
     }
@@ -39,7 +39,7 @@ pub(package) unsafe const fn apply_slot<V>(slot_ptr: *mut u8, dst: &mut V) {
 
 @always_inline
 unsafe const fn apply_slot_ref<V: Copy>(slot_ptr: *const u8, dst: &mut V) {
-    let slot = unsafe &*(slot_ptr as *const Option<V>);
+    let slot = &*(slot_ptr as *const Option<V>);
     switch *slot {
         Some(v) => {
             *dst = v;
@@ -50,13 +50,13 @@ unsafe const fn apply_slot_ref<V: Copy>(slot_ptr: *const u8, dst: &mut V) {
 
 @always_inline
 unsafe const fn set_slot_copy<V: Copy>(slot_ptr: *mut u8, src: &V) {
-    let slot = unsafe &mut *(slot_ptr as *mut Option<V>);
+    let slot = &mut *(slot_ptr as *mut Option<V>);
     *slot = Some(*src);
 }
 
 @always_inline
 pub(package) unsafe const fn merge_slot<V>(dst: &mut Option<V>, src_ptr: *mut u8) {
-    let src = unsafe &mut *(src_ptr as *mut Option<V>);
+    let src = &mut *(src_ptr as *mut Option<V>);
     if let Some(v) = src.take() {
         *dst = Some(v);
     }
@@ -127,7 +127,7 @@ pub fn patch_from<T: Copy>(v: &T) Patch<T> {
         unsafe bp[pf.index] = addr_mut(&mut pf.value);
     }
     inline for vf in Reflect::fields(v) {
-        unsafe set_slot_copy(unsafe bp[vf.index], &vf.value);
+        unsafe set_slot_copy(bp[vf.index], &vf.value);
     }
     return out;
 }
@@ -140,7 +140,7 @@ pub fn apply_ref<T: Copy>(patch: &Patch<T>, dst: &mut T) {
         unsafe bp[pf.index] = addr_const(&pf.value);
     }
     inline for df in Reflect::fields(dst) {
-        unsafe apply_slot_ref(unsafe bp[df.index], &mut df.value);
+        unsafe apply_slot_ref(bp[df.index], &mut df.value);
     }
 }
 

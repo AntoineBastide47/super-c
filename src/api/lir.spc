@@ -318,7 +318,7 @@ static mut LOADS: u64 = 0;
 
 // The number of a new load, 1 for the first.
 fn next_load() u64 {
-    return unsafe atomic::add_u64(&mut unsafe LOADS, 1, 0) + 1;
+    return unsafe atomic::add_u64(&mut LOADS, 1, 0) + 1;
 }
 
 // The host's file name of a shared library.
@@ -341,7 +341,7 @@ extend Library {
     /// The address of global symbol `name`: a function to cast to its signature's `fn` type, or data.
     pub unsafe fn symbol(self: &Self, name: str) Result<*mut void, ApiError> {
         return switch &self.lib {
-            Some(l) => switch unsafe l.symbol(name) {
+            Some(l) => switch l.symbol(name) {
                 Ok(a) => Ok(a),
                 Err(e) => Err(ApiError::io(e, name)),
             },

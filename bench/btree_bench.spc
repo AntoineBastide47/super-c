@@ -35,18 +35,18 @@ fn tree_of(ks: &Vector<u64>) BTreeMap<u64, u64> {
 
 // The index of `k` in the sorted pairs, or the index where it would go.
 const fn flat_find(v: &Vector<(u64, u64)>, k: u64) (bool, usize) {
-    let p = v.as_ptr();
+    let s = v.as_slice();
     let mut lo: usize = 0;
-    let mut hi = v.len();
+    let mut hi = s.len();
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if unsafe p[mid]._0 < k {
+        if s[mid]._0 < k {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
-    return (lo < v.len() && unsafe p[lo]._0 == k, lo);
+    return (lo < s.len() && s[lo]._0 == k, lo);
 }
 
 fn flat_insert(v: &mut Vector<(u64, u64)>, k: u64, val: u64) {

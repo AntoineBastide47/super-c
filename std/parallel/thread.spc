@@ -51,17 +51,17 @@ spec fn cell_guard<T>(c: *mut Cell<T>) bool {
 fn cell_drop<T>(c: *mut Cell<T>)
     requires rc_share(c, 0, 1)
 {
-    let prev = unsafe atomic::sub_i32(&mut unsafe (*c).refs, 1, 3);
+    let prev = unsafe atomic::sub_i32(&mut (*c).refs, 1, 3);
     if prev != 1 {
         return;
     }
     let mut g = Global {};
-    if unsafe atomic::load_i32(&mut unsafe (*c).done, 1) == 1 && sizeof(T) != 0 {
+    if unsafe atomic::load_i32(&mut (*c).done, 1) == 1 && sizeof(T) != 0 {
         // The unclaimed value leaves the cell, the cell is released, and only then is the value
         // destroyed: whoever observes the destruction (a `free` that counts) observes a released cell.
         // It is destroyed through a raw pointer exactly once, and `forget` keeps the local from a
         // second drop. (A zero-sized value has no storage and nothing to destroy.)
-        let mut v = unsafe ptr::read_unaligned::<T>(((&unsafe (*c).value) as *const T) as *const u8);
+        let mut v = unsafe ptr::read_unaligned::<T>(((&(*c).value) as *const T) as *const u8);
         unsafe g.dealloc(c, sizeof(Cell<T>), alignof(Cell<T>));
         let vp = (&mut v) as *mut T;
         vp.free();
@@ -85,21 +85,21 @@ pub struct ThreadPayload<F, T> {
 /// `sc_rt_thread_create`. `pub` for linkage.
 pub unsafe fn thread_entry<F: fn move() T, T>(arg: *mut void) *mut void
     requires Global::owns(arg, sizeof(ThreadPayload<F, T>), alignof(ThreadPayload<F, T>))
-    requires rc_share(unsafe (*(arg as *mut ThreadPayload<F, T>)).cell, 0, 1)
+    requires rc_share((*(arg as *mut ThreadPayload<F, T>)).cell, 0, 1)
 {
     let pp = arg as *mut ThreadPayload<F, T>;
-    let c = unsafe (*pp).cell;
-    unsafe sc_runtime::sc_rt_stack_guard_install(); // report an overflow rather than dying on a bare fault
+    let c = (*pp).cell;
+    sc_runtime::sc_rt_stack_guard_install(); // report an overflow rather than dying on a bare fault
     {
         // Each field is read out of the block once: the body moves to `f`, and the block is released raw.
         // The body and its captures are gone before the result is published, so the last release the
         // thread makes is the cell's (in `cell_drop`).
-        let f = unsafe (*pp).body;
+        let f = (*pp).body;
         let mut g = Global {};
-        unsafe g.dealloc(arg, sizeof(ThreadPayload<F, T>), alignof(ThreadPayload<F, T>));
-        unsafe (*c).value = f();
+        g.dealloc(arg, sizeof(ThreadPayload<F, T>), alignof(ThreadPayload<F, T>));
+        (*c).value = f();
     }
-    unsafe atomic::store_i32(&mut unsafe (*c).done, 1, 2);
+    atomic::store_i32(&mut (*c).done, 1, 2);
     cell_drop(c);
     return null;
 }
@@ -126,7 +126,7 @@ extend<T> JoinHandle<T> {
     /// Whether the thread has finished: its value is published and it holds no reference to the result,
     /// so a `join` returns at once and dropping the handle destroys the value here.
     pub fn is_finished(self: &JoinHandle<T>) bool {
-        return unsafe atomic::load_i32(&mut unsafe (*self.cell).refs, 1) == 1;
+        return unsafe atomic::load_i32(&mut (*self.cell).refs, 1) == 1;
     }
     /// Block until the thread finishes and take its return value. Consumes the handle. A join the OS
     /// refuses is fatal: the value cannot be read and the cell cannot be released.
@@ -141,7 +141,7 @@ extend<T> JoinHandle<T> {
         // The handle is consumed: its drop does not run.
         let c = me.cell;
         forget(me);
-        if !unsafe atomic::cas_i32(&mut unsafe (*c).refs, 1, 0, false, 1, 1) {
+        if !unsafe atomic::cas_i32(&mut (*c).refs, 1, 0, false, 1, 1) {
             panic("thread::join: the thread still holds the result after it ended");
         }
         let v = unsafe {

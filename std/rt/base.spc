@@ -777,7 +777,7 @@ fn stk_give(m: *mut void) {
             return;
         }
     }
-    unsafe munmap(m, unsafe STK_ALT);
+    unsafe munmap(m, STK_ALT);
 }
 
 // Darwin's non-portable stack queries, which the build's POSIX level hides: their own prototypes.
@@ -1105,8 +1105,8 @@ fn stk_report(task: bool) {
     }
     let n = stk_text(&mut b, task, unsafe GetCurrentThreadId() == unsafe STK_MAIN_ID, (hi - lo) as u64);
     let mut w: u32 = 0;
-    unsafe WriteFile(unsafe GetStdHandle(STD_ERROR_HANDLE), &b[0], n as u32, &mut w, null);
-    unsafe TerminateProcess(unsafe GetCurrentProcess(), 134);
+    unsafe WriteFile(GetStdHandle(STD_ERROR_HANDLE), &b[0], n as u32, &mut w, null);
+    unsafe TerminateProcess(GetCurrentProcess(), 134);
     unsafe c_abort();
 }
 
@@ -1882,12 +1882,12 @@ unsafe fn lk_counts(out: *mut u64) {
     for h in 0..lk_made_shards() {
         let s = lk_shard(h);
         lk_acquire(s);
-        n += (unsafe (*s).alloc_n) as u64;
-        bytes += (unsafe (*s).alloc_bytes) as u64;
+        n += (*s).alloc_n as u64;
+        bytes += (*s).alloc_bytes as u64;
         lk_release(s);
     }
-    unsafe out[0] = n;
-    unsafe out[1] = bytes;
+    out[0] = n;
+    out[1] = bytes;
 }
 
 // The words of `lk_stats`: two counters, then a live count and live bytes per epoch.
@@ -1903,11 +1903,11 @@ unsafe fn lk_stats(out: *mut u64) {
     for h in 0..lk_made_shards() {
         let s = lk_shard(h);
         lk_acquire(s);
-        w[0] += (unsafe (*s).alloc_n) as u64;
-        w[1] += (unsafe (*s).alloc_bytes) as u64;
-        let tab = unsafe (*s).tab;
-        for i in 0..unsafe (*s).cap {
-            let e = unsafe *(tab + i);
+        w[0] += (*s).alloc_n as u64;
+        w[1] += (*s).alloc_bytes as u64;
+        let tab = (*s).tab;
+        for i in 0..(*s).cap {
+            let e = *(tab + i);
             if e.ptr != null {
                 let k = if e.epoch as usize < LK_EPOCHS {
                     e.epoch as usize
@@ -1921,7 +1921,7 @@ unsafe fn lk_stats(out: *mut u64) {
         lk_release(s);
     }
     for i in 0..LK_STATS_WORDS {
-        unsafe out[i] = w[i];
+        out[i] = w[i];
     }
 }
 
@@ -1984,7 +1984,7 @@ unsafe fn lk_malloc_slow(n: usize, site: *mut void) *mut void {
     } else if !lk_held() {
         large_alloc(n, 16)
     } else {
-        unsafe c_malloc(n)
+        c_malloc(n)
     };
     if track {
         lk_track(p, n, site, 0);
@@ -2007,7 +2007,7 @@ unsafe fn lk_malloc(n: usize) *mut void {
         }
         return large_alloc(n, 16);
     }
-    return unsafe lk_malloc_slow(n, return_address());
+    return lk_malloc_slow(n, return_address());
 }
 
 @export("sc_lk_calloc")
@@ -2019,14 +2019,14 @@ unsafe fn lk_calloc(count: usize, n: usize) *mut void {
             if total <= SLAB_MAX_BLOCK {
                 let p = slab_alloc_fast(total);
                 if p != null && total != 0 {
-                    unsafe c_memset(p, 0, total);
+                    c_memset(p, 0, total);
                 }
                 return p;
             }
             if total <= MED_MAX_BLOCK {
                 let p = slab_med_alloc(total, 16);
                 if p != null {
-                    unsafe c_memset(p, 0, total);
+                    c_memset(p, 0, total);
                 }
                 return p;
             }
@@ -2035,16 +2035,16 @@ unsafe fn lk_calloc(count: usize, n: usize) *mut void {
         if count != 0 && n <= ~0usize / count {
             return large_alloc(count * n, 16);
         }
-        return unsafe c_calloc(count, n);
+        return c_calloc(count, n);
     }
     if lk_get() == 1 {
-        return unsafe c_calloc(count, n);
+        return c_calloc(count, n);
     }
     let site = return_address();
     let p = if !lk_held() && count != 0 && n != 0 && n <= ~0usize / count && count * n > MED_MAX_BLOCK {
         large_alloc(count * n, 16)
     } else {
-        unsafe c_calloc(count, n)
+        c_calloc(count, n)
     };
     if p != null {
         lk_track(p, count * n, site, 0); // calloc fails on an overflowing product
@@ -2084,7 +2084,7 @@ unsafe fn lk_aligned_alloc(n: usize, align: usize) *mut void {
         }
         return large_alloc(n, align);
     }
-    return unsafe lk_aligned_alloc_slow(n, align, return_address());
+    return lk_aligned_alloc_slow(n, align, return_address());
 }
 
 @platform(windows)
@@ -2120,7 +2120,7 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
         } else if use_large {
             large_alloc(n, 16)
         } else {
-            unsafe c_malloc(n)
+            c_malloc(n)
         };
         if track {
             lk_track(q, n, site, 0);
@@ -2141,8 +2141,8 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
             null
         };
         if freed != null {
-            let snap = unsafe *freed;
-            unsafe (*held).dbl += 1;
+            let snap = *freed;
+            (*held).dbl += 1;
             lk_release(held);
             put("== super-c realloc of freed pointer: ");
             put_hex(p as u64);
@@ -2152,10 +2152,10 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
             lk_site_print(site);
             lk_fatal_stop();
             // The history still holds the old block: hand back fresh memory with its contents.
-            let fresh = unsafe c_malloc(n);
+            let fresh = c_malloc(n);
             lk_track(fresh, n, site, 0);
             if fresh != null {
-                unsafe c_memcpy(
+                c_memcpy(
                     fresh,
                     p,
                     if snap.size < n {
@@ -2177,11 +2177,11 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
         } else if use_large {
             large_alloc(n, 16)
         } else {
-            unsafe c_malloc(n)
+            c_malloc(n)
         };
-        let osz = unsafe (*old).size;
+        let osz = (*old).size;
         if fresh != null {
-            unsafe c_memcpy(
+            c_memcpy(
                 fresh,
                 p,
                 if osz < n {
@@ -2195,9 +2195,9 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
     } else if slab_is_ours(p) {
         if lk_held() {
             let osz = slab_block_size_of(p);
-            let fresh = unsafe c_malloc(n);
+            let fresh = c_malloc(n);
             if fresh != null {
-                unsafe c_memcpy(
+                c_memcpy(
                     fresh,
                     p,
                     if osz < n {
@@ -2217,7 +2217,7 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
         if large_realloc_if_ours(p, n, lk_held(), &mut lq) {
             lq
         } else {
-            unsafe c_realloc(p, n)
+            c_realloc(p, n)
         }
     };
     if q != null && track && lk_get() >= 2 {
@@ -2225,9 +2225,9 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
         // Memory the tracker never saw (a foreign allocator) stays untracked.
         if old != null || p == null {
             if old != null {
-                let consumed = unsafe *old;
-                unsafe (*held).bytes -= consumed.size;
-                unsafe (*held).live -= 1;
+                let consumed = *old;
+                (*held).bytes -= consumed.size;
+                (*held).live -= 1;
                 lk_erase(held, old);
                 lk_remember_free(held, consumed, site);
             }
@@ -2270,9 +2270,9 @@ unsafe fn lk_realloc(p: *mut void, n: usize) *mut void {
         if large_realloc_if_ours(p, n, false, &mut lq) {
             return lq;
         }
-        return unsafe c_realloc(p, n);
+        return c_realloc(p, n);
     }
-    return unsafe lk_realloc_slow(p, n, return_address());
+    return lk_realloc_slow(p, n, return_address());
 }
 
 // Unrecord block `p` freed at `site`, reporting a double free. True when the caller must not release the
@@ -2392,7 +2392,7 @@ unsafe fn lk_free_sized(p: *mut void, n: usize) {
         large_free_or_c(p, false);
         return;
     }
-    unsafe lk_free_sized_slow(p, n, return_address());
+    lk_free_sized_slow(p, n, return_address());
 }
 
 // Report a free of tracked block `p` whose owner sizes it `n` bytes, more than recorded for it.
@@ -4785,7 +4785,7 @@ fn large_alloc(n: usize, align: usize) *mut void {
             };
             unsafe *dst = LargeEnt { ptr: p, map_len: map_len, req_len: n };
             unsafe LARGE_LEN += 1;
-            unsafe atomic_store_usize(&mut LARGE_LIVE, unsafe LARGE_LEN, RELEASE);
+            unsafe atomic_store_usize(&mut LARGE_LIVE, LARGE_LEN, RELEASE);
             slab_unlock(unsafe &mut LARGE_LOCK);
             return p;
         }
@@ -4952,11 +4952,11 @@ extern "C" "pthread.h" {
 
 @platform(macos | ios | linux | android)
 fn lk_key_make() bool {
-    return unsafe pthread_key_create(unsafe &mut LK_KEY, slab_heap_exit) == 0;
+    return unsafe pthread_key_create(&mut LK_KEY, slab_heap_exit) == 0;
 }
 @platform(macos | ios | linux | android)
 fn lk_key_set(v: *mut void) bool {
-    return unsafe pthread_setspecific(unsafe LK_KEY, v) == 0;
+    return unsafe pthread_setspecific(LK_KEY, v) == 0;
 }
 
 @platform(windows)
@@ -4977,7 +4977,7 @@ fn lk_key_make() bool {
 }
 @platform(windows)
 fn lk_key_set(v: *mut void) bool {
-    return unsafe FlsSetValue(unsafe LK_KEY, v) != 0;
+    return unsafe FlsSetValue(LK_KEY, v) != 0;
 }
 
 // ---- test-timeout diagnostics -------------------------------------------------------------------------
@@ -4998,14 +4998,14 @@ static mut DIAG_ACK: i32 = 0;
 
 @platform(macos | ios | linux | android)
 fn diag_say(s: *const char) {
-    unsafe c_write(unsafe DIAG_FD, s, unsafe c_strlen(s));
+    unsafe c_write(DIAG_FD, s, c_strlen(s));
 }
 
 @platform(macos | ios | linux | android)
 fn diag_num(v: u64) {
     let mut b = [0u8; 24];
     let n = dec_text(&mut b, v);
-    unsafe c_write(unsafe DIAG_FD, &b[24 - n], n);
+    unsafe c_write(DIAG_FD, &b[24 - n], n);
 }
 
 // This thread's stack into the file, then the acknowledgement the asking thread waits for.
@@ -5014,7 +5014,7 @@ fn diag_stack(_sig: i32) {
     let mut f = [null as *mut void; 64];
     let n = unsafe backtrace(&mut f[0], 64);
     diag_say("--- thread\n");
-    unsafe backtrace_symbols_fd(&f[0], n, unsafe DIAG_FD);
+    unsafe backtrace_symbols_fd(&f[0], n, DIAG_FD);
     unsafe atomic_store_i32(&mut DIAG_ACK, 1, RELEASE);
 }
 @platform(android)
@@ -5068,13 +5068,13 @@ fn diag_threads() {
     }
     let me = unsafe pthread_self();
     for i in 0..nth as usize {
-        let t = unsafe pthread_from_mach_thread_np(unsafe th[i]);
+        let t = unsafe pthread_from_mach_thread_np(th[i]);
         let tb = unsafe *(((&t) as *const pthread_t) as *const usize);
         if tb != 0 && tb != unsafe *(((&me) as *const pthread_t) as *const usize) {
             unsafe atomic_store_i32(&mut DIAG_ACK, 0, RELAXED);
             diag_ask(unsafe pthread_kill(t, SIGUSR2) == 0);
         }
-        unsafe mach_port_deallocate(task, unsafe th[i]);
+        unsafe mach_port_deallocate(task, th[i]);
     }
     unsafe vm_deallocate(task, th as usize, nth as usize * sizeof(u32));
 }
@@ -5174,7 +5174,7 @@ fn prog_name() *const char {
 
 @platform(macos | ios | linux | android)
 fn diag_dump(_sig: i32) {
-    unsafe DIAG_FD = unsafe c_open(unsafe DIAG_PATH, O_WRONLY | O_APPEND | O_CREAT, 0o644);
+    unsafe DIAG_FD = unsafe c_open(DIAG_PATH, O_WRONLY | O_APPEND | O_CREAT, 0o644);
     if unsafe DIAG_FD < 0 {
         return;
     }
@@ -5185,7 +5185,7 @@ fn diag_dump(_sig: i32) {
     diag_say(": the stack of every thread\n");
     diag_stack(0);
     diag_threads();
-    unsafe c_close(unsafe DIAG_FD);
+    unsafe c_close(DIAG_FD);
     unsafe DIAG_FD = -1;
 }
 

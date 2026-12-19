@@ -32,17 +32,17 @@ extern "C" "unistd.h" {
 /// read(2): bytes read, 0 at EOF, -1 and errno.
 @platform(windows)
 pub unsafe fn read(fd: i32, buf: *mut void, count: usize) isize {
-    return (unsafe c_read(fd, buf, count.min(0x7FFFFFFF) as u32)) as isize;
+    return c_read(fd, buf, count.min(0x7FFFFFFF) as u32) as isize;
 }
 /// write(2): bytes written (may be short), -1 and errno.
 @platform(windows)
 pub unsafe fn write(fd: i32, buf: *const void, count: usize) isize {
-    return (unsafe c_write(fd, buf, count.min(0x7FFFFFFF) as u32)) as isize;
+    return c_write(fd, buf, count.min(0x7FFFFFFF) as u32) as isize;
 }
 /// Working directory into `buf`; `buf`, or null when `size` is too small.
 @platform(windows)
 pub unsafe fn getcwd(buf: *mut char, size: usize) *mut char {
-    return unsafe c_getcwd(buf, size.min(0x7FFFFFFF) as i32);
+    return c_getcwd(buf, size.min(0x7FFFFFFF) as i32);
 }
 
 extern "C" "unistd.h" {

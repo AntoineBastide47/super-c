@@ -791,12 +791,12 @@ pub fn begin(build_id: str<'static>, flags: str<'static>) {
         runtime::worker_count(),
         blocking::MAX_THREADS,
         cycles_scope_name().ptr() as *const char,
-        if unsafe sys::sc_bs_alloc_supported() != 0 {
+        if sys::sc_bs_alloc_supported() != 0 {
             "counted in extra rounds".ptr() as *const char
         } else {
             "unavailable on this platform".ptr() as *const char
         },
-        unsafe G_BURN_NS,
+        G_BURN_NS,
     );
 }
 

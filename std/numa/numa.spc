@@ -59,27 +59,27 @@ pub fn pin_thread_to_cpus(mask: []u64) bool {
 
 /// Apply NUMA placement `policy` to the mapped range `[ptr, ptr + len)` (`mbind` on Linux).
 pub unsafe fn set_memory_policy(ptr: *mut void, len: usize, policy: MemPolicy) bool {
-    return unsafe pnuma::set_memory_policy(ptr, len, policy);
+    return pnuma::set_memory_policy(ptr, len, policy);
 }
 
 /// Allocate `bytes` aligned to `align` using NUMA placement `policy` (free with `free_with_policy`).
 pub unsafe fn alloc_with_policy(policy: MemPolicy, bytes: usize, align: usize) *mut u8 {
-    return unsafe pnuma::alloc_with_policy(policy, bytes, align);
+    return pnuma::alloc_with_policy(policy, bytes, align);
 }
 
 /// Release memory previously returned by `alloc_with_policy` with the exact same `(bytes, align)`.
 pub unsafe fn free_with_policy(ptr: *mut u8, bytes: usize, align: usize) {
-    unsafe pnuma::free_with_policy(ptr, bytes, align);
+    pnuma::free_with_policy(ptr, bytes, align);
 }
 
 /// Allocate `bytes` aligned to `align` bound to NUMA `node` (must be freed with `free_on_node`).
 pub unsafe fn alloc_on_node(node: usize, bytes: usize, align: usize) *mut u8 {
-    return unsafe pnuma::alloc_on_node(node, bytes, align);
+    return pnuma::alloc_on_node(node, bytes, align);
 }
 
 /// Release memory previously returned by `alloc_on_node` with the exact same `(bytes, align)`.
 pub unsafe fn free_on_node(ptr: *mut u8, bytes: usize, align: usize) {
-    unsafe pnuma::free_on_node(ptr, bytes, align);
+    pnuma::free_on_node(ptr, bytes, align);
 }
 
 /// Parse a Linux sysfs node/CPU range string (e.g. `"0-3,8-11"`) into a bitset; returns `max_id + 1`.

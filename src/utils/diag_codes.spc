@@ -586,9 +586,13 @@ pub(package) const FORBIDDEN_CAPABILITY: u16 = 579;
 pub(package) const TAIL_CALL_FUNCTION_HAS_NO_TAIL_CALL: u16 = 580;
 pub(package) const TAIL_CALL_CANNOT_BECOME_JUMP: u16 = 581;
 pub(package) const INVALID_REFINES_TARGET: u16 = 582;
+pub(package) const REDUNDANT_NESTED_UNSAFE: u16 = 583;
+pub(package) const RAW_PTR_SLICE_ACCESS: u16 = 584;
+pub(package) const RAW_PTR_SIMD_UNALIGNED: u16 = 585;
+pub(package) const WIDE_UNSAFE_BLOCK: u16 = 586;
 
 /// The number of codes, `NONE` included.
-pub(package) const COUNT: u16 = 583;
+pub(package) const COUNT: u16 = 587;
 
 /// The stable name of `code` (`mismatched_types_expected_found`), empty for `NONE` or an unknown code.
 pub(package) const fn name(code: u16) str<'static> {
@@ -1174,6 +1178,10 @@ pub(package) const fn name(code: u16) str<'static> {
         580 => "tail_call_function_has_no_tail_call",
         581 => "tail_call_cannot_become_jump",
         582 => "invalid_refines_target",
+        583 => "redundant_nested_unsafe",
+        584 => "raw_ptr_slice_access",
+        585 => "raw_ptr_simd_unaligned",
+        586 => "wide_unsafe_block",
         _ => "",
     };
 }

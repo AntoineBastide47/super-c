@@ -71,7 +71,7 @@ pub const fn prefetch_write<T>(p: *mut T, locality: Locality)
 pub unsafe const fn read_nontemporal<T: Copy>(p: *const T) T
     panics if false
 {
-    return unsafe intrin_nt_load(p);
+    return intrin_nt_load(p);
 }
 
 /// Store `v` at `*p` with a non-temporal (streaming) cache hint (`movnti`/`movntdq`/`stnp` where supported).
@@ -80,7 +80,7 @@ pub unsafe const fn read_nontemporal<T: Copy>(p: *const T) T
 pub unsafe const fn write_nontemporal<T: Copy>(p: *mut T, v: T)
     panics if false
 {
-    unsafe intrin_nt_store(p, v);
+    intrin_nt_store(p, v);
 }
 
 /// Order prior non-temporal stores before subsequent stores (`sfence` on x86-64, `dmb ishst` on arm64).
@@ -108,42 +108,42 @@ pub unsafe const fn copy_non_temporal(dst: *mut u8, src: *const u8, len: usize) 
             len
         };
         while i < n {
-            unsafe {
+            {
                 *(dst + i) = *(src + i);
             }
             i += 1;
         }
     }
     while len - i >= 64 {
-        let s0 = unsafe mptr::read_unaligned::<u64>(src + i);
-        let s1 = unsafe mptr::read_unaligned::<u64>(src + i + 8);
-        let s2 = unsafe mptr::read_unaligned::<u64>(src + i + 16);
-        let s3 = unsafe mptr::read_unaligned::<u64>(src + i + 24);
-        let s4 = unsafe mptr::read_unaligned::<u64>(src + i + 32);
-        let s5 = unsafe mptr::read_unaligned::<u64>(src + i + 40);
-        let s6 = unsafe mptr::read_unaligned::<u64>(src + i + 48);
-        let s7 = unsafe mptr::read_unaligned::<u64>(src + i + 56);
+        let s0 = mptr::read_unaligned::<u64>(src + i);
+        let s1 = mptr::read_unaligned::<u64>(src + i + 8);
+        let s2 = mptr::read_unaligned::<u64>(src + i + 16);
+        let s3 = mptr::read_unaligned::<u64>(src + i + 24);
+        let s4 = mptr::read_unaligned::<u64>(src + i + 32);
+        let s5 = mptr::read_unaligned::<u64>(src + i + 40);
+        let s6 = mptr::read_unaligned::<u64>(src + i + 48);
+        let s7 = mptr::read_unaligned::<u64>(src + i + 56);
         let dp = (dst + i) as *mut u64;
-        unsafe write_nontemporal(dp, s0);
-        unsafe write_nontemporal(dp + 1, s1);
-        unsafe write_nontemporal(dp + 2, s2);
-        unsafe write_nontemporal(dp + 3, s3);
-        unsafe write_nontemporal(dp + 4, s4);
-        unsafe write_nontemporal(dp + 5, s5);
-        unsafe write_nontemporal(dp + 6, s6);
-        unsafe write_nontemporal(dp + 7, s7);
+        write_nontemporal(dp, s0);
+        write_nontemporal(dp + 1, s1);
+        write_nontemporal(dp + 2, s2);
+        write_nontemporal(dp + 3, s3);
+        write_nontemporal(dp + 4, s4);
+        write_nontemporal(dp + 5, s5);
+        write_nontemporal(dp + 6, s6);
+        write_nontemporal(dp + 7, s7);
         i += 64;
     }
     while len - i >= 16 {
-        let a = unsafe mptr::read_unaligned::<u64>(src + i);
-        let b = unsafe mptr::read_unaligned::<u64>(src + i + 8);
+        let a = mptr::read_unaligned::<u64>(src + i);
+        let b = mptr::read_unaligned::<u64>(src + i + 8);
         let dp = (dst + i) as *mut u64;
-        unsafe write_nontemporal(dp, a);
-        unsafe write_nontemporal(dp + 1, b);
+        write_nontemporal(dp, a);
+        write_nontemporal(dp + 1, b);
         i += 16;
     }
     while i < len {
-        unsafe {
+        {
             *(dst + i) = *(src + i);
         }
         i += 1;
@@ -169,7 +169,7 @@ pub unsafe const fn fill_non_temporal(dst: *mut u8, val: u8, len: usize) {
             len
         };
         while i < n {
-            unsafe {
+            {
                 *(dst + i) = val;
             }
             i += 1;
@@ -178,24 +178,24 @@ pub unsafe const fn fill_non_temporal(dst: *mut u8, val: u8, len: usize) {
     let word = val as u64 * 0x0101010101010101u64;
     while len - i >= 64 {
         let dp = (dst + i) as *mut u64;
-        unsafe write_nontemporal(dp, word);
-        unsafe write_nontemporal(dp + 1, word);
-        unsafe write_nontemporal(dp + 2, word);
-        unsafe write_nontemporal(dp + 3, word);
-        unsafe write_nontemporal(dp + 4, word);
-        unsafe write_nontemporal(dp + 5, word);
-        unsafe write_nontemporal(dp + 6, word);
-        unsafe write_nontemporal(dp + 7, word);
+        write_nontemporal(dp, word);
+        write_nontemporal(dp + 1, word);
+        write_nontemporal(dp + 2, word);
+        write_nontemporal(dp + 3, word);
+        write_nontemporal(dp + 4, word);
+        write_nontemporal(dp + 5, word);
+        write_nontemporal(dp + 6, word);
+        write_nontemporal(dp + 7, word);
         i += 64;
     }
     while len - i >= 16 {
         let dp = (dst + i) as *mut u64;
-        unsafe write_nontemporal(dp, word);
-        unsafe write_nontemporal(dp + 1, word);
+        write_nontemporal(dp, word);
+        write_nontemporal(dp + 1, word);
         i += 16;
     }
     while i < len {
-        unsafe {
+        {
             *(dst + i) = val;
         }
         i += 1;
@@ -220,7 +220,7 @@ pub const fn fill_non_temporal_slice(dst: []mut u8, val: u8) {
 pub unsafe const fn read_volatile<T: Copy>(p: *const T) T
     panics if false
 {
-    return unsafe volatile_load(p);
+    return volatile_load(p);
 }
 
 /// Store `v` at `p` with one volatile access, with the guarantees of `read_volatile`.
@@ -228,7 +228,7 @@ pub unsafe const fn read_volatile<T: Copy>(p: *const T) T
 pub unsafe const fn write_volatile<T: Copy>(p: *mut T, v: T)
     panics if false
 {
-    unsafe volatile_store(p, v);
+    volatile_store(p, v);
 }
 
 /// Overwrite every byte of `buf` with zero, also when nothing reads `buf` afterwards (a key or a
@@ -249,7 +249,7 @@ pub unsafe fn zeroize_raw(p: *mut u8, n: usize)
 {
     let w = sizeof(usize);
     let mut i: usize = 0;
-    unsafe {
+    {
         while i < n && (p + i) as usize % w != 0
             invariant i <= n
             decreases n - i

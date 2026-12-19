@@ -49,7 +49,7 @@ extend<const K: usize> PoolClass<K> {
     {
         let b = self.free;
         if likely(b != null) {
-            self.free = unsafe (*(b as *mut FreeNode<K>)).next;
+            self.free = (*(b as *mut FreeNode<K>)).next;
             return b;
         }
         let size = BLOCK_SIZE_MIN << K;
@@ -57,7 +57,7 @@ extend<const K: usize> PoolClass<K> {
             let p = self.cur;
             // `p` is not `end`, so the invariant's other case holds: `p` is aligned to the block size.
             assert (p as usize & size - 1) == 0 by {};
-            self.cur = unsafe (p + size);
+            self.cur = p + size;
             return p;
         }
         return null;
@@ -68,7 +68,7 @@ extend<const K: usize> PoolClass<K> {
     pub(package) unsafe const fn give(self: &mut Self, p: *mut u8)
         requires K < CLASS_COUNT && p != null && (p as usize & (BLOCK_SIZE_MIN << K) - 1) == 0
     {
-        unsafe *(p as *mut FreeNode<K>) = FreeNode::<K> { next: self.free };
+        *(p as *mut FreeNode<K>) = FreeNode::<K> { next: self.free };
         self.free = p;
     }
 

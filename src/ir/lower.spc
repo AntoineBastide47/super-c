@@ -2415,7 +2415,7 @@ extend Lowerer {
         if is_break && fd.value != NODE_NONE {
             // The loop's result is its destination: written once, then the loop exits.
             if lc.result != ir::IR_NONE {
-                if !self.lower_into(fd.value, lc.result, false, sp) {
+                if !self.lower_into(fd.value, lc.result, true, sp) {
                     return;
                 }
             } else if self.lower_expr(fd.value) == ir::IR_NONE {
@@ -8107,6 +8107,7 @@ extend Lowerer {
                 op = self.arm_view(op, id, ty, self.f.node(id).span, dest);
             }
             if op != ir::IR_NONE && op != WROTE {
+                self.mark_user_move(op);
                 let rv = self.rv_use(op, ty);
                 self.assign(dest, rv, self.f.node(id).span);
             }
@@ -8171,6 +8172,7 @@ extend Lowerer {
                     return;
                 }
                 if op != WROTE {
+                    self.mark_user_move(op);
                     let rv = self.rv_use(op, ty);
                     self.assign(dest, rv, self.f.node(s).span);
                 }

@@ -13835,7 +13835,7 @@ extend Prover {
     // Whether term `t` names a bit operation (`&`, `|`, `^`, `!`, a shift, `clz`), O(1) via `Terms.bitty` bit 3.
     @inline
     const fn names_bit_op(self: &Self, t: u32) bool {
-        return (unsafe self.tm.bitty.as_ptr()[t as usize] & 8) != 0;
+        return (self.tm.bitty[t as usize] & 8) != 0;
     }
 
     // Whether `goal` follows by the theories from `near` with the facts of the operations the goal names, or
@@ -13849,14 +13849,13 @@ extend Prover {
         if self.sv.steps >= self.sv.limit {
             return false;
         }
-        let bp = self.tm.bitty.as_ptr();
-        let g_op = (unsafe bp[goal as usize] & 4) != 0;
+        let bs = self.tm.bitty.as_slice();
+        let g_op = (bs[goal as usize] & 4) != 0;
         let mut a_op = g_op;
         if !a_op {
-            let ap = all.as_ptr();
-            let an = all.len();
-            for j in 0..an {
-                if (unsafe bp[(unsafe ap[j]) as usize] & 4) != 0 {
+            let als = all.as_slice();
+            for j in 0..als.len() {
+                if (bs[als[j] as usize] & 4) != 0 {
                     a_op = true;
                     break;
                 }
@@ -13895,13 +13894,12 @@ extend Prover {
         if self.sv.steps >= self.sv.limit {
             return false;
         }
-        let bp = self.tm.bitty.as_ptr();
-        let mut a_op = (unsafe bp[goal as usize] & 4) != 0;
+        let bs = self.tm.bitty.as_slice();
+        let mut a_op = (bs[goal as usize] & 4) != 0;
         if !a_op {
-            let ap = all.as_ptr();
-            let an = all.len();
-            for j in 0..an {
-                if (unsafe bp[(unsafe ap[j]) as usize] & 4) != 0 {
+            let als = all.as_slice();
+            for j in 0..als.len() {
+                if (bs[als[j] as usize] & 4) != 0 {
                     a_op = true;
                     break;
                 }
@@ -14211,12 +14209,12 @@ extend Prover {
             let ri = root as usize;
             if self.tm.ref_at(root).op == T_VAR {
                 ps.cone_pool.push(root);
-            } else if unsafe ps.cone_vstamp.as_ptr()[ri] == vnow {
-                let off = (unsafe ps.cone_voff.as_ptr()[ri]) as usize;
-                let bp = ps.cone_vbuf.as_ptr();
-                let cnt = (unsafe bp[off]) as usize;
+            } else if ps.cone_vstamp[ri] == vnow {
+                let off = ps.cone_voff[ri] as usize;
+                let vs = ps.cone_vbuf.as_slice();
+                let cnt = vs[off] as usize;
                 for vi in 0..cnt {
-                    ps.cone_pool.push(unsafe *(bp + off + 1 + vi));
+                    ps.cone_pool.push(vs[off + 1 + vi]);
                 }
             } else if ps.cone_vbuf.len() < 131072 {
                 let start_off = ps.cone_vbuf.len();
@@ -14241,8 +14239,8 @@ extend Prover {
                 }
                 if cnt <= 64 {
                     ps.cone_vbuf.set(start_off, cnt as u32);
-                    unsafe ps.cone_vstamp.as_mut_ptr()[ri] = vnow;
-                    unsafe ps.cone_voff.as_mut_ptr()[ri] = start_off as u32;
+                    ps.cone_vstamp[ri] = vnow;
+                    ps.cone_voff[ri] = start_off as u32;
                 } else {
                     ps.cone_vbuf.truncate_copy(start_off);
                 }
@@ -15744,9 +15742,9 @@ extend Prover {
             sb.and_len = 0;
             self.tm.boolean(true)
         };
-        let cp = sb.conds.as_ptr();
+        let cs = sb.conds.as_slice();
         for j in sb.and_len..clen {
-            path = self.tm.and(path, unsafe cp[j]);
+            path = self.tm.and(path, cs[j]);
         }
         sb.and_len = clen;
         sb.and_val = path;
@@ -34583,19 +34581,20 @@ extend Prover {
         let mut i: usize = 0;
         let none4 = Simd::<u32, 4>::splat(NONE);
         if m >= 4 {
-            let ap = a.state.as_ptr();
-            let bp = b.state.as_ptr();
-            while i + 4 <= m {
-                let va = unsafe simd::load_unaligned::<u32, 4>(ap + i);
-                let vb = unsafe simd::load_unaligned::<u32, 4>(bp + i);
+            let a_s = a.state.as_slice();
+            let b_s = b.state.as_slice();
+            let m4 = m.min(a_s.len()).min(b_s.len());
+            while i <= m4 && m4 - i >= 4 {
+                let va = simd::load::<u32, 4>(a_s, i);
+                let vb = simd::load::<u32, 4>(b_s, i);
                 let skip = va.equal(vb) | va.equal(none4) | vb.equal(none4);
                 let mut dm = (!skip).to_bits() & 0xFu64;
                 while dm != 0 {
                     let lane = dm.trailing_zeros();
                     dm &= dm - 1;
                     let idx = i + lane;
-                    let ta = self.tm.at(unsafe ap[idx]);
-                    let tb = self.tm.at(unsafe bp[idx]);
+                    let ta = self.tm.at(a_s[idx]);
+                    let tb = self.tm.at(b_s[idx]);
                     if ta.w != W_BOOL || tb.w != W_BOOL {
                         self.put_u32(diff);
                         return false;
@@ -34656,14 +34655,13 @@ extend Prover {
         }
         let mut cb_lits = self.take_u32();
         let mut cb = self.tm.boolean(true);
-        let bclen = b.conds.len();
-        let bcp = b.conds.as_ptr();
-        let stp = ps.na_lits_stamp.as_ptr();
-        let vlp = ps.na_lits_val.as_ptr();
-        for j in k..bclen {
-            let f = unsafe bcp[j];
+        let bcs = b.conds.as_slice();
+        let sts = ps.na_lits_stamp.as_slice();
+        let vls = ps.na_lits_val.as_slice();
+        for j in k..bcs.len() {
+            let f = bcs[j];
             let fi = f as usize;
-            if unsafe stp[fi] != mnow || unsafe vlp[fi] != 2 {
+            if sts[fi] != mnow || vls[fi] != 2 {
                 if !self.tm.is_true(f) {
                     cb_lits.push(f);
                     cb = self.tm.and(cb, f);
@@ -34700,13 +34698,14 @@ extend Prover {
         }
         let mut si: usize = 0;
         if m >= 4 {
-            let ap = a.state.as_mut_ptr();
-            let bp = b.state.as_ptr();
-            while si + 4 <= m {
-                let va = unsafe simd::load_unaligned::<u32, 4>(ap as *const u32 + si);
-                let vb = unsafe simd::load_unaligned::<u32, 4>(bp + si);
+            let a_s = a.state.as_mut_slice();
+            let b_s = b.state.as_slice();
+            let m4 = m.min(a_s.len()).min(b_s.len());
+            while si <= m4 && m4 - si >= 4 {
+                let va = simd::load::<u32, 4>(a_s, si);
+                let vb = simd::load::<u32, 4>(b_s, si);
                 let res = simd::choose(va.equal(none4) | vb.equal(none4), none4, va);
-                unsafe simd::store_unaligned::<u32, 4>(ap + si, res);
+                simd::store::<u32, 4>(a_s, si, res);
                 si += 4;
             }
         }
@@ -37114,10 +37113,9 @@ extend Prover {
             w.stack.push(goal);
         }
         if !goal_only {
-            let hp = hyps.as_ptr();
-            let hn = hyps.len();
-            for j in 0..hn {
-                let h = unsafe hp[j];
+            let hs = hyps.as_slice();
+            for j in 0..hs.len() {
+                let h = hs[j];
                 if (unsafe bp[h as usize] & 4) != 0 {
                     w.stack.push(h);
                 }

@@ -147,7 +147,7 @@ static mut ARGV0: *const char = null;
 /// module has no other name, an absolute argv[0] is the path `argv0_path` reports.
 @platform(wasm)
 pub(package) unsafe fn sc_set_argv0(argv0: *const char) {
-    unsafe ARGV0 = argv0;
+    ARGV0 = argv0;
 }
 /// Record the process's argv[0], which must outlive every `argv0_path` call: under WASI, where the
 /// module has no other name, an absolute argv[0] is the path `argv0_path` reports.
@@ -236,14 +236,14 @@ const fn js_extra_slots(capacity: i32) i32 {
 
 @platform(windows)
 unsafe fn jobserver_load() bool {
-    if unsafe JS_LOADED {
+    if JS_LOADED {
         return true;
     }
     let v = stdlib::getenv("SC_JOBSERVER");
     if v == null {
         return false;
     }
-    let s = unsafe str::from_cstr(v);
+    let s = str::from_cstr(v);
     let mut i: usize = 0;
     let mut n: i32 = 0;
     if let Some(x) = scan_int(s, &mut i) {
@@ -256,64 +256,64 @@ unsafe fn jobserver_load() bool {
     }
     let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     let rw = GENERIC_READ | GENERIC_WRITE;
-    let h = unsafe CreateFileA(&v[i + 1], rw, share, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
+    let h = CreateFileA(&v[i + 1], rw, share, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
     if h == INVALID_HANDLE_VALUE {
         return false;
     }
-    unsafe JS_FILE = h;
-    unsafe JS_SLOTS = n;
-    unsafe JS_LOADED = true;
+    JS_FILE = h;
+    JS_SLOTS = n;
+    JS_LOADED = true;
     return true;
 }
 
 /// Create the process-tree jobserver when none exists. Returns 1 when a shared budget is active.
 @platform(windows)
 pub(package) unsafe fn sc_jobserver_init(capacity: i32) i32 {
-    if unsafe jobserver_load() {
+    if jobserver_load() {
         return 1;
     }
     let n = js_extra_slots(capacity);
     let mut dir: [char; 260] = [0 as char; 260];
-    let dl = unsafe GetTempPathA(MAX_PATH, &mut dir[0]);
+    let dl = GetTempPathA(MAX_PATH, &mut dir[0]);
     if dl == 0 || dl >= MAX_PATH {
         return 0;
     }
     let mut path = String::from_str(str::from_cbuf(dir));
-    path.format_into("super-c-jobs-{}-{}", unsafe GetCurrentProcessId(), unsafe GetTickCount64());
+    path.format_into("super-c-jobs-{}-{}", GetCurrentProcessId(), GetTickCount64());
     let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     let rw = GENERIC_READ | GENERIC_WRITE;
     let temp = FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE;
-    let h = unsafe CreateFileA(path.cstr(), rw, share, null, CREATE_NEW, temp, null);
+    let h = CreateFileA(path.cstr(), rw, share, null, CREATE_NEW, temp, null);
     if h == INVALID_HANDLE_VALUE {
         return 0;
     }
     let mut text = String::new();
     text.format_into("{},{}", n, path.as_str());
-    if unsafe SetEnvironmentVariableA("SC_JOBSERVER".ptr() as *const char, text.cstr()) == 0 {
-        unsafe CloseHandle(h);
+    if SetEnvironmentVariableA("SC_JOBSERVER".ptr() as *const char, text.cstr()) == 0 {
+        CloseHandle(h);
         return 0;
     }
-    unsafe JS_FILE = h;
-    unsafe JS_SLOTS = n;
-    unsafe JS_LOADED = true;
+    JS_FILE = h;
+    JS_SLOTS = n;
+    JS_LOADED = true;
     return 1;
 }
 
 // Lock (`lock`) or unlock slot byte `i`: 1 done, 0 another process holds it, -1 an error.
 @platform(windows)
 unsafe fn jobserver_lock(i: i32, lock: bool) i32 {
-    let mut ov = unsafe zeroed::<OVERLAPPED>();
+    let mut ov = zeroed::<OVERLAPPED>();
     ov.Offset = i as u32;
     if !lock {
-        if unsafe UnlockFileEx(JS_FILE, 0, 1, 0, &mut ov) != 0 {
+        if UnlockFileEx(JS_FILE, 0, 1, 0, &mut ov) != 0 {
             return 1;
         }
         return -1;
     }
-    if unsafe LockFileEx(JS_FILE, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &mut ov) != 0 {
+    if LockFileEx(JS_FILE, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &mut ov) != 0 {
         return 1;
     }
-    if unsafe GetLastError() == ERROR_LOCK_VIOLATION {
+    if GetLastError() == ERROR_LOCK_VIOLATION {
         return 0;
     }
     return -1;
@@ -321,7 +321,7 @@ unsafe fn jobserver_lock(i: i32, lock: bool) i32 {
 
 @platform(macos | ios | linux | android)
 unsafe fn jobserver_load() bool {
-    if unsafe JS_LOADED {
+    if JS_LOADED {
         return true;
     }
     let v = stdlib::getenv("SC_JOBSERVER");
@@ -329,7 +329,7 @@ unsafe fn jobserver_load() bool {
         return false;
     }
     // "<slots>,<fd>" and nothing after it.
-    let s = unsafe str::from_cstr(v);
+    let s = str::from_cstr(v);
     let mut i: usize = 0;
     let mut n: i32 = 0;
     let mut fd: i32 = 0;
@@ -350,25 +350,25 @@ unsafe fn jobserver_load() bool {
     if i != s.len() || n < 0 || n > JS_MAX || fd < 0 {
         return false;
     }
-    if unsafe fcntl::fcntl(fd, fcntl::F_GETFD) < 0 {
+    if fcntl::fcntl(fd, fcntl::F_GETFD) < 0 {
         return false;
     }
-    unsafe JS_FD = fd;
-    unsafe JS_SLOTS = n;
-    unsafe JS_LOADED = true;
+    JS_FD = fd;
+    JS_SLOTS = n;
+    JS_LOADED = true;
     return true;
 }
 
 /// Create the process-tree jobserver when none exists. Returns 1 when a shared budget is active.
 @platform(macos | ios | linux | android)
 pub(package) unsafe fn sc_jobserver_init(capacity: i32) i32 {
-    if unsafe jobserver_load() {
+    if jobserver_load() {
         return 1;
     }
     let n = js_extra_slots(capacity);
     let dir = stdlib::getenv("TMPDIR");
     let mut path = if dir != null && dir[0] != 0 as char {
-        unsafe String::from_cstr(dir)
+        String::from_cstr(dir)
     } else {
         String::from_str("/tmp")
     };
@@ -377,30 +377,30 @@ pub(package) unsafe fn sc_jobserver_init(capacity: i32) i32 {
         return 0;
     }
     // No FD_CLOEXEC: every process the tree starts inherits the descriptor.
-    let fd = unsafe mkstemp(path.cstr_mut());
+    let fd = mkstemp(path.cstr_mut());
     if fd < 0 {
         return 0;
     }
-    if unsafe unlink(path.cstr()) != 0 {
-        unsafe unistd::close(fd);
+    if unlink(path.cstr()) != 0 {
+        unistd::close(fd);
         return 0;
     }
     let mut text = String::new();
     text.format_into("{},{}", n, fd);
-    if unsafe setenv("SC_JOBSERVER".ptr() as *const char, text.cstr(), 1) != 0 {
-        unsafe unistd::close(fd);
+    if setenv("SC_JOBSERVER".ptr() as *const char, text.cstr(), 1) != 0 {
+        unistd::close(fd);
         return 0;
     }
-    unsafe JS_FD = fd;
-    unsafe JS_SLOTS = n;
-    unsafe JS_LOADED = true;
+    JS_FD = fd;
+    JS_SLOTS = n;
+    JS_LOADED = true;
     return 1;
 }
 
 // Lock (`lock`) or unlock slot byte `i`: 1 done, 0 another process holds it, -1 an error.
 @platform(macos | ios | linux | android)
 unsafe fn jobserver_lock(i: i32, lock: bool) i32 {
-    let mut fl = unsafe zeroed::<flock>();
+    let mut fl = zeroed::<flock>();
     fl.l_type = if lock {
         F_WRLCK as i16
     } else {
@@ -411,7 +411,7 @@ unsafe fn jobserver_lock(i: i32, lock: bool) i32 {
     fl.l_len = 1;
     // Bounded by the signals that interrupt the call.
     loop {
-        if unsafe fcntl::fcntl(JS_FD, F_SETLK, &mut fl) == 0 {
+        if fcntl::fcntl(JS_FD, F_SETLK, &mut fl) == 0 {
             return 1;
         }
         let e = errno::errno();
@@ -442,14 +442,14 @@ unsafe fn jobserver_lock(_i: i32, _lock: bool) i32 {
 
 // Take a free slot: true, or false when every slot is held. A lock error is fatal: the tree's budget is gone.
 unsafe fn jobserver_try_acquire() bool {
-    if !unsafe jobserver_load() {
+    if !jobserver_load() {
         return false;
     }
-    for i in 0..unsafe JS_SLOTS {
+    for i in 0..JS_SLOTS {
         if JS_OWN[i as usize] {
             continue;
         }
-        let r = unsafe jobserver_lock(i, true);
+        let r = jobserver_lock(i, true);
         if r < 0 {
             stdlib::abort();
         }
@@ -463,12 +463,12 @@ unsafe fn jobserver_try_acquire() bool {
 
 // Give back one held slot: true, or false when this process holds none.
 unsafe fn jobserver_release() bool {
-    if !unsafe jobserver_load() {
+    if !jobserver_load() {
         return false;
     }
-    for i in 0..unsafe JS_SLOTS {
+    for i in 0..JS_SLOTS {
         if JS_OWN[i as usize] {
-            if unsafe jobserver_lock(i, false) != 1 {
+            if jobserver_lock(i, false) != 1 {
                 stdlib::abort();
             }
             JS_OWN[i as usize] = false;
@@ -480,13 +480,13 @@ unsafe fn jobserver_release() bool {
 
 /// Return all extra worker slots before this process waits on child work.
 pub(package) unsafe fn sc_jobserver_release_claim() {
-    while unsafe JS_CLAIMED > 1 {
-        if !unsafe jobserver_release() {
+    while JS_CLAIMED > 1 {
+        if !jobserver_release() {
             stdlib::abort();
         }
-        unsafe JS_CLAIMED -= 1;
+        JS_CLAIMED -= 1;
     }
-    unsafe JS_CLAIMED = 0;
+    JS_CLAIMED = 0;
 }
 
 fn release_claim_at_exit() {
@@ -496,23 +496,23 @@ fn release_claim_at_exit() {
 /// Reserve up to `wanted` worker slots, including this process's inherited slot.
 pub(package) unsafe fn sc_jobserver_claim(wanted: i32) i32 {
     let want = wanted.max(1);
-    if !unsafe jobserver_load() {
+    if !jobserver_load() {
         return want;
     }
-    if unsafe JS_CLAIMED != 0 {
-        return unsafe JS_CLAIMED;
+    if JS_CLAIMED != 0 {
+        return JS_CLAIMED;
     }
-    unsafe JS_CLAIMED = 1;
-    while unsafe JS_CLAIMED < want && unsafe jobserver_try_acquire() {
-        unsafe JS_CLAIMED += 1;
+    JS_CLAIMED = 1;
+    while JS_CLAIMED < want && jobserver_try_acquire() {
+        JS_CLAIMED += 1;
     }
-    if !unsafe JS_RELEASE_REGISTERED {
-        if unsafe stdlib::atexit(release_claim_at_exit) != 0 {
+    if !JS_RELEASE_REGISTERED {
+        if stdlib::atexit(release_claim_at_exit) != 0 {
             stdlib::abort();
         }
-        unsafe JS_RELEASE_REGISTERED = true;
+        JS_RELEASE_REGISTERED = true;
     }
-    return unsafe JS_CLAIMED;
+    return JS_CLAIMED;
 }
 
 // ---- Crash trace -----------------------------------------------------------------------------------
@@ -544,7 +544,7 @@ fn trace_abort(_sig: i32) {
 /// silent otherwise. A no-op under WASI, which has neither signals nor a backtrace.
 @platform(!wasm)
 pub(package) unsafe fn sc_trace_install() {
-    unsafe signal::signal(signal::SIGABRT, trace_abort);
+    signal::signal(signal::SIGABRT, trace_abort);
 }
 /// Install the crash handler that prints a backtrace on SIGABRT: every panic aborts, and would die
 /// silent otherwise. A no-op under WASI, which has neither signals nor a backtrace.

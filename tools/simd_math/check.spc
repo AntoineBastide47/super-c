@@ -1999,7 +1999,7 @@ fn main(args: Vector<str>) i32 {
         }
         for c in 0..CLASSES {
             if (f.has >> c as u32 & 1) != 0 {
-                unsafe rows[c].push(unsafe rws[c]);
+                unsafe rows[c].push(rws[c]);
             }
         }
     }
@@ -2039,7 +2039,7 @@ fn main(args: Vector<str>) i32 {
             bad = report(f.name, t, &st, f.has, true) || bad;
         }
         for c in 0..CLASSES {
-            unsafe rows[c].push(unsafe rws[c]);
+            unsafe rows[c].push(rws[c]);
         }
     }
     if write && !bad {

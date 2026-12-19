@@ -152,11 +152,11 @@ extend<A: Allocator> ArenaState<A> {
         let pad = at.wrapping_neg() & align - 1;
         let avail = self.end as usize - at;
         if likely(pad <= avail && size <= avail - pad) {
-            let p = unsafe (self.cur + pad);
-            self.cur = unsafe (p + size);
+            let p = self.cur + pad;
+            self.cur = p + size;
             return p;
         }
-        return unsafe self.alloc_slow(size, align);
+        return self.alloc_slow(size, align);
     }
 
     // The request does not fit the current region: take the spare chunk or a new one from upstream.
@@ -182,7 +182,7 @@ extend<A: Allocator> ArenaState<A> {
         self.used_closed += self.cur as usize - self.base as usize;
         self.open_chunk(size + pad_max);
         let p = round_up(self.base, self.end, pad_max);
-        self.cur = unsafe (p + size);
+        self.cur = p + size;
         return p;
     }
 
@@ -252,15 +252,15 @@ extend<A: Allocator> ArenaState<A> {
     {
         let at = ptr as usize;
         if at <= self.cur as usize && self.cur as usize - at == old_size && at >= self.base as usize && new_size <= self.end as usize - at {
-            self.cur = unsafe (ptr as *mut u8 + new_size);
+            self.cur = ptr as *mut u8 + new_size;
             return ptr;
         }
         if new_size <= old_size && ptr != null {
             return ptr;
         }
-        let p = unsafe self.alloc(new_size, align);
+        let p = self.alloc(new_size, align);
         if old_size != 0 {
-            unsafe memcpy(p, ptr, old_size);
+            memcpy(p, ptr, old_size);
         }
         return p;
     }
@@ -377,17 +377,17 @@ extend<'a, A: Allocator> ArenaAlloc<'a, A> as Allocator {
 
     @always_inline
     pub unsafe fn alloc(self: &mut Self, size: usize, align: usize) *mut void {
-        return unsafe (*self.state).alloc(size, align);
+        return (*self.state).alloc(size, align);
     }
 
     @always_inline
     pub unsafe fn realloc(self: &mut Self, ptr: *mut void, old_size: usize, new_size: usize, align: usize) *mut void {
-        return unsafe (*self.state).realloc(ptr, old_size, new_size, align);
+        return (*self.state).realloc(ptr, old_size, new_size, align);
     }
 
     @always_inline
     pub unsafe fn dealloc(self: &mut Self, ptr: *mut void, size: usize, align: usize) {
-        unsafe (*self.state).dealloc(ptr, size);
+        (*self.state).dealloc(ptr, size);
     }
 }
 

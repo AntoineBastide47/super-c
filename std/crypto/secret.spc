@@ -722,9 +722,9 @@ pub fn sha256h(abcd: [Secret<u32>; 4], efgh: [Secret<u32>; 4], wk: [Secret<u32>;
     unsafe arm_neon::vst1q_u32(
         &mut o[0],
         arm_neon::vsha256hq_u32(
-            unsafe arm_neon::vld1q_u32(&abcd_w[0]),
-            unsafe arm_neon::vld1q_u32(&efgh_w[0]),
-            unsafe arm_neon::vld1q_u32(&wk_w[0]),
+            arm_neon::vld1q_u32(&abcd_w[0]),
+            arm_neon::vld1q_u32(&efgh_w[0]),
+            arm_neon::vld1q_u32(&wk_w[0]),
         ),
     );
     return [Secret::<u32> { v: o[0] }, Secret::<u32> { v: o[1] }, Secret::<u32> { v: o[2] }, Secret::<u32> { v: o[3] }];
@@ -745,9 +745,9 @@ pub fn sha256h2(efgh: [Secret<u32>; 4], abcd: [Secret<u32>; 4], wk: [Secret<u32>
     unsafe arm_neon::vst1q_u32(
         &mut o[0],
         arm_neon::vsha256h2q_u32(
-            unsafe arm_neon::vld1q_u32(&efgh_w[0]),
-            unsafe arm_neon::vld1q_u32(&abcd_w[0]),
-            unsafe arm_neon::vld1q_u32(&wk_w[0]),
+            arm_neon::vld1q_u32(&efgh_w[0]),
+            arm_neon::vld1q_u32(&abcd_w[0]),
+            arm_neon::vld1q_u32(&wk_w[0]),
         ),
     );
     return [Secret::<u32> { v: o[0] }, Secret::<u32> { v: o[1] }, Secret::<u32> { v: o[2] }, Secret::<u32> { v: o[3] }];
@@ -766,7 +766,7 @@ pub fn sha256su0(w0_3: [Secret<u32>; 4], w4_7: [Secret<u32>; 4]) [Secret<u32>; 4
     let mut o: [u32; 4] = [0; 4];
     unsafe arm_neon::vst1q_u32(
         &mut o[0],
-        arm_neon::vsha256su0q_u32(unsafe arm_neon::vld1q_u32(&w0_3_w[0]), unsafe arm_neon::vld1q_u32(&w4_7_w[0])),
+        arm_neon::vsha256su0q_u32(arm_neon::vld1q_u32(&w0_3_w[0]), arm_neon::vld1q_u32(&w4_7_w[0])),
     );
     return [Secret::<u32> { v: o[0] }, Secret::<u32> { v: o[1] }, Secret::<u32> { v: o[2] }, Secret::<u32> { v: o[3] }];
 }
@@ -786,9 +786,9 @@ pub fn sha256su1(tw0_3: [Secret<u32>; 4], w8_11: [Secret<u32>; 4], w12_15: [Secr
     unsafe arm_neon::vst1q_u32(
         &mut o[0],
         arm_neon::vsha256su1q_u32(
-            unsafe arm_neon::vld1q_u32(&tw0_3_w[0]),
-            unsafe arm_neon::vld1q_u32(&w8_11_w[0]),
-            unsafe arm_neon::vld1q_u32(&w12_15_w[0]),
+            arm_neon::vld1q_u32(&tw0_3_w[0]),
+            arm_neon::vld1q_u32(&w8_11_w[0]),
+            arm_neon::vld1q_u32(&w12_15_w[0]),
         ),
     );
     return [Secret::<u32> { v: o[0] }, Secret::<u32> { v: o[1] }, Secret::<u32> { v: o[2] }, Secret::<u32> { v: o[3] }];
@@ -935,9 +935,9 @@ pub fn sha512h(w: [Secret<u64>; 2], x: [Secret<u64>; 2], y: [Secret<u64>; 2]) [S
     unsafe arm_neon::vst1q_u64(
         &mut o[0],
         arm_neon::vsha512hq_u64(
-            unsafe arm_neon::vld1q_u64(&w_w[0]),
-            unsafe arm_neon::vld1q_u64(&x_w[0]),
-            unsafe arm_neon::vld1q_u64(&y_w[0]),
+            arm_neon::vld1q_u64(&w_w[0]),
+            arm_neon::vld1q_u64(&x_w[0]),
+            arm_neon::vld1q_u64(&y_w[0]),
         ),
     );
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }];
@@ -958,9 +958,9 @@ pub fn sha512h2(w: [Secret<u64>; 2], x: [Secret<u64>; 2], y: [Secret<u64>; 2]) [
     unsafe arm_neon::vst1q_u64(
         &mut o[0],
         arm_neon::vsha512h2q_u64(
-            unsafe arm_neon::vld1q_u64(&w_w[0]),
-            unsafe arm_neon::vld1q_u64(&x_w[0]),
-            unsafe arm_neon::vld1q_u64(&y_w[0]),
+            arm_neon::vld1q_u64(&w_w[0]),
+            arm_neon::vld1q_u64(&x_w[0]),
+            arm_neon::vld1q_u64(&y_w[0]),
         ),
     );
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }];
@@ -979,7 +979,7 @@ pub fn sha512su0(w: [Secret<u64>; 2], x: [Secret<u64>; 2]) [Secret<u64>; 2]
     let mut o: [u64; 2] = [0; 2];
     unsafe arm_neon::vst1q_u64(
         &mut o[0],
-        arm_neon::vsha512su0q_u64(unsafe arm_neon::vld1q_u64(&w_w[0]), unsafe arm_neon::vld1q_u64(&x_w[0])),
+        arm_neon::vsha512su0q_u64(arm_neon::vld1q_u64(&w_w[0]), arm_neon::vld1q_u64(&x_w[0])),
     );
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }];
 }
@@ -999,9 +999,9 @@ pub fn sha512su1(w: [Secret<u64>; 2], x: [Secret<u64>; 2], y: [Secret<u64>; 2]) 
     unsafe arm_neon::vst1q_u64(
         &mut o[0],
         arm_neon::vsha512su1q_u64(
-            unsafe arm_neon::vld1q_u64(&w_w[0]),
-            unsafe arm_neon::vld1q_u64(&x_w[0]),
-            unsafe arm_neon::vld1q_u64(&y_w[0]),
+            arm_neon::vld1q_u64(&w_w[0]),
+            arm_neon::vld1q_u64(&x_w[0]),
+            arm_neon::vld1q_u64(&y_w[0]),
         ),
     );
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }];
@@ -1022,9 +1022,9 @@ pub fn eor3(a: [Secret<u64>; 2], b: [Secret<u64>; 2], c: [Secret<u64>; 2]) [Secr
     unsafe arm_neon::vst1q_u8(
         ((&mut o) as *mut [u64; 2]) as *mut u8,
         arm_neon::veor3q_u8(
-            unsafe arm_neon::vld1q_u8(((&a_w) as *const [u64; 2]) as *const u8),
-            unsafe arm_neon::vld1q_u8(((&b_w) as *const [u64; 2]) as *const u8),
-            unsafe arm_neon::vld1q_u8(((&c_w) as *const [u64; 2]) as *const u8),
+            arm_neon::vld1q_u8(((&a_w) as *const [u64; 2]) as *const u8),
+            arm_neon::vld1q_u8(((&b_w) as *const [u64; 2]) as *const u8),
+            arm_neon::vld1q_u8(((&c_w) as *const [u64; 2]) as *const u8),
         ),
     );
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }];
@@ -1043,7 +1043,7 @@ pub fn rax1(a: [Secret<u64>; 2], b: [Secret<u64>; 2]) [Secret<u64>; 2]
     let mut o: [u64; 2] = [0; 2];
     unsafe arm_neon::vst1q_u64(
         &mut o[0],
-        arm_neon::vrax1q_u64(unsafe arm_neon::vld1q_u64(&a_w[0]), unsafe arm_neon::vld1q_u64(&b_w[0])),
+        arm_neon::vrax1q_u64(arm_neon::vld1q_u64(&a_w[0]), arm_neon::vld1q_u64(&b_w[0])),
     );
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }];
 }
@@ -1062,7 +1062,7 @@ pub fn xar<const N: i32>(a: [Secret<u64>; 2], b: [Secret<u64>; 2]) [Secret<u64>;
     let mut o: [u64; 2] = [0; 2];
     unsafe arm_neon::vst1q_u64(
         &mut o[0],
-        unsafe arm_neon::vxarq_u64(unsafe arm_neon::vld1q_u64(&a_w[0]), unsafe arm_neon::vld1q_u64(&b_w[0]), N),
+        arm_neon::vxarq_u64(arm_neon::vld1q_u64(&a_w[0]), arm_neon::vld1q_u64(&b_w[0]), N),
     );
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }];
 }
@@ -1082,9 +1082,9 @@ pub fn bcax(a: [Secret<u64>; 2], b: [Secret<u64>; 2], c: [Secret<u64>; 2]) [Secr
     unsafe arm_neon::vst1q_u8(
         ((&mut o) as *mut [u64; 2]) as *mut u8,
         arm_neon::vbcaxq_u8(
-            unsafe arm_neon::vld1q_u8(((&a_w) as *const [u64; 2]) as *const u8),
-            unsafe arm_neon::vld1q_u8(((&b_w) as *const [u64; 2]) as *const u8),
-            unsafe arm_neon::vld1q_u8(((&c_w) as *const [u64; 2]) as *const u8),
+            arm_neon::vld1q_u8(((&a_w) as *const [u64; 2]) as *const u8),
+            arm_neon::vld1q_u8(((&b_w) as *const [u64; 2]) as *const u8),
+            arm_neon::vld1q_u8(((&c_w) as *const [u64; 2]) as *const u8),
         ),
     );
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }];
@@ -1719,10 +1719,7 @@ pub fn aese(s: [Secret<u8>; 16], rk: [Secret<u8>; 16]) [Secret<u8>; 16]
     let sw = raw16(s);
     let rkw = raw16(rk);
     let mut o: [u8; 16] = [0; 16];
-    unsafe arm_neon::vst1q_u8(
-        &mut o[0],
-        arm_neon::vaeseq_u8(unsafe arm_neon::vld1q_u8(&sw[0]), unsafe arm_neon::vld1q_u8(&rkw[0])),
-    );
+    unsafe arm_neon::vst1q_u8(&mut o[0], arm_neon::vaeseq_u8(arm_neon::vld1q_u8(&sw[0]), arm_neon::vld1q_u8(&rkw[0])));
     return sec16(o);
 }
 
@@ -1736,7 +1733,7 @@ pub fn aesmc(s: [Secret<u8>; 16]) [Secret<u8>; 16]
 {
     let sw = raw16(s);
     let mut o: [u8; 16] = [0; 16];
-    unsafe arm_neon::vst1q_u8(&mut o[0], arm_neon::vaesmcq_u8(unsafe arm_neon::vld1q_u8(&sw[0])));
+    unsafe arm_neon::vst1q_u8(&mut o[0], arm_neon::vaesmcq_u8(arm_neon::vld1q_u8(&sw[0])));
     return sec16(o);
 }
 
@@ -1751,10 +1748,7 @@ pub fn aesd(s: [Secret<u8>; 16], rk: [Secret<u8>; 16]) [Secret<u8>; 16]
     let sw = raw16(s);
     let rkw = raw16(rk);
     let mut o: [u8; 16] = [0; 16];
-    unsafe arm_neon::vst1q_u8(
-        &mut o[0],
-        arm_neon::vaesdq_u8(unsafe arm_neon::vld1q_u8(&sw[0]), unsafe arm_neon::vld1q_u8(&rkw[0])),
-    );
+    unsafe arm_neon::vst1q_u8(&mut o[0], arm_neon::vaesdq_u8(arm_neon::vld1q_u8(&sw[0]), arm_neon::vld1q_u8(&rkw[0])));
     return sec16(o);
 }
 
@@ -1768,7 +1762,7 @@ pub fn aesimc_a64(rk: [Secret<u8>; 16]) [Secret<u8>; 16]
 {
     let rkw = raw16(rk);
     let mut o: [u8; 16] = [0; 16];
-    unsafe arm_neon::vst1q_u8(&mut o[0], arm_neon::vaesimcq_u8(unsafe arm_neon::vld1q_u8(&rkw[0])));
+    unsafe arm_neon::vst1q_u8(&mut o[0], arm_neon::vaesimcq_u8(arm_neon::vld1q_u8(&rkw[0])));
     return sec16(o);
 }
 

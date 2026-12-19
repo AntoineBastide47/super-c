@@ -63,26 +63,26 @@ extend SoaCounting as Allocator {
     }
 
     pub unsafe fn alloc(self: &mut SoaCounting, size: usize, align: usize) *mut void {
-        unsafe (*self.c).allocs += 1;
-        unsafe (*self.c).live_bytes += size;
+        (*self.c).allocs += 1;
+        (*self.c).live_bytes += size;
         let mut g = Global {};
-        return unsafe g.alloc(size, align);
+        return g.alloc(size, align);
     }
 
     pub unsafe fn realloc(self: &mut SoaCounting, ptr: *mut void, old_size: usize, new_size: usize, align: usize) *mut void {
         if ptr == null {
-            unsafe (*self.c).allocs += 1;
+            (*self.c).allocs += 1;
         }
-        unsafe (*self.c).live_bytes = (*self.c).live_bytes - old_size + new_size;
+        (*self.c).live_bytes = (*self.c).live_bytes - old_size + new_size;
         let mut g = Global {};
-        return unsafe g.realloc(ptr, old_size, new_size, align);
+        return g.realloc(ptr, old_size, new_size, align);
     }
 
     pub unsafe fn dealloc(self: &mut SoaCounting, ptr: *mut void, size: usize, align: usize) {
-        unsafe (*self.c).deallocs += 1;
-        unsafe (*self.c).live_bytes -= size;
+        (*self.c).deallocs += 1;
+        (*self.c).live_bytes -= size;
         let mut g = Global {};
-        unsafe g.dealloc(ptr, size, align);
+        g.dealloc(ptr, size, align);
     }
 }
 

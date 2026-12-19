@@ -114,7 +114,7 @@ pub fn get(name: str) Result<Option<String>, IoError> {
 pub unsafe fn set(name: str, value: str) Result<Unit, IoError> {
     let n = check_name(name, IoOp::SetEnv)?;
     let v = path::native(value, IoOp::SetEnv)?;
-    if unsafe setenv(n.ptr(), v.ptr(), 1) != 0 {
+    if setenv(n.ptr(), v.ptr(), 1) != 0 {
         return Err(error::last_error(IoOp::SetEnv));
     }
     return Ok(Unit {});
@@ -126,7 +126,7 @@ pub unsafe fn set(name: str, value: str) Result<Unit, IoError> {
 pub unsafe fn set(name: str, value: str) Result<Unit, IoError> {
     let n = check_name(name, IoOp::SetEnv)?;
     let v = path::native(value, IoOp::SetEnv)?;
-    return crt_result(unsafe _wputenv_s(n.ptr(), v.ptr()), IoOp::SetEnv);
+    return crt_result(_wputenv_s(n.ptr(), v.ptr()), IoOp::SetEnv);
 }
 
 /// Remove variable `name`; removing an unset variable succeeds. InvalidInput for an empty name or one with
@@ -135,7 +135,7 @@ pub unsafe fn set(name: str, value: str) Result<Unit, IoError> {
 @platform(!windows)
 pub unsafe fn unset(name: str) Result<Unit, IoError> {
     let n = check_name(name, IoOp::UnsetEnv)?;
-    if unsafe unsetenv(n.ptr()) != 0 {
+    if unsetenv(n.ptr()) != 0 {
         return Err(error::last_error(IoOp::UnsetEnv));
     }
     return Ok(Unit {});
@@ -147,7 +147,7 @@ pub unsafe fn unset(name: str) Result<Unit, IoError> {
 pub unsafe fn unset(name: str) Result<Unit, IoError> {
     let n = check_name(name, IoOp::UnsetEnv)?;
     let empty: [u16; 1] = [0];
-    return crt_result(unsafe _wputenv_s(n.ptr(), &empty[0]), IoOp::UnsetEnv);
+    return crt_result(_wputenv_s(n.ptr(), &empty[0]), IoOp::UnsetEnv);
 }
 
 /// A copy of every variable: one allocation that grows geometrically, none per variable.
@@ -192,19 +192,19 @@ pub fn vars() Result<Vars, IoError> {
 /// Safety: no other thread writes the environment while the caller reads the array.
 @platform(macos | ios)
 pub unsafe fn environ() *const *mut char {
-    return unsafe *_NSGetEnviron();
+    return *_NSGetEnviron();
 }
 /// The C library's environment array, ended by a null entry: what a spawned child inherits.
 /// Safety: no other thread writes the environment while the caller reads the array.
 @platform(linux | android)
 pub unsafe fn environ() *const *mut char {
-    return unsafe c_environ;
+    return c_environ;
 }
 /// The C library's environment array, ended by a null entry: what a spawned child inherits.
 /// Safety: no other thread writes the environment while the caller reads the array.
 @platform(wasm)
 pub unsafe fn environ() *const *mut char {
-    return unsafe __wasilibc_get_environ();
+    return __wasilibc_get_environ();
 }
 
 // The native form of variable name `name`: InvalidInput when it is empty or holds '=' or NUL.

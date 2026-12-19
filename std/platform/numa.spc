@@ -59,7 +59,7 @@ unsafe fn host_alloc_aligned(bytes: usize, align: usize) *mut u8 {
         return null;
     }
     let mut out: *mut void = null;
-    let rc = unsafe posix_memalign(&mut out, a, bytes);
+    let rc = posix_memalign(&mut out, a, bytes);
     if rc != 0 {
         return null;
     }
@@ -68,7 +68,7 @@ unsafe fn host_alloc_aligned(bytes: usize, align: usize) *mut u8 {
 
 @platform(!windows)
 unsafe fn host_free_aligned(ptr: *mut u8) {
-    unsafe stdlib::free(ptr);
+    stdlib::free(ptr);
 }
 
 @platform(windows)
@@ -81,12 +81,12 @@ unsafe fn host_alloc_aligned(bytes: usize, align: usize) *mut u8 {
     if (a & a - 1) != 0 {
         return null;
     }
-    return (unsafe _aligned_malloc(bytes, a)) as *mut u8;
+    return _aligned_malloc(bytes, a) as *mut u8;
 }
 
 @platform(windows)
 unsafe fn host_free_aligned(ptr: *mut u8) {
-    unsafe _aligned_free(ptr);
+    _aligned_free(ptr);
 }
 
 @platform(linux)
@@ -403,7 +403,7 @@ pub fn pin_thread_to_cpu(cpu: usize) bool {
     if affinity_disabled() || cpu >= 64 || cpu >= sc_runtime::sc_rt_ncpu() {
         return false;
     }
-    return unsafe SetThreadAffinityMask(unsafe GetCurrentThread(), 1usize << cpu) != 0;
+    return unsafe SetThreadAffinityMask(GetCurrentThread(), 1usize << cpu) != 0;
 }
 
 @platform(macos | ios | android | wasm)
@@ -442,7 +442,7 @@ pub fn pin_thread_to_cpus(mask: []u64) bool {
     if affinity_disabled() || mask.len() == 0 || mask[0] == 0 {
         return false;
     }
-    return unsafe SetThreadAffinityMask(unsafe GetCurrentThread(), mask[0] as usize) != 0;
+    return unsafe SetThreadAffinityMask(GetCurrentThread(), mask[0] as usize) != 0;
 }
 
 @platform(macos | ios | android | wasm)
@@ -458,7 +458,7 @@ pub unsafe fn set_memory_policy(ptr: *mut void, len: usize, policy: MemPolicy) b
     }
     switch policy {
         Default => {
-            return unsafe syscall(SYS_MBIND, ptr, len, MPOL_DEFAULT, null as *const u64, 0usize, 0usize) == 0;
+            return syscall(SYS_MBIND, ptr, len, MPOL_DEFAULT, null as *const u64, 0usize, 0usize) == 0;
         },
         Preferred(node) => {
             if node >= 256 {
@@ -466,15 +466,7 @@ pub unsafe fn set_memory_policy(ptr: *mut void, len: usize, policy: MemPolicy) b
             }
             let mut nmask: [u64; 4] = [0; 4];
             nmask[node / 64] = 1u64 << (node % 64) as u64;
-            return unsafe syscall(
-                SYS_MBIND,
-                ptr,
-                len,
-                MPOL_PREFERRED,
-                (&nmask[0]) as *const u64,
-                257usize,
-                MPOL_MF_MOVE,
-            ) == 0;
+            return syscall(SYS_MBIND, ptr, len, MPOL_PREFERRED, (&nmask[0]) as *const u64, 257usize, MPOL_MF_MOVE) == 0;
         },
         Bind(node) => {
             if node >= 256 {
@@ -482,7 +474,7 @@ pub unsafe fn set_memory_policy(ptr: *mut void, len: usize, policy: MemPolicy) b
             }
             let mut nmask: [u64; 4] = [0; 4];
             nmask[node / 64] = 1u64 << (node % 64) as u64;
-            return unsafe syscall(SYS_MBIND, ptr, len, MPOL_BIND, (&nmask[0]) as *const u64, 257usize, MPOL_MF_MOVE) == 0;
+            return syscall(SYS_MBIND, ptr, len, MPOL_BIND, (&nmask[0]) as *const u64, 257usize, MPOL_MF_MOVE) == 0;
         },
         Interleave(mask_in) => {
             let mut m = mask_in;
@@ -495,15 +487,7 @@ pub unsafe fn set_memory_policy(ptr: *mut void, len: usize, policy: MemPolicy) b
                 };
             }
             let nmask: [u64; 4] = [m, 0, 0, 0];
-            return unsafe syscall(
-                SYS_MBIND,
-                ptr,
-                len,
-                MPOL_INTERLEAVE,
-                (&nmask[0]) as *const u64,
-                257usize,
-                MPOL_MF_MOVE,
-            ) == 0;
+            return syscall(SYS_MBIND, ptr, len, MPOL_INTERLEAVE, (&nmask[0]) as *const u64, 257usize, MPOL_MF_MOVE) == 0;
         },
     }
 }
@@ -551,14 +535,14 @@ pub unsafe fn alloc_with_policy(policy: MemPolicy, bytes: usize, align: usize) *
     };
     if bytes >= p && eff_align <= p {
         let map_len = round_up_page(bytes);
-        let ptr = unsafe mmap(null, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        let ptr = mmap(null, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if ptr == null || ptr as isize == -1 {
             return null;
         }
-        let _ = unsafe set_memory_policy(ptr, map_len, policy);
+        let _ = set_memory_policy(ptr, map_len, policy);
         return ptr as *mut u8;
     }
-    return unsafe host_alloc_aligned(bytes, eff_align);
+    return host_alloc_aligned(bytes, eff_align);
 }
 
 @platform(linux)
@@ -579,12 +563,12 @@ pub unsafe fn free_with_policy(ptr: *mut u8, bytes: usize, align: usize) {
     };
     if bytes >= p && eff_align <= p {
         let map_len = round_up_page(bytes);
-        unsafe {
+        {
             let _ = munmap(ptr, map_len);
         }
         return;
     }
-    unsafe host_free_aligned(ptr);
+    host_free_aligned(ptr);
 }
 
 @platform(!linux)
@@ -597,7 +581,7 @@ pub unsafe fn alloc_with_policy(_policy: MemPolicy, bytes: usize, align: usize) 
     } else {
         align
     };
-    return unsafe host_alloc_aligned(bytes, eff_align);
+    return host_alloc_aligned(bytes, eff_align);
 }
 
 @platform(!linux)
@@ -605,13 +589,13 @@ pub unsafe fn free_with_policy(ptr: *mut u8, bytes: usize, _align: usize) {
     if ptr == null || bytes == 0 {
         return;
     }
-    unsafe host_free_aligned(ptr);
+    host_free_aligned(ptr);
 }
 
 pub unsafe fn alloc_on_node(node: usize, bytes: usize, align: usize) *mut u8 {
-    return unsafe alloc_with_policy(MemPolicy::Bind(node), bytes, align);
+    return alloc_with_policy(MemPolicy::Bind(node), bytes, align);
 }
 
 pub unsafe fn free_on_node(ptr: *mut u8, bytes: usize, align: usize) {
-    unsafe free_with_policy(ptr, bytes, align);
+    free_with_policy(ptr, bytes, align);
 }

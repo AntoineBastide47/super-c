@@ -134,7 +134,7 @@ fn unlink_locked(sh: &CancelShared, m: *mut Member) {
     } else {
         unsafe sh.tail.get()[0] = pv;
     }
-    unsafe atomic::store_i32(&mut unsafe (*m).linked, 0, 2);
+    unsafe atomic::store_i32(&mut (*m).linked, 0, 2);
 }
 
 // The completion hook the runtime calls once the task's body has returned and before its block can be
@@ -158,9 +158,9 @@ fn membership_release(mb: *mut runtime::Membership) {
         // A member the cancel sweep already drained needs no lock: a thousand children unwinding at once
         // would otherwise serialise on their source. Re-checked under the lock, since the sweep may be
         // draining this very record.
-        if unsafe atomic::load_i32(&mut unsafe (*m).linked, 1) != 0 {
+        if unsafe atomic::load_i32(&mut (*m).linked, 1) != 0 {
             unsafe sc_runtime::sc_rt_spin_lock(sh.spin.get());
-            if unsafe atomic::load_i32(&mut unsafe (*m).linked, 0) != 0 {
+            if unsafe atomic::load_i32(&mut (*m).linked, 0) != 0 {
                 unlink_locked(sh, m);
             }
             unsafe sc_runtime::sc_rt_spin_unlock(sh.spin.get());
@@ -220,11 +220,11 @@ pub unsafe fn child_entry<F: fn move() + Send + 'static>(env: *mut void)
     panics if true
 {
     let pp = env as *mut ChildEnv<F>;
-    let refs = unsafe (*pp).refs;
-    let f = unsafe (*pp).f;
+    let refs = (*pp).refs;
+    let f = (*pp).f;
     if !child_inline::<F>() {
         let mut g = Global {};
-        unsafe g.dealloc(env, sizeof(ChildEnv<F>), alignof(ChildEnv<F>));
+        g.dealloc(env, sizeof(ChildEnv<F>), alignof(ChildEnv<F>));
     }
     refs.tok.bind_current();
     defer group_finish(move refs);
@@ -374,7 +374,7 @@ extend CancelToken {
             unsafe sh.tail.get()[0] = m;
         } else {
             // A cancelled source keeps no list: the record stays with the task only.
-            unsafe atomic::store_i32(&mut unsafe (*m).linked, 0, 0);
+            unsafe atomic::store_i32(&mut (*m).linked, 0, 0);
         }
         unsafe sc_runtime::sc_rt_spin_unlock(sh.spin.get());
         if cancelled {

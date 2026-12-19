@@ -1059,3 +1059,130 @@ fn lint_const_fix_preserves_soa_module_source() {
     assert(!fixed.as_str().contains("__gen_"));
     assert(p.compile("main.spc").ok());
 }
+
+// Nested `unsafe` inside `unsafe fn` or outer `unsafe { ... }` warns and `--fix` removes it,
+// while preserving inner `unsafe` genuinely consumed by borrowck's E0507 move exemption and never
+// misreporting the enclosing `unsafe` block as unused.
+@test
+fn nested_unsafe_lint_and_fix() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        "unsafe fn write_and_take<T>(dst: *mut i32, src: *mut T, out: *mut T) {\n    let v = unsafe *dst;\n    unsafe {\n        *dst = v + 1;\n    }\n    let moved = unsafe *src;\n    *out = moved;\n}\n\nfn outer_with_inner(p: *mut i32) i32 {\n    let mut r = 0;\n    unsafe {\n        r = unsafe *p;\n    }\n    return r;\n}\n\nfn main() i32 {\n    let mut a: i32 = 1;\n    let mut s = String::from_str(\"ok\");\n    let mut dst = String::new();\n    unsafe write_and_take(&mut a as *mut i32, &mut s as *mut String, &mut dst as *mut String);\n    forget(s);\n    let r = outer_with_inner(&mut a as *mut i32);\n    return r - 2;\n}\n",
+    );
+    let mut mp = String::from_str(p.dir());
+    mp.push_str("/main.spc");
+    let mut args = String::from_str("lint \"");
+    args.push_str(&mp);
+    args.push_str("\"");
+    let r = p.run_raw(&args);
+    assert(r.out_has("unnecessary 'unsafe': already inside an unsafe context"));
+    assert(!r.out_has("unnecessary 'unsafe': nothing inside requires it"));
+    let mut fargs = String::from_str("lint --fix \"");
+    fargs.push_str(&mp);
+    fargs.push_str("\"");
+    assert(p.run_raw(&fargs).ok());
+    let fixed = loader::read_file(&mp).unwrap();
+    assert(fixed.as_str().contains("let v = *dst;"));
+    assert(fixed.as_str().contains("let moved = unsafe *src;"));
+    assert(fixed.as_str().contains("r = *p;"));
+    assert(p.compile("main.spc").ok());
+}
+
+// Exact borrowck E0507 tracking: non-moving `unsafe` on a `Free` field warns, real E0507 moves stay
+// quiet, statement-position unnecessary `unsafe { ... }` auto-fixes, and value-block moves and
+// generic union reads still require `unsafe` / fail borrowck when unsafe is omitted.
+@test
+fn exact_e0507_stmt_unsafe_fix_and_soundness() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        "struct Holder {\n    pub v: Vector<i32>,\n}\n\nfn borrow_and_take(h: &mut Holder) usize {\n    let r = &unsafe h.v;\n    let n = r.len();\n    unsafe {\n        let tmp = n + 1;\n        if tmp == 0 {\n            return 0;\n        }\n    }\n    let moved = unsafe h.v;\n    let k = moved.len();\n    forget(moved);\n    return k;\n}\n\nfn main() i32 {\n    let mut h = Holder { v: Vector::<i32>::new() };\n    h.v.push(7);\n    let n = borrow_and_take(&mut h);\n    return n as i32 - 1;\n}\n",
+    );
+    let mut mp = String::from_str(p.dir());
+    mp.push_str("/main.spc");
+    let mut args = String::from_str("lint \"");
+    args.push_str(&mp);
+    args.push_str("\"");
+    let r = p.run_raw(&args);
+    assert(r.out_has("unnecessary 'unsafe': nothing inside requires it"));
+    let mut fargs = String::from_str("lint --fix \"");
+    fargs.push_str(&mp);
+    fargs.push_str("\"");
+    assert(p.run_raw(&fargs).ok());
+    let fixed = loader::read_file(&mp).unwrap();
+    assert(fixed.as_str().contains("let r = &h.v;"));
+    assert(fixed.as_str().contains("let moved = unsafe h.v;"));
+    assert(!fixed.as_str().contains("unsafe {\n        let tmp"));
+    assert(p.compile("main.spc").ok());
+
+    p.mkfile(
+        "bad_union.spc",
+        "union Boxed<T> {\n    pub v: T,\n    pub raw: u8,\n}\nfn read_t<T>(u: Boxed<T>) T {\n    return u.v;\n}\nfn main() i32 {\n    let u = Boxed::<i32> { v: 1 };\n    return read_t(u) - 1;\n}\n",
+    );
+    let bu = p.compile("bad_union.spc");
+    assert(!bu.ok());
+    assert(bu.out_has("requires an 'unsafe' block"));
+
+    p.mkfile(
+        "bad_block_move.spc",
+        "fn steal(r: &Vector<i32>) Vector<i32> {\n    let v = { *r };\n    return v;\n}\nfn main() i32 {\n    let a = Vector::<i32>::new();\n    let b = steal(&a);\n    return b.len() as i32;\n}\n",
+    );
+    let bm = p.compile("bad_block_move.spc");
+    assert(!bm.ok());
+    assert(bm.out_has("cannot move a Free value out of a dereference"));
+}
+
+// Wide `unsafe { ... }` blocks warn when most statements are safe; tight blocks stay quiet.
+@test
+fn wide_unsafe_block_lint() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        "fn wide(p: *const i32) i32 {\n    let mut acc = 0;\n    unsafe {\n        let a = 1;\n        let b = a + 2;\n        let c = b + 3;\n        acc = c + *p;\n    }\n    return acc;\n}\n\nfn tight(p: *const i32) i32 {\n    let mut acc = 0;\n    unsafe {\n        let a = 1;\n        acc = a + *p;\n    }\n    return acc;\n}\n\nfn main() i32 {\n    let x = 4;\n    return wide(&x as *const i32) + tight(&x as *const i32) - 15;\n}\n",
+    );
+    let mut mp = String::from_str(p.dir());
+    mp.push_str("/main.spc");
+    let mut args = String::from_str("lint \"");
+    args.push_str(&mp);
+    args.push_str("\"");
+    let r = p.run_raw(&args);
+    assert(r.out_has("wide 'unsafe' block: only 1 of 4 statements use unsafe"));
+    assert(!r.out_has("only 1 of 2 statements"));
+}
+
+// Raw-pointer slice and unaligned SIMD lints flag non-escaping `as_ptr`/`as_mut_ptr` locals, inline
+// raw-pointer indexing/deref, and `simd::load_unaligned`/`store_unaligned` on sliceables, while
+// staying quiet when a pointer escapes, crosses a conflicting mutation, or is a raw-pointer param.
+@test
+fn raw_ptr_slice_and_simd_unsafe_lints() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "bad.spc",
+        "import std::simd;\n\nfn sum_bad(v: &Vector<u32>, mut w: Vector<u32>) u32 {\n    let p = v.as_ptr();\n    let mp = w.as_mut_ptr();\n    let mut s = unsafe p[0] + unsafe v.as_ptr()[1] + unsafe *(v.as_ptr() + 2);\n    unsafe mp[0] = s;\n    let mut arr: [u32; 4] = [1, 2, 3, 4];\n    let x = unsafe simd::load_unaligned::<u32, 4>(&arr[0]);\n    unsafe simd::store_unaligned::<u32, 4>(&mut arr[0], x);\n    s += arr[0] + w[0];\n    return s;\n}\n\nfn main() i32 {\n    let mut v = Vector::<u32>::new();\n    v.push(1);\n    v.push(2);\n    v.push(3);\n    let mut w = Vector::<u32>::new();\n    w.push(0);\n    return sum_bad(&v, w) as i32 - 13;\n}\n",
+    );
+    let mut bp = String::from_str(p.dir());
+    bp.push_str("/bad.spc");
+    let mut bargs = String::from_str("lint \"");
+    bargs.push_str(&bp);
+    bargs.push_str("\"");
+    let br = p.run_raw(&bargs);
+    assert(br.out_has("avoid raw pointer 'as_ptr()' for local indexing/SIMD; use 'as_slice()' instead"));
+    assert(br.out_has("avoid raw pointer 'as_mut_ptr()' for local indexing/SIMD; use 'as_mut_slice()' instead"));
+    assert(br.out_has("avoid raw-pointer indexing on sliceable container; index directly or use 'as_slice()'"));
+    assert(br.out_has("avoid raw-pointer dereference on sliceable container; index directly or use 'as_slice()'"));
+    assert(br.out_has("use safe 'simd::load' on a slice instead of 'simd::load_unaligned'"));
+    assert(br.out_has("use safe 'simd::store' on a slice instead of 'simd::store_unaligned'"));
+
+    p.mkfile(
+        "ok.spc",
+        "import std::simd;\n\nunsafe fn sink(p: *const u32) u32 {\n    return *p;\n}\n\nunsafe fn simd_raw(p: *const u32) u32 {\n    let v = simd::load_unaligned::<u32, 4>(p);\n    return v[0];\n}\n\nfn allowed(v: &mut Vector<u32>) u32 {\n    let esc = v.as_ptr();\n    let a = unsafe sink(esc);\n    let mut_cross = v.as_ptr();\n    let mut sum = unsafe mut_cross[0];\n    v.push(9);\n    sum += unsafe mut_cross[0];\n    let arr: [u32; 4] = [1, 2, 3, 4];\n    let b = unsafe simd_raw(&arr[0]);\n    return a + sum + b;\n}\n\nfn main() i32 {\n    let mut v = Vector::<u32>::with_capacity(4);\n    v.push(1);\n    return allowed(&mut v) as i32 - 4;\n}\n",
+    );
+    let mut op = String::from_str(p.dir());
+    op.push_str("/ok.spc");
+    let mut oargs = String::from_str("lint \"");
+    oargs.push_str(&op);
+    oargs.push_str("\"");
+    let or = p.run_raw(&oargs);
+    assert(or.ok());
+}

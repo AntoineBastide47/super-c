@@ -1656,15 +1656,19 @@ extend tc::TypeChecker {
         let is_index = last.kind == ir::PJ_INDEX_CONST || last.kind == ir::PJ_INDEX_OP;
         let deref_of_ind = lik == TypeKind::TYPE_REFERENCE || lik == TypeKind::TYPE_POINTER || is_index && (lik == TypeKind::TYPE_INSTANCE || lik == TypeKind::TYPE_STRUCT);
         if deref_of_ind && (last.kind == ir::PJ_DEREF || is_index) {
-            if !in_unsafe && !exempt {
-                let msg = if self.type_at(pl.ty).kind == TypeKind::TYPE_GENERIC {
-                    format(
-                        "cannot move a value of a type parameter out of a dereference (it would be freed twice); add a 'Copy' bound to the parameter to copy it, or borrow it",
-                    )
+            if !exempt {
+                if in_unsafe {
+                    self.bc_note_e0507_used(sp);
                 } else {
-                    format("cannot move a Free value out of a dereference (it would be freed twice)")
-                };
-                self.bc_ir_push(out, seen, CAT_F_DEREF, sp, msg);
+                    let msg = if self.type_at(pl.ty).kind == TypeKind::TYPE_GENERIC {
+                        format(
+                            "cannot move a value of a type parameter out of a dereference (it would be freed twice); add a 'Copy' bound to the parameter to copy it, or borrow it",
+                        )
+                    } else {
+                        format("cannot move a Free value out of a dereference (it would be freed twice)")
+                    };
+                    self.bc_ir_push(out, seen, CAT_F_DEREF, sp, msg);
+                }
             }
             return;
         }
@@ -1674,16 +1678,20 @@ extend tc::TypeChecker {
         }
         let has_deref = body.place_has_deref(op.data);
         if bk == TypeKind::TYPE_REFERENCE && has_deref {
-            if !in_unsafe && !exempt {
-                self.bc_ir_push(
-                    out,
-                    seen,
-                    CAT_F_REF,
-                    sp,
-                    format(
-                        "cannot move a field out of a reference; use 'replace' to swap ownership out (or an 'unsafe' block to take responsibility)",
-                    ),
-                );
+            if !exempt {
+                if in_unsafe {
+                    self.bc_note_e0507_used(sp);
+                } else {
+                    self.bc_ir_push(
+                        out,
+                        seen,
+                        CAT_F_REF,
+                        sp,
+                        format(
+                            "cannot move a field out of a reference; use 'replace' to swap ownership out (or an 'unsafe' block to take responsibility)",
+                        ),
+                    );
+                }
             }
             return;
         }
@@ -1698,7 +1706,7 @@ extend tc::TypeChecker {
                 ),
             );
         }
-        if !in_unsafe && !exempt {
+        if !exempt {
             let mut cur_ty = base_ty;
             for pi in 0..pl.proj_len {
                 let pr = body.proj(pl.proj_start + pi);
@@ -1724,15 +1732,19 @@ extend tc::TypeChecker {
                                 if fn4.kind == NodeKind::NODE_FIELD {
                                     if fi_idx == pr.data {
                                         if fn4.as_data.field.vis == VIS_PUB_READ {
-                                            self.bc_ir_push(
-                                                out,
-                                                seen,
-                                                CAT_F_WHOLE,
-                                                sp,
-                                                format(
-                                                    "cannot move out of 'pub(read)' field outside its declaring file",
-                                                ),
-                                            );
+                                            if in_unsafe {
+                                                self.bc_note_e0507_used(sp);
+                                            } else {
+                                                self.bc_ir_push(
+                                                    out,
+                                                    seen,
+                                                    CAT_F_WHOLE,
+                                                    sp,
+                                                    format(
+                                                        "cannot move out of 'pub(read)' field outside its declaring file",
+                                                    ),
+                                                );
+                                            }
                                         }
                                         break;
                                     }
@@ -1743,6 +1755,16 @@ extend tc::TypeChecker {
                     }
                 }
                 cur_ty = pr.ty;
+            }
+        }
+    }
+
+    fn bc_note_e0507_used(self: &mut Self, sp: tok::Span) {
+        let m = self.cur_module() as u64 << 32;
+        for u in 0..self.bc_unsafe_spans.len() {
+            let r = self.bc_unsafe_spans[u];
+            if r >> 32 < sp.end as u64 && sp.start as u64 < (r & 0xFFFFFFFFu64) {
+                self.bc_e0507_used.push(m | r >> 32);
             }
         }
     }

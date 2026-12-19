@@ -11238,7 +11238,7 @@ extend<const BITS: usize> UInt<BITS> {
         if !done {
             panic("UInt: more digits than the buffer holds");
         }
-        out.push_bytes(unsafe Slice::<u8> { ptr: unsafe (p + pos), len: cap - pos });
+        out.push_bytes(unsafe Slice::<u8> { ptr: p + pos, len: cap - pos });
     }
 
     // Append the digits in `radix` (2..=36, `a`-`z` past 9) to `out`: written from the end of a buffer of
@@ -11296,7 +11296,7 @@ extend<const BITS: usize> UInt<BITS> {
             panic("UInt: more digits than the buffer holds");
         }
         let p = (&unsafe buf.value[0]) as *const u8;
-        out.push_bytes(unsafe Slice::<u8> { ptr: unsafe (p + (BITS + 1 - n)), len: n });
+        out.push_bytes(unsafe Slice::<u8> { ptr: p + (BITS + 1 - n), len: n });
     }
 
     /// Parse decimal digits. `None` on an empty string, a non-digit, or a value too wide to represent.

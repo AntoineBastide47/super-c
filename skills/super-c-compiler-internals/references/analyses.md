@@ -14,6 +14,7 @@ single-call helpers.
 | `parallel for` disjoint-write proofs (`affine`/`tiled`/`distinct`/`ranges`) | `lower_parfor_disjoint` (`src/hir/lower.spc`) | rewritten HIR `DisjointWrite<T>` bindings | end of HIR lowering |
 | TCB audit inventory (`unsafe`, `extern`, `@trusted`, `@unsafe`, `asm`, volatile) and package capability/trusted-code checks | `audit::run_audit`, `check_no_trusted_code`, `check_forbid_capabilities` (`src/driver/audit.spc`) | `AuditReport` / compile diagnostics | end of check or `audit` command |
 | Concurrency lint checks (unbounded `Free::free` waits, cancel/close spin loops) | `lint_conc::check_module` (`src/driver/lint_conc.spc`) | module `Errors` warnings | end of `lint_package` |
+| Unsafe pattern lint checks (non-escaping `as_ptr`/`as_mut_ptr` locals, inline raw-pointer slice access, `simd::load_unaligned`/`store_unaligned` on sliceables) | `lint_unsafe::check_module` (`src/driver/lint_unsafe.spc`) | module `Errors` warnings | end of `lint_package` |
 | Contract-aware public API snapshot and semver diff | `api_diff::dump`, `api_diff::diff` (`src/driver/api_diff.spc`) | JSON API dump / `DiffReport` | end of `api` command |
 
 ## borrow (`borrowck_all`, before `cemit_package`)
@@ -22,7 +23,7 @@ single-call helpers.
 |---|---|---|---|
 | Std modules imported only by prelude (`std::spec::seq`) | `Package::index_pl_deps` | `PkgIndex.pl_dep` | next index build |
 | Reachable lazy std bodies | `bc_std_closure` | `irl::Keep` | end of `borrowck_all` |
-| Move paths, CFG/RPO, body facts, loans, move/init dataflow | `BorrowCtx` (`src/borrowck/`) | `BorrowCtx` per body | next body |
+| Move paths, CFG/RPO, body facts, loans, move/init dataflow, E0507-consumed `unsafe` spans | `BorrowCtx` (`src/borrowck/`) | `BorrowCtx` per body; `Ast.unsafe_e0507_used` per module | next body (`unsafe_e0507_used`: end of `lint_package`) |
 
 ## prove (`prove::check_kept`, after recursion check)
 

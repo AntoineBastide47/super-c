@@ -579,7 +579,7 @@ fn spawn_with(cmd: &Command, fa: &mut posix_spawn_file_actions_t, argv: *const *
         rc = unsafe posix_spawn(&mut pid, np.ptr(), fa, null, argv, envp);
     }
     if rc != 0 {
-        rc = unsafe posix_spawnp(&mut pid, unsafe *argv, fa, null, argv, envp);
+        rc = unsafe posix_spawnp(&mut pid, *argv, fa, null, argv, envp);
     }
     let _ = (p0, p1, p2, dir);
     if rc != 0 {

@@ -107,19 +107,19 @@ fn stat_addn(p: *mut u64, n: u64) {
 /// The coordination counters. All zero unless the module was built with `sync_stats_on()` true.
 pub fn sync_stats() SyncStats {
     return SyncStats {
-        lock_slow: unsafe atomic::load_u64(&mut unsafe G_SYNC.lock_slow, 0),
-        lock_parks: unsafe atomic::load_u64(&mut unsafe G_SYNC.lock_parks, 0),
-        lock_blocks: unsafe atomic::load_u64(&mut unsafe G_SYNC.lock_blocks, 0),
-        lock_spins: unsafe atomic::load_u64(&mut unsafe G_SYNC.lock_spins, 0),
-        lock_cas_fail: unsafe atomic::load_u64(&mut unsafe G_SYNC.lock_cas_fail, 0),
-        lock_barges: unsafe atomic::load_u64(&mut unsafe G_SYNC.lock_barges, 0),
-        lock_scan: unsafe atomic::load_u64(&mut unsafe G_SYNC.lock_scan, 0),
-        lock_buckets: unsafe atomic::load_u64(&mut unsafe G_SYNC.lock_buckets, 0),
-        cv_waits: unsafe atomic::load_u64(&mut unsafe G_SYNC.cv_waits, 0),
-        cv_blocks: unsafe atomic::load_u64(&mut unsafe G_SYNC.cv_blocks, 0),
-        wakes: unsafe atomic::load_u64(&mut unsafe G_SYNC.wakes, 0),
-        wakes_stale: unsafe atomic::load_u64(&mut unsafe G_SYNC.wakes_stale, 0),
-        notifies_idle: unsafe atomic::load_u64(&mut unsafe G_SYNC.notifies_idle, 0),
+        lock_slow: unsafe atomic::load_u64(&mut G_SYNC.lock_slow, 0),
+        lock_parks: unsafe atomic::load_u64(&mut G_SYNC.lock_parks, 0),
+        lock_blocks: unsafe atomic::load_u64(&mut G_SYNC.lock_blocks, 0),
+        lock_spins: unsafe atomic::load_u64(&mut G_SYNC.lock_spins, 0),
+        lock_cas_fail: unsafe atomic::load_u64(&mut G_SYNC.lock_cas_fail, 0),
+        lock_barges: unsafe atomic::load_u64(&mut G_SYNC.lock_barges, 0),
+        lock_scan: unsafe atomic::load_u64(&mut G_SYNC.lock_scan, 0),
+        lock_buckets: unsafe atomic::load_u64(&mut G_SYNC.lock_buckets, 0),
+        cv_waits: unsafe atomic::load_u64(&mut G_SYNC.cv_waits, 0),
+        cv_blocks: unsafe atomic::load_u64(&mut G_SYNC.cv_blocks, 0),
+        wakes: unsafe atomic::load_u64(&mut G_SYNC.wakes, 0),
+        wakes_stale: unsafe atomic::load_u64(&mut G_SYNC.wakes_stale, 0),
+        notifies_idle: unsafe atomic::load_u64(&mut G_SYNC.notifies_idle, 0),
     };
 }
 
@@ -369,8 +369,8 @@ pub unsafe fn commit_raw_unlock(p: *mut void) {
 pub unsafe fn raw_mutex_lock(m: *mut RawMutex)
     panics if true
 {
-    if likely(unsafe atomic::cas_i32(&mut unsafe (*m).locked, 0, 1, false, 1, 0)) {
-        unsafe sc_runtime::sc_rt_lockdep_acquire(&mut unsafe (*m).id);
+    if likely(atomic::cas_i32(&mut (*m).locked, 0, 1, false, 1, 0)) {
+        sc_runtime::sc_rt_lockdep_acquire(&mut (*m).id);
         if unlikely(runtime::deadlock_detect_on()) {
             runtime::lock_note_acquire(m as usize);
         }
@@ -378,7 +378,7 @@ pub unsafe fn raw_mutex_lock(m: *mut RawMutex)
         return;
     }
     let _ = raw_mutex_lock_slow(m, false);
-    unsafe sc_runtime::sc_rt_lockdep_acquire(&mut unsafe (*m).id);
+    sc_runtime::sc_rt_lockdep_acquire(&mut (*m).id);
     if unlikely(runtime::deadlock_detect_on()) {
         runtime::lock_note_acquire(m as usize);
     }
@@ -391,8 +391,8 @@ pub unsafe fn raw_mutex_lock(m: *mut RawMutex)
 pub unsafe fn raw_mutex_lock_c(m: *mut RawMutex) bool
     panics if true
 {
-    if likely(unsafe atomic::cas_i32(&mut unsafe (*m).locked, 0, 1, false, 1, 0)) {
-        unsafe sc_runtime::sc_rt_lockdep_acquire(&mut unsafe (*m).id);
+    if likely(atomic::cas_i32(&mut (*m).locked, 0, 1, false, 1, 0)) {
+        sc_runtime::sc_rt_lockdep_acquire(&mut (*m).id);
         if unlikely(runtime::deadlock_detect_on()) {
             runtime::lock_note_acquire(m as usize);
         }
@@ -402,7 +402,7 @@ pub unsafe fn raw_mutex_lock_c(m: *mut RawMutex) bool
         let _ = runtime::cancel_after_wait(true);
         return false;
     }
-    unsafe sc_runtime::sc_rt_lockdep_acquire(&mut unsafe (*m).id);
+    sc_runtime::sc_rt_lockdep_acquire(&mut (*m).id);
     if unlikely(runtime::deadlock_detect_on()) {
         runtime::lock_note_acquire(m as usize);
     }
@@ -555,17 +555,17 @@ pub unsafe fn raw_mutex_try_lock(m: *mut RawMutex) bool
     panics if true
     ensures |_| true
 {
-    let w = &mut unsafe (*m).locked;
+    let w = &mut (*m).locked;
     let mut tries: i32 = 0;
     while tries < TRY_ATTEMPTS
         invariant 0 <= tries && tries <= TRY_ATTEMPTS
         decreases TRY_ATTEMPTS - tries
     {
-        let c = unsafe atomic::load_i32(w, 0);
+        let c = atomic::load_i32(w, 0);
         if (c & 1) != 0 {
             return false;
         }
-        if unsafe atomic::cas_i32(w, c, c | 1, false, 1, 0) {
+        if atomic::cas_i32(w, c, c | 1, false, 1, 0) {
             if unlikely(runtime::deadlock_detect_on()) {
                 runtime::lock_note_acquire(m as usize);
             }
@@ -578,7 +578,7 @@ pub unsafe fn raw_mutex_try_lock(m: *mut RawMutex) bool
 
 /// Whether `m` currently shows locked (or contended). Lock-free acquire read. `pub` for linkage.
 pub unsafe fn raw_mutex_is_locked(m: *mut RawMutex) bool {
-    return unsafe atomic::load_i32(&mut unsafe (*m).locked, 1) != 0;
+    return atomic::load_i32(&mut (*m).locked, 1) != 0;
 }
 
 /// Release the lock and wake the longest-parked waiter, if any. `pub` for linkage.
@@ -589,8 +589,8 @@ pub unsafe fn raw_mutex_unlock(m: *mut RawMutex)
     if unlikely(runtime::deadlock_detect_on()) {
         runtime::lock_note_release(m as usize);
     }
-    unsafe sc_runtime::sc_rt_lockdep_release(&mut unsafe (*m).id);
-    if likely(unsafe atomic::cas_i32(&mut unsafe (*m).locked, 1, 0, false, 2, 0)) {
+    sc_runtime::sc_rt_lockdep_release(&mut (*m).id);
+    if likely(atomic::cas_i32(&mut (*m).locked, 1, 0, false, 2, 0)) {
         // Nobody parked: one CAS, and the lock is never touched again.
         return;
     }
@@ -602,7 +602,7 @@ fn raw_mutex_unlock_slow(m: *mut RawMutex)
 {
     let b = lot_bucket(m);
     if b == null {
-        unsafe atomic::store_i32(&mut unsafe (*m).locked, 0, 2);
+        unsafe atomic::store_i32(&mut (*m).locked, 0, 2);
         return;
     }
     let mut released = false;
@@ -629,7 +629,7 @@ fn raw_mutex_unlock_slow(m: *mut RawMutex)
             } else {
                 0
             };
-            unsafe atomic::store_i32(&mut unsafe (*m).locked, next_word, 2);
+            unsafe atomic::store_i32(&mut (*m).locked, next_word, 2);
             released = true;
             if runtime::sched_hooks_on() {
                 // The lock may be taken, released and even destroyed from here on; everything below
@@ -644,7 +644,7 @@ fn raw_mutex_unlock_slow(m: *mut RawMutex)
         }
         let wco = unsafe (*n).co;
         if wco == null {
-            unsafe atomic::store_i32(&mut unsafe (*n).oswake, 1, 2);
+            unsafe atomic::store_i32(&mut (*n).oswake, 1, 2);
             unsafe sc_runtime::sc_rt_spin_unlock(&mut (*b).lock);
             unsafe sc_runtime::sc_rt_unpark_one(&mut (*n).oswake);
             return;
@@ -747,7 +747,7 @@ extend<T> Mutex<T> {
     /// Whether the lock word currently shows the mutex held (or contended). Lock-free acquire read used
     /// by lock-free fast paths (e.g. `Channel`) to synchronize with slow-path waiters and `select`.
     pub fn is_locked(self: &Mutex<T>) bool {
-        return unsafe atomic::load_i32(&mut unsafe (*self.raw.get()).locked, 1) != 0;
+        return unsafe atomic::load_i32(&mut (*self.raw.get()).locked, 1) != 0;
     }
     /// The underlying lock, to take and release by hand. For a wait that must hold several locks at once
     /// (`select`); everything else should use `lock`. `pub` for linkage; not user-facing.
@@ -777,7 +777,7 @@ extend<T> Mutex<T> as Free {
         // Deep-free the guarded value (no-op if T isn't Free).
         self.data.get().free();
         // `&mut self`: no guard can be outstanding, so no waiter can be queued either.
-        unsafe sc_runtime::sc_rt_lockdep_forget(&mut unsafe (*self.raw.get()).id);
+        unsafe sc_runtime::sc_rt_lockdep_forget(&mut (*self.raw.get()).id);
     }
 }
 
@@ -1257,7 +1257,7 @@ fn wait_cancel_requested(reason: u32) bool {
 fn publish_arm(wp: *mut Waiter) {
     let c = unsafe (*wp).claim;
     if c != null {
-        unsafe atomic::store_i32(c, unsafe (*wp).arm, 0);
+        unsafe atomic::store_i32(c, (*wp).arm, 0);
     }
 }
 
@@ -1295,18 +1295,18 @@ fn wake_waiter(wp: *mut Waiter) bool {
 /// claimed the word (2) first: a notify that pops the node afterwards finds it claimed and passes its wake
 /// on. `pub` for `select`; not user-facing.
 pub unsafe fn os_wait(word: *mut i32, deadline: u64) u32 {
-    while unsafe atomic::load_i32(word, 1) == 0 {
+    while atomic::load_i32(word, 1) == 0 {
         let mut rel = -1i64;
         if deadline != 0 {
             rel = time::remaining_ns(deadline) as i64;
             if rel == 0 {
-                if unsafe atomic::cas_i32(word, 0, 2, false, 1, 1) {
+                if atomic::cas_i32(word, 0, 2, false, 1, 1) {
                     return runtime::WR_TIMEOUT;
                 }
                 break;
             }
         }
-        unsafe sc_runtime::sc_rt_park(word, 0, rel);
+        sc_runtime::sc_rt_park(word, 0, rel);
     }
     return runtime::WR_NOTIFY;
 }
@@ -1371,7 +1371,7 @@ extend Condvar {
     /// reason (plain threads always report a notify). `kind` is the wait-kind diagnostic the primitives
     /// above this condvar record (`WK_CONDVAR` for a bare wait). `pub` for linkage.
     pub unsafe fn wait_raw(self: &Condvar, m: *mut RawMutex, deadline: u64, cancellable: bool, kind: i32) u32 {
-        return unsafe self.wait_raw_ex(m, deadline, cancellable, kind, self.wq.get() as usize, 0, 0, 0);
+        return self.wait_raw_ex(m, deadline, cancellable, kind, self.wq.get() as usize, 0, 0, 0);
     }
     /// `wait_raw` with explicit diagnostic object address, optional owner task ID, and resource counts.
     pub unsafe fn wait_raw_ex(
@@ -1389,7 +1389,7 @@ extend Condvar {
         let mut eff_dl = deadline;
         if cancellable {
             let sd = if co != null {
-                unsafe (*co).scope_deadline
+                (*co).scope_deadline
             } else {
                 runtime::current_deadline()
             };
@@ -1406,14 +1406,14 @@ extend Condvar {
             // may park us a second time while this node is still queued (when a deadline, not a notify, woke
             // us): harmless, because the node's token is spent and no notify can act on it.
             if sync_stats_on() {
-                stat_add(&mut unsafe G_SYNC.cv_waits);
+                stat_add(&mut G_SYNC.cv_waits);
             }
             let wobj = if obj != 0 {
                 obj
             } else {
                 m as usize
             };
-            unsafe runtime::wait_note_ex_co(co, kind, wobj, holder, aux_a, aux_b);
+            runtime::wait_note_ex_co(co, kind, wobj, holder, aux_a, aux_b);
             let token = runtime::park_begin(co);
             let mut w = Waiter { co: co, token: token, arm: 0, next: null, claim: null, os: null };
             let wp = &mut w;
@@ -1428,7 +1428,7 @@ extend Condvar {
             raw_mutex_lock(m);
             // Still queued if the deadline or a cancellation is what woke us.
             self.unlink(wp);
-            unsafe runtime::wait_clear_co(co);
+            runtime::wait_clear_co(co);
             runtime::park_done(co);
             return reason;
         }
@@ -1438,7 +1438,7 @@ extend Condvar {
         // wake is never spent on a wait that has given up. The mutex is re-taken before the node is
         // unlinked, so nothing points into this frame once it is gone. A plain thread has no task to cancel.
         if sync_stats_on() {
-            stat_add(&mut unsafe G_SYNC.cv_blocks);
+            stat_add(&mut G_SYNC.cv_blocks);
         }
         let mut word: i32 = 0;
         let mut w = Waiter { co: null, token: 0, arm: 0, next: null, claim: null, os: &mut word };
@@ -1471,7 +1471,7 @@ extend Condvar {
         let mut eff_dl = deadline;
         if cancellable {
             let sd = if co != null {
-                unsafe (*co).scope_deadline
+                (*co).scope_deadline
             } else {
                 runtime::current_deadline()
             };
@@ -1480,19 +1480,19 @@ extend Condvar {
             }
         }
         if unlikely(eff_dl != 0 && time::remaining_ns(eff_dl) == 0) {
-            unsafe raw_mutex_unlock(m);
+            raw_mutex_unlock(m);
             return runtime::WR_TIMEOUT;
         }
         if co != null {
             if sync_stats_on() {
-                stat_add(&mut unsafe G_SYNC.cv_waits);
+                stat_add(&mut G_SYNC.cv_waits);
             }
             let wobj = if obj != 0 {
                 obj
             } else {
                 m as usize
             };
-            unsafe runtime::wait_note_ex_co(co, kind, wobj, holder, aux_a, aux_b);
+            runtime::wait_note_ex_co(co, kind, wobj, holder, aux_a, aux_b);
             let token = runtime::park_begin(co);
             let mut w = Waiter { co: co, token: token, arm: 0, next: null, claim: null, os: null };
             let wp = &mut w;
@@ -1500,29 +1500,29 @@ extend Condvar {
             let reason = runtime::park_timed(token, eff_dl, commit_raw_unlock, m, cancellable);
             runtime::cancel_timer(co);
             if unlikely(reason != runtime::WR_NOTIFY) {
-                unsafe raw_mutex_lock(m);
+                raw_mutex_lock(m);
                 self.unlink(wp);
-                unsafe raw_mutex_unlock(m);
+                raw_mutex_unlock(m);
             }
-            unsafe runtime::wait_clear_co(co);
+            runtime::wait_clear_co(co);
             runtime::park_done(co);
             return reason;
         }
         if sync_stats_on() {
-            stat_add(&mut unsafe G_SYNC.cv_blocks);
+            stat_add(&mut G_SYNC.cv_blocks);
         }
         let mut word: i32 = 0;
         let mut w = Waiter { co: null, token: 0, arm: 0, next: null, claim: null, os: &mut word };
         let wp = &mut w;
         self.register(wp);
-        unsafe raw_mutex_unlock(m);
+        raw_mutex_unlock(m);
         runtime::ext_wait_enter();
         runtime::replay_release();
         let reason = os_wait(&mut word, eff_dl);
         runtime::ext_wait_leave();
-        unsafe raw_mutex_lock(m);
+        raw_mutex_lock(m);
         self.unlink(wp);
-        unsafe raw_mutex_unlock(m);
+        raw_mutex_unlock(m);
         return reason;
     }
     /// Queue an externally-owned wait node. For a waiter that must sit on several queues at once (`select`);
@@ -1533,13 +1533,13 @@ extend Condvar {
         ensures true
     {
         let q = self.wq.get();
-        unsafe (*wp).next = null;
-        if unsafe (*q).tail == null {
-            unsafe (*q).head = wp;
+        (*wp).next = null;
+        if (*q).tail == null {
+            (*q).head = wp;
         } else {
-            unsafe (*(*q).tail).next = wp;
+            (*(*q).tail).next = wp;
         }
-        unsafe (*q).tail = wp;
+        (*q).tail = wp;
         let cur = self.waiters.load(atomics::MemoryOrder::Relaxed);
         self.waiters.store(cur.wrapping_add(1), atomics::MemoryOrder::Release);
     }

@@ -37,12 +37,12 @@ extend Payload {
 
 extend Payload as Free {
     pub fn free(self: &mut Payload) {
-        let _ = unsafe atomic::add_i64(&mut unsafe G_FREES, 1, 0);
+        let _ = unsafe atomic::add_i64(&mut G_FREES, 1, 0);
     }
 }
 
 fn frees() i64 {
-    return unsafe atomic::load_i64(&mut unsafe G_FREES, 1);
+    return unsafe atomic::load_i64(&mut G_FREES, 1);
 }
 
 // Code after a cancelled wait must never run: bumped there, asserted zero from the main thread.
@@ -51,22 +51,22 @@ static mut G_AFTER: i64 = 0;
 static mut G_UNWOUND: i64 = 0;
 
 fn afters() i64 {
-    return unsafe atomic::load_i64(&mut unsafe G_AFTER, 1);
+    return unsafe atomic::load_i64(&mut G_AFTER, 1);
 }
 
 fn unwounds() i64 {
-    return unsafe atomic::load_i64(&mut unsafe G_UNWOUND, 1);
+    return unsafe atomic::load_i64(&mut G_UNWOUND, 1);
 }
 
 fn after_mark() {
-    let _ = unsafe atomic::add_i64(&mut unsafe G_AFTER, 1, 0);
+    let _ = unsafe atomic::add_i64(&mut G_AFTER, 1, 0);
 }
 
 // The task's completion report, always installed as a `defer`: it runs on the normal exit AND on
 // the compiled cancellation ladder, and records whether the task was unwinding when it fired.
 fn finish(w: &sync::WaitGroup) {
     if rt::cancelling() {
-        let _ = unsafe atomic::add_i64(&mut unsafe G_UNWOUND, 1, 0);
+        let _ = unsafe atomic::add_i64(&mut G_UNWOUND, 1, 0);
     }
     w.done();
 }
@@ -76,7 +76,7 @@ fn finish(w: &sync::WaitGroup) {
 static mut G_HELPER_DEFERS: i64 = 0;
 
 fn helper_defer(v: &Payload) {
-    let _ = unsafe atomic::add_i64(&mut unsafe G_HELPER_DEFERS, 1, 0);
+    let _ = unsafe atomic::add_i64(&mut G_HELPER_DEFERS, 1, 0);
     let _ = v.n;
 }
 
@@ -96,10 +96,10 @@ struct Base {
 
 @test_init
 fn fresh_counters() Base {
-    unsafe atomic::store_i64(&mut unsafe G_FREES, 0, 0);
-    unsafe atomic::store_i64(&mut unsafe G_AFTER, 0, 0);
-    unsafe atomic::store_i64(&mut unsafe G_UNWOUND, 0, 0);
-    unsafe atomic::store_i64(&mut unsafe G_HELPER_DEFERS, 0, 0);
+    unsafe atomic::store_i64(&mut G_FREES, 0, 0);
+    unsafe atomic::store_i64(&mut G_AFTER, 0, 0);
+    unsafe atomic::store_i64(&mut G_UNWOUND, 0, 0);
+    unsafe atomic::store_i64(&mut G_HELPER_DEFERS, 0, 0);
     return Base { cancelled: rt::cancelled_tasks() };
 }
 
@@ -174,7 +174,7 @@ fn edge_unwinds_through_helper_frames_exactly_once(fx: &mut Base) {
     // Neither frame ran past its cancelled wait.
     assert_eq(afters(), 0);
     // The helper defer ran exactly once.
-    assert_eq(unsafe atomic::load_i64(&mut unsafe G_HELPER_DEFERS, 1), 1);
+    assert_eq(unsafe atomic::load_i64(&mut G_HELPER_DEFERS, 1), 1);
     // The helper local and the root local, once each.
     assert_eq(frees(), 2);
 }
@@ -217,7 +217,7 @@ fn edge_in_an_argument_never_reads_poison(fx: &mut Base) {
     assert_eq(cancelled(fx), 1);
     assert_eq(unwounds(), 1);
     assert_eq(afters(), 0);
-    assert_eq(unsafe atomic::load_i64(&mut unsafe G_HELPER_DEFERS, 1), 1);
+    assert_eq(unsafe atomic::load_i64(&mut G_HELPER_DEFERS, 1), 1);
     // The helper local and the pending argument, once each.
     assert_eq(frees(), 2);
 }
@@ -1813,7 +1813,7 @@ struct MaskNoisy {
 }
 extend MaskNoisy as Free {
     fn free(self: &mut Self) {
-        let _ = unsafe atomic::add_i64(&mut unsafe G_MASK_DROPPED, 1, 0);
+        let _ = unsafe atomic::add_i64(&mut G_MASK_DROPPED, 1, 0);
     }
 }
 
@@ -1840,7 +1840,7 @@ const fn mask_sleeper() i64 {
 
 fn mask_make(wait: bool) MaskNoisy {
     let n = MaskNoisy { s: String::from_str("a heap string long enough not to be inline, really") };
-    let _ = unsafe atomic::add_i64(&mut unsafe G_MASK_MADE, 1, 0);
+    let _ = unsafe atomic::add_i64(&mut G_MASK_MADE, 1, 0);
     if wait {
         time::sleep(short());
     }
@@ -1868,8 +1868,8 @@ fn a_destructor_runs_masked(fx: &mut Base) {
     assert(ph::wait_waiting(rt::WK_SLEEP, 1), "the destructor sleeps");
     src.cancel(rt::CR_USER);
     wg.wait();
-    let made = unsafe atomic::load_i64(&mut unsafe G_MASK_MADE, 0);
-    let dropped = unsafe atomic::load_i64(&mut unsafe G_MASK_DROPPED, 0);
+    let made = unsafe atomic::load_i64(&mut G_MASK_MADE, 0);
+    let dropped = unsafe atomic::load_i64(&mut G_MASK_DROPPED, 0);
     assert_eq(made, dropped);
     assert_eq(made, 1);
     assert(ph::wait_quiescent(), "every task is gone");

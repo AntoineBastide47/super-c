@@ -88,12 +88,12 @@ static mut FAIL_LEFT: u32 = 0;
 /// `FAIL_*` constants) fails the way the OS would (a null handle, a nonzero code), then the hook disarms
 /// itself; `nth` 0 disarms. One relaxed load on each operation's slow path, nothing on a switch or park.
 pub unsafe fn sc_rt_fail_arm(kind: i32, nth: u32) {
-    unsafe atomic::store_u32(&mut FAIL_LEFT, nth, RELAXED);
+    atomic::store_u32(&mut FAIL_LEFT, nth, RELAXED);
     let mut k = FAIL_NONE;
     if nth != 0 {
         k = kind;
     }
-    unsafe atomic::store_i32(&mut FAIL_KIND, k, RELEASE);
+    atomic::store_i32(&mut FAIL_KIND, k, RELEASE);
 }
 
 // Whether the armed failure is `kind` and this is its nth call; the hit disarms the hook.
@@ -149,18 +149,18 @@ static mut WIDX_SLOT: i32 = -1;
 
 /// Store this thread's running-coroutine pointer.
 pub unsafe fn sc_rt_tls_set(p: *mut void) {
-    unsafe TLS_SLOT = p;
+    TLS_SLOT = p;
 }
 
 /// This thread's running-coroutine pointer, null before `sc_rt_tls_set`.
 pub unsafe fn sc_rt_tls_get() *mut void {
-    return unsafe TLS_SLOT;
+    return TLS_SLOT;
 }
 
 /// Which pool worker this thread is (-1 off the pool): how a push finds its own run deque. Separate from
 /// the coroutine slot, so a worker finds its deque while a coroutine is switched onto it.
 pub unsafe fn sc_rt_widx_set(i: i32) {
-    unsafe WIDX_SLOT = i;
+    WIDX_SLOT = i;
 }
 
 /// This thread's worker index, -1 off the pool.
@@ -196,33 +196,33 @@ pub fn sc_rt_stk_get() *mut void {
 /// Make new region `r` current: the running coroutine's, which the scheduler keeps with the coroutine and
 /// releases when its body returns, or else this thread's, released when the thread exits.
 pub unsafe fn sc_rt_stk_adopt(r: *mut void) {
-    unsafe atomic::add_usize(&mut STK_LIVE, 1, RELAXED);
-    unsafe STK_SLOT = r;
-    if !unsafe STK_TASK {
+    atomic::add_usize(&mut STK_LIVE, 1, RELAXED);
+    STK_SLOT = r;
+    if !STK_TASK {
         stk_release_at_exit(r);
     }
 }
 
 /// The scheduler switches into a coroutine whose region is `r` (null for none).
 pub unsafe fn sc_rt_stk_enter(r: *mut void) {
-    unsafe STK_THREAD = unsafe STK_SLOT;
-    unsafe STK_SLOT = r;
-    unsafe STK_TASK = true;
+    STK_THREAD = STK_SLOT;
+    STK_SLOT = r;
+    STK_TASK = true;
 }
 
 /// The coroutine has switched back to the scheduler: its region (null for none), which the scheduler keeps.
 pub unsafe fn sc_rt_stk_leave() *mut void {
-    let r = unsafe STK_SLOT;
-    unsafe STK_SLOT = unsafe STK_THREAD;
-    unsafe STK_THREAD = null;
-    unsafe STK_TASK = false;
+    let r = STK_SLOT;
+    STK_SLOT = STK_THREAD;
+    STK_THREAD = null;
+    STK_TASK = false;
     return r;
 }
 
 /// Release region `r` and every block in it.
 pub unsafe fn sc_rt_stk_release(r: *mut void) {
-    unsafe sc_rt_region_release(r, unsafe *(r as *const usize));
-    unsafe atomic::sub_usize(&mut STK_LIVE, 1, RELAXED);
+    sc_rt_region_release(r, *(r as *const usize));
+    atomic::sub_usize(&mut STK_LIVE, 1, RELAXED);
 }
 
 // The destructor of a thread's region (`stk_release_at_exit`): the thread is exiting.
@@ -269,12 +269,12 @@ pub unsafe fn sc_rt_spin_lock(word: *mut i32)
     panics if false
 {
     loop {
-        if unsafe atomic::swap_i32(word, 1, ACQUIRE) == 0 {
+        if atomic::swap_i32(word, 1, ACQUIRE) == 0 {
             return;
         }
         // Read-only until it looks free again: hammering the exchange would bounce the line.
         let mut n = 0;
-        while unsafe atomic::load_i32(word, RELAXED) != 0
+        while atomic::load_i32(word, RELAXED) != 0
             invariant 0 <= n && n <= 4096
         {
             if n == 4096 {
@@ -289,7 +289,7 @@ pub unsafe fn sc_rt_spin_lock(word: *mut i32)
 
 /// Release a spin word taken by `sc_rt_spin_lock`.
 pub unsafe fn sc_rt_spin_unlock(word: *mut i32) {
-    unsafe atomic::store_i32(word, 0, RELEASE);
+    atomic::store_i32(word, 0, RELEASE);
 }
 
 // ---- mutex parking-lot buckets ----------------------------------------------------------------------
@@ -319,7 +319,7 @@ static mut MUTEX_LOT: [MutexBucket; 64] = [MutexBucket { lock: 0, pad: 0, head: 
 /// One 64-byte static bucket of the mutex parking lot, keyed by the lock's address. Static so a waker may
 /// touch it after the mutex itself was freed; the queue discipline lives in std/parallel/sync.spc.
 pub unsafe fn sc_rt_lot_bucket(addr: *mut void) *mut void {
-    return (unsafe &mut MUTEX_LOT[addr_bucket(addr)]) as *mut MutexBucket;
+    return (&mut MUTEX_LOT[addr_bucket(addr)]) as *mut MutexBucket;
 }
 
 // ---- lock-order tracking ----------------------------------------------------------------------------
@@ -845,14 +845,14 @@ fn cond_wait_until(c: *mut pthread_cond_t, m: *mut pthread_mutex_t, deadline: &t
 /// address: the word may be in a frame the waiter has already left.
 @platform(macos | ios)
 pub unsafe fn sc_rt_park(word: *mut i32, expected: i32, timeout_ns: i64) {
-    if unsafe atomic::load_i32(word, ACQUIRE) != expected {
+    if atomic::load_i32(word, ACQUIRE) != expected {
         return;
     }
     let val = (expected as u32) as u64;
-    let _ = unsafe atomic::add_usize(&mut G_PARKED, 1, RELAXED);
+    let _ = atomic::add_usize(&mut G_PARKED, 1, RELAXED);
     if timeout_ns < 0 {
         loop {
-            let rc = unsafe os_sync_wait_on_address(word, val, 4, 0);
+            let rc = os_sync_wait_on_address(word, val, 4, 0);
             if rc >= 0 {
                 break;
             }
@@ -860,7 +860,7 @@ pub unsafe fn sc_rt_park(word: *mut i32, expected: i32, timeout_ns: i64) {
             if e != EINTR && e != EFAULT {
                 break;
             }
-            if unsafe atomic::load_i32(word, ACQUIRE) != expected {
+            if atomic::load_i32(word, ACQUIRE) != expected {
                 break;
             }
         }
@@ -871,14 +871,7 @@ pub unsafe fn sc_rt_park(word: *mut i32, expected: i32, timeout_ns: i64) {
             if now >= deadline {
                 break;
             }
-            let rc = unsafe os_sync_wait_on_address_with_timeout(
-                word,
-                val,
-                4,
-                0,
-                OS_CLOCK_MACH_ABSOLUTE_TIME,
-                deadline - now,
-            );
+            let rc = os_sync_wait_on_address_with_timeout(word, val, 4, 0, OS_CLOCK_MACH_ABSOLUTE_TIME, deadline - now);
             if rc >= 0 {
                 break;
             }
@@ -890,29 +883,29 @@ pub unsafe fn sc_rt_park(word: *mut i32, expected: i32, timeout_ns: i64) {
             } else if e != EINTR && e != EFAULT {
                 break;
             }
-            if unsafe atomic::load_i32(word, ACQUIRE) != expected {
+            if atomic::load_i32(word, ACQUIRE) != expected {
                 break;
             }
         }
     }
-    let _ = unsafe atomic::sub_usize(&mut G_PARKED, 1, RELAXED);
+    let _ = atomic::sub_usize(&mut G_PARKED, 1, RELAXED);
 }
 
 /// Park while `*word == expected` until an unpark of `word` or, for `timeout_ns >= 0`, the deadline;
 /// `timeout_ns < 0` waits forever. Wakeups may be spurious: re-check the condition in a loop.
 @platform(linux | android)
 pub unsafe fn sc_rt_park(word: *mut i32, expected: i32, timeout_ns: i64) {
-    if unsafe atomic::load_i32(word, ACQUIRE) != expected {
+    if atomic::load_i32(word, ACQUIRE) != expected {
         return;
     }
-    let _ = unsafe atomic::add_usize(&mut G_PARKED, 1, RELAXED);
+    let _ = atomic::add_usize(&mut G_PARKED, 1, RELAXED);
     if timeout_ns < 0 {
         loop {
-            let rc = unsafe syscall(SYS_FUTEX, word, FUTEX_WAIT_PRIVATE, expected as isize, null, null, 0);
+            let rc = syscall(SYS_FUTEX, word, FUTEX_WAIT_PRIVATE, expected as isize, null, null, 0);
             if rc == 0 || errno::errno() != EINTR {
                 break;
             }
-            if unsafe atomic::load_i32(word, ACQUIRE) != expected {
+            if atomic::load_i32(word, ACQUIRE) != expected {
                 break;
             }
         }
@@ -925,7 +918,7 @@ pub unsafe fn sc_rt_park(word: *mut i32, expected: i32, timeout_ns: i64) {
             }
             let rem = (deadline - now) as i64;
             let ts = timespec { tv_sec: rem / 1000000000, tv_nsec: (rem % 1000000000) as isize };
-            let rc = unsafe syscall(SYS_FUTEX, word, FUTEX_WAIT_PRIVATE, expected as isize, &ts, null, 0);
+            let rc = syscall(SYS_FUTEX, word, FUTEX_WAIT_PRIVATE, expected as isize, &ts, null, 0);
             if rc == 0 {
                 break;
             }
@@ -937,36 +930,36 @@ pub unsafe fn sc_rt_park(word: *mut i32, expected: i32, timeout_ns: i64) {
             } else if e != EINTR {
                 break;
             }
-            if unsafe atomic::load_i32(word, ACQUIRE) != expected {
+            if atomic::load_i32(word, ACQUIRE) != expected {
                 break;
             }
         }
     }
-    let _ = unsafe atomic::sub_usize(&mut G_PARKED, 1, RELAXED);
+    let _ = atomic::sub_usize(&mut G_PARKED, 1, RELAXED);
 }
 
 /// Wake one thread parked on `word`.
 @platform(macos | ios)
 pub unsafe fn sc_rt_unpark_one(word: *mut i32) {
-    let _ = unsafe os_sync_wake_by_address_any(word, 4, 0);
+    let _ = os_sync_wake_by_address_any(word, 4, 0);
 }
 
 /// Wake one thread parked on `word`.
 @platform(linux | android)
 pub unsafe fn sc_rt_unpark_one(word: *mut i32) {
-    let _ = unsafe syscall(SYS_FUTEX, word, FUTEX_WAKE_PRIVATE, 1 as isize, null, null, 0);
+    let _ = syscall(SYS_FUTEX, word, FUTEX_WAKE_PRIVATE, 1 as isize, null, null, 0);
 }
 
 /// Wake every thread parked on `word`.
 @platform(macos | ios)
 pub unsafe fn sc_rt_unpark_all(word: *mut i32) {
-    let _ = unsafe os_sync_wake_by_address_all(word, 4, 0);
+    let _ = os_sync_wake_by_address_all(word, 4, 0);
 }
 
 /// Wake every thread parked on `word`.
 @platform(linux | android)
 pub unsafe fn sc_rt_unpark_all(word: *mut i32) {
-    let _ = unsafe syscall(SYS_FUTEX, word, FUTEX_WAKE_PRIVATE, 2147483647 as isize, null, null, 0);
+    let _ = syscall(SYS_FUTEX, word, FUTEX_WAKE_PRIVATE, 2147483647 as isize, null, null, 0);
 }
 
 /// Threads parked in the kernel wait: for a test that must wait until its threads are asleep.
@@ -993,20 +986,20 @@ pub unsafe fn sc_rt_stack_alloc(size: usize) *mut void {
         return null;
     }
     let total = size + pg;
-    let m = unsafe mmap(null, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    let m = mmap(null, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if m as usize == usize::MAX {
         return null; // MAP_FAILED
     }
     // A stack without its guard page is not handed out: an overflow on it would corrupt whatever the
     // kernel mapped below instead of faulting.
-    if fail_hit(FAIL_STACK_GUARD) || unsafe mprotect(m, pg, PROT_NONE) != 0 {
-        if unsafe munmap(m, total) != 0 {
+    if fail_hit(FAIL_STACK_GUARD) || mprotect(m, pg, PROT_NONE) != 0 {
+        if munmap(m, total) != 0 {
             die("cannot release a task stack");
         }
         return null;
     }
     stack_note(total, true);
-    return unsafe (m as *mut u8 + pg);
+    return m as *mut u8 + pg;
 }
 
 /// Release a stack from `sc_rt_stack_alloc` (`usable` and `size` as returned). A release the OS refuses
@@ -1014,7 +1007,7 @@ pub unsafe fn sc_rt_stack_alloc(size: usize) *mut void {
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_rt_stack_free(usable: *mut void, size: usize) {
     let pg = sc_rt_page_size();
-    if fail_hit(FAIL_STACK_RELEASE) || unsafe munmap(unsafe (usable as *mut u8 - pg), size + pg) != 0 {
+    if fail_hit(FAIL_STACK_RELEASE) || munmap(usable as *mut u8 - pg, size + pg) != 0 {
         die("cannot release a task stack");
     }
     stack_note(size + pg, false);
@@ -1026,20 +1019,20 @@ pub unsafe fn sc_rt_stack_free(usable: *mut void, size: usize) {
 pub unsafe fn sc_rt_stack_reclaim(usable: *mut void, size: usize) i32 {
     // MADV_FREE_REUSABLE lowers the resident count at once; plain MADV_FREE only marks the pages for
     // reclaim under pressure and leaves them counted until then.
-    return unsafe madvise(usable, size, MADV_FREE_REUSABLE);
+    return madvise(usable, size, MADV_FREE_REUSABLE);
 }
 /// Give the pages of an IDLE cached stack back to the OS, keeping the mapping and its guard; the next use
 /// faults zero pages back in. 0 on success. Never for a live stack.
 @platform(linux | android)
 pub unsafe fn sc_rt_stack_reclaim(usable: *mut void, size: usize) i32 {
-    return unsafe madvise(usable, size, MADV_DONTNEED);
+    return madvise(usable, size, MADV_DONTNEED);
 }
 
 /// The pages of a reclaimed stack are about to be used again: macOS counts MADV_FREE_REUSABLE pages out of
 /// the footprint until told otherwise. The call cannot fail on a mapping this process owns.
 @platform(macos | ios)
 pub unsafe fn sc_rt_stack_reuse(usable: *mut void, size: usize) {
-    unsafe madvise(usable, size, MADV_FREE_REUSE);
+    madvise(usable, size, MADV_FREE_REUSE);
 }
 /// The pages of a reclaimed stack are about to be used again: a touch is all this platform needs.
 @platform(linux | android)
@@ -1048,14 +1041,14 @@ pub unsafe fn sc_rt_stack_reuse(_usable: *mut void, _size: usize) {}
 /// Record the usable task stack size the overflow report quotes.
 @platform(!wasm)
 pub unsafe fn sc_rt_stack_note_size(bytes: usize) {
-    unsafe rt_stack_task_size(bytes);
+    rt_stack_task_size(bytes);
 }
 
 /// Reserve `len` bytes of address space, a whole number of pages, with no access and no memory behind
 /// them: a region of std::alloc::stack. Null when the system refuses.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_rt_region_reserve(len: usize) *mut void {
-    let m = unsafe mmap(null, len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    let m = mmap(null, len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if m as usize == usize::MAX {
         return null; // MAP_FAILED
     }
@@ -1066,14 +1059,14 @@ pub unsafe fn sc_rt_region_reserve(len: usize) *mut void {
 /// False when the system refuses.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_rt_region_commit(p: *mut void, len: usize) bool {
-    return unsafe mprotect(p, len, PROT_READ | PROT_WRITE) == 0;
+    return mprotect(p, len, PROT_READ | PROT_WRITE) == 0;
 }
 
 /// Give the committed pages `[p, p + len)` of a reservation back to the system: their memory is freed and
 /// they are reserved again, as `sc_rt_region_reserve` left them. A refusal is fatal.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_rt_region_decommit(p: *mut void, len: usize) {
-    if unsafe mmap(p, len, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != p {
+    if mmap(p, len, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != p {
         die("cannot give back the pages of a Stack region");
     }
 }
@@ -1081,7 +1074,7 @@ pub unsafe fn sc_rt_region_decommit(p: *mut void, len: usize) {
 /// Release the reservation `[p, p + len)`. A release the OS refuses is fatal.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_rt_region_release(p: *mut void, len: usize) {
-    if unsafe munmap(p, len) != 0 {
+    if munmap(p, len) != 0 {
         die("cannot release a Stack region");
     }
 }
@@ -1152,9 +1145,9 @@ pub unsafe fn sc_rt_stack_guard_install() {
         return;
     }
     let (lo, hi) = own_stack_bounds();
-    let m = unsafe rt_stack_arm(lo, hi);
-    if m != null && unsafe pthread_setspecific(SIGSTK_KEY, m) != 0 {
-        unsafe rt_stack_disarm(m);
+    let m = rt_stack_arm(lo, hi);
+    if m != null && pthread_setspecific(SIGSTK_KEY, m) != 0 {
+        rt_stack_disarm(m);
     }
 }
 
@@ -1221,26 +1214,26 @@ pub unsafe fn sc_rt_thread_create(out: *mut *mut void, entry: fn(*mut void) *mut
     }
     let mut rc = EAGAIN;
     if !fail_hit(FAIL_THREAD_CREATE) {
-        if unsafe __sc_bc_has_hooks() != 0 {
+        if __sc_bc_has_hooks() != 0 {
             let t = rt_alloc(sizeof(ThreadStart), false) as *mut ThreadStart;
             if t == null {
-                unsafe stdlib::free(h);
+                stdlib::free(h);
                 return ENOMEM;
             }
-            unsafe *t = ThreadStart { entry: entry, arg: arg };
-            rc = unsafe pthread_create(h as *mut pthread_t, null, posix_thread_tramp, t);
+            *t = ThreadStart { entry: entry, arg: arg };
+            rc = pthread_create(h as *mut pthread_t, null, posix_thread_tramp, t);
             if rc != 0 {
-                unsafe stdlib::free(t);
+                stdlib::free(t);
             }
         } else {
-            rc = unsafe pthread_create(h as *mut pthread_t, null, entry, arg);
+            rc = pthread_create(h as *mut pthread_t, null, entry, arg);
         }
     }
     if rc != 0 {
-        unsafe stdlib::free(h);
+        stdlib::free(h);
         return rc;
     }
-    unsafe *out = h;
+    *out = h;
     return 0;
 }
 
@@ -1252,9 +1245,9 @@ pub unsafe fn sc_rt_thread_join(handle: *mut void) i32 {
         return EINVAL;
     }
     let mut ret: *mut void = null;
-    let rc = unsafe pthread_join(*(handle as *mut pthread_t), &mut ret);
+    let rc = pthread_join(*(handle as *mut pthread_t), &mut ret);
     if rc == 0 {
-        unsafe stdlib::free(handle);
+        stdlib::free(handle);
     }
     return rc;
 }
@@ -1269,9 +1262,9 @@ pub unsafe fn sc_rt_thread_detach(handle: *mut void) i32 {
     }
     let mut rc = EINVAL;
     if !fail_hit(FAIL_THREAD_DETACH) {
-        rc = unsafe pthread_detach(*(handle as *mut pthread_t));
+        rc = pthread_detach(*(handle as *mut pthread_t));
     }
-    unsafe stdlib::free(handle);
+    stdlib::free(handle);
     return rc;
 }
 
@@ -1280,7 +1273,7 @@ pub unsafe fn sc_rt_thread_detach(handle: *mut void) i32 {
 pub unsafe fn sc_rt_mutex_new() *mut void {
     let m = rt_alloc(sizeof(pthread_mutex_t), false);
     if m != null {
-        unsafe pthread_mutex_init(m as *mut pthread_mutex_t, null);
+        pthread_mutex_init(m as *mut pthread_mutex_t, null);
     }
     return m;
 }
@@ -1289,21 +1282,21 @@ pub unsafe fn sc_rt_mutex_new() *mut void {
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_rt_mutex_free(m: *mut void) {
     if m != null {
-        unsafe pthread_mutex_destroy(m as *mut pthread_mutex_t);
-        unsafe stdlib::free(m);
+        pthread_mutex_destroy(m as *mut pthread_mutex_t);
+        stdlib::free(m);
     }
 }
 
 /// Block until the mutex is held.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_rt_mutex_lock(m: *mut void) {
-    unsafe pthread_mutex_lock(m as *mut pthread_mutex_t);
+    pthread_mutex_lock(m as *mut pthread_mutex_t);
 }
 
 /// Release a mutex the caller holds.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_rt_mutex_unlock(m: *mut void) {
-    unsafe pthread_mutex_unlock(m as *mut pthread_mutex_t);
+    pthread_mutex_unlock(m as *mut pthread_mutex_t);
 }
 
 /// A condition variable paired with a held `sc_rt_mutex_*`; null when allocation fails.
@@ -1320,15 +1313,15 @@ pub unsafe fn sc_rt_cond_new() *mut void {
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_rt_cond_free(c: *mut void) {
     if c != null {
-        unsafe pthread_cond_destroy(c as *mut pthread_cond_t);
-        unsafe stdlib::free(c);
+        pthread_cond_destroy(c as *mut pthread_cond_t);
+        stdlib::free(c);
     }
 }
 
 /// Release `m`, sleep until signaled, reacquire `m`; spurious wakeups are possible.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_rt_cond_wait(c: *mut void, m: *mut void) {
-    unsafe pthread_cond_wait(c as *mut pthread_cond_t, m as *mut pthread_mutex_t);
+    pthread_cond_wait(c as *mut pthread_cond_t, m as *mut pthread_mutex_t);
 }
 
 /// Like `sc_rt_cond_wait`, but also returns once `rel_ns` nanoseconds have passed (negative waits forever);
@@ -1338,7 +1331,7 @@ pub unsafe fn sc_rt_cond_timedwait_ns(c: *mut void, m: *mut void, rel_ns: i64) i
     let cv = c as *mut pthread_cond_t;
     let mx = m as *mut pthread_mutex_t;
     if rel_ns < 0 {
-        return unsafe pthread_cond_wait(cv, mx);
+        return pthread_cond_wait(cv, mx);
     }
     let ts = mono_deadline(rel_ns);
     return cond_wait_until(cv, mx, &ts);
@@ -1347,7 +1340,7 @@ pub unsafe fn sc_rt_cond_timedwait_ns(c: *mut void, m: *mut void, rel_ns: i64) i
 /// Wake one waiter.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_rt_cond_signal(c: *mut void) {
-    unsafe pthread_cond_signal(c as *mut pthread_cond_t);
+    pthread_cond_signal(c as *mut pthread_cond_t);
 }
 
 // ---- POSIX test-timeout diagnostics ---------------------------------------------------------------
@@ -1402,12 +1395,12 @@ fn diag_run(sig: i32) {
 /// `sc_rt_diag_write` only); a no-op elsewhere.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_rt_diag_chain(dump: fn()) {
-    let on = unsafe c_getenv("SC_TEST_DIAG".ptr() as *const char);
+    let on = c_getenv("SC_TEST_DIAG".ptr() as *const char);
     if on == null {
         return;
     }
     let mut len: usize = 0;
-    while (unsafe on[len]) as u8 != 0 {
+    while on[len] as u8 != 0 {
         len += 1;
         if len >= DIAG_PATH_MAX {
             return;
@@ -1416,14 +1409,14 @@ pub unsafe fn sc_rt_diag_chain(dump: fn()) {
     if len == 0 {
         return;
     }
-    let lock = (unsafe &mut DIAG_LOCK) as *mut i32;
-    while unsafe atomic::swap_i32(lock, 1, ACQUIRE) != 0 {
+    let lock = (&mut DIAG_LOCK) as *mut i32;
+    while atomic::swap_i32(lock, 1, ACQUIRE) != 0 {
         sc_rt_cpu_relax();
     }
-    let n = unsafe DIAG_N;
+    let n = DIAG_N;
     let mut known = false;
     for i in 0..n {
-        switch unsafe DIAG_FNS[i] {
+        switch DIAG_FNS[i] {
             Some(f) => {
                 known = known || f == dump;
             },
@@ -1431,29 +1424,29 @@ pub unsafe fn sc_rt_diag_chain(dump: fn()) {
         }
     }
     if !known && n < DIAG_MAX {
-        unsafe DIAG_FNS[n] = Some(dump);
-        unsafe atomic::store_usize(&mut DIAG_N, n + 1, RELEASE);
+        DIAG_FNS[n] = Some(dump);
+        atomic::store_usize(&mut DIAG_N, n + 1, RELEASE);
         if n == 0 {
             for i in 0..len + 1 {
-                unsafe DIAG_PATH[i] = (unsafe on[i]) as u8;
+                DIAG_PATH[i] = on[i] as u8;
             }
-            let mut sa = unsafe zeroed::<sigaction>();
-            unsafe sigemptyset(&mut sa.sa_mask);
+            let mut sa = zeroed::<sigaction>();
+            sigemptyset(&mut sa.sa_mask);
             sa.sa_flags = SA_RESTART;
             sa.handler = diag_run;
-            unsafe c_sigaction(SIGURG, &sa, &mut DIAG_PREV);
+            c_sigaction(SIGURG, &sa, &mut DIAG_PREV);
         }
     }
-    unsafe atomic::store_i32(lock, 0, RELEASE);
+    atomic::store_i32(lock, 0, RELEASE);
 }
 
 /// Write `n` bytes to the test's capture file, from a `sc_rt_diag_chain` dump.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_rt_diag_write(p: *const u8, n: usize) {
-    if unsafe DIAG_FD < 0 {
+    if DIAG_FD < 0 {
         return;
     }
-    unsafe c_write(DIAG_FD, p, n);
+    c_write(DIAG_FD, p, n);
 }
 
 // ---- Windows bindings -------------------------------------------------------------------------------
@@ -1674,7 +1667,7 @@ pub fn sc_rt_thread_yield() {
 pub unsafe fn sc_rt_park(word: *mut i32, expected: i32, timeout_ns: i64) {
     let mut cmp = expected;
     if timeout_ns < 0 {
-        unsafe WaitOnAddress(word, &mut cmp, 4, INFINITE);
+        WaitOnAddress(word, &mut cmp, 4, INFINITE);
         return;
     }
     // WaitOnAddress counts its timeout in scheduler ticks (15.6 ms by default), so a timed wait can return
@@ -1682,7 +1675,7 @@ pub unsafe fn sc_rt_park(word: *mut i32, expected: i32, timeout_ns: i64) {
     // the deadline passes. The remainder rounds UP to whole milliseconds, else the last one would spin.
     let deadline = sc_rt_now_ns() + timeout_ns as u64;
     loop {
-        if unsafe atomic::load_i32(word, ACQUIRE) != expected {
+        if atomic::load_i32(word, ACQUIRE) != expected {
             return;
         }
         let now = sc_rt_now_ns();
@@ -1690,20 +1683,20 @@ pub unsafe fn sc_rt_park(word: *mut i32, expected: i32, timeout_ns: i64) {
             return;
         }
         let ms = ((deadline - now + 999999) / 1000000) as u32;
-        unsafe WaitOnAddress(word, &mut cmp, 4, ms);
+        WaitOnAddress(word, &mut cmp, 4, ms);
     }
 }
 
 /// Wake one thread parked on `word`.
 @platform(windows)
 pub unsafe fn sc_rt_unpark_one(word: *mut i32) {
-    unsafe WakeByAddressSingle(word);
+    WakeByAddressSingle(word);
 }
 
 /// Wake every thread parked on `word`.
 @platform(windows)
 pub unsafe fn sc_rt_unpark_all(word: *mut i32) {
-    unsafe WakeByAddressAll(word);
+    WakeByAddressAll(word);
 }
 
 /// Threads parked with a record an unpark finds: zero, as this backend keeps no records.
@@ -1776,19 +1769,19 @@ pub unsafe fn sc_rt_stack_alloc(size: usize) *mut void {
     if fail_hit(FAIL_STACK_MAP) {
         return null;
     }
-    let m = (unsafe VirtualAlloc(null, size + pg, MEM_RESERVE, PAGE_NOACCESS)) as usize;
+    let m = VirtualAlloc(null, size + pg, MEM_RESERVE, PAGE_NOACCESS) as usize;
     if m == 0 {
         return null;
     }
     let lim = stk_initial_limit(m + pg, size, pg);
     // The live part, plus one PAGE_GUARD page under it whose first touch asks for more.
     let mut ok = !fail_hit(FAIL_STACK_GUARD);
-    ok = ok && unsafe VirtualAlloc(ptr::from_addr_mut::<void>(lim), m + pg + size - lim, MEM_COMMIT, PAGE_READWRITE) != null;
+    ok = ok && VirtualAlloc(ptr::from_addr_mut::<void>(lim), m + pg + size - lim, MEM_COMMIT, PAGE_READWRITE) != null;
     if ok && lim - pg >= m + pg {
-        ok = unsafe VirtualAlloc(ptr::from_addr_mut::<void>(lim - pg), pg, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD) != null;
+        ok = VirtualAlloc(ptr::from_addr_mut::<void>(lim - pg), pg, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD) != null;
     }
     if !ok {
-        unsafe VirtualFree(ptr::from_addr_mut::<void>(m), 0, MEM_RELEASE);
+        VirtualFree(ptr::from_addr_mut::<void>(m), 0, MEM_RELEASE);
         return null;
     }
     stack_note(size + pg, true);
@@ -1800,11 +1793,7 @@ pub unsafe fn sc_rt_stack_alloc(size: usize) *mut void {
 @platform(windows)
 pub unsafe fn sc_rt_stack_free(usable: *mut void, size: usize) {
     let pg = sc_rt_page_size();
-    if fail_hit(FAIL_STACK_RELEASE) || unsafe VirtualFree(
-        ptr::from_addr_mut::<void>(usable as usize - pg),
-        0,
-        MEM_RELEASE,
-    ) == 0 {
+    if fail_hit(FAIL_STACK_RELEASE) || VirtualFree(ptr::from_addr_mut::<void>(usable as usize - pg), 0, MEM_RELEASE) == 0 {
         die("cannot release a task stack");
     }
     stack_note(size + pg, false);
@@ -1816,7 +1805,7 @@ pub unsafe fn sc_rt_stack_free(usable: *mut void, size: usize) {
 pub unsafe fn sc_rt_stack_reclaim(usable: *mut void, size: usize) i32 {
     // MEM_RESET marks the pages discardable; a later touch may read stale or zero data, which a stack
     // about to be re-armed never relies on.
-    if unsafe VirtualAlloc(usable, size, MEM_RESET, PAGE_READWRITE) != null {
+    if VirtualAlloc(usable, size, MEM_RESET, PAGE_READWRITE) != null {
         return 0;
     }
     return -1;
@@ -1904,7 +1893,7 @@ fn stack_veh(ep: *mut EXCEPTION_POINTERS) i32 {
 @arch(aarch64)
 pub unsafe fn sc_rt_stack_guard_install() {
     // A fiber's stack grows as the OS sees fit: only the report on the thread's own stack.
-    unsafe rt_stack_arm(0, 0);
+    rt_stack_arm(0, 0);
 }
 
 /// Arm this thread to report a stack overflow instead of dying on a bare fault: every thread the runtime
@@ -1926,21 +1915,21 @@ pub unsafe fn sc_rt_stack_guard_install() {
 /// them: a region of std::alloc::stack. Null when the system refuses.
 @platform(windows)
 pub unsafe fn sc_rt_region_reserve(len: usize) *mut void {
-    return unsafe VirtualAlloc(null, len, MEM_RESERVE, PAGE_NOACCESS);
+    return VirtualAlloc(null, len, MEM_RESERVE, PAGE_NOACCESS);
 }
 
 /// Back the pages `[p, p + len)` of a reservation with zero-filled memory that can be read and written.
 /// False when the system refuses.
 @platform(windows)
 pub unsafe fn sc_rt_region_commit(p: *mut void, len: usize) bool {
-    return unsafe VirtualAlloc(p, len, MEM_COMMIT, PAGE_READWRITE) != null;
+    return VirtualAlloc(p, len, MEM_COMMIT, PAGE_READWRITE) != null;
 }
 
 /// Give the committed pages `[p, p + len)` of a reservation back to the system: their memory is freed and
 /// they are reserved again, as `sc_rt_region_reserve` left them. A refusal is fatal.
 @platform(windows)
 pub unsafe fn sc_rt_region_decommit(p: *mut void, len: usize) {
-    if unsafe VirtualFree(p, len, MEM_DECOMMIT) == 0 {
+    if VirtualFree(p, len, MEM_DECOMMIT) == 0 {
         die("cannot give back the pages of a Stack region");
     }
 }
@@ -1948,7 +1937,7 @@ pub unsafe fn sc_rt_region_decommit(p: *mut void, len: usize) {
 /// Release the reservation `[p, p + len)`. A release the OS refuses is fatal.
 @platform(windows)
 pub unsafe fn sc_rt_region_release(p: *mut void, _len: usize) {
-    if unsafe VirtualFree(p, 0, MEM_RELEASE) == 0 {
+    if VirtualFree(p, 0, MEM_RELEASE) == 0 {
         die("cannot release a Stack region");
     }
 }
@@ -2006,16 +1995,16 @@ pub unsafe fn sc_rt_thread_create(out: *mut *mut void, entry: fn(*mut void) *mut
     if t == null {
         return -1;
     }
-    unsafe *t = ThreadStart { entry: entry, arg: arg };
+    *t = ThreadStart { entry: entry, arg: arg };
     let mut h: usize = 0;
     if !fail_hit(FAIL_THREAD_CREATE) {
-        h = unsafe _beginthreadex(null, 0, thread_tramp, t, 0, null);
+        h = _beginthreadex(null, 0, thread_tramp, t, 0, null);
     }
     if h == 0 {
-        unsafe stdlib::free(t);
+        stdlib::free(t);
         return -1;
     }
-    unsafe *out = ptr::from_addr_mut::<void>(h);
+    *out = ptr::from_addr_mut::<void>(h);
     return 0;
 }
 
@@ -2025,10 +2014,10 @@ pub unsafe fn sc_rt_thread_join(handle: *mut void) i32 {
     if handle == null || fail_hit(FAIL_THREAD_JOIN) {
         return -1;
     }
-    if unsafe WaitForSingleObject(handle, INFINITE) != WAIT_OBJECT_0 {
+    if WaitForSingleObject(handle, INFINITE) != WAIT_OBJECT_0 {
         return -1;
     }
-    unsafe CloseHandle(handle);
+    CloseHandle(handle);
     return 0;
 }
 
@@ -2039,7 +2028,7 @@ pub unsafe fn sc_rt_thread_detach(handle: *mut void) i32 {
     if handle == null || fail_hit(FAIL_THREAD_DETACH) {
         return -1;
     }
-    if unsafe CloseHandle(handle) != 0 {
+    if CloseHandle(handle) != 0 {
         return 0;
     }
     return -1;
@@ -2050,7 +2039,7 @@ pub unsafe fn sc_rt_thread_detach(handle: *mut void) i32 {
 pub unsafe fn sc_rt_mutex_new() *mut void {
     let m = rt_alloc(sizeof(SRWLOCK), false);
     if m != null {
-        unsafe InitializeSRWLock(m as *mut SRWLOCK);
+        InitializeSRWLock(m as *mut SRWLOCK);
     }
     return m;
 }
@@ -2058,19 +2047,19 @@ pub unsafe fn sc_rt_mutex_new() *mut void {
 /// Destroy a mutex from `sc_rt_mutex_new`: an SRWLOCK has no destroy call.
 @platform(windows)
 pub unsafe fn sc_rt_mutex_free(m: *mut void) {
-    unsafe stdlib::free(m);
+    stdlib::free(m);
 }
 
 /// Block until the mutex is held.
 @platform(windows)
 pub unsafe fn sc_rt_mutex_lock(m: *mut void) {
-    unsafe AcquireSRWLockExclusive(m as *mut SRWLOCK);
+    AcquireSRWLockExclusive(m as *mut SRWLOCK);
 }
 
 /// Release a mutex the caller holds.
 @platform(windows)
 pub unsafe fn sc_rt_mutex_unlock(m: *mut void) {
-    unsafe ReleaseSRWLockExclusive(m as *mut SRWLOCK);
+    ReleaseSRWLockExclusive(m as *mut SRWLOCK);
 }
 
 /// A condition variable paired with a held `sc_rt_mutex_*`; null when allocation fails.
@@ -2078,7 +2067,7 @@ pub unsafe fn sc_rt_mutex_unlock(m: *mut void) {
 pub unsafe fn sc_rt_cond_new() *mut void {
     let c = rt_alloc(sizeof(CONDITION_VARIABLE), false);
     if c != null {
-        unsafe InitializeConditionVariable(c as *mut CONDITION_VARIABLE);
+        InitializeConditionVariable(c as *mut CONDITION_VARIABLE);
     }
     return c;
 }
@@ -2086,13 +2075,13 @@ pub unsafe fn sc_rt_cond_new() *mut void {
 /// Destroy a condition variable from `sc_rt_cond_new`: it has no destroy call.
 @platform(windows)
 pub unsafe fn sc_rt_cond_free(c: *mut void) {
-    unsafe stdlib::free(c);
+    stdlib::free(c);
 }
 
 /// Release `m`, sleep until signaled, reacquire `m`; spurious wakeups are possible.
 @platform(windows)
 pub unsafe fn sc_rt_cond_wait(c: *mut void, m: *mut void) {
-    unsafe SleepConditionVariableSRW(c as *mut CONDITION_VARIABLE, m as *mut SRWLOCK, INFINITE, 0);
+    SleepConditionVariableSRW(c as *mut CONDITION_VARIABLE, m as *mut SRWLOCK, INFINITE, 0);
 }
 
 /// Like `sc_rt_cond_wait`, but also returns once `rel_ns` nanoseconds have passed (negative waits forever);
@@ -2107,10 +2096,10 @@ pub unsafe fn sc_rt_cond_timedwait_ns(c: *mut void, m: *mut void, rel_ns: i64) i
             ms = 1;
         }
     }
-    if unsafe SleepConditionVariableSRW(c as *mut CONDITION_VARIABLE, m as *mut SRWLOCK, ms, 0) != 0 {
+    if SleepConditionVariableSRW(c as *mut CONDITION_VARIABLE, m as *mut SRWLOCK, ms, 0) != 0 {
         return 0;
     }
-    if unsafe GetLastError() == ERROR_TIMEOUT {
+    if GetLastError() == ERROR_TIMEOUT {
         return 1;
     }
     return -1;
@@ -2119,7 +2108,7 @@ pub unsafe fn sc_rt_cond_timedwait_ns(c: *mut void, m: *mut void, rel_ns: i64) i
 /// Wake one waiter.
 @platform(windows)
 pub unsafe fn sc_rt_cond_signal(c: *mut void) {
-    unsafe WakeConditionVariable(c as *mut CONDITION_VARIABLE);
+    WakeConditionVariable(c as *mut CONDITION_VARIABLE);
 }
 
 /// Test-timeout diagnostics: this platform has no signal to ask with, so nothing is chained.
@@ -2205,7 +2194,7 @@ pub unsafe fn sc_rt_stack_alloc(size: usize) *mut void {
     if fail_hit(FAIL_STACK_MAP) || fail_hit(FAIL_STACK_GUARD) {
         return null;
     }
-    let m = unsafe stdlib::malloc(size);
+    let m = stdlib::malloc(size);
     if m != null {
         stack_note(size, true);
     }
@@ -2219,7 +2208,7 @@ pub unsafe fn sc_rt_stack_free(usable: *mut void, size: usize) {
         die("cannot release a task stack");
     }
     stack_note(size, false);
-    unsafe stdlib::free(usable);
+    stdlib::free(usable);
 }
 
 /// Reclaim an idle stack's pages: wasm cannot, so -1.
@@ -2275,23 +2264,23 @@ pub unsafe fn sc_rt_mutex_new() *mut void {
 /// Destroy a mutex from `sc_rt_mutex_new`.
 @platform(wasm)
 pub unsafe fn sc_rt_mutex_free(m: *mut void) {
-    unsafe stdlib::free(m);
+    stdlib::free(m);
 }
 
 /// Take the mutex; aborts when it is already held, which on one thread is a deadlock.
 @platform(wasm)
 pub unsafe fn sc_rt_mutex_lock(m: *mut void) {
     let held = m as *mut i32;
-    if unsafe *held != 0 {
+    if *held != 0 {
         die("deadlock: mutex locked twice on wasm's single thread");
     }
-    unsafe *held = 1;
+    *held = 1;
 }
 
 /// Release the mutex.
 @platform(wasm)
 pub unsafe fn sc_rt_mutex_unlock(m: *mut void) {
-    unsafe *(m as *mut i32) = 0;
+    *(m as *mut i32) = 0;
 }
 
 /// A condition variable on wasm's single thread; null when allocation fails.
@@ -2303,7 +2292,7 @@ pub unsafe fn sc_rt_cond_new() *mut void {
 /// Destroy a condition variable from `sc_rt_cond_new`.
 @platform(wasm)
 pub unsafe fn sc_rt_cond_free(c: *mut void) {
-    unsafe stdlib::free(c);
+    stdlib::free(c);
 }
 
 /// Wait for a signal: none can come on one thread, so this reports the deadlock and aborts.
@@ -2315,11 +2304,11 @@ pub unsafe fn sc_rt_cond_wait(_c: *mut void, _m: *mut void) {
 /// Wait `rel_ns` nanoseconds with `m` released; returns 1: only the deadline can end the wait.
 @platform(wasm)
 pub unsafe fn sc_rt_cond_timedwait_ns(_c: *mut void, m: *mut void, rel_ns: i64) i32 {
-    unsafe sc_rt_mutex_unlock(m);
+    sc_rt_mutex_unlock(m);
     if rel_ns > 0 {
         sc_rt_sleep_ns(rel_ns);
     }
-    unsafe sc_rt_mutex_lock(m);
+    sc_rt_mutex_lock(m);
     return 1;
 }
 
@@ -2358,7 +2347,7 @@ pub unsafe fn sc_rt_ctx_switch(_from: *mut void, _to: *mut void) {
 /// Release a context block from `sc_rt_ctx_alloc`.
 @platform(wasm)
 pub unsafe fn sc_rt_ctx_free(ctx: *mut void) {
-    unsafe stdlib::free(ctx);
+    stdlib::free(ctx);
 }
 
 // No regions: std::alloc::stack takes its blocks from `Global` on wasm, and the one thread never exits.
@@ -2403,13 +2392,13 @@ extern "C" {
 @platform(macos | ios | linux | android)
 @unsafe(naked)
 unsafe fn sc_ctx_swap(save_sp: *mut *mut void, to_sp: *mut void) {
-    unsafe sc_sys_ctx_swap(save_sp, to_sp);
+    sc_sys_ctx_swap(save_sp, to_sp);
 }
 
 @platform(macos | ios | linux | android)
 @unsafe(naked)
 fn sc_ctx_entry() {
-    unsafe sc_sys_ctx_entry();
+    sc_sys_ctx_entry();
 }
 
 @platform(windows)
@@ -2473,9 +2462,9 @@ fn fiber_entry(p: *mut void) {
 @arch(aarch64)
 pub unsafe fn sc_rt_ctx_init(ctx: *mut void, _stack: *mut void, size: usize, entry: fn(*mut void), arg: *mut void) {
     let c = ctx as *mut FiberCtx;
-    unsafe (*c).entry = entry;
-    unsafe (*c).arg = arg;
-    unsafe (*c).fiber = unsafe CreateFiber(size, fiber_entry, ctx);
+    (*c).entry = entry;
+    (*c).arg = arg;
+    (*c).fiber = CreateFiber(size, fiber_entry, ctx);
 }
 
 // A function's address, as a forged frame holds it. Windows on arm64 forges no frame (`FiberCtx`).
@@ -2540,10 +2529,10 @@ pub unsafe fn sc_rt_ctx_drop(ctx: *mut void) {
     if PLATFORM == Platform::Windows && ARCH == Arch::AArch64 {
         // A thread converted to a fiber keeps it: only a created fiber is deleted.
         let w = ctx as *mut FiberCtx;
-        if unsafe (*w).fiber != null && !unsafe (*w).is_root {
-            unsafe DeleteFiber((*w).fiber);
+        if (*w).fiber != null && !(*w).is_root {
+            DeleteFiber((*w).fiber);
         }
-        unsafe (*w).fiber = null;
+        (*w).fiber = null;
     }
 }
 
@@ -2582,17 +2571,17 @@ pub unsafe fn sc_rt_ctx_init(ctx: *mut void, stack: *mut void, size: usize, entr
     let c = ctx as *mut Ctx;
     // The frame below the stack's end rounded down to 16 bytes, reached from `stack` itself.
     let below = size - (stack as usize + size & 15);
-    let f = (unsafe (stack as *mut u8 + (below - CTX_FRAME * 8))) as *mut *mut void;
+    let f = (stack as *mut u8 + (below - CTX_FRAME * 8)) as *mut *mut void;
     for i in 0..CTX_FRAME {
-        unsafe f[i] = null;
+        f[i] = null;
     }
     let body = CodeBits { entry: entry };
     let tramp = CodeBits { tramp: sc_ctx_entry };
     forge(f, body.p, arg, tramp.p);
     // The ONLY reader of this frame is the switch, which the optimizer cannot see: it would otherwise
     // delete these stores as dead, and the coroutine would resume into a frame of zeros.
-    unsafe sc_sys_keep(f);
-    unsafe (*c).sp = f;
+    sc_sys_keep(f);
+    (*c).sp = f;
 }
 
 /// Arm `ctx` to run `entry(arg)` on `stack` (`size` bytes); the first `sc_rt_ctx_switch` into it starts
@@ -2629,22 +2618,22 @@ pub unsafe fn sc_rt_ctx_init(ctx: *mut void, stack: *mut void, size: usize, entr
 pub unsafe fn sc_rt_ctx_switch(from: *mut void, to: *mut void) {
     if PLATFORM == Platform::Windows && ARCH == Arch::AArch64 {
         let wf = from as *mut FiberCtx;
-        if unsafe (*wf).fiber == null {
+        if (*wf).fiber == null {
             // The first switch away from a thread makes the thread a fiber.
-            unsafe (*wf).fiber = unsafe ConvertThreadToFiber(null);
-            unsafe (*wf).is_root = true;
+            (*wf).fiber = ConvertThreadToFiber(null);
+            (*wf).is_root = true;
         }
-        unsafe SwitchToFiber((*(to as *mut FiberCtx)).fiber);
+        SwitchToFiber((*(to as *mut FiberCtx)).fiber);
         return;
     }
     let f = from as *mut Ctx;
     let t = to as *mut Ctx;
-    unsafe sc_ctx_swap(&mut (*f).sp, (*t).sp);
+    sc_ctx_swap(&mut (*f).sp, (*t).sp);
 }
 
 /// Release a context from `sc_rt_ctx_alloc`.
 @platform(!wasm)
 pub unsafe const fn sc_rt_ctx_free(ctx: *mut void) {
-    unsafe sc_rt_ctx_drop(ctx);
-    unsafe stdlib::free(ctx);
+    sc_rt_ctx_drop(ctx);
+    stdlib::free(ctx);
 }

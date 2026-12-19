@@ -489,7 +489,7 @@ extend str {
         if suffix.len == 0 {
             return true;
         }
-        return unsafe memcmp(unsafe (self.ptr + (self.len - suffix.len)), suffix.ptr, suffix.len) == 0;
+        return unsafe memcmp(self.ptr + (self.len - suffix.len), suffix.ptr, suffix.len) == 0;
     }
 
     /// First index of byte `byte`, or -1 if absent.
@@ -533,7 +533,7 @@ extend str {
         }
         let last = self.len - needle.len;
         for i in 0..=last {
-            if unsafe memcmp(unsafe (self.ptr + i), needle.ptr, needle.len) == 0 {
+            if unsafe memcmp(self.ptr + i, needle.ptr, needle.len) == 0 {
                 return i as isize;
             }
         }

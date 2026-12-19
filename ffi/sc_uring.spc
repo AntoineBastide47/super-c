@@ -463,12 +463,12 @@ static_assert(sizeof(StatxBuf) == 256, "StatxBuf ABI mismatch");
 
 @platform(linux)
 pub unsafe fn sys_setup(entries: u32, p: *mut IoUringParams) i32 {
-    return (unsafe syscall(SYS_IO_URING_SETUP, entries as stdlib::c_long, p)) as i32;
+    return syscall(SYS_IO_URING_SETUP, entries as stdlib::c_long, p) as i32;
 }
 
 @platform(linux)
 pub unsafe fn sys_enter(fd: i32, to_submit: u32, min_complete: u32, flags: u32, arg: *const void, argsz: usize) i32 {
-    return (unsafe syscall(
+    return syscall(
         SYS_IO_URING_ENTER,
         fd as stdlib::c_long,
         to_submit as stdlib::c_long,
@@ -476,18 +476,18 @@ pub unsafe fn sys_enter(fd: i32, to_submit: u32, min_complete: u32, flags: u32, 
         flags as stdlib::c_long,
         arg,
         argsz as stdlib::c_long,
-    )) as i32;
+    ) as i32;
 }
 
 @platform(linux)
 pub unsafe fn sys_register(fd: i32, opcode: u32, arg: *const void, nr_args: u32) i32 {
-    return (unsafe syscall(
+    return syscall(
         SYS_IO_URING_REGISTER,
         fd as stdlib::c_long,
         opcode as stdlib::c_long,
         arg,
         nr_args as stdlib::c_long,
-    )) as i32;
+    ) as i32;
 }
 
 // ---- Mapped ring handle ----------------------------------------------------------------------------------
@@ -565,11 +565,11 @@ fn map_failed(p: *mut void) bool {
 @platform(linux)
 pub unsafe fn sc_uring_probe_caps() u32 {
     let mut caps: u32 = 0;
-    let mut p = unsafe Reflect::zeroed::<IoUringParams>();
+    let mut p = Reflect::zeroed::<IoUringParams>();
     let mut fd: i32 = -1;
     // Try newest optimal single-issuer + deferred taskrun flags first (Linux 6.0+).
     p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_COOP_TASKRUN;
-    fd = unsafe sys_setup(8, &mut p);
+    fd = sys_setup(8, &mut p);
     if fd >= 0 {
         caps = caps | CAP_SINGLE_ISSUER | CAP_DEFER_TASKRUN | CAP_COOP_TASKRUN;
     } else {
@@ -577,14 +577,14 @@ pub unsafe fn sc_uring_probe_caps() u32 {
         if e == ENOSYS || e == EPERM {
             return 0;
         }
-        p = unsafe Reflect::zeroed::<IoUringParams>();
+        p = Reflect::zeroed::<IoUringParams>();
         p.flags = IORING_SETUP_COOP_TASKRUN;
-        fd = unsafe sys_setup(8, &mut p);
+        fd = sys_setup(8, &mut p);
         if fd >= 0 {
             caps = caps | CAP_COOP_TASKRUN;
         } else {
-            p = unsafe Reflect::zeroed::<IoUringParams>();
-            fd = unsafe sys_setup(8, &mut p);
+            p = Reflect::zeroed::<IoUringParams>();
+            fd = sys_setup(8, &mut p);
             if fd < 0 {
                 return 0;
             }
@@ -601,8 +601,8 @@ pub unsafe fn sc_uring_probe_caps() u32 {
         caps = caps | CAP_FAST_POLL;
     }
     // Query supported opcodes via IORING_REGISTER_PROBE.
-    let pr = unsafe Reflect::zeroed::<IoUringProbe>();
-    if unsafe sys_register(fd, IORING_REGISTER_PROBE, (&pr) as *const IoUringProbe, 64) == 0 {
+    let pr = Reflect::zeroed::<IoUringProbe>();
+    if sys_register(fd, IORING_REGISTER_PROBE, (&pr) as *const IoUringProbe, 64) == 0 {
         let lim = pr.last_op as usize + 1;
         let n = if lim < 64 {
             lim
@@ -626,7 +626,7 @@ pub unsafe fn sc_uring_probe_caps() u32 {
             caps = caps | CAP_PBUF_RING | CAP_MULTISHOT;
         }
     }
-    let _ = unsafe unistd::close(fd);
+    let _ = unistd::close(fd);
     return caps;
 }
 
@@ -634,12 +634,12 @@ pub unsafe fn sc_uring_probe_caps() u32 {
 /// Must be called on the thread that will own and issue to the ring when `CAP_SINGLE_ISSUER` is active.
 @platform(linux)
 pub unsafe fn sc_uring_init(r: *mut Uring, sq_entries: u32, cq_entries: u32, caps: u32) i32 {
-    unsafe {
+    {
         *r = Reflect::zeroed::<Uring>();
         (*r).ring_fd = -1;
         (*r).wake_efd = -1;
     }
-    let mut p = unsafe Reflect::zeroed::<IoUringParams>();
+    let mut p = Reflect::zeroed::<IoUringParams>();
     let mut flags: u32 = IORING_SETUP_CLAMP;
     if cq_entries > sq_entries {
         flags = flags | IORING_SETUP_CQSIZE;
@@ -651,26 +651,26 @@ pub unsafe fn sc_uring_init(r: *mut Uring, sq_entries: u32, cq_entries: u32, cap
         flags = flags | IORING_SETUP_COOP_TASKRUN;
     }
     p.flags = flags;
-    let mut fd = unsafe sys_setup(sq_entries, &mut p);
+    let mut fd = sys_setup(sq_entries, &mut p);
     if fd < 0 {
         // Fallback without optional flags if a sandbox or older kernel rejects one.
-        p = unsafe Reflect::zeroed::<IoUringParams>();
+        p = Reflect::zeroed::<IoUringParams>();
         if cq_entries > sq_entries {
             p.flags = IORING_SETUP_CQSIZE;
             p.cq_entries = cq_entries;
         }
-        fd = unsafe sys_setup(sq_entries, &mut p);
+        fd = sys_setup(sq_entries, &mut p);
         if fd < 0 {
-            p = unsafe Reflect::zeroed::<IoUringParams>();
-            fd = unsafe sys_setup(sq_entries, &mut p);
+            p = Reflect::zeroed::<IoUringParams>();
+            fd = sys_setup(sq_entries, &mut p);
             if fd < 0 {
                 return -1;
             }
         }
     }
-    let efd = unsafe eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    let efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if efd < 0 {
-        let _ = unsafe unistd::close(fd);
+        let _ = unistd::close(fd);
         return -1;
     }
     let sq_ring_sz = p.sq_off.array as usize + p.sq_entries as usize * sizeof(u32);
@@ -681,45 +681,38 @@ pub unsafe fn sc_uring_init(r: *mut Uring, sq_entries: u32, cq_entries: u32, cap
     } else {
         sq_ring_sz
     };
-    let sq_ptr = unsafe mmap(null, map_sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+    let sq_ptr = mmap(null, map_sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
     if map_failed(sq_ptr) {
-        let _ = unsafe unistd::close(efd);
-        let _ = unsafe unistd::close(fd);
+        let _ = unistd::close(efd);
+        let _ = unistd::close(fd);
         return -1;
     }
     let cq_ptr = if single {
         sq_ptr
     } else {
-        let cp = unsafe mmap(
-            null,
-            cq_ring_sz,
-            PROT_READ | PROT_WRITE,
-            MAP_SHARED | MAP_POPULATE,
-            fd,
-            IORING_OFF_CQ_RING,
-        );
+        let cp = mmap(null, cq_ring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
         if map_failed(cp) {
-            let _ = unsafe munmap(sq_ptr, map_sq_sz);
-            let _ = unsafe unistd::close(efd);
-            let _ = unsafe unistd::close(fd);
+            let _ = munmap(sq_ptr, map_sq_sz);
+            let _ = unistd::close(efd);
+            let _ = unistd::close(fd);
             return -1;
         }
         cp
     };
     let sqes_sz = p.sq_entries as usize * sizeof(IoUringSqe);
-    let sqes_ptr = unsafe mmap(null, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+    let sqes_ptr = mmap(null, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
     if map_failed(sqes_ptr) {
         if !single {
-            let _ = unsafe munmap(cq_ptr, cq_ring_sz);
+            let _ = munmap(cq_ptr, cq_ring_sz);
         }
-        let _ = unsafe munmap(sq_ptr, map_sq_sz);
-        let _ = unsafe unistd::close(efd);
-        let _ = unsafe unistd::close(fd);
+        let _ = munmap(sq_ptr, map_sq_sz);
+        let _ = unistd::close(efd);
+        let _ = unistd::close(fd);
         return -1;
     }
     let sq_base = sq_ptr as *mut u8;
     let cq_base = cq_ptr as *mut u8;
-    unsafe {
+    {
         (*r).ring_fd = fd;
         (*r).wake_efd = efd;
         (*r).features = p.features;
@@ -763,7 +756,7 @@ pub unsafe fn sc_uring_destroy(r: *mut Uring) {
     if r == null {
         return;
     }
-    unsafe {
+    {
         if (*r).sqes != null {
             let _ = munmap((*r).sqes, (*r).sqes_sz);
             (*r).sqes = null;
@@ -790,7 +783,7 @@ pub unsafe fn sc_uring_destroy(r: *mut Uring) {
 /// Acquire the next free SQE slot, zero-initialized, or null if the SQ is full.
 @platform(linux)
 pub unsafe fn sc_uring_get_sqe(r: *mut Uring) *mut IoUringSqe {
-    unsafe {
+    {
         let head = atomic::load_u32((*r).sq_head, 1); // Acquire
         let tail = (*r).sq_local_tail;
         if tail.wrapping_sub(head) >= (*r).sq_entries {
@@ -810,22 +803,22 @@ pub unsafe fn sc_uring_get_sqe(r: *mut Uring) *mut IoUringSqe {
 /// `timeout_ns`, 0 = wait indefinitely when `has_timeout` is false).
 @platform(linux)
 pub unsafe fn sc_uring_submit_and_wait(r: *mut Uring, min_complete: u32, has_timeout: bool, timeout_ns: u64) i32 {
-    let to_submit = unsafe (*r).pending_sqes;
+    let to_submit = (*r).pending_sqes;
     if to_submit > 0 {
-        unsafe atomic::store_u32((*r).sq_tail, (*r).sq_local_tail, 2); // Release
-        unsafe (*r).pending_sqes = 0;
+        atomic::store_u32((*r).sq_tail, (*r).sq_local_tail, 2); // Release
+        (*r).pending_sqes = 0;
     }
     let mut flags: u32 = 0;
     if min_complete > 0 {
         flags = flags | IORING_ENTER_GETEVENTS;
-    } else if (unsafe atomic::load_u32((*r).sq_flags, 1) & (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN)) != 0 {
+    } else if (atomic::load_u32((*r).sq_flags, 1) & (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN)) != 0 {
         // Reap deferred taskrun / overflow completions even on a non-blocking poll.
         flags = flags | IORING_ENTER_GETEVENTS;
     }
     if to_submit == 0 && flags == 0 {
         return 0;
     }
-    if has_timeout && min_complete > 0 && (unsafe (*r).features & IORING_FEAT_EXT_ARG) != 0 {
+    if has_timeout && min_complete > 0 && ((*r).features & IORING_FEAT_EXT_ARG) != 0 {
         let ts = KernelTimespec {
             tv_sec: (timeout_ns / 1000000000u64) as i64,
             tv_nsec: (timeout_ns % 1000000000u64) as i64,
@@ -837,7 +830,7 @@ pub unsafe fn sc_uring_submit_and_wait(r: *mut Uring, min_complete: u32, has_tim
             ts: (((&ts) as *const KernelTimespec) as usize) as u64,
         };
         loop {
-            let rc = unsafe sys_enter(
+            let rc = sys_enter(
                 (*r).ring_fd,
                 to_submit,
                 min_complete,
@@ -851,7 +844,7 @@ pub unsafe fn sc_uring_submit_and_wait(r: *mut Uring, min_complete: u32, has_tim
             let e = errno::errno();
             if e == EINTR {
                 // Retry wait without resubmitting already-consumed SQEs.
-                return unsafe sc_uring_wait_only(r, min_complete, has_timeout, timeout_ns);
+                return sc_uring_wait_only(r, min_complete, has_timeout, timeout_ns);
             }
             if e == ETIME || e == EAGAIN {
                 return 0;
@@ -860,13 +853,13 @@ pub unsafe fn sc_uring_submit_and_wait(r: *mut Uring, min_complete: u32, has_tim
         }
     }
     loop {
-        let rc = unsafe sys_enter((*r).ring_fd, to_submit, min_complete, flags, null, 0);
+        let rc = sys_enter((*r).ring_fd, to_submit, min_complete, flags, null, 0);
         if rc >= 0 {
             return rc;
         }
         let e = errno::errno();
         if e == EINTR {
-            return unsafe sc_uring_wait_only(r, min_complete, false, 0);
+            return sc_uring_wait_only(r, min_complete, false, 0);
         }
         if e == EAGAIN || e == ETIME {
             return 0;
@@ -880,7 +873,7 @@ unsafe fn sc_uring_wait_only(r: *mut Uring, min_complete: u32, has_timeout: bool
     if min_complete == 0 {
         return 0;
     }
-    if has_timeout && (unsafe (*r).features & IORING_FEAT_EXT_ARG) != 0 {
+    if has_timeout && ((*r).features & IORING_FEAT_EXT_ARG) != 0 {
         let ts = KernelTimespec {
             tv_sec: (timeout_ns / 1000000000u64) as i64,
             tv_nsec: (timeout_ns % 1000000000u64) as i64,
@@ -892,7 +885,7 @@ unsafe fn sc_uring_wait_only(r: *mut Uring, min_complete: u32, has_timeout: bool
             ts: (((&ts) as *const KernelTimespec) as usize) as u64,
         };
         loop {
-            let rc = unsafe sys_enter(
+            let rc = sys_enter(
                 (*r).ring_fd,
                 0,
                 min_complete,
@@ -914,7 +907,7 @@ unsafe fn sc_uring_wait_only(r: *mut Uring, min_complete: u32, has_timeout: bool
         }
     }
     loop {
-        let rc = unsafe sys_enter((*r).ring_fd, 0, min_complete, IORING_ENTER_GETEVENTS, null, 0);
+        let rc = sys_enter((*r).ring_fd, 0, min_complete, IORING_ENTER_GETEVENTS, null, 0);
         if rc >= 0 {
             return rc;
         }
@@ -932,7 +925,7 @@ unsafe fn sc_uring_wait_only(r: *mut Uring, min_complete: u32, has_timeout: bool
 /// Number of completed CQEs currently ready in the CQ ring without entering the kernel.
 @platform(linux)
 pub unsafe fn sc_uring_cq_ready(r: *mut Uring) u32 {
-    unsafe {
+    {
         let head = *(*r).cq_head;
         let tail = atomic::load_u32((*r).cq_tail, 1); // Acquire
         return tail.wrapping_sub(head);
@@ -942,7 +935,7 @@ pub unsafe fn sc_uring_cq_ready(r: *mut Uring) u32 {
 /// Pop one CQE from the CQ ring into `out`. Returns true if a CQE was popped.
 @platform(linux)
 pub unsafe fn sc_uring_peek_cqe(r: *mut Uring, out: *mut IoUringCqe) bool {
-    unsafe {
+    {
         let head = *(*r).cq_head;
         let tail = atomic::load_u32((*r).cq_tail, 1); // Acquire
         if head == tail {
@@ -961,9 +954,9 @@ pub unsafe fn sc_uring_wake(r: *mut Uring) {
     if r == null {
         return;
     }
-    if unsafe atomic::swap_i32(&mut (*r).wake_pending, 1, 4) == 0 {
+    if atomic::swap_i32(&mut (*r).wake_pending, 1, 4) == 0 {
         let v: u64 = 1;
-        let _ = unsafe unistd::write((*r).wake_efd, (&v) as *const u64, sizeof(u64));
+        let _ = unistd::write((*r).wake_efd, (&v) as *const u64, sizeof(u64));
     }
 }
 
@@ -973,36 +966,36 @@ pub unsafe fn sc_uring_wake(r: *mut Uring) {
 @platform(linux)
 pub unsafe fn sc_uring_drain_wake(r: *mut Uring) {
     let mut v: u64 = 0;
-    let _ = unsafe unistd::read((*r).wake_efd, (&mut v) as *mut u64, sizeof(u64));
-    unsafe atomic::store_i32(&mut (*r).wake_pending, 0, 4);
+    let _ = unistd::read((*r).wake_efd, (&mut v) as *mut u64, sizeof(u64));
+    atomic::store_i32(&mut (*r).wake_pending, 0, 4);
 }
 
 // ---- Registration helpers --------------------------------------------------------------------------------
 
 @platform(linux)
 pub unsafe fn sc_uring_register_buffers(r: *mut Uring, iovs: *const Iovec, count: u32) i32 {
-    return unsafe sys_register((*r).ring_fd, IORING_REGISTER_BUFFERS, iovs, count);
+    return sys_register((*r).ring_fd, IORING_REGISTER_BUFFERS, iovs, count);
 }
 
 @platform(linux)
 pub unsafe fn sc_uring_unregister_buffers(r: *mut Uring) i32 {
-    return unsafe sys_register((*r).ring_fd, IORING_UNREGISTER_BUFFERS, null, 0);
+    return sys_register((*r).ring_fd, IORING_UNREGISTER_BUFFERS, null, 0);
 }
 
 @platform(linux)
 pub unsafe fn sc_uring_register_files(r: *mut Uring, fds: *const i32, count: u32) i32 {
-    return unsafe sys_register((*r).ring_fd, IORING_REGISTER_FILES, fds, count);
+    return sys_register((*r).ring_fd, IORING_REGISTER_FILES, fds, count);
 }
 
 @platform(linux)
 pub unsafe fn sc_uring_unregister_files(r: *mut Uring) i32 {
-    return unsafe sys_register((*r).ring_fd, IORING_UNREGISTER_FILES, null, 0);
+    return sys_register((*r).ring_fd, IORING_UNREGISTER_FILES, null, 0);
 }
 
 @platform(linux)
 pub unsafe fn sc_uring_register_files_update(r: *mut Uring, offset: u32, fds: *const i32, count: u32) i32 {
     let upd = IoUringFilesUpdate { offset: offset, resv: 0, fds: (fds as usize) as u64 };
-    return unsafe sys_register((*r).ring_fd, IORING_REGISTER_FILES_UPDATE, (&upd) as *const IoUringFilesUpdate, count);
+    return sys_register((*r).ring_fd, IORING_REGISTER_FILES_UPDATE, (&upd) as *const IoUringFilesUpdate, count);
 }
 
 /// Allocate page-aligned memory for a provided buffer ring (`ring_entries` must be a power of two) and
@@ -1012,7 +1005,7 @@ pub unsafe fn sc_uring_setup_pbuf_ring(r: *mut Uring, ring_entries: u32, bgid: u
     let bytes = ring_entries as usize * sizeof(IoUringBuf);
     let page = 4096usize;
     let map_sz = (bytes + page - 1) / page * page;
-    let mem = unsafe mmap(null, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    let mem = mmap(null, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if map_failed(mem) {
         return null;
     }
@@ -1023,8 +1016,8 @@ pub unsafe fn sc_uring_setup_pbuf_ring(r: *mut Uring, ring_entries: u32, bgid: u
         flags: 0,
         resv: [0u64; 3],
     };
-    if unsafe sys_register((*r).ring_fd, IORING_REGISTER_PBUF_RING, (&reg) as *const IoUringBufReg, 1) != 0 {
-        let _ = unsafe munmap(mem, map_sz);
+    if sys_register((*r).ring_fd, IORING_REGISTER_PBUF_RING, (&reg) as *const IoUringBufReg, 1) != 0 {
+        let _ = munmap(mem, map_sz);
         return null;
     }
     return mem as *mut IoUringBuf;
@@ -1036,18 +1029,18 @@ pub unsafe fn sc_uring_free_pbuf_ring(r: *mut Uring, ring: *mut IoUringBuf, ring
         return;
     }
     let reg = IoUringBufReg { ring_addr: 0, ring_entries: 0, bgid: bgid, flags: 0, resv: [0u64; 3] };
-    let _ = unsafe sys_register((*r).ring_fd, IORING_UNREGISTER_PBUF_RING, (&reg) as *const IoUringBufReg, 1);
+    let _ = sys_register((*r).ring_fd, IORING_UNREGISTER_PBUF_RING, (&reg) as *const IoUringBufReg, 1);
     let bytes = ring_entries as usize * sizeof(IoUringBuf);
     let page = 4096usize;
     let map_sz = (bytes + page - 1) / page * page;
-    let _ = unsafe munmap(ring, map_sz);
+    let _ = munmap(ring, map_sz);
 }
 
 /// Add one buffer `(addr, len, bid)` to a provided buffer ring at `tail_val` (before advancing tail).
 @platform(linux)
 pub unsafe fn sc_uring_pbuf_ring_add(ring: *mut IoUringBuf, mask: u16, tail_val: u16, addr: *mut u8, len: u32, bid: u16) {
-    let slot = unsafe (ring + (tail_val & mask) as usize);
-    unsafe {
+    let slot = ring + (tail_val & mask) as usize;
+    {
         (*slot).addr = (addr as usize) as u64;
         (*slot).len = len;
         (*slot).bid = bid;
@@ -1058,5 +1051,5 @@ pub unsafe fn sc_uring_pbuf_ring_add(ring: *mut IoUringBuf, mask: u16, tail_val:
 @platform(linux)
 pub unsafe fn sc_uring_pbuf_ring_advance(ring: *mut IoUringBuf, new_tail: u16) {
     let hdr = ring as *mut IoUringBufRingHeader;
-    unsafe atomic::store_u16(&mut (*hdr).tail, new_tail, 2); // Release
+    atomic::store_u16(&mut (*hdr).tail, new_tail, 2); // Release
 }

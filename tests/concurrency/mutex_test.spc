@@ -29,12 +29,12 @@ struct Payload {
 
 extend Payload as Free {
     pub fn free(self: &mut Payload) {
-        let _ = unsafe atomic::add_i64(&mut unsafe G_FREES, 1, 0);
+        let _ = unsafe atomic::add_i64(&mut G_FREES, 1, 0);
     }
 }
 
 fn frees() i64 {
-    return unsafe atomic::load_i64(&mut unsafe G_FREES, 1);
+    return unsafe atomic::load_i64(&mut G_FREES, 1);
 }
 
 struct Base {
@@ -43,7 +43,7 @@ struct Base {
 
 @test_init
 fn fresh_counters() Base {
-    unsafe atomic::store_i64(&mut unsafe G_FREES, 0, 0);
+    unsafe atomic::store_i64(&mut G_FREES, 0, 0);
     return Base { cancelled: rt::cancelled_tasks() };
 }
 
@@ -190,11 +190,11 @@ fn the_guard_hands_back_the_payload_exactly_once(fx: &mut Base) {
 static mut G_AFTER: i64 = 0;
 
 fn after_mark() {
-    let _ = unsafe atomic::add_i64(&mut unsafe G_AFTER, 1, 0);
+    let _ = unsafe atomic::add_i64(&mut G_AFTER, 1, 0);
 }
 
 fn afters() i64 {
-    return unsafe atomic::load_i64(&mut unsafe G_AFTER, 1);
+    return unsafe atomic::load_i64(&mut G_AFTER, 1);
 }
 
 // Take the lock on a task and keep it until `release` says otherwise, so anything else that asks for it
@@ -225,7 +225,7 @@ fn hold_until(m: &arc::Arc<sync::Mutex<i64>>, release: &arc::Arc<atomics::Atomic
 @test
 fn a_cancelled_acquisition_holds_no_lock(fx: &mut Base) {
     rt::set_worker_count(4);
-    unsafe atomic::store_i64(&mut unsafe G_AFTER, 0, 0);
+    unsafe atomic::store_i64(&mut G_AFTER, 0, 0);
     let kch = chan::Channel::<rt::TaskKey>::bounded(1);
     let ktx = kch.sender();
     let krx = kch.receiver();
@@ -337,7 +337,7 @@ fn a_cancel_after_the_wake_claim_passes_the_release_on(fx: &mut Base) {
 @test
 fn a_plain_acquisition_is_not_a_cancellation_point(fx: &mut Base) {
     rt::set_worker_count(4);
-    unsafe atomic::store_i64(&mut unsafe G_AFTER, 0, 0);
+    unsafe atomic::store_i64(&mut G_AFTER, 0, 0);
     let kch = chan::Channel::<rt::TaskKey>::bounded(1);
     let ktx = kch.sender();
     let krx = kch.receiver();
@@ -388,7 +388,7 @@ fn a_plain_acquisition_is_not_a_cancellation_point(fx: &mut Base) {
 @test
 fn repeated_cancellation_leaves_the_lock_usable(fx: &mut Base) {
     rt::set_worker_count(4);
-    unsafe atomic::store_i64(&mut unsafe G_AFTER, 0, 0);
+    unsafe atomic::store_i64(&mut G_AFTER, 0, 0);
     let m = arc::Arc::<sync::Mutex<i64>>::new(sync::Mutex::<i64>::new(0));
     let release = counter();
     let holder = sync::WaitGroup::new();

@@ -277,24 +277,24 @@ pub struct ChunkJob {
 pub unsafe fn next_range(ce: *mut ChunkEnv, lo: &mut usize, hi: &mut usize) bool
     ensures |ok| ok ==> *lo < *hi
 {
-    let b = unsafe (*ce).batch;
-    if unsafe (*b).mode == 0 {
-        if unsafe (*ce).lo >= unsafe (*ce).hi {
+    let b = (*ce).batch;
+    if (*b).mode == 0 {
+        if (*ce).lo >= (*ce).hi {
             return false;
         }
-        *lo = unsafe (*ce).lo;
-        *hi = unsafe (*ce).hi;
+        *lo = (*ce).lo;
+        *hi = (*ce).hi;
         // One-shot.
-        unsafe (*ce).lo = unsafe (*ce).hi;
+        (*ce).lo = (*ce).hi;
         return true;
     }
-    let cur = &unsafe (*b).cursor;
-    let grain = unsafe (*b).grain;
-    let end = unsafe (*b).end;
+    let cur = &(*b).cursor;
+    let grain = (*b).grain;
+    let end = (*b).end;
     if grain == 0 {
         return false;
     }
-    if unsafe (*b).mode == 1 {
+    if (*b).mode == 1 {
         let start = cur.fetch_add(grain, atomics::MemoryOrder::Relaxed);
         if start >= end {
             return false;
@@ -307,7 +307,7 @@ pub unsafe fn next_range(ce: *mut ChunkEnv, lo: &mut usize, hi: &mut usize) bool
         *hi = stop;
         return true;
     }
-    let nw = unsafe (*b).nw;
+    let nw = (*b).nw;
     if nw == 0 || nw > usize::MAX / 2 {
         return false;
     }
@@ -339,49 +339,49 @@ pub unsafe fn next_range(ce: *mut ChunkEnv, lo: &mut usize, hi: &mut usize) bool
 pub unsafe fn finish(ce: *mut ChunkEnv)
     panics if true
 {
-    let l = unsafe (*(*ce).batch).latch;
+    let l = (*(*ce).batch).latch;
     if l == null {
         // Ran inline: the caller is this thread.
         return;
     }
-    if likely(unsafe (*l).left.fetch_sub(1, atomics::MemoryOrder::AcqRel) != 1) {
+    if likely((*l).left.fetch_sub(1, atomics::MemoryOrder::AcqRel) != 1) {
         return;
     }
-    let prev = unsafe atomic::swap_i32(&mut (*l).waiter, LATCH_DONE, 4);
+    let prev = atomic::swap_i32(&mut (*l).waiter, LATCH_DONE, 4);
     if prev == LATCH_CORO {
-        let co = unsafe (*l).co;
-        let tok = unsafe (*l).token;
-        unsafe runtime::wake(co, tok);
+        let co = (*l).co;
+        let tok = (*l).token;
+        runtime::wake(co, tok);
     } else if prev == LATCH_OS {
-        let word = &mut unsafe (*l).oswake;
-        unsafe atomic::store_i32(word, 1, 2);
-        unsafe sc_runtime::sc_rt_unpark_one(word);
+        let word = &mut (*l).oswake;
+        atomic::store_i32(word, 1, 2);
+        sc_runtime::sc_rt_unpark_one(word);
     }
 }
 
 unsafe fn latch_commit_coro(arg: *mut void) {
     let l = arg as *mut Latch;
-    if !unsafe atomic::cas_i32(&mut (*l).waiter, LATCH_ACTIVE, LATCH_CORO, false, 4, 1) {
-        let co = unsafe (*l).co;
-        let tok = unsafe (*l).token;
-        unsafe runtime::wake(co, tok);
+    if !atomic::cas_i32(&mut (*l).waiter, LATCH_ACTIVE, LATCH_CORO, false, 4, 1) {
+        let co = (*l).co;
+        let tok = (*l).token;
+        runtime::wake(co, tok);
     }
 }
 
 unsafe fn latch_wait(l: *mut Latch) {
     let co = runtime::current();
     if co != null {
-        let tok = unsafe runtime::park_begin(co);
-        unsafe (*l).co = co;
-        unsafe (*l).token = tok;
+        let tok = runtime::park_begin(co);
+        (*l).co = co;
+        (*l).token = tok;
         // Masked (`cancellable = false`): chunks write into this frame, so the join must never unwind early.
-        let _ = unsafe runtime::park_current(tok, latch_commit_coro, l, false);
-        unsafe runtime::park_done(co);
+        let _ = runtime::park_current(tok, latch_commit_coro, l, false);
+        runtime::park_done(co);
         return;
     }
     let mut spins: i32 = 0;
     while spins < LATCH_OS_SPINS {
-        if unsafe atomic::load_i32(&mut (*l).waiter, 1) == LATCH_DONE {
+        if atomic::load_i32(&mut (*l).waiter, 1) == LATCH_DONE {
             return;
         }
         sc_runtime::sc_rt_cpu_relax();
@@ -389,9 +389,9 @@ unsafe fn latch_wait(l: *mut Latch) {
     }
     runtime::ext_wait_enter();
     runtime::replay_release();
-    if unsafe atomic::cas_i32(&mut (*l).waiter, LATCH_ACTIVE, LATCH_OS, false, 4, 1) {
-        while unsafe atomic::load_i32(&mut (*l).oswake, 1) == 0 {
-            unsafe sc_runtime::sc_rt_park(&mut (*l).oswake, 0, -1);
+    if atomic::cas_i32(&mut (*l).waiter, LATCH_ACTIVE, LATCH_OS, false, 4, 1) {
+        while atomic::load_i32(&mut (*l).oswake, 1) == 0 {
+            sc_runtime::sc_rt_park(&mut (*l).oswake, 0, -1);
         }
     }
     runtime::ext_wait_leave();
@@ -470,10 +470,10 @@ unsafe fn init_partition_rest(
         assert at as int + n as int == partition_lo(total, nchunks, i + 1) && n >= 1 && n <= total - at by {};
         let hi = at + n;
         assert at < hi && hi <= total by {};
-        let j = unsafe (jobs + (i - 1));
+        let j = jobs + (i - 1);
         let env = ChunkEnv { batch: bp, lo: at, hi: hi, idx: i };
-        unsafe (*j).env = env;
-        runtime::job_init(&mut unsafe (*j).run, entry, &mut unsafe (*j).env);
+        (*j).env = env;
+        runtime::job_init(&mut (*j).run, entry, &mut (*j).env);
         at = hi;
     }
     assert at == total by {};
@@ -486,17 +486,17 @@ unsafe fn run_chunk0_scoped(entry: fn(*mut void) void, ce0: *mut ChunkEnv)
     // Run chunk 0 inline on the caller while workers execute chunks `1..nchunks`. If a plain OS thread had
     // no `alloc::Stack` region before this call, scope any temporary region chunk 0 creates so it is
     // released when chunk 0 finishes rather than pinned to the caller thread until process exit.
-    let scoped_stk = runtime::current() == null && sc_runtime::sc_rt_stk_get() == null && !unsafe TL_INLINE_STK;
+    let scoped_stk = runtime::current() == null && sc_runtime::sc_rt_stk_get() == null && !TL_INLINE_STK;
     if scoped_stk {
-        unsafe TL_INLINE_STK = true;
-        unsafe sc_runtime::sc_rt_stk_enter(null);
+        TL_INLINE_STK = true;
+        sc_runtime::sc_rt_stk_enter(null);
     }
     entry(ce0);
     if scoped_stk {
-        let r = unsafe sc_runtime::sc_rt_stk_leave();
-        unsafe TL_INLINE_STK = false;
+        let r = sc_runtime::sc_rt_stk_leave();
+        TL_INLINE_STK = false;
         if r != null {
-            unsafe sc_runtime::sc_rt_stk_release(r);
+            sc_runtime::sc_rt_stk_release(r);
         }
     }
 }
@@ -565,17 +565,17 @@ unsafe fn dispatch_multi(
     let jobs = if likely(submit_n <= STACK_JOBS) {
         ((&mut stack_buf.value) as *mut Array<ChunkJob, STACK_JOBS>) as *mut ChunkJob
     } else {
-        heap_jobs = (unsafe g.alloc(array_bytes::<ChunkJob>(submit_n), alignof(ChunkJob))) as *mut ChunkJob;
+        heap_jobs = g.alloc(array_bytes::<ChunkJob>(submit_n), alignof(ChunkJob)) as *mut ChunkJob;
         heap_jobs
     };
-    unsafe init_partition_rest(jobs, bp, total, nchunks, c0_n, entry);
-    runtime::submit_jobs(&mut unsafe jobs[0].run, sizeof(ChunkJob), submit_n);
-    unsafe run_chunk0_scoped(entry, &mut ce0);
-    if unsafe atomic::load_i32(&mut latch.waiter, 1) != LATCH_DONE {
-        unsafe latch_wait(&mut latch);
+    init_partition_rest(jobs, bp, total, nchunks, c0_n, entry);
+    runtime::submit_jobs(&mut jobs[0].run, sizeof(ChunkJob), submit_n);
+    run_chunk0_scoped(entry, &mut ce0);
+    if atomic::load_i32(&mut latch.waiter, 1) != LATCH_DONE {
+        latch_wait(&mut latch);
     }
     if unlikely(heap_jobs != null) {
-        unsafe g.dealloc(heap_jobs, submit_n * sizeof(ChunkJob), alignof(ChunkJob));
+        g.dealloc(heap_jobs, submit_n * sizeof(ChunkJob), alignof(ChunkJob));
     }
 }
 
@@ -614,7 +614,7 @@ pub unsafe fn dispatch(total: usize, opts: Options, entry: fn(*mut void) void, s
         entry(&mut ce);
         return;
     }
-    unsafe dispatch_multi(total, nchunks, mode, opts, entry, shared);
+    dispatch_multi(total, nchunks, mode, opts, entry, shared);
 }
 
 // Index-parallel loop.
@@ -629,9 +629,9 @@ pub struct RangeShared<F> {
 /// The `range` chunk trampoline. `pub` for linkage.
 pub unsafe fn range_chunk<F: fn(usize) + Send + Sync>(e: *mut void) {
     let ce = e as *mut ChunkEnv;
-    let sh = (unsafe (*(*ce).batch).shared) as *mut RangeShared<F>;
-    let b = unsafe (*sh).body; // shallow copy: a `fn(..)` body owns nothing, so copies cost and free nothing
-    let base = unsafe (*sh).start;
+    let sh = (*(*ce).batch).shared as *mut RangeShared<F>;
+    let b = (*sh).body; // shallow copy: a `fn(..)` body owns nothing, so copies cost and free nothing
+    let base = (*sh).start;
     let mut lo: usize = 0;
     let mut hi: usize = 0;
     while next_range(ce, &mut lo, &mut hi) {
@@ -687,10 +687,10 @@ pub unsafe fn each_chunk<T, F: fn(&T) + Send + Sync>(e: *mut void)
     panics if true
 {
     let ce = e as *mut ChunkEnv;
-    let sh = (unsafe (*(*ce).batch).shared) as *mut EachShared<T, F>;
-    let b = unsafe (*sh).body;
-    let items = unsafe (*sh).items;
-    let len = unsafe (*sh).len;
+    let sh = (*(*ce).batch).shared as *mut EachShared<T, F>;
+    let b = (*sh).body;
+    let items = (*sh).items;
+    let len = (*sh).len;
     let mut lo: usize = 0;
     let mut hi: usize = 0;
     while next_range(ce, &mut lo, &mut hi) {
@@ -699,7 +699,7 @@ pub unsafe fn each_chunk<T, F: fn(&T) + Send + Sync>(e: *mut void)
         // is supposed to make that impossible; this is what turns "supposed to" into a trap.
         assert(hi <= len, "parallel::each: chunk range past the end of the slice");
         for i in lo..hi {
-            b(&unsafe items[i]);
+            b(&items[i]);
         }
     }
     finish(ce);
@@ -739,10 +739,10 @@ pub unsafe fn each_mut_chunk<T, F: fn(&mut T) + Send + Sync>(e: *mut void)
     panics if true
 {
     let ce = e as *mut ChunkEnv;
-    let sh = (unsafe (*(*ce).batch).shared) as *mut EachMutShared<T, F>;
-    let b = unsafe (*sh).body;
-    let items = unsafe (*sh).items;
-    let len = unsafe (*sh).len;
+    let sh = (*(*ce).batch).shared as *mut EachMutShared<T, F>;
+    let b = (*sh).body;
+    let items = (*sh).items;
+    let len = (*sh).len;
     let mut lo: usize = 0;
     let mut hi: usize = 0;
     while next_range(ce, &mut lo, &mut hi) {
@@ -750,7 +750,7 @@ pub unsafe fn each_mut_chunk<T, F: fn(&mut T) + Send + Sync>(e: *mut void)
         assert(hi <= len, "parallel::each_mut: chunk range past the end of the slice");
         for i in lo..hi {
             // Sound because index ranges never overlap: every element is handed to exactly one chunk.
-            b(&mut unsafe items[i]);
+            b(&mut items[i]);
         }
     }
     finish(ce);
@@ -793,11 +793,11 @@ pub unsafe fn chunks_mut_chunk<T, F: fn([]mut T) + Send + Sync>(e: *mut void)
     panics if true
 {
     let ce = e as *mut ChunkEnv;
-    let sh = (unsafe (*(*ce).batch).shared) as *mut ChunksShared<T, F>;
-    let b = unsafe (*sh).body;
-    let items = unsafe (*sh).items;
-    let total = unsafe (*sh).total;
-    let size = unsafe (*sh).size;
+    let sh = (*(*ce).batch).shared as *mut ChunksShared<T, F>;
+    let b = (*sh).body;
+    let items = (*sh).items;
+    let total = (*sh).total;
+    let size = (*sh).size;
     let mut lo: usize = 0;
     let mut hi: usize = 0;
     while next_range(ce, &mut lo, &mut hi) {
@@ -813,7 +813,7 @@ pub unsafe fn chunks_mut_chunk<T, F: fn([]mut T) + Send + Sync>(e: *mut void)
                 n = total - at;
             }
             // Disjoint by construction: chunk `k` owns exactly `[k*size, k*size + n)`.
-            b(unsafe SliceMut::<T> { ptr: items + at, len: n });
+            b(SliceMut::<T> { ptr: items + at, len: n });
         }
     }
     finish(ce);
@@ -865,20 +865,20 @@ pub struct ReduceShared<T, A, MK, FOLD> {
 /// The `reduce` chunk trampoline: fold this chunk's elements into its own accumulator. `pub` for linkage.
 pub unsafe fn reduce_chunk<T, A, MK: fn() A + Send + Sync, FOLD: fn(A, &T) A + Send + Sync>(e: *mut void) {
     let ce = e as *mut ChunkEnv;
-    let sh = (unsafe (*(*ce).batch).shared) as *mut ReduceShared<T, A, MK, FOLD>;
-    let mk = unsafe (*sh).make;
-    let fd = unsafe (*sh).fold;
-    let items = unsafe (*sh).items;
+    let sh = (*(*ce).batch).shared as *mut ReduceShared<T, A, MK, FOLD>;
+    let mk = (*sh).make;
+    let fd = (*sh).fold;
+    let items = (*sh).items;
     let mut acc = mk();
     let mut lo: usize = 0;
     let mut hi: usize = 0;
     while next_range(ce, &mut lo, &mut hi) {
         for i in lo..hi {
-            acc = fd(acc, &unsafe items[i]);
+            acc = fd(acc, &items[i]);
         }
     }
     // This chunk's slot, written once.
-    unsafe (*sh).out[unsafe (*ce).idx] = acc;
+    (*sh).out[(*ce).idx] = acc;
     finish(ce);
 }
 
@@ -919,7 +919,7 @@ pub fn reduce_with<T, A, MK: fn() A + Send + Sync, FOLD: fn(A, &T) A + Send + Sy
     if nslots == 1 {
         let mut acc = make();
         for i in 0..n {
-            acc = fold(acc, &unsafe items[i]);
+            acc = fold(acc, &items[i]);
         }
         return acc;
     }
@@ -970,11 +970,9 @@ pub unsafe fn section_entry<F: fn() + Send + Sync>(env: *mut void)
     requires Global::owns(env, sizeof(F), alignof(F))
 {
     let pp = env as *mut F;
-    let f = unsafe {
-        pp[0]
-    };
+    let f = pp[0];
     let mut g = Global {};
-    unsafe g.dealloc(env, sizeof(F), alignof(F));
+    g.dealloc(env, sizeof(F), alignof(F));
     f();
 }
 
@@ -1007,13 +1005,13 @@ pub struct SectionsShared {
 /// The `sections` chunk trampoline: non-generic, since the sections are already type-erased.
 pub unsafe fn sections_chunk(e: *mut void) {
     let ce = e as *mut ChunkEnv;
-    let sh = (unsafe (*(*ce).batch).shared) as *mut SectionsShared;
-    let jobs = unsafe (*sh).jobs;
+    let sh = (*(*ce).batch).shared as *mut SectionsShared;
+    let jobs = (*sh).jobs;
     let mut lo: usize = 0;
     let mut hi: usize = 0;
     while next_range(ce, &mut lo, &mut hi) {
         for k in lo..hi {
-            let j = unsafe jobs[k];
+            let j = jobs[k];
             let run = j.entry;
             run(j.env);
         }

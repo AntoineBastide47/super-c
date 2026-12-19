@@ -39,12 +39,12 @@ extern "C" "string.h" {
 /// Address of this thread's errno.
 @platform(wasm)
 pub unsafe fn errno_location() *mut i32 {
-    return unsafe &mut c_errno;
+    return &mut c_errno;
 }
 /// Address of this thread's errno.
 @platform(!wasm)
 pub unsafe fn errno_location() *mut i32 {
-    return unsafe errno_cell();
+    return errno_cell();
 }
 
 /// This thread's current errno value.

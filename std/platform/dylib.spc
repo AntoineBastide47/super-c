@@ -37,7 +37,7 @@ pub struct Library {
 @platform(macos | ios | linux | android)
 pub unsafe fn open(path: str) Result<Library, IoError> {
     let np = path::native(path, IoOp::LoadLibrary)?;
-    let h = unsafe dlfcn::dlopen(np.ptr(), dlfcn::RTLD_NOW | dlfcn::RTLD_LOCAL);
+    let h = dlfcn::dlopen(np.ptr(), dlfcn::RTLD_NOW | dlfcn::RTLD_LOCAL);
     if h == null {
         return Err(IoError::new(IoErrorKind::Other, IoOp::LoadLibrary));
     }
@@ -49,7 +49,7 @@ pub unsafe fn open(path: str) Result<Library, IoError> {
 @platform(windows)
 pub unsafe fn open(path: str) Result<Library, IoError> {
     let np = path::native(path, IoOp::LoadLibrary)?;
-    let h = unsafe LoadLibraryW(np.ptr());
+    let h = LoadLibraryW(np.ptr());
     if h == null {
         return Err(error::last_error(IoOp::LoadLibrary));
     }
@@ -74,7 +74,7 @@ extend Library {
     @platform(macos | ios | linux | android)
     pub unsafe fn symbol(self: &Library, name: str) Result<*mut void, IoError> {
         let n = path::native(name, IoOp::Symbol)?;
-        let p = unsafe dlfcn::dlsym(self.handle, n.ptr());
+        let p = dlfcn::dlsym(self.handle, n.ptr());
         if p == null {
             return Err(IoError::new(IoErrorKind::NotFound, IoOp::Symbol));
         }
@@ -90,7 +90,7 @@ extend Library {
         if name.find_byte(0) >= 0 {
             return Err(IoError::new(IoErrorKind::InvalidInput, IoOp::Symbol));
         }
-        let p = ProcBits { h: unsafe GetProcAddress(self.handle, n.cstr()) }.p;
+        let p = ProcBits { h: GetProcAddress(self.handle, n.cstr()) }.p;
         if p == null {
             return Err(error::last_error(IoOp::Symbol));
         }
@@ -112,7 +112,7 @@ extend Library {
     pub unsafe fn close(self: Library) Result<Unit, IoError> {
         let h = self.handle;
         forget(self);
-        if unsafe dlfcn::dlclose(h) != 0 {
+        if dlfcn::dlclose(h) != 0 {
             return Err(IoError::new(IoErrorKind::Other, IoOp::Close));
         }
         return Ok(Unit {});
@@ -124,7 +124,7 @@ extend Library {
     pub unsafe fn close(self: Library) Result<Unit, IoError> {
         let h = self.handle;
         forget(self);
-        if unsafe FreeLibrary(h) == 0 {
+        if FreeLibrary(h) == 0 {
             return Err(error::last_error(IoOp::Close));
         }
         return Ok(Unit {});

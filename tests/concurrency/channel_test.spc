@@ -28,12 +28,12 @@ struct Payload {
 
 extend Payload as Free {
     pub fn free(self: &mut Payload) {
-        let _ = unsafe atomic::add_i64(&mut unsafe G_FREES, 1, 0);
+        let _ = unsafe atomic::add_i64(&mut G_FREES, 1, 0);
     }
 }
 
 fn frees() i64 {
-    return unsafe atomic::load_i64(&mut unsafe G_FREES, 1);
+    return unsafe atomic::load_i64(&mut G_FREES, 1);
 }
 
 // Wait, bounded, until `frees()` reaches `want`: a deferred signal fires before the task's locals drop.
@@ -57,7 +57,7 @@ struct Base {
 
 @test_init
 fn fresh_counters() Base {
-    unsafe atomic::store_i64(&mut unsafe G_FREES, 0, 0);
+    unsafe atomic::store_i64(&mut G_FREES, 0, 0);
     return Base { cancelled: rt::cancelled_tasks() };
 }
 

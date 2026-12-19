@@ -149,13 +149,13 @@ extend<A: Allocator> PoolState<A> {
     {
         let i = class_index(size, align);
         if unlikely(i >= CLASS_COUNT || size == 0) {
-            return unsafe self.alloc_unpooled(size, align);
+            return self.alloc_unpooled(size, align);
         }
-        let b = unsafe self.take_class(i);
+        let b = self.take_class(i);
         if likely(b != null) {
             return b;
         }
-        return unsafe self.refill(i);
+        return self.refill(i);
     }
 
     @noinline
@@ -168,7 +168,7 @@ extend<A: Allocator> PoolState<A> {
             return ptr::from_addr_mut::<void>(align);
         }
         self.unpooled += size;
-        return unsafe self.upstream.alloc(size, align);
+        return self.upstream.alloc(size, align);
     }
 
     // Class `i` has no free or uncarved block: request its next chunk, keep it, and hand out its first
@@ -184,10 +184,10 @@ extend<A: Allocator> PoolState<A> {
         let k = self.class_chunks(i);
         let bytes = chunk_bytes(i, k);
         let mut up = self.upstream;
-        let base = (unsafe up.alloc(bytes, size)) as *mut u8;
-        let c = unsafe blk::RawBlock::<A>::from_raw(up, base, bytes, size);
-        let cur = unsafe (base + size);
-        let end = unsafe (base + bytes);
+        let base = up.alloc(bytes, size) as *mut u8;
+        let c = blk::RawBlock::<A>::from_raw(up, base, bytes, size);
+        let cur = base + size;
+        let end = base + bytes;
         self.chunks.push(c);
         self.reserved += bytes;
         self.carve_class(i, k + 1, cur, end);
@@ -201,15 +201,15 @@ extend<A: Allocator> PoolState<A> {
         ensures |r| r == null || (r as usize & (POOL_BLOCK_SIZE_MIN << i) - 1) == 0
     {
         return switch i {
-            0 => unsafe self.c0.take(),
-            1 => unsafe self.c1.take(),
-            2 => unsafe self.c2.take(),
-            3 => unsafe self.c3.take(),
-            4 => unsafe self.c4.take(),
-            5 => unsafe self.c5.take(),
-            6 => unsafe self.c6.take(),
-            7 => unsafe self.c7.take(),
-            _ => unsafe self.c8.take(),
+            0 => self.c0.take(),
+            1 => self.c1.take(),
+            2 => self.c2.take(),
+            3 => self.c3.take(),
+            4 => self.c4.take(),
+            5 => self.c5.take(),
+            6 => self.c6.take(),
+            7 => self.c7.take(),
+            _ => self.c8.take(),
         };
     }
 
@@ -219,15 +219,15 @@ extend<A: Allocator> PoolState<A> {
         requires i < CLASS_COUNT && p != null && (p as usize & (POOL_BLOCK_SIZE_MIN << i) - 1) == 0
     {
         switch i {
-            0 => unsafe self.c0.give(p),
-            1 => unsafe self.c1.give(p),
-            2 => unsafe self.c2.give(p),
-            3 => unsafe self.c3.give(p),
-            4 => unsafe self.c4.give(p),
-            5 => unsafe self.c5.give(p),
-            6 => unsafe self.c6.give(p),
-            7 => unsafe self.c7.give(p),
-            _ => unsafe self.c8.give(p),
+            0 => self.c0.give(p),
+            1 => self.c1.give(p),
+            2 => self.c2.give(p),
+            3 => self.c3.give(p),
+            4 => self.c4.give(p),
+            5 => self.c5.give(p),
+            6 => self.c6.give(p),
+            7 => self.c7.give(p),
+            _ => self.c8.give(p),
         }
     }
 
@@ -276,10 +276,10 @@ extend<A: Allocator> PoolState<A> {
         }
         let i = class_index(size, align);
         if unlikely(i >= CLASS_COUNT) {
-            unsafe self.dealloc_unpooled(ptr, size, align);
+            self.dealloc_unpooled(ptr, size, align);
             return;
         }
-        unsafe self.give_class(i, ptr as *mut u8);
+        self.give_class(i, ptr as *mut u8);
     }
 
     @noinline
@@ -291,7 +291,7 @@ extend<A: Allocator> PoolState<A> {
             return;
         }
         self.unpooled -= size;
-        unsafe self.upstream.dealloc(ptr, size, align);
+        self.upstream.dealloc(ptr, size, align);
     }
 
     // Both sizes are above the largest class: the upstream allocator resizes the block.
@@ -303,7 +303,7 @@ extend<A: Allocator> PoolState<A> {
         ensures |r| r != null && (r as usize & align - 1) == 0 && A::owns(r, new_size, align)
     {
         self.unpooled = self.unpooled - old_size + new_size;
-        return unsafe self.upstream.realloc(ptr, old_size, new_size, align);
+        return self.upstream.realloc(ptr, old_size, new_size, align);
     }
 
     unsafe fn realloc(self: &mut Self, ptr: *mut void, old_size: usize, new_size: usize, align: usize) *mut void
@@ -319,19 +319,19 @@ extend<A: Allocator> PoolState<A> {
                 return ptr;
             }
             if oi >= CLASS_COUNT && ni >= CLASS_COUNT {
-                return unsafe self.realloc_unpooled(ptr, old_size, new_size, align);
+                return self.realloc_unpooled(ptr, old_size, new_size, align);
             }
         }
-        let p = unsafe self.alloc(new_size, align);
+        let p = self.alloc(new_size, align);
         let n = if old_size < new_size {
             old_size
         } else {
             new_size
         };
         if n != 0 {
-            unsafe memcpy(p, ptr, n);
+            memcpy(p, ptr, n);
         }
-        unsafe self.dealloc(ptr, old_size, align);
+        self.dealloc(ptr, old_size, align);
         // A step: `p` keeps `alloc`'s facts past the `dealloc`; stated here, the result's clause needs no
         // search over the cases of `dealloc`'s contract.
         assert pool_owns::<A>(p, new_size, align) by {};
@@ -427,17 +427,17 @@ extend<'a, A: Allocator> PoolAlloc<'a, A> as Allocator {
 
     @always_inline
     pub unsafe fn alloc(self: &mut Self, size: usize, align: usize) *mut void {
-        return unsafe (*self.state).alloc(size, align);
+        return (*self.state).alloc(size, align);
     }
 
     @always_inline
     pub unsafe fn realloc(self: &mut Self, ptr: *mut void, old_size: usize, new_size: usize, align: usize) *mut void {
-        return unsafe (*self.state).realloc(ptr, old_size, new_size, align);
+        return (*self.state).realloc(ptr, old_size, new_size, align);
     }
 
     @always_inline
     pub unsafe fn dealloc(self: &mut Self, ptr: *mut void, size: usize, align: usize) {
-        unsafe (*self.state).dealloc(ptr, size, align);
+        (*self.state).dealloc(ptr, size, align);
     }
 }
 

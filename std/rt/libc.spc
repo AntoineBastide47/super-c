@@ -1202,7 +1202,7 @@ const fn copy(d: *mut u8, s: *const u8, n: usize) {
             i += 32;
         }
         while i + 8 <= n {
-            unsafe *((unsafe (d + i)) as *mut u64) = unsafe *((unsafe (s + i)) as *const u64);
+            unsafe *((d + i) as *mut u64) = unsafe *((s + i) as *const u64);
             i += 8;
         }
     } else if ((d as usize ^ s as usize) & 3) == 0 {
@@ -1211,7 +1211,7 @@ const fn copy(d: *mut u8, s: *const u8, n: usize) {
             i += 1;
         }
         while i + 4 <= n {
-            unsafe *((unsafe (d + i)) as *mut u32) = unsafe *((unsafe (s + i)) as *const u32);
+            unsafe *((d + i) as *mut u32) = unsafe *((s + i) as *const u32);
             i += 4;
         }
     }
@@ -1231,7 +1231,7 @@ const fn copy_back(d: *mut u8, s: *const u8, n: usize) {
         }
         while i >= 8 {
             i -= 8;
-            unsafe *((unsafe (d + i)) as *mut u64) = unsafe *((unsafe (s + i)) as *const u64);
+            unsafe *((d + i) as *mut u64) = unsafe *((s + i) as *const u64);
         }
     }
     while i > 0 {
@@ -1249,7 +1249,7 @@ const fn fill(d: *mut u8, c: u8, n: usize) {
     }
     let w = c as u64 * 0x0101010101010101u64;
     while i + 8 <= n {
-        unsafe *((unsafe (d + i)) as *mut u64) = w;
+        unsafe *((d + i) as *mut u64) = w;
         i += 8;
     }
     while i < n {
@@ -4014,13 +4014,7 @@ pub fn readdir(dir: *mut DIR) *mut dirent {
                 let mut d_type = kind;
                 if ino == 0 && strcmp((unsafe (ent + 9)) as *const char, "..".ptr() as *const char) != 0 {
                     let mut fs = zero_filestat();
-                    let e = unsafe sc_wasi_path_filestat_get(
-                        unsafe (*d).fd,
-                        0,
-                        (unsafe (ent + 9)) as *const char,
-                        nl,
-                        &mut fs,
-                    );
+                    let e = unsafe sc_wasi_path_filestat_get((*d).fd, 0, (ent + 9) as *const char, nl, &mut fs);
                     if e != 0 {
                         if e == ENOENT as u16 {
                             unsafe (*d).done += esize;
@@ -4061,13 +4055,7 @@ pub fn readdir(dir: *mut DIR) *mut dirent {
             unsafe (*d).used = unsafe (*d).size;
             unsafe (*d).done = unsafe (*d).size;
             let mut used: usize = 0;
-            let e = unsafe sc_wasi_fd_readdir(
-                unsafe (*d).fd,
-                unsafe (*d).buf,
-                unsafe (*d).size,
-                unsafe (*d).cookie,
-                &mut used,
-            );
+            let e = unsafe sc_wasi_fd_readdir((*d).fd, (*d).buf, (*d).size, (*d).cookie, &mut used);
             if e != 0 {
                 set_errno(e);
                 return null;
@@ -7762,8 +7750,8 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
     }
     // A bias that forces the rounding at `bits`; the bits below go to `frac`.
     if bits < LDBL_MANT_DIG {
-        bias = unsafe copysign(unsafe scalbn(1.0, 2 * LDBL_MANT_DIG - bits - 1), y);
-        frac = unsafe fmod(y, unsafe scalbn(1.0, LDBL_MANT_DIG - bits));
+        bias = unsafe copysign(scalbn(1.0, 2 * LDBL_MANT_DIG - bits - 1), y);
+        frac = unsafe fmod(y, scalbn(1.0, LDBL_MANT_DIG - bits));
         y -= frac;
         y += bias;
     }
@@ -7921,7 +7909,7 @@ fn hexfloat(f: &mut Scan, bits0: i32, emin: i32, sign: i32, pok: bool) f64 {
         }
     }
     if bits < LDBL_MANT_DIG {
-        bias = unsafe copysign(unsafe scalbn(1.0, 32 + LDBL_MANT_DIG - bits - 1), sg);
+        bias = unsafe copysign(scalbn(1.0, 32 + LDBL_MANT_DIG - bits - 1), sg);
     }
     if bits < 32 && y != 0.0 && (x & 1) == 0 {
         x += 1;

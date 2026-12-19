@@ -951,7 +951,7 @@ extend FieldBits {
 }
 
 fn drop_marked_fields<T>(u: &mut Uninit<T>, bits: &FieldBits) {
-    inline for f in Reflect::fields(&mut u.value) {
+    inline for f in Reflect::fields(&mut unsafe u.value) {
         if bits.get(f.index) {
             drop_in_place(&mut f.value);
         }
@@ -959,7 +959,7 @@ fn drop_marked_fields<T>(u: &mut Uninit<T>, bits: &FieldBits) {
 }
 
 fn drop_prefix_fields<T>(u: &mut Uninit<T>, count: usize) {
-    inline for f in Reflect::fields(&mut u.value) {
+    inline for f in Reflect::fields(&mut unsafe u.value) {
         if f.index < count {
             drop_in_place(&mut f.value);
         }
@@ -1059,7 +1059,7 @@ pub fn reflect_encode_bin<T>(v: &T, w: &mut BinWriter) {
 
 fn write_unit_enum_tag<T>(u: &mut Uninit<T>, tag: i32) {
     let sz = Reflect::type_info::<T>().size;
-    let p = ((&mut u.value) as *mut T) as *mut u8;
+    let p = ((&mut unsafe u.value) as *mut T) as *mut u8;
     if sz == 1 {
         unsafe ptr::write_unaligned::<u8>(p, tag as u8);
     } else if sz == 2 {
@@ -1081,7 +1081,7 @@ pub fn reflect_decode_json<'a, T>(r: &mut JsonReader<'a>) Result<T, WireError> {
         let name = r.read_string()?;
         let mut out = Uninit::<T> { none: 0 };
         let mut matched = false;
-        inline for var in Reflect::variants(&out.value) {
+        inline for var in Reflect::variants(&unsafe out.value) {
             let vname = if var.has_meta("rename") {
                 var.meta_str("rename")
             } else {
@@ -1106,7 +1106,7 @@ pub fn reflect_decode_json<'a, T>(r: &mut JsonReader<'a>) Result<T, WireError> {
         let mut out = Uninit::<T> { none: 0 };
         let mut init: usize = 0;
         let mut failed: Option<WireError> = None;
-        inline for f in Reflect::fields(&mut out.value) {
+        inline for f in Reflect::fields(&mut unsafe out.value) {
             if failed.is_none() {
                 if f.index > 0 {
                     if let Err(e) = r.expect_byte(b',') {
@@ -1159,7 +1159,7 @@ pub fn reflect_decode_json<'a, T>(r: &mut JsonReader<'a>) Result<T, WireError> {
                 break;
             }
             let mut matched = false;
-            inline for f in Reflect::fields(&mut out.value) {
+            inline for f in Reflect::fields(&mut unsafe out.value) {
                 if !f.has_meta("skip") {
                     let fname = if f.has_meta("rename") {
                         f.meta_str("rename")
@@ -1206,7 +1206,7 @@ pub fn reflect_decode_json<'a, T>(r: &mut JsonReader<'a>) Result<T, WireError> {
         return Err(e);
     }
     let mut missing = false;
-    inline for f in Reflect::fields(&mut out.value) {
+    inline for f in Reflect::fields(&mut unsafe out.value) {
         if f.has_meta("skip") {
             if !missing && !bits.get(f.index) {
                 default_into(&mut f.value);
@@ -1242,7 +1242,7 @@ pub fn reflect_decode_bin<'a, T>(r: &mut BinReader<'a>) Result<T, WireError> {
         let idx = r.read_u32()?;
         let mut out = Uninit::<T> { none: 0 };
         let mut matched = false;
-        inline for var in Reflect::variants(&out.value) {
+        inline for var in Reflect::variants(&unsafe out.value) {
             if !matched && var.index as u32 == idx {
                 write_unit_enum_tag(&mut out, var.tag);
                 matched = true;
@@ -1258,7 +1258,7 @@ pub fn reflect_decode_bin<'a, T>(r: &mut BinReader<'a>) Result<T, WireError> {
     let mut bits = FieldBits::new();
     let mut failed: Option<WireError> = None;
     static_assert(Reflect::type_info::<T>().fields.len <= MAX_STRUCT_FIELDS, "derived Decode supports structs with at most 256 fields");
-    inline for f in Reflect::fields(&mut out.value) {
+    inline for f in Reflect::fields(&mut unsafe out.value) {
         if failed.is_none() {
             if f.has_meta("skip") {
                 default_into(&mut f.value);
@@ -1924,7 +1924,7 @@ extend<T: Decode, const N: usize> Array<T, N> as Decode {
             return Err(e);
         }
         let mut raw = Uninit::<Array<T, N>> { none: 0 };
-        let base = ((&mut raw.value) as *mut Array<T, N>) as *mut T;
+        let base = ((&mut unsafe raw.value) as *mut Array<T, N>) as *mut T;
         let mut init: usize = 0;
         let mut failed: Option<WireError> = None;
         for i in 0..N {
@@ -1966,7 +1966,7 @@ extend<T: Decode, const N: usize> Array<T, N> as Decode {
     fn decode_bin<'a>(r: &mut BinReader<'a>) Result<Self, WireError> {
         r.enter()?;
         let mut raw = Uninit::<Array<T, N>> { none: 0 };
-        let base = ((&mut raw.value) as *mut Array<T, N>) as *mut T;
+        let base = ((&mut unsafe raw.value) as *mut Array<T, N>) as *mut T;
         let mut init: usize = 0;
         let mut failed: Option<WireError> = None;
         for i in 0..N {

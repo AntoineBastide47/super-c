@@ -274,12 +274,12 @@ fn lf_wake_fence() {
 
 @arch(aarch64)
 unsafe fn lf_lock_is_locked(m: *mut sync::RawMutex) bool {
-    return unsafe atomic::load_i32(&mut unsafe (*m).locked, 4) != 0;
+    return atomic::load_i32(&mut (*m).locked, 4) != 0;
 }
 
 @arch(!aarch64)
 unsafe fn lf_lock_is_locked(m: *mut sync::RawMutex) bool {
-    return unsafe sync::raw_mutex_is_locked(m);
+    return sync::raw_mutex_is_locked(m);
 }
 
 // The shared block: read-mostly control/wait metadata (128 bytes), then cache-line-isolated send/recv wait
@@ -460,7 +460,7 @@ unsafe fn init_lf_slots<T>(lf_slots: *mut ChanSlot<T>, cap: usize, mask: usize, 
 {
     if sh == 0 {
         for idx in 0..cap {
-            unsafe (*(lf_slots + idx)).seq = idx << 1;
+            (*(lf_slots + idx)).seq = idx << 1;
         }
         return;
     }
@@ -469,7 +469,7 @@ unsafe fn init_lf_slots<T>(lf_slots: *mut ChanSlot<T>, cap: usize, mask: usize, 
     // Sequential writes over physical indices using the exact inverse of `lf_pow2_idx`.
     for idx in 0..cap {
         let i = idx >> s | idx << is_ & mask;
-        unsafe (*(lf_slots + idx)).seq = i << 1;
+        (*(lf_slots + idx)).seq = i << 1;
     }
 }
 
@@ -576,7 +576,7 @@ pub unsafe fn retain<T>(p: *mut ChannelInner<T>) *mut ChannelInner<T>
     ensures |r| r == p && rc_share(p, 0, 1)
     panics if true
 {
-    let prev = unsafe atomic::add_usize(&mut (*p).strong, 1, atomics::MemoryOrder::Relaxed as i32);
+    let prev = atomic::add_usize(&mut (*p).strong, 1, atomics::MemoryOrder::Relaxed as i32);
     if prev == ~(0 as usize) {
         panic("channel: handle count overflow");
     }
@@ -587,17 +587,17 @@ pub unsafe fn retain<T>(p: *mut ChannelInner<T>) *mut ChannelInner<T>
 unsafe fn lf_drop_buffered<T>(p: *mut ChannelInner<T>)
     ensures true
 {
-    if !unsafe (*p).lf {
+    if !(*p).lf {
         return;
     }
-    let mut pos = *unsafe (*p).lf_head.get();
-    let tail = *unsafe (*p).lf_tail.get();
-    let slots = unsafe (*p).lf_slots;
-    let cap = unsafe (*p).lf_cap;
-    let mask = unsafe (*p).lf_mask;
-    let pow2 = unsafe (*p).lf_pow2;
-    let sh = unsafe (*p).lf_sh;
-    let inv_sh = unsafe (*p).lf_inv_sh;
+    let mut pos = *(*p).lf_head.get();
+    let tail = *(*p).lf_tail.get();
+    let slots = (*p).lf_slots;
+    let cap = (*p).lf_cap;
+    let mask = (*p).lf_mask;
+    let pow2 = (*p).lf_pow2;
+    let sh = (*p).lf_sh;
+    let inv_sh = (*p).lf_inv_sh;
     if cap == 0 {
         return;
     }
@@ -607,9 +607,9 @@ unsafe fn lf_drop_buffered<T>(p: *mut ChannelInner<T>)
         } else {
             pos % cap
         };
-        let sl = unsafe (slots + idx);
-        if unsafe (*sl).seq == (pos << 1 | 1) {
-            let vp = (&mut unsafe (*sl).val) as *mut T;
+        let sl = slots + idx;
+        if (*sl).seq == (pos << 1 | 1) {
+            let vp = (&mut (*sl).val) as *mut T;
             vp.free();
         }
         pos = pos.wrapping_add(1);
@@ -622,16 +622,16 @@ unsafe fn lf_drop_buffered<T>(p: *mut ChannelInner<T>)
 pub unsafe fn release<T>(p: *mut ChannelInner<T>)
     requires rc_share(p, 0, 1)
 {
-    let prev = unsafe atomic::sub_usize(&mut (*p).strong, 1, atomics::MemoryOrder::AcqRel as i32);
+    let prev = atomic::sub_usize(&mut (*p).strong, 1, atomics::MemoryOrder::AcqRel as i32);
     if prev != 1 {
         return;
     }
-    let bytes = unsafe (*p).bytes;
-    unsafe lf_drop_buffered(p);
-    let sp = (&mut unsafe (*p).state) as *mut sync::Mutex<ChannelState<T>>;
-    unsafe (*sp).free();
+    let bytes = (*p).bytes;
+    lf_drop_buffered(p);
+    let sp = (&mut (*p).state) as *mut sync::Mutex<ChannelState<T>>;
+    (*sp).free();
     let mut g = Global {};
-    unsafe g.dealloc(p, bytes, block_align::<T>());
+    g.dealloc(p, bytes, block_align::<T>());
 }
 
 // --- lock-free Vyukov bounded MPMC helpers -------------------------------------------------------------
@@ -663,13 +663,13 @@ fn lf_try_push<T>(p: *mut ChannelInner<T>, value: T) LfPush<T> {
             pos % cap
         };
         let sl = unsafe (slots + idx);
-        let seq = unsafe atomic::load_usize(&mut unsafe (*sl).seq, 1);
+        let seq = unsafe atomic::load_usize(&mut (*sl).seq, 1);
         let turn = pos << 1;
         let dif = seq as isize - turn as isize;
         if dif == 0 {
             if unsafe atomic::cas_usize((*p).lf_tail.as_mut_ptr(), pos, pos + 1, false, 0, 0) {
                 unsafe (*sl).val = value;
-                unsafe atomic::store_usize(&mut unsafe (*sl).seq, turn | 1, LF_PUB_ORDER);
+                unsafe atomic::store_usize(&mut (*sl).seq, turn | 1, LF_PUB_ORDER);
                 return Pushed;
             }
         } else if dif < 0 {
@@ -702,7 +702,7 @@ fn lf_try_pop<T>(p: *mut ChannelInner<T>) Option<T> {
             pos % cap
         };
         let sl = unsafe (slots + idx);
-        let seq = unsafe atomic::load_usize(&mut unsafe (*sl).seq, 1);
+        let seq = unsafe atomic::load_usize(&mut (*sl).seq, 1);
         let want = pos << 1 | 1;
         let dif = seq as isize - want as isize;
         if dif == 0 {
@@ -710,7 +710,7 @@ fn lf_try_pop<T>(p: *mut ChannelInner<T>) Option<T> {
                 let v = unsafe {
                     (*sl).val
                 };
-                unsafe atomic::store_usize(&mut unsafe (*sl).seq, pos + cap << 1, LF_PUB_ORDER);
+                unsafe atomic::store_usize(&mut (*sl).seq, pos + cap << 1, LF_PUB_ORDER);
                 return Some(v);
             }
         } else if dif < 0 {
@@ -764,7 +764,7 @@ fn lf_commit_push_batch<T>(
             k = k - 1;
             let p_k = pos.wrapping_add(k);
             let slk = unsafe (slots + lf_pow2_idx(p_k, mask, sh, inv_sh));
-            unsafe atomic::store_usize(&mut unsafe (*slk).seq, p_k << 1 | 1, 2);
+            unsafe atomic::store_usize(&mut (*slk).seq, p_k << 1 | 1, 2);
         }
     } else {
         for k in 0..fit
@@ -784,10 +784,10 @@ fn lf_commit_push_batch<T>(
             k = k - 1;
             let p_k = pos.wrapping_add(k);
             let slk = unsafe (slots + p_k % cap);
-            unsafe atomic::store_usize(&mut unsafe (*slk).seq, p_k << 1 | 1, 2);
+            unsafe atomic::store_usize(&mut (*slk).seq, p_k << 1 | 1, 2);
         }
     }
-    unsafe atomic::store_usize(&mut unsafe (*sl0).seq, pos << 1 | 1, LF_PUB_ORDER);
+    unsafe atomic::store_usize(&mut (*sl0).seq, pos << 1 | 1, LF_PUB_ORDER);
 }
 
 // Lock-free batch push: claim up to `items.len()` ready slots in ONE `lf_tail` CAS.
@@ -833,7 +833,7 @@ fn lf_try_push_batch<T>(p: *mut ChannelInner<T>, items: &mut Vector<T>) isize
         };
         let sl0 = unsafe (slots + idx0);
         // Relaxed loads in the probe loop paired with ONE Acquire fence after winning `lf_tail` CAS.
-        let seq0 = unsafe atomic::load_usize(&mut unsafe (*sl0).seq, 0);
+        let seq0 = unsafe atomic::load_usize(&mut (*sl0).seq, 0);
         let dif0 = seq0 as isize - (pos << 1) as isize;
         if dif0 < 0 {
             return 0;
@@ -855,7 +855,7 @@ fn lf_try_push_batch<T>(p: *mut ChannelInner<T>, items: &mut Vector<T>) isize
             {
                 let p_k = pos.wrapping_add(fit);
                 let slk = unsafe (slots + lf_pow2_idx(p_k, mask, sh, inv_sh));
-                if unsafe atomic::load_usize(&mut unsafe (*slk).seq, 0) != p_k << 1 {
+                if unsafe atomic::load_usize(&mut (*slk).seq, 0) != p_k << 1 {
                     break;
                 }
                 fit = fit + 1;
@@ -866,7 +866,7 @@ fn lf_try_push_batch<T>(p: *mut ChannelInner<T>, items: &mut Vector<T>) isize
             {
                 let p_k = pos.wrapping_add(fit);
                 let slk = unsafe (slots + p_k % cap);
-                if unsafe atomic::load_usize(&mut unsafe (*slk).seq, 0) != p_k << 1 {
+                if unsafe atomic::load_usize(&mut (*slk).seq, 0) != p_k << 1 {
                     break;
                 }
                 fit = fit + 1;
@@ -916,7 +916,7 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
         };
         let sl0 = unsafe (slots + idx0);
         // Relaxed loads in the probe loop paired with ONE Acquire fence after winning `lf_head` CAS.
-        let seq0 = unsafe atomic::load_usize(&mut unsafe (*sl0).seq, 0);
+        let seq0 = unsafe atomic::load_usize(&mut (*sl0).seq, 0);
         let dif0 = seq0 as isize - (pos << 1 | 1) as isize;
         if dif0 < 0 {
             return 0;
@@ -938,7 +938,7 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
             {
                 let p_k = pos.wrapping_add(fit);
                 let slk = unsafe (slots + lf_pow2_idx(p_k, mask, sh, inv_sh));
-                if unsafe atomic::load_usize(&mut unsafe (*slk).seq, 0) != (p_k << 1 | 1) {
+                if unsafe atomic::load_usize(&mut (*slk).seq, 0) != (p_k << 1 | 1) {
                     break;
                 }
                 fit = fit + 1;
@@ -949,7 +949,7 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
             {
                 let p_k = pos.wrapping_add(fit);
                 let slk = unsafe (slots + p_k % cap);
-                if unsafe atomic::load_usize(&mut unsafe (*slk).seq, 0) != (p_k << 1 | 1) {
+                if unsafe atomic::load_usize(&mut (*slk).seq, 0) != (p_k << 1 | 1) {
                     break;
                 }
                 fit = fit + 1;
@@ -977,7 +977,7 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
                     k = k - 1;
                     let p_k = pos.wrapping_add(k);
                     let slk = unsafe (slots + lf_pow2_idx(p_k, mask, sh, inv_sh));
-                    unsafe atomic::store_usize(&mut unsafe (*slk).seq, p_k.wrapping_add(cap) << 1, 2);
+                    unsafe atomic::store_usize(&mut (*slk).seq, p_k.wrapping_add(cap) << 1, 2);
                 }
             } else {
                 for k in 0..fit
@@ -995,10 +995,10 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
                     k = k - 1;
                     let p_k = pos.wrapping_add(k);
                     let slk = unsafe (slots + p_k % cap);
-                    unsafe atomic::store_usize(&mut unsafe (*slk).seq, p_k.wrapping_add(cap) << 1, 2);
+                    unsafe atomic::store_usize(&mut (*slk).seq, p_k.wrapping_add(cap) << 1, 2);
                 }
             }
-            unsafe atomic::store_usize(&mut unsafe (*sl0).seq, pos.wrapping_add(cap) << 1, LF_PUB_ORDER);
+            unsafe atomic::store_usize(&mut (*sl0).seq, pos.wrapping_add(cap) << 1, LF_PUB_ORDER);
             return fit;
         }
         for _ in 0..backoff {
@@ -1953,9 +1953,9 @@ extend<T> Sender<T> as sync::Selectable {
     /// The channel's send-wait lock (`send_lock` for lock-free bounded, `state` otherwise).
     pub unsafe fn select_lock(self: &Sender<T>) *mut sync::RawMutex {
         if self.get().lf {
-            return &mut unsafe (*self.inner).send_wait.get_mut().lock;
+            return &mut (*self.inner).send_wait.get_mut().lock;
         }
-        return unsafe self.get().state.raw_handle();
+        return self.get().state.raw_handle();
     }
     /// The queue a blocked `send` waits on.
     pub unsafe fn select_queue(self: &Sender<T>) *const sync::Condvar {
@@ -1966,10 +1966,7 @@ extend<T> Sender<T> as sync::Selectable {
     pub unsafe fn select_ready(self: &Sender<T>) bool {
         // Store-load barrier after `select` acquired `select_lock` pairs with lock-free `lf_wake_send`.
         select_ready_fence();
-        if unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0 || unsafe atomic::load_i64(
-            &mut (*self.inner).a_receivers,
-            1,
-        ) == 0 {
+        if atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0 || atomic::load_i64(&mut (*self.inner).a_receivers, 1) == 0 {
             return true;
         }
         let inner = self.get();
@@ -1980,15 +1977,15 @@ extend<T> Sender<T> as sync::Selectable {
             let pow2 = inner.lf_pow2;
             let sh = inner.lf_sh;
             let inv_sh = inner.lf_inv_sh;
-            let mut pos = unsafe atomic::load_usize((*self.inner).lf_tail.as_mut_ptr(), 0);
+            let mut pos = atomic::load_usize((*self.inner).lf_tail.as_mut_ptr(), 0);
             loop {
                 let idx = if pow2 {
                     lf_pow2_idx(pos, mask, sh, inv_sh)
                 } else {
                     pos % cap
                 };
-                let sl = unsafe (slots + idx);
-                let seq = unsafe atomic::load_usize(&mut unsafe (*sl).seq, 1);
+                let sl = slots + idx;
+                let seq = atomic::load_usize(&mut (*sl).seq, 1);
                 let dif = seq as isize - (pos << 1) as isize;
                 if dif == 0 {
                     return true;
@@ -1996,10 +1993,10 @@ extend<T> Sender<T> as sync::Selectable {
                 if dif < 0 {
                     return false;
                 }
-                pos = unsafe atomic::load_usize((*self.inner).lf_tail.as_mut_ptr(), 0);
+                pos = atomic::load_usize((*self.inner).lf_tail.as_mut_ptr(), 0);
             }
         }
-        let s = unsafe inner.state.locked_ref();
+        let s = inner.state.locked_ref();
         return s.count < s.cap || s.unbounded;
     }
 }
@@ -2008,9 +2005,9 @@ extend<T> Receiver<T> as sync::Selectable {
     /// The channel's recv-wait lock (`recv_lock` for lock-free bounded, `state` otherwise).
     pub unsafe fn select_lock(self: &Receiver<T>) *mut sync::RawMutex {
         if self.get().lf {
-            return &mut unsafe (*self.inner).recv_wait.get_mut().lock;
+            return &mut (*self.inner).recv_wait.get_mut().lock;
         }
-        return unsafe self.get().state.raw_handle();
+        return self.get().state.raw_handle();
     }
     /// The queue a blocked `recv` waits on.
     pub unsafe fn select_queue(self: &Receiver<T>) *const sync::Condvar {
@@ -2021,10 +2018,7 @@ extend<T> Receiver<T> as sync::Selectable {
     pub unsafe fn select_ready(self: &Receiver<T>) bool {
         // Store-load barrier after `select` acquired `select_lock` pairs with lock-free `lf_wake_recv`.
         select_ready_fence();
-        if unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0 || unsafe atomic::load_i64(
-            &mut (*self.inner).a_senders,
-            1,
-        ) == 0 {
+        if atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0 || atomic::load_i64(&mut (*self.inner).a_senders, 1) == 0 {
             return true;
         }
         let inner = self.get();
@@ -2035,15 +2029,15 @@ extend<T> Receiver<T> as sync::Selectable {
             let pow2 = inner.lf_pow2;
             let sh = inner.lf_sh;
             let inv_sh = inner.lf_inv_sh;
-            let mut pos = unsafe atomic::load_usize((*self.inner).lf_head.as_mut_ptr(), 0);
+            let mut pos = atomic::load_usize((*self.inner).lf_head.as_mut_ptr(), 0);
             loop {
                 let idx = if pow2 {
                     lf_pow2_idx(pos, mask, sh, inv_sh)
                 } else {
                     pos % cap
                 };
-                let sl = unsafe (slots + idx);
-                let seq = unsafe atomic::load_usize(&mut unsafe (*sl).seq, 1);
+                let sl = slots + idx;
+                let seq = atomic::load_usize(&mut (*sl).seq, 1);
                 let dif = seq as isize - (pos << 1 | 1) as isize;
                 if dif == 0 {
                     return true;
@@ -2051,10 +2045,10 @@ extend<T> Receiver<T> as sync::Selectable {
                 if dif < 0 {
                     return false;
                 }
-                pos = unsafe atomic::load_usize((*self.inner).lf_head.as_mut_ptr(), 0);
+                pos = atomic::load_usize((*self.inner).lf_head.as_mut_ptr(), 0);
             }
         }
-        let s = unsafe inner.state.locked_ref();
+        let s = inner.state.locked_ref();
         return s.count > 0;
     }
 }

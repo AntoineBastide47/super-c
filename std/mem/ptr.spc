@@ -31,8 +31,8 @@ pub unsafe const fn read_unaligned<T>(p: *const u8) T
     panics if false
 {
     let mut v = Uninit::<T> { none: 0 };
-    unsafe memcpy((&mut v) as *mut Uninit<T>, p, sizeof(T));
-    return unsafe v.value;
+    memcpy((&mut v) as *mut Uninit<T>, p, sizeof(T));
+    return v.value;
 }
 
 /// Store `v` at `p`, which may be unaligned. Takes ownership of `v` and frees nothing at `p`.
@@ -40,7 +40,7 @@ pub unsafe const fn read_unaligned<T>(p: *const u8) T
 pub unsafe const fn write_unaligned<T>(p: *mut u8, v: T)
     panics if false
 {
-    unsafe memcpy(p, (&v) as *const T, sizeof(T));
+    memcpy(p, (&v) as *const T, sizeof(T));
     forget(v);
 }
 
@@ -49,14 +49,14 @@ pub unsafe const fn write_unaligned<T>(p: *mut u8, v: T)
 pub unsafe const fn copy<T>(src: *const T, dst: *mut T, n: usize)
     panics if n as int * sizeof(T) as int > usize::MAX as int
 {
-    unsafe memmove(dst, src, n * sizeof(T));
+    memmove(dst, src, n * sizeof(T));
 }
 
 /// Copy `n` `T`s from `src` to `dst` (C `memcpy`). Safety: as `copy`, and the regions do not overlap.
 pub unsafe const fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, n: usize)
     panics if n as int * sizeof(T) as int > usize::MAX as int
 {
-    unsafe memcpy(dst, src, n * sizeof(T));
+    memcpy(dst, src, n * sizeof(T));
 }
 
 /// Exchange the `T` at `a` with the `T` at `b`. The two may overlap: the overlapping bytes end with the
@@ -65,8 +65,8 @@ pub unsafe const fn swap<T>(a: *mut T, b: *mut T)
     panics if false
 {
     let t = unsafe *a;
-    unsafe memmove(a, b, sizeof(T));
-    unsafe *b = t;
+    memmove(a, b, sizeof(T));
+    *b = t;
 }
 
 /// Exchange `n` consecutive `T`s at `a` with those at `b`.
@@ -91,7 +91,7 @@ pub unsafe const fn write_bytes<T>(dst: *mut T, byte: u8, n: usize)
     // Through a named `i32`: the compiler emits a hex or suffixed literal `byte` passed straight to the
     // `i32` parameter as 0 once the call inlines.
     let value: i32 = byte;
-    unsafe memset(dst, value, n * sizeof(T));
+    memset(dst, value, n * sizeof(T));
 }
 
 /// The distance from `b` to `a` in elements (`a - b`). Traps for a zero-sized `T`.
@@ -100,7 +100,7 @@ pub unsafe const fn write_bytes<T>(dst: *mut T, byte: u8, n: usize)
 pub unsafe const fn offset_from<T>(a: *const T, b: *const T) isize
     panics if sizeof(T) == 0
 {
-    return unsafe (a - b);
+    return a - b;
 }
 
 // Raw pointer mutability: the explicit conversions to `*mut T` from `*const T` and from an address. The
@@ -143,7 +143,7 @@ pub const fn bit_cast<U: Copy, T: Copy>(v: T) U
     static_assert(sizeof(U) == sizeof(T), "bit_cast: the two types differ in size");
     static_assert(every_pattern_valid(type_info::<U>()), "bit_cast: the target type does not accept every bit pattern");
     let c = BitCast::<T, U> { from: v };
-    return c.to;
+    return unsafe c.to;
 }
 
 // True when every bit pattern of the size is a value of the type: a `bool`, an enum, a reference or a

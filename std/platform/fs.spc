@@ -1609,7 +1609,7 @@ extend File {
             if n == 0 {
                 return Ok(off == want.len());
             }
-            if n > want.len() - off || unsafe cstring::memcmp(&buf[0], unsafe (want.ptr + off), n) != 0 {
+            if n > want.len() - off || unsafe cstring::memcmp(&buf[0], want.ptr + off, n) != 0 {
                 return Ok(false);
             }
             off += n;

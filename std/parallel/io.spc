@@ -311,19 +311,19 @@ pub fn io_stats() IoStats {
         unsafe sp[i] = unsafe atomic::load_u64(gp + i, 0);
     }
     // The running reactor's pointer is ordered by the acquire of state 2, as its builder publishes it.
-    if unsafe atomic::load_i32((&mut unsafe G_STATE) as *mut i32, 1) == 2 {
+    if unsafe atomic::load_i32((&mut G_STATE) as *mut i32, 1) == 2 {
         let r = unsafe G_REACTOR;
         // Relaxed reads of counters only the reactor thread writes: a snapshot, not a fence.
-        s.arms = s.arms + unsafe atomic::load_u64(&mut unsafe (*r).st.arms, 0);
-        s.disarms = s.disarms + unsafe atomic::load_u64(&mut unsafe (*r).st.disarms, 0);
-        s.sets = s.sets + unsafe atomic::load_u64(&mut unsafe (*r).st.sets, 0);
-        s.polls = s.polls + unsafe atomic::load_u64(&mut unsafe (*r).st.polls, 0);
-        s.events = s.events + unsafe atomic::load_u64(&mut unsafe (*r).st.events, 0);
-        s.wakes = s.wakes + unsafe atomic::load_u64(&mut unsafe (*r).st.wakes, 0);
-        s.pipe_wakes = s.pipe_wakes + unsafe atomic::load_u64(&mut unsafe (*r).st.pipe_wakes, 0);
-        s.batches = s.batches + unsafe atomic::load_u64(&mut unsafe (*r).st.batches, 0);
-        s.stale = s.stale + unsafe atomic::load_u64(&mut unsafe (*r).st.stale, 0);
-        s.records = unsafe atomic::load_u64(&mut unsafe (*r).st.records, 0);
+        s.arms = s.arms + unsafe atomic::load_u64(&mut (*r).st.arms, 0);
+        s.disarms = s.disarms + unsafe atomic::load_u64(&mut (*r).st.disarms, 0);
+        s.sets = s.sets + unsafe atomic::load_u64(&mut (*r).st.sets, 0);
+        s.polls = s.polls + unsafe atomic::load_u64(&mut (*r).st.polls, 0);
+        s.events = s.events + unsafe atomic::load_u64(&mut (*r).st.events, 0);
+        s.wakes = s.wakes + unsafe atomic::load_u64(&mut (*r).st.wakes, 0);
+        s.pipe_wakes = s.pipe_wakes + unsafe atomic::load_u64(&mut (*r).st.pipe_wakes, 0);
+        s.batches = s.batches + unsafe atomic::load_u64(&mut (*r).st.batches, 0);
+        s.stale = s.stale + unsafe atomic::load_u64(&mut (*r).st.stale, 0);
+        s.records = unsafe atomic::load_u64(&mut (*r).st.records, 0);
     }
     return s;
 }
@@ -336,7 +336,7 @@ pub fn pending_waits() usize {
 }
 
 fn stat_add(p: *mut u64, n: u64) {
-    unsafe atomic::store_u64(p, unsafe atomic::load_u64(p, 0) + n, 0);
+    unsafe atomic::store_u64(p, atomic::load_u64(p, 0) + n, 0);
 }
 
 fn batch_add(b: &mut Batch, co: *mut runtime::Coroutine) {
@@ -386,7 +386,7 @@ fn rec_for(r: *mut Reactor, fd: i32) *mut FdRec {
         }
         set_recs(r, t, cap);
         if io_stats_on() {
-            unsafe atomic::store_u64(&mut unsafe (*r).st.records, cap as u64, 0);
+            unsafe atomic::store_u64(&mut (*r).st.records, cap as u64, 0);
         }
     }
     return unsafe ((*r).recs + i);
@@ -415,11 +415,11 @@ fn reg_enter(r: *mut Reactor) *mut i32 {
     let f = unsafe ((*r).regs + slot * (R_ALIGN / 4));
     loop {
         let _ = unsafe atomic::add_i32(f, 1, 4);
-        if unsafe atomic::load_i32(&mut unsafe G_CLOSING, 4) == 0 {
+        if unsafe atomic::load_i32(&mut G_CLOSING, 4) == 0 {
             return f;
         }
         let _ = unsafe atomic::sub_i32(f, 1, 4);
-        while unsafe atomic::load_i32(&mut unsafe G_CLOSING, 4) != 0 {
+        while unsafe atomic::load_i32(&mut G_CLOSING, 4) != 0 {
             sc_runtime::sc_rt_cpu_relax();
         }
     }
@@ -443,7 +443,7 @@ fn register(r: *mut Reactor, fd: i32, want: i32, known: i32) i32 {
 fn set_interest(r: *mut Reactor, fd: i32, rec: *mut FdRec, want: i32) i32 {
     if io_stats_on() {
         // Workers count registrations too (`commit_arm`): an atomic add, unlike the reactor's own counters.
-        let _ = unsafe atomic::add_u64(&mut unsafe (*r).st.sets, 1, 0);
+        let _ = unsafe atomic::add_u64(&mut (*r).st.sets, 1, 0);
     }
     let rc = register(r, fd, want, unsafe (*rec).known);
     if rc == 0 {
@@ -578,7 +578,7 @@ fn do_arm(r: *mut Reactor, n: *mut IoWait, b: &mut Batch, ch: &mut ChBuf) {
         ack(n, b);
         return;
     }
-    if unsafe atomic::load_i32((&mut unsafe G_STATE) as *mut i32, 4) == 3 {
+    if unsafe atomic::load_i32((&mut G_STATE) as *mut i32, 4) == 3 {
         // Shutting down: the wait is settled as not ready; its disarm follows and is acknowledged.
         settle_node(n, runtime::WR_TIMEOUT, b);
         return;
@@ -853,7 +853,7 @@ fn process_events(r: *mut Reactor, evs: &mut EvBuf, gens: &GenBuf, n: i32, b: &m
             rearm_interest(r, fd, rec, rearm, b, ch);
         }
     }
-    unsafe atomic::store_u64(&mut unsafe (*r).poll.get_mut().events, ev_seq, 4);
+    unsafe atomic::store_u64(&mut (*r).poll.get_mut().events, ev_seq, 4);
 }
 
 // Shutdown: every armed wait is settled as not ready; its disarm follows and is acknowledged.
@@ -892,7 +892,7 @@ fn reactor_main(arg: *mut void) *mut void {
             // Every task that can still reach this reactor has recorded an I/O wait: none left means
             // nothing more will be admitted. Counted users finish publishing and waking before it leaves.
             if runtime::tasks_waiting(runtime::WK_IO) == 0 && unsafe atomic::cas_i32(
-                &mut unsafe G_USERS_LINE.count,
+                &mut G_USERS_LINE.count,
                 0,
                 -1,
                 false,
@@ -909,9 +909,9 @@ fn reactor_main(arg: *mut void) *mut void {
         batch_flush(r, &mut b);
         // Sleep only with an empty command list: a pusher that sees `sleeping` writes the wake pipe, and
         // one that pushed before this store is caught by the load after it (both sides SeqCst).
-        unsafe atomic::store_i32(&mut unsafe (*r).poll.get_mut().sleeping, 1, 4);
+        unsafe atomic::store_i32(&mut (*r).poll.get_mut().sleeping, 1, 4);
         if unsafe atomic::load_usize((*r).cmds.as_mut_ptr(), 4) != 0 {
-            unsafe atomic::store_i32(&mut unsafe (*r).poll.get_mut().sleeping, 0, 4);
+            unsafe atomic::store_i32(&mut (*r).poll.get_mut().sleeping, 0, 4);
             continue;
         }
         if io_stats_on() {
@@ -924,13 +924,13 @@ fn reactor_main(arg: *mut void) *mut void {
             (*r).poller,
             &mut evs.e[0],
             sc_io::EV_MAX,
-            if settled || unsafe (*r).deferred > 0 {
+            if settled || (*r).deferred > 0 {
                 1
             } else {
                 -1
             },
         );
-        unsafe atomic::store_i32(&mut unsafe (*r).poll.get_mut().sleeping, 0, 4);
+        unsafe atomic::store_i32(&mut (*r).poll.get_mut().sleeping, 0, 4);
         if n < 0 {
             panic("reactor: the poller failed");
         }
@@ -963,10 +963,10 @@ fn push_cmd(r: *mut Reactor, n: *mut IoWait, tag: usize, wake: bool) {
             break;
         }
     }
-    if wake && unsafe atomic::load_i32(&mut unsafe (*r).poll.get_mut().sleeping, 4) != 0 {
+    if wake && unsafe atomic::load_i32(&mut (*r).poll.get_mut().sleeping, 4) != 0 {
         if io_stats_on() {
             // Pushers run on any thread: an atomic add.
-            let _ = unsafe atomic::add_u64(&mut unsafe (*r).st.pipe_wakes, 1, 0);
+            let _ = unsafe atomic::add_u64(&mut (*r).st.pipe_wakes, 1, 0);
         }
         unsafe sc_io::sc_io_wake((*r).poller);
     }
@@ -1112,15 +1112,15 @@ fn io_diag() {
     let r = unsafe G_REACTOR;
     let mut l = DiagLine { b: [[0] = 0u8], n: 0 };
     l.put("--- reactor: state ");
-    l.snum(unsafe atomic::load_i32((&mut unsafe G_STATE) as *mut i32, 0));
+    l.snum(unsafe atomic::load_i32((&mut G_STATE) as *mut i32, 0));
     if r == null {
         l.end();
         return;
     }
     l.put(" sleeping ");
-    l.snum(unsafe atomic::load_i32(&mut unsafe (*r).poll.get_mut().sleeping, 0));
+    l.snum(unsafe atomic::load_i32(&mut (*r).poll.get_mut().sleeping, 0));
     l.put(" events ");
-    l.num(unsafe atomic::load_u64(&mut unsafe (*r).poll.get_mut().events, 0));
+    l.num(unsafe atomic::load_u64(&mut (*r).poll.get_mut().events, 0));
     l.put(" commands queued ");
     l.num(
         if unsafe atomic::load_usize((*r).cmds.as_mut_ptr(), 0) != 0 {
@@ -1130,23 +1130,23 @@ fn io_diag() {
         },
     );
     l.put(" deferred acks ");
-    l.snum(unsafe atomic::load_i32(&mut unsafe (*r).deferred, 0));
+    l.snum(unsafe atomic::load_i32(&mut (*r).deferred, 0));
     l.put(" closing ");
-    l.snum(unsafe atomic::load_i32(&mut unsafe G_CLOSING, 0));
+    l.snum(unsafe atomic::load_i32(&mut G_CLOSING, 0));
     l.put(" users ");
-    l.snum(unsafe atomic::load_i32(&mut unsafe G_USERS_LINE.count, 0));
+    l.snum(unsafe atomic::load_i32(&mut G_USERS_LINE.count, 0));
     l.put(" closes ");
-    l.num(unsafe atomic::load_u64(&mut unsafe G_CLOSES, 0));
+    l.num(unsafe atomic::load_u64(&mut G_CLOSES, 0));
     l.end();
     let recs = ptr::from_addr_mut::<FdRec>(
         unsafe atomic::load_usize(((&mut (*r).recs) as *mut *mut FdRec) as *mut usize, 0),
     );
-    let nrec = unsafe atomic::load_usize(&mut unsafe (*r).nrec, 0);
+    let nrec = unsafe atomic::load_usize(&mut (*r).nrec, 0);
     for i in 0..nrec {
         let rec = unsafe (recs + i);
         let rd = unsafe atomic::load_usize(((&mut (*rec).rd) as *mut *mut IoWait) as *mut usize, 0);
         let wr = unsafe atomic::load_usize(((&mut (*rec).wr) as *mut *mut IoWait) as *mut usize, 0);
-        let stale = unsafe atomic::load_u8(&mut unsafe (*rec).stale, 0);
+        let stale = unsafe atomic::load_u8(&mut (*rec).stale, 0);
         if rd == 0 && wr == 0 && stale == 0 {
             continue;
         }
@@ -1159,11 +1159,11 @@ fn io_diag() {
         l.put(" stale ");
         l.num(stale);
         l.put(" known ");
-        l.num(unsafe atomic::load_u8(&mut unsafe (*rec).known, 0));
+        l.num(unsafe atomic::load_u8(&mut (*rec).known, 0));
         l.put(" gen ");
-        l.num(unsafe atomic::load_u32(&mut unsafe (*rec).gen, 0));
+        l.num(unsafe atomic::load_u32(&mut (*rec).gen, 0));
         l.put(" last event ");
-        l.num(unsafe atomic::load_u64(&mut unsafe (*rec).evt, 0));
+        l.num(unsafe atomic::load_u64(&mut (*rec).evt, 0));
         l.end();
     }
 }
@@ -1178,21 +1178,21 @@ pub fn ensure_reactor() *mut Reactor {
     unsafe {
         let sp = (&mut G_STATE) as *mut i32; // order codes: 0 Relaxed, 1 Acquire, 2 Release, 4 SeqCst
         loop {
-            let st = unsafe atomic::load_i32(sp, 1);
+            let st = atomic::load_i32(sp, 1);
             if st == 2 {
                 return G_REACTOR;
             }
             if st == 3 || st == 4 {
                 return null;
             }
-            if st == 0 && unsafe atomic::cas_i32(sp, 0, 1, false, 4, 0) {
+            if st == 0 && atomic::cas_i32(sp, 0, 1, false, 4, 0) {
                 // Closers count in again if a previous reactor's mark is still there (`shutdown` clears it).
                 // A closer that counted in while no reactor ran keeps its count: a plain store lost it,
                 // and its count out then left -1 under a running reactor, whose stop waited for good.
-                let _ = unsafe atomic::cas_i32(&mut G_USERS_LINE.count, -1, 0, false, 4, 4);
+                let _ = atomic::cas_i32(&mut G_USERS_LINE.count, -1, 0, false, 4, 4);
                 let r = build_reactor();
                 G_REACTOR = r;
-                unsafe atomic::store_i32(sp, 2, 2);
+                atomic::store_i32(sp, 2, 2);
                 return r;
             }
             // Being built.
@@ -1209,7 +1209,7 @@ fn admit() *mut Reactor {
     if ensure_reactor() == null {
         return null;
     }
-    if unsafe atomic::load_i32((&mut unsafe G_STATE) as *mut i32, 4) != 2 {
+    if unsafe atomic::load_i32((&mut G_STATE) as *mut i32, 4) != 2 {
         return null;
     }
     return unsafe G_REACTOR;
@@ -1223,7 +1223,7 @@ fn commit_arm(p: *mut void) {
     let n = p as *mut IoWait;
     // The task's wait record protects this increment until the command is published. Keep the
     // reactor alive after publication too: another worker can already have ended that wait.
-    let _ = unsafe atomic::add_i32(&mut unsafe G_USERS_LINE.count, 1, 4);
+    let _ = unsafe atomic::add_i32(&mut G_USERS_LINE.count, 1, 4);
     let r = unsafe G_REACTOR;
     // Native backends batch one-shot registrations in `reactor_main`: worker threads only push to the
     // lock-free command stack and wake the reactor if asleep (coalesced via `wake_pending`).
@@ -1233,7 +1233,7 @@ fn commit_arm(p: *mut void) {
     let f = reg_enter(r);
     push_cmd(r, n, CMD_ARM, true);
     reg_leave(f);
-    let _ = unsafe atomic::sub_i32(&mut unsafe G_USERS_LINE.count, 1, 4);
+    let _ = unsafe atomic::sub_i32(&mut G_USERS_LINE.count, 1, 4);
 }
 
 @platform(wasm)
@@ -1241,17 +1241,17 @@ fn commit_arm(p: *mut void) {
     let n = p as *mut IoWait;
     // The task's wait record protects this increment until the command is published. Keep the
     // reactor alive after publication too: another worker can already have ended that wait.
-    let _ = unsafe atomic::add_i32(&mut unsafe G_USERS_LINE.count, 1, 4);
+    let _ = unsafe atomic::add_i32(&mut G_USERS_LINE.count, 1, 4);
     let r = unsafe G_REACTOR;
     // Register, then publish: an event that lands before the node is seen marks the record stale and
     // the arm registers again (see `do_arm`). A failed registration brings no event, so only then is the
     // reactor woken for the command.
     if io_stats_on() {
         // Workers count concurrently: an atomic add, unlike the reactor's own counters.
-        let _ = unsafe atomic::add_u64(&mut unsafe (*r).st.sets, 1, 0);
+        let _ = unsafe atomic::add_u64(&mut (*r).st.sets, 1, 0);
     }
-    let closes = unsafe atomic::load_u64(&mut unsafe G_CLOSES, 4);
-    let seq = unsafe atomic::load_u64(&mut unsafe (*r).poll.get_mut().events, 4);
+    let closes = unsafe atomic::load_u64(&mut G_CLOSES, 4);
+    let seq = unsafe atomic::load_u64(&mut (*r).poll.get_mut().events, 4);
     unsafe (*n).seq = seq;
     let rc = register(r, unsafe (*n).fd, unsafe (*n).dir, 1);
     unsafe (*n).rc = rc;
@@ -1267,19 +1267,19 @@ fn commit_arm(p: *mut void) {
     // then sees. Likewise a close between the two reads may have taken the registration with it (the
     // kernel drops a closed descriptor's interests) after its report was processed, leaving this arm with
     // no event and no wake. A close after the push is ordered behind the arm on the command list.
-    if rc == 0 && (unsafe atomic::load_u64(&mut unsafe (*r).poll.get_mut().events, 4) != seq || unsafe atomic::load_u64(
-        &mut unsafe G_CLOSES,
+    if rc == 0 && (unsafe atomic::load_u64(&mut (*r).poll.get_mut().events, 4) != seq || unsafe atomic::load_u64(
+        &mut G_CLOSES,
         4,
-    ) != closes) && unsafe atomic::load_i32(&mut unsafe (*r).poll.get_mut().sleeping, 4) != 0 {
+    ) != closes) && unsafe atomic::load_i32(&mut (*r).poll.get_mut().sleeping, 4) != 0 {
         unsafe sc_io::sc_io_wake((*r).poller);
     }
-    let _ = unsafe atomic::sub_i32(&mut unsafe G_USERS_LINE.count, 1, 4);
+    let _ = unsafe atomic::sub_i32(&mut G_USERS_LINE.count, 1, 4);
 }
 
 fn commit_disarm(p: *mut void) {
-    let _ = unsafe atomic::add_i32(&mut unsafe G_USERS_LINE.count, 1, 4);
+    let _ = unsafe atomic::add_i32(&mut G_USERS_LINE.count, 1, 4);
     push_cmd(unsafe G_REACTOR, p as *mut IoWait, CMD_DISARM, true);
-    let _ = unsafe atomic::sub_i32(&mut unsafe G_USERS_LINE.count, 1, 4);
+    let _ = unsafe atomic::sub_i32(&mut G_USERS_LINE.count, 1, 4);
 }
 
 /// Wait until `fd` is ready in the given direction, or until `deadline` (a `time::deadline_in` value; 0
@@ -1424,7 +1424,7 @@ pub fn close(fd: i32) i32 {
     }
     // No registration may overlap the close (see `G_CLOSING`): raise the flag, wait out the ones under
     // way, close, report, lower it.
-    let _ = unsafe atomic::add_i32(&mut unsafe G_CLOSING, 1, 4);
+    let _ = unsafe atomic::add_i32(&mut G_CLOSING, 1, 4);
     for slot in 0..REG_SLOTS + 1 {
         let f = unsafe ((*r).regs + slot * (R_ALIGN / 4));
         while unsafe atomic::load_i32(f, 4) != 0 {
@@ -1436,12 +1436,12 @@ pub fn close(fd: i32) i32 {
     if n != null {
         // Counted before the report is published, so an arm that saw the old count and then finds the new
         // one knows its registration may have died with the descriptor.
-        let _ = unsafe atomic::add_u64(&mut unsafe G_CLOSES, 1, 4);
+        let _ = unsafe atomic::add_u64(&mut G_CLOSES, 1, 4);
         // Published before the flag drops: a file that takes the number after close(2) registers its first
         // wait only then, so that arm is ordered behind this report and the report cannot settle it.
         push_cmd(r, n, CMD_ARM, true);
     }
-    let _ = unsafe atomic::sub_i32(&mut unsafe G_CLOSING, 1, 4);
+    let _ = unsafe atomic::sub_i32(&mut G_CLOSING, 1, 4);
     let _ = unsafe atomic::sub_i32(cp, 1, 4);
     return rc;
 }
@@ -1525,7 +1525,7 @@ pub fn write(fd: i32, buf: []u8) isize {
     let use_uring = runtime::current() != null && proactor::uring_active();
     let mut at: usize = 0;
     while at < buf.len() {
-        let n = unsafe sc_io::sc_io_write(fd, unsafe (buf.ptr + at), buf.len() - at);
+        let n = unsafe sc_io::sc_io_write(fd, buf.ptr + at, buf.len() - at);
         if n > 0 {
             at = at + n as usize;
             continue;
@@ -1553,7 +1553,7 @@ pub fn write(fd: i32, buf: []u8) isize {
     let use_iocp = runtime::current() != null && proactor::iocp_active();
     let mut at: usize = 0;
     while at < buf.len() {
-        let n = unsafe sc_io::sc_io_write(fd, unsafe (buf.ptr + at), buf.len() - at);
+        let n = unsafe sc_io::sc_io_write(fd, buf.ptr + at, buf.len() - at);
         if n > 0 {
             at = at + n as usize;
             continue;
@@ -1565,7 +1565,7 @@ pub fn write(fd: i32, buf: []u8) isize {
             return n;
         }
         if use_iocp {
-            let k = unsafe proactor::iocp_socket_write(fd, unsafe (buf.ptr + at), buf.len() - at, 0);
+            let k = unsafe proactor::iocp_socket_write(fd, buf.ptr + at, buf.len() - at, 0);
             if k > 0 {
                 at = at + k as usize;
                 continue;
@@ -1586,7 +1586,7 @@ pub fn write(fd: i32, buf: []u8) isize {
 pub fn write(fd: i32, buf: []u8) isize {
     let mut at: usize = 0;
     while at < buf.len() {
-        let n = unsafe sc_io::sc_io_write(fd, unsafe (buf.ptr + at), buf.len() - at);
+        let n = unsafe sc_io::sc_io_write(fd, buf.ptr + at, buf.len() - at);
         if n > 0 {
             at = at + n as usize;
             continue;
@@ -1650,7 +1650,7 @@ pub fn send_zc(fd: i32, buf: []u8) isize {
     if runtime::current() != null && proactor::uring_active() {
         let mut at: usize = 0;
         while at < buf.len() {
-            let n = unsafe proactor::uring_send_zc(fd, unsafe (buf.ptr + at), buf.len() - at, 0, 0);
+            let n = unsafe proactor::uring_send_zc(fd, buf.ptr + at, buf.len() - at, 0, 0);
             if n > 0 {
                 at = at + n as usize;
                 continue;
@@ -1774,7 +1774,7 @@ pub fn shutdown() {
         let gp = ((&mut unsafe G_STATS) as *mut IoStats) as *mut u64;
         let rp = ((&mut unsafe (*r).st) as *mut IoStats) as *mut u64;
         for i in 0..sizeof(IoStats) / sizeof(u64) - 1 {
-            let _ = unsafe atomic::add_u64(gp + i, unsafe rp[i], 0);
+            let _ = unsafe atomic::add_u64(gp + i, rp[i], 0);
         }
     }
     // The record leaves the static, then goes.
@@ -1785,5 +1785,5 @@ pub fn shutdown() {
     // Clear the reactor's leaving mark once the state says no reactor runs (a closer that counts in from
     // here on closes plainly). A compare-and-swap, as the builder's: a reactor started since may already
     // have cleared it and have closers counted in.
-    let _ = unsafe atomic::cas_i32(&mut unsafe G_USERS_LINE.count, -1, 0, false, 4, 4);
+    let _ = unsafe atomic::cas_i32(&mut G_USERS_LINE.count, -1, 0, false, 4, 4);
 }

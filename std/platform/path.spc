@@ -86,10 +86,10 @@ pub fn push_wide(out: &mut String, units: []u16, slashes: bool, op: IoOp) Result
 pub unsafe fn wide_view<'a>(p: *const u16) []'a u16 {
     let mut n: usize = 0;
     // Bounded by the terminating NUL.
-    while unsafe p[n] != 0 {
+    while p[n] != 0 {
         n += 1;
     }
-    return unsafe Slice::<u16> { ptr: p, len: n };
+    return Slice::<u16> { ptr: p, len: n };
 }
 
 extend NativePath {

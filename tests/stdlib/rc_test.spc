@@ -24,30 +24,30 @@ extend Counting as Allocator {
     }
 
     pub unsafe fn alloc(self: &mut Counting, size: usize, align: usize) *mut void {
-        unsafe {
+        {
             (*self.c).allocs += 1;
             (*self.c).live += size;
         }
         let mut g = Global {};
-        return unsafe g.alloc(size, align);
+        return g.alloc(size, align);
     }
     pub unsafe fn realloc(self: &mut Counting, p: *mut void, old_size: usize, new_size: usize, align: usize) *mut void {
-        unsafe {
+        {
             if p == null {
                 (*self.c).allocs += 1;
             }
             (*self.c).live = (*self.c).live - old_size + new_size;
         }
         let mut g = Global {};
-        return unsafe g.realloc(p, old_size, new_size, align);
+        return g.realloc(p, old_size, new_size, align);
     }
     pub unsafe fn dealloc(self: &mut Counting, p: *mut void, size: usize, align: usize) {
-        unsafe {
+        {
             (*self.c).frees += 1;
             (*self.c).live -= size;
         }
         let mut g = Global {};
-        unsafe g.dealloc(p, size, align);
+        g.dealloc(p, size, align);
     }
 }
 

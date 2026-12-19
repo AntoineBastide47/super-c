@@ -2061,15 +2061,15 @@ extend Terms {
 
     @noinline
     const fn find_empty_slot(self: &Self, h: u64) usize {
-        let ng = self.ix_ctrl.len() >> 4;
+        let cs = self.ix_ctrl.as_slice();
+        let ng = cs.len() >> 4;
         let gmask = ng.wrapping_sub(1);
         let empty_v = Simd::<u8, 16>::splat(CTRL_EMPTY);
-        let cp = self.ix_ctrl.as_ptr();
         let mut g = (h >> 4) as usize & gmask;
         let mut step: usize = 0;
         for _p in 0..ng {
             let base = g << 4;
-            let grp = unsafe simd::load_unaligned::<u8, 16>(cp + base);
+            let grp = simd::load::<u8, 16>(cs, base);
             let emp = grp.equal(empty_v).to_bits();
             if emp != 0 {
                 return base + emp.trailing_zeros();
@@ -2101,26 +2101,28 @@ extend Terms {
             t.w,
         ) && t.w <= 64));
         let own_bit = (OWN_BITOP_MASK & opb) != 0;
-        let bp = self.bitty.as_ptr();
-        let child_m: u8 = if (HEAVY_PROP_BIN_MASK & opb) != 0 {
-            unsafe bp[a as usize] | unsafe bp[b as usize]
-        } else if (HEAVY_PROP_UN_MASK & opb) != 0 {
-            unsafe bp[a as usize]
-        } else if (LEAF_BITTY_MASK & opb) != 0 {
-            0u8
-        } else if pooled(op) {
-            let mut m: u8 = 0;
-            let ap = self.args.as_ptr();
-            let s = a as usize;
-            let e = s + b as usize;
-            for j in s..e {
-                m |= unsafe bp[(unsafe ap[j]) as usize] & 0x0Cu8;
+        let child_m: u8 = {
+            let bs = self.bitty.as_slice();
+            if (HEAVY_PROP_BIN_MASK & opb) != 0 {
+                bs[a as usize] | bs[b as usize]
+            } else if (HEAVY_PROP_UN_MASK & opb) != 0 {
+                bs[a as usize]
+            } else if (LEAF_BITTY_MASK & opb) != 0 {
+                0u8
+            } else if pooled(op) {
+                let mut m: u8 = 0;
+                let a_s = self.args.as_slice();
+                let s = a as usize;
+                let e = s + b as usize;
+                for j in s..e {
+                    m |= bs[a_s[j] as usize] & 0x0Cu8;
+                }
+                m
+            } else if unary_op(op) {
+                bs[a as usize] & 0x0Cu8
+            } else {
+                (bs[a as usize] | bs[b as usize]) & 0x0Cu8
             }
-            m
-        } else if unary_op(op) {
-            unsafe bp[a as usize] & 0x0Cu8
-        } else {
-            (unsafe bp[a as usize] | unsafe bp[b as usize]) & 0x0Cu8
         };
         let mut fl: u8 = child_m & 0x0Cu8;
         if own || (UNDER_BITTY_MASK & opb) != 0 && (child_m & 1) != 0 {
@@ -2167,24 +2169,24 @@ extend Terms {
         let tag = (h >> 57) as u8;
         let tag_v = Simd::<u8, 16>::splat(tag);
         let empty_v = Simd::<u8, 16>::splat(CTRL_EMPTY);
-        let cp = self.ix_ctrl.as_ptr();
-        let vp = self.ix_vals.as_ptr();
-        let tp = self.ts.as_ptr();
-        let np = self.nums.as_ptr();
+        let cs = self.ix_ctrl.as_slice();
+        let vs = self.ix_vals.as_slice();
+        let ts = self.ts.as_slice();
+        let ns = self.nums.as_slice();
         let kw = k.raw;
         let mut step: usize = 0;
         for _p in 0..ng {
             let base = g << 4;
-            let grp = unsafe simd::load_unaligned::<u8, 16>(cp + base);
+            let grp = simd::load::<u8, 16>(cs, base);
             let mut m = grp.equal(tag_v).to_bits();
             for _k in 0..16 {
                 if m == 0 {
                     break;
                 }
                 let slot = base.wrapping_add(m.trailing_zeros());
-                let id = unsafe vp[slot];
-                let xr = unsafe &*(tp + id as usize);
-                if xr.a == a && xr.b == b && xr.op == op && xr.w == w && xr.sg == sg && (!has_k(op) || unsafe np[xr.k_ix as usize].raw == kw) {
+                let id = vs[slot];
+                let xr = &ts[id as usize];
+                if xr.a == a && xr.b == b && xr.op == op && xr.w == w && xr.sg == sg && (!has_k(op) || ns[xr.k_ix as usize].raw == kw) {
                     return id, slot;
                 }
                 m &= m.wrapping_sub(1);
@@ -2212,8 +2214,8 @@ extend Terms {
         let tag = (h >> 57) as u8;
         let tag_v = Simd::<u8, 16>::splat(tag);
         let empty_v = Simd::<u8, 16>::splat(CTRL_EMPTY);
-        let cp = self.ix_ctrl.as_ptr();
-        let vp = self.ix_vals.as_ptr();
+        let cs = self.ix_ctrl.as_slice();
+        let vs = self.ix_vals.as_slice();
         let tp = self.ts.as_ptr();
         let want = Term { a: a, b: b, k_ix: k_ix, w: w, op: op, sg: sg };
         let wp = ((&want) as *const Term) as *const u64;
@@ -2222,14 +2224,14 @@ extend Terms {
         let mut step: usize = 0;
         for _p in 0..ng {
             let base = g << 4;
-            let grp = unsafe simd::load_unaligned::<u8, 16>(cp + base);
+            let grp = simd::load::<u8, 16>(cs, base);
             let mut m = grp.equal(tag_v).to_bits();
             for _k in 0..16 {
                 if m == 0 {
                     break;
                 }
                 let slot = base.wrapping_add(m.trailing_zeros());
-                let id = unsafe vp[slot];
+                let id = vs[slot];
                 let xp = (unsafe (tp + id as usize)) as *const u64;
                 let d0 = unsafe xp[0] ^ w0;
                 let d1 = unsafe xp[1] ^ w1;
@@ -2238,7 +2240,7 @@ extend Terms {
                 }
                 if unlikely(k_ix > 1 && d0 == 0) {
                     let xr = unsafe &*(tp + id as usize);
-                    if xr.w == w && xr.op == op && xr.sg == sg && xr.k_ix > 1 && has_k(op) && unsafe self.nums.as_ptr()[xr.k_ix as usize].raw == unsafe self.nums.as_ptr()[k_ix as usize].raw {
+                    if xr.w == w && xr.op == op && xr.sg == sg && xr.k_ix > 1 && has_k(op) && self.nums[xr.k_ix as usize].raw == self.nums[k_ix as usize].raw {
                         return id, slot;
                     }
                 }
@@ -2256,7 +2258,7 @@ extend Terms {
 
     @noinline
     fn make_kix_pooled(self: &mut Self, op: u8, a: u32, b: u32, w: u16, sg: bool, k_ix: u32) u32 {
-        let h = self.key_parts(op, a, b, w, sg, unsafe &*(self.nums.as_ptr() + k_ix as usize));
+        let h = self.key_parts(op, a, b, w, sg, self.nums.at(k_ix as usize));
         let (hit, slot) = self.probe_ix_kix(op, a, b, w, sg, k_ix, h);
         if hit != NONE {
             self.args.truncate_copy(a as usize);
@@ -2312,7 +2314,7 @@ extend Terms {
         if pooled(op) {
             return self.make_kix_pooled(op, a, b, w, sg, k_ix);
         }
-        let h = self.key_parts(op, a, b, w, sg, unsafe &*(self.nums.as_ptr() + k_ix as usize));
+        let h = self.key_parts(op, a, b, w, sg, self.nums.at(k_ix as usize));
         let (hit, slot) = self.probe_ix_kix_flat(op, a, b, w, sg, k_ix, h);
         if hit != NONE {
             return hit;
@@ -2395,22 +2397,22 @@ extend Terms {
         let mut g = (h >> 4) as usize & gmask;
         let tag_v = Simd::<u8, 16>::splat((h >> 57) as u8);
         let empty_v = Simd::<u8, 16>::splat(CTRL_EMPTY);
-        let cp = self.ix_ctrl.as_ptr();
-        let vp = self.ix_vals.as_ptr();
+        let cs = self.ix_ctrl.as_slice();
+        let vs = self.ix_vals.as_slice();
         let tp = self.ts.as_ptr();
         let w0 = a as u64 | b as u64 << 32;
         let w1 = w as u64 << 32 | op as u64 << 48 | sg as u64 << 56;
         let mut step: usize = 0;
         for _p in 0..ng {
             let base = g << 4;
-            let grp = unsafe simd::load_unaligned::<u8, 16>(cp + base);
+            let grp = simd::load::<u8, 16>(cs, base);
             let mut m = grp.equal(tag_v).to_bits();
             for _k in 0..16 {
                 if m == 0 {
                     break;
                 }
                 let slot = base.wrapping_add(m.trailing_zeros());
-                let id = unsafe vp[slot];
+                let id = vs[slot];
                 let xp = (unsafe (tp + id as usize)) as *const u64;
                 if (unsafe xp[0] ^ w0 | unsafe xp[1] ^ w1) == 0 {
                     return id;
@@ -2568,16 +2570,16 @@ extend Terms {
             let end = at + (span >> 32) as u32;
             let cnt = (end - at - 1) as usize;
             out.reserve(cnt);
-            let fp = self.forms.as_ptr();
+            let fs = self.forms.as_slice();
             if c.raw == 2u64 {
                 for j in at + 1..end {
-                    out.push(unsafe fp[j as usize]);
+                    out.push(fs[j as usize]);
                 }
                 return true;
             }
             if c.raw == 0xFFFFFFFFFFFFFFFEu64 {
                 for j in at + 1..end {
-                    let e = unsafe fp[j as usize];
+                    let e = fs[j as usize];
                     if likely((e.c.raw & 1) == 0 && e.c.raw != 1u64 << 63) {
                         out.push(LinTerm { c: Num { raw: 0u64.wrapping_sub(e.c.raw) }, atom: e.atom });
                     } else {
@@ -2592,7 +2594,7 @@ extend Terms {
                 return true;
             }
             for j in at + 1..end {
-                let e = unsafe fp[j as usize];
+                let e = fs[j as usize];
                 switch ck(c.checked_mul(&e.c)) {
                     Some(v) => out.push(LinTerm { c: v, atom: e.atom }),
                     None => {
@@ -3336,9 +3338,8 @@ extend Terms {
     }
 
     pub(package) fn cmp(self: &mut Self, op: u8, a: u32, b: u32) u32 {
-        let tsp = self.ts.as_ptr();
-        let x = unsafe tsp[a as usize];
-        let y = unsafe tsp[b as usize];
+        let x = self.ts[a as usize];
+        let y = self.ts[b as usize];
         if x.op == T_INT && y.op == T_INT || x.op == T_BOOL && y.op == T_BOOL {
             let xk = self.num(&x);
             let yk = self.num(&y);
@@ -3514,7 +3515,7 @@ extend Terms {
 
     // Read-only `not`: returns the negated term's id if it already exists, else `NONE`.
     pub(package) const fn find_not(self: &Self, a: u32) u32 {
-        let x = unsafe self.ts.as_ptr()[a as usize];
+        let x = self.ts[a as usize];
         if x.op == T_BOOL {
             return pick(x.k_ix == 0, self.true_id, self.false_id);
         }

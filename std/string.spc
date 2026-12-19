@@ -1161,7 +1161,7 @@ extend<A: Allocator> String<A> {
         let n = src.len;
         ghost let v1 = self.view();
         let p = self.repr.large.ptr;
-        unsafe memcpy(unsafe (p + len), src.ptr, n);
+        unsafe memcpy(p + len, src.ptr, n);
         // The block: the first `len` bytes, then the copied ones.
         assert block(self.repr.large.ptr).take(len as int + n as int) == v1.concat(src.view()) by {};
         assert self.storage().take(len as int + n as int) == v1.concat(src.view()) by {};
@@ -1177,7 +1177,7 @@ extend<A: Allocator> String<A> {
         let n = src.len;
         ghost let v1 = self.view();
         let p = (&mut self.repr.small.data[0]) as *mut u8;
-        unsafe memcpy(unsafe (p + len), src.ptr, n);
+        unsafe memcpy(p + len, src.ptr, n);
         assert self.storage().take(len as int + n as int) == v1.concat(src.view()) by {};
         self.set_len(len + n);
     }
@@ -1427,7 +1427,7 @@ extend<A: Allocator> String<A> {
         } else {
             (&mut self.repr.small.data[0]) as *mut u8
         };
-        let n = unsafe snprintf((unsafe (p + len)) as *mut char, room, "%.*f", prec as i32, value);
+        let n = unsafe snprintf((p + len) as *mut char, room, "%.*f", prec as i32, value);
         if n <= 0 {
             return;
         }
@@ -1438,7 +1438,7 @@ extend<A: Allocator> String<A> {
             } else {
                 (&mut self.repr.small.data[0]) as *mut u8
             };
-            let _ = unsafe snprintf((unsafe (q + len)) as *mut char, n as usize + 1, "%.*f", prec as i32, value);
+            let _ = unsafe snprintf((q + len) as *mut char, n as usize + 1, "%.*f", prec as i32, value);
         }
         self.advance_len(n as usize);
     }
@@ -1630,7 +1630,7 @@ extend<A: Allocator> String<A> {
                 (&mut self.repr.small.data[0]) as *mut u8
             };
             let p = unsafe (p0 + from);
-            unsafe memmove(unsafe (p + sign + lead), unsafe (p + sign), n - sign);
+            unsafe memmove(p + sign + lead, p + sign, n - sign);
         }
         take_take(s0, from as int + n as int, from as int + sign as int);
         take_sub(s0, from as int + n as int, from as int + sign as int, from as int + n as int);
@@ -1696,7 +1696,7 @@ extend<A: Allocator> String<A> {
         } else {
             (&mut self.repr.small.data[0]) as *mut u8
         };
-        let n = unsafe snprintf((unsafe (p + len)) as *mut char, 16, "%g", value);
+        let n = unsafe snprintf((p + len) as *mut char, 16, "%g", value);
         if n <= 0 {
             return;
         }
@@ -1707,7 +1707,7 @@ extend<A: Allocator> String<A> {
             } else {
                 (&mut self.repr.small.data[0]) as *mut u8
             };
-            let _ = unsafe snprintf((unsafe (q + len)) as *mut char, n as usize + 1, "%g", value);
+            let _ = unsafe snprintf((q + len) as *mut char, n as usize + 1, "%g", value);
         }
         self.advance_len(n as usize);
     }
@@ -1774,7 +1774,7 @@ extend<A: Allocator> String<A> {
         ensures self.len() == len && self.capacity() == old(self.capacity()) && len as int < self.storage().len()
     {
         let p = self.repr.large.ptr;
-        unsafe memmove(unsafe (p + i) + 1, unsafe (p + i), len - i);
+        unsafe memmove(p + i + 1, p + i, len - i);
     }
 
     const fn shift_right_small(self: &mut String<A>, i: usize, len: usize)
@@ -1784,7 +1784,7 @@ extend<A: Allocator> String<A> {
         ensures self.storage().subrange(i as int + 1, len as int + 1) == old(self.view()).skip(i as int)
     {
         let p = (&mut self.repr.small.data[0]) as *mut u8;
-        unsafe memmove(unsafe (p + i) + 1, unsafe (p + i), len - i);
+        unsafe memmove(p + i + 1, p + i, len - i);
     }
 
     /// Insert a `str` at byte index `i`, shifting the tail right. Panics when `i > len`.
@@ -1836,8 +1836,8 @@ extend<A: Allocator> String<A> {
         ghost let v1 = self.view();
         ghost let s0 = self.storage();
         let p = self.repr.large.ptr;
-        unsafe memmove(unsafe (p + i) + text.len(), unsafe (p + i), len - i);
-        unsafe memcpy(unsafe (p + i), text.ptr(), text.len());
+        unsafe memmove(p + i + text.len(), p + i, len - i);
+        unsafe memcpy(p + i, text.ptr(), text.len());
         take_take(s0, len as int, i as int);
         take_sub(s0, len as int, i as int, len as int);
 
@@ -1856,8 +1856,8 @@ extend<A: Allocator> String<A> {
         ghost let v1 = self.view();
         ghost let s0 = self.storage();
         let p = (&mut self.repr.small.data[0]) as *mut u8;
-        unsafe memmove(unsafe (p + i) + text.len(), unsafe (p + i), len - i);
-        unsafe memcpy(unsafe (p + i), text.ptr(), text.len());
+        unsafe memmove(p + i + text.len(), p + i, len - i);
+        unsafe memcpy(p + i, text.ptr(), text.len());
         take_take(s0, len as int, i as int);
         take_sub(s0, len as int, i as int, len as int);
 
@@ -1986,7 +1986,7 @@ extend<A: Allocator> String<A> {
         };
         ghost let s0 = self.storage();
         assert self.view() == s0.take(len as int) by {};
-        unsafe memmove(unsafe (p + i), unsafe (p + i) + 1, len - i - 1);
+        unsafe memmove(p + i, p + i + 1, len - i - 1);
         assert self.storage().take(i as int) == s0.take(i as int) by {};
         assert self.storage().subrange(i as int, len as int - 1) == s0.subrange(i as int + 1, len as int) by {};
         take_sub(s0, len as int, i as int + 1, len as int);
@@ -2284,7 +2284,7 @@ extend<A: Allocator> String<A> {
         if suffix.len() == 0 {
             return true;
         }
-        return unsafe memcmp(unsafe (self.as_ptr() + (n - suffix.len())), suffix.ptr(), suffix.len()) == 0;
+        return unsafe memcmp(self.as_ptr() + (n - suffix.len()), suffix.ptr(), suffix.len()) == 0;
     }
 
     /// First index of byte `b`, or `len` (a past-the-end sentinel) if absent.
@@ -2355,7 +2355,7 @@ extend<A: Allocator> String<A> {
         let p = self.as_ptr();
         let last = n - needle.len();
         for i in 0..=last {
-            if unsafe memcmp(unsafe (p + i), needle.ptr(), needle.len()) == 0 {
+            if unsafe memcmp(p + i, needle.ptr(), needle.len()) == 0 {
                 return i;
             }
         }
@@ -2379,7 +2379,7 @@ extend<A: Allocator> String<A> {
             invariant i <= n - needle.len() + 1
         {
             i = i - 1;
-            if unsafe memcmp(unsafe (p + i), needle.ptr(), needle.len()) == 0 {
+            if unsafe memcmp(p + i, needle.ptr(), needle.len()) == 0 {
                 return i;
             }
         }
@@ -2574,7 +2574,7 @@ extend<A: Allocator> String<A> {
         } else {
             (&mut self.repr.small.data[0]) as *mut u8
         };
-        unsafe memmove(p, unsafe (p + start), len - start);
+        unsafe memmove(p, p + start, len - start);
         take_sub(s0, len as int, start as int, len as int);
         self.set_len(len - start);
     }
@@ -2679,7 +2679,7 @@ extend<A: Allocator + Default> String<A> {
     {
         let n = strlen(s);
         let mut out = String::<A>::with_capacity(n);
-        out.push_bytes(unsafe Slice::<u8> { ptr: s as *const u8, len: n });
+        out.push_bytes(Slice::<u8> { ptr: s as *const u8, len: n });
         return out;
     }
 

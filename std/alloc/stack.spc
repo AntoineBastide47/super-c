@@ -79,15 +79,15 @@ extend Stack as Allocator {
 
     @always_inline
     pub unsafe fn alloc(self: &mut Stack, size: usize, align: usize) *mut void {
-        return unsafe (*region()).alloc(size, align);
+        return (*region()).alloc(size, align);
     }
     @always_inline
     pub unsafe fn realloc(self: &mut Stack, ptr: *mut void, old_size: usize, new_size: usize, align: usize) *mut void {
-        return unsafe (*region()).realloc(ptr, old_size, new_size, align);
+        return (*region()).realloc(ptr, old_size, new_size, align);
     }
     @always_inline
     pub unsafe fn dealloc(self: &mut Stack, ptr: *mut void, _size: usize, _align: usize) {
-        unsafe (*region()).dealloc(ptr);
+        (*region()).dealloc(ptr);
     }
 }
 
@@ -101,17 +101,17 @@ extend Stack as Allocator {
     @always_inline
     pub unsafe fn alloc(self: &mut Stack, size: usize, align: usize) *mut void {
         let mut g = Global {};
-        return unsafe g.alloc(size, align);
+        return g.alloc(size, align);
     }
     @always_inline
     pub unsafe fn realloc(self: &mut Stack, ptr: *mut void, old_size: usize, new_size: usize, align: usize) *mut void {
         let mut g = Global {};
-        return unsafe g.realloc(ptr, old_size, new_size, align);
+        return g.realloc(ptr, old_size, new_size, align);
     }
     @always_inline
     pub unsafe fn dealloc(self: &mut Stack, ptr: *mut void, size: usize, align: usize) {
         let mut g = Global {};
-        unsafe g.dealloc(ptr, size, align);
+        g.dealloc(ptr, size, align);
     }
 }
 
@@ -200,8 +200,8 @@ extend Region {
             self.grow(end);
         }
         let h = ptr::from_addr_mut::<usize>(p - HDR);
-        unsafe *h = self.top;
-        unsafe *(h + 1) = self.last;
+        *h = self.top;
+        *(h + 1) = self.last;
         self.last = p;
         self.top = end;
         return ptr::from_addr_mut::<void>(p);
@@ -220,7 +220,7 @@ extend Region {
         if at == self.last {
             self.pop();
         } else {
-            unsafe *(ptr::from_addr_mut::<usize>(at - HDR) + 1) |= FREED;
+            *(ptr::from_addr_mut::<usize>(at - HDR) + 1) |= FREED;
         }
     }
 
@@ -232,7 +232,7 @@ extend Region {
     {
         let at = ptr as usize;
         if at == 0 {
-            return unsafe self.alloc(new_size, align);
+            return self.alloc(new_size, align);
         }
         if at == self.last {
             let lim = self.limit();
@@ -252,9 +252,9 @@ extend Region {
         if new_size <= old_size {
             return ptr;
         }
-        let q = unsafe self.alloc(new_size, align);
-        unsafe memcpy(q, ptr, old_size);
-        unsafe *(ptr::from_addr_mut::<usize>(at - HDR) + 1) |= FREED;
+        let q = self.alloc(new_size, align);
+        memcpy(q, ptr, old_size);
+        *(ptr::from_addr_mut::<usize>(at - HDR) + 1) |= FREED;
         return q;
     }
 

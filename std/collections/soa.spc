@@ -92,7 +92,7 @@ extend<A: Allocator> SoASlab<A> {
         self.size = size;
         self.align = align;
         if old_p != null {
-            unsafe self.alloc.dealloc(old_p, old_s, old_a);
+            self.alloc.dealloc(old_p, old_s, old_a);
         }
     }
 
@@ -218,7 +218,7 @@ unsafe const fn col_reloc_raw<F>(
 ) {
     let fsz = sizeof(F);
     if fsz == 0 {
-        unsafe *slot = dangling::<F>() as *mut u8;
+        *slot = dangling::<F>() as *mut u8;
         return;
     }
     let fa = alignof(F);
@@ -228,13 +228,13 @@ unsafe const fn col_reloc_raw<F>(
         SOA_COL_ALIGN
     };
     *off = soa_align_up_checked(*off, ca);
-    let dst_bytes = unsafe (new_slab + *off);
+    let dst_bytes = new_slab + *off;
     let new_ptr = dst_bytes as *mut F;
     if n > 0 {
-        let old_ptr = (unsafe *slot) as *const F;
-        unsafe ptr::copy_nonoverlapping(old_ptr, new_ptr, n);
+        let old_ptr = (*slot) as *const F;
+        ptr::copy_nonoverlapping(old_ptr, new_ptr, n);
     }
-    unsafe *slot = dst_bytes;
+    *slot = dst_bytes;
     *off = *off + new_cap * fsz;
 }
 
@@ -243,7 +243,7 @@ unsafe const fn col_free_range_raw<F>(_tag: &F, col_raw: *mut u8, lo: usize, hi:
     let col = col_raw as *mut F;
     let mut i = lo;
     while i < hi {
-        unsafe col[i].free();
+        col[i].free();
         i += 1;
     }
 }
@@ -253,9 +253,9 @@ unsafe const fn col_swap_raw<F>(_tag: &F, col_raw: *mut u8, a: usize, b: usize) 
     if sizeof(F) != 0 && a != b {
         let col = col_raw as *mut F;
         let mut tmp = Uninit::<F> { none: 0 };
-        unsafe ptr::copy_nonoverlapping(col + a, &mut tmp.value, 1);
-        unsafe ptr::copy_nonoverlapping(col + b, col + a, 1);
-        unsafe ptr::copy_nonoverlapping(&tmp.value, col + b, 1);
+        ptr::copy_nonoverlapping(col + a, &mut tmp.value, 1);
+        ptr::copy_nonoverlapping(col + b, col + a, 1);
+        ptr::copy_nonoverlapping(&tmp.value, col + b, 1);
     }
 }
 
@@ -263,7 +263,7 @@ unsafe const fn col_swap_raw<F>(_tag: &F, col_raw: *mut u8, a: usize, b: usize) 
 unsafe const fn col_move_slot_raw<F>(_tag: &F, col_raw: *mut u8, dst: usize, src: usize) {
     if sizeof(F) != 0 && dst != src {
         let col = col_raw as *mut F;
-        unsafe ptr::copy_nonoverlapping(col + src, col + dst, 1);
+        ptr::copy_nonoverlapping(col + src, col + dst, 1);
     }
 }
 
@@ -288,7 +288,7 @@ unsafe const fn col_offset_mut_raw<F>(_tag: &F, col_raw: *mut u8, off: usize) *m
 @always_inline
 unsafe const fn copy_ptrs_to_const<T>(src: *const SoAPtrs<T>) SoAConstPtrs<T> {
     let mut out = Uninit::<SoAConstPtrs<T>> { none: 0 };
-    unsafe ptr::copy_nonoverlapping(
+    ptr::copy_nonoverlapping(
         src as *const u8,
         ((&mut out.value) as *mut SoAConstPtrs<T>) as *mut u8,
         sizeof(SoAPtrs<T>),
@@ -299,11 +299,7 @@ unsafe const fn copy_ptrs_to_const<T>(src: *const SoAPtrs<T>) SoAConstPtrs<T> {
 @always_inline
 unsafe const fn copy_ptrs_to_mut<T>(src: *const SoAPtrs<T>) SoAPtrs<T> {
     let mut out = Uninit::<SoAPtrs<T>> { none: 0 };
-    unsafe ptr::copy_nonoverlapping(
-        src as *const u8,
-        ((&mut out.value) as *mut SoAPtrs<T>) as *mut u8,
-        sizeof(SoAPtrs<T>),
-    );
+    ptr::copy_nonoverlapping(src as *const u8, ((&mut out.value) as *mut SoAPtrs<T>) as *mut u8, sizeof(SoAPtrs<T>));
     return out.value;
 }
 
@@ -314,7 +310,7 @@ unsafe const fn offset_ptrs_mut<T>(src_p: *const SoAPtrs<T>, start: usize) SoAPt
     let dst = ((&mut cols.value) as *mut SoAPtrs<T>) as *mut *mut u8;
     let dummy = Uninit::<T> { none: 0 };
     inline for v in Reflect::fields(&dummy.value) {
-        unsafe dst[v.index] = unsafe col_offset_mut_raw(&v.value, unsafe src[v.index], start);
+        dst[v.index] = col_offset_mut_raw(&v.value, src[v.index], start);
     }
     return cols.value;
 }
@@ -323,7 +319,7 @@ unsafe const fn offset_ptrs_mut<T>(src_p: *const SoAPtrs<T>, start: usize) SoAPt
 unsafe const fn col_write_at<F>(col_raw: *mut u8, idx: usize, val: *const F) {
     if sizeof(F) != 0 {
         let col = col_raw as *mut F;
-        unsafe ptr::copy_nonoverlapping(val, col + idx, 1);
+        ptr::copy_nonoverlapping(val, col + idx, 1);
     }
 }
 
@@ -331,50 +327,50 @@ unsafe const fn col_write_at<F>(col_raw: *mut u8, idx: usize, val: *const F) {
 unsafe const fn col_read_at<F>(col_raw: *const u8, idx: usize, dst: *mut F) {
     if sizeof(F) != 0 {
         let col = col_raw as *const F;
-        unsafe ptr::copy_nonoverlapping(col + idx, dst, 1);
+        ptr::copy_nonoverlapping(col + idx, dst, 1);
     }
 }
 
 @always_inline
 unsafe const fn tile_read_lane<T, const W: usize>(tiles: *const AoSoATile<T, W>, t: usize, lane: usize) T {
-    let tile = unsafe &tiles[t];
+    let tile = &tiles[t];
     let mut bases = Uninit::<SoAConstPtrs<T>> { none: 0 };
     let bp = ((&mut bases.value) as *mut SoAConstPtrs<T>) as *mut *const u8;
     inline for tf in Reflect::fields(tile) {
-        unsafe bp[tf.index] = field_addr(&tf.value);
+        bp[tf.index] = field_addr(&tf.value);
     }
     let mut out = Uninit::<T> { none: 0 };
     inline for v in Reflect::fields(&mut out.value) {
-        unsafe col_read_at(unsafe bp[v.index], lane, &mut v.value);
+        col_read_at(bp[v.index], lane, &mut v.value);
     }
-    return unsafe out.value;
+    return out.value;
 }
 
 @always_inline
 unsafe const fn tile_write_lane<T, const W: usize>(tiles: *mut AoSoATile<T, W>, t: usize, lane: usize, value: T) {
-    let tile = unsafe &mut tiles[t];
+    let tile = &mut tiles[t];
     let mut bases = Uninit::<SoAPtrs<T>> { none: 0 };
     let bp = ((&mut bases.value) as *mut SoAPtrs<T>) as *mut *mut u8;
     inline for tf in Reflect::fields(tile) {
-        unsafe bp[tf.index] = field_addr_mut(&mut tf.value);
+        bp[tf.index] = field_addr_mut(&mut tf.value);
     }
     let tmp = Uninit::<T> { value: value };
     inline for v in Reflect::fields(&tmp.value) {
-        unsafe col_write_at(unsafe bp[v.index], lane, &v.value);
+        col_write_at(bp[v.index], lane, &v.value);
     }
 }
 
 @always_inline
 unsafe const fn tile_free_range<T, const W: usize>(tiles: *mut AoSoATile<T, W>, t: usize, lo: usize, hi: usize) {
-    let tile = unsafe &mut tiles[t];
+    let tile = &mut tiles[t];
     let mut bases = Uninit::<SoAPtrs<T>> { none: 0 };
     let bp = ((&mut bases.value) as *mut SoAPtrs<T>) as *mut *mut u8;
     inline for tf in Reflect::fields(tile) {
-        unsafe bp[tf.index] = field_addr_mut(&mut tf.value);
+        bp[tf.index] = field_addr_mut(&mut tf.value);
     }
     let dummy = Uninit::<T> { none: 0 };
     inline for v in Reflect::fields(&dummy.value) {
-        unsafe col_free_range_raw(&v.value, unsafe bp[v.index], lo, hi);
+        col_free_range_raw(&v.value, bp[v.index], lo, hi);
     }
 }
 
@@ -618,8 +614,8 @@ extend<'a, T> SoASlice<'a, T> {
         let mut cols = Uninit::<SoAConstPtrs<T>> { none: 0 };
         let dst = ((&mut cols.value) as *mut SoAConstPtrs<T>) as *mut *const u8;
         let dummy = Uninit::<T> { none: 0 };
-        inline for v in Reflect::fields(&dummy.value) {
-            unsafe dst[v.index] = unsafe col_offset_const_raw(&v.value, unsafe src[v.index], r.start);
+        inline for v in Reflect::fields(&unsafe dummy.value) {
+            unsafe dst[v.index] = unsafe col_offset_const_raw(&v.value, src[v.index], r.start);
         }
         return SoASlice::<'a, T> { cols: cols.value, len: r.end - r.start };
     }
@@ -633,10 +629,10 @@ extend<'a, T: Copy> SoASlice<'a, T> {
         }
         let cols_raw = ((&self.cols) as *const SoAConstPtrs<T>) as *const *const u8;
         let mut out = Uninit::<T> { none: 0 };
-        inline for v in Reflect::fields(&mut out.value) {
-            unsafe col_read_at(unsafe cols_raw[v.index], index, &mut v.value);
+        inline for v in Reflect::fields(&mut unsafe out.value) {
+            unsafe col_read_at(cols_raw[v.index], index, &mut v.value);
         }
-        return out.value;
+        return unsafe out.value;
     }
 }
 
@@ -659,7 +655,7 @@ extend<'a, T> SoASliceMut<'a, T> {
         let mut cols = Uninit::<SoAConstPtrs<T>> { none: 0 };
         let dst = ((&mut cols.value) as *mut SoAConstPtrs<T>) as *mut *const u8;
         let dummy = Uninit::<T> { none: 0 };
-        inline for v in Reflect::fields(&dummy.value) {
+        inline for v in Reflect::fields(&unsafe dummy.value) {
             unsafe dst[v.index] = unsafe src[v.index];
         }
         return SoASlice::<T> { cols: cols.value, len: self.len };
@@ -672,13 +668,13 @@ extend<'a, T> SoASliceMut<'a, T> {
         }
         let cols_raw = ((&self.cols) as *const SoAPtrs<T>) as *const *mut u8;
         let mut old_u = Uninit::<T> { none: 0 };
-        inline for v in Reflect::fields(&mut old_u.value) {
-            unsafe col_read_at(unsafe cols_raw[v.index], index, &mut v.value);
+        inline for v in Reflect::fields(&mut unsafe old_u.value) {
+            unsafe col_read_at(cols_raw[v.index], index, &mut v.value);
         }
         let _replaced = unsafe old_u.value;
         let new_u = Uninit::<T> { value: value };
-        inline for v in Reflect::fields(&new_u.value) {
-            unsafe col_write_at(unsafe cols_raw[v.index], index, &v.value);
+        inline for v in Reflect::fields(&unsafe new_u.value) {
+            unsafe col_write_at(cols_raw[v.index], index, &v.value);
         }
     }
 
@@ -692,8 +688,8 @@ extend<'a, T> SoASliceMut<'a, T> {
         }
         let cols_raw = ((&self.cols) as *const SoAPtrs<T>) as *const *mut u8;
         let dummy = Uninit::<T> { none: 0 };
-        inline for v in Reflect::fields(&dummy.value) {
-            unsafe col_swap_raw(&v.value, unsafe cols_raw[v.index], a, b);
+        inline for v in Reflect::fields(&unsafe dummy.value) {
+            unsafe col_swap_raw(&v.value, cols_raw[v.index], a, b);
         }
     }
 
@@ -711,8 +707,8 @@ extend<'a, T> SoASliceMut<'a, T> {
         let mut cols = Uninit::<SoAPtrs<T>> { none: 0 };
         let dst = ((&mut cols.value) as *mut SoAPtrs<T>) as *mut *mut u8;
         let dummy = Uninit::<T> { none: 0 };
-        inline for v in Reflect::fields(&dummy.value) {
-            unsafe dst[v.index] = unsafe col_offset_mut_raw(&v.value, unsafe src[v.index], r.start);
+        inline for v in Reflect::fields(&unsafe dummy.value) {
+            unsafe dst[v.index] = unsafe col_offset_mut_raw(&v.value, src[v.index], r.start);
         }
         return SoASliceMut::<T> { cols: cols.value, len: r.end - r.start };
     }
@@ -733,7 +729,7 @@ extend<T, A: Allocator> SoA<T, A> {
         let mut cols = Uninit::<SoAPtrs<T>> { none: 0 };
         let dst = ((&mut cols.value) as *mut SoAPtrs<T>) as *mut *mut u8;
         let dummy = Uninit::<T> { none: 0 };
-        inline for v in Reflect::fields(&dummy.value) {
+        inline for v in Reflect::fields(&unsafe dummy.value) {
             if sizeof(T) == 0 {
                 col_set_dangling_raw(&v.value, unsafe (dst + v.index));
             } else {
@@ -822,12 +818,12 @@ extend<T, A: Allocator> SoA<T, A> {
         let mut total: usize = 0;
         let mut slab_align: usize = SOA_COL_ALIGN;
         let dummy = Uninit::<T> { none: 0 };
-        inline for v in Reflect::fields(&dummy.value) {
+        inline for v in Reflect::fields(&unsafe dummy.value) {
             col_measure_raw(&v.value, new_cap, &mut total, &mut slab_align);
         }
         let slots = ((&mut self.cols) as *mut SoAPtrs<T>) as *mut *mut u8;
         if total == 0 {
-            inline for v in Reflect::fields(&dummy.value) {
+            inline for v in Reflect::fields(&unsafe dummy.value) {
                 col_set_dangling_raw(&v.value, unsafe (slots + v.index));
             }
             self.cap = ~(0 as usize);
@@ -840,8 +836,8 @@ extend<T, A: Allocator> SoA<T, A> {
         let new_slab = self.slab.alloc_raw(new_size, slab_align);
         let mut off: usize = 0;
         let n = self.len;
-        inline for v in Reflect::fields(&dummy.value) {
-            unsafe col_reloc_raw(&v.value, unsafe (slots + v.index), new_slab, &mut off, n, new_cap);
+        inline for v in Reflect::fields(&unsafe dummy.value) {
+            unsafe col_reloc_raw(&v.value, slots + v.index, new_slab, &mut off, n, new_cap);
         }
         unsafe self.slab.replace(new_slab, new_size, slab_align);
         self.cap = new_cap;
@@ -853,9 +849,9 @@ extend<T, A: Allocator> SoA<T, A> {
         let cols_raw = ((&self.cols) as *const SoAPtrs<T>) as *const *const u8;
         let mut out = Uninit::<T> { none: 0 };
         inline for v in Reflect::fields(&mut out.value) {
-            unsafe col_read_at(unsafe cols_raw[v.index], index, &mut v.value);
+            col_read_at(cols_raw[v.index], index, &mut v.value);
         }
-        return unsafe out.value;
+        return out.value;
     }
 
     // Writes `value` into `index` bitwise without freeing any previous value at `index`.
@@ -864,7 +860,7 @@ extend<T, A: Allocator> SoA<T, A> {
         let cols_raw = ((&self.cols) as *const SoAPtrs<T>) as *const *mut u8;
         let tmp = Uninit::<T> { value: value };
         inline for v in Reflect::fields(&tmp.value) {
-            unsafe col_write_at(unsafe cols_raw[v.index], index, &v.value);
+            col_write_at(cols_raw[v.index], index, &v.value);
         }
     }
 
@@ -898,8 +894,8 @@ extend<T, A: Allocator> SoA<T, A> {
         if index != last {
             let cols_raw = ((&self.cols) as *const SoAPtrs<T>) as *const *mut u8;
             let dummy = Uninit::<T> { none: 0 };
-            inline for v in Reflect::fields(&dummy.value) {
-                unsafe col_move_slot_raw(&v.value, unsafe cols_raw[v.index], index, last);
+            inline for v in Reflect::fields(&unsafe dummy.value) {
+                unsafe col_move_slot_raw(&v.value, cols_raw[v.index], index, last);
             }
         }
         return Some(removed);
@@ -915,8 +911,8 @@ extend<T, A: Allocator> SoA<T, A> {
         }
         let cols_raw = ((&self.cols) as *const SoAPtrs<T>) as *const *mut u8;
         let dummy = Uninit::<T> { none: 0 };
-        inline for v in Reflect::fields(&dummy.value) {
-            unsafe col_swap_raw(&v.value, unsafe cols_raw[v.index], a, b);
+        inline for v in Reflect::fields(&unsafe dummy.value) {
+            unsafe col_swap_raw(&v.value, cols_raw[v.index], a, b);
         }
     }
 
@@ -938,8 +934,8 @@ extend<T, A: Allocator> SoA<T, A> {
         }
         let cols_raw = ((&self.cols) as *const SoAPtrs<T>) as *const *mut u8;
         let dummy = Uninit::<T> { none: 0 };
-        inline for v in Reflect::fields(&dummy.value) {
-            unsafe col_free_range_raw(&v.value, unsafe cols_raw[v.index], 0, n);
+        inline for v in Reflect::fields(&unsafe dummy.value) {
+            unsafe col_free_range_raw(&v.value, cols_raw[v.index], 0, n);
         }
     }
 
@@ -952,8 +948,8 @@ extend<T, A: Allocator> SoA<T, A> {
         self.len = new_len;
         let cols_raw = ((&self.cols) as *const SoAPtrs<T>) as *const *mut u8;
         let dummy = Uninit::<T> { none: 0 };
-        inline for v in Reflect::fields(&dummy.value) {
-            unsafe col_free_range_raw(&v.value, unsafe cols_raw[v.index], new_len, n);
+        inline for v in Reflect::fields(&unsafe dummy.value) {
+            unsafe col_free_range_raw(&v.value, cols_raw[v.index], new_len, n);
         }
     }
 
@@ -1009,7 +1005,7 @@ extend<T, A: Allocator> SoA<T, A> as Free {
         self.cap = 0;
         let slots = ((&mut self.cols) as *mut SoAPtrs<T>) as *mut *mut u8;
         let dummy = Uninit::<T> { none: 0 };
-        inline for v in Reflect::fields(&dummy.value) {
+        inline for v in Reflect::fields(&unsafe dummy.value) {
             unsafe slots[v.index] = null;
         }
         self.slab.release();
@@ -1027,7 +1023,7 @@ extend<T: Clone, A: Allocator> SoA<T, A> as Clone {
         let mut out = SoA::<T, A>::with_capacity_in(self.slab.alloc, self.len);
         for i in 0..self.len {
             let tmp = Uninit::<T> { value: unsafe self.read_unchecked(i) };
-            out.push(tmp.value.clone());
+            out.push((unsafe tmp.value).clone());
         }
         return out;
     }
@@ -1175,14 +1171,14 @@ extend<T, const W: usize, A: Allocator> AoSoA<T, W, A> {
     unsafe const fn read_unchecked(self: &AoSoA<T, W, A>, index: usize) T {
         let t = index / W;
         let lane = index & W - 1;
-        return unsafe tile_read_lane(self.tiles, t, lane);
+        return tile_read_lane(self.tiles, t, lane);
     }
 
     @always_inline
     unsafe const fn write_unchecked(self: &mut AoSoA<T, W, A>, index: usize, value: T) {
         let t = index / W;
         let lane = index & W - 1;
-        unsafe tile_write_lane(self.tiles, t, lane, value);
+        tile_write_lane(self.tiles, t, lane, value);
     }
 
     /// Appends `value` into the next lane of the active tile; amortized O(1).
@@ -1351,7 +1347,7 @@ extend<T: Clone, const W: usize, A: Allocator> AoSoA<T, W, A> as Clone {
         let mut out = AoSoA::<T, W, A>::with_capacity_in(self.slab.alloc, self.len);
         for i in 0..self.len {
             let tmp = Uninit::<T> { value: unsafe self.read_unchecked(i) };
-            out.push(tmp.value.clone());
+            out.push((unsafe tmp.value).clone());
         }
         return out;
     }

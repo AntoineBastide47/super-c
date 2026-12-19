@@ -300,12 +300,12 @@ extend<T, A: Allocator> Hive<T, A> {
 
     /// The element `h` names. Safety: `h` comes from `insert` on this hive and its element is not removed.
     pub unsafe const fn get(self: &Hive<T, A>, h: HiveHandle<T>) &T {
-        return unsafe &*(h.slot as *const T);
+        return &*(h.slot as *const T);
     }
 
     /// The element `h` names, writable. Safety: as for `get`.
     pub unsafe const fn get_mut(self: &mut Hive<T, A>, h: HiveHandle<T>) &mut T {
-        return unsafe &mut *(h.slot as *mut T);
+        return &mut *(h.slot as *mut T);
     }
 
     /// Removes the element `h` names and moves it to the caller; O(1), no other element moves. Its slot goes

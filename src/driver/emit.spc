@@ -15,6 +15,7 @@ import graph::items as gitems;
 import driver::stats as bst;
 import driver::audit as audit;
 import driver::lint_conc as lconc;
+import driver::lint_unsafe as lunsafe;
 import lexer::token as tok;
 import ast::ast as *;
 import ast::facts as facts;
@@ -746,7 +747,7 @@ fn tc_item(st: &TcStage, it: loader::ItemId, meta: loader::ItemMeta) {
     out.log_hi = (unsafe (&*lg).kinds.len()) as u32;
     out.errors = take_errs(&mut tck.errors);
     tck.mark_log = null;
-    if unsafe atomic::sub_u32(unsafe (st.left + m), 1, 3) != 1 {
+    if unsafe atomic::sub_u32(st.left + m, 1, 3) != 1 {
         return;
     }
     // The module's last item: close it (the whole-module lints), record the result-attributability
@@ -1457,15 +1458,29 @@ pub(package) fn feature_lints(p: &loader::Package, m: usize, errs: &mut diag::Er
             need.insert(fc.marker - 1);
         }
     }
+    for k in 0..a.unsafe_e0507_used.len() {
+        need.insert(a.unsafe_e0507_used[k]);
+    }
+    let mut seen = Set::<u32>::new();
     for k in 0..a.unsafe_lints.len() {
         let ul = *a.unsafe_lints.at(k);
-        if !need.contains(&ul.start) {
-            errs.warn(
-                dc::UNNECESSARY_UNSAFE_NOTHING_INSIDE_REQUIRES,
-                ul.start,
-                6,
-                format("unnecessary 'unsafe': nothing inside requires it"),
-            );
+        if !need.contains(&ul.start) && !seen.contains(&ul.start) {
+            seen.insert(ul.start);
+            if ul.nested {
+                errs.warn(
+                    dc::REDUNDANT_NESTED_UNSAFE,
+                    ul.start,
+                    6,
+                    format("unnecessary 'unsafe': already inside an unsafe context"),
+                );
+            } else {
+                errs.warn(
+                    dc::UNNECESSARY_UNSAFE_NOTHING_INSIDE_REQUIRES,
+                    ul.start,
+                    6,
+                    format("unnecessary 'unsafe': nothing inside requires it"),
+                );
+            }
             if ul.fix_end != 0 {
                 errs.fix(ul.start, ul.fix_end, 0);
             }
@@ -14907,6 +14922,7 @@ struct BcSlot {
     pub(package) variance_of: Map<u64, u64>,
     pub(package) bodies: Vector<irl::Lowerer>,
     pub(package) keep: irl::Keep,
+    pub(package) e0507_used: Vector<u64>,
 }
 
 unsafe extend BcSlot as Send {}
@@ -14956,6 +14972,7 @@ fn bc_job_w(ctx: *mut void, j: u32, wid: usize) {
         tck.free_derive_memo = replace(&mut slot.free_derive_memo, Map::<u64, u64>::new());
         tck.carries_memo = replace(&mut slot.carries_memo, Map::<u64, u8>::new());
         tck.variance_of = replace(&mut slot.variance_of, Map::<u64, u64>::new());
+        tck.bc_e0507_used = replace(&mut slot.e0507_used, Vector::<u64>::new());
         // The serial path lowers straight into the package keep; a parallel job reuses its slot's keep
         // and publishes it under the evaluator's lock (its lookups read the index).
         if st.master != null {
@@ -15002,6 +15019,7 @@ fn bc_job_w(ctx: *mut void, j: u32, wid: usize) {
         slot.free_derive_memo = replace(&mut tck.free_derive_memo, Map::<u64, u64>::new());
         slot.carries_memo = replace(&mut tck.carries_memo, Map::<u64, u8>::new());
         slot.variance_of = replace(&mut tck.variance_of, Map::<u64, u64>::new());
+        slot.e0507_used = replace(&mut tck.bc_e0507_used, Vector::<u64>::new());
         slot.bodies = bodies;
     }
     slot.ctx.keep = null;
@@ -15022,7 +15040,7 @@ fn bc_job_w(ctx: *mut void, j: u32, wid: usize) {
     *slot_cell = Some(slot);
     prt::preempt_mask_exit();
     // Only the last finishing chunk of module `m` marks IR ready and releases its syntax arena.
-    if unsafe atomic::sub_u32(unsafe (st.mod_left + m), 1, 3) != 1 {
+    if unsafe atomic::sub_u32(st.mod_left + m, 1, 3) != 1 {
         return;
     }
     // The module's Core IR is ready. Its body syntax stays until the instance graph has evaluated
@@ -15279,6 +15297,7 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
             tck.free_derive_memo = replace(&mut slot.free_derive_memo, Map::<u64, u64>::new());
             tck.carries_memo = replace(&mut slot.carries_memo, Map::<u64, u8>::new());
             tck.variance_of = replace(&mut slot.variance_of, Map::<u64, u64>::new());
+            tck.bc_e0507_used = replace(&mut slot.e0507_used, Vector::<u64>::new());
             tck.type_free_memo.clear_copy();
             tck.carries_borrow_memo.clear_copy();
             tck.free_ext_memo.clear();
@@ -15297,6 +15316,7 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
             slot.free_derive_memo = replace(&mut tck.free_derive_memo, Map::<u64, u64>::new());
             slot.carries_memo = replace(&mut tck.carries_memo, Map::<u64, u8>::new());
             slot.variance_of = replace(&mut tck.variance_of, Map::<u64, u64>::new());
+            slot.e0507_used = replace(&mut tck.bc_e0507_used, Vector::<u64>::new());
         }
         bt.round.truncate(0);
     }
@@ -15695,6 +15715,13 @@ pub(package) fn borrowck_all(p: &mut loader::Package, keep: *mut irl::Keep, test
         for i in 0..all.len() {
             if let Some(sl) = all.at(i) {
                 st9.merge(&sl.ctx.st);
+                for k in 0..sl.e0507_used.len() {
+                    let ev = sl.e0507_used[k];
+                    let em = (ev >> 32) as usize;
+                    if em < p.modules.len() && p.modules[em].has_ast {
+                        p.modules[em].ast.get_mut().unsafe_e0507_used.push((ev & 0xFFFFFFFFu64) as u32);
+                    }
+                }
                 if first == all.len() {
                     first = i;
                 }
@@ -16843,6 +16870,17 @@ fn lint_concurrency(p: &mut loader::Package, only_mod: i32) {
         }
         let mut errs = diag::Errors::new();
         lconc::check_module(p, m, &mut errs);
+        lint_flush(p, m, &mut errs, null);
+    }
+}
+
+fn lint_unsafe_patterns(p: &mut loader::Package, only_mod: i32) {
+    for m in 0..p.modules.len() {
+        if !p.modules[m].has_ast || p.modules[m].prelude || !lint_reported(p, m, only_mod) {
+            continue;
+        }
+        let mut errs = diag::Errors::new();
+        lunsafe::check_module(p, m, &mut errs);
         lint_flush(p, m, &mut errs, null);
     }
 }
@@ -21307,6 +21345,7 @@ pub(package) fn lint_package(
         p.ok = check_recursion(p, &lkeep, lint_mod as i32, &mut comp) && p.ok;
         lint_discarded_results(p, lint_mod as i32);
         lint_concurrency(p, lint_mod as i32);
+        lint_unsafe_patterns(p, lint_mod as i32);
         lint_unused_members(p, lint_mod as i32);
         if p.lint_proofs && p.ok {
             lint_proofs(p, &lkeep, &comp, lint_mod as i32);

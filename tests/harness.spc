@@ -2151,7 +2151,7 @@ fn snap_run(_: usize, _: str, _: i32, _: bool, _: bool, _: bool) String {
 fn snap_child(k: usize, src: str, stop: i32, as_std: bool, emit: bool, user_only: bool, fd: i32) {
     let s = unsafe SNAPS[k];
     let from = unsafe (*s).p.modules.len();
-    unsafe (*s).p.add_source_module(src, unsafe shim::sc_host_platform());
+    unsafe (*s).p.add_source_module(src, shim::sc_host_platform());
     let mut out = String::new();
     if emit {
         let mut code = String::new();

@@ -5382,8 +5382,8 @@ fn swizzle_or_zero_i8x32(a: i8x32, idx: u8x32) i8x32 {
     let i = ((&idx) as *const u8x32) as *const u8;
     let mut r = unsafe zeroed::<i8x32>();
     let o = ((&mut r) as *mut i8x32) as *mut i8;
-    unsafe vst1q_s8(o + 0, vreinterpretq_s8_u8(vqtbl2q_u8(t, unsafe vld1q_u8(i + 0))));
-    unsafe vst1q_s8(o + 16, vreinterpretq_s8_u8(vqtbl2q_u8(t, unsafe vld1q_u8(i + 16))));
+    unsafe vst1q_s8(o + 0, vreinterpretq_s8_u8(vqtbl2q_u8(t, vld1q_u8(i + 0))));
+    unsafe vst1q_s8(o + 16, vreinterpretq_s8_u8(vqtbl2q_u8(t, vld1q_u8(i + 16))));
     return r;
 }
 
@@ -5394,10 +5394,10 @@ fn swizzle_or_zero_i8x64(a: i8x64, idx: u8x64) i8x64 {
     let i = ((&idx) as *const u8x64) as *const u8;
     let mut r = unsafe zeroed::<i8x64>();
     let o = ((&mut r) as *mut i8x64) as *mut i8;
-    unsafe vst1q_s8(o + 0, vreinterpretq_s8_u8(vqtbl4q_u8(t, unsafe vld1q_u8(i + 0))));
-    unsafe vst1q_s8(o + 16, vreinterpretq_s8_u8(vqtbl4q_u8(t, unsafe vld1q_u8(i + 16))));
-    unsafe vst1q_s8(o + 32, vreinterpretq_s8_u8(vqtbl4q_u8(t, unsafe vld1q_u8(i + 32))));
-    unsafe vst1q_s8(o + 48, vreinterpretq_s8_u8(vqtbl4q_u8(t, unsafe vld1q_u8(i + 48))));
+    unsafe vst1q_s8(o + 0, vreinterpretq_s8_u8(vqtbl4q_u8(t, vld1q_u8(i + 0))));
+    unsafe vst1q_s8(o + 16, vreinterpretq_s8_u8(vqtbl4q_u8(t, vld1q_u8(i + 16))));
+    unsafe vst1q_s8(o + 32, vreinterpretq_s8_u8(vqtbl4q_u8(t, vld1q_u8(i + 32))));
+    unsafe vst1q_s8(o + 48, vreinterpretq_s8_u8(vqtbl4q_u8(t, vld1q_u8(i + 48))));
     return r;
 }
 
@@ -5414,8 +5414,8 @@ fn swizzle_or_zero_u8x32(a: u8x32, idx: u8x32) u8x32 {
     let i = ((&idx) as *const u8x32) as *const u8;
     let mut r = unsafe zeroed::<u8x32>();
     let o = ((&mut r) as *mut u8x32) as *mut u8;
-    unsafe vst1q_u8(o + 0, vqtbl2q_u8(t, unsafe vld1q_u8(i + 0)));
-    unsafe vst1q_u8(o + 16, vqtbl2q_u8(t, unsafe vld1q_u8(i + 16)));
+    unsafe vst1q_u8(o + 0, vqtbl2q_u8(t, vld1q_u8(i + 0)));
+    unsafe vst1q_u8(o + 16, vqtbl2q_u8(t, vld1q_u8(i + 16)));
     return r;
 }
 
@@ -5426,10 +5426,10 @@ fn swizzle_or_zero_u8x64(a: u8x64, idx: u8x64) u8x64 {
     let i = ((&idx) as *const u8x64) as *const u8;
     let mut r = unsafe zeroed::<u8x64>();
     let o = ((&mut r) as *mut u8x64) as *mut u8;
-    unsafe vst1q_u8(o + 0, vqtbl4q_u8(t, unsafe vld1q_u8(i + 0)));
-    unsafe vst1q_u8(o + 16, vqtbl4q_u8(t, unsafe vld1q_u8(i + 16)));
-    unsafe vst1q_u8(o + 32, vqtbl4q_u8(t, unsafe vld1q_u8(i + 32)));
-    unsafe vst1q_u8(o + 48, vqtbl4q_u8(t, unsafe vld1q_u8(i + 48)));
+    unsafe vst1q_u8(o + 0, vqtbl4q_u8(t, vld1q_u8(i + 0)));
+    unsafe vst1q_u8(o + 16, vqtbl4q_u8(t, vld1q_u8(i + 16)));
+    unsafe vst1q_u8(o + 32, vqtbl4q_u8(t, vld1q_u8(i + 32)));
+    unsafe vst1q_u8(o + 48, vqtbl4q_u8(t, vld1q_u8(i + 48)));
     return r;
 }
 
@@ -5666,7 +5666,7 @@ fn dot_u8x16_u32(a: u8x16, b: u8x16) u32 {
 @arch(aarch64)
 @simd_impl(simd::Op::Compress, [cpu::Feature::Neon])
 fn compress_i16x8(m: mask8, v: i16x8, fill: i16x8) i16x8 {
-    let i = unsafe vld1q_u8(((&unsafe COMPRESS_2_8_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1q_u8(((&COMPRESS_2_8_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
     let lo = vqtbl1q_u8(vreinterpretq_u8_s16(q_s16(v)), i);
     return v_s16(vreinterpretq_s16_u8(vqtbx1q_u8(lo, vreinterpretq_u8_s16(q_s16(fill)), veorq_u8(i, vdupq_n_u8(16)))));
 }
@@ -5674,7 +5674,7 @@ fn compress_i16x8(m: mask8, v: i16x8, fill: i16x8) i16x8 {
 @arch(aarch64)
 @simd_impl(simd::Op::Expand, [cpu::Feature::Neon])
 fn expand_i16x8(m: mask8, v: i16x8, fill: i16x8) i16x8 {
-    let i = unsafe vld1q_u8(((&unsafe EXPAND_2_8_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1q_u8(((&EXPAND_2_8_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
     let lo = vqtbl1q_u8(vreinterpretq_u8_s16(q_s16(v)), i);
     return v_s16(vreinterpretq_s16_u8(vqtbx1q_u8(lo, vreinterpretq_u8_s16(q_s16(fill)), veorq_u8(i, vdupq_n_u8(16)))));
 }
@@ -5682,7 +5682,7 @@ fn expand_i16x8(m: mask8, v: i16x8, fill: i16x8) i16x8 {
 @arch(aarch64)
 @simd_impl(simd::Op::Compress, [cpu::Feature::Neon])
 fn compress_u16x8(m: mask8, v: u16x8, fill: u16x8) u16x8 {
-    let i = unsafe vld1q_u8(((&unsafe COMPRESS_2_8_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1q_u8(((&COMPRESS_2_8_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
     let lo = vqtbl1q_u8(vreinterpretq_u8_u16(q_u16(v)), i);
     return v_u16(vreinterpretq_u16_u8(vqtbx1q_u8(lo, vreinterpretq_u8_u16(q_u16(fill)), veorq_u8(i, vdupq_n_u8(16)))));
 }
@@ -5690,7 +5690,7 @@ fn compress_u16x8(m: mask8, v: u16x8, fill: u16x8) u16x8 {
 @arch(aarch64)
 @simd_impl(simd::Op::Expand, [cpu::Feature::Neon])
 fn expand_u16x8(m: mask8, v: u16x8, fill: u16x8) u16x8 {
-    let i = unsafe vld1q_u8(((&unsafe EXPAND_2_8_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1q_u8(((&EXPAND_2_8_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
     let lo = vqtbl1q_u8(vreinterpretq_u8_u16(q_u16(v)), i);
     return v_u16(vreinterpretq_u16_u8(vqtbx1q_u8(lo, vreinterpretq_u8_u16(q_u16(fill)), veorq_u8(i, vdupq_n_u8(16)))));
 }
@@ -5698,7 +5698,7 @@ fn expand_u16x8(m: mask8, v: u16x8, fill: u16x8) u16x8 {
 @arch(aarch64)
 @simd_impl(simd::Op::Compress, [cpu::Feature::Neon])
 fn compress_i32x4(m: mask4, v: i32x4, fill: i32x4) i32x4 {
-    let i = unsafe vld1q_u8(((&unsafe COMPRESS_4_4_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1q_u8(((&COMPRESS_4_4_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
     let lo = vqtbl1q_u8(vreinterpretq_u8_s32(q_s32(v)), i);
     return v_s32(vreinterpretq_s32_u8(vqtbx1q_u8(lo, vreinterpretq_u8_s32(q_s32(fill)), veorq_u8(i, vdupq_n_u8(16)))));
 }
@@ -5706,7 +5706,7 @@ fn compress_i32x4(m: mask4, v: i32x4, fill: i32x4) i32x4 {
 @arch(aarch64)
 @simd_impl(simd::Op::Expand, [cpu::Feature::Neon])
 fn expand_i32x4(m: mask4, v: i32x4, fill: i32x4) i32x4 {
-    let i = unsafe vld1q_u8(((&unsafe EXPAND_4_4_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1q_u8(((&EXPAND_4_4_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
     let lo = vqtbl1q_u8(vreinterpretq_u8_s32(q_s32(v)), i);
     return v_s32(vreinterpretq_s32_u8(vqtbx1q_u8(lo, vreinterpretq_u8_s32(q_s32(fill)), veorq_u8(i, vdupq_n_u8(16)))));
 }
@@ -5714,7 +5714,7 @@ fn expand_i32x4(m: mask4, v: i32x4, fill: i32x4) i32x4 {
 @arch(aarch64)
 @simd_impl(simd::Op::Compress, [cpu::Feature::Neon])
 fn compress_u32x4(m: mask4, v: u32x4, fill: u32x4) u32x4 {
-    let i = unsafe vld1q_u8(((&unsafe COMPRESS_4_4_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1q_u8(((&COMPRESS_4_4_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
     let lo = vqtbl1q_u8(vreinterpretq_u8_u32(q_u32(v)), i);
     return v_u32(vreinterpretq_u32_u8(vqtbx1q_u8(lo, vreinterpretq_u8_u32(q_u32(fill)), veorq_u8(i, vdupq_n_u8(16)))));
 }
@@ -5722,7 +5722,7 @@ fn compress_u32x4(m: mask4, v: u32x4, fill: u32x4) u32x4 {
 @arch(aarch64)
 @simd_impl(simd::Op::Expand, [cpu::Feature::Neon])
 fn expand_u32x4(m: mask4, v: u32x4, fill: u32x4) u32x4 {
-    let i = unsafe vld1q_u8(((&unsafe EXPAND_4_4_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1q_u8(((&EXPAND_4_4_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
     let lo = vqtbl1q_u8(vreinterpretq_u8_u32(q_u32(v)), i);
     return v_u32(vreinterpretq_u32_u8(vqtbx1q_u8(lo, vreinterpretq_u8_u32(q_u32(fill)), veorq_u8(i, vdupq_n_u8(16)))));
 }
@@ -5730,7 +5730,7 @@ fn expand_u32x4(m: mask4, v: u32x4, fill: u32x4) u32x4 {
 @arch(aarch64)
 @simd_impl(simd::Op::Compress, [cpu::Feature::Neon])
 fn compress_f32x4(m: mask4, v: f32x4, fill: f32x4) f32x4 {
-    let i = unsafe vld1q_u8(((&unsafe COMPRESS_4_4_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1q_u8(((&COMPRESS_4_4_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
     let lo = vqtbl1q_u8(vreinterpretq_u8_f32(q_f32(v)), i);
     return v_f32(vreinterpretq_f32_u8(vqtbx1q_u8(lo, vreinterpretq_u8_f32(q_f32(fill)), veorq_u8(i, vdupq_n_u8(16)))));
 }
@@ -5738,7 +5738,7 @@ fn compress_f32x4(m: mask4, v: f32x4, fill: f32x4) f32x4 {
 @arch(aarch64)
 @simd_impl(simd::Op::Expand, [cpu::Feature::Neon])
 fn expand_f32x4(m: mask4, v: f32x4, fill: f32x4) f32x4 {
-    let i = unsafe vld1q_u8(((&unsafe EXPAND_4_4_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1q_u8(((&EXPAND_4_4_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
     let lo = vqtbl1q_u8(vreinterpretq_u8_f32(q_f32(v)), i);
     return v_f32(vreinterpretq_f32_u8(vqtbx1q_u8(lo, vreinterpretq_u8_f32(q_f32(fill)), veorq_u8(i, vdupq_n_u8(16)))));
 }
@@ -5746,7 +5746,7 @@ fn expand_f32x4(m: mask4, v: f32x4, fill: f32x4) f32x4 {
 @arch(aarch64)
 @simd_impl(simd::Op::Compress, [cpu::Feature::Neon])
 fn compress_i64x2(m: mask2, v: i64x2, fill: i64x2) i64x2 {
-    let i = unsafe vld1q_u8(((&unsafe COMPRESS_8_2_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1q_u8(((&COMPRESS_8_2_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
     let lo = vqtbl1q_u8(vreinterpretq_u8_s64(q_s64(v)), i);
     return v_s64(vreinterpretq_s64_u8(vqtbx1q_u8(lo, vreinterpretq_u8_s64(q_s64(fill)), veorq_u8(i, vdupq_n_u8(16)))));
 }
@@ -5754,7 +5754,7 @@ fn compress_i64x2(m: mask2, v: i64x2, fill: i64x2) i64x2 {
 @arch(aarch64)
 @simd_impl(simd::Op::Expand, [cpu::Feature::Neon])
 fn expand_i64x2(m: mask2, v: i64x2, fill: i64x2) i64x2 {
-    let i = unsafe vld1q_u8(((&unsafe EXPAND_8_2_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1q_u8(((&EXPAND_8_2_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
     let lo = vqtbl1q_u8(vreinterpretq_u8_s64(q_s64(v)), i);
     return v_s64(vreinterpretq_s64_u8(vqtbx1q_u8(lo, vreinterpretq_u8_s64(q_s64(fill)), veorq_u8(i, vdupq_n_u8(16)))));
 }
@@ -5762,7 +5762,7 @@ fn expand_i64x2(m: mask2, v: i64x2, fill: i64x2) i64x2 {
 @arch(aarch64)
 @simd_impl(simd::Op::Compress, [cpu::Feature::Neon])
 fn compress_u64x2(m: mask2, v: u64x2, fill: u64x2) u64x2 {
-    let i = unsafe vld1q_u8(((&unsafe COMPRESS_8_2_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1q_u8(((&COMPRESS_8_2_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
     let lo = vqtbl1q_u8(vreinterpretq_u8_u64(q_u64(v)), i);
     return v_u64(vreinterpretq_u64_u8(vqtbx1q_u8(lo, vreinterpretq_u8_u64(q_u64(fill)), veorq_u8(i, vdupq_n_u8(16)))));
 }
@@ -5770,7 +5770,7 @@ fn compress_u64x2(m: mask2, v: u64x2, fill: u64x2) u64x2 {
 @arch(aarch64)
 @simd_impl(simd::Op::Expand, [cpu::Feature::Neon])
 fn expand_u64x2(m: mask2, v: u64x2, fill: u64x2) u64x2 {
-    let i = unsafe vld1q_u8(((&unsafe EXPAND_8_2_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1q_u8(((&EXPAND_8_2_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
     let lo = vqtbl1q_u8(vreinterpretq_u8_u64(q_u64(v)), i);
     return v_u64(vreinterpretq_u64_u8(vqtbx1q_u8(lo, vreinterpretq_u8_u64(q_u64(fill)), veorq_u8(i, vdupq_n_u8(16)))));
 }
@@ -5778,7 +5778,7 @@ fn expand_u64x2(m: mask2, v: u64x2, fill: u64x2) u64x2 {
 @arch(aarch64)
 @simd_impl(simd::Op::Compress, [cpu::Feature::Neon])
 fn compress_f64x2(m: mask2, v: f64x2, fill: f64x2) f64x2 {
-    let i = unsafe vld1q_u8(((&unsafe COMPRESS_8_2_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1q_u8(((&COMPRESS_8_2_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
     let lo = vqtbl1q_u8(vreinterpretq_u8_f64(q_f64(v)), i);
     return v_f64(vreinterpretq_f64_u8(vqtbx1q_u8(lo, vreinterpretq_u8_f64(q_f64(fill)), veorq_u8(i, vdupq_n_u8(16)))));
 }
@@ -5786,7 +5786,7 @@ fn compress_f64x2(m: mask2, v: f64x2, fill: f64x2) f64x2 {
 @arch(aarch64)
 @simd_impl(simd::Op::Expand, [cpu::Feature::Neon])
 fn expand_f64x2(m: mask2, v: f64x2, fill: f64x2) f64x2 {
-    let i = unsafe vld1q_u8(((&unsafe EXPAND_8_2_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1q_u8(((&EXPAND_8_2_Q[(m as u64 << 1) as usize]) as *const u64) as *const u8);
     let lo = vqtbl1q_u8(vreinterpretq_u8_f64(q_f64(v)), i);
     return v_f64(vreinterpretq_f64_u8(vqtbx1q_u8(lo, vreinterpretq_u8_f64(q_f64(fill)), veorq_u8(i, vdupq_n_u8(16)))));
 }
@@ -7958,7 +7958,7 @@ fn reduce_mul_tree_f32x2(v: Simd<f32, 2>) f32 {
 @simd_impl(simd::Op::Compress, [cpu::Feature::Neon])
 fn compress_i8x8(m: mask8, v: Simd<i8, 8>, fill: Simd<i8, 8>) Simd<i8, 8> {
     let t = vcombine_u8(vreinterpret_u8_s8(d_s8(v)), vreinterpret_u8_s8(d_s8(fill)));
-    let i = unsafe vld1_u8(((&unsafe COMPRESS_1_8_D[(m as u64) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1_u8(((&COMPRESS_1_8_D[(m as u64) as usize]) as *const u64) as *const u8);
     return w_s8(vreinterpret_s8_u8(vqtbl1_u8(t, i)));
 }
 
@@ -7966,7 +7966,7 @@ fn compress_i8x8(m: mask8, v: Simd<i8, 8>, fill: Simd<i8, 8>) Simd<i8, 8> {
 @simd_impl(simd::Op::Expand, [cpu::Feature::Neon])
 fn expand_i8x8(m: mask8, v: Simd<i8, 8>, fill: Simd<i8, 8>) Simd<i8, 8> {
     let t = vcombine_u8(vreinterpret_u8_s8(d_s8(v)), vreinterpret_u8_s8(d_s8(fill)));
-    let i = unsafe vld1_u8(((&unsafe EXPAND_1_8_D[(m as u64) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1_u8(((&EXPAND_1_8_D[(m as u64) as usize]) as *const u64) as *const u8);
     return w_s8(vreinterpret_s8_u8(vqtbl1_u8(t, i)));
 }
 
@@ -7974,7 +7974,7 @@ fn expand_i8x8(m: mask8, v: Simd<i8, 8>, fill: Simd<i8, 8>) Simd<i8, 8> {
 @simd_impl(simd::Op::Compress, [cpu::Feature::Neon])
 fn compress_u8x8(m: mask8, v: Simd<u8, 8>, fill: Simd<u8, 8>) Simd<u8, 8> {
     let t = vcombine_u8(d_u8(v), d_u8(fill));
-    let i = unsafe vld1_u8(((&unsafe COMPRESS_1_8_D[(m as u64) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1_u8(((&COMPRESS_1_8_D[(m as u64) as usize]) as *const u64) as *const u8);
     return w_u8(vqtbl1_u8(t, i));
 }
 
@@ -7982,7 +7982,7 @@ fn compress_u8x8(m: mask8, v: Simd<u8, 8>, fill: Simd<u8, 8>) Simd<u8, 8> {
 @simd_impl(simd::Op::Expand, [cpu::Feature::Neon])
 fn expand_u8x8(m: mask8, v: Simd<u8, 8>, fill: Simd<u8, 8>) Simd<u8, 8> {
     let t = vcombine_u8(d_u8(v), d_u8(fill));
-    let i = unsafe vld1_u8(((&unsafe EXPAND_1_8_D[(m as u64) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1_u8(((&EXPAND_1_8_D[(m as u64) as usize]) as *const u64) as *const u8);
     return w_u8(vqtbl1_u8(t, i));
 }
 
@@ -7990,7 +7990,7 @@ fn expand_u8x8(m: mask8, v: Simd<u8, 8>, fill: Simd<u8, 8>) Simd<u8, 8> {
 @simd_impl(simd::Op::Compress, [cpu::Feature::Neon])
 fn compress_i16x4(m: mask4, v: Simd<i16, 4>, fill: Simd<i16, 4>) Simd<i16, 4> {
     let t = vcombine_u8(vreinterpret_u8_s16(d_s16(v)), vreinterpret_u8_s16(d_s16(fill)));
-    let i = unsafe vld1_u8(((&unsafe COMPRESS_2_4_D[(m as u64) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1_u8(((&COMPRESS_2_4_D[(m as u64) as usize]) as *const u64) as *const u8);
     return w_s16(vreinterpret_s16_u8(vqtbl1_u8(t, i)));
 }
 
@@ -7998,7 +7998,7 @@ fn compress_i16x4(m: mask4, v: Simd<i16, 4>, fill: Simd<i16, 4>) Simd<i16, 4> {
 @simd_impl(simd::Op::Expand, [cpu::Feature::Neon])
 fn expand_i16x4(m: mask4, v: Simd<i16, 4>, fill: Simd<i16, 4>) Simd<i16, 4> {
     let t = vcombine_u8(vreinterpret_u8_s16(d_s16(v)), vreinterpret_u8_s16(d_s16(fill)));
-    let i = unsafe vld1_u8(((&unsafe EXPAND_2_4_D[(m as u64) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1_u8(((&EXPAND_2_4_D[(m as u64) as usize]) as *const u64) as *const u8);
     return w_s16(vreinterpret_s16_u8(vqtbl1_u8(t, i)));
 }
 
@@ -8006,7 +8006,7 @@ fn expand_i16x4(m: mask4, v: Simd<i16, 4>, fill: Simd<i16, 4>) Simd<i16, 4> {
 @simd_impl(simd::Op::Compress, [cpu::Feature::Neon])
 fn compress_u16x4(m: mask4, v: Simd<u16, 4>, fill: Simd<u16, 4>) Simd<u16, 4> {
     let t = vcombine_u8(vreinterpret_u8_u16(d_u16(v)), vreinterpret_u8_u16(d_u16(fill)));
-    let i = unsafe vld1_u8(((&unsafe COMPRESS_2_4_D[(m as u64) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1_u8(((&COMPRESS_2_4_D[(m as u64) as usize]) as *const u64) as *const u8);
     return w_u16(vreinterpret_u16_u8(vqtbl1_u8(t, i)));
 }
 
@@ -8014,7 +8014,7 @@ fn compress_u16x4(m: mask4, v: Simd<u16, 4>, fill: Simd<u16, 4>) Simd<u16, 4> {
 @simd_impl(simd::Op::Expand, [cpu::Feature::Neon])
 fn expand_u16x4(m: mask4, v: Simd<u16, 4>, fill: Simd<u16, 4>) Simd<u16, 4> {
     let t = vcombine_u8(vreinterpret_u8_u16(d_u16(v)), vreinterpret_u8_u16(d_u16(fill)));
-    let i = unsafe vld1_u8(((&unsafe EXPAND_2_4_D[(m as u64) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1_u8(((&EXPAND_2_4_D[(m as u64) as usize]) as *const u64) as *const u8);
     return w_u16(vreinterpret_u16_u8(vqtbl1_u8(t, i)));
 }
 
@@ -8022,7 +8022,7 @@ fn expand_u16x4(m: mask4, v: Simd<u16, 4>, fill: Simd<u16, 4>) Simd<u16, 4> {
 @simd_impl(simd::Op::Compress, [cpu::Feature::Neon])
 fn compress_i32x2(m: mask2, v: Simd<i32, 2>, fill: Simd<i32, 2>) Simd<i32, 2> {
     let t = vcombine_u8(vreinterpret_u8_s32(d_s32(v)), vreinterpret_u8_s32(d_s32(fill)));
-    let i = unsafe vld1_u8(((&unsafe COMPRESS_4_2_D[(m as u64) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1_u8(((&COMPRESS_4_2_D[(m as u64) as usize]) as *const u64) as *const u8);
     return w_s32(vreinterpret_s32_u8(vqtbl1_u8(t, i)));
 }
 
@@ -8030,7 +8030,7 @@ fn compress_i32x2(m: mask2, v: Simd<i32, 2>, fill: Simd<i32, 2>) Simd<i32, 2> {
 @simd_impl(simd::Op::Expand, [cpu::Feature::Neon])
 fn expand_i32x2(m: mask2, v: Simd<i32, 2>, fill: Simd<i32, 2>) Simd<i32, 2> {
     let t = vcombine_u8(vreinterpret_u8_s32(d_s32(v)), vreinterpret_u8_s32(d_s32(fill)));
-    let i = unsafe vld1_u8(((&unsafe EXPAND_4_2_D[(m as u64) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1_u8(((&EXPAND_4_2_D[(m as u64) as usize]) as *const u64) as *const u8);
     return w_s32(vreinterpret_s32_u8(vqtbl1_u8(t, i)));
 }
 
@@ -8038,7 +8038,7 @@ fn expand_i32x2(m: mask2, v: Simd<i32, 2>, fill: Simd<i32, 2>) Simd<i32, 2> {
 @simd_impl(simd::Op::Compress, [cpu::Feature::Neon])
 fn compress_u32x2(m: mask2, v: Simd<u32, 2>, fill: Simd<u32, 2>) Simd<u32, 2> {
     let t = vcombine_u8(vreinterpret_u8_u32(d_u32(v)), vreinterpret_u8_u32(d_u32(fill)));
-    let i = unsafe vld1_u8(((&unsafe COMPRESS_4_2_D[(m as u64) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1_u8(((&COMPRESS_4_2_D[(m as u64) as usize]) as *const u64) as *const u8);
     return w_u32(vreinterpret_u32_u8(vqtbl1_u8(t, i)));
 }
 
@@ -8046,7 +8046,7 @@ fn compress_u32x2(m: mask2, v: Simd<u32, 2>, fill: Simd<u32, 2>) Simd<u32, 2> {
 @simd_impl(simd::Op::Expand, [cpu::Feature::Neon])
 fn expand_u32x2(m: mask2, v: Simd<u32, 2>, fill: Simd<u32, 2>) Simd<u32, 2> {
     let t = vcombine_u8(vreinterpret_u8_u32(d_u32(v)), vreinterpret_u8_u32(d_u32(fill)));
-    let i = unsafe vld1_u8(((&unsafe EXPAND_4_2_D[(m as u64) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1_u8(((&EXPAND_4_2_D[(m as u64) as usize]) as *const u64) as *const u8);
     return w_u32(vreinterpret_u32_u8(vqtbl1_u8(t, i)));
 }
 
@@ -8054,7 +8054,7 @@ fn expand_u32x2(m: mask2, v: Simd<u32, 2>, fill: Simd<u32, 2>) Simd<u32, 2> {
 @simd_impl(simd::Op::Compress, [cpu::Feature::Neon])
 fn compress_f32x2(m: mask2, v: Simd<f32, 2>, fill: Simd<f32, 2>) Simd<f32, 2> {
     let t = vcombine_u8(vreinterpret_u8_f32(d_f32(v)), vreinterpret_u8_f32(d_f32(fill)));
-    let i = unsafe vld1_u8(((&unsafe COMPRESS_4_2_D[(m as u64) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1_u8(((&COMPRESS_4_2_D[(m as u64) as usize]) as *const u64) as *const u8);
     return w_f32(vreinterpret_f32_u8(vqtbl1_u8(t, i)));
 }
 
@@ -8062,7 +8062,7 @@ fn compress_f32x2(m: mask2, v: Simd<f32, 2>, fill: Simd<f32, 2>) Simd<f32, 2> {
 @simd_impl(simd::Op::Expand, [cpu::Feature::Neon])
 fn expand_f32x2(m: mask2, v: Simd<f32, 2>, fill: Simd<f32, 2>) Simd<f32, 2> {
     let t = vcombine_u8(vreinterpret_u8_f32(d_f32(v)), vreinterpret_u8_f32(d_f32(fill)));
-    let i = unsafe vld1_u8(((&unsafe EXPAND_4_2_D[(m as u64) as usize]) as *const u64) as *const u8);
+    let i = unsafe vld1_u8(((&EXPAND_4_2_D[(m as u64) as usize]) as *const u64) as *const u8);
     return w_f32(vreinterpret_f32_u8(vqtbl1_u8(t, i)));
 }
 
