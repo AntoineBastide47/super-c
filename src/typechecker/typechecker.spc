@@ -10849,8 +10849,9 @@ extend<'a> TypeChecker<'a> {
             },
             _ => {},
         }
-        // Unknown shapes: assume generic-dependent (stay silent).
-        return true;
+        // Unknown shapes (blocks, control flow, etc.) are not valid deferred generic lengths:
+        // returning false ensures `tc_array_type_i` diagnoses them instead of leaving TYPE_ERROR.
+        return false;
     }
 
     /// Lower a type node of module `m` to a TypeId interned in the CURRENT module's pool: the current
@@ -31682,7 +31683,7 @@ extend TypeChecker {
                     self.source.slice(name.start as usize, name.end as usize),
                     0,
                 );
-                if m.node != NODE_NONE {
+                if m.node != NODE_NONE && (bt2.kind != TypeKind::TYPE_DYN || self.dyn_method(m.module, m.node)) {
                     self.ast_mut().set_resolution_def(mname, m);
                     return self.decl_type_in(m.module, m.node);
                 }

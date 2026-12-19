@@ -436,6 +436,7 @@ pub(package) struct Owner {
     unsafe_cell: DefId, // the prelude's `UnsafeCell`: what a shared reference may write through
     interior_memo: Map<u64, u64>, // (mod << 32 | decl) -> `interior_mask` (INTERIOR_BUSY while computed)
     cell_memo: Map<u64, bool>, // (mod << 32 | decl) -> `decl_has_cell` (false while computed)
+    var_memo: Map<u64, u64>, // (mod << 32 | decl) -> 2-bit variance per lifetime+type param (INTERIOR_BUSY while computed)
     /// The memos the parallel borrow jobs share (null: the arrays above alone).
     pub(package) shared: *const SharedMemos,
 }
@@ -6187,6 +6188,213 @@ extend Owner {
         }
         for i in 0..es.len {
             r = r | self.params_named(m, decl, a.list(es)[i as usize], depth + 1);
+        }
+        return r;
+    }
+
+    /// Combine two 2-bit variances (1: covariant, 2: contravariant, 3: invariant, 0: unused).
+    pub(package) const fn var_combine(outer: u64, inner: u64) u64 {
+        if outer == 0 || inner == 0 {
+            return 0;
+        }
+        if outer == 3 || inner == 3 {
+            return 3;
+        }
+        if outer == 1 {
+            return inner;
+        }
+        return inner ^ 3;
+    }
+
+    /// The 2-bit variance of parameter `idx` in `mask` (past 31 parameters: conservatively invariant).
+    pub(package) const fn var_slot(mask: u64, idx: u32) u64 {
+        if idx >= 31 {
+            return 3;
+        }
+        return mask >> (2 * idx) as u64 & 3u64;
+    }
+
+    /// Per-parameter 2-bit variance of aggregate `(m, decl)`: lifetimes `0..nlt`, then type params
+    /// `nlt..nlt + nt` (1: covariant, 2: contravariant, 3: invariant, 0: unused).
+    pub(package) fn var_mask(self: &mut Self, m: ModuleId, decl: NodeId, depth: u32) u64 {
+        if decl == NODE_NONE || depth > 6 {
+            return 0;
+        }
+        if m == self.unsafe_cell.module && decl == self.unsafe_cell.node {
+            return 3u64;
+        }
+        if m == self.slice_mut.module && decl == self.slice_mut.node {
+            return 1u64 | 3u64 << 2;
+        }
+        if m == self.slice.module && decl == self.slice.node {
+            return 1u64 | 1u64 << 2;
+        }
+        let key = m as u64 << 32 | decl as u64;
+        switch self.var_memo.get(&key) {
+            Some(v) => {
+                return *v & ~INTERIOR_BUSY;
+            },
+            None => {},
+        }
+        let dn = *self.ast_of(m).at_const(decl);
+        if dn.kind != NodeKind::NODE_STRUCT && dn.kind != NodeKind::NODE_ENUM {
+            return 0;
+        }
+        self.var_memo.insert(key, INTERIOR_BUSY);
+        let mut mask: u64 = 0;
+        let ms = self.ast_of(m).ext(decl).aggregate.members;
+        for j in 0..ms.len {
+            let mn = self.ast_of(m).list(ms)[j as usize];
+            let mk = self.ast_of(m).at_const(mn).kind;
+            if mk == NodeKind::NODE_FIELD {
+                mask = mask | self.var_in(m, decl, self.ast_of(m).at_const(mn).as_data.field.ty, 1, depth);
+            } else if mk == NodeKind::NODE_VARIANT {
+                let ps = self.ast_of(m).at_const(mn).as_data.variant.payload;
+                for k in 0..ps.len {
+                    let pn = self.ast_of(m).list(ps)[k as usize];
+                    let tn = if self.ast_of(m).at_const(pn).kind == NodeKind::NODE_FIELD {
+                        self.ast_of(m).at_const(pn).as_data.field.ty
+                    } else {
+                        pn
+                    };
+                    mask = mask | self.var_in(m, decl, tn, 1, depth);
+                }
+            }
+        }
+        self.var_memo.insert(key, mask);
+        return mask;
+    }
+
+    fn var_lt(self: &Self, m: ModuleId, decl: NodeId, lt: NodeId, v: u64) u64 {
+        let tk = self.lt_tok(m, lt);
+        if tk == 0 {
+            return 0;
+        }
+        let a = self.ast_of(m);
+        let lts = a.lifetimes_of(decl);
+        for i in 0..lts.len.min(31) {
+            if self.lt_tok(m, a.list(lts)[i as usize]) == tk {
+                return v << (2 * i) as u64;
+            }
+        }
+        return 0;
+    }
+
+    fn var_in(self: &mut Self, m: ModuleId, decl: NodeId, tyn: NodeId, v: u64, depth: u32) u64 {
+        if tyn == NODE_NONE || v == 0 || depth > 8 {
+            return 0;
+        }
+        let a = self.ast_of(m);
+        let n = *a.at_const(tyn);
+        if n.kind == NodeKind::NODE_LIFETIME {
+            return self.var_lt(m, decl, tyn, v);
+        }
+        if n.kind == NodeKind::NODE_REFERENCE_TYPE || n.kind == NodeKind::NODE_SLICE_TYPE {
+            let iv = if n.as_indirect_type().qualifier == TypeQualifier::TYPE_QUAL_MUT {
+                3u64
+            } else {
+                v
+            };
+            return self.var_lt(m, decl, n.as_data.indirect_type.lifetime, v) | self.var_in(
+                m,
+                decl,
+                n.as_data.indirect_type.ty,
+                iv,
+                depth + 1,
+            );
+        }
+        if n.kind == NodeKind::NODE_POINTER_TYPE {
+            return self.var_in(m, decl, n.as_data.indirect_type.ty, v, depth + 1);
+        }
+        if n.kind == NodeKind::NODE_ARRAY_TYPE {
+            return self.var_in(m, decl, n.as_data.array_type.element, v, depth + 1);
+        }
+        let mut r: u64 = 0;
+        if n.kind == NodeKind::NODE_TUPLE_TYPE {
+            let es = n.as_data.array_literal.elements;
+            for i in 0..es.len {
+                r = r | self.var_in(m, decl, a.list(es)[i as usize], v, depth + 1);
+            }
+            return r;
+        }
+        if n.kind == NodeKind::NODE_FUNCTION_TYPE {
+            let ft = n.as_fn_type();
+            let pv = Owner::var_combine(v, 2);
+            for i in 0..ft.params.len {
+                r = r | self.var_in(m, decl, a.slot_type_node(a.list(ft.params)[i as usize]), pv, depth + 1);
+            }
+            for i in 0..ft.returns.len {
+                r = r | self.var_in(m, decl, a.slot_type_node(a.list(ft.returns)[i as usize]), v, depth + 1);
+            }
+            return r;
+        }
+        if n.kind == NodeKind::NODE_DYN_TYPE {
+            r = self.var_lt(m, decl, n.as_data.indirect_type.lifetime, v);
+            let inner = n.as_data.indirect_type.ty;
+            if inner != NODE_NONE && a.at_const(inner).kind == NodeKind::NODE_FUNCTION_TYPE {
+                return r | self.var_in(m, decl, inner, v, depth + 1);
+            }
+            if inner != NODE_NONE && a.at_const(inner).kind == NodeKind::NODE_TYPE_PATH {
+                let args = a.at_const(inner).as_data.type_path.args;
+                for i in 0..args.len {
+                    r = r | self.var_in(m, decl, a.list(args)[i as usize], 3, depth + 1);
+                }
+            }
+            return r;
+        }
+        if n.kind != NodeKind::NODE_TYPE_PATH {
+            return 0;
+        }
+        let d2 = a.path_def(tyn);
+        if d2.module == m && d2.node != NODE_NONE {
+            let nlt = a.lifetimes_of(decl).len;
+            let gs = a.ext(decl).aggregate.generics;
+            for i in 0..gs.len {
+                if a.list(gs)[i as usize] == d2.node {
+                    let slot = nlt + i;
+                    if slot < 31 {
+                        return v << (2 * slot) as u64;
+                    }
+                    return 0;
+                }
+            }
+        }
+        let mut m2: u64 = 0;
+        let mut nlt2: u32 = 0;
+        if d2.node != NODE_NONE {
+            m2 = self.var_mask(d2.module, d2.node, depth + 1);
+            nlt2 = self.ast_of(d2.module).lifetimes_of(d2.node).len;
+        }
+        let args = a.at_const(tyn).as_data.type_path.args;
+        let mut li: u32 = 0;
+        let mut ti: u32 = 0;
+        for i in 0..args.len {
+            let aid = a.list(args)[i as usize];
+            if a.at_const(aid).kind == NodeKind::NODE_LIFETIME {
+                let pv = Owner::var_slot(m2, li);
+                let cv = Owner::var_combine(
+                    v,
+                    if pv == 0 {
+                        1
+                    } else {
+                        pv
+                    },
+                );
+                r = r | self.var_lt(m, decl, aid, cv);
+                li += 1;
+            } else {
+                let pv = Owner::var_slot(m2, nlt2 + ti);
+                let cv = Owner::var_combine(
+                    v,
+                    if pv == 0 {
+                        1
+                    } else {
+                        pv
+                    },
+                );
+                r = r | self.var_in(m, decl, aid, cv, depth + 1);
+                ti += 1;
+            }
         }
         return r;
     }

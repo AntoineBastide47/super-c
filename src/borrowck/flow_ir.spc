@@ -406,7 +406,10 @@ extend UniSt {
     // Does a region of `rs` arriving at slot `s` break the slot's declared regions by its variance:
     // covariant, it must outlive them; contravariant, they must outlive it; invariant, both?
     const fn fails_at(self: &Self, rs: u64, s: usize) bool {
-        let v = self.vr[s];
+        return self.fails_at_vr(rs, s, self.vr[s]);
+    }
+
+    const fn fails_at_vr(self: &Self, rs: u64, s: usize, v: u8) bool {
         let sk = self.sk[s];
         if v != 1 && self.fails(rs, sk) {
             return true;
@@ -1798,9 +1801,9 @@ extend tc::TypeChecker {
     ) {
         bc_run_stages(ow, ctx, body);
         let tr = ctx.st.pr.start();
-        // Every free rule moves a Free value INTO some local (a binding or a temp), so a body with no
-        // owned-typed local cannot fire any of them.
-        if (ctx.ft & FT_OWNED) != 0 {
+        // Every free rule inspects operands marked in `body.user_moves`; a body with no owned local
+        // can still move out of `&T` or `&mut T` directly into a call argument.
+        if body.user_moves.len() != 0 {
             self.bc_ir_free_rules(body, seen, out);
         }
         // Capture sites: a move-of-moved AT a closure creation is worded as a capture. Only the
@@ -2613,7 +2616,7 @@ extend tc::TypeChecker {
             } else {
                 f.ret_origin[rs as usize] as usize
             };
-            if !self.bc_uni_check(ow, u, body, f, k as u32, ph == 0, vis) {
+            if !self.bc_uni_check(ow, u, body, f, k as u32, ph == 0 && rs == UNI_NONE, vis) {
                 continue;
             }
             let mut si: u32 = 0;
@@ -2681,8 +2684,9 @@ extend tc::TypeChecker {
             u.toks = lv;
         }
         let el = ast::pick(param, UNI_NONE, elide);
+        let init_flags = ast::pick(param, 0u64, UA_CO);
         u.keys.truncate(0);
-        if !u.opq[o as usize] && self.bc_uni_walk(ow, u, self.cur_module(), self.bc_uni_ext(), tn, ty, false, 0) {
+        if !u.opq[o as usize] && self.bc_uni_walk(ow, u, self.cur_module(), self.bc_uni_ext(), tn, ty, init_flags, 0) {
             let mut ok = true;
             for i in 0..u.cnt[o as usize] as usize {
                 let key = u.keys[2 * i];
@@ -2829,10 +2833,53 @@ extend tc::TypeChecker {
             }
             return false;
         }
+        let param_store = vis || e.to < f.nuniversal && u.phl[e.to as usize] != bfx::BF_NONE;
+        let mut pvr = Vector::<u64>::new();
+        if param_store && m != EM_COARSE {
+            let mut si: u32 = 0;
+            let blk = body.block(self.bc_uni_site(f, e.point, &mut si) as u32);
+            if si < blk.stmt_len && body.stmt(blk.stmt_start + si).kind == ir::ST_ASSIGN {
+                let st = body.stmt(blk.stmt_start + si);
+                let dty = body.place(st.place).ty;
+                let mut vbuf = replace(&mut u.toks, Vector::<u64>::new());
+                vbuf.truncate(0);
+                self.bc_uni_ty_vr(ow, dty, 1, 0, &mut vbuf);
+                let mut has_inv = false;
+                for vi in 0..vbuf.len() {
+                    if vbuf[vi] == 2 {
+                        has_inv = true;
+                        break;
+                    }
+                }
+                if has_inv {
+                    let tl = f.origin_local[tor as usize];
+                    let mut pb = replace(&mut u.pb, Vector::<u32>::new());
+                    let mut pc = replace(&mut u.pc, Vector::<u32>::new());
+                    let nc = self.bc_uni_dest(ow, u, body, tor, tl, st.place, &mut pb, &mut pc) as usize;
+                    let lv = vbuf.len();
+                    if nc != 0 && pb.len() == nc * lv {
+                        for cnd in 0..nc {
+                            for vi in 0..lv {
+                                if vbuf[vi] == 2 && pb[cnd * lv + vi] < POS_STATIC {
+                                    pvr.push(pb[cnd * lv + vi]);
+                                }
+                            }
+                        }
+                    }
+                    u.pb = pb;
+                    u.pc = pc;
+                }
+                u.toks = vbuf;
+            }
+        }
         for i in m >> 32..(m >> 32) + (m & 0xFFFFFFFFu64) {
             let p = u.pairs[i as usize];
             let s = (p & 0xFFFFFFFFu64) as usize;
-            if (!vis || u.cv[s]) && u.fails_at(u.typed(u.st[(p >> 32) as usize], s), s) {
+            let mut v = u.vr[s];
+            if v != 2 && pvr.contains(&(s as u64)) {
+                v = 2;
+            }
+            if (!vis || u.cv[s]) && u.fails_at_vr(u.typed(u.st[(p >> 32) as usize], s), s, v) {
                 return true;
             }
         }
@@ -2923,9 +2970,118 @@ extend tc::TypeChecker {
             for i in 0..it.n {
                 self.bc_uni_levels(it.args[i as usize], behind || view, depth + 1, out);
             }
+        } else if y.kind == TypeKind::TYPE_DYN && self.ast_ref().dyn_fn_sig(&y) == TYPE_NONE {
+            out.push(b);
+            if self.ast_ref().instance_valid(y.as_data.inst) {
+                let it = *self.ast_ref().instance(y.as_data.inst);
+                if it.decl != NODE_NONE {
+                    for _k in 0..self.mod_ast_ref(it.module).lifetimes_of(it.decl).len {
+                        out.push(1u64);
+                    }
+                    for i in 0..it.n {
+                        self.bc_uni_levels(it.args[i as usize], true, depth + 1, out);
+                    }
+                }
+            }
         } else {
             for _k in 0..n {
                 out.push(b);
+            }
+        }
+    }
+
+    // Per lifetime position of type `ty` (`bc_uni_len`), its variance (0: covariant, 1: contravariant,
+    // 2: invariant) given outer 2-bit variance `v` (1: cov, 2: contra, 3: inv).
+    fn bc_uni_ty_vr(self: &Self, ow: &mut bfx::Owner, ty: TypeId, v: u64, depth: i32, out: &mut Vector<u64>) {
+        let n = self.bc_uni_len(ty, depth);
+        if n == 0 || n > UNI_SLOTS_MAX {
+            return;
+        }
+        let vr = if v == 3 {
+            2u64
+        } else if v == 2 {
+            1u64
+        } else {
+            0u64
+        };
+        let y = *self.type_at(ty);
+        if y.kind == TypeKind::TYPE_REFERENCE {
+            out.push(vr);
+            let iv = if y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
+                3u64
+            } else {
+                v
+            };
+            self.bc_uni_ty_vr(ow, y.as_data.elem, iv, depth + 1, out);
+        } else if y.kind == TypeKind::TYPE_ARRAY {
+            self.bc_uni_ty_vr(ow, y.as_data.arr.elem, v, depth + 1, out);
+        } else if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
+            let vm = ow.var_mask(y.module, y.as_data.decl, 0);
+            let nlt = self.mod_ast_ref(y.module).lifetimes_of(y.as_data.decl).len;
+            for k in 0..nlt {
+                let pv = bfx::Owner::var_slot(vm, k);
+                let cv = bfx::Owner::var_combine(
+                    v,
+                    if pv == 0 {
+                        1
+                    } else {
+                        pv
+                    },
+                );
+                out.push(
+                    if cv == 3 {
+                        2u64
+                    } else if cv == 2 {
+                        1u64
+                    } else {
+                        0u64
+                    },
+                );
+            }
+        } else if y.kind == TypeKind::TYPE_INSTANCE {
+            let it = *self.ast_ref().instance(y.as_data.inst);
+            let vm = ow.var_mask(it.module, it.decl, 0);
+            let nlt = self.mod_ast_ref(it.module).lifetimes_of(it.decl).len;
+            for k in 0..nlt {
+                let pv = bfx::Owner::var_slot(vm, k);
+                let cv = bfx::Owner::var_combine(
+                    v,
+                    if pv == 0 {
+                        1
+                    } else {
+                        pv
+                    },
+                );
+                out.push(
+                    if cv == 3 {
+                        2u64
+                    } else if cv == 2 {
+                        1u64
+                    } else {
+                        0u64
+                    },
+                );
+            }
+            for i in 0..it.n {
+                let pv = bfx::Owner::var_slot(vm, nlt + i);
+                let cv = bfx::Owner::var_combine(
+                    v,
+                    if pv == 0 {
+                        1
+                    } else {
+                        pv
+                    },
+                );
+                self.bc_uni_ty_vr(ow, it.args[i as usize], cv, depth + 1, out);
+            }
+        } else if y.kind == TypeKind::TYPE_DYN && self.ast_ref().dyn_fn_sig(&y) == TYPE_NONE {
+            out.push(vr);
+            for _k in 1..n {
+                out.push(2u64);
+            }
+        } else {
+            for _k in 0..n {
+                out.push(vr);
             }
         }
     }
@@ -3016,11 +3172,27 @@ extend tc::TypeChecker {
         if y.fn_sig() && !self.bc_uni_wide(&y) {
             return self.bc_uni_outer_count(&y);
         }
-        if y.kind == TypeKind::TYPE_DYN && self.ast_ref().dyn_fn_sig(&y) != TYPE_NONE {
-            // A function object: its captures' bound, then its signature's outer lifetimes.
-            return 1 + self.bc_uni_outer_count(self.type_at(self.ast_ref().dyn_fn_sig(&y)));
+        if y.kind == TypeKind::TYPE_DYN {
+            if self.ast_ref().dyn_fn_sig(&y) != TYPE_NONE {
+                // A function object: its captures' bound, then its signature's outer lifetimes.
+                return 1 + self.bc_uni_outer_count(self.type_at(self.ast_ref().dyn_fn_sig(&y)));
+            }
+            let mut n: u32 = 1;
+            if self.ast_ref().instance_valid(y.as_data.inst) {
+                let it = *self.ast_ref().instance(y.as_data.inst);
+                if it.decl != NODE_NONE {
+                    n += self.mod_ast_ref(it.module).lifetimes_of(it.decl).len;
+                    for i in 0..it.n {
+                        n += self.bc_uni_len(it.args[i as usize], depth + 1);
+                        if n > UNI_SLOTS_MAX {
+                            return UNI_SLOTS_MAX + 1;
+                        }
+                    }
+                }
+            }
+            return n;
         }
-        if y.kind == TypeKind::TYPE_GENERIC || y.kind == TypeKind::TYPE_DYN || y.kind == TypeKind::TYPE_FUNCTION || y.kind == TypeKind::TYPE_OPAQUE || y.kind == TypeKind::TYPE_ASSOC || y.kind == TypeKind::TYPE_FIELD_PROJECTION || y.kind == TypeKind::TYPE_SLICE {
+        if y.kind == TypeKind::TYPE_GENERIC || y.kind == TypeKind::TYPE_FUNCTION || y.kind == TypeKind::TYPE_OPAQUE || y.kind == TypeKind::TYPE_ASSOC || y.kind == TypeKind::TYPE_FIELD_PROJECTION || y.kind == TypeKind::TYPE_SLICE {
             return 1;
         }
         return 0;
@@ -3126,13 +3298,13 @@ extend tc::TypeChecker {
     // the bound.
     fn bc_uni_walk(
         self: &Self,
-        ow: &bfx::Owner,
+        ow: &mut bfx::Owner,
         u: &mut UniSt,
         m: ModuleId,
         ext: NodeId,
         tn0: NodeId,
         ty: TypeId,
-        behind: bool,
+        flags: u64,
         depth: i32,
     ) bool {
         let ns = self.bc_uni_len(ty, 0);
@@ -3148,11 +3320,7 @@ extend tc::TypeChecker {
         }
         let a = self.mod_ast_ref(m);
         let n = *a.at_const(tn);
-        let bf = if behind {
-            UA_BEHIND
-        } else {
-            0
-        };
+        let bf = flags;
         if n.kind == NodeKind::NODE_TYPE_PATH {
             let mut d = a.path_def(tn);
             if ext != NODE_NONE && a.at_const(ext).kind == NodeKind::NODE_INTERFACE && self.tc_path_is_self(m, tn) {
@@ -3179,7 +3347,11 @@ extend tc::TypeChecker {
                 return false;
             }
             self.bc_uni_ltkey(ow, u, m, n.as_data.indirect_type.lifetime, tn, 0, bf);
-            return self.bc_uni_walk(ow, u, m, ext, n.as_data.indirect_type.ty, y.as_data.elem, true, depth + 1);
+            let mut nf = bf | UA_BEHIND;
+            if y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 && (bf & (UA_CO | UA_CONTRA)) != 0 {
+                nf = nf | UA_CO | UA_CONTRA;
+            }
+            return self.bc_uni_walk(ow, u, m, ext, n.as_data.indirect_type.ty, y.as_data.elem, nf, depth + 1);
         }
         if y.kind == TypeKind::TYPE_ARRAY {
             return n.kind == NodeKind::NODE_ARRAY_TYPE && self.bc_uni_walk(
@@ -3189,14 +3361,14 @@ extend tc::TypeChecker {
                 ext,
                 n.as_data.array_type.element,
                 y.as_data.arr.elem,
-                behind,
+                bf,
                 depth + 1,
             );
         }
         if y.fn_sig() && !self.bc_uni_wide(&y) {
             return self.bc_uni_walk_fn(ow, u, m, tn, &y, ns, bf, depth);
         }
-        if y.kind == TypeKind::TYPE_DYN && self.ast_ref().dyn_fn_sig(&y) != TYPE_NONE {
+        if y.kind == TypeKind::TYPE_DYN {
             // `Box<dyn ..>` is the owned object type itself.
             if n.kind == NodeKind::NODE_TYPE_PATH && a.at_const(tn).as_data.type_path.args.len == 1 {
                 let bd = a.path_def(tn);
@@ -3208,7 +3380,7 @@ extend tc::TypeChecker {
                         ext,
                         a.list(a.at_const(tn).as_data.type_path.args)[0],
                         ty,
-                        behind,
+                        bf,
                         depth + 1,
                     );
                 }
@@ -3216,15 +3388,44 @@ extend tc::TypeChecker {
             if n.kind != NodeKind::NODE_DYN_TYPE {
                 return false;
             }
-            // The captures' bound: `'static` for an owned object.
+            // The captures' or object's bound: `'static` for an owned object.
             if y.qualifier == TypeQualifier::TYPE_QUAL_NONE as u8 {
                 u.keys.push(UK_STATIC);
                 u.keys.push(bf);
             } else {
                 self.bc_uni_ltkey(ow, u, m, n.as_data.indirect_type.lifetime, tn, 0, bf);
             }
-            let fy = *self.type_at(self.ast_ref().dyn_fn_sig(&y));
-            return self.bc_uni_walk_fn(ow, u, m, n.as_data.indirect_type.ty, &fy, ns - 1, bf, depth);
+            let fsid = self.ast_ref().dyn_fn_sig(&y);
+            if fsid != TYPE_NONE {
+                let fy = *self.type_at(fsid);
+                return self.bc_uni_walk_fn(ow, u, m, n.as_data.indirect_type.ty, &fy, ns - 1, bf, depth);
+            }
+            if ns == 1 {
+                return true;
+            }
+            if self.ast_ref().instance_valid(y.as_data.inst) {
+                let it = *self.ast_ref().instance(y.as_data.inst);
+                if it.decl != NODE_NONE {
+                    let mut nf = bf | UA_BEHIND;
+                    if (bf & (UA_CO | UA_CONTRA)) != 0 {
+                        nf = nf | UA_CO | UA_CONTRA;
+                    }
+                    return self.bc_uni_walk_decl(
+                        ow,
+                        u,
+                        m,
+                        ext,
+                        n.as_data.indirect_type.ty,
+                        ty,
+                        DefId { module: it.module, node: it.decl },
+                        it.n,
+                        nf,
+                        depth + 1,
+                        None,
+                    );
+                }
+            }
+            return true;
         }
         let mut d = DefId { module: 0, node: NODE_NONE };
         let mut nargs: u32 = 0;
@@ -3234,14 +3435,14 @@ extend tc::TypeChecker {
             u.keys.push(tn as u64 << 32 | bf);
             return true;
         }
-        return self.bc_uni_walk_decl(ow, u, m, ext, tn, ty, d, nargs, ast::pick(behind, UA_BEHIND, 0u64), depth, None);
+        return self.bc_uni_walk_decl(ow, u, m, ext, tn, ty, d, nargs, bf, depth, None);
     }
 
     // `bc_uni_walk` of function type node `tn` (module `m`) along function-pointer type `y`: per class
     // of a lifetime the type fixes outside it (`ns`), the lifetime the node names there.
     fn bc_uni_walk_fn(
         self: &Self,
-        ow: &bfx::Owner,
+        ow: &mut bfx::Owner,
         u: &mut UniSt,
         m: ModuleId,
         tn: NodeId,
@@ -3258,10 +3459,11 @@ extend tc::TypeChecker {
         let k0 = u.keys.len();
         for _g in 0..ns {
             u.keys.push(0);
-            u.keys.push(bf);
+            u.keys.push(bf & UA_BEHIND);
         }
         let ft = n.as_fn_type();
         let mut ou = UniOuter { fy: y, kp: 0, k0: k0 };
+        let ov = bf >> 17 & 3u64;
         for i in 0..ft.returns.len + ft.params.len {
             let r = i < ft.returns.len;
             let j = if r {
@@ -3277,7 +3479,10 @@ extend tc::TypeChecker {
                 },
             )[j as usize];
             let st = self.ast_ref().sig_at(y, r, j);
-            let f = ast::pick(r, UA_CO, UA_CONTRA);
+            let mut f = ast::pick(r, UA_CO, UA_CONTRA);
+            if ov != 0 {
+                f = bfx::Owner::var_combine(ov, f >> 17) << 17;
+            }
             if !self.bc_uni_outer(ow, u, m, a.slot_type_node(sl), st, &mut ou, f, depth + 1) {
                 return false;
             }
@@ -3294,7 +3499,7 @@ extend tc::TypeChecker {
     // (`ou` is `Some`, `flags` is `vf`).
     fn bc_uni_walk_decl(
         self: &Self,
-        ow: &bfx::Owner,
+        ow: &mut bfx::Owner,
         u: &mut UniSt,
         m: ModuleId,
         ext: NodeId,
@@ -3315,7 +3520,10 @@ extend tc::TypeChecker {
                 return false;
             }
             self.bc_uni_lt_or_outer(ow, u, m, n.as_data.indirect_type.lifetime, tn, 0, flags, &mut ou);
-            let cf = ast::pick(has_ou, flags, UA_BEHIND);
+            let mut cf = ast::pick(has_ou, flags, flags | UA_BEHIND);
+            if d.module == self.ph_slicemut.mid && d.node == self.ph_slicemut.node && (has_ou || (flags & (UA_CO | UA_CONTRA)) != 0) {
+                cf = cf | UA_CO | UA_CONTRA;
+            }
             return self.bc_uni_rec(
                 ow,
                 u,
@@ -3358,35 +3566,84 @@ extend tc::TypeChecker {
             return false;
         }
         let inner = ast::pick(has_ou, UA_CO | UA_CONTRA, UA_BEHIND);
+        let ov = if has_ou {
+            0u64
+        } else {
+            flags >> 17 & 3u64
+        };
+        let is_iface = self.mod_ast_ref(d.module).at_const(d.node).kind == NodeKind::NODE_INTERFACE;
+        let vm = if ov != 0 && !is_iface {
+            ow.var_mask(d.module, d.node, 0)
+        } else {
+            0u64
+        };
         let nlt = self.mod_ast_ref(d.module).lifetimes_of(d.node).len;
         let args = a.at_const(tn).as_data.type_path.args;
         let mut k: u32 = 0;
         for i in 0..args.len {
             let aid = a.list(args)[i as usize];
             if a.at_const(aid).kind == NodeKind::NODE_LIFETIME && k < nlt {
-                self.bc_uni_lt_or_outer(ow, u, m, aid, tn, k, inner, &mut ou);
+                let mut lf = inner;
+                if ov != 0 {
+                    let pv = if is_iface {
+                        3u64
+                    } else {
+                        bfx::Owner::var_slot(vm, k)
+                    };
+                    lf = UA_BEHIND | bfx::Owner::var_combine(
+                        ov,
+                        if pv == 0 {
+                            1
+                        } else {
+                            pv
+                        },
+                    ) << 17;
+                }
+                self.bc_uni_lt_or_outer(ow, u, m, aid, tn, k, lf, &mut ou);
                 k += 1;
             }
         }
         while k < nlt {
-            self.bc_uni_lt_or_outer(ow, u, m, NODE_NONE, tn, k, inner, &mut ou);
+            let mut lf = inner;
+            if ov != 0 {
+                let pv = if is_iface {
+                    3u64
+                } else {
+                    bfx::Owner::var_slot(vm, k)
+                };
+                lf = UA_BEHIND | bfx::Owner::var_combine(
+                    ov,
+                    if pv == 0 {
+                        1
+                    } else {
+                        pv
+                    },
+                ) << 17;
+            }
+            self.bc_uni_lt_or_outer(ow, u, m, NODE_NONE, tn, k, lf, &mut ou);
             k += 1;
         }
         let mut ti: u32 = 0;
         for i in 0..args.len {
             let aid = a.list(args)[i as usize];
             if a.at_const(aid).kind != NodeKind::NODE_LIFETIME {
-                if ti >= nargs || !self.bc_uni_rec(
-                    ow,
-                    u,
-                    m,
-                    ext,
-                    aid,
-                    self.bc_uni_arg(ty, ti),
-                    inner,
-                    depth + 1,
-                    &mut ou,
-                ) {
+                let mut tf = inner;
+                if ov != 0 {
+                    let pv = if is_iface {
+                        3u64
+                    } else {
+                        bfx::Owner::var_slot(vm, nlt + ti)
+                    };
+                    tf = UA_BEHIND | bfx::Owner::var_combine(
+                        ov,
+                        if pv == 0 {
+                            1
+                        } else {
+                            pv
+                        },
+                    ) << 17;
+                }
+                if ti >= nargs || !self.bc_uni_rec(ow, u, m, ext, aid, self.bc_uni_arg(ty, ti), tf, depth + 1, &mut ou) {
                     return false;
                 }
                 ti += 1;
@@ -3428,7 +3685,7 @@ extend tc::TypeChecker {
 
     fn bc_uni_rec(
         self: &Self,
-        ow: &bfx::Owner,
+        ow: &mut bfx::Owner,
         u: &mut UniSt,
         m: ModuleId,
         ext: NodeId,
@@ -3443,7 +3700,7 @@ extend tc::TypeChecker {
                 return self.bc_uni_outer(ow, u, m, tn, ty, *o, flags, depth);
             },
             None => {
-                return self.bc_uni_walk(ow, u, m, ext, tn, ty, flags != 0, depth);
+                return self.bc_uni_walk(ow, u, m, ext, tn, ty, flags, depth);
             },
         }
     }
@@ -3453,7 +3710,7 @@ extend tc::TypeChecker {
     // at a position of class `LC_OUTER + g` keys slot `g` of the value (`u.keys[k0 + 2g]`).
     fn bc_uni_outer(
         self: &Self,
-        ow: &bfx::Owner,
+        ow: &mut bfx::Owner,
         u: &mut UniSt,
         m: ModuleId,
         tn: NodeId,
@@ -3619,7 +3876,7 @@ extend tc::TypeChecker {
     // field's type does not map (or, for `fty` not the field's type, does not match it).
     fn bc_uni_field(
         self: &Self,
-        ow: &bfx::Owner,
+        ow: &mut bfx::Owner,
         u: &mut UniSt,
         pty: TypeId,
         fnode: NodeId,
@@ -3647,7 +3904,7 @@ extend tc::TypeChecker {
         }
         wa.truncate(a0);
         u.wargs = own;
-        let ok = self.bc_uni_walk(ow, u, d.module, NODE_NONE, fnode, fty, false, 0);
+        let ok = self.bc_uni_walk(ow, u, d.module, NODE_NONE, fnode, fty, 0, 0);
         u.wargs = wa;
         u.wdecl = w0;
         if !ok {
@@ -3737,7 +3994,7 @@ extend tc::TypeChecker {
     // POS_NONE (behind a raw pointer). False when a projection leaves what the check maps.
     fn bc_uni_project(
         self: &Self,
-        ow: &bfx::Owner,
+        ow: &mut bfx::Owner,
         u: &mut UniSt,
         body: &ir::CoreBody,
         o: u32,
@@ -3819,7 +4076,7 @@ extend tc::TypeChecker {
     // element, a type argument's value, a field of type `w`. Returns how many.
     fn bc_uni_locate(
         self: &Self,
-        ow: &bfx::Owner,
+        ow: &mut bfx::Owner,
         u: &mut UniSt,
         c: TypeId,
         src: &Vector<u32>,
@@ -3923,7 +4180,7 @@ extend tc::TypeChecker {
     // within `tl`'s value (`bc_uni_locate`). Returns how many.
     fn bc_uni_dest(
         self: &Self,
-        ow: &bfx::Owner,
+        ow: &mut bfx::Owner,
         u: &mut UniSt,
         body: &ir::CoreBody,
         tor: u32,
@@ -4063,9 +4320,26 @@ extend tc::TypeChecker {
                 return false;
             }
             if rv.kind == ir::RV_DYN {
-                // An erased object holds what its value holds, at its one position.
+                let qty = body.place(op.data).ty;
+                let qy = *self.type_at(qty);
+                if qy.kind == TypeKind::TYPE_DYN && pa.len() == lv {
+                    for c in 0..nc as usize {
+                        for i in 0..lv {
+                            u.pair(pa[i], pb[c * lv + i]);
+                        }
+                    }
+                    return true;
+                }
+                let start = if qy.kind == TypeKind::TYPE_REFERENCE && self.ast_ref().dyn_fn_sig(self.type_at(dty)) == TYPE_NONE {
+                    1usize
+                } else {
+                    0usize
+                };
                 for c in 0..nc as usize {
-                    for i in 0..pa.len() {
+                    if start == 1 && pa.len() != 0 && lv != 0 {
+                        u.pair(pa[0], pb[c * lv]);
+                    }
+                    for i in start..pa.len() {
                         for j in 0..lv {
                             u.pair(pa[i], pb[c * lv + j]);
                         }
@@ -4152,7 +4426,15 @@ extend tc::TypeChecker {
     // The keys of argument place type `qty` passed as callee parameter type node `pn` (module `m`,
     // `Self` naming extend `ext`'s target), appended to `u.keys`: a reference parameter taking a
     // place that is no reference borrows it for the call, so all its positions lie behind it.
-    fn bc_uni_arg_keys(self: &Self, ow: &bfx::Owner, u: &mut UniSt, m: ModuleId, ext: NodeId, pn: NodeId, qty: TypeId) bool {
+    fn bc_uni_arg_keys(
+        self: &Self,
+        ow: &mut bfx::Owner,
+        u: &mut UniSt,
+        m: ModuleId,
+        ext: NodeId,
+        pn: NodeId,
+        qty: TypeId,
+    ) bool {
         let tn = self.bc_uni_unself(m, ext, pn);
         if tn == NODE_NONE {
             return false;
@@ -4160,9 +4442,9 @@ extend tc::TypeChecker {
         let n = *self.mod_ast_ref(m).at_const(tn);
         let yk = self.type_at(qty).kind;
         if n.is_ref_type() && yk != TypeKind::TYPE_REFERENCE && yk != TypeKind::TYPE_POINTER {
-            return self.bc_uni_walk(ow, u, m, ext, n.as_data.indirect_type.ty, qty, true, 0);
+            return self.bc_uni_walk(ow, u, m, ext, n.as_data.indirect_type.ty, qty, UA_BEHIND, 0);
         }
-        return self.bc_uni_walk(ow, u, m, ext, tn, qty, false, 0);
+        return self.bc_uni_walk(ow, u, m, ext, tn, qty, 0, 0);
     }
 
     // Does type parameter `g` have a bound naming a type or a lifetime (a method of it may store a
@@ -4393,7 +4675,7 @@ extend tc::TypeChecker {
             }
             let dty = body.place(body.dest_arg((term.dests_start + d) as usize)).ty;
             let k0 = u.keys.len();
-            if !self.bc_uni_walk(ow, u, cm, ext, ca.slot_type_node(ca.list(rets)[d as usize]), dty, false, 0) || u.keys.len() - k0 != 2 * self.bc_uni_len(
+            if !self.bc_uni_walk(ow, u, cm, ext, ca.slot_type_node(ca.list(rets)[d as usize]), dty, 0, 0) || u.keys.len() - k0 != 2 * self.bc_uni_len(
                 dty,
                 0,
             ) as usize {

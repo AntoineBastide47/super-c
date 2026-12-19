@@ -1094,7 +1094,7 @@ extend tc::TypeChecker {
     /// instead of tying the result to every argument. An elided input lifetime is its own anonymous
     /// region: only `'static` outlives it and it outlives nothing else. An elided output slot is the
     /// elision source's lifetime.
-    pub(package) fn tc_check_return_lifetime(self: &mut Self, vid: NodeId, ret_tyn: NodeId) {
+    pub(package) fn tc_check_return_lifetime(self: &mut Self, ow: &mut bfx::Owner, vid: NodeId, ret_tyn: NodeId) {
         let mut dest = Spans8 {};
         let nd = self.tc_collect_slot_lts(self.cur_module(), ret_tyn, &mut dest);
         if nd == 0 {
@@ -1109,6 +1109,13 @@ extend tc::TypeChecker {
         let mut n = nd;
         if ns < n {
             n = ns;
+        }
+        let mut vm: u64 = 0;
+        if self.ast_ref().at_const(ret_tyn).kind == NodeKind::NODE_TYPE_PATH {
+            let dd = self.ast_ref().resolution_def(ret_tyn);
+            if dd.node != NODE_NONE {
+                vm = ow.var_mask(dd.module, dd.node, 0);
+            }
         }
         for i in 0..n {
             let mut d = dest[i as usize];
@@ -1127,7 +1134,13 @@ extend tc::TypeChecker {
                 }
                 d = es_lts[0];
             }
-            if !self.tc_lifetime_outlives(src[i as usize], d) {
+            let v = bfx::Owner::var_slot(vm, i as u32);
+            let co = v != 2;
+            let contra = v == 2 || v == 3;
+            if co && !self.tc_lifetime_outlives(src[i as usize], d) || contra && !self.tc_lifetime_outlives(
+                d,
+                src[i as usize],
+            ) {
                 self.tc_return_lifetime_diag(vid);
                 return;
             }
@@ -1987,7 +2000,7 @@ extend tc::TypeChecker {
             ctx.rep.reset();
             let tn = irbodies.at(0).tape.len();
             let tr = ctx.st.pr.start();
-            self.bc_replay(irbodies, 0, 0, tn, &mut ctx.rep);
+            self.bc_replay(ow, irbodies, 0, 0, tn, &mut ctx.rep);
             ctx.st.pr.stop(bfi::BP_REPLAY, tr);
             let mut irres = Vector::<bfi::FlowErr>::new();
             self.bc_ir_analyze(ow, irbodies, ctx, &mut irres);
@@ -2035,6 +2048,7 @@ extend tc::TypeChecker {
     /// pairs are strictly nested so one stack per family suffices.
     pub(package) fn bc_replay(
         self: &mut Self,
+        ow: &mut bfx::Owner,
         bodies: &Vector<irl::Lowerer>,
         bi: usize,
         lo: usize,
@@ -2083,7 +2097,7 @@ extend tc::TypeChecker {
                 if self.icx.current_fn != NODE_NONE {
                     let rl = self.ast_ref().ext(self.icx.current_fn).function.returns;
                     if aux < rl.len {
-                        self.tc_check_return_lifetime(node, self.ast_ref().list(rl)[aux as usize]);
+                        self.tc_check_return_lifetime(ow, node, self.ast_ref().list(rl)[aux as usize]);
                     }
                 }
             } else if k == ir::TP_RET_POST {
@@ -2091,9 +2105,12 @@ extend tc::TypeChecker {
                 self.bc_return_post(node, bm);
             } else if k == ir::TP_CALL {
                 if aux == 1 {
-                    // `d.free()` on a dyn receiver: destruction consumes the value.
-                    let obj = self.ast_ref().at_const(self.ast_ref().at_const(node).as_data.call.callee).as_data.member.object;
-                    self.tc_mark_move(obj);
+                    // `d.free()` on a dyn receiver or synthesized destructor: check Box/borrowed
+                    // free-through-ref rules and mark owned destruction as a move.
+                    let callee = self.ast_ref().at_const(node).as_data.call.callee;
+                    let mem = self.ast_ref().at_const(callee).as_data.member.member;
+                    let obj = self.ast_ref().at_const(callee).as_data.member.object;
+                    self.check_free_receiver(mem, obj);
                 } else {
                     let bm = rep_bm(st);
                     self.bc_call_post(node, bm, self.nborrows);
@@ -2120,7 +2137,7 @@ extend tc::TypeChecker {
                     self.icx.nclos = cn + 1;
                     for b2 in 0..bodies.len() {
                         if bodies.at(b2).body.owner.node == node {
-                            self.bc_replay(bodies, b2, 0, bodies.at(b2).tape.len(), st);
+                            self.bc_replay(ow, bodies, b2, 0, bodies.at(b2).tape.len(), st);
                             break;
                         }
                     }
@@ -2208,7 +2225,7 @@ extend tc::TypeChecker {
                 let nb0 = (sv & 0xFFFFu64) as u32;
                 if (self.nmoved > nm0 || self.nborrows > nb0) && !self.in_loop_recheck {
                     self.in_loop_recheck = true;
-                    self.bc_replay(bodies, bi, start, i, st);
+                    self.bc_replay(ow, bodies, bi, start, i, st);
                     self.in_loop_recheck = false;
                 }
             }
@@ -2445,10 +2462,17 @@ extend tc::TypeChecker {
         // (call_info) so the flow pass never re-derives generic instantiation or receiver skip and can
         // never disagree with it.
         let packed = self.bc_call_info(id);
+        let callee_id = self.ast_ref().at_const(id).as_data.call.callee;
         if packed == 0u64 {
+            if self.ast_ref().at_const(callee_id).kind == NodeKind::NODE_MEMBER && !self.ast_ref().at_const(callee_id).as_member().path {
+                let mem = self.ast_ref().at_const(callee_id).as_data.member.member;
+                let recv = self.ast_ref().at_const(callee_id).as_data.member.object;
+                if span_is(self.mod_src(self.cur_module()), self.ast_ref().at_const(mem).as_data.name.text, "free") {
+                    self.check_free_receiver(mem, recv);
+                }
+            }
             return;
         }
-        let callee_id = self.ast_ref().at_const(id).as_data.call.callee;
         let args = self.ast_ref().at_const(id).as_data.call.args;
         let mut recv_n = NODE_NONE;
         if self.ast_ref().at_const(callee_id).kind == NodeKind::NODE_MEMBER && !self.ast_ref().at_const(callee_id).as_member().path {
@@ -3323,6 +3347,55 @@ extend tc::TypeChecker {
         return self.tc_holds_box(vt, true, 0);
     }
 
+    fn check_free_receiver(self: &mut Self, mem: NodeId, recv: NodeId) {
+        if self.free_is_destructor(mem) && self.free_leaves_box(recv) {
+            self.errors.emit_span(
+                dc::CANNOT_FREE_BOX_THROUGH_REFERENCE,
+                self.ast_ref().at_const(recv).span,
+                format(
+                    "cannot free a value that holds a Box through a reference: its owner frees it again; assign a new value or free the owner",
+                ),
+            );
+        }
+        let rty = *self.type_at(self.ast_ref().type_of(recv));
+        let mut thru = NODE_NONE;
+        if rty.kind == TypeKind::TYPE_REFERENCE && self.ast_ref().at_const(recv).kind == NodeKind::NODE_IDENTIFIER {
+            let rd = self.ast_ref().resolution_def(recv);
+            if rd.module == self.cur_module() {
+                thru = rd.node;
+            }
+        } else if rty.kind != TypeKind::TYPE_POINTER {
+            thru = self.place_through_binding(recv);
+        }
+        let mut through_owner = false;
+        let mut i: u32 = 0;
+        while thru != NODE_NONE && i < self.nborrows && !through_owner {
+            let b = self.borrows[i as usize];
+            if b.binding == thru && b.root != NODE_NONE {
+                let rk = self.ast_ref().at_const(b.root).kind;
+                if rk == NodeKind::NODE_LET || rk == NodeKind::NODE_PATTERN_NAME || rk == NodeKind::NODE_IDENTIFIER || rk == NodeKind::NODE_FOR || rk == NodeKind::NODE_INLINE_FOR {
+                    // A free THROUGH a reference binding never reaches the Core IR free access
+                    // (the receiver operand is already a reference), so that case stays noisy.
+                    if rty.kind == TypeKind::TYPE_REFERENCE {
+                        let rsp = self.ast_ref().at_const(recv).span;
+                        self.errors.emit_span(
+                            dc::CANNOT_FREE_BORROWED_VALUE_OWNING_BINDING,
+                            rsp,
+                            format("cannot free a borrowed value: its owning binding frees it again at scope exit"),
+                        );
+                    }
+                    through_owner = true;
+                }
+            }
+            i = i + 1;
+        }
+        if !through_owner && rty.kind != TypeKind::TYPE_POINTER && rty.kind != TypeKind::TYPE_REFERENCE && self.tc_type_is_free(
+            self.ast_ref().type_of(recv),
+        ) {
+            self.tc_mark_move(recv);
+        }
+    }
+
     /// Check a method call's receiver: reject a reference-returning method on an owned temporary and
     /// tie the returned borrow to the receiver.
     pub(package) fn check_call_receiver(
@@ -3362,53 +3435,8 @@ extend tc::TypeChecker {
             }
         }
         let is_free = span_is(self.mod_src(self.cur_module()), self.ast_ref().at_const(mem).as_data.name.text, "free");
-        if is_free && self.free_is_destructor(mem) && self.free_leaves_box(recv) {
-            self.errors.emit_span(
-                dc::CANNOT_FREE_BOX_THROUGH_REFERENCE,
-                self.ast_ref().at_const(recv).span,
-                format(
-                    "cannot free a value that holds a Box through a reference: its owner frees it again; assign a new value or free the owner",
-                ),
-            );
-        }
         if is_free {
-            let rty = *self.type_at(self.ast_ref().type_of(recv));
-            let mut thru = NODE_NONE;
-            if rty.kind == TypeKind::TYPE_REFERENCE && self.ast_ref().at_const(recv).kind == NodeKind::NODE_IDENTIFIER {
-                let rd = self.ast_ref().resolution_def(recv);
-                if rd.module == self.cur_module() {
-                    thru = rd.node;
-                }
-            } else if rty.kind != TypeKind::TYPE_POINTER {
-                thru = self.place_through_binding(recv);
-            }
-            let mut through_owner = false;
-            let mut i: u32 = 0;
-            while thru != NODE_NONE && i < self.nborrows && !through_owner {
-                let b = self.borrows[i as usize];
-                if b.binding == thru && b.root != NODE_NONE {
-                    let rk = self.ast_ref().at_const(b.root).kind;
-                    if rk == NodeKind::NODE_LET || rk == NodeKind::NODE_PATTERN_NAME || rk == NodeKind::NODE_IDENTIFIER || rk == NodeKind::NODE_FOR || rk == NodeKind::NODE_INLINE_FOR {
-                        // A free THROUGH a reference binding never reaches the Core IR free access
-                        // (the receiver operand is already a reference), so that case stays noisy.
-                        if rty.kind == TypeKind::TYPE_REFERENCE {
-                            let rsp = self.ast_ref().at_const(recv).span;
-                            self.errors.emit_span(
-                                dc::CANNOT_FREE_BORROWED_VALUE_OWNING_BINDING,
-                                rsp,
-                                format("cannot free a borrowed value: its owning binding frees it again at scope exit"),
-                            );
-                        }
-                        through_owner = true;
-                    }
-                }
-                i = i + 1;
-            }
-            if !through_owner && rty.kind != TypeKind::TYPE_POINTER && rty.kind != TypeKind::TYPE_REFERENCE && self.tc_type_is_free(
-                self.ast_ref().type_of(recv),
-            ) {
-                self.tc_mark_move(recv);
-            }
+            self.check_free_receiver(mem, recv);
             return;
         }
         let p0 = self.mod_ast_ref(fmod).list(params)[0];

@@ -119,19 +119,23 @@ extend<T, const N: usize> StaticVector<T, N> {
 
     /// Frees every live element (len becomes 0); the inline slots themselves have nothing to release.
     pub const fn clear(self: &mut StaticVector<T, N>) {
-        for i in 0..self.len {
-            self.data[i].free();
-        }
+        let n = self.len;
         self.len = 0;
+        let p = (&mut unsafe self.data[0]) as *mut T;
+        for i in 0..n {
+            unsafe p[i].free();
+        }
     }
 
     /// Shortens to `new_len` elements, freeing the dropped tail (no-op when already shorter).
     pub const fn truncate(self: &mut StaticVector<T, N>, new_len: usize) {
         if new_len < self.len {
-            for i in new_len..self.len {
-                self.data[i].free();
-            }
+            let old_len = self.len;
             self.len = new_len;
+            let p = (&mut unsafe self.data[0]) as *mut T;
+            for i in new_len..old_len {
+                unsafe p[i].free();
+            }
         }
     }
 
@@ -237,17 +241,18 @@ extend<T, const N: usize> StaticVector<T, N> {
         // Own no element while `pred` and `free` run so a panic leaves no moved/freed slots live.
         let n = self.len;
         self.len = 0;
+        let p = (&mut unsafe self.data[0]) as *mut T;
         let mut w: usize = 0;
         for i in 0..n
             invariant self.len == 0 && w <= i && i <= n && n <= N
         {
             if pred(&self.data[i]) {
                 if w != i {
-                    unsafe self.data[w] = unsafe self.data[i];
+                    unsafe p[w] = unsafe p[i];
                 }
                 w = w + 1;
             } else {
-                self.data[i].free();
+                unsafe p[i].free();
             }
         }
         self.len = w;
