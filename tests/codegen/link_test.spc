@@ -599,6 +599,13 @@ fn a_c_export_list_keeps_the_export_symbols_alone() {
     assert(cli::superc_in(p.dir(), "build --lib").ok(), "the library builds again");
     assert(lib_defines(p.dir(), "x_api"), "the export symbol is exported");
     assert(!lib_defines(p.dir(), "helper"), "the other globals are not");
+    assert(cli::superc_in(p.dir(), "build --lib --profile=release").ok(), "the release c-export library builds");
+    let rel = format("{}/build/release-lib/{}", p.dir(), bsys::lib_file("x", true, tgt::host_os()).as_str());
+    let l = (unsafe dylib::open(&rel)).unwrap();
+    assert((unsafe l.symbol("x_api")).is_ok(), "the stripped release c-export library exports x_api");
+    assert((unsafe l.symbol("helper")).is_err(), "the stripped release c-export library hides helper");
+    let sz = loader::read_file(&rel).unwrap().len();
+    assert(sz < 65536, "the pruned and stripped release c-export library stays small");
 }
 
 // A C shared library whose exports share a prefix: their names in the export trie run through a node per

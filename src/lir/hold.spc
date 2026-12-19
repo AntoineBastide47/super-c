@@ -241,7 +241,11 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
                 sy.pkg_internal,
                 HELD_PKG_INTERNAL,
                 0u16,
-            ) | ast::pick(sy.rare_callee, HELD_RARE_CALLEE, 0u16) | ast::pick(sy.hot, HELD_HOT, 0u16),
+            ) | ast::pick(sy.rare_callee, HELD_RARE_CALLEE, 0u16) | ast::pick(sy.hot, HELD_HOT, 0u16) | ast::pick(
+                sy.no_retain,
+                HELD_NO_RETAIN,
+                0u16,
+            ),
             pre_insts: r.pre_insts_of(k),
             sect: if sy.sect == NONE {
                 NONE
@@ -700,6 +704,7 @@ pub(package) fn add(pk: &mut Package, unit: u32, rec: &Rec) {
         y.pkg_internal = (f.flags & HELD_PKG_INTERNAL) != 0;
         y.rare_callee = (f.flags & HELD_RARE_CALLEE) != 0;
         y.hot = (f.flags & HELD_HOT) != 0;
+        y.no_retain = (f.flags & HELD_NO_RETAIN) != 0;
         pk.held.syms.push(s);
         pk.held.flags.push(f.flags);
         pk.held.pre_insts.push(f.pre_insts);
@@ -769,7 +774,9 @@ pub(package) fn defs(pk: &Package, want: &Vector<bool>, outs: &mut Vector<String
         let o = outs.index_mut(y.unit as usize);
         o.push_byte(y.kind);
         o.push_byte(y.linkage);
-        o.push_byte(y.used as u8 | y.ext as u8 << 1 | y.pkg_internal as u8 << 3 | y.cold as u8 << 4);
+        o.push_byte(
+            y.used as u8 | y.ext as u8 << 1 | y.pkg_internal as u8 << 3 | y.cold as u8 << 4 | y.no_retain as u8 << 5,
+        );
         def_str(o, pk.spell(y.name));
         if y.sect == NONE {
             def_u32(o, NONE);
@@ -815,6 +822,7 @@ pub(package) fn add_defs(pk: &mut Package, unit: u32, img: str) {
             y.ext = y.ext || (fl & 2) != 0;
             y.pkg_internal = (fl & 8) != 0;
             y.cold = y.cold || (fl & 16) != 0;
+            y.no_retain = (fl & 32) != 0;
         },
     );
     assert(ok, "lir: a definitions record `defs_ok` read does not read");

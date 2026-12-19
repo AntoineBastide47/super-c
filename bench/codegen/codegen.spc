@@ -698,7 +698,7 @@ fn x_aosw(v: []mut V3, d: f32) {
 @arch(!wasm32)
 @noinline
 fn z_fold(s: []u32) u32 {
-    return iter::fold(s.iter(), 0u32, |a: u32, x: &u32| a + *x);
+    return iter::fold(s.iter(), 0u32, |a: u32, x: &u32| a.wrapping_add(*x));
 }
 
 @arch(!wasm32)

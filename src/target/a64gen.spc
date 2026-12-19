@@ -1940,6 +1940,16 @@ extend Gen {
             }
         }
         self.vec_homes();
+        for x in 0..ni {
+            if b.insts[x].op != O_WCONST {
+                continue;
+            }
+            if !self.cr.vmem[x] && self.is_remat_wconst(x as u32) {
+                self.cr.va.index_mut(x).home = H_REMAT;
+            } else {
+                self.cr.lconst[x] = false;
+            }
+        }
         // A body that calls nothing that returns (no instruction `clobbers` but one before a trap, no
         // thread-local address's getter) and runs no system operation or variadic access: its homes may
         // take x0..x8; x2..x8 when every call saves the homes around it (`rarec`), as a call's result
@@ -1971,7 +1981,8 @@ extend Gen {
             let t = self.cr.xty(x as u32);
             let d = self.cr.lv.def_blk[x];
             let mut w: u8 = 0;
-            if in_vreg(t) && x < nv && !self.cr.vmem[x] && d != NONE && self.cr.lv.pos[d as usize] != NONE && (self.cr.lv.end[x] > self.cr.lv.pos[d as usize] || x >= ni && d != 0) {
+            let remat_v = x < ni && self.cr.va[x].home == H_REMAT;
+            if in_vreg(t) && x < nv && !self.cr.vmem[x] && !(remat_v && !self.cr.lconst[x]) && d != NONE && self.cr.lv.pos[d as usize] != NONE && (self.cr.lv.end[x] > self.cr.lv.pos[d as usize] || x >= ni && d != 0) {
                 // AAPCS64 preserves only the low 64 bits of v8..v15 across calls: a 16-byte vector that
                 // crosses a call asks for a scratch register alone so call-free loops keep it in a register
                 // (reloading once at the segment entry instead of per use).
@@ -1979,7 +1990,7 @@ extend Gen {
                     !self.cr.crosses_c(x as u32) || type_bytes(t, 8) <= 8,
                     lv::WANT_CALLEE,
                     0u8,
-                );
+                ) | ast::pick(remat_v, lv::WANT_REMAT, 0u8);
             }
             if !in_mem(t) && d != NONE && self.cr.lv.pos[d as usize] != NONE && !(x < ni && self.remat_inst(x as u32) && !self.cr.lconst[x]) {
                 // A caller-saved register holds a value only in the blocks where no call runs while it lives
@@ -3051,6 +3062,9 @@ extend Gen as RegGen {
             self.mov_imm(r, i.b as u64 << 32 | i.a as u64, type_bytes(t, self.cr.ptr) == 8);
         } else if i.op == O_FCONST {
             self.fconst(r, t == T_F64, i.b as u64 << 32 | i.a as u64);
+        } else if i.op == O_WCONST {
+            let ok = self.movi_into(v, r);
+            assert(ok, "a64gen: unrematerializable vector constant");
         } else if i.op == O_SLOTADDR && self.cr.salias[i.a as usize] != NONE {
             let (b, o) = self.slot_mem(i.a, 0);
             self.add_off(r, b, o);
@@ -4103,7 +4117,9 @@ extend Gen as gc::NativeGen {
 
     fn ret_vreg_x(self: &mut Self, t: Inst, pa: ab::Part) {
         let ra = self.cr.va[self.cr.vx(t.a) as usize].reg;
-        if ra != V0 + pa.reg {
+        if ra == NOREG {
+            self.materialize(t.a, V0 + pa.reg);
+        } else if ra != V0 + pa.reg {
             self.emit(a::vmov(pa.size == 16, pa.reg, ra - V0));
         }
     }
@@ -15176,7 +15192,7 @@ extend Gen {
                 if rd != ra {
                     self.emit(a::vmov(nb == 16, rd - V0, ra - V0));
                 }
-            } else {
+            } else if !self.movi_into(acc, rd) {
                 let (base, off) = self.mloc(acc);
                 self.mem(mkind(self.cr.vt(acc), true), true, rd, base, off);
             }
@@ -15861,6 +15877,25 @@ extend Gen {
         return gc::vec_use(self, v, scratch);
     }
 
+    // Whether `v` is a uniform 1-instruction `movi_of` vector constant in a v register.
+    const fn is_remat_wconst(self: &Self, v: Value) bool {
+        if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
+            return false;
+        }
+        let b = self.cr.b();
+        let t = b.insts[v as usize];
+        if t.op != O_WCONST || !in_vreg(t.ty) {
+            return false;
+        }
+        let w0 = b.words[t.a as usize];
+        let w1 = if type_bytes(t.ty, 8) == 16 {
+            b.words[t.a as usize + 1]
+        } else {
+            w0
+        };
+        return w0 == w1 && movi_of(w0) != NONE;
+    }
+
     // If `v` is a uniform 1-instruction `movi_of` vector constant, emit MOVI into `dst` and return true.
     fn movi_into(self: &mut Self, v: Value, dst: u8) bool {
         if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
@@ -16183,8 +16218,10 @@ extend Gen {
             rd
         };
         if ra == NOREG {
-            let (base, off) = self.mloc(acc);
-            self.mem(mkind(self.cr.vt(acc), true), true, r, base, off);
+            if !self.movi_into(acc, r) {
+                let (base, off) = self.mloc(acc);
+                self.mem(mkind(self.cr.vt(acc), true), true, r, base, off);
+            }
         } else if ra != r {
             self.emit(a::vmov(nb == 16, r - V0, ra - V0));
         }
@@ -16217,24 +16254,39 @@ extend Gen {
                 return true;
             }
         }
-        if op == O_FMUL && is_vec(t.ty) && (t.b & (VPARAM | VFLAG)) == 0 && self.cr.lv.pfold[t.b as usize] {
-            // FMUL (by element) Vd, Vn, Vm[k]: the first operand by the lane its splat reads
-            // (`lv::FOLD_LANE_MUL`); the index in H:L for 4-byte lanes, in H for 8-byte ones.
-            let x = self.cr.b().insts[self.cr.b().insts[t.b as usize].a as usize];
-            let rn = self.vec_use(t.a, V0 + 30);
-            let rm = self.vec_use(x.a, V0 + 31);
-            let rd = self.def_step(i);
-            let k = x.aux as u32;
-            let dbl = lane_type(t.ty) == T_F64;
-            let (h, l) = if dbl {
-                (k, 0u32)
+        if op == O_FMUL && is_vec(t.ty) {
+            let sp_v = if (t.b & (VPARAM | VFLAG)) == 0 && self.cr.lv.pfold[t.b as usize] {
+                t.b
+            } else if (t.a & (VPARAM | VFLAG)) == 0 && self.cr.lv.pfold[t.a as usize] {
+                t.a
             } else {
-                (k >> 1, k & 1)
+                VNONE
             };
-            self.emit(
-                0x0F809000u32 | a::on(type_bytes(t.ty, 8) == 16, 1u32 << 30) | a::on(dbl, 1u32 << 22) | l << 21 | (rm - V0) as u32 << 16 | h << 11 | (rn - V0) as u32 << 5 | (rd - V0) as u32,
-            );
-            return true;
+            if sp_v != VNONE {
+                // FMUL (by element) Vd, Vn, Vm[k]: the other operand by the lane or scalar its splat reads
+                // (`lv::FOLD_LANE_MUL`); the index in H:L for 4-byte lanes, in H for 8-byte ones.
+                let other = ast::pick(sp_v == t.b, t.a, t.b);
+                let sp = self.cr.b().insts[sp_v as usize];
+                let is_ext = (sp.a & (VPARAM | VFLAG)) == 0 && self.cr.lv.pfold[sp.a as usize];
+                let (rm, k) = if is_ext {
+                    let x = self.cr.b().insts[sp.a as usize];
+                    (self.vec_use(x.a, V0 + 31), x.aux as u32)
+                } else {
+                    (self.reg(sp.a), 0u32)
+                };
+                let rn = self.vec_use(other, ast::pick(rm == V0 + 30, V0 + 31, V0 + 30));
+                let rd = self.def_step(i);
+                let dbl = lane_type(t.ty) == T_F64;
+                let (h, l) = if dbl {
+                    (k, 0u32)
+                } else {
+                    (k >> 1, k & 1)
+                };
+                self.emit(
+                    0x0F809000u32 | a::on(type_bytes(t.ty, 8) == 16, 1u32 << 30) | a::on(dbl, 1u32 << 22) | l << 21 | (rm - V0) as u32 << 16 | h << 11 | (rn - V0) as u32 << 5 | (rd - V0) as u32,
+                );
+                return true;
+            }
         }
         if (op == O_ADD || op == O_SUB) && is_vec(t.ty) {
             let p = self.cr.lv.vmla_mul(self.cr.b(), t);
@@ -16628,7 +16680,35 @@ extend Gen {
         };
         if w != NONE && in_vreg(t.ty) {
             if fma {
-                self.neon_reg(w, i, ops[0], ops[1], ops[2], nb);
+                let sp_v = if (ops[1] & (VPARAM | VFLAG)) == 0 && self.cr.lv.pfold[ops[1] as usize] {
+                    ops[1]
+                } else if (ops[0] & (VPARAM | VFLAG)) == 0 && self.cr.lv.pfold[ops[0] as usize] {
+                    ops[0]
+                } else {
+                    VNONE
+                };
+                if sp_v != VNONE {
+                    let other = ast::pick(sp_v == ops[1], ops[0], ops[1]);
+                    let sp = self.cr.b().insts[sp_v as usize];
+                    let is_ext = (sp.a & (VPARAM | VFLAG)) == 0 && self.cr.lv.pfold[sp.a as usize];
+                    let (rm, k) = if is_ext {
+                        let x = self.cr.b().insts[sp.a as usize];
+                        (self.vec_use(x.a, V0 + 31), x.aux as u32)
+                    } else {
+                        (self.reg(sp.a), 0u32)
+                    };
+                    let rn = self.vec_use(other, ast::pick(rm == V0 + 30, V0 + 31, V0 + 30));
+                    let dbl = lt == T_F64;
+                    let (h, l) = if dbl {
+                        (k, 0u32)
+                    } else {
+                        (k >> 1, k & 1)
+                    };
+                    let we = 0x0F801000u32 | a::on(nb == 16, 1u32 << 30) | a::on(dbl, 1u32 << 22) | l << 21 | h << 11;
+                    self.accumulate(we, i, ops[2], rn, rm);
+                } else {
+                    self.neon_reg(w, i, ops[0], ops[1], ops[2], nb);
+                }
             } else if un {
                 self.neon_reg(w, i, ops[0], VNONE, VNONE, nb);
             } else {

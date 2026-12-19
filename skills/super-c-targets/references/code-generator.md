@@ -129,13 +129,14 @@ Read the target `.spc` file for full tables:
     partial-store forwarding hazard guards (`store_fwd_hazard`), compact 1-byte rodata word-offset
     jump tables (with wide-table retry), `VOP_VDOT` widening dot reductions (`udot`/`sdot`),
     `FOLD_XUSE`/`FOLD_XIDX` extended operands, `FOLD_CCMP`
-    chains, `FOLD_FJOIN`, SVE predicated `FOLD_PRED`, PSTATE.DIT save/set/restore for
+    chains, `FOLD_FJOIN`, multi-use `FOLD_LANE_MUL` (scalar and lane-extract indexed `fmul`/`fmla`), SVE predicated `FOLD_PRED`, PSTATE.DIT save/set/restore for
     `@constant_time`, direct and indirect sibling tail calls (`b`, `br x16`, and `-fno-plt` GOT
     jumps; guaranteed in all profiles for `@tail_call`, refusing non-register arguments).
   - **x86-64 (`x64gen.spc`):** `Code::relax` short jumps + adaptive 1/2/4-byte zero-relocation
     rodata offset jump tables, `VOP_VDOT` widening dot reductions (`vpdpbusd` on AVX-VNNI/AVX-512-VNNI,
     `vpmaddubsw`/`pmaddwd` fallback on SSSE3/AVX2), `FOLD_LDOP` right
-    memory operands, `FOLD_ZLANE`, `FOLD_VCMEM`, `FOLD_LEA`, AVX-512 predicated `FOLD_PRED`
+    memory operands, `FOLD_VLDOP` memory-source `vbroadcastss`/`vbroadcastsd`, AVX-512 `Live.evex_bcst`
+    embedded `{1toN}` broadcasts (`evex_rm_bcst`), `FOLD_ZLANE`, `FOLD_VCMEM`, `FOLD_LEA`, AVX-512 predicated `FOLD_PRED`
     masked loop remainders up to 64 bytes (`vpred`), VEX encoding across all SSE ops and
     intrinsic templates in AVX2 bodies (`Code.vex` + `vzeroupper`), EVEX-safe float sign reads
     (`movq`/`movd`), innermost-hot-only 16-byte loop alignment with 1-byte cold-function

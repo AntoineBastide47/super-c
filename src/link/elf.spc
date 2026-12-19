@@ -394,7 +394,7 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
     }
     let b = blob.as_slice();
     if o.gc {
-        collect(l, b, main, o.fold, o.jobs);
+        collect(l, b, main, &o.exports, o.fold, o.jobs);
     }
     mark_used(l, b);
     if !load_libraries(l, &sos) || !finish_symbols(l) || !l.shared && !check_glibc(l, lsm) || !scan(l, b, lsm) {
@@ -1007,7 +1007,7 @@ extend<'a> ElfGc<'a> as lu::GcHost {
     }
 }
 
-fn collect(l: &mut L, b: []u8, main: u32, fold: bool, jobs: u32) {
+fn collect(l: &mut L, b: []u8, main: u32, exports: &Option<Set<String>>, fold: bool, jobs: u32) {
     let mut gc = lu::Gc::new(l.secs.len(), ast::pick(fold, l.secs.len(), 0usize));
     let mut ehs = Vector::<u32>::new();
     for s in 0..l.secs.len() {
@@ -1035,7 +1035,10 @@ fn collect(l: &mut L, b: []u8, main: u32, fold: bool, jobs: u32) {
     if l.shared {
         for g in 0..l.st.gs.len() {
             let gy = l.st.gs[g];
-            if gy.kind == lu::G_DEF && (l.syms[gy.sym as usize].other & 3) == STV_DEFAULT {
+            if gy.kind == lu::G_DEF && (l.syms[gy.sym as usize].other & 3) == STV_DEFAULT && lu::listed(
+                exports,
+                l.st.spell(gy.name),
+            ) {
                 reach_sym(l, gy.sym, &mut gc);
                 gc.take(def_section(l, gy.sym));
             }

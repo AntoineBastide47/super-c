@@ -3239,3 +3239,141 @@ fn tail_call_lowers_across_arm64_x64_win64_and_wasm32() {
         assert(!ok && err.as_str().find("tail call in '@tail_call' function") >= 0, err.as_str());
     }
 }
+
+@test
+fn x64_evex_rm_and_broadcast_encodings() {
+    let mut c = x::Code::new();
+    // vbroadcastss 4(%rdx,%rax,4), %zmm9
+    c.evex_rm(0x66, 2, 0x18, false, 2, 9, 0, x::ix(x::RDX, x::RAX, 2, 4), 4);
+    // vbroadcastsd 8(%rdi), %zmm17
+    c.evex_rm(0x66, 2, 0x19, true, 2, 17, 0, x::at(x::RDI, 8), 8);
+    // vmulps 4(%rdx,%rax,4){1to16}, %zmm8, %zmm9
+    c.evex_rm_bcst(0, 1, 0x59, false, 2, 9, 8, x::ix(x::RDX, x::RAX, 2, 4), 4);
+    // vaddpd 8(%rdi){1to8}, %zmm16, %zmm17
+    c.evex_rm_bcst(0x66, 1, 0x58, true, 2, 17, 16, x::at(x::RDI, 8), 8);
+    let want: [u8; 30] = [
+        0x62,
+        0x72,
+        0x7D,
+        0x48,
+        0x18,
+        0x4C,
+        0x82,
+        0x01,
+        0x62,
+        0xE2,
+        0xFD,
+        0x48,
+        0x19,
+        0x4F,
+        0x01,
+        0x62,
+        0x71,
+        0x3C,
+        0x58,
+        0x59,
+        0x4C,
+        0x82,
+        0x01,
+        0x62,
+        0xE1,
+        0xFD,
+        0x50,
+        0x58,
+        0x4F,
+        0x01,
+    ];
+    assert_eq(c.b.len(), 30);
+    for i in 0..30usize {
+        assert_eq(c.b[i], unsafe want[i]);
+    }
+}
+
+// A cheap vector constant (`wconst` all-zero) passed to multiple loop-header accumulators
+// rematerializes directly into each accumulator register on the entry edge instead of copying from
+// a single zero register.
+@test
+fn cheap_vector_zero_rematerializes_directly_on_edge() {
+    let lir = M"(lir ptr 8
+sym @sum4 fn global
+fn @sum4
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 16
+  v4 = wconst.v4i32 0x0, 0x0
+  jmp b1(v2, v4, v4, v4, v4)
+b1(v5: i64, v6: v4i32, v7: v4i32, v8: v4i32, v9: v4i32):
+  v10 = ptradd v0, v5 * 4
+  v11 = load.v4i32 v10 align 2
+  v12 = load.v4i32 v10+16 align 2
+  v13 = load.v4i32 v10+32 align 2
+  v14 = load.v4i32 v10+48 align 2
+  v15 = add.v4i32 v6, v11
+  v16 = add.v4i32 v7, v12
+  v17 = add.v4i32 v8, v13
+  v18 = add.v4i32 v9, v14
+  v19 = add.i64 v5, v3
+  v20 = icmp.ult v19, v1
+  br v20, b1(v19, v15, v16, v17, v18), b2(v15, v16, v17, v18)
+b2(v21: v4i32, v22: v4i32, v23: v4i32, v24: v4i32):
+  v25 = add.v4i32 v21, v22
+  v26 = add.v4i32 v23, v24
+  v27 = add.v4i32 v25, v26
+  store v27, v0 align 2
+  ret v1
+)";
+    let mut err = String::new();
+    let pk = lparse::parse(lir, &mut err).unwrap();
+    let fs_: [u32; 1] = [pk.find_symbol("sum4")];
+    let ds = Vector::<u32>::new();
+    let mut o = Vector::<u8>::new();
+    assert(
+        nat::object(
+            &pk,
+            tgt::axis_index("macos", false),
+            tgt::axis_index("aarch64", true),
+            fs_[0..1],
+            ds[0..0],
+            "",
+            &mut o,
+            &mut err,
+        ),
+        err.as_str(),
+    );
+    let code = text_section(&o);
+    let mut a64_movi: usize = 0;
+    let mut a64_vmov: usize = 0;
+    for k in 0..code.len() / 4 {
+        let w = le(&code, 4 * k, 4) as u32;
+        if (w & ~0x1Fu32) == 0x4F00E400 {
+            a64_movi += 1;
+        }
+        if (w & 0xFFE0FC00) == 0x4EA01C00 {
+            a64_vmov += 1;
+        }
+    }
+    assert(a64_movi >= 4 && a64_vmov == 0, "a64 should emit 4 direct movi.16b #0 with no mov.16b copies");
+
+    let x64 = code_of(lir, "sum4", "linux", "x86_64", false);
+    let mut x64_pxor: usize = 0;
+    let mut x64_vmov: usize = 0;
+    let mut pos: usize = 0;
+    while pos < x64.len() {
+        let nl = x64.as_str()[pos..].find("\n");
+        let end = if nl < 0 {
+            x64.len()
+        } else {
+            pos + nl as usize
+        };
+        let line = x64.as_str()[pos..end];
+        if line.find("pxor ") >= 0 {
+            x64_pxor += 1;
+        }
+        if line.find("movaps ") >= 0 || line.find("movdqa ") >= 0 {
+            x64_vmov += 1;
+        }
+        pos = end + 1;
+    }
+    assert(x64_pxor >= 4 && x64_vmov == 0, x64.as_str());
+}

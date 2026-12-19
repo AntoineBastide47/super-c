@@ -2081,7 +2081,7 @@ pub(package) fn call_post_args<G: RegGen + NativeGen>(
                 let pa = g.cr_ref().lay.parts[(loc.p0 + q) as usize];
                 g.part_mem_x(true, pa, base, off + pa.off);
             }
-        } else if in_mem(vty) {
+        } else if in_mem(vty) && !(g.cr_ref().lay.whole_vreg(loc, vty) && g.cr_ref().va[g.cr_ref().vx(v) as usize].home == H_REMAT) {
             let (base, off) = mloc(g, v);
             for q in 0..loc.n as u32 {
                 let mut pa = g.cr_ref().lay.parts[(loc.p0 + q) as usize];
@@ -3054,6 +3054,74 @@ pub(package) fn plan_block_calls<G: RegGen + NativeGen>(
             }
         }
         let cr = g.cr_mut();
+        if a64 && cr.lv.inner[k] != NONE && (bk.flags & (BLOCK_COLD | BLOCK_UNLIKELY | BLOCK_RARE)) == 0 && cf == NONE && bk.len <= 128 && cr.want.len() >= ni + b.params.len() {
+            let mut die = [0u8; 128];
+            let end_i = bk.start + bk.len;
+            let mut seen = [NONE; 16];
+            let mut nhot: u32 = 0;
+            for q in 0..bk.param_len as u32 {
+                let x = ni as u32 + bk.param_start + q;
+                let w = cr.want[x as usize];
+                if w != 0 && (w & lv::WANT_V) == 0 && nhot < 16 {
+                    seen[nhot as usize] = x;
+                    nhot += 1;
+                }
+            }
+            for i in bk.start..end_i {
+                let t = b.insts[i as usize];
+                let gp = is_int(t.ty) || t.ty == T_PTR;
+                let remat = t.op == O_ICONST || t.op == O_SYMADDR || t.op == O_SLOTADDR;
+                if !cr.lv.pfold[i as usize] && !remat && gp && cr.want[i as usize] == 0 {
+                    let last = cr.lv.last[i as usize];
+                    if last > i && last < end_i {
+                        die[(last - bk.start) as usize] += ast::pick(t.ty == T_I128, 2u8, 1u8);
+                    }
+                }
+                let ua = cr.lv.ua[i as usize];
+                let un = cr.lv.un[i as usize];
+                for u in ua..ua + un {
+                    let v = cr.lv.uv[u as usize];
+                    if v == VNONE || (v & VFLAG) != 0 {
+                        continue;
+                    }
+                    let x = ast::pick((v & VPARAM) != 0, ni as u32 + (v & ~VPARAM), v);
+                    if x < cr.want.len() as u32 {
+                        let w = cr.want[x as usize];
+                        if w != 0 && (w & lv::WANT_V) == 0 && nhot < 16 {
+                            let mut dup = false;
+                            for j in 0..nhot as usize {
+                                if seen[j] == x {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if !dup {
+                                seen[nhot as usize] = x;
+                                nhot += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut cur: u32 = 0;
+            let mut peak: u32 = 0;
+            for i in bk.start..end_i {
+                let t = b.insts[i as usize];
+                let gp = is_int(t.ty) || t.ty == T_PTR;
+                let remat = t.op == O_ICONST || t.op == O_SYMADDR || t.op == O_SLOTADDR;
+                if !cr.lv.pfold[i as usize] && !remat && gp && cr.want[i as usize] == 0 {
+                    let last = cr.lv.last[i as usize];
+                    if last > i && last < end_i {
+                        cur += ast::pick(t.ty == T_I128, 2u32, 1u32);
+                        peak = peak.max(cur);
+                    }
+                }
+                let d = die[(i - bk.start) as usize] as u32;
+                cur = ast::pick(cur >= d, cur - d, 0u32);
+            }
+            let room = ast::pick(xtotal > nhot, xtotal - nhot, 0u32);
+            bn = bn.max(peak.min(room));
+        }
         cr.lv.cfirst.push(cf);
         cr.lv.clast.push(cl);
         if a64 {

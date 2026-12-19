@@ -22,10 +22,105 @@ pub(package) fn skip_contracts(b: &mut CoreBody, keep_checks: bool, keep_pats: b
                 note_requires(b, i, unsafe &*req, ptr32);
             } else if k == CT_ENSURES && req != null && b.returns == 1 {
                 note_ensures(b, i, unsafe &*req, ptr32);
+            } else if k == CT_INVARIANT && req != null && is_pure_assumed_site(b, i, unsafe &*req) {
+                // Keep pure proved loop invariants as `TM_ASSERT(CP_ASSUME)` so LIR lowers them to
+                // zero-cost `O_ASSUME(AK_COND)` facts for range narrowing and bounds elimination.
+                continue;
             }
             skip_site(b, i);
         }
     }
+}
+
+// Whether type `ty` is a primitive non-`int` integer or bool scalar lowerable directly to LIR.
+const fn is_lowerable_int_or_bool(a: &Ast, ty: TypeId) bool {
+    if ty == TYPE_NONE {
+        return false;
+    }
+    let y = *a.type_at(ty);
+    if y.kind != TypeKind::TYPE_BUILTIN {
+        return false;
+    }
+    let bt = unsafe y.as_data.builtin;
+    return bt == BuiltinType::BT_BOOL || bt_int_width(bt, false) != 0;
+}
+
+// Whether a proved `CT_INVARIANT` site `i` consists solely of pure primitive scalar comparisons
+// terminating in `TM_ASSERT(CP_ASSUME)` (no calls, no drops, no `int` math type, no side effects).
+fn is_pure_assumed_site(b: &CoreBody, i: usize, a: &Ast) bool {
+    let s = b.contracts[i];
+    if s.check as usize >= b.blocks_len() {
+        return false;
+    }
+    let ct = b.block(s.check).term;
+    if ct.kind != TM_ASSERT || ct.proved != CP_ASSUME {
+        return false;
+    }
+    let mut bits = Vector::<u64>::new();
+    bits.resize_default((b.blocks_len() + 63) / 64);
+    site_mark(b, s, &mut bits);
+    let mut nblks: u32 = 0;
+    for blk in 0..b.blocks_len() as u32 {
+        if !in_blocks(&bits, blk) {
+            continue;
+        }
+        nblks += 1;
+        if nblks > 8 {
+            return false;
+        }
+        let bk = b.block(blk);
+        let tm = bk.term;
+        if tm.kind == TM_ASSERT {
+            if blk != s.check || tm.proved != CP_ASSUME {
+                return false;
+            }
+        } else if tm.kind != TM_GOTO && tm.kind != TM_SWITCH {
+            return false;
+        }
+        for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+            let st = b.stmt(j);
+            if st.kind == ST_STORAGE_LIVE || st.kind == ST_STORAGE_DEAD {
+                continue;
+            }
+            if st.kind != ST_ASSIGN {
+                return false;
+            }
+            let pl = b.place(st.place);
+            if pl.proj_len != 0 || !is_lowerable_int_or_bool(a, b.local(pl.base).ty) {
+                return false;
+            }
+            let rv = b.rvalue(st.rvalue);
+            if rv.kind == RV_USE {
+                let op = b.operand(rv.a);
+                if !is_lowerable_int_or_bool(a, op.ty) {
+                    return false;
+                }
+            } else if rv.kind == RV_UNARY {
+                let op = b.operand(rv.a);
+                if !is_lowerable_int_or_bool(a, op.ty) {
+                    return false;
+                }
+                if rv.c != tt::TokenType::Bang as u8 && rv.c != tt::TokenType::Tilde as u8 {
+                    return false;
+                }
+            } else if rv.kind == RV_BINARY {
+                let oa = b.operand(rv.a);
+                let ob = b.operand(rv.b);
+                if !is_lowerable_int_or_bool(a, oa.ty) || !is_lowerable_int_or_bool(a, ob.ty) {
+                    return false;
+                }
+                let op = rv.c;
+                let is_cmp = op == tt::TokenType::EqualEqual as u8 || op == tt::TokenType::BangEqual as u8 || op == tt::TokenType::LessThan as u8 || op == tt::TokenType::LessThanEqual as u8 || op == tt::TokenType::GreaterThan as u8 || op == tt::TokenType::GreaterThanEqual as u8;
+                let is_bit = op == tt::TokenType::Ampersand as u8 || op == tt::TokenType::Pipe as u8 || op == tt::TokenType::Caret as u8;
+                if !is_cmp && !is_bit {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+    return nblks > 0;
 }
 
 // Whether block `blk` reaches `target` when `cl == false` solely through gotos and `&&` false-edges

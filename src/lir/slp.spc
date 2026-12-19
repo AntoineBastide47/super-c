@@ -38,7 +38,7 @@ const DEPTH_MAX: u32 = 32;
 // A block with more parameters is no seed, nor a store more than SPAN_MAX instructions before its
 // group's last; loads more than SPAN_MAX apart are no pack (each search is linear in them).
 const ARGS_MAX: u32 = 64;
-const SPAN_MAX: u32 = 64;
+const SPAN_MAX: u32 = 128;
 // A vector load of what scalar stores just wrote waits for them (no store forwarding): its cost in
 // instructions.
 const GATHER_COST: u64 = 8;

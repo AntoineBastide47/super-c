@@ -172,6 +172,7 @@ struct GSym {
     pub(package) imp: u32,
     pub(package) tlv: bool, // exported as a thread-local variable
     pub(package) weak: bool,
+    pub(package) used: bool,
 }
 
 extend GSym as lu::LinkGlobal {
@@ -189,6 +190,7 @@ extend GSym as lu::LinkGlobal {
             imp: lu::NONE,
             tlv: false,
             weak: false,
+            used: false,
         };
     }
 }
@@ -355,7 +357,7 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
         return false;
     }
     if o.dead_strip {
-        mark_live(l, b, o.fold, o.jobs);
+        mark_live(l, b, &o.exports, o.fold, o.jobs);
     }
     if !scan_relocations(l, b) || !layout(l, b) {
         return false;
@@ -1136,7 +1138,7 @@ extend L as lu::GcHost {
 }
 
 // Keep only what a root reaches through relocations (`lu::run_gc`), then fold identical functions if `fold`.
-fn mark_live(l: &mut L, b: []u8, fold: bool, jobs: u32) {
+fn mark_live(l: &mut L, b: []u8, exports: &Option<Set<String>>, fold: bool, jobs: u32) {
     let mut gc = lu::Gc::new(l.secs.len(), ast::pick(fold, l.secs.len(), 0usize));
     for s in 0..l.secs.len() {
         let sc = l.secs[s];
@@ -1153,7 +1155,10 @@ fn mark_live(l: &mut L, b: []u8, fold: bool, jobs: u32) {
         if (y.ty & N_STAB) != 0 || (y.ty & N_TYPE) != N_SECT {
             continue;
         }
-        let exported = l.kind != K_EXE && (y.ty & N_EXT) != 0 && (y.ty & N_PEXT) == 0;
+        let exported = l.kind != K_EXE && (y.ty & N_EXT) != 0 && (y.ty & N_PEXT) == 0 && lu::listed(
+            exports,
+            l.st.spell(y.name),
+        );
         if exported || (y.desc & N_NO_DEAD_STRIP) != 0 {
             let t = part(l, l.files[y.file as usize].sec0 + y.sect as u32 - 1, y.value);
             reach_part(l, t, &mut gc);
@@ -1765,6 +1770,7 @@ const fn g_addr(l: &L, g: u32) u64 {
 
 // The import of library symbol `g` plus `addend`, added when new.
 fn import_of(l: &mut L, g: u32, addend: i64) u32 {
+    l.st.gs.index_mut(g as usize).used = true;
     let gy = l.st.gs[g as usize];
     if addend == 0 && gy.imp != lu::NONE {
         return gy.imp;
@@ -2642,7 +2648,7 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
     undix.resize_default(l.st.gs.len());
     for g in 0..l.st.gs.len() {
         let gy = l.st.gs[g];
-        if gy.kind == lu::G_IMPORT {
+        if gy.kind == lu::G_IMPORT && (!o.dead_strip || gy.stub != lu::NONE || gy.got != lu::NONE || gy.used) {
             undix[g] = (locs.len() + exts.len() + unds.len()) as u32;
             unds.push(
                 OSym {

@@ -1608,6 +1608,9 @@ pub(package) struct Sym {
     pub(package) sect: u32,
     /// The linker keeps it though nothing refers to it (`@used`, a named section).
     pub(package) used: bool,
+    /// `used` came from a `std/rt/*` `@export` runtime hook (not `@used`): keep through LIR pruning and
+    /// IPRA so codegen may synthesize calls, but let the linker dead-strip if unreferenced.
+    pub(package) no_retain: bool,
     /// A function the optimizer never inlines (`@noinline`).
     pub(package) noinline: bool,
     /// A function the optimizer inlines into every call it may whatever its size (`@always_inline`).
@@ -3166,6 +3169,7 @@ pub(package) const HELD_INTERNAL: u16 = 128;
 pub(package) const HELD_PKG_INTERNAL: u16 = 256;
 pub(package) const HELD_RARE_CALLEE: u16 = 512;
 pub(package) const HELD_HOT: u16 = 1024;
+pub(package) const HELD_NO_RETAIN: u16 = 2048;
 /// In `.tu_cache`, the inlinable body is stored in `.opt_cache/pack` under `(ka, kb)` rather than inline.
 pub(package) const HELD_OC_BODY: u16 = 2048;
 
@@ -3335,6 +3339,7 @@ extend Package {
                 unit: NONE,
                 sect: NONE,
                 used: false,
+                no_retain: false,
                 noinline: false,
                 always: false,
                 cold: false,
@@ -3595,6 +3600,7 @@ extend Package {
             self.syms.index_mut(s as usize).linkage = os.linkage;
             self.syms.index_mut(s as usize).unit = os.unit;
             self.syms.index_mut(s as usize).used = os.used;
+            self.syms.index_mut(s as usize).no_retain = os.no_retain;
             self.syms.index_mut(s as usize).noinline = os.noinline;
             self.syms.index_mut(s as usize).always = os.always;
             self.syms.index_mut(s as usize).cold = os.cold;

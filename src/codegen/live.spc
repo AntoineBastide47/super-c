@@ -390,6 +390,7 @@ pub(package) struct Live {
     /// With `FOLD_PRED`: every masked access may take a hardware predicate (SVE or AVX-512), not only those
     /// that run where the processor has it (`VOP_PRED`), up to `pred_max` vector bytes (0 defaults to 16).
     pub(package) pred_all: bool,
+    pub(package) evex_bcst: bool,
     pub(package) pred_max: u32,
     pub(package) fold: Vector<bool>,
     pub(package) pfold: Vector<bool>,
@@ -1580,14 +1581,6 @@ extend Live {
                     self.pfold[t.a as usize] = true;
                 }
             }
-            if (self.fold_ops & FOLD_LANE_MUL) != 0 && t.op == O_FMUL && is_vec(t.ty) && (type_bytes(t.ty, 8) == 8 || type_bytes(
-                t.ty,
-                8,
-            ) == 16) && is_inst(t.b) && b.insts[t.b as usize].op == O_SPLAT && self.count[t.b as usize] == 1 && is_inst(
-                b.insts[t.b as usize].a,
-            ) && self.pfold[b.insts[t.b as usize].a as usize] {
-                self.pfold[t.b as usize] = true;
-            }
             if (self.fold_ops & FOLD_LANE_PAIR) != 0 && lane_pair(b, t) && self.count[t.a as usize] == 1 && self.count[t.b as usize] == 1 {
                 self.pfold[t.a as usize] = true;
                 self.pfold[t.b as usize] = true;
@@ -2471,6 +2464,98 @@ extend Live {
                 }
             }
         }
+        // `FOLD_LANE_MUL`: float vector splats (of a folded lane extract or a scalar float) whose uses are
+        // all 8- or 16-byte float `O_FMUL` or `SIMD_FMA` fold into indexed `fmul`/`fmla ...[k]`.
+        if (self.fold_ops & FOLD_LANE_MUL) != 0 {
+            fill(&mut self.cnd, ni, 0);
+            self.scan_ops([O_FMUL, O_VOP]);
+            for q in 0..self.scan.len() {
+                let i = self.scan[q] as usize;
+                let t = b.insts[i];
+                if self.pfold[i] || !is_vec(t.ty) || !is_float(lane_type(t.ty)) || type_bytes(t.ty, 8) != 8 && type_bytes(
+                    t.ty,
+                    8,
+                ) != 16 {
+                    continue;
+                }
+                let (a, bv, acc) = if t.op == O_FMUL {
+                    (t.a, t.b, VNONE)
+                } else if (t.aux & VOP_CODE) as u32 == core::OP_SIMD + core::SIMD_FMA as u32 && t.b == 3 {
+                    (b.pool[t.a as usize], b.pool[t.a as usize + 1], b.pool[t.a as usize + 2])
+                } else {
+                    continue;
+                };
+                if a == bv {
+                    continue;
+                }
+                let sp = if is_inst(bv) && b.insts[bv as usize].op == O_SPLAT && b.insts[bv as usize].ty == t.ty && acc != bv {
+                    bv
+                } else if is_inst(a) && b.insts[a as usize].op == O_SPLAT && b.insts[a as usize].ty == t.ty && acc != a {
+                    a
+                } else {
+                    VNONE
+                };
+                if sp == VNONE || self.pfold[sp as usize] {
+                    continue;
+                }
+                let other = ast::pick(sp == bv, a, bv);
+                if is_inst(other) && self.pfold[other as usize] {
+                    continue;
+                }
+                let sa = b.insts[sp as usize].a;
+                if !is_inst(sa) || b.insts[sa as usize].op != O_FCONST && (!self.pfold[sa as usize] || b.insts[sa as usize].op == O_VEXTRACT) {
+                    self.cnd[sp as usize] += 1;
+                }
+            }
+            self.block_ops(b, O_SPLAT);
+            for q in 0..self.scan.len() {
+                let i = self.scan[q] as usize;
+                if !self.pfold[i] && self.count[i] != 0 && self.cnd[i] == self.count[i] {
+                    self.pfold[i] = true;
+                }
+            }
+        }
+        // AVX-512 embedded broadcast (`{1toN}`): fold a single-use 64-byte float `O_SPLAT` of a folded scalar
+        // `O_LOAD` directly into `vaddps`/`vsubps`/`vmulps`/`vdivps` (and `pd`).
+        if self.evex_bcst {
+            self.scan_ops([O_FADD, O_FSUB, O_FMUL, O_FDIV]);
+            for q in 0..self.scan.len() {
+                let i = self.scan[q];
+                let t = b.insts[i as usize];
+                if !is_vec(t.ty) || !is_float(lane_type(t.ty)) || type_bytes(t.ty, 8) != 64 || self.pfold[i as usize] || t.a == t.b {
+                    continue;
+                }
+                let comm = t.op == O_FADD || t.op == O_FMUL;
+                let sp = if is_inst(t.b) && b.insts[t.b as usize].op == O_SPLAT && self.count[t.b as usize] == 1 && !self.pfold[t.b as usize] {
+                    t.b
+                } else if comm && is_inst(t.a) && b.insts[t.a as usize].op == O_SPLAT && self.count[t.a as usize] == 1 && !self.pfold[t.a as usize] {
+                    t.a
+                } else {
+                    VNONE
+                };
+                if sp == VNONE || self.iblk[sp as usize] != self.iblk[i as usize] || i - sp > LDOP_REACH {
+                    continue;
+                }
+                let other = ast::pick(sp == t.b, t.a, t.b);
+                if is_inst(other) && self.pfold[other as usize] {
+                    continue;
+                }
+                let ld = b.insts[sp as usize].a;
+                if !is_inst(ld) || !self.pfold[ld as usize] || b.insts[ld as usize].op != O_LOAD || self.iblk[ld as usize] != self.iblk[i as usize] {
+                    continue;
+                }
+                let mut clean = true;
+                for j in sp + 1..i {
+                    if writes_mem(b.insts[j as usize]) {
+                        clean = false;
+                        break;
+                    }
+                }
+                if clean {
+                    self.pfold[sp as usize] = true;
+                }
+            }
+        }
         if (self.fold_ops & FOLD_VCMEM) != 0 {
             fill(&mut self.cnd, ni, 0);
             for k in 0..b.blocks.len() {
@@ -2914,7 +2999,10 @@ extend Live {
         while u < end && u <= i + LDOP_REACH {
             let x = b.insts[u as usize];
             let alu = x.op == O_ADD || x.op == O_SUB || x.op == O_AND || x.op == O_OR || x.op == O_XOR || x.op == O_MUL;
-            let fp = is_float(t.ty) && x.op >= O_FADD && x.op <= O_FDIV && x.b == i;
+            let fp = is_float(t.ty) && (x.op >= O_FADD && x.op <= O_FDIV && x.b == i || (self.fold_ops & FOLD_VLDOP) != 0 && x.op == O_SPLAT && x.a == i && (type_bytes(
+                x.ty,
+                8,
+            ) == 32 || type_bytes(x.ty, 8) == 64));
             let br_i8 = t.ty == T_I8 && (x.op == O_BR && x.a == i || x.op == O_SELECT && x.a == i && x.b != i && x.c != i);
             if fp || br_i8 || !is_float(t.ty) && (x.op == O_ICMP || alu) && (x.a == i || x.b == i) {
                 break;
@@ -4325,8 +4413,10 @@ extend Live {
             assert(n <= FOLD_DEPTH, "live: more folded instructions in one use than FOLD_DEPTH");
             let p = b.insts[v as usize];
             out.swap_remove(u);
-            if p.op == O_SPLAT && is_inst(p.a) && self.pfold[p.a as usize] {
-                // A lane a product multiplies by (`FOLD_LANE_MUL`): its lane read.
+            if p.op == O_SPLAT && (is_inst(p.a) && self.pfold[p.a as usize] || (self.fold_ops & FOLD_LANE_MUL) != 0 && is_float(
+                lane_type(p.ty),
+            )) {
+                // A lane or scalar a product multiplies by (`FOLD_LANE_MUL`), or a broadcast load (`evex_bcst`).
                 out.push(p.a);
             } else if p.op == O_SPLAT || p.op == O_WCONST {
                 // An immediate shift amount (`FOLD_VSHIMM`): nothing.
@@ -5858,7 +5948,7 @@ extend Live {
                     } else {
                         O_RET
                     };
-                    if op == O_FCONST || op == O_ICONST || op == O_SYMADDR {
+                    if op == O_FCONST || op == O_ICONST || op == O_SYMADDR || op == O_WCONST {
                         let d = self.def_blk[v as usize];
                         out[v as usize] = out[v as usize] || self.end[v as usize] > self.pos[d as usize];
                     }

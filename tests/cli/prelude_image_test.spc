@@ -8,6 +8,7 @@ import driver::prelude_image as pimg;
 import module::loader as loader;
 import driver_shim as shim;
 import build_system::objcache as ocache;
+import build_system::build as bsys;
 import time;
 import utils::persist as per;
 import std::platform::clock;
@@ -320,4 +321,69 @@ fn default_method_needs_its_conformance_bounds() {
         r.exit != 0 && r.out_has("cannot call 'Vector<S, Global>::tag': unsatisfied interface bounds"),
         "the bound fails",
     );
+}
+
+// User-package native objects share `<SC_CACHE_DIR>/.obj` across worktrees in release mode (zero new
+// cache files on the second worktree and byte-identical binaries), keep distinct keys in debug mode
+// (`comp_dir` isolation), bypass `.obj` under `SC_NO_EMIT_CACHE=1`, and respect the size cap on sweep.
+@test
+fn user_packages_share_native_object_cache_across_worktrees() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    let root = p.dir();
+    let toml = "bin = \"app\"\nroot = \"main.spc\"\n";
+    let lib_src = "@noinline\npub fn compute(x: i32) i32 {\n    return (x * 7 + 3) ^ 19;\n}\n";
+    let main_src = "import helper;\n\nfn main() i32 {\n    return helper::compute(5) - 53;\n}\n";
+    p.mkfile("wt_a/build.toml", toml);
+    p.mkfile("wt_a/helper.spc", lib_src);
+    p.mkfile("wt_a/main.spc", main_src);
+    p.mkfile("wt_b/build.toml", toml);
+    p.mkfile("wt_b/helper.spc", lib_src);
+    p.mkfile("wt_b/main.spc", main_src);
+    let cache = format("{}/cache", root);
+    let odir = format("{}/.obj", cache.as_str());
+    let da = format("{}/wt_a", root);
+    let db = format("{}/wt_b", root);
+    assert(cli::superc_env_in(&da, "SC_CACHE_DIR", &cache, "release").ok(), "wt_a release builds");
+    let n_rel_a = file_count(&odir);
+    assert(n_rel_a > 0, "wt_a populates shared .obj cache");
+    assert(cli::superc_env_in(&db, "SC_CACHE_DIR", &cache, "release").ok(), "wt_b release builds");
+    let n_rel_b = file_count(&odir);
+    assert_eq(n_rel_b, n_rel_a);
+    let ext = unsafe str::from_cstr(cli::binext());
+    let exe_a = format("{}/wt_a/build/release/app{}", root, ext);
+    let exe_b = format("{}/wt_b/build/release/app{}", root, ext);
+    let bin_a = cli::read_text(&exe_a);
+    let bin_b = cli::read_text(&exe_b);
+    assert(bin_a.equals(&bin_b), "cross-worktree release binaries are byte-identical");
+    assert(cli::exe_env_in(&exe_b, &db, "SC_NONE", "1", "").exit == 0, "reused binary runs");
+    // Debug builds include `comp_dir` in the object key so two worktrees never collide on DWARF paths.
+    assert(cli::superc_env_in(&da, "SC_CACHE_DIR", &cache, "build").ok(), "wt_a debug builds");
+    let n_dbg_a = file_count(&odir);
+    assert(n_dbg_a > n_rel_b, "wt_a debug writes distinct debug objects");
+    assert(cli::superc_env_in(&db, "SC_CACHE_DIR", &cache, "build").ok(), "wt_b debug builds");
+    let n_dbg_b = file_count(&odir);
+    assert(n_dbg_b > n_dbg_a, "wt_b debug writes distinct objects for its own comp_dir");
+    // `SC_NO_EMIT_CACHE=1` bypasses `.obj` writes even for a brand-new user function.
+    p.mkfile("wt_c/build.toml", toml);
+    p.mkfile("wt_c/helper.spc", "@noinline\npub fn compute(x: i32) i32 {\n    return x * 11 + 2;\n}\n");
+    p.mkfile("wt_c/main.spc", "import helper;\n\nfn main() i32 {\n    return helper::compute(4) - 46;\n}\n");
+    let dc = format("{}/wt_c", root);
+    let env_off = format("{} SC_NO_EMIT_CACHE=1", cache.as_str());
+    assert(cli::superc_env_in(&dc, "SC_CACHE_DIR", &env_off, "release").ok(), "wt_c builds with emit cache off");
+    assert_eq(file_count(&odir), n_dbg_b);
+    // Size-cap eviction (`sweep_objs_cap`): removes stale `.tmp`, keeps `.sweep`, and evicts oldest first.
+    let cap_dir = format("{}/cap_obj", root);
+    p.mkfile("cap_obj/.sweep", "1");
+    p.mkfile("cap_obj/a.obj", "0123456789");
+    p.mkfile("cap_obj/b.obj", "0123456789");
+    p.mkfile("cap_obj/c.obj", "0123456789");
+    p.mkfile("cap_obj/stale.tmp", "temp");
+    let now = time::now();
+    bsys::sweep_objs_cap(&cap_dir, now + ocache::TMP_IDLE + 10, 20);
+    assert(du::file_mtime(format("{}/.sweep", cap_dir.as_str()).as_str()) != 0, "sweep keeps .sweep");
+    assert(du::file_mtime(format("{}/stale.tmp", cap_dir.as_str()).as_str()) == 0, "sweep removes stale .tmp");
+    assert_eq(file_count(&cap_dir), 2);
 }

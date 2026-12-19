@@ -284,7 +284,7 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
     }
     let b = blob.as_slice();
     if o.gc {
-        collect(l, b, main, o.fold, o.jobs);
+        collect(l, b, main, &o.exports, o.fold, o.jobs);
     }
     layout(l, o, b);
     let mut img = Vector::<u8>::new();
@@ -586,7 +586,7 @@ fn root_sec(l: &L, s: u32, gc: &mut lu::Gc) {
     gc.take(s);
 }
 
-fn collect(l: &mut L, b: []u8, main: u32, fold: bool, jobs: u32) {
+fn collect(l: &mut L, b: []u8, main: u32, exports: &Option<Set<String>>, fold: bool, jobs: u32) {
     let mut gc = lu::Gc::new(l.secs.len(), ast::pick(fold, l.secs.len(), 0usize));
     for s in 0..l.secs.len() {
         if (l.secs[s].flags & (SCN_LNK_COMDAT | SCN_LNK_INFO | SCN_LNK_REMOVE | SCN_DISCARDABLE)) == 0 {
@@ -597,7 +597,7 @@ fn collect(l: &mut L, b: []u8, main: u32, fold: bool, jobs: u32) {
         root_sec(l, def_sec(l, l.st.gs[main as usize].sym, main), &mut gc);
     } else {
         for g in 0..l.st.gs.len() {
-            if l.st.gs[g].alias == lu::NONE {
+            if l.st.gs[g].alias == lu::NONE && lu::listed(exports, l.st.spell(l.st.gs[g].name)) {
                 root_sec(l, def_sec(l, l.st.gs[g].sym, g as u32), &mut gc);
             }
         }

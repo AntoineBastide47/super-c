@@ -331,7 +331,7 @@ pub(package) struct Package {
     pub(package) root_dir: String, // source root: the directory of the root file; imports resolve relative to it
     pub(package) gen_root: String, // where codegen writes the emitted C tree: <build dir>/raw, set by the driver
     pub(package) prove_dir: String, // the proof records every build tree shares: <cache base>/.prove; empty without a cache
-    pub(package) obj_dir: String, // shared std native objects: <cache base>/.obj; empty without a cache
+    pub(package) obj_dir: String, // shared native objects: <cache base>/.obj; empty without a cache
     pub(package) unit_files: u64, // the `.c` and `.o` files the emission left under gen_root (`run_package`), for the emit stamp
     pub(package) std_root: String, // second import search root (parent of std/); empty = none
     /// The project's manifest sets `std_internals = true`: its files see std's `pub(package)` items.
@@ -339,6 +339,9 @@ pub(package) struct Package {
     /// The build emits the manifest's `[lib]` target: the project's exported functions are its API, so
     /// each is emitted whether or not the library calls it (`reach_roots`).
     pub(package) lib_build: bool,
+    /// The library target sets `[lib] exports = "c"`: only `@export` symbols form its ABI, enabling
+    /// closed-world internalization, dead-function pruning, table trimming, and IPRA.
+    pub(package) lib_exports_c: bool,
     /// The modules' syntax and source text are gone (`release_syntax`).
     pub(package) syntax_released: bool,
     /// The `vendor/<name>` packages in load order: `Module.pkg` is `PKG_VENDOR` plus the index.

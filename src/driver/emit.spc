@@ -2874,7 +2874,7 @@ fn reach_roots(p: &loader::Package, g: &ig::InstGraph, live: *const bool, testin
         }
         let a = unsafe &*p.module_ast_const(m as ModuleId);
         let proj = p.modules[m].pkg == loader::PKG_PROJECT;
-        let lib = p.lib_build && proj;
+        let lib = p.lib_build && !p.lib_exports_c && proj;
         let all = !entry && proj;
         let its = a.at_const(a.root).as_data.program.items;
         for i in 0..its.len {
@@ -2928,6 +2928,9 @@ fn reach_roots(p: &loader::Package, g: &ig::InstGraph, live: *const bool, testin
 fn reach_root(p: &loader::Package, a: &Ast, m: ModuleId, nid: NodeId, testing: bool, api: bool) bool {
     // Ghost code (a spec function, a lemma) is never emitted.
     if a.at_const(nid).kind == NodeKind::NODE_FUNCTION && a.ext(nid).function.is_ghost() {
+        return false;
+    }
+    if p.lib_exports_c && p.is_rt(m) && a.at_const(nid).kind == NodeKind::NODE_CONST && (a.unsafe_claims(nid) & UNSAFE_LINK_SECTION) != 0 {
         return false;
     }
     if api || p.is_rt(m) || a.at_const(nid).kind == NodeKind::NODE_FUNCTION && p.is_entry(m, nid) || testing && is_test_item(
@@ -5779,7 +5782,9 @@ pub(package) fn cemit_package(
             let a = unsafe &*p.module_ast_const(m as ModuleId);
             for k in 0..a.attrs.len() {
                 let at = *a.attrs.at(k);
-                let keep = at.kind == AttrKind::ATTR_USED as u8 || at.kind == AttrKind::ATTR_EXPORT as u8 || at.kind == AttrKind::ATTR_UNSAFE as u8 && (at.arg & UNSAFE_LINK_SECTION) != 0;
+                let keep = at.kind == AttrKind::ATTR_USED as u8 || at.kind == AttrKind::ATTR_EXPORT as u8 || at.kind == AttrKind::ATTR_UNSAFE as u8 && (at.arg & UNSAFE_LINK_SECTION) != 0 && !(p.lib_exports_c && p.is_rt(
+                    m as ModuleId,
+                ));
                 if keep && a.at_const(at.owner).kind == NodeKind::NODE_CONST && !unsafe a.at_const(at.owner).as_data.const_def.is_extern {
                     cem.mg.mark_ctx = mbe::CTX_INST | emit_owner(p, m as ModuleId) as i64;
                     let _ = cem.stat_item(DefId { module: m as ModuleId, node: at.owner });
@@ -6511,7 +6516,8 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
                 lhold::add(pkg, m as u32, h);
             }
         }
-        let whole_exe = !p.lib_build && p.native && o.refused.len() == 0 && o.skips == 0;
+        let whole = !p.lib_build || p.lib_exports_c;
+        let whole_exe = whole && p.native && o.refused.len() == 0 && o.skips == 0;
         if whole_exe {
             mark_pkg_internal(pkg, &sealed);
         }
@@ -6621,7 +6627,7 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         for m in 0..sealed.len() {
             has_asm = has_asm || sealed[m];
         }
-        let cut = if !p.lib_build && !has_asm {
+        let cut = if whole && !has_asm {
             pkg.trim_tables()
         } else {
             0
@@ -6665,7 +6671,7 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
                     lhold::add_defs(pkg, m as u32, tuc::held_of(&tuc, m, nks[m]));
                 }
             }
-            if !p.lib_build && p.native && o.refused.len() == 0 && o.skips == 0 {
+            if (!p.lib_build || p.lib_exports_c) && p.native && o.refused.len() == 0 && o.skips == 0 {
                 mark_pkg_internal(pkg, &o.asm_has);
             }
             lhold::defs(pkg, &want, &mut recs);
@@ -6689,7 +6695,7 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         o.tuc_keys = replace(&mut tuc.keys, Vector::<u64>::new());
         o.tuc_hit = replace(&mut tuc.hit, Vector::<bool>::new());
     }
-    if !p.lir_opt && !tuc.on && p.ok && o.lir.is_some() && !p.lib_build && p.native && o.refused.len() == 0 && o.skips == 0 {
+    if !p.lir_opt && !tuc.on && p.ok && o.lir.is_some() && (!p.lib_build || p.lib_exports_c) && p.native && o.refused.len() == 0 && o.skips == 0 {
         let mut l = replace(&mut o.lir, Option::<Box<lw::Lower>>::None).unwrap();
         mark_pkg_internal(&mut l.deref_mut().pkg, &o.asm_has);
         o.lir = Some(l);
@@ -8752,6 +8758,7 @@ extend DropCtx {
             let ra = req_ast(pk, &lw.body);
             if ra != null && lw.body.contracts.len() != 0 {
                 note_kept_owns_disjoint(pk, &mut lw.body);
+                note_kept_wide_ranges(pk, &mut lw.body);
             }
             ir_ct::skip_contracts(&mut lw.body, checks, pk.pat_checks_run(), ra, lay::target_for(pk.arch).ptr == 4);
             let mut misses = Vector::<irt::TailMiss>::new();
@@ -13545,7 +13552,7 @@ fn nat_shared_obj_write(
 // `nat::object_with_scratch` reads, independent of unrelated C headers or user cwd when `!pk.debug`.
 const fn nat_cg_base(p: &loader::Package, pk: &lir_ir::Package, use_ipra: bool) u64 {
     let mut h = p.build_cfg as u64 << 40 ^ p.features.w[0].wrapping_mul(0x9E3779B97F4A7C15) ^ p.features.w[1];
-    h = h ^ p.build_target as u64 << 8 ^ p.arch as u64 ^ p.pic as u64 << 7 ^ p.lib_build as u64 << 6;
+    h = h ^ p.build_target as u64 << 8 ^ p.arch as u64 ^ p.pic as u64 << 7 ^ p.lib_build as u64 << 6 ^ p.lib_exports_c as u64 << 57;
     h = h ^ (p.opt as u64 & 0xFF) << 48 ^ p.cg.wrapping_mul(0xFF51AFD7ED558CCD);
     h = h ^ pk.debug as u64 << 16 ^ pk.omit_fp as u64 << 17 ^ pk.no_plt as u64 << 18 ^ use_ipra as u64 << 19;
     h = h ^ pk.protect as u64 << 20 ^ pk.split as u64 << 24 ^ pk.fmath as u64 << 32 ^ pk.ptr_bytes as u64 << 40;
@@ -14039,7 +14046,7 @@ const fn loop_budgets(p: &loader::Package, opt: i32, cg: u64) lu::Budgets {
 // names are relative to.
 fn nat_base(p: &loader::Package) u64 {
     let mut h = p.build_cfg as u64 << 40 ^ p.features.w[0].wrapping_mul(0x9E3779B97F4A7C15) ^ p.features.w[1];
-    h = h ^ p.build_target as u64 << 8 ^ p.arch as u64 ^ p.pic as u64 << 7 ^ p.lib_build as u64 << 6;
+    h = h ^ p.build_target as u64 << 8 ^ p.arch as u64 ^ p.pic as u64 << 7 ^ p.lib_build as u64 << 6 ^ p.lib_exports_c as u64 << 57;
     // The run-time copy levels: the copies of a body the code generator adds (`lir::ir::Package.copy_flags`).
     for k in 0..p.simd_levels.len() {
         let l = p.simd_levels[k];
@@ -14314,7 +14321,7 @@ fn native_plan(
         }
         paths.push(op);
     }
-    let use_ipra = !p.lib_build && p.opt >= 2 && nat::supports_ipra(p.build_target, p.arch) && np != 0;
+    let use_ipra = (!p.lib_build || p.lib_exports_c) && p.opt >= 2 && nat::supports_ipra(p.build_target, p.arch) && np != 0;
     let base = nat_cg_base(p, &l.pkg, use_ipra);
     let shared_odir = if p.obj_dir.len() != 0 && stdlib::getenv("SC_NO_CACHE") == null && stdlib::getenv(
         "SC_NO_EMIT_CACHE",
@@ -14573,10 +14580,7 @@ fn native_plan(
                     chash: chash.index_mut(q),
                     reuse: reuse.index_mut(q),
                     obj_dir: &shared_odir,
-                    share_obj: shared_odir.len() != 0 && (p.in_std((ppart[q] / 2) as usize) || in_std_tree(
-                        p,
-                        (ppart[q] / 2) as usize,
-                    )),
+                    share_obj: shared_odir.len() != 0,
                     ipra_ptr: ipra_ptr,
                     ipra_len: ipra_len,
                     piece: q as u32,
@@ -14692,10 +14696,7 @@ fn native_plan(
                     chash: chash.index_mut(q),
                     reuse: reuse.index_mut(q),
                     obj_dir: &shared_odir,
-                    share_obj: shared_odir.len() != 0 && (p.in_std((ppart[q] / 2) as usize) || in_std_tree(
-                        p,
-                        (ppart[q] / 2) as usize,
-                    )),
+                    share_obj: shared_odir.len() != 0,
                     ipra_ptr: null,
                     ipra_len: 0,
                     piece: lir_ir::NONE,
@@ -19883,6 +19884,7 @@ pub(package) fn skip_kept_contracts(p: &loader::Package, keep: &mut irl::Keep, k
         if keep.kept.at(k).body.contracts.len() != 0 {
             if req != null {
                 note_kept_owns_disjoint(p, &mut keep.kept.index_mut(k).body);
+                note_kept_wide_ranges(p, &mut keep.kept.index_mut(k).body);
             }
             let keep_checks = p.contract_checks_run(keep.kept.at(k).body.module);
             ir_ct::skip_contracts(&mut keep.kept.index_mut(k).body, keep_checks, keep_pats, req, ptr32);
@@ -20079,6 +20081,815 @@ fn note_kept_owns_disjoint(p: &loader::Package, b: &mut irc::CoreBody) {
     }
     if count >= 2 {
         b.noalias_params |= owned_mask;
+    }
+}
+
+// Whether type `ty` of module `m` (peeling one `&` reference) is `std::int::Int<N>` (1) or
+// `std::int::UInt<N>` (2) with concrete width `N`, else `(0, 0)`.
+fn wide_type_kind(p: &loader::Package, m: ModuleId, ty: TypeId) (u8, u32) {
+    if ty == TYPE_NONE || !p.modules.at(m as usize).has_ast {
+        return (0, 0);
+    }
+    let a = unsafe &*p.module_ast_const(m);
+    let mut y = *a.type_at(ty);
+    if y.kind == TypeKind::TYPE_REFERENCE {
+        if y.as_data.elem == TYPE_NONE {
+            return (0, 0);
+        }
+        y = *a.type_at(y.as_data.elem);
+    }
+    if y.kind != TypeKind::TYPE_INSTANCE {
+        return (0, 0);
+    }
+    let it = *a.instance(y.as_data.inst);
+    if it.n != 1 || it.module as usize >= p.modules.len() {
+        return (0, 0);
+    }
+    let pth = p.modules.at(it.module as usize).path.as_str();
+    if pth != "__std::int" && pth != "std::int" || !p.modules.at(it.module as usize).has_ast {
+        return (0, 0);
+    }
+    let mut wbits: u32 = 0;
+    let wy = *a.type_at(it.args[0]);
+    if wy.kind == TypeKind::TYPE_CONST && wy.as_data.value > 0 && wy.as_data.value <= 1024 {
+        wbits = wy.as_data.value as u32;
+    }
+    let da = unsafe &*p.module_ast_const(it.module);
+    let sp = da.at_const(da.ext_name(it.decl)).as_data.name.text;
+    let src = p.modules.at(it.module as usize).source.as_str();
+    if sp.end as usize > src.len() {
+        return (0, 0);
+    }
+    let nm = src.slice(sp.start as usize, sp.end as usize);
+    if nm == "Int" {
+        return (1, wbits);
+    }
+    if nm == "UInt" {
+        return (2, wbits);
+    }
+    return (0, 0);
+}
+
+// Decode a `CK_WIDE` or `CK_INT` constant of wide integer type `(wk, wbits)` to a 64-bit value.
+fn wide_const_val(p: &loader::Package, m: ModuleId, a: &Ast, c: &irc::Constant) (bool, u64, bool, u8) {
+    let (wk, wbits) = wide_type_kind(p, m, c.ty);
+    if wk == 0 {
+        return (false, 0, false, 0);
+    }
+    if c.kind == irc::CK_INT {
+        return (true, c.val as u64, wk == 1, wk);
+    }
+    if c.kind != irc::CK_WIDE || c.val < 0 || c.val as usize >= a.wide_lits.len() || wbits == 0 {
+        return (false, 0, false, 0);
+    }
+    let w = *a.wide_lits.at(c.val as usize);
+    let nlimbs = ((wbits + 63) / 64) as usize;
+    if nlimbs == 0 || nlimbs > 16 {
+        return (false, 0, false, 0);
+    }
+    let lo = w.limbs[0];
+    if wk == 2 {
+        for j in 1..nlimbs {
+            if w.limbs[j] != 0 {
+                return (false, 0, false, 0);
+            }
+        }
+        return (true, lo, false, wk);
+    }
+    // Signed `Int<N>`: non-negative requires upper limbs == 0; negative requires all sign-extension bits == 1.
+    if lo as i64 >= 0 {
+        for j in 1..nlimbs {
+            if w.limbs[j] != 0 {
+                return (false, 0, false, 0);
+            }
+        }
+        return (true, lo, true, wk);
+    }
+    for j in 1..nlimbs {
+        let expect = if j + 1 == nlimbs && wbits % 64 != 0 {
+            (1u64 << (wbits % 64) as u64) - 1
+        } else {
+            ~0u64
+        };
+        if w.limbs[j] != expect {
+            return (false, 0, false, 0);
+        }
+    }
+    return (true, lo, true, wk);
+}
+
+// Method name if `d` is a function in `std::int` / `__std::int`, else "".
+fn wide_callee_name(p: &loader::Package, d: DefId) str {
+    if d.node == NODE_NONE || d.module as usize >= p.modules.len() || !p.modules.at(d.module as usize).has_ast {
+        return "";
+    }
+    let pth = p.modules.at(d.module as usize).path.as_str();
+    if pth != "__std::int" && pth != "std::int" {
+        return "";
+    }
+    let ca = unsafe &*p.module_ast_const(d.module);
+    if ca.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
+        return "";
+    }
+    let sp = ca.at_const(ca.ext_name(d.node)).span;
+    let src = p.modules.at(d.module as usize).source.as_str();
+    if sp.end as usize > src.len() {
+        return "";
+    }
+    return src.slice(sp.start as usize, sp.end as usize);
+}
+
+// Resolve a primitive integer constant operand inside contract site `bits` (direct `OP_CONST` or
+// single-assigned temp via `RV_USE` / `RV_CAST` / `RV_UNARY(Minus)`). Returns `(ok, val, is_signed)`.
+const fn site_prim_const(b: &irc::CoreBody, bits: &Vector<u64>, op: irc::OperandId, a: &Ast, depth: u32) (
+    bool,
+    u64,
+    bool
+) {
+    if depth == 0 || op == irc::IR_NONE {
+        return (false, 0, false);
+    }
+    let o = b.operand(op);
+    if o.kind == irc::OP_CONST {
+        let c = b.constant(o.data);
+        if c.kind != irc::CK_INT {
+            return (false, 0, false);
+        }
+        let mut sg = false;
+        if c.ty != TYPE_NONE {
+            let cy = *a.type_at(c.ty);
+            if cy.kind == TypeKind::TYPE_BUILTIN {
+                let bt = unsafe cy.as_data.builtin;
+                sg = bt == BuiltinType::BT_I8 || bt == BuiltinType::BT_I16 || bt == BuiltinType::BT_I32 || bt == BuiltinType::BT_I64 || bt == BuiltinType::BT_ISIZE || bt == BuiltinType::BT_INT;
+            }
+        }
+        return (true, c.val as u64, sg);
+    }
+    if o.kind != irc::OP_COPY && o.kind != irc::OP_MOVE {
+        return (false, 0, false);
+    }
+    let pl = b.place(o.data);
+    if pl.proj_len != 0 || pl.base < b.returns + b.args {
+        return (false, 0, false);
+    }
+    let mut found = false;
+    let mut rvid = irc::IR_NONE;
+    for bi in 0..b.blocks_len() as u32 {
+        if !irc::in_blocks(bits, bi) {
+            continue;
+        }
+        let bk = b.block(bi);
+        for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+            let st = b.stmt(j);
+            if st.kind == irc::ST_ASSIGN && b.place(st.place).base == pl.base && b.place(st.place).proj_len == 0 {
+                if found {
+                    return (false, 0, false);
+                }
+                found = true;
+                rvid = st.rvalue;
+            }
+        }
+    }
+    if !found {
+        return (false, 0, false);
+    }
+    let rv = b.rvalue(rvid);
+    if rv.kind == irc::RV_USE || rv.kind == irc::RV_CAST {
+        return site_prim_const(b, bits, rv.a, a, depth - 1);
+    }
+    if rv.kind == irc::RV_UNARY && rv.c == TokenType::Minus as u8 {
+        let (ok, v, sg) = site_prim_const(b, bits, rv.a, a, depth - 1);
+        if ok && (!sg && v <= i64::MAX as u64 + 1 || sg && v as i64 > i64::MIN) {
+            return (true, 0u64.wrapping_sub(v), true);
+        }
+    }
+    return (false, 0, false);
+}
+
+// Resolve a `UInt<N>` / `Int<N>` operand (typically `&local` passed to `cmp` / `eq`) in contract site `bits`
+// to either a parameter/return local (`kind == 1`, `val == local_key`) or a 64-bit integer constant
+// (`kind == 2`, `val == bits`, `csg == is_signed`). Returns `(kind, val, csg, wk)`.
+fn site_wide_arg(p: &loader::Package, b: &irc::CoreBody, bits: &Vector<u64>, op: irc::OperandId, a: &Ast, for_ret: bool) (
+    u8,
+    u64,
+    bool,
+    u8
+) {
+    if op == irc::IR_NONE {
+        return (0, 0, false, 0);
+    }
+    let mut cur = op;
+    let mut loc = irc::IR_NONE;
+    for _ in 0..8 {
+        let o = b.operand(cur);
+        if o.kind == irc::OP_CONST {
+            let kc = b.constant(o.data);
+            let (ok, cv, csg, cwk) = wide_const_val(p, b.module, a, &kc);
+            if ok {
+                return (2, cv, csg, cwk);
+            }
+            return (0, 0, false, 0);
+        }
+        if o.kind != irc::OP_COPY && o.kind != irc::OP_MOVE {
+            return (0, 0, false, 0);
+        }
+        let pl = b.place(o.data);
+        if pl.proj_len != 0 {
+            return (0, 0, false, 0);
+        }
+        loc = pl.base;
+        let (wk, _wb) = wide_type_kind(p, b.module, b.local(loc).ty);
+        if wk != 0 {
+            if !for_ret && loc >= b.returns && loc < b.returns + b.args {
+                return (1, loc as u64, false, wk);
+            }
+            if for_ret && loc == 0 && b.returns == 1 {
+                return (1, irc::RET_RANGE_LOCAL as u64, false, wk);
+            }
+        }
+        if loc < b.returns + b.args {
+            return (0, 0, false, 0);
+        }
+        // Look up the unique assignment or call defining temp `loc` inside `bits`.
+        let mut n_def: u32 = 0;
+        let mut def_rv = irc::IR_NONE;
+        let mut def_call = irc::IR_NONE;
+        for bi in 0..b.blocks_len() as u32 {
+            if !irc::in_blocks(bits, bi) {
+                continue;
+            }
+            let bk = b.block(bi);
+            for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+                let st = b.stmt(j);
+                if st.kind == irc::ST_ASSIGN && b.place(st.place).base == loc && b.place(st.place).proj_len == 0 {
+                    n_def += 1;
+                    def_rv = st.rvalue;
+                }
+            }
+            let tm = bk.term;
+            if tm.kind == irc::TM_CALL && tm.dests_len == 1 {
+                let dp = b.place(b.dest_arg(tm.dests_start as usize));
+                if dp.base == loc && dp.proj_len == 0 {
+                    n_def += 1;
+                    def_call = bi;
+                }
+            }
+        }
+        if n_def != 1 {
+            return (0, 0, false, 0);
+        }
+        if def_call != irc::IR_NONE {
+            let tm = b.block(def_call).term;
+            let nm = wide_callee_name(p, tm.callee);
+            if nm == "zero" && tm.args_len == 0 {
+                return (2, 0u64, false, wk);
+            }
+            if nm == "one" && tm.args_len == 0 {
+                return (2, 1u64, false, wk);
+            }
+            if (nm == "from_u64" || nm == "from_i64" || nm == "from") && tm.args_len == 1 {
+                let a0 = b.oper_arg(tm.args_start as usize);
+                let (ok, cv, csg) = site_prim_const(b, bits, a0, a, 4);
+                if ok {
+                    if nm == "from_u64" && csg && cv as i64 < 0 {
+                        return (0, 0, false, 0);
+                    }
+                    let sg = if nm == "from_i64" {
+                        true
+                    } else if nm == "from_u64" {
+                        false
+                    } else {
+                        csg
+                    };
+                    return (2, cv, sg, wk);
+                }
+            }
+            if nm == "neg" && tm.args_len == 1 && wk == 1 {
+                let a0 = b.oper_arg(tm.args_start as usize);
+                let (k0, v0, s0, _w0) = site_wide_arg(p, b, bits, a0, a, for_ret);
+                if k0 == 2 && (!s0 && v0 <= i64::MAX as u64 + 1 || s0 && v0 as i64 > i64::MIN) {
+                    return (2, 0u64.wrapping_sub(v0), true, wk);
+                }
+            }
+            return (0, 0, false, 0);
+        }
+        let rv = b.rvalue(def_rv);
+        if rv.kind == irc::RV_REF {
+            let rp = b.place(rv.a);
+            if rp.proj_len != 0 {
+                return (0, 0, false, 0);
+            }
+            let (rwk, _rwb) = wide_type_kind(p, b.module, b.local(rp.base).ty);
+            if rwk != 0 {
+                if !for_ret && rp.base >= b.returns && rp.base < b.returns + b.args {
+                    return (1, rp.base as u64, false, rwk);
+                }
+                if for_ret && rp.base == 0 && b.returns == 1 {
+                    return (1, irc::RET_RANGE_LOCAL as u64, false, rwk);
+                }
+            }
+            // Temp created for `&UInt::from_u64(k)` or spilled `&1000`: resolve that temp directly.
+            loc = rp.base;
+            let mut n_def2: u32 = 0;
+            let mut def_rv2 = irc::IR_NONE;
+            let mut def_call2 = irc::IR_NONE;
+            for bi in 0..b.blocks_len() as u32 {
+                if !irc::in_blocks(bits, bi) {
+                    continue;
+                }
+                let bk = b.block(bi);
+                for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+                    let st = b.stmt(j);
+                    if st.kind == irc::ST_ASSIGN && b.place(st.place).base == loc && b.place(st.place).proj_len == 0 {
+                        n_def2 += 1;
+                        def_rv2 = st.rvalue;
+                    }
+                }
+                let tm = bk.term;
+                if tm.kind == irc::TM_CALL && tm.dests_len == 1 {
+                    let dp = b.place(b.dest_arg(tm.dests_start as usize));
+                    if dp.base == loc && dp.proj_len == 0 {
+                        n_def2 += 1;
+                        def_call2 = bi;
+                    }
+                }
+            }
+            if n_def2 != 1 {
+                return (0, 0, false, 0);
+            }
+            if def_call2 != irc::IR_NONE {
+                let tm = b.block(def_call2).term;
+                let nm = wide_callee_name(p, tm.callee);
+                if nm == "zero" && tm.args_len == 0 {
+                    return (2, 0u64, false, rwk);
+                }
+                if nm == "one" && tm.args_len == 0 {
+                    return (2, 1u64, false, rwk);
+                }
+                if (nm == "from_u64" || nm == "from_i64" || nm == "from") && tm.args_len == 1 {
+                    let a0 = b.oper_arg(tm.args_start as usize);
+                    let (ok, cv, csg) = site_prim_const(b, bits, a0, a, 4);
+                    if ok {
+                        if nm == "from_u64" && csg && cv as i64 < 0 {
+                            return (0, 0, false, 0);
+                        }
+                        let sg = if nm == "from_i64" {
+                            true
+                        } else if nm == "from_u64" {
+                            false
+                        } else {
+                            csg
+                        };
+                        return (2, cv, sg, rwk);
+                    }
+                }
+                if nm == "neg" && tm.args_len == 1 && rwk == 1 {
+                    let a0 = b.oper_arg(tm.args_start as usize);
+                    let (k0, v0, s0, _w0) = site_wide_arg(p, b, bits, a0, a, for_ret);
+                    if k0 == 2 && (!s0 && v0 <= i64::MAX as u64 + 1 || s0 && v0 as i64 > i64::MIN) {
+                        return (2, 0u64.wrapping_sub(v0), true, rwk);
+                    }
+                }
+                return (0, 0, false, 0);
+            }
+            let rv2 = b.rvalue(def_rv2);
+            if rv2.kind == irc::RV_CAST && rv2.b == irc::CAST_COERCE_FROM as u32 {
+                let (ok, cv, csg) = site_prim_const(b, bits, rv2.a, a, 4);
+                if ok {
+                    return (2, cv, csg, rwk);
+                }
+            }
+            if rv2.kind == irc::RV_USE {
+                cur = rv2.a;
+                continue;
+            }
+            return (0, 0, false, 0);
+        }
+        if rv.kind == irc::RV_CAST && rv.b == irc::CAST_COERCE_FROM as u32 {
+            let (ok, cv, csg) = site_prim_const(b, bits, rv.a, a, 4);
+            if ok {
+                return (2, cv, csg, wk);
+            }
+            return (0, 0, false, 0);
+        }
+        if rv.kind == irc::RV_USE {
+            cur = rv.a;
+            continue;
+        }
+        return (0, 0, false, 0);
+    }
+    return (0, 0, false, 0);
+}
+
+// Per-local wide-integer range accumulator (`UInt<N>` / `Int<N>`) across all proved `requires` / `ensures`.
+@derive(Copy)
+struct WideBound {
+    key: u64,
+    sg: bool,
+    has_lo: bool,
+    has_hi: bool,
+    lo: u64,
+    hi: u64,
+}
+
+fn wide_bound_apply(bounds: &mut Vector<WideBound>, key: u64, sg: bool, op: u8, cv: u64, csg: bool) {
+    // Reject signed constants out of range for unsigned or unsigned constants > i64::MAX for signed.
+    if !sg {
+        if csg && cv as i64 < 0 {
+            return;
+        }
+    } else if !csg && cv > i64::MAX as u64 {
+        return;
+    }
+    let mut idx = bounds.len();
+    for q in 0..bounds.len() {
+        if bounds[q].key == key && bounds[q].sg == sg {
+            idx = q;
+            break;
+        }
+    }
+    if idx == bounds.len() {
+        bounds.push(WideBound { key: key, sg: sg, has_lo: !sg, has_hi: false, lo: 0, hi: 0 });
+    }
+    let wb = bounds.index_mut(idx);
+    if !sg {
+        if op == TokenType::EqualEqual as u8 {
+            wb.lo = wb.lo.max(cv);
+            wb.hi = if wb.has_hi {
+                wb.hi.min(cv)
+            } else {
+                cv
+            };
+            wb.has_lo = true;
+            wb.has_hi = true;
+        } else if op == TokenType::LessThanEqual as u8 {
+            wb.hi = if wb.has_hi {
+                wb.hi.min(cv)
+            } else {
+                cv
+            };
+            wb.has_hi = true;
+        } else if op == TokenType::LessThan as u8 && cv > 0 {
+            let h = cv - 1;
+            wb.hi = if wb.has_hi {
+                wb.hi.min(h)
+            } else {
+                h
+            };
+            wb.has_hi = true;
+        } else if op == TokenType::GreaterThanEqual as u8 {
+            wb.lo = wb.lo.max(cv);
+            wb.has_lo = true;
+        } else if op == TokenType::GreaterThan as u8 && cv < u64::MAX {
+            wb.lo = wb.lo.max(cv + 1);
+            wb.has_lo = true;
+        }
+    } else {
+        let sc = cv as i64;
+        if op == TokenType::EqualEqual as u8 {
+            wb.lo = if wb.has_lo {
+                (wb.lo as i64).max(sc) as u64
+            } else {
+                sc as u64
+            };
+            wb.hi = if wb.has_hi {
+                (wb.hi as i64).min(sc) as u64
+            } else {
+                sc as u64
+            };
+            wb.has_lo = true;
+            wb.has_hi = true;
+        } else if op == TokenType::LessThanEqual as u8 {
+            wb.hi = if wb.has_hi {
+                (wb.hi as i64).min(sc) as u64
+            } else {
+                sc as u64
+            };
+            wb.has_hi = true;
+        } else if op == TokenType::LessThan as u8 && sc > i64::MIN {
+            let h = sc - 1;
+            wb.hi = if wb.has_hi {
+                (wb.hi as i64).min(h) as u64
+            } else {
+                h as u64
+            };
+            wb.has_hi = true;
+        } else if op == TokenType::GreaterThanEqual as u8 {
+            wb.lo = if wb.has_lo {
+                (wb.lo as i64).max(sc) as u64
+            } else {
+                sc as u64
+            };
+            wb.has_lo = true;
+        } else if op == TokenType::GreaterThan as u8 && sc < i64::MAX {
+            let l = sc + 1;
+            wb.lo = if wb.has_lo {
+                (wb.lo as i64).max(l) as u64
+            } else {
+                l as u64
+            };
+            wb.has_lo = true;
+        }
+    }
+}
+
+const fn flip_wide_cmp(op: u8) u8 {
+    if op == TokenType::LessThan as u8 {
+        return TokenType::GreaterThan as u8;
+    }
+    if op == TokenType::LessThanEqual as u8 {
+        return TokenType::GreaterThanEqual as u8;
+    }
+    if op == TokenType::GreaterThan as u8 {
+        return TokenType::LessThan as u8;
+    }
+    if op == TokenType::GreaterThanEqual as u8 {
+        return TokenType::LessThanEqual as u8;
+    }
+    return op;
+}
+
+// Extract 64-bit-bounded range facts on `UInt<N>` / `Int<N>` (`u128`, `i128`, `UInt<256>`, `Int<256>`, ...)
+// from proved `requires` / `ensures` sites into `CoreBody.entry_ranges`.
+fn note_kept_wide_ranges(p: &loader::Package, b: &mut irc::CoreBody) {
+    if !p.modules.at(b.module as usize).has_ast {
+        return;
+    }
+    let a = unsafe &*p.module_ast_const(b.module);
+    let mut has_wide = false;
+    for l in 0..b.returns + b.args {
+        let (wk, _wb) = wide_type_kind(p, b.module, b.local(l).ty);
+        if wk != 0 {
+            has_wide = true;
+            break;
+        }
+    }
+    if !has_wide {
+        return;
+    }
+    let mut bits = Vector::<u64>::new();
+    let mut bounds = Vector::<WideBound>::new();
+    let mut must_blks = Vector::<irc::BlockId>::new();
+    let mut must_sw = Vector::<irc::LocalId>::new();
+    let mut must_true = Vector::<irc::LocalId>::new();
+    for i in 0..b.contracts.len() {
+        let ck = b.contracts[i].kind;
+        if ck != ast::CT_REQUIRES && !(ck == ast::CT_ENSURES && b.returns == 1) {
+            continue;
+        }
+        let for_ret = ck == ast::CT_ENSURES;
+        let s = b.contracts[i];
+        let ct = b.block(s.check).term;
+        if ct.kind != irc::TM_ASSERT {
+            continue;
+        }
+        let co = b.operand(ct.a);
+        if co.kind != irc::OP_COPY && co.kind != irc::OP_MOVE {
+            continue;
+        }
+        let cl = b.place(co.data).base;
+        bits.truncate(0);
+        bits.resize_default((b.blocks_len() + 63) / 64);
+        irc::site_mark(b, s, &mut bits);
+        // Walk linear / conjunction (`&&`) chain blocks from `s.chain` to `s.check`: a `TM_SWITCH`
+        // on local `sw_loc` is a sound `&&` step if `1` continues along the chain and the `default`
+        // (false) arm reaches `s.check` with `cl == 0` (forwarding `0` through `RV_USE` copies and
+        // nested short-circuit `&&` switches). This strictly rejects `||` disjunctions.
+        must_blks.truncate(0);
+        must_sw.truncate(0);
+        must_true.truncate(0);
+        let mut cur = s.chain;
+        let mut ok_chain = true;
+        for _step in 0..64 {
+            if !irc::in_blocks(&bits, cur) {
+                break;
+            }
+            must_blks.push(cur);
+            if cur == s.check {
+                must_sw.push(cl);
+                break;
+            }
+            let tm = b.block(cur).term;
+            if tm.kind == irc::TM_GOTO || tm.kind == irc::TM_CALL || tm.kind == irc::TM_DROP {
+                must_sw.push(irc::IR_NONE);
+                if tm.t0 == cur {
+                    break;
+                }
+                cur = tm.t0;
+            } else if tm.kind == irc::TM_SWITCH && tm.sw_len == 1 {
+                let so = b.operand(tm.a);
+                let sw_ok = (so.kind == irc::OP_COPY || so.kind == irc::OP_MOVE) && b.place(so.data).proj_len == 0;
+                let entry = b.switch_pair(tm.sw_start as usize);
+                if !sw_ok || (entry >> 32) as u32 != 1 {
+                    ok_chain = false;
+                    break;
+                }
+                let sw_loc = b.place(so.data).base;
+                let mut fcur = tm.t0;
+                let mut fvar = sw_loc;
+                let mut false_to_check = false;
+                for _fstep in 0..32 {
+                    let fbk = b.block(fcur);
+                    let mut overwrote = false;
+                    for fj in fbk.stmt_start..fbk.stmt_start + fbk.stmt_len {
+                        let fst = b.stmt(fj);
+                        if fst.kind != irc::ST_ASSIGN {
+                            continue;
+                        }
+                        let dst = b.place(fst.place).base;
+                        let frv = b.rvalue(fst.rvalue);
+                        if frv.kind == irc::RV_USE {
+                            let fo = b.operand(frv.a);
+                            if (fo.kind == irc::OP_COPY || fo.kind == irc::OP_MOVE) && b.place(fo.data).proj_len == 0 && b.place(
+                                fo.data,
+                            ).base == fvar {
+                                fvar = dst;
+                                continue;
+                            }
+                        }
+                        if dst == fvar {
+                            overwrote = true;
+                            break;
+                        }
+                    }
+                    if overwrote {
+                        break;
+                    }
+                    if fcur == s.check {
+                        false_to_check = fvar == cl;
+                        break;
+                    }
+                    let ftm = fbk.term;
+                    if ftm.kind == irc::TM_GOTO || ftm.kind == irc::TM_DROP {
+                        fcur = ftm.t0;
+                        continue;
+                    }
+                    if ftm.kind == irc::TM_SWITCH && ftm.sw_len == 1 {
+                        let fso = b.operand(ftm.a);
+                        let fon_fv = (fso.kind == irc::OP_COPY || fso.kind == irc::OP_MOVE) && b.place(fso.data).proj_len == 0 && b.place(
+                            fso.data,
+                        ).base == fvar;
+                        if fon_fv && (b.switch_pair(ftm.sw_start as usize) >> 32) as u32 == 1 {
+                            fcur = ftm.t0;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if false_to_check {
+                    must_sw.push(sw_loc);
+                    cur = entry as u32;
+                } else {
+                    ok_chain = false;
+                    break;
+                }
+            } else {
+                ok_chain = false;
+                break;
+            }
+        }
+        if !ok_chain || must_sw.len() != must_blks.len() {
+            continue;
+        }
+        // Walk `must_blks` backwards, activating each block's `must_sw` obligation on entry,
+        // peeling `dst = RV_USE(src)`, and extracting every mandatory `cmp` / `eq` bound.
+        let mut mi_rev = must_blks.len();
+        while mi_rev > 0 {
+            mi_rev -= 1;
+            let bi = must_blks[mi_rev];
+            let bk = b.block(bi);
+            if must_sw[mi_rev] != irc::IR_NONE {
+                must_true.push(must_sw[mi_rev]);
+            }
+            // Case 1: `TM_CALL dst = UInt::eq(&a0, &a1)` where `dst` is in `must_true`.
+            let tm = bk.term;
+            if tm.kind == irc::TM_CALL && tm.args_len == 2 && tm.dests_len == 1 {
+                let dp = b.place(b.dest_arg(tm.dests_start as usize));
+                let mut is_mt = false;
+                if dp.proj_len == 0 {
+                    for q in 0..must_true.len() {
+                        if must_true[q] == dp.base {
+                            is_mt = true;
+                            break;
+                        }
+                    }
+                }
+                if is_mt && wide_callee_name(p, tm.callee) == "eq" {
+                    let a0 = b.oper_arg(tm.args_start as usize);
+                    let a1 = b.oper_arg((tm.args_start + 1) as usize);
+                    let (k0, v0, s0, w0) = site_wide_arg(p, b, &bits, a0, a, for_ret);
+                    let (k1, v1, s1, w1) = site_wide_arg(p, b, &bits, a1, a, for_ret);
+                    if k0 == 1 && k1 == 2 && w0 != 0 {
+                        wide_bound_apply(&mut bounds, v0, w0 == 1, TokenType::EqualEqual as u8, v1, s1);
+                    } else if k1 == 1 && k0 == 2 && w1 != 0 {
+                        wide_bound_apply(&mut bounds, v1, w1 == 1, TokenType::EqualEqual as u8, v0, s0);
+                    }
+                }
+            }
+            // Reverse-walk statements of `bi`: peel `dst = RV_USE(src)` and match `dst = RV_BINARY(op, cmp_res, 0)`.
+            let mut j_off = bk.stmt_len;
+            while j_off > 0 {
+                j_off -= 1;
+                let st = b.stmt(bk.stmt_start + j_off);
+                if st.kind != irc::ST_ASSIGN || b.place(st.place).proj_len != 0 {
+                    continue;
+                }
+                let dst = b.place(st.place).base;
+                let mut mt_idx = must_true.len();
+                for q in 0..must_true.len() {
+                    if must_true[q] == dst {
+                        mt_idx = q;
+                        break;
+                    }
+                }
+                if mt_idx == must_true.len() {
+                    continue;
+                }
+                let rv = b.rvalue(st.rvalue);
+                if rv.kind == irc::RV_USE {
+                    let uo = b.operand(rv.a);
+                    if (uo.kind == irc::OP_COPY || uo.kind == irc::OP_MOVE) && b.place(uo.data).proj_len == 0 {
+                        must_true[mt_idx] = b.place(uo.data).base;
+                    } else {
+                        must_true[mt_idx] = irc::IR_NONE;
+                    }
+                    continue;
+                }
+                // Any non-RV_USE write to `dst` consumes this `must_true` obligation.
+                must_true[mt_idx] = irc::IR_NONE;
+                if rv.kind != irc::RV_BINARY {
+                    continue;
+                }
+                let op = rv.c;
+                let is_ord = op == TokenType::LessThan as u8 || op == TokenType::LessThanEqual as u8 || op == TokenType::GreaterThan as u8 || op == TokenType::GreaterThanEqual as u8;
+                if !is_ord {
+                    continue;
+                }
+                let (ok0, z0, _zs) = site_prim_const(b, &bits, rv.b, a, 2);
+                if !ok0 || z0 != 0 {
+                    continue;
+                }
+                let ro = b.operand(rv.a);
+                if ro.kind != irc::OP_COPY && ro.kind != irc::OP_MOVE {
+                    continue;
+                }
+                let rloc = b.place(ro.data).base;
+                // Find the `cmp` call in `must_blks[0..mi_rev]` that wrote `rloc`.
+                for mj in 0..mi_rev {
+                    let ctm = b.block(must_blks[mj]).term;
+                    if ctm.kind == irc::TM_CALL && ctm.args_len == 2 && ctm.dests_len == 1 {
+                        let dp = b.place(b.dest_arg(ctm.dests_start as usize));
+                        if dp.base == rloc && dp.proj_len == 0 && wide_callee_name(p, ctm.callee) == "cmp" {
+                            let a0 = b.oper_arg(ctm.args_start as usize);
+                            let a1 = b.oper_arg((ctm.args_start + 1) as usize);
+                            let (k0, v0, s0, w0) = site_wide_arg(p, b, &bits, a0, a, for_ret);
+                            let (k1, v1, s1, w1) = site_wide_arg(p, b, &bits, a1, a, for_ret);
+                            if k0 == 1 && k1 == 2 && w0 != 0 {
+                                wide_bound_apply(&mut bounds, v0, w0 == 1, op, v1, s1);
+                            } else if k1 == 1 && k0 == 2 && w1 != 0 {
+                                wide_bound_apply(&mut bounds, v1, w1 == 1, flip_wide_cmp(op), v0, s0);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Commit every complete 64-bit-representable wide bound into `b.entry_ranges`.
+    for q in 0..bounds.len() {
+        let wb = bounds[q];
+        if !wb.has_lo || !wb.has_hi {
+            continue;
+        }
+        let ordered = if wb.sg {
+            wb.lo as i64 <= wb.hi as i64
+        } else {
+            wb.lo <= wb.hi
+        };
+        if !ordered {
+            continue;
+        }
+        let mut merged = false;
+        for e in 0..b.entry_ranges.len() / 3 {
+            if b.entry_ranges[3 * e] >> 1 == wb.key && (b.entry_ranges[3 * e] & 1) == wb.sg as u64 {
+                let (ol, oh) = (b.entry_ranges[3 * e + 1], b.entry_ranges[3 * e + 2]);
+                if wb.sg {
+                    b.entry_ranges[3 * e + 1] = (ol as i64).max(wb.lo as i64) as u64;
+                    b.entry_ranges[3 * e + 2] = (oh as i64).min(wb.hi as i64) as u64;
+                } else {
+                    b.entry_ranges[3 * e + 1] = ol.max(wb.lo);
+                    b.entry_ranges[3 * e + 2] = oh.min(wb.hi);
+                }
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            b.entry_ranges.push(wb.key << 1 | wb.sg as u64);
+            b.entry_ranges.push(wb.lo);
+            b.entry_ranges.push(wb.hi);
+        }
     }
 }
 

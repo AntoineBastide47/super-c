@@ -35,6 +35,7 @@ import lir::loops as lu;
 import lir::slp as sl;
 import lir::pairs as pa;
 import lir::wide as wd;
+import lir::narrow as nw;
 import utils::par as par;
 import lir::switches as sws;
 import target::intrin as intrin;
@@ -394,7 +395,7 @@ const fn op_flags_table() [u32; 256] {
         if op == O_STORE || op == O_MEMSET || op == O_ICMP || op == O_SELECT || op == O_LOAD || op == O_RET || op == O_BR || op == O_CALL || op == O_CALLIND {
             f |= OF_WALK_POST;
         }
-        if op == O_VEXTRACT || op == O_VOP || op == O_POPCNT || op == O_FADD || op == O_FCMP || op == O_ICMP || op == O_AND || op == O_MUL || op == O_UDIV || op == O_SDIV || op == O_LOAD || op == O_STORE || op == O_PTRADD || op == O_ALOAD || op == O_ASTORE || op == O_ARMW || op == O_MEMCPY || op == O_MEMSET || op == O_CALL || op == O_CALLIND {
+        if op == O_VEXTRACT || op == O_VOP || op == O_POPCNT || op == O_FADD || op == O_FCMP || op == O_ICMP || op == O_AND || op == O_MUL || op == O_MULHU || op == O_MULHS || op == O_UDIV || op == O_SDIV || op == O_LOAD || op == O_STORE || op == O_PTRADD || op == O_ALOAD || op == O_ASTORE || op == O_ARMW || op == O_MEMCPY || op == O_MEMSET || op == O_CALL || op == O_CALLIND {
             f |= OF_VISIT_PRE;
         }
         if op == O_ICMP || op == O_SUB || op >= O_SDIV && op <= O_AND || op == O_LSHR || op == O_ASHR || op == O_SEXT {
@@ -895,6 +896,7 @@ pub(package) struct Opt {
     slp: sl::Slp,
     pairs: pa::Pairs,
     wide: wd::Wide,
+    narrow: nw::Narrow,
     wgt: Vector<u64>, // per block, the weight of an instruction there (`weigh`)
     // The analyses that describe the body at hand (`K_*`, `tables`); a change of the body drops them.
     kept: u8,
@@ -1153,6 +1155,7 @@ extend Opt {
             slp: sl::Slp::new(),
             pairs: pa::Pairs::new(),
             wide: wd::Wide::new(),
+            narrow: nw::Narrow::new(),
             kept: K_NONE,
             ep: 1,
             saved_ep: 0,
@@ -1637,7 +1640,7 @@ extend Opt {
                     if !is_hdr && (op == O_CALL || op == O_CALLIND) {
                         break;
                     }
-                    let movable = op >= O_ADD && op <= O_INTTOPTR && !(op >= O_SDIV && op <= O_UREM) && !(op >= O_ADDO && op <= O_MULO) || op == O_PTRADD || op == O_SELECT;
+                    let movable = op == O_ICONST || op == O_FCONST || op >= O_ADD && op <= O_INTTOPTR && !(op >= O_SDIV && op <= O_UREM) && !(op >= O_ADDO && op <= O_MULO) || op == O_PTRADD || op == O_SELECT;
                     let r = self.sb[i as usize];
                     if !movable || self.sn[i as usize] != 0 || r == NONE || r == MANY || r != u && !self.dominates(u, r) {
                         continue;
@@ -2940,11 +2943,46 @@ extend Opt {
         // Once a round made a copy that tests a narrow counter itself (`lu::LoopOpt::narrow_head`): the
         // extensions of a counter its header holds into the body, the counted shape the next round reads
         // (a later copy of that loop, and the walk, may bring one back).
-        if self.unr.narrowed {
+        if self.unr.narrowed || self.unr.exposed {
             if self.sink_heads(pk, b) {
                 let _ = self.run_as(pk, b, true, true);
             }
         }
+        return true;
+    }
+
+    /// Partially unroll small single-block vector loops exposed by SLP (`LoopOpt::unroll_slp`).
+    pub(package) fn unroll_slp_loops(self: &mut Self, pk: &Package, b: &mut Body, budget: u32) bool {
+        if b.naked || budget == 0 {
+            return false;
+        }
+        self.tables(pk, b, K_NEST);
+        if self.lbs.len() == 0 {
+            return false;
+        }
+        let pre = self.preheaders(b, true);
+        let any = self.unr.unroll_slp(
+            b,
+            pk.ptr_bytes,
+            budget,
+            &self.inner,
+            &self.lparent,
+            &self.preh,
+            &self.lb_at,
+            &self.lbs,
+            &self.blk_of,
+            &self.pblock,
+            &self.dpre,
+            &self.dpost,
+            pk.postinc && pk.vops == VOPS_ALL,
+        );
+        if !any {
+            if pre {
+                self.unpreheaders(b);
+            }
+            return false;
+        }
+        self.forget();
         return true;
     }
 
@@ -4667,6 +4705,35 @@ extend Opt {
                 }
             }
         }
+        self.forget();
+        return true;
+    }
+
+    /// Narrow proved-in-range integer SSA webs and private stack-slot arrays (`lir::narrow`).
+    /// Whether any value or slot was narrowed.
+    pub(package) fn narrow_ints(self: &mut Self, pk: &Package, b: &mut Body, allow_vec: bool) bool {
+        if b.naked || b.blocks.len() == 0 {
+            return false;
+        }
+        self.tables(pk, b, K_NEST);
+        if !self.narrow.run(
+            b,
+            &self.order,
+            &self.rpo,
+            &self.pred_at,
+            &self.preds,
+            &self.inner,
+            &self.lparent,
+            &self.idom,
+            &self.has_csum,
+            &self.csums,
+            allow_vec,
+            &mut self.pbody,
+        ) {
+            return false;
+        }
+        let nb = replace(&mut self.pbody, Body::empty());
+        self.pbody = replace(b, nb);
         self.forget();
         return true;
     }
@@ -10288,8 +10355,19 @@ extend Opt {
                                     ) && u.ty != T_I128 || u.ty == T_PTR) && (u.a & VPARAM) != 0 && (u.a & VFLAG) == 0 {
                                         let e0 = b.blocks[0];
                                         let p = u.a & ~VPARAM;
-                                        if p >= e0.param_start && p < e0.param_start + e0.param_len as u32 && (i as usize < self.frz.len() && self.frz[i as usize] || self.tstate[0] == 0 && k < self.inner.len() && self.inner[k] == NONE) {
-                                            self.seed_field_load(pk, b, k as u32, i, p - e0.param_start, u.c, u.ty);
+                                        if p >= e0.param_start && p < e0.param_start + e0.param_len as u32 && (i as usize < self.frz.len() && self.frz[i as usize] || self.tstate[0] == 1 && (k >= self.inner.len() || self.inner[k] == NONE)) {
+                                            if let Some(cv) = self.seed_field_load(
+                                                pk,
+                                                b,
+                                                k as u32,
+                                                i,
+                                                p - e0.param_start,
+                                                u.c,
+                                                u.ty,
+                                            ) {
+                                                self.repl[i as usize] = self.constant(b, u.ty, cv);
+                                                changed = true;
+                                            }
                                         }
                                     }
                                 }
@@ -12286,7 +12364,11 @@ extend Opt {
     }
 
     // Seed `Body.field_ranges` and `Body.field_rels` for an entry-value load `i = load.<mty>(p<pk_idx> + off)`.
-    fn seed_field_load(self: &mut Self, pk: &Package, b: &Body, blk: u32, i: u32, pk_idx: u32, off: u32, mty: u8) {
+    // Returns `Some(k)` when `field_ranges` pins the integer load to a single constant `lo == hi`.
+    fn seed_field_load(self: &mut Self, pk: &Package, b: &Body, blk: u32, i: u32, pk_idx: u32, off: u32, mty: u8) Option<
+        u64
+    > {
+        let mut pinned = Option::<u64>::None;
         if b.field_ranges.len() != 0 {
             for x in 0..b.field_ranges.len() / 3 {
                 let head = b.field_ranges[3 * x];
@@ -12307,6 +12389,9 @@ extend Opt {
                             self.enter(LOG_UB, NZ_KEY | i as u64, 1);
                         }
                     } else {
+                        if lo == hi {
+                            pinned = Some(lo);
+                        }
                         let nz = if sg {
                             lo as i64 >= 1 || hi as i64 <= -1
                         } else {
@@ -12321,7 +12406,7 @@ extend Opt {
             }
         }
         if b.field_rels.len() == 0 || mty == T_PTR {
-            return;
+            return pinned;
         }
         let e0 = b.blocks[0];
         let np = e0.param_len as u32;
@@ -12398,6 +12483,7 @@ extend Opt {
                 self.seed_rel_pair(pk, b, v1, v2, (w0 >> 8 & 1) != 0, w0 & 0xFF);
             }
         }
+        return pinned;
     }
 
     // Seed a callee's `BodySum` `RET_REL` / `RET_REL2` return-to-arg or return-to-field relation at call `i`.
@@ -14312,6 +14398,56 @@ extend Opt {
             let x = self.ubound(pk, b, w, UB_DEPTH);
             let v = self.ubound(pk, b, h, UB_DEPTH);
             if x.is_some() && v.is_some() && (x.unwrap() == 0 || v.unwrap() <= m / x.unwrap()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether the sum `w + h` exists in scope (`pure`), is at most `y` (`known_le`), and wraps nowhere
+    // (`ARITH_NUW`, unsigned `O_ADDO` whose overflow flag is known 0, or `ubound(w) + ubound(h) <= mask`).
+    fn sum_le(self: &Self, pk: &Package, b: &Body, w: Value, h: Value, y: Value) bool {
+        if w == VNONE || h == VNONE || (w & VFLAG) != 0 || (h & VFLAG) != 0 {
+            return false;
+        }
+        let ty = b.type_of(w);
+        if b.type_of(h) != ty {
+            return false;
+        }
+        let m = width_mask(ty, pk.ptr_bytes);
+        for side in 0..2u32 {
+            let t = Inst {
+                op: O_ADD,
+                ty: ty,
+                aux: 0,
+                a: ast::pick(side == 0, w, h),
+                b: ast::pick(side == 0, h, w),
+                c: VNONE,
+            };
+            let z = switch self.pure.get(&value_hash(b, t)) {
+                Some(v) => *v,
+                None => NONE,
+            };
+            if z == NONE || !same_value(b, as_plain(b.insts[z as usize]), t) || !self.known_le(z, y) {
+                continue;
+            }
+            let u = b.insts[z as usize];
+            if u.op == O_ADDO {
+                let clear = switch self.cond.get(&((VFLAG | z) as u64)) {
+                    Some(f) => *f == 0,
+                    None => false,
+                };
+                if (u.aux & OV_SIGNED) == 0 && clear {
+                    return true;
+                }
+                continue;
+            }
+            if (u.aux & ARITH_NUW) != 0 {
+                return true;
+            }
+            let x = self.ubound(pk, b, w, UB_DEPTH);
+            let v = self.ubound(pk, b, h, UB_DEPTH);
+            if x.is_some() && v.is_some() && x.unwrap() <= m - v.unwrap() {
                 return true;
             }
         }
@@ -16280,6 +16416,41 @@ extend Opt {
                     for key in [UP_KEY, UP2_KEY] {
                         if let Some(f) = self.ub.get(&(key | q as u64)) {
                             if self.below(q, *f) && self.product_le(pk, b, w, *f, y) {
+                                return Some((!neg) as u64);
+                            }
+                        }
+                    }
+                }
+            }
+            // A sum `a0 + b0 <u y` where `a0 <u u1`, `b0 <=u u2` (from `UP_KEY`/`UP2_KEY` or a constant bound
+            // in `ub`), and `u1 + u2` wraps nowhere and is at most `y` (`x[i + k]` under `i < n`, `k < 64`,
+            // `n + 64 <= x.len()`): `a0 + b0 <= (u1 - 1) + u2 < u1 + u2 <= y`.
+            for side in 0..2u32 {
+                let (a0, b0) = ast::pick(side == 0, (ad.a, ad.b), (ad.b, ad.a));
+                let mut u2s: [Value; 3] = [VNONE, VNONE, VNONE];
+                let mut nu2: usize = 0;
+                for key in [UP_KEY, UP2_KEY] {
+                    if let Some(f) = self.ub.get(&(key | b0 as u64)) {
+                        u2s[nu2] = *f;
+                        nu2 += 1;
+                    }
+                }
+                if (self.ub_tags & UB_PLAIN_TAG) != 0 && (self.ub_bloom & bloom_bit(b0)) != 0 {
+                    if let Some(f) = self.ub.get(&(b0 as u64)) {
+                        u2s[nu2] = *f >> 1;
+                        nu2 += 1;
+                    }
+                }
+                if nu2 == 0 {
+                    continue;
+                }
+                for key in [UP_KEY, UP2_KEY] {
+                    if let Some(u1) = self.ub.get(&(key | a0 as u64)) {
+                        if !self.below(a0, *u1) {
+                            continue;
+                        }
+                        for qi in 0..nu2 {
+                            if self.sum_le(pk, b, *u1, u2s[qi], y) {
                                 return Some((!neg) as u64);
                             }
                         }
@@ -18352,6 +18523,8 @@ extend Opt {
         let m = mask_of(type_bits(ty, 8));
         let mut d: u64 = 0;
         let mut seen = false;
+        let mut non_const = false;
+        let mut used_steps = false;
         let mut pe = PredEdges::new(self, k);
         while pe.next(self, b, k) {
             let a = self.one_arg(b, self.val(b.edge_arg(pe.ed, p)));
@@ -18366,7 +18539,52 @@ extend Opt {
                 seen = true;
                 continue;
             }
-            if (a & (VPARAM | VFLAG)) != 0 || (c & (VPARAM | VFLAG)) != 0 || a == VNONE || c == VNONE {
+            // Directly offset arguments on this edge (`c = a + dd` or `a = c - dd`), including when `a`
+            // is itself a header parameter (e.g. a rotated `(i, i + K)` pair passing `(vq, vq + K)`).
+            let mut direct_d = Option::<u64>::None;
+            if (c & (VPARAM | VFLAG)) == 0 && c != VNONE {
+                let tc = b.insts[c as usize];
+                if (tc.op == O_ADD || tc.op == O_ADDO) && tc.ty == ty {
+                    if self.val(tc.a) == a {
+                        direct_d = int_bits(b, tc.b);
+                    } else if self.val(tc.b) == a {
+                        direct_d = int_bits(b, tc.a);
+                    }
+                } else if tc.op == O_SUB && tc.ty == ty && self.val(tc.a) == a {
+                    if let Some(sub_k) = int_bits(b, tc.b) {
+                        direct_d = Some(0u64.wrapping_sub(sub_k));
+                    }
+                }
+            }
+            if direct_d.is_none() && (a & (VPARAM | VFLAG)) == 0 && a != VNONE {
+                let ta = b.insts[a as usize];
+                if (ta.op == O_ADD || ta.op == O_ADDO) && ta.ty == ty {
+                    if self.val(ta.a) == c {
+                        if let Some(sub_k) = int_bits(b, ta.b) {
+                            direct_d = Some(0u64.wrapping_sub(sub_k));
+                        }
+                    } else if self.val(ta.b) == c {
+                        if let Some(sub_k) = int_bits(b, ta.a) {
+                            direct_d = Some(0u64.wrapping_sub(sub_k));
+                        }
+                    }
+                } else if ta.op == O_SUB && ta.ty == ty && self.val(ta.a) == c {
+                    direct_d = int_bits(b, ta.b);
+                }
+            }
+            if let Some(raw_dd) = direct_d {
+                let dd = raw_dd & m;
+                if seen && dd != d {
+                    return 0;
+                }
+                if a != vq && c != vp {
+                    non_const = true;
+                }
+                d = dd;
+                seen = true;
+                continue;
+            }
+            if non_const || (a & (VPARAM | VFLAG)) != 0 || (c & (VPARAM | VFLAG)) != 0 || a == VNONE || c == VNONE {
                 return 0;
             }
             let ta = b.insts[a as usize];
@@ -18378,8 +18596,9 @@ extend Opt {
             if !steps {
                 return 0;
             }
+            used_steps = true;
         }
-        return ast::pick(seen, d, 0u64);
+        return ast::pick(seen && !(non_const && used_steps), d, 0u64);
     }
 
     // Value `v`, or, when `v` is a parameter of a block every edge into which passes it one value (a join
@@ -18686,6 +18905,53 @@ extend Opt {
         }
         if t.op != O_ICMP && t.op != O_ZEXT && t.op != O_SEXT && t.op != O_TRUNC && (t.op < O_ADD || t.op > O_XOR || t.op == O_MUL || t.op >= O_SDIV && t.op <= O_UREM) {
             return None;
+        }
+        if t.op == O_TRUNC && is_int(t.ty) && !is_vec(t.ty) && t.ty != T_I128 {
+            let a = self.along(b, j, e, t.a, ptr);
+            if (a & (VPARAM | VFLAG)) == 0 && a != VNONE {
+                let bits = type_bits(t.ty, ptr);
+                let mask = mask_of(bits);
+                let ai = b.insts[a as usize];
+                if ai.op == O_SHL {
+                    if let Some(sh) = int_bits(b, ai.b) {
+                        if sh >= bits as u64 {
+                            return Some(0);
+                        }
+                    }
+                }
+                if ai.op == O_AND {
+                    if let Some(kv) = int_bits(b, ai.b) {
+                        if (kv & mask) == 0 {
+                            return Some(0);
+                        }
+                    }
+                }
+                if ai.op == O_OR {
+                    if let Some(cv) = int_bits(b, ai.b) {
+                        if (ai.a & (VPARAM | VFLAG)) == 0 && ai.a != VNONE {
+                            let lo = b.insts[ai.a as usize];
+                            let low_zero = if lo.op == O_AND {
+                                if let Some(kv) = int_bits(b, lo.b) {
+                                    (kv & mask) == 0
+                                } else {
+                                    false
+                                }
+                            } else if lo.op == O_SHL {
+                                if let Some(sh) = int_bits(b, lo.b) {
+                                    sh >= bits as u64
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if low_zero {
+                                return Some(cv & mask);
+                            }
+                        }
+                    }
+                }
+            }
         }
         let x = self.decide(pk, b, k, j, e, t.a, cond, holds, depth - 1);
         if x.is_none() {
@@ -20042,6 +20308,9 @@ extend Opt {
                             }
                         }
                     }
+                    if !safe && self.addo_loop_safe(pk, b, k, i, t, m) {
+                        safe = true;
+                    }
                 }
             }
         }
@@ -20065,6 +20334,397 @@ extend Opt {
         self.frepl[i as usize] = self.constant(b, T_I8, 0);
         let _ = self.number(pk, b, k, i);
         return true;
+    }
+
+    // Whether unsigned `O_ADDO` instruction `i` (`t`) in block `k` cannot overflow because it is either:
+    // (a) a power-of-2 stepped counter `v += K` guarded by `v < bound` where both `v`'s entry values
+    //     and `bound` are multiples of `K`, or
+    // (b) a loop accumulator `v += d` starting at 0 with `d <= K` per iteration alongside a sibling
+    //     non-wrapping loop counter `iv` of the same header stepping by `K` per iteration.
+    fn addo_loop_safe(self: &Self, pk: &Package, b: &Body, k: u32, i: u32, t: Inst, m: u64) bool {
+        if t.op != O_ADDO || (t.aux & OV_SIGNED) != 0 || !is_int(t.ty) || t.ty == T_I128 {
+            return false;
+        }
+        let (v, d) = if (t.a & VPARAM) != 0 {
+            (t.a, t.b)
+        } else if (t.b & VPARAM) != 0 {
+            (t.b, t.a)
+        } else {
+            return false;
+        };
+        let vp = v & ~VPARAM;
+        let hk = if vp as usize < self.pblock.len() {
+            self.pblock[vp as usize]
+        } else {
+            NONE
+        };
+        if hk == NONE || hk != k && !self.dominates(hk, k) {
+            return false;
+        }
+        if hk as usize + 1 >= self.pred_at.len() || self.pred_at[hk as usize + 1] <= self.pred_at[hk as usize] {
+            return false;
+        }
+        let hb = b.blocks[hk as usize];
+        let c_slot = vp - hb.param_start;
+        let d_const = int_bits(b, d);
+        let d_max: u64 = if let Some(cv) = d_const {
+            let cm = cv & m;
+            if cm == 0 {
+                return true;
+            }
+            cm
+        } else if let Some(ub) = self.ubound(pk, b, d, UB_DEPTH) {
+            ub
+        } else if let Some(mc) = mask_count_max(b, d) {
+            mc
+        } else {
+            return false;
+        };
+        // (a) Power-of-2 stepped counter `v += K` under `v < bound` where `bound % K == 0`.
+        if d_const.is_some() && d_max >= 2 && (d_max & d_max - 1) == 0 {
+            let mut ok = true;
+            let mut saw_back = false;
+            for px in self.pred_at[hk as usize]..self.pred_at[hk as usize + 1] {
+                let pb = self.preds[px as usize];
+                let pt = term(b, pb);
+                let back = pb == hk || self.dominates(hk, pb);
+                let mut es: [u32; 2] = [NONE; 2];
+                let mut ne: usize = 0;
+                if pt.op == O_JMP {
+                    es[0] = pt.a;
+                    ne = 1;
+                } else if pt.op == O_BR {
+                    es[0] = pt.b;
+                    es[1] = pt.c;
+                    ne = 2;
+                } else {
+                    ok = false;
+                    break;
+                }
+                for ei in 0..ne {
+                    let e = es[ei];
+                    if b.edge_target(e) != hk {
+                        continue;
+                    }
+                    if c_slot >= b.edge_nargs(e) {
+                        ok = false;
+                        break;
+                    }
+                    let arg = self.val_known(b.edge_arg(e, c_slot));
+                    if back {
+                        if arg == i {
+                            saw_back = true;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else if !is_mult_pow2(b, arg, d_max, 4) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if ok && saw_back && self.hdr_lt_mult(b, hk, k, v, d_max) {
+                return true;
+            }
+        }
+        // (b) Conditional or unconditional accumulator `v += d` starting at 0, bounded by a sibling
+        //     non-wrapping counter `iv` of header `hk` stepping by `K >= d_max` per iteration.
+        let mut acc_ok = true;
+        let mut acc_back = false;
+        for px in self.pred_at[hk as usize]..self.pred_at[hk as usize + 1] {
+            let pb = self.preds[px as usize];
+            let pt = term(b, pb);
+            let back = pb == hk || self.dominates(hk, pb);
+            let mut es: [u32; 2] = [NONE; 2];
+            let mut ne: usize = 0;
+            if pt.op == O_JMP {
+                es[0] = pt.a;
+                ne = 1;
+            } else if pt.op == O_BR {
+                es[0] = pt.b;
+                es[1] = pt.c;
+                ne = 2;
+            } else {
+                acc_ok = false;
+                break;
+            }
+            for ei in 0..ne {
+                let e = es[ei];
+                if b.edge_target(e) != hk {
+                    continue;
+                }
+                if c_slot >= b.edge_nargs(e) {
+                    acc_ok = false;
+                    break;
+                }
+                let arg = self.val_known(b.edge_arg(e, c_slot));
+                if !back {
+                    let is_z = if let Some(cv) = int_bits(b, arg) {
+                        (cv & m) == 0
+                    } else {
+                        false
+                    };
+                    if !is_z {
+                        acc_ok = false;
+                        break;
+                    }
+                } else {
+                    acc_back = true;
+                    if !self.is_acc_step(b, hk, arg, v, i) {
+                        acc_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !acc_ok {
+                break;
+            }
+        }
+        if !acc_ok || !acc_back {
+            return false;
+        }
+        for iv_slot in 0..hb.param_len as u32 {
+            if iv_slot == c_slot {
+                continue;
+            }
+            let iv = VPARAM | hb.param_start + iv_slot;
+            if b.type_of(iv) != t.ty {
+                continue;
+            }
+            let mut step: u64 = 0;
+            let mut all_nuw = true;
+            let mut all_entry_zero = true;
+            let mut all_entry_mult = true;
+            let mut all_back_lt = true;
+            let mut iv_ok = true;
+            let mut iv_back = false;
+            for px in self.pred_at[hk as usize]..self.pred_at[hk as usize + 1] {
+                let pb = self.preds[px as usize];
+                let pt = term(b, pb);
+                let back = pb == hk || self.dominates(hk, pb);
+                let mut es: [u32; 2] = [NONE; 2];
+                let mut ne: usize = 0;
+                if pt.op == O_JMP {
+                    es[0] = pt.a;
+                    ne = 1;
+                } else if pt.op == O_BR {
+                    es[0] = pt.b;
+                    es[1] = pt.c;
+                    ne = 2;
+                } else {
+                    iv_ok = false;
+                    break;
+                }
+                for ei in 0..ne {
+                    let e = es[ei];
+                    if b.edge_target(e) != hk {
+                        continue;
+                    }
+                    if iv_slot >= b.edge_nargs(e) {
+                        iv_ok = false;
+                        break;
+                    }
+                    let arg = self.val_known(b.edge_arg(e, iv_slot));
+                    if !back {
+                        let is_z = if let Some(cv) = int_bits(b, arg) {
+                            (cv & m) == 0
+                        } else {
+                            false
+                        };
+                        if !is_z {
+                            all_entry_zero = false;
+                        }
+                        if step != 0 && !is_mult_pow2(b, arg, step, 4) {
+                            all_entry_mult = false;
+                        }
+                    } else {
+                        if (arg & (VPARAM | VFLAG)) != 0 || arg == VNONE {
+                            iv_ok = false;
+                            break;
+                        }
+                        let ai = b.insts[arg as usize];
+                        let is_add = ai.op == O_ADD || ai.op == O_ADDO && (ai.aux & OV_SIGNED) == 0;
+                        if !is_add {
+                            iv_ok = false;
+                            break;
+                        }
+                        let st_v = if self.val_known(ai.a) == iv {
+                            int_bits(b, ai.b)
+                        } else if self.val_known(ai.b) == iv {
+                            int_bits(b, ai.a)
+                        } else {
+                            Option::<u64>::None
+                        };
+                        if st_v.is_none() {
+                            iv_ok = false;
+                            break;
+                        }
+                        let st = st_v.unwrap() & m;
+                        if st < d_max || step != 0 && step != st {
+                            iv_ok = false;
+                            break;
+                        }
+                        step = st;
+                        iv_back = true;
+                        if !(ai.op == O_ADD && (ai.aux & ARITH_NUW) != 0) {
+                            all_nuw = false;
+                        }
+                        if !self.edge_lt_guard(b, pb, e, arg) {
+                            all_back_lt = false;
+                        }
+                    }
+                }
+                if !iv_ok {
+                    break;
+                }
+            }
+            if !iv_ok || !iv_back || step == 0 {
+                continue;
+            }
+            if all_nuw {
+                return true;
+            }
+            if step == 1 && (self.hdr_lt_any(b, hk, k, iv) || all_entry_zero && all_back_lt) {
+                return true;
+            }
+            if step >= 2 && (step & step - 1) == 0 && (all_entry_zero || all_entry_mult) && self.hdr_lt_mult(
+                b,
+                hk,
+                k,
+                iv,
+                step,
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether `arg` passed on a back-edge for accumulator `v` (whose single increment in the loop is `inc`)
+    // is `v`, `inc`, a select between them, or a param of a dominated join block fed only by `v` or `inc`.
+    const fn is_acc_step(self: &Self, b: &Body, hk: u32, arg: Value, v: Value, inc: Value) bool {
+        if arg == v || arg == inc {
+            return true;
+        }
+        if (arg & VPARAM) != 0 {
+            let jp = arg & ~VPARAM;
+            if jp as usize >= self.pblock.len() {
+                return false;
+            }
+            let jb = self.pblock[jp as usize];
+            if jb == NONE || jb == hk || !self.dominates(hk, jb) {
+                return false;
+            }
+            let slot = jp - b.blocks[jb as usize].param_start;
+            if jb as usize + 1 >= self.pred_at.len() || self.pred_at[jb as usize + 1] <= self.pred_at[jb as usize] {
+                return false;
+            }
+            for px in self.pred_at[jb as usize]..self.pred_at[jb as usize + 1] {
+                let pb = self.preds[px as usize];
+                if pb == jb || self.dominates(jb, pb) {
+                    return false;
+                }
+                let pt = term(b, pb);
+                let mut es: [u32; 2] = [NONE; 2];
+                let mut ne: usize = 0;
+                if pt.op == O_JMP {
+                    es[0] = pt.a;
+                    ne = 1;
+                } else if pt.op == O_BR {
+                    es[0] = pt.b;
+                    es[1] = pt.c;
+                    ne = 2;
+                } else {
+                    return false;
+                }
+                for ei in 0..ne {
+                    let e = es[ei];
+                    if b.edge_target(e) != jb {
+                        continue;
+                    }
+                    if slot >= b.edge_nargs(e) {
+                        return false;
+                    }
+                    let a = self.val_known(b.edge_arg(e, slot));
+                    if a != v && a != inc {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        if (arg & VFLAG) == 0 && arg != VNONE {
+            let s = b.insts[arg as usize];
+            if s.op == O_SELECT {
+                let sb = self.val_known(s.b);
+                let sc = self.val_known(s.c);
+                return (sb == v || sb == inc) && (sc == v || sc == inc);
+            }
+        }
+        return false;
+    }
+
+    // Whether header `hk`'s branch guarantees `iv <u bound` on the side entering block `k`, returning `bound`.
+    const fn hdr_lt_bound(self: &Self, b: &Body, hk: u32, k: u32, iv: Value) Value {
+        let ht = term(b, hk);
+        if ht.op != O_BR || (ht.a & (VPARAM | VFLAG)) != 0 || ht.a == VNONE {
+            return VNONE;
+        }
+        let cm = b.insts[ht.a as usize];
+        if cm.op != O_ICMP {
+            return VNONE;
+        }
+        let bt = b.edge_target(ht.b);
+        let bf = b.edge_target(ht.c);
+        let on_true = bt != bf && (bt == k || self.dominates(bt, k)) && !(bf == k || self.dominates(bf, k));
+        let on_false = bt != bf && (bf == k || self.dominates(bf, k)) && !(bt == k || self.dominates(bt, k));
+        if !on_true && !on_false {
+            return VNONE;
+        }
+        let ca = self.val_known(cm.a);
+        let cb = self.val_known(cm.b);
+        let aux = ast::pick(on_true, cm.aux, opposite(cm.aux));
+        if ca == iv && aux == C_ULT {
+            return cb;
+        }
+        if cb == iv && aux == C_UGT {
+            return ca;
+        }
+        return VNONE;
+    }
+
+    const fn hdr_lt_any(self: &Self, b: &Body, hk: u32, k: u32, iv: Value) bool {
+        return self.hdr_lt_bound(b, hk, k, iv) != VNONE;
+    }
+
+    fn hdr_lt_mult(self: &Self, b: &Body, hk: u32, k: u32, iv: Value, step: u64) bool {
+        let bd = self.hdr_lt_bound(b, hk, k, iv);
+        return bd != VNONE && is_mult_pow2(b, bd, step, 4);
+    }
+
+    // Whether branch edge `e` of block `pb` guarantees `val <u bound` for some `bound`.
+    const fn edge_lt_guard(self: &Self, b: &Body, pb: u32, e: u32, val: Value) bool {
+        let pt = term(b, pb);
+        if pt.op != O_BR || (pt.a & (VPARAM | VFLAG)) != 0 || pt.a == VNONE {
+            return false;
+        }
+        let cm = b.insts[pt.a as usize];
+        if cm.op != O_ICMP {
+            return false;
+        }
+        let on_true = e == pt.b && e != pt.c;
+        let on_false = e == pt.c && e != pt.b;
+        if !on_true && !on_false {
+            return false;
+        }
+        let aux = ast::pick(on_true, cm.aux, opposite(cm.aux));
+        let ca = self.val_known(cm.a);
+        let cb = self.val_known(cm.b);
+        return ca == val && aux == C_ULT || cb == val && aux == C_UGT;
     }
 
     // Checked operation `i` of constants, or of an identity (`x + 0`, `x - 0`, `x - x`, `x * 1`, `x * 0`):
@@ -20617,6 +21277,31 @@ extend Opt {
                             if (db.op == O_UDIV || db.op == O_SDIV) && db.aux == DIV_EXACT && db.b == t.a {
                                 self.repl[i as usize] = db.a;
                                 return true;
+                            }
+                        }
+                    }
+                    b.insts[i as usize] = t;
+                },
+                ir::O_MULHU | ir::O_MULHS => {
+                    if !is_vec(t.ty) && t.ty != T_I128 {
+                        if int_bits(b, t.a) == Some(0) || int_bits(b, t.b) == Some(0) {
+                            self.repl[i as usize] = self.constant(b, t.ty, 0);
+                            return true;
+                        }
+                        if t.op == O_MULHU {
+                            if let Some(ua) = self.ubound(pk, b, t.a, 4) {
+                                if let Some(ub) = self.ubound(pk, b, t.b, 4) {
+                                    let w = type_bits(t.ty, pk.ptr_bytes);
+                                    let lim = if w < 64 {
+                                        (1u64 << w as u64) - 1
+                                    } else {
+                                        u64::MAX
+                                    };
+                                    if ua == 0 || ub <= lim / ua {
+                                        self.repl[i as usize] = self.constant(b, t.ty, 0);
+                                        return true;
+                                    }
+                                }
                             }
                         }
                     }
@@ -29289,7 +29974,8 @@ extend Opt {
                     return false;
                 }
                 let u = b.insts[x as usize];
-                let k = if u.op != O_ADD || u.ty != s.ty {
+                let u_add = u.op == O_ADD || u.op == O_ADDO && (u.aux & OV_SIGNED) == 0;
+                let k = if !u_add || u.ty != s.ty {
                     0u64
                 } else if u.a == s.a {
                     int_bits(b, u.b).unwrap_or(0) & top
@@ -33729,6 +34415,92 @@ fn len_set(b: &Body, ptr: u32, s: Value, c: Value, holds: bool) bool {
     ) || len(k.b) && int_bits(b, k.a) == Some(0u64));
 }
 
+// Whether value `v` of `b` is a multiple of power-of-two `step >= 2` (up to `depth` steps).
+fn is_mult_pow2(b: &Body, v: Value, step: u64, depth: u32) bool {
+    let mask = step - 1;
+    if let Some(cv) = int_bits(b, v) {
+        return (cv & mask) == 0;
+    }
+    if depth == 0 || v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+        return false;
+    }
+    let t = b.insts[v as usize];
+    if t.op == O_AND {
+        if let Some(cv) = int_bits(b, t.b) {
+            if (cv & mask) == 0 {
+                return true;
+            }
+        }
+    }
+    if t.op == O_SHL {
+        if let Some(sh) = int_bits(b, t.b) {
+            if sh >= step.trailing_zeros() as u64 {
+                return true;
+            }
+        }
+    }
+    if t.op == O_SUB && (t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE {
+        let r = b.insts[t.b as usize];
+        if r.op == O_AND && r.a == t.a {
+            if let Some(cv) = int_bits(b, r.b) {
+                if cv == mask {
+                    return true;
+                }
+            }
+        }
+    }
+    if t.op == O_SELECT {
+        return is_mult_pow2(b, t.b, step, depth - 1) && is_mult_pow2(b, t.c, step, depth - 1);
+    }
+    return false;
+}
+
+// Total `i8` mask lanes summed by an `O_ADD` tree of `O_VCMP` values (0 if not such a tree or > 127).
+fn vcmp_tree_lanes(b: &Body, v: Value, depth: u32) u32 {
+    if depth == 0 || v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+        return 0;
+    }
+    let t = b.insts[v as usize];
+    if !is_vec(t.ty) || lane_type(t.ty) != T_I8 {
+        return 0;
+    }
+    if t.op == O_VCMP {
+        return lanes(t.ty);
+    }
+    if t.op == O_ADD {
+        let a = vcmp_tree_lanes(b, t.a, depth - 1);
+        let c = vcmp_tree_lanes(b, t.b, depth - 1);
+        if a != 0 && c != 0 && a + c <= 127 {
+            return a + c;
+        }
+    }
+    return 0;
+}
+
+// Upper bound on a negated sign-extended `i8` mask-sum count (`neg(sext(reduce_add(sum_of_vcmps)))`).
+fn mask_count_max(b: &Body, v: Value) Option<u64> {
+    if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+        return None;
+    }
+    let ng = b.insts[v as usize];
+    if ng.op != O_NEG || ng.a == VNONE || (ng.a & (VPARAM | VFLAG)) != 0 {
+        return None;
+    }
+    let sx = b.insts[ng.a as usize];
+    if sx.op != O_SEXT || sx.a == VNONE || (sx.a & (VPARAM | VFLAG)) != 0 {
+        return None;
+    }
+    let rd = b.insts[sx.a as usize];
+    if rd.op != O_VOP || rd.ty != T_I8 || rd.aux != (core::OP_SIMD + core::SIMD_REDUCE_ADD as u32) as u16 || rd.b != 1 {
+        return None;
+    }
+    let n = vcmp_tree_lanes(b, b.pool[rd.a as usize], 8);
+    if n == 0 {
+        return None;
+    }
+    return Some(n);
+}
+
 // Whether value `v` of `b` is 0 unless value `x` is 0: a test that `x` is 0 (`x == 0`, `x <u 1`, the
 // borrow of `x - 1`: `borrow_of`'s form of `x <u 1`), extended or negated (`-y`, `0 - y`), at most
 // ZERO_TEST_DEPTH times.
@@ -34108,15 +34880,63 @@ const fn float_const(b: &Body, v: Value) Option<u64> {
 pub(package) fn vec_minmaxes(b: &mut Body, max: u32, absd: u8) bool {
     let mut any = false;
     for i in 0..b.insts.len() {
-        if b.insts[i].op == O_VSEL && type_bytes(b.insts[i].ty, 8) <= max && (vec_minmax(b, i as u32) || vec_absdiff(
+        let op = b.insts[i].op;
+        if op == O_VSEL && type_bytes(b.insts[i].ty, 8) <= max && (vec_minmax(b, i as u32) || vec_absdiff(
             b,
             i as u32,
             absd,
         )) {
             any = true;
+        } else if op == O_AND && is_vec(b.insts[i].ty) && type_bytes(b.insts[i].ty, 8) <= max && vec_and_minmax(
+            b,
+            i as u32,
+        ) {
+            any = true;
         }
     }
     return any;
+}
+
+// `vec_minmaxes` of `and(vcmp(x, 0), x)` (where `simplify_vec` turned `vsel(vcmp, x, 0)` into `O_AND`):
+// signed order against 0 selects `x` or `0`, which is `vop.max.s(x, 0)` or `vop.min.s(x, 0)`.
+fn vec_and_minmax(b: &mut Body, i: u32) bool {
+    let t = b.insts[i as usize];
+    let lt = lane_type(t.ty);
+    if !is_int(lt) || type_bytes(lt, 8) > 4 {
+        return false;
+    }
+    for side in 0..2u32 {
+        let (mv, xv) = ast::pick(side == 0, (t.a, t.b), (t.b, t.a));
+        if mv == VNONE || (mv & (VPARAM | VFLAG)) != 0 || xv == VNONE {
+            continue;
+        }
+        let m = unflip(b, b.insts[mv as usize]);
+        if m.op != O_VCMP || m.ty != t.ty {
+            continue;
+        }
+        let gt = m.aux == C_SGT || m.aux == C_SGE;
+        let lt_ = m.aux == C_SLT || m.aux == C_SLE;
+        if !gt && !lt_ {
+            continue;
+        }
+        let (same, zv) = if m.a == xv && splat_of(b, m.b) == Some(0) {
+            (true, m.b)
+        } else if m.b == xv && splat_of(b, m.a) == Some(0) {
+            (false, m.a)
+        } else {
+            (false, VNONE)
+        };
+        if zv == VNONE {
+            continue;
+        }
+        let max = gt == same;
+        let code = (core::OP_SIMD + ast::pick(max, core::SIMD_MAX, core::SIMD_MIN) as u32) as u16 | VOP_SIGNED;
+        let ops = [xv, zv];
+        let at = b.pool_list(ops[0..2]);
+        b.insts[i as usize] = Inst { op: O_VOP, ty: t.ty, aux: code, a: at, b: 2, c: VNONE };
+        return true;
+    }
+    return false;
 }
 
 // `vec_minmaxes`' absolute difference of vector select `i`: whether it changed.
@@ -34891,6 +35711,20 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
     }
     // Skip float, conversion, and bitcast rules in one branch for integer ALU ops (`O_ADD..O_NOT`).
     if t.op >= O_FCMP {
+        if t.op == O_MULHU || t.op == O_MULHS {
+            if is_int(t.ty) && !is_vec(t.ty) && t.ty != T_I128 {
+                let ca = int_bits(b, t.a);
+                let cb = int_bits(b, t.b);
+                let m = width_mask(t.ty, ptr);
+                if ca.is_some() && cb.is_some() {
+                    let r = le::mul_high(t.op == O_MULHS, ca.unwrap(), cb.unwrap(), type_bits(t.ty, ptr));
+                    b.insts[i as usize] = iconst(t.ty, r);
+                } else if ca.is_some() && ((ca.unwrap() & m) == 0 || t.op == O_MULHU && (ca.unwrap() & m) == 1) || cb.is_some() && ((cb.unwrap() & m) == 0 || t.op == O_MULHU && (cb.unwrap() & m) == 1) {
+                    b.insts[i as usize] = iconst(t.ty, 0);
+                }
+            }
+            return VNONE;
+        }
         if t.op > O_INTTOPTR && t.op != O_FMA && t.op != O_FSQRT {
             return VNONE;
         }
@@ -36738,7 +37572,7 @@ pub(package) const fn param_twins(b: &mut Body, ptr: u32) bool {
 // The range entry parameter `v` of `b` holds for the whole call (`Body.ranges`): whether it is a
 // signed one, its least and its greatest value in the parameter's width. None for another value.
 const fn param_range(b: &Body, v: Value) Option<(bool, u64, u64)> {
-    if b.ranges.len() == 0 {
+    if b.ranges.len() == 0 || b.type_of(v) == T_I128 {
         return None;
     }
     let k = entry_param(b, v);
@@ -41334,7 +42168,7 @@ pub(package) fn duplicates(
         for f in firsts.iter() {
             let c = (*f) as usize;
             let o = p.syms[owner[c] as usize];
-            if level[c] == level[k] && shape[c] == shape[k] && always[c] == always[k] && sole[c] == sole[k] && bunit[c] == bunit[k] && unit[c] == unit[k] && o.linkage == a.linkage && o.sect == a.sect && o.used == a.used && o.noinline == a.noinline && o.cold == a.cold && o.sec == a.sec && o.internal == a.internal && o.pkg_internal == a.pkg_internal && o.ext == a.ext && bodies[c].same(
+            if level[c] == level[k] && shape[c] == shape[k] && always[c] == always[k] && sole[c] == sole[k] && bunit[c] == bunit[k] && unit[c] == unit[k] && o.linkage == a.linkage && o.sect == a.sect && o.used == a.used && o.no_retain == a.no_retain && o.noinline == a.noinline && o.cold == a.cold && o.sec == a.sec && o.internal == a.internal && o.pkg_internal == a.pkg_internal && o.ext == a.ext && bodies[c].same(
                 &bodies[k],
             ) {
                 d = c as u32;

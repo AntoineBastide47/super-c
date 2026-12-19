@@ -2615,7 +2615,7 @@ extend Gen {
         wa::encode(&self.me, &mut self.enc);
         let ty = o.type_index(&self.enc);
         let mut fl = ast::pick(ps.linkage == SL_GLOBAL && !self.local, wo::F_HIDDEN, wo::F_LOCAL);
-        if ps.used {
+        if ps.used && !ps.no_retain {
             fl |= wo::F_NO_STRIP;
         }
         let mut f = wo::WFunc {
@@ -6130,7 +6130,7 @@ extend Gen {
             align_log2: d.align_log2,
             bytes: Vector::<u8>::with_capacity(d.size as usize),
             rels: Vector::<wo::WRel>::new(),
-            retain: ps.used,
+            retain: ps.used && !ps.no_retain,
         };
         let bs = p.data_bytes(&d);
         g.bytes.extend_from_slice(bs);
@@ -6164,7 +6164,7 @@ extend Gen {
         } else {
             wo::F_LOCAL
         };
-        if ps.used {
+        if ps.used && !ps.no_retain {
             fl |= wo::F_NO_STRIP;
         }
         o.define_data(k, fl, g);

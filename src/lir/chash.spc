@@ -165,7 +165,7 @@ pub(package) const fn sym_hash(h: &mut Hash128, pk: &Package, s: u32) {
     let y = pk.syms[s as usize];
     h.s(pk.spell(y.name));
     h.w(
-        y.kind as u64 | y.linkage as u64 << 8 | y.fx as u64 << 16 | y.alloc as u64 << 24 | y.used as u64 << 32 | y.noinline as u64 << 33 | y.always as u64 << 34 | y.cold as u64 << 35 | y.sec as u64 << 36 | y.own as u64 << 37 | y.internal as u64 << 38 | y.ext as u64 << 39 | (y.unit != NONE) as u64 << 40 | (y.def != NONE) as u64 << 41 | (y.sig != NONE) as u64 << 42 | y.pkg_internal as u64 << 43 | y.rare_callee as u64 << 44 | y.hot as u64 << 45,
+        y.kind as u64 | y.linkage as u64 << 8 | y.fx as u64 << 16 | y.alloc as u64 << 24 | y.used as u64 << 32 | y.noinline as u64 << 33 | y.always as u64 << 34 | y.cold as u64 << 35 | y.sec as u64 << 36 | y.own as u64 << 37 | y.internal as u64 << 38 | y.ext as u64 << 39 | (y.unit != NONE) as u64 << 40 | (y.def != NONE) as u64 << 41 | (y.sig != NONE) as u64 << 42 | y.pkg_internal as u64 << 43 | y.rare_callee as u64 << 44 | y.hot as u64 << 45 | y.no_retain as u64 << 46,
     );
     h.w(y.esc);
     h.w(y.wargs);

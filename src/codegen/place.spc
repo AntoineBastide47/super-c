@@ -2098,7 +2098,7 @@ extend Core {
         if tls {
             fl |= ob::SF_TLS;
         }
-        if ps.used {
+        if ps.used && !ps.no_retain {
             fl |= ob::SF_USED;
         }
         if sec == ob::NOSEC {
@@ -2385,7 +2385,8 @@ extend Core {
     }
 
     pub(package) const fn ret_in_vreg(self: &Self, v: Value) bool {
-        return self.va[self.vx(v) as usize].reg != NOREG && self.self_lay.whole_vreg(self.self_lay.ret, self.vt(v));
+        let va = self.va[self.vx(v) as usize];
+        return (va.reg != NOREG || va.home == H_REMAT) && self.self_lay.whole_vreg(self.self_lay.ret, self.vt(v));
     }
 
     pub(package) const fn plan_reg(self: &Self, x: u32) u8 {
@@ -2981,7 +2982,7 @@ pub(package) fn text_section(o: &mut ob::Obj, p: &Package, ps: Sym, cold: str) u
 /// `@used` and `used`.
 pub(package) const fn func_flags(ps: Sym, global: bool, used: bool) u8 {
     return ob::SF_FUNC | ast::pick(ps.linkage == SL_GLOBAL && global, ob::SF_GLOBAL, 0) | ast::pick(
-        ps.used && used,
+        ps.used && !ps.no_retain && used,
         ob::SF_USED,
         0,
     );

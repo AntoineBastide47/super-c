@@ -2023,6 +2023,55 @@ extend Code {
         self.modrm_n(reg, m, n);
     }
 
+    /// EVEX register-memory instruction into vector `reg` (`vbroadcastss`/`vbroadcastsd` etc.), `disp8*n`.
+    pub(package) fn evex_rm(
+        self: &mut Self,
+        pfx: u32,
+        mm: u32,
+        op: u32,
+        w: bool,
+        ll: u32,
+        reg: u8,
+        v: u8,
+        m: Mem,
+        n: i32,
+    ) {
+        self.wvec(reg);
+        self.evex_m(pfx, mm, op, w, ll, reg, v, m, n);
+    }
+
+    /// EVEX register-memory instruction with embedded broadcast (`EVEX.b = 1`, `{1toN}`), Tuple1 Scalar (`disp8*n`).
+    pub(package) fn evex_rm_bcst(
+        self: &mut Self,
+        pfx: u32,
+        mm: u32,
+        op: u32,
+        w: bool,
+        ll: u32,
+        reg: u8,
+        v: u8,
+        m: Mem,
+        n: i32,
+    ) {
+        self.wvec(reg);
+        let x = if m.index != NOREG {
+            inv_bit(m.index, 3)
+        } else {
+            1u32
+        };
+        let b = if m.base != RIP && m.base != NOREG {
+            inv_bit(m.base, 3)
+        } else {
+            1u32
+        };
+        self.byte(0x62);
+        self.byte(inv_bit(reg, 3) << 7 | x << 6 | b << 5 | inv_bit(reg, 4) << 4 | mm);
+        self.byte(w as u32 << 7 | inv_vvvv(v) << 3 | 4 | pp_of(pfx));
+        self.byte(ll << 5 | 0x10 | inv_bit(v, 4) << 3);
+        self.byte(op);
+        self.modrm_n(reg, m, n);
+    }
+
     // `rr` (`rm` when `mem`, at `m`) of an SSE operation with a register of xmm16..xmm31: its EVEX.128 form
     // (`evex_form`), the destination its first source too where the legacy form reads it.
     // Legacy SSE operation `op` on xmm0..xmm15 in its VEX form (`vex`): the two-operand forms' destination

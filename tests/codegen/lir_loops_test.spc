@@ -23973,3 +23973,723 @@ b2:
     assert(count(&tp, "load.i32") == 1, tp.as_str());
     let _ = b;
 }
+
+// Guarded versioning of bounded-summand `O_ADDO` reductions (`version_bounded_addo`), widened `u64`
+// speculative accumulation for pure read-only `T_I32` unsigned `O_ADDO` sums (`widen_checked_sum`),
+// `and(vcmp.sgt(x, 0), x) -> vop.max.s` (`vec_and_minmax`), and 4-way outer-loop jamming over strict-order
+// FP inner reductions (`jam` + `rotate_loop` keeping `BLOCK_NOVEC` for SLP).
+@test
+fn checked_sum_versioning_widen_and_minmax_and_fir_jam() {
+    let src = M"(lir ptr 8
+sym @u8_sum fn global noinline
+sym @u32_sum fn global noinline
+sym @cond_sum fn global noinline
+sym @fir4 fn global noinline
+sym @drive_u8 fn global
+sym @drive_u32 fn global
+sym @drive_cond fn global
+sym @drive_fir fn global
+
+fn @u8_sum
+  sig (ptr, i64) -> i32
+  ref p0 1 readonly
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i32 0
+  v4 = iconst.i64 1
+  jmp b1(v2, v3)
+b1(v5: i64, v6: i32):
+  v7 = icmp.ult v5, v1
+  br v7, b2, b5
+b2:
+  v8 = ptradd v0, v5 * 1 inbounds
+  v9 = load.i8 v8 align 0
+  v10 = zext.i32 v9
+  v11, v12 = addo.u.i32 v6, v10
+  br v12, b3, b4
+b3: cold
+  panic "attempt to add with overflow"
+b4:
+  v13 = add.i64 v5, v4
+  jmp b1(v13, v11)
+b5:
+  ret v6
+
+fn @u32_sum
+  sig (ptr, i64) -> i32
+  ref p0 4 readonly
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i32 0
+  v4 = iconst.i64 1
+  jmp b1(v2, v3)
+b1(v5: i64, v6: i32):
+  v7 = icmp.ult v5, v1
+  br v7, b2, b5
+b2:
+  v8 = ptradd v0, v5 * 4 inbounds
+  v9 = load.i32 v8 align 2
+  v10, v11 = addo.u.i32 v6, v9
+  br v11, b3, b4
+b3: cold
+  panic "attempt to add with overflow"
+b4:
+  v12 = add.i64 v5, v4
+  jmp b1(v12, v10)
+b5:
+  ret v6
+
+fn @cond_sum
+  sig (ptr, i64) -> i32
+  ref p0 4 readonly
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i32 0
+  v4 = iconst.i64 1
+  jmp b1(v2, v3)
+b1(v5: i64, v6: i32):
+  v7 = icmp.ult v5, v1
+  br v7, b2, b3
+b2:
+  v8 = ptradd v0, v5 * 4 inbounds
+  v9 = load.i32 v8 align 2
+  v10 = icmp.sgt v9, v3
+  v11 = select.i32 v10, v9, v3
+  v12 = add.i32 v6, v11
+  v13 = add.i64 v5, v4
+  jmp b1(v13, v12)
+b3:
+  ret v6
+
+fn @fir4
+  sig (ptr, ptr, ptr, i64) -> void
+  ref p0 4 readonly
+  ref p1 4 readonly
+  ref p2 4 noalias
+b0(v0: ptr, v1: ptr, v2: ptr, v3: i64):
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  v6 = iconst.i64 16
+  v7 = fconst.f32 0x0
+  jmp b1(v4)
+b1(v8: i64):
+  v9 = icmp.ult v8, v3
+  br v9, b2, b6
+b2:
+  jmp b3(v4, v7)
+b3(v10: i64, v11: f32):
+  v12 = icmp.ult v10, v6
+  br v12, b4, b5
+b4:
+  v13 = add.i64 v8, v10
+  v14 = ptradd v0, v13 * 4
+  v15 = ptradd v1, v10 * 4
+  v16 = load.f32 v14 align 2
+  v17 = load.f32 v15 align 2
+  v18 = fmul.f32 v16, v17
+  v19 = fadd.f32 v11, v18
+  v20 = add.i64 v10, v5
+  jmp b3(v20, v19)
+b5:
+  v21 = ptradd v2, v8 * 4
+  store v11, v21 align 2
+  v22 = add.i64 v8, v5
+  jmp b1(v22)
+b6:
+  ret
+
+fn @drive_u8
+  sig (i64) -> i32
+  slot s0 size 80 align 0
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = iconst.i64 80
+  jmp b1(v2)
+b1(v5: i64):
+  v6 = icmp.ult v5, v4
+  br v6, b2, b3
+b2:
+  v7 = trunc.i8 v5
+  v8 = ptradd v1, v5 * 1
+  store v7, v8 align 0
+  v9 = add.i64 v5, v3
+  jmp b1(v9)
+b3:
+  v10 = call.i32 @u8_sum(v1, v0) : (ptr, i64) -> i32
+  ret v10
+
+fn @drive_u32
+  sig (i64, i32) -> i32
+  slot s0 size 128 align 2
+b0(v0: i64, v1: i32):
+  v2 = slotaddr s0
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i64 32
+  jmp b1(v3)
+b1(v6: i64):
+  v7 = icmp.ult v6, v5
+  br v7, b2, b3
+b2:
+  v8 = trunc.i32 v6
+  v9 = add.i32 v8, v1
+  v10 = ptradd v2, v6 * 4
+  store v9, v10 align 2
+  v11 = add.i64 v6, v4
+  jmp b1(v11)
+b3:
+  v12 = call.i32 @u32_sum(v2, v0) : (ptr, i64) -> i32
+  ret v12
+
+fn @drive_cond
+  sig (i64) -> i32
+  slot s0 size 128 align 2
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = iconst.i64 32
+  v5 = iconst.i32 15
+  jmp b1(v2)
+b1(v6: i64):
+  v7 = icmp.ult v6, v4
+  br v7, b2, b3
+b2:
+  v8 = trunc.i32 v6
+  v9 = sub.i32 v8, v5
+  v10 = ptradd v1, v6 * 4
+  store v9, v10 align 2
+  v11 = add.i64 v6, v3
+  jmp b1(v11)
+b3:
+  v12 = call.i32 @cond_sum(v1, v0) : (ptr, i64) -> i32
+  ret v12
+
+fn @drive_fir
+  sig (i64) -> i32
+  slot s0 size 160 align 2
+  slot s1 size 64 align 2
+  slot s2 size 96 align 2
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  v3 = slotaddr s2
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  v6 = iconst.i64 40
+  v7 = iconst.i64 16
+  v8 = fconst.f32 0x3e000000
+  jmp b1(v4)
+b1(v9: i64):
+  v10 = icmp.ult v9, v6
+  br v10, b2, b3(v4)
+b2:
+  v11 = sitofp.f32 v9
+  v12 = fmul.f32 v11, v8
+  v13 = ptradd v1, v9 * 4
+  store v12, v13 align 2
+  v14 = add.i64 v9, v5
+  jmp b1(v14)
+b3(v15: i64):
+  v16 = icmp.ult v15, v7
+  br v16, b4, b5
+b4:
+  v17 = sitofp.f32 v15
+  v18 = fmul.f32 v17, v8
+  v19 = ptradd v2, v15 * 4
+  store v18, v19 align 2
+  v20 = add.i64 v15, v5
+  jmp b3(v20)
+b5:
+  call @fir4(v1, v2, v3, v0) : (ptr, ptr, ptr, i64) -> void
+  v21 = iconst.i32 0
+  jmp b6(v4, v21)
+b6(v22: i64, v23: i32):
+  v24 = icmp.ult v22, v0
+  br v24, b7, b8
+b7:
+  v25 = ptradd v3, v22 * 4
+  v26 = load.f32 v25 align 2
+  v27 = bitcast.i32 v26
+  v28 = xor.i32 v23, v27
+  v29 = add.i64 v22, v5
+  jmp b6(v29, v28)
+b8:
+  ret v23
+)";
+    let mut err = String::new();
+    let before = lparse::parse(src, &mut err).unwrap();
+    let mut after = lparse::parse(src, &mut err).unwrap();
+    after.cpu.vector = 16;
+    after.vops = VOPS_ALL;
+    after.vec_sumw = 0x8CE;
+    let none = Vector::<bool>::new();
+    let full = lu::Budgets {
+        peel: 128,
+        partial: 48,
+        version: 64,
+        version_checks: 8,
+        unswitch: 32,
+        rotate: 48,
+        vector: 2,
+        interleave: 2,
+        fin: 64,
+    };
+    lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: full });
+    let mut v = verify::Verifier::new();
+    for i in 0..after.syms.len() {
+        let s = after.syms[i];
+        if s.def != NONE && s.kind == SK_FUNC {
+            assert(v.check(&after, after.spell(s.name), &after.bodies[s.def as usize]), v.err.as_str());
+        }
+    }
+    let tu8 = text_of(&after, "u8_sum");
+    assert(tu8.contains("vsumw.v4i32") && tu8.contains("16843009"), tu8.as_str());
+    let tu32 = text_of(&after, "u32_sum");
+    assert(tu32.contains("vsumw.v2i64") && tu32.contains("4294967295"), tu32.as_str());
+    let tcond = text_of(&after, "cond_sum");
+    assert(tcond.contains("vop.max.s.v4i32") && !tcond.contains("vcmp."), tcond.as_str());
+    let tfir = text_of(&after, "fir4");
+    assert(tfir.contains("load.v4f32") && tfir.contains("fmul.v4f32") && tfir.contains("fadd.v4f32"), tfir.as_str());
+    for n in [0u64, 1, 7, 16, 33, 65] {
+        let a1: []u64 = [n];
+        same_as(&before, &after, "drive_u8", a1);
+    }
+    for n in [0u64, 1, 5, 16, 21] {
+        let a2: []u64 = [n, 100];
+        same_as(&before, &after, "drive_u32", a2);
+        let ac: []u64 = [n];
+        same_as(&before, &after, "drive_cond", ac);
+        let af: []u64 = [n];
+        same_as(&before, &after, "drive_fir", af);
+    }
+    // Overflow case: `u32_sum` must fall back to the checked scalar loop and panic identically.
+    let ov_args: []u64 = [17, 0x2000_0000];
+    same_outcome(&before, &after, "drive_u32", ov_args, 0, true);
+}
+
+// Explicit-SIMD `while i + 2 <= n` loop over three slices (`a`, `b`, `out`) with an unsigned `addo`
+// counter: unique non-tautological BCE guard counting versions it even under `version_checks: 2`,
+// `offset_test` rewrites the `addo` header test, `args_apart` drops the redundant `i + 2` header IV,
+// and partial unrolling widens the loop body 4x.
+@test
+fn ovf_head_explicit_simd_versions_and_unrolls() {
+    let src = M"(lir ptr 8
+sym @u64_add_xor_v fn global noinline
+sym @drive fn global
+fn @u64_add_xor_v
+  sig (ptr, i64, ptr, i64, ptr, i64) -> void
+b0(v0: ptr, v1: i64, v2: ptr, v3: i64, v4: ptr, v5: i64):
+  v6 = iconst.i64 0
+  v7 = iconst.i64 2
+  jmp b1(v6)
+b1(v8: i64):
+  v9, v10 = addo.u.i64 v8, v7
+  br v10, b11, b2
+b2:
+  v11 = icmp.ule v9, v1
+  br v11, b3, b10
+b3:
+  v12 = icmp.ule v8, v1
+  br v12, b4, b11
+b4:
+  v13 = sub.i64 v1, v8
+  v14 = icmp.ule v7, v13
+  br v14, b5, b11
+b5:
+  v15 = icmp.ule v8, v3
+  br v15, b6, b11
+b6:
+  v16 = sub.i64 v3, v8
+  v17 = icmp.ule v7, v16
+  br v17, b7, b11
+b7:
+  v18 = icmp.ule v8, v5
+  br v18, b8, b11
+b8:
+  v19 = sub.i64 v5, v8
+  v20 = icmp.ule v7, v19
+  br v20, b9, b11
+b9:
+  v21 = ptradd v0, v8 * 8
+  v22 = load.v2i64 v21 align 3
+  v23 = ptradd v2, v8 * 8
+  v24 = load.v2i64 v23 align 3
+  v25 = add.v2i64 v22, v24
+  v26 = xor.v2i64 v25, v24
+  v27 = ptradd v4, v8 * 8
+  store v26, v27 align 3
+  jmp b1(v9)
+b10:
+  ret
+b11: cold
+  panic "bounds"
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 256 align 3
+  slot s1 size 256 align 3
+  slot s2 size 256 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  v3 = slotaddr s2
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  v6 = iconst.i64 32
+  v7 = iconst.i64 3
+  v8 = iconst.i64 7
+  jmp b1(v4)
+b1(v9: i64):
+  v10 = icmp.ult v9, v6
+  br v10, b2, b3
+b2:
+  v11 = mul.i64 v9, v7
+  v12 = add.i64 v11, v8
+  v13 = ptradd v1, v9 * 8
+  store v11, v13 align 3
+  v14 = ptradd v2, v9 * 8
+  store v12, v14 align 3
+  v15 = ptradd v3, v9 * 8
+  store v4, v15 align 3
+  v16 = add.i64 v9, v5
+  jmp b1(v16)
+b3:
+  call @u64_add_xor_v(v1, v0, v2, v0, v3, v0) : (ptr, i64, ptr, i64, ptr, i64) -> void
+  jmp b4(v4, v4)
+b4(v17: i64, v18: i64):
+  v19 = icmp.ult v17, v0
+  br v19, b5, b6
+b5:
+  v20 = ptradd v3, v17 * 8
+  v21 = load.i64 v20 align 3
+  v22 = xor.i64 v18, v21
+  v23 = add.i64 v17, v5
+  jmp b4(v23, v22)
+b6:
+  ret v18
+)";
+    let mut err = String::new();
+    let before = lparse::parse(src, &mut err).unwrap();
+    let mut after = lparse::parse(src, &mut err).unwrap();
+    after.cpu.vector = 16;
+    after.vops = VOPS_ALL;
+    after.postinc = true;
+    let none = Vector::<bool>::new();
+    let tight = lu::Budgets {
+        peel: 128,
+        partial: 48,
+        version: 64,
+        version_checks: 2,
+        unswitch: 32,
+        rotate: 48,
+        vector: 2,
+        interleave: 2,
+        fin: 64,
+    };
+    lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: tight });
+    let mut v = verify::Verifier::new();
+    for i in 0..after.syms.len() {
+        let s = after.syms[i];
+        if s.def != NONE && s.kind == SK_FUNC {
+            assert(v.check(&after, after.spell(s.name), &after.bodies[s.def as usize]), v.err.as_str());
+        }
+    }
+    let t = text_of(&after, "u64_add_xor_v");
+    assert(count(&t, "add.v2i64") >= 4, t.as_str());
+    for n in [0u64, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 32] {
+        let args: []u64 = [n];
+        same_as(&before, &after, "drive", args);
+    }
+}
+
+// Outer-loop FP reduction jam (`jam_factor`) widens to 2x target vector width (`2*v4f32` on 16B,
+// `2*v8f32` on 32B) and post-SLP partial unroll (`unroll_slp`) unrolls the inner loop 4x, packing
+// scalar tap loads into vector loads on post-increment NEON targets.
+@test
+fn fir_outer_jam_and_post_slp_unroll() {
+    let src = M"(lir ptr 8
+sym @fir fn global noinline
+sym @drive fn global
+fn @fir
+  sig (ptr, ptr, ptr, i64, i64) -> void
+  ref p0 4 readonly
+  ref p1 4 readonly
+  ref p2 4 noalias
+b0(v0: ptr, v1: ptr, v2: ptr, v3: i64, v4: i64):
+  v5 = iconst.i64 0
+  v6 = iconst.i64 1
+  v7 = fconst.f32 0x0
+  jmp b1(v5)
+b1(v8: i64):
+  v9 = icmp.ult v8, v3
+  br v9, b2(v5, v7), b5
+b2(v10: i64, v11: f32):
+  v12 = icmp.ult v10, v4
+  br v12, b3, b4
+b3:
+  v13 = add.i64 v8, v10
+  v14 = ptradd v0, v13 * 4
+  v15 = load.f32 v14 align 2
+  v16 = ptradd v1, v10 * 4
+  v17 = load.f32 v16 align 2
+  v18 = fmul.f32 v15, v17
+  v19 = fadd.f32 v11, v18
+  v20 = add.i64 v10, v6
+  jmp b2(v20, v19)
+b4:
+  v21 = ptradd v2, v8 * 4
+  store v11, v21 align 2
+  v22 = add.i64 v8, v6
+  jmp b1(v22)
+b5:
+  ret
+fn @drive
+  sig (i64, i64) -> i32
+  slot s0 size 256 align 2
+  slot s1 size 128 align 2
+  slot s2 size 128 align 2
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = slotaddr s1
+  v4 = slotaddr s2
+  v5 = iconst.i64 0
+  v6 = iconst.i64 1
+  v7 = iconst.i64 64
+  v8 = iconst.i64 32
+  v9 = fconst.f32 0x3e000000
+  v10 = fconst.f32 0x3d800000
+  jmp b1(v5)
+b1(v11: i64):
+  v12 = icmp.ult v11, v7
+  br v12, b2, b3(v5)
+b2:
+  v13 = sitofp.f32 v11
+  v14 = fmul.f32 v13, v9
+  v15 = ptradd v2, v11 * 4
+  store v14, v15 align 2
+  v16 = add.i64 v11, v6
+  jmp b1(v16)
+b3(v17: i64):
+  v18 = icmp.ult v17, v8
+  br v18, b4, b5
+b4:
+  v19 = sitofp.f32 v17
+  v20 = fmul.f32 v19, v10
+  v21 = ptradd v3, v17 * 4
+  store v20, v21 align 2
+  v22 = add.i64 v17, v6
+  jmp b3(v22)
+b5:
+  call @fir(v2, v3, v4, v0, v1) : (ptr, ptr, ptr, i64, i64) -> void
+  v23 = iconst.i32 0
+  jmp b6(v5, v23)
+b6(v24: i64, v25: i32):
+  v26 = icmp.ult v24, v0
+  br v26, b7, b8
+b7:
+  v27 = ptradd v4, v24 * 4
+  v28 = load.f32 v27 align 2
+  v29 = bitcast.i32 v28
+  v30 = xor.i32 v25, v29
+  v31 = add.i64 v24, v6
+  jmp b6(v31, v30)
+b8:
+  ret v25
+)";
+    let mut err = String::new();
+    let before = lparse::parse(src, &mut err).unwrap();
+    let none = Vector::<bool>::new();
+    let full = lu::Budgets {
+        peel: 128,
+        partial: 48,
+        version: 64,
+        version_checks: 8,
+        unswitch: 32,
+        rotate: 48,
+        vector: 2,
+        interleave: 2,
+        fin: 64,
+    };
+    // 16B ARM64-like target: 8-output jam (`2*v4f32`), 4x inner unroll, packed `load.v4f32` + `vextract`.
+    let mut a16 = lparse::parse(src, &mut err).unwrap();
+    a16.cpu.vector = 16;
+    a16.vops = VOPS_ALL;
+    a16.postinc = true;
+    lrun::optimize(&mut a16, &none, lopt::Config { inline: il::SPEED, loops: full });
+    let mut v = verify::Verifier::new();
+    for i in 0..a16.syms.len() {
+        let s = a16.syms[i];
+        if s.def != NONE && s.kind == SK_FUNC {
+            assert(v.check(&a16, a16.spell(s.name), &a16.bodies[s.def as usize]), v.err.as_str());
+        }
+    }
+    let t16 = text_of(&a16, "fir");
+    assert(t16.contains("vextract.3.f32") && count(&t16, "fmul.v4f32") >= 8, t16.as_str());
+    // 32B AVX2-like target: 16-output jam (`2*v8f32`), 4x inner unroll keeping scalar tap loads.
+    let mut a32 = lparse::parse(src, &mut err).unwrap();
+    a32.cpu.vector = 32;
+    a32.vops = VOPS_ALL;
+    a32.postinc = false;
+    lrun::optimize(&mut a32, &none, lopt::Config { inline: il::SPEED, loops: full });
+    for i in 0..a32.syms.len() {
+        let s = a32.syms[i];
+        if s.def != NONE && s.kind == SK_FUNC {
+            assert(v.check(&a32, a32.spell(s.name), &a32.bodies[s.def as usize]), v.err.as_str());
+        }
+    }
+    let t32 = text_of(&a32, "fir");
+    assert(count(&t32, "fmul.v8f32") >= 8, t32.as_str());
+    for pair in [(0u64, 0u64), (1, 1), (7, 3), (8, 4), (9, 5), (16, 16), (17, 17)] {
+        let args: []u64 = [pair.0, pair.1];
+        same_as(&before, &a16, "drive", args);
+        same_as(&before, &a32, "drive", args);
+    }
+}
+
+// An interleaved vector reduction (`nv > 1`) fuses its 1-vector tail loop so the combined vector
+// accumulator flows into the 1-vector loop and only one horizontal reduction runs after both loops.
+@test
+fn interleaved_reduction_fuses_vector_tail_to_one_horizontal_reduce() {
+    let src = M"(lir ptr 8
+sym @sum fn global noinline
+sym @drive fn global
+fn @sum
+  sig (ptr, i64) -> i32
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = iconst.i32 0
+  jmp b1(v2, v4)
+b1(v5: i64, v6: i32):
+  v7 = icmp.ult v5, v1
+  br v7, b2, b3
+b2:
+  v8 = ptradd v0, v5 * 4
+  v9 = load.i32 v8 align 2
+  v10 = add.i32 v6, v9
+  v11 = add.i64 v5, v3
+  jmp b1(v11, v10)
+b3:
+  ret v6
+fn @drive
+  sig (i64) -> i32
+  slot s0 size 256 align 2
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = iconst.i64 64
+  v5 = iconst.i32 7
+  jmp b1(v2)
+b1(v6: i64):
+  v7 = icmp.ult v6, v4
+  br v7, b2, b3
+b2:
+  v8 = trunc.i32 v6
+  v9 = mul.i32 v8, v5
+  v10 = add.i32 v9, v5
+  v11 = ptradd v1, v6 * 4
+  store v10, v11 align 2
+  v12 = add.i64 v6, v3
+  jmp b1(v12)
+b3:
+  v13 = call.i32 @sum(v1, v0) : (ptr, i64) -> i32
+  ret v13
+)";
+    let (b, a) = optimized_for(src, VECTOR, 16, VOPS_ALL);
+    let t = text_of(&a, "sum");
+    assert(t.contains("add.v4i32"), t.as_str());
+    assert_eq(count(&t, "vop.reduce_add"), 1);
+    let trips: [u64; 22] = [0, 1, 2, 3, 4, 5, 7, 8, 12, 15, 16, 17, 19, 20, 23, 24, 31, 32, 35, 36, 48, 63];
+    for n in trips {
+        let args: []u64 = [n];
+        same_as(&b, &a, "drive", args);
+    }
+}
+
+// A bounded non-strict `<=u` slice-range end check (`zext((x & 511) + 512) <=u len` and
+// `zext((x & 127) << 2) <=u len`) hoists out of a loop via `cap_const` (`O_ADD`, `O_SHL`) and `checks`.
+@test
+fn bounded_slice_range_end_check_hoists_out_of_loop() {
+    let src = M"(lir ptr 8
+sym @work fn global noinline
+sym @scan fn global
+sym @drive fn global
+fn @work
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 3
+  v2 = add.i64 v0, v1
+  ret v2
+fn @scan
+  sig (ptr, i64, i64) -> i64
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i32 511
+  v6 = iconst.i32 512
+  v7 = iconst.i32 127
+  v8 = iconst.i32 2
+  jmp b1(v3, v3)
+b1(v9: i64, v10: i64):
+  v11 = icmp.ult v9, v1
+  br v11, b2, b6
+b2:
+  v12 = ptradd v0, v9 * 4
+  v13 = load.i32 v12 align 2
+  v14 = and.i32 v13, v5
+  v15 = add.i32 v14, v6
+  v16 = zext.i64 v15
+  v17 = icmp.ule v16, v2
+  br v17, b3, b5
+b3:
+  v18 = and.i32 v13, v7
+  v19 = shl.i32 v18, v8
+  v20 = zext.i64 v19
+  v21 = icmp.ule v20, v2
+  br v21, b4, b5
+b4:
+  v22 = call.i64 @work(v16) : (i64) -> i64
+  v23 = add.i64 v10, v22
+  v24 = add.i64 v9, v4
+  jmp b1(v24, v23)
+b5: cold
+  panic "slice range out of bounds"
+b6:
+  ret v10
+fn @drive
+  sig (i64, i64) -> i64
+  slot s0 size 64 align 2
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i64 16
+  v6 = iconst.i32 97
+  jmp b1(v3)
+b1(v7: i64):
+  v8 = icmp.ult v7, v5
+  br v8, b2, b3
+b2:
+  v9 = trunc.i32 v7
+  v10 = mul.i32 v9, v6
+  v11 = ptradd v2, v7 * 4
+  store v10, v11 align 2
+  v12 = add.i64 v7, v4
+  jmp b1(v12)
+b3:
+  v13 = call.i64 @scan(v2, v0, v1) : (ptr, i64, i64) -> i64
+  ret v13
+)";
+    let (b, a) = optimized(src, VERSION);
+    let t = text_of(&a, "scan");
+    assert(t.contains("iconst.i64 1023") && (t.contains("icmp.ule") || t.contains("icmp.uge")), t.as_str());
+    for pair in [(0u64, 0u64), (16, 1023), (16, 2048)] {
+        let args: []u64 = [pair.0, pair.1];
+        same_as(&b, &a, "drive", args);
+    }
+    let bad: []u64 = [16, 600];
+    same_outcome(&b, &a, "drive", bad, 0, true);
+}

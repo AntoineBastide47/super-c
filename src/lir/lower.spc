@@ -3556,6 +3556,19 @@ extend Lower {
         let mut rt = TYPE_NONE;
         let y = Lower::resolved(c, b.module, b.local(l).ty, &mut rm, &mut rt);
         if y.kind != TypeKind::TYPE_BUILTIN {
+            let ck = c.mg.c128_kind(rm, rt);
+            if ck != 0 {
+                let sg = ck == 1;
+                for e in 0..b.entry_ranges.len() / 3 {
+                    if b.entry_ranges[3 * e] >> 1 == l as u64 && (b.entry_ranges[3 * e] & 1) == sg as u64 {
+                        self.b.ranges.push(k << 1 | sg as u64);
+                        self.b.ranges.push(b.entry_ranges[3 * e + 1]);
+                        self.b.ranges.push(b.entry_ranges[3 * e + 2]);
+                        return;
+                    }
+                }
+                return;
+            }
             let ub = self.enum_bound(c, rm, rt);
             if ub != VNONE {
                 self.b.ranges.push(k << 1);
@@ -3742,9 +3755,10 @@ extend Lower {
             ) == BuiltinType::BT_BOOL {
                 self.b.bools |= 1u64 << ptys.len() as u64;
             }
-            if info.ti.cls == VC_SCALAR && is_int(info.ti.mty) && info.ti.mty != T_I128 {
+            if info.ti.cls == VC_SCALAR && is_int(info.ti.mty) {
                 self.param_range(c, b, l, ptys.len() as u64);
             }
+            let pk_idx = ptys.len() as u64;
             ptys.push(self.param_code(c, b.module, b.local(l).ty, info.ti));
             if info.ti.cls == VC_SCALAR {
                 etys.push(info.ti.mty);
@@ -3767,6 +3781,47 @@ extend Lower {
                     self.owned_of_type(c, b.module, b.local(l).ty, self.b.refs.len() as u64, false);
                 }
             }
+            // For multi-limb `UInt<N>` / `Int<N>` (`N >= 128`, passed by pointer or by-value aggregate),
+            // emit limb-0 range and constant upper-limb `field_ranges` from proved `entry_ranges`.
+            if b.entry_ranges.len() != 0 && (info.ti.cls == VC_MEM || info.ti.cls == VC_SCALAR && info.ti.mty == T_PTR) {
+                let mut wm = b.module;
+                let mut wt = b.local(l).ty;
+                let wy = Lower::resolved(c, wm, wt, &mut wm, &mut wt);
+                if wy.kind == TypeKind::TYPE_REFERENCE {
+                    let _ = Lower::resolved(c, wm, wy.as_data.elem, &mut wm, &mut wt);
+                }
+                let (wk, wbits) = c.mg.wide_int_info(wm, wt);
+                if wk != 0 && wbits >= 128 && wbits <= 1024 {
+                    let sg = wk == 1;
+                    let nlimbs = (wbits + 63) / 64;
+                    for e in 0..b.entry_ranges.len() / 3 {
+                        if b.entry_ranges[3 * e] >> 1 == l as u64 && (b.entry_ranges[3 * e] & 1) == sg as u64 {
+                            let lo = b.entry_ranges[3 * e + 1];
+                            let hi = b.entry_ranges[3 * e + 2];
+                            let h0 = pk_idx << 40 | T_I64 as u64 << 1 | sg as u64;
+                            self.b.field_ranges.push(h0);
+                            self.b.field_ranges.push(lo);
+                            self.b.field_ranges.push(hi);
+                            let upper_const = if !sg || lo as i64 >= 0 {
+                                Some(0u64)
+                            } else if hi as i64 < 0 {
+                                Some(~0u64)
+                            } else {
+                                Option::<u64>::None
+                            };
+                            if let Some(uc) = upper_const {
+                                for j in 1..nlimbs {
+                                    let hj = pk_idx << 40 | (j * 8) as u64 << 8 | T_I64 as u64 << 1;
+                                    self.b.field_ranges.push(hj);
+                                    self.b.field_ranges.push(uc);
+                                    self.b.field_ranges.push(uc);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
             self.b.refs.push(r);
             any_ref = any_ref || r != 0;
             pl.push(l);
@@ -3777,7 +3832,7 @@ extend Lower {
         // Lower proved `ensures` return-value range (`RET_RANGE_LOCAL`) into `Body.ranges` (`RET_RANGE_PARAM`).
         if b.returns == 1 && b.entry_ranges.len() != 0 {
             let rinfo = self.li[0];
-            if rinfo.ti.cls == VC_SCALAR && is_int(rinfo.ti.mty) && rinfo.ti.mty != T_I128 {
+            if rinfo.ti.cls == VC_SCALAR && is_int(rinfo.ti.mty) {
                 for e in 0..b.entry_ranges.len() / 3 {
                     if b.entry_ranges[3 * e] >> 1 == irc::RET_RANGE_LOCAL as u64 {
                         self.b.ranges.push(RET_RANGE_PARAM << 1 | b.entry_ranges[3 * e] & 1);
@@ -7262,6 +7317,19 @@ extend Lower {
                 let (t_arg, f_arg) = ast::pick(rv.c == irc::SIMD_MAX, (args[0], args[1]), (args[1], args[0]));
                 return self.inst(O_VSEL, ti.mty, 0, m, t_arg, f_arg);
             }
+            // Integer saturating add/sub and abs_diff: direct `O_VOP` when the target computes them in
+            // registers (`vec_sat`, `vec_absd`), avoiding backend call and fixed-register overhead.
+            if (rv.c == irc::SIMD_SAT_ADD || rv.c == irc::SIMD_SAT_SUB || rv.c == irc::SIMD_ABS_DIFF) && is_vec(ti.mty) && is_int(
+                lane_type(ti.mty),
+            ) && args.len() == 2 && type_bytes(ti.mty, 8) >= 16 && type_bytes(ti.mty, 8) <= 32 && self.vty(args[0]) == ti.mty && self.vty(
+                args[1],
+            ) == ti.mty {
+                let lb = type_bytes(lane_type(ti.mty), 8);
+                let mask = ast::pick(rv.c == irc::SIMD_ABS_DIFF, self.pkg.vec_absd, self.pkg.vec_sat);
+                if lb <= 4 && (mask & lb as u8) != 0 {
+                    return self.vop(code, ti.mty, args[0..2], VNONE);
+                }
+            }
             // A narrow result of a signed type comes back sign-extended, as the entry's own signature says.
             let ret = ret_code(c, b.module, rv.target, ti.mty);
             if chunks > 1 {
@@ -7694,6 +7762,21 @@ extend Lower {
             if k.is_some() && k.unwrap() == 0 {
                 self.memset0(dst, ei.size * n as u32);
                 return true;
+            }
+            // A repeated scalar of 16..=256 bytes (a multiple of 16): one vector splat and 16-byte stores
+            // (so wide `Simd::splat` forwards through registers without a scalar fill loop).
+            if (is_int(ei.mty) && ei.mty != T_I128 || is_float(ei.mty)) && n >= 2 && n <= 256 {
+                let total = ei.size * n as u32;
+                if total >= 16 && (total & 15) == 0 && total <= 256 {
+                    let vt = vec_type(ei.mty, 16 / ei.size);
+                    let sv = self.inst(O_SPLAT, vt, 0, fv, VNONE, VNONE);
+                    let mut off: u32 = 0;
+                    while off < total {
+                        self.store(sv, dst, off, true);
+                        off += 16;
+                    }
+                    return true;
+                }
             }
         }
         if n <= 16 {
@@ -11199,8 +11282,14 @@ extend Lower {
             let ss = unsafe (*ua).str_span;
             let spec = Lower::p(c).modules.at(m as usize).source.as_str().slice(ss.start as usize, ss.end as usize);
             self.pkg.set_section(s, spec);
-        } else if a.attr_of(n, AttrKind::ATTR_USED) != null || a.attr_of(n, AttrKind::ATTR_EXPORT) != null {
+        } else if a.attr_of(n, AttrKind::ATTR_USED) != null {
             self.pkg.syms.index_mut(s as usize).used = true;
+            self.pkg.syms.index_mut(s as usize).no_retain = false;
+        } else if a.attr_of(n, AttrKind::ATTR_EXPORT) != null {
+            self.pkg.syms.index_mut(s as usize).used = true;
+            if Lower::p(c).is_rt(m) {
+                self.pkg.syms.index_mut(s as usize).no_retain = true;
+            }
         }
         // C reaches an `@export` or `@used` item by name: its values may cross to code built apart.
         if a.attr_of(n, AttrKind::ATTR_USED) != null || a.attr_of(n, AttrKind::ATTR_EXPORT) != null {

@@ -2301,6 +2301,17 @@ extend Gen {
             VSCR_SYSV
         } & ~iclob;
         self.vec_homes();
+        for x in 0..ni {
+            if b.insts[x].op != O_WCONST {
+                continue;
+            }
+            let mut zero = false;
+            if !self.cr.vmem[x] && self.wconst_imm(x as u32, &mut zero) {
+                self.cr.va.index_mut(x).home = H_REMAT;
+            } else {
+                self.cr.lconst[x] = false;
+            }
+        }
         self.upper_marks(n);
         self.cr.want.truncate(0);
         let vw = lv::WANT_V | if !self.win {
@@ -2314,13 +2325,14 @@ extend Gen {
             let t = self.cr.xty(x as u32);
             let d = self.cr.lv.def_blk[x];
             let mut w: u8 = 0;
+            let remat_v = x < ni && self.cr.va[x].home == H_REMAT;
             // A ymm register keeps only its low 16 bytes across a call (Microsoft x64's xmm6..xmm15).
-            if self.in_reg(t) && type_bytes(t, 8) >= 8 && x < nv && !self.cr.vmem[x] && d != NONE && self.cr.lv.pos[d as usize] != NONE && (self.cr.lv.end[x] > self.cr.lv.pos[d as usize] || x >= ni && d != 0) {
+            if self.in_reg(t) && type_bytes(t, 8) >= 8 && x < nv && !self.cr.vmem[x] && !(remat_v && !self.cr.lconst[x]) && d != NONE && self.cr.lv.pos[d as usize] != NONE && (self.cr.lv.end[x] > self.cr.lv.pos[d as usize] || x >= ni && d != 0) {
                 w = if self.win && type_bytes(t, 8) == 16 || !self.crosses_call(x as u32, true) {
                     vw
                 } else {
                     lv::WANT_V | lv::WANT_SCRATCH
-                };
+                } | ast::pick(remat_v, lv::WANT_REMAT, 0u8);
             }
             if !in_mem(t) && d != NONE && self.cr.lv.pos[d as usize] != NONE && !(x < ni && self.remat_inst(x as u32) && !self.cr.lconst[x]) {
                 let past = self.cr.lv.end[x] > self.cr.lv.pos[d as usize] || x >= ni && x < nv && d != 0;
@@ -3676,6 +3688,9 @@ extend Gen as RegGen {
             self.mov_imm(r, i.b as u64 << 32 | i.a as u64, type_bytes(t, self.cr.ptr));
         } else if i.op == O_FCONST {
             self.fconst(r, t == T_F64, i.b as u64 << 32 | i.a as u64);
+        } else if i.op == O_WCONST {
+            let ok = self.wconst_imm_into(v, r);
+            assert(ok, "x64gen: unrematerializable vector constant");
         } else if i.op == O_SLOTADDR && self.cr.salias[i.a as usize] != NONE {
             let (b, o) = self.slot_mem(i.a, 0);
             self.c.lea(r, x::at(b, o as i32));
@@ -4590,7 +4605,9 @@ extend Gen as gc::NativeGen {
 
     fn ret_vreg_x(self: &mut Self, t: Inst, pa: ab::Part) {
         let ra = self.cr.va[self.cr.vx(t.a) as usize].reg;
-        if ra != V0 + pa.reg {
+        if ra == NOREG {
+            self.materialize(t.a, V0 + pa.reg);
+        } else if ra != V0 + pa.reg {
             self.c.vmov(pa.reg, ra - V0);
         }
     }
@@ -4607,9 +4624,11 @@ extend Gen as gc::NativeGen {
         if (rt & AGG) != 0 {
             let np = b.pool[b.sig as usize];
             self.materialize(VPARAM | b.blocks[0].param_start + np, x::RAX);
-        } else if self.cr.va[self.cr.vx(t.a) as usize].reg != NOREG && self.in_reg(self.cr.vt(t.a)) {
+        } else if self.in_reg(self.cr.vt(t.a)) && (self.cr.va[self.cr.vx(t.a) as usize].reg != NOREG || self.cr.va[self.cr.vx(
+            t.a,
+        ) as usize].home == H_REMAT) {
             self.sret_rax();
-            let ra = self.cr.va[self.cr.vx(t.a) as usize].reg;
+            let ra = self.vec_use(t.a, self.vs0);
             self.c.vstore(type_bytes(self.cr.vt(t.a), self.cr.ptr), ra - V0, x::at(x::RAX, 0));
         } else {
             self.sret_rax();
@@ -5100,6 +5119,7 @@ extend Gen {
             0u64,
         ) | ast::pick(self.z512, lv::FOLD_PRED, 0u64);
         self.cr.lv.pred_all = self.z512;
+        self.cr.lv.evex_bcst = self.z512;
         self.cr.lv.pred_max = ast::pick(self.z512, 64u32, 16u32);
         // A compilation again (`again`: without shrink-wrapping, or with far branches) keeps the relays, the
         // canary and the analysis of the body but its layout.
@@ -12423,13 +12443,34 @@ extend Gen {
 
     // AVX-512 operation `w` (`evex_of_op`) of 64-byte vectors `xv` and `yv` (VNONE for one operand: `neg`
     // subtracts from 0, `not` is `vpternlogd` of the operand alone, `fneg` xors the sign bits) into `i`: the
-    // three-operand EVEX.512 form.
-    fn zmm_reg(self: &mut Self, w: u32, op: u8, lt: u8, i: u32, xv: Value, yv: Value) {
+    // three-operand EVEX.512 form, or EVEX embedded broadcast `{1toN}` when one operand is a folded splat of a load.
+    fn zmm_reg(self: &mut Self, w: u32, op: u8, lt: u8, i: u32, xv0: Value, yv0: Value) {
         let ew = w >> 24 != 0;
         let pfx = w >> 16 & 0xFF;
         let mm = w >> 8 & 0xFF;
         let opc = w & 0xFF;
+        let mut xv = xv0;
+        let mut yv = yv0;
+        if yv != VNONE && (xv & (VPARAM | VFLAG)) == 0 && self.cr.lv.pfold[xv as usize] && self.cr.b().insts[xv as usize].op == O_SPLAT {
+            let tmp = xv;
+            xv = yv;
+            yv = tmp;
+        }
         let rx = self.vec_use(xv, self.vs0) - V0;
+        if yv != VNONE && (yv & (VPARAM | VFLAG)) == 0 && self.cr.lv.pfold[yv as usize] && self.cr.b().insts[yv as usize].op == O_SPLAT {
+            let ld_v = self.cr.b().insts[yv as usize].a;
+            let lti = self.cr.b().insts[ld_v as usize];
+            let mut rs: u32 = NONE;
+            let mut radd: i64 = 0;
+            let m = self.mem_at(lti.a, lti.c as i32, &mut rs, &mut radd);
+            let mut r = self.def_shared(i, xv);
+            if r == NOREG {
+                r = self.vec_def(i);
+            }
+            self.c.evex_rm_bcst(pfx, mm, opc, ew, 2, r - V0, rx, m, type_bytes(lt, 8) as i32);
+            self.mem_rel(rs, radd);
+            return;
+        }
         if yv == VNONE {
             let rd = self.vec_def(i) - V0;
             let s = self.vs1 - V0;
@@ -12668,8 +12709,18 @@ extend Gen {
         let lt = lane_type(t.ty);
         let eb = type_bytes(lt, 8);
         if type_bytes(t.ty, 8) == 64 && self.in_reg(t.ty) {
-            // AVX-512: `vbroadcastss`/`vbroadcastsd` of a float's register; `vpbroadcastb`/`w`/`d`/`q` of
-            // an integer's general register (EVEX.512.66.0F38 18/19 and 7A/7B/7C).
+            // AVX-512: `vbroadcastss`/`vbroadcastsd` of a float's memory (`FOLD_LDOP`) or register;
+            // `vpbroadcastb`/`w`/`d`/`q` of an integer's general register (EVEX.512.66.0F38 18/19 and 7A/7B/7C).
+            if is_float(lt) && self.ld_folded(t.a) {
+                let lti = self.cr.b().insts[t.a as usize];
+                let mut rs: u32 = NONE;
+                let mut radd: i64 = 0;
+                let m = self.mem_at(lti.a, lti.c as i32, &mut rs, &mut radd);
+                let rd = self.vec_def(i) - V0;
+                self.c.evex_rm(0x66, 2, 0x18 + (lt == T_F64) as u32, lt == T_F64, 2, rd, 0, m, eb as i32);
+                self.mem_rel(rs, radd);
+                return;
+            }
             let rs = self.reg(t.a);
             let rd = self.vec_def(i) - V0;
             if is_float(lt) {
@@ -12681,8 +12732,18 @@ extend Gen {
             return;
         }
         if type_bytes(t.ty, 8) == 32 && self.in_reg(t.ty) {
-            // AVX2: `vbroadcastss`/`vbroadcastsd` of a float's register; an integer moved in (`vmovd`/
-            // `vmovq`), then `vpbroadcastb`/`w`/`d`/`q`.
+            // AVX2: `vbroadcastss`/`vbroadcastsd` of a float's memory (`FOLD_LDOP`) or register; an integer
+            // moved in (`vmovd`/`vmovq`), then `vpbroadcastb`/`w`/`d`/`q`.
+            if is_float(lt) && self.ld_folded(t.a) {
+                let lti = self.cr.b().insts[t.a as usize];
+                let mut rs: u32 = NONE;
+                let mut radd: i64 = 0;
+                let m = self.mem_at(lti.a, lti.c as i32, &mut rs, &mut radd);
+                let rd = self.vec_def(i) - V0;
+                self.c.vex_rm(0x66, 2, 0x18 + (lt == T_F64) as u32, false, true, rd, 0, m);
+                self.mem_rel(rs, radd);
+                return;
+            }
             let rs = self.reg(t.a);
             let rd = self.vec_def(i) - V0;
             if is_float(lt) {
@@ -12749,8 +12810,54 @@ extend Gen {
         self.c.byte(0);
     }
 
-    // Vector `v` in an xmm register: its own, else loaded into `scratch`.
+    // Whether `v` is an all-zero or all-ones register vector constant.
+    const fn wconst_imm(self: &Self, v: Value, is_zero: &mut bool) bool {
+        if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
+            return false;
+        }
+        let b = self.cr.b();
+        let t = b.insts[v as usize];
+        if t.op != O_WCONST || !self.in_reg(t.ty) {
+            return false;
+        }
+        let mut zero = true;
+        let mut ones = true;
+        for k in 0..t.b {
+            let w = b.words[(t.a + k) as usize];
+            zero = zero && w == 0;
+            ones = ones && w == ~0u64;
+        }
+        *is_zero = zero;
+        return zero || ones;
+    }
+
+    // If `v` is an all-zero or all-ones register vector constant, materialize it into `dst`.
+    fn wconst_imm_into(self: &mut Self, v: Value, dst: u8) bool {
+        let mut zero = false;
+        if !self.wconst_imm(v, &mut zero) {
+            return false;
+        }
+        let t = self.cr.b().insts[v as usize];
+        let nb = type_bytes(t.ty, 8);
+        let rd = dst - V0;
+        if !zero && (nb == 64 || rd >= 16) {
+            self.c.vones(nb, rd);
+        } else if nb == 64 {
+            self.c.evex_rr(0x66, 1, 0xEF, false, rd, rd, rd);
+        } else if nb == 32 {
+            self.c.vex_rr(0x66, 1, ast::pick(zero, 0xEFu32, 0x76u32), false, true, rd, rd, rd);
+        } else {
+            self.c.sse_rr(0x66, ast::pick(zero, 0x0FEFu32, 0x0F76u32), rd, rd);
+        }
+        return true;
+    }
+
+    // Vector `v` in an xmm register: its own, else rematerialized or loaded into `scratch`.
     fn vec_use(self: &mut Self, v: Value, scratch: u8) u8 {
+        let r = self.cr.va[self.cr.vx(v) as usize].reg;
+        if r == NOREG && self.wconst_imm_into(v, scratch) {
+            return scratch;
+        }
         return gc::vec_use(self, v, scratch);
     }
 
@@ -14707,7 +14814,8 @@ extend Gen {
         if rf != NOREG {
             self.cr.lock |= bit(rf);
         }
-        let (bv, ov) = if rf == NOREG {
+        let remat_f = rf == NOREG && self.cr.va[self.cr.vx(vv) as usize].home == H_REMAT;
+        let (bv, ov) = if rf == NOREG && !remat_f {
             self.mloc(vv)
         } else {
             (x::RSP, 0i64)
@@ -14726,6 +14834,9 @@ extend Gen {
             // vblendps (VEX.66.0F3A 0C): a bit per 4 bytes takes the fallback's.
             if rf != NOREG {
                 self.c.vex_rr(0x66, 3, 0x0C, false, nb == 32, rd, v, rf - V0);
+            } else if remat_f {
+                let _ = self.wconst_imm_into(vv, t + V0);
+                self.c.vex_rr(0x66, 3, 0x0C, false, nb == 32, rd, v, t);
             } else {
                 self.c.vex_rm(0x66, 3, 0x0C, false, nb == 32, rd, v, x::at(bv, ov as i32));
             }
@@ -14736,6 +14847,8 @@ extend Gen {
             // The fallback's copy first: the result's register may be the fallback's.
             if rf != NOREG {
                 self.c.vmov(t, rf - V0);
+            } else if remat_f {
+                let _ = self.wconst_imm_into(vv, t + V0);
             } else {
                 self.c.vload(16, t, x::at(bv, ov as i32));
             }
@@ -14752,6 +14865,8 @@ extend Gen {
         let rd = self.vec_def(i) - V0;
         if rf != NOREG {
             self.c.vmov(rd, rf - V0);
+        } else if remat_f {
+            let _ = self.wconst_imm_into(vv, rd + V0);
         } else {
             self.c.vload(16, rd, x::at(bv, ov as i32));
         }
@@ -14810,6 +14925,8 @@ extend Gen {
             self.c.byte(31);
             if ri != NOREG {
                 self.c.vex_rr(0x66, 1, 0xEF, false, l, s, s, ri - V0);
+            } else if self.wconst_imm_into(ops[1], self.vs1) {
+                self.c.vex_rr(0x66, 1, 0xEF, false, l, s, s, self.vs1 - V0);
             } else {
                 let (bi, oi) = self.mloc(ops[1]);
                 self.c.vex_rm(0x66, 1, 0xEF, false, l, s, s, x::at(bi, oi as i32));
@@ -14817,8 +14934,10 @@ extend Gen {
             self.c.mov_ri(S1, 1u64 << 33);
             self.c.alu_rr(x::ADD, 8, p, S1);
         } else if ri == NOREG {
-            let (bi, oi) = self.mloc(ops[1]);
-            self.c.vload(ast::pick(l, 32u32, 16), s, x::at(bi, oi as i32));
+            if !self.wconst_imm_into(ops[1], s + V0) {
+                let (bi, oi) = self.mloc(ops[1]);
+                self.c.vload(ast::pick(l, 32u32, 16), s, x::at(bi, oi as i32));
+            }
         } else if ri - V0 == rd || ri - V0 == 4 {
             // The index apart from the result, and in no register whose number means no index (VSIB): vpor.
             self.c.vex_rr(0x66, 1, 0xEB, false, l, s, ri - V0, ri - V0);

@@ -701,6 +701,9 @@ extend Run {
             sc.o.forget();
             let _ = sc.o.run(p, b, true);
         }
+        if sc.o.narrow_ints(p, b, r.cf.loops.vector != 0) {
+            let _ = sc.o.run(p, b, true);
+        }
         if sc.o.split_pairs(p, b) {
             let _ = sc.o.run(p, b, true);
         }
@@ -844,13 +847,17 @@ extend Run {
         // Then the packing of straight-line values into vectors, on the loops' final shape.
         if bu.vector != 0 {
             let form = sc.o.slp(p, b);
-            if rep_on && form.is_some() {
+            let slped = form.is_some();
+            if rep_on && slped {
                 record_slp(p, fn_name, b, &mut rep_batch);
             }
             if straight {
                 pre = form;
             } else if let Some(s) = form {
                 recycle(&mut sc, s);
+            }
+            if slped && bu.partial != 0 && sc.o.unroll_slp_loops(p, b, bu.partial) {
+                let _ = sc.o.run(p, b, true);
             }
         }
         if rep_on {

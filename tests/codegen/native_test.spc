@@ -23937,7 +23937,8 @@ const fn a64_words(obj: &Vector<u8>, mask: u32, val: u32) u32 {
 // A loop that steps a pointer and sums into accumulators holds each of them in one register around the
 // back edge: the step and the sum write over the value they replace (`lv::over_inst`, `lv::Live.three`).
 // arm64 then steps the pointer in its last access (a post-indexed `ldp` and `ldrb`) and accumulates in
-// place (`uadalp` over the accumulator): the two vector copies are the accumulators' first values.
+// place (`uadalp` over the accumulator): each accumulator initializes with `movi #0` directly on the
+// entry edge, leaving zero vector copies.
 // `@u8sum` sums bytes: 32 at a time, then one at a time; it compiles for every native target.
 @test
 fn a_loops_pointer_and_accumulators_keep_their_registers() {
@@ -23988,13 +23989,15 @@ b6(v31: i32):
     assert(object_of(lir, tgt::axis_index("linux", false), x64, 0, &mut obj), "the Linux x86-64 object");
     assert(object_of(lir, tgt::axis_index("windows", false), x64, 0, &mut obj), "the Windows object");
     assert(object_of(lir, tgt::axis_index("linux", false), a64, 0, &mut obj), "the Linux arm64 object");
-    // LDP post-indexed; LDRB post-indexed; ORR Vd.16B, Vn.16B, Vn.16B (a vector copy).
+    // LDP post-indexed; LDRB post-indexed; ORR Vd.16B, Vn.16B, Vn.16B (a vector copy); MOVI Vd.16B, #0.
     let pairs = a64_words(&obj, 0xFFC00000, 0xACC00000);
     let bytes = a64_words(&obj, 0xFFE00C00, 0x38400400);
     let copies = a64_words(&obj, 0xFFE0FC00, 0x4EA01C00);
+    let zeros = a64_words(&obj, 0xFFFFFFE0, 0x4F00E400);
     assert_eq(pairs, 1);
     assert_eq(bytes, 1);
-    assert_eq(copies, 2);
+    assert_eq(copies, 0);
+    assert_eq(zeros, 2);
     if !cli::has_cc() {
         return; // a C driver links it
     }
@@ -35322,4 +35325,162 @@ b2:
     if cli::has_cc() {
         assert_eq(run_native_with(lir, drv, TAIL | OMIT_FP), 0);
     }
+}
+
+// B3: multi-use float splats (from vector lanes or scalars) fold into ARM64 indexed `fmul`/`fmla ...[k]`,
+// AVX2 memory-source `vbroadcastss`/`vbroadcastsd [mem]`, and AVX-512 embedded broadcast `{1toN}`.
+@test
+fn lane_mul_and_evex_broadcast_fold() {
+    let lir16 = M"(lir ptr 8
+sym @a64_lane_mul fn global
+fn @a64_lane_mul
+  sig (ptr, ptr, ptr, f32, f64) -> void
+b0(v0: ptr, v1: ptr, v2: ptr, v3: f32, v4: f64):
+  v5 = load.v4f32 v0 align 2
+  v6 = load.v4f32 v0+16 align 2
+  v7 = load.v4f32 v1 align 2
+  v8 = vextract.2.f32 v7
+  v9 = splat.v4f32 v8
+  v10 = fmul.v4f32 v5, v9
+  v11 = fmul.v4f32 v9, v6
+  v12 = splat.v4f32 v3
+  v13 = vop.fma.v4f32 (v10, v12, v11)
+  v14 = fmul.v4f32 v6, v12
+  v15 = fadd.v4f32 v13, v14
+  store v15, v2 align 2
+  v16 = load.v2f64 v0+32 align 3
+  v17 = load.v2f64 v1+16 align 3
+  v18 = vextract.1.f64 v17
+  v19 = splat.v2f64 v18
+  v20 = fmul.v2f64 v16, v19
+  v21 = splat.v2f64 v4
+  v22 = vop.fma.v2f64 (v21, v16, v20)
+  store v22, v2+16 align 3
+  ret
+)";
+    let linux = tgt::axis_index("linux", false);
+    let a64 = tgt::axis_index("aarch64", true);
+    let x64 = tgt::axis_index("x86_64", true);
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir16, linux, a64, TAIL | OMIT_FP, &mut obj), "a64 lane mul emits");
+    // Must emit indexed `fmul` (`0x0F809000` mask `0xBF80F400`) and `fmla` (`0x0F801000`), zero `dup`.
+    assert(elf_text_count(&obj, 0xBF80F400, 0x0F809000) >= 4u32, "a64 indexed fmul");
+    assert(elf_text_count(&obj, 0xBF80F400, 0x0F801000) >= 2u32, "a64 indexed fmla");
+    assert_eq(elf_text_count(&obj, 0xBFE0FC00, 0x0E000400), 0u32);
+    if cli::has_cc() {
+        let drv = M"(#include <string.h>
+void a64_lane_mul(const void *, const void *, void *, float, double);
+int main(void) {
+  float a[8] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f};
+  double ad[2] = {2.5, -4.0};
+  float b[4] = {0.5f, 1.5f, 2.5f, 3.5f};
+  double bd[2] = {1.25, -3.0};
+  unsigned char in0[48], in1[32], out[32];
+  memcpy(in0, a, 32); memcpy(in0 + 32, ad, 16);
+  memcpy(in1, b, 16); memcpy(in1 + 16, bd, 16);
+  a64_lane_mul(in0, in1, out, 0.25f, 0.5);
+  float rf[4]; double rd[2];
+  memcpy(rf, out, 16); memcpy(rd, out + 16, 16);
+  for (int i = 0; i < 4; i++) {
+    float v10 = a[i] * b[2];
+    float v11 = b[2] * a[4 + i];
+    float want = v10 * 0.25f + v11 + a[4 + i] * 0.25f;
+    if (rf[i] != want) return 1 + i;
+  }
+  for (int i = 0; i < 2; i++) {
+    double want = ad[i] * bd[1] + 0.5 * ad[i];
+    if (rd[i] != want) return 10 + i;
+  }
+  return 0;
+}
+)";
+        assert_eq(run_native_with(lir16, drv, TAIL | OMIT_FP), 0);
+    }
+
+    // x86-64 AVX2: memory-source `vbroadcastss` (`0x18`) and `vbroadcastsd` (`0x19`) via 3-byte VEX `0xC4`.
+    let lir32 = M"(lir ptr 8
+sym @x64_bcst32 fn global
+fn @x64_bcst32
+  sig (ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = load.v8f32 v0 align 2
+  v4 = load.f32 v1+4 align 2
+  v5 = splat.v8f32 v4
+  v6 = fmul.v8f32 v3, v5
+  store v6, v2 align 2
+  v7 = load.v4f64 v0+32 align 3
+  v8 = load.f64 v1+8 align 3
+  v9 = splat.v4f64 v8
+  v10 = fmul.v4f64 v7, v9
+  store v10, v2+32 align 3
+  ret
+)";
+    obj.truncate(0);
+    assert(object_of(lir32, linux, x64, SSE41 | WIDE, &mut obj), "x64 avx2 vbroadcast emits");
+    let (at32, sz32) = elf_text(&obj);
+    let mut has_vbss_mem = false;
+    let mut has_vbsd_mem = false;
+    for k in at32..at32 + sz32 {
+        if k + 4 < at32 + sz32 && obj[k] == 0xC4 && (obj[k + 1] & 0x1F) == 2 && (obj[k + 2] & 0x07) == 5 && (obj[k + 4] & 0xC0) != 0xC0 {
+            if obj[k + 3] == 0x18 {
+                has_vbss_mem = true;
+            }
+            if obj[k + 3] == 0x19 {
+                has_vbsd_mem = true;
+            }
+        }
+    }
+    assert(has_vbss_mem, "x64 avx2 emits memory-source vbroadcastss");
+    assert(has_vbsd_mem, "x64 avx2 emits memory-source vbroadcastsd");
+
+    // x86-64 AVX-512: single-use splat(load) folds into `{1to16}`/`{1to8}` (`EVEX.b = 1`, byte 3 bit 4),
+    // and multi-use splat(load) emits memory-source EVEX `vbroadcastss` (`0x18`).
+    let lir64 = M"(lir ptr 8
+sym @x64_bcst64 fn global
+fn @x64_bcst64
+  sig (ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = load.v16f32 v0 align 2
+  v4 = load.f32 v1+4 align 2
+  v5 = splat.v16f32 v4
+  v6 = fmul.v16f32 v3, v5
+  store v6, v2 align 2
+  v7 = load.v8f64 v0+64 align 3
+  v8 = load.f64 v1+8 align 3
+  v9 = splat.v8f64 v8
+  v10 = fadd.v8f64 v9, v7
+  store v10, v2+64 align 3
+  v11 = load.f32 v1+16 align 2
+  v12 = splat.v16f32 v11
+  v13 = fmul.v16f32 v3, v12
+  v14 = fadd.v16f32 v13, v12
+  store v14, v2+128 align 2
+  ret
+)";
+    obj.truncate(0);
+    assert(object_of(lir64, linux, x64, SSE41 | WIDE | Z512, &mut obj), "x64 avx512 broadcast emits");
+    let (at64, sz64) = elf_text(&obj);
+    let mut has_1to16_mul = false;
+    let mut has_1to8_add = false;
+    let mut has_evex_vbss = false;
+    for k in at64..at64 + sz64 {
+        if k + 5 < at64 + sz64 && obj[k] == 0x62 {
+            let map = obj[k + 1] & 0x0F;
+            let b3 = obj[k + 3];
+            let opc = obj[k + 4];
+            let modrm = obj[k + 5];
+            if map == 1 && (b3 & 0x70) == 0x50 && opc == 0x59 && (modrm & 0xC0) != 0xC0 {
+                has_1to16_mul = true;
+            }
+            if map == 1 && (b3 & 0x70) == 0x50 && opc == 0x58 && (modrm & 0xC0) != 0xC0 {
+                has_1to8_add = true;
+            }
+            if map == 2 && (b3 & 0x70) == 0x40 && opc == 0x18 && (modrm & 0xC0) != 0xC0 {
+                has_evex_vbss = true;
+            }
+        }
+    }
+    assert(has_1to16_mul, "x64 avx512 emits vmulps {1to16}");
+    assert(has_1to8_add, "x64 avx512 emits vaddpd {1to8}");
+    assert(has_evex_vbss, "x64 avx512 emits memory-source vbroadcastss");
 }

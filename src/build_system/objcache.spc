@@ -1,5 +1,5 @@
 // The build cache shared by the build engine and script builds: its base and shared directories
-// (`.prelude` for prelude images, `.prove` for proof records, `.obj` for std native objects), the 128-bit key mix, and the executable
+// (`.prelude` for prelude images, `.prove` for proof records, `.obj` for shared native objects), the 128-bit key mix, and the executable
 // search of PATH. Its retention lives in build_system::build (`sweep`).
 import stdlib;
 import driver_shim as shim;
@@ -49,7 +49,7 @@ pub(package) const PRELUDE_DIR: str<'static> = ".prelude";
 /// The proof records' directory name below the cache base.
 pub(package) const PROVE_DIR: str<'static> = ".prove";
 
-/// The shared std native objects' directory name below the cache base.
+/// The shared native objects' directory name below the cache base.
 pub(package) const OBJ_DIR: str<'static> = ".obj";
 
 /// The directory of the checked prelude images below the cache base, which every project and script
@@ -65,7 +65,7 @@ pub(package) fn prove_dir() String {
     return cache_subdir(PROVE_DIR);
 }
 
-/// The directory of shared content-addressed std native objects below the cache base: empty when
+/// The directory of shared content-addressed native objects below the cache base: empty when
 /// caching or emit caching is disabled (`SC_NO_CACHE` or `SC_NO_EMIT_CACHE`).
 pub(package) fn obj_dir() String {
     let off = stdlib::getenv("SC_NO_EMIT_CACHE");

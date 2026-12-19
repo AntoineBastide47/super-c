@@ -81,17 +81,19 @@ pub(package) fn rm_rf(path: str) {
     let _ = fs::remove_all(path);
 }
 
-// The build cache: ~/.super-c/cache (`objcache::cache_base`), holding two shared directories across all
-// projects and scripts: `.prelude` (checked std prelude images, `driver::prelude_image`) and `.prove`
-// (shared proof records).
+// The build cache: ~/.super-c/cache (`objcache::cache_base`), holding three shared directories across all
+// projects and scripts: `.prelude` (checked std prelude images, `driver::prelude_image`), `.prove`
+// (shared proof records), and `.obj` (shared content-addressed native objects).
 //
 // Retention: a sweep every 30 minutes (`sweep`, which `super-c clean` runs at once) removes stale
-// prelude images (`pimg::sweep`), idle proof records (`sweep_proofs`), and the project's idle build
-// trees (`sweep_project`).
+// prelude images (`pimg::sweep`), idle proof records (`sweep_proofs`), idle or over-cap shared objects
+// (`sweep_objs`), and the project's idle build trees (`sweep_project`).
 
 /// A build tree, link record or binary is removed after this many seconds with no entry changed (a build
 /// refreshes its tree at most daily).
 const TREE_IDLE: i64 = 30 * 86400;
+/// Maximum total bytes retained in the shared native object cache (`obj_dir`).
+const OBJ_CACHE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 /// The sweeps (`sweep`) run at most once per this many seconds.
 const SWEEP_EVERY: i64 = 30 * 60;
 
@@ -124,7 +126,7 @@ pub(package) fn sweep(m: *const mf::Manifest, now: i64, clean: bool) {
     }
     let odir = obj_dir();
     if odir.len() != 0 && (clean || sweep_due(&odir, now)) {
-        sweep_proofs(&odir, now);
+        sweep_objs(&odir, now);
     }
     if m != null && (clean || sweep_due(unsafe (*m).out_dir.as_str(), now)) {
         sweep_project(unsafe &*m, now);
@@ -160,6 +162,66 @@ fn sweep_proofs(dir: str, now: i64) {
         if now - file_mtime(&p) >= idle {
             let _ = fs::unlink(&p);
         }
+    }
+}
+
+/// Delete shared native objects (`obj_dir`) older than TREE_IDLE (or `.tmp` older than TMP_IDLE), then
+/// evict the oldest remaining entries while total size exceeds OBJ_CACHE_MAX_BYTES.
+pub(package) fn sweep_objs(dir: str, now: i64) {
+    sweep_objs_cap(dir, now, OBJ_CACHE_MAX_BYTES);
+}
+
+pub(package) fn sweep_objs_cap(dir: str, now: i64, max_bytes: u64) {
+    let names = list_dir(dir, false).unwrap_or(Vector::<String>::new());
+    let mut live_idx = Vector::<usize>::new();
+    let mut live_sz = Vector::<u64>::new();
+    let mut order = Vector::<u128>::new();
+    let mut total: u64 = 0;
+    for i in 0..names.len() {
+        let n = names.at(i).as_str();
+        if n == ".sweep" {
+            continue;
+        }
+        let p = loader::join2(dir, n);
+        let st = fs::stat(&p);
+        if st.is_err() {
+            continue;
+        }
+        let meta = st.unwrap();
+        let mt = meta.modified_ns / 1_000_000_000;
+        let idle = if n.ends_with(".tmp") {
+            TMP_IDLE
+        } else {
+            TREE_IDLE
+        };
+        if now - mt >= idle {
+            let _ = fs::unlink(&p);
+            continue;
+        }
+        let k = live_idx.len();
+        live_idx.push(i);
+        live_sz.push(meta.size);
+        let mt_u = if mt > 0 {
+            mt as u64
+        } else {
+            0u64
+        };
+        order.push(mt_u as u128 << 64 | k as u64);
+        total = total.saturating_add(meta.size);
+    }
+    if total <= max_bytes {
+        return;
+    }
+    order.sort();
+    for j in 0..order.len() {
+        if total <= max_bytes {
+            break;
+        }
+        let k = (order[j] & 0xFFFF_FFFF_FFFF_FFFF) as usize;
+        let n = names.at(live_idx[k]).as_str();
+        let p = loader::join2(dir, n);
+        let _ = fs::unlink(&p);
+        total = total.saturating_sub(live_sz[k]);
     }
 }
 
@@ -1035,6 +1097,7 @@ fn emit_closure(
         p.std_internals = m.std_internals;
         p.prove_steps = m.prove_steps;
         p.lib_build = m.lib_name.len() != 0 && root == m.lib_root.as_str();
+        p.lib_exports_c = p.lib_build && m.lib_exports_c;
         p.load_user(root, cx.std_dir, cx.target);
     }
     p.opt_report = String::from_str(cx.opt_report);
@@ -2076,7 +2139,7 @@ fn engine_build_i(
         if link_kind == 2 && m.lib_exports_c && !export_flags(&gen, &pdir, cx.target, &mut largs) {
             return 1;
         }
-        let strip = prof.strip && link_kind == 0;
+        let strip = prof.strip && (link_kind == 0 || link_kind == 2 && m.lib_exports_c);
         let mut fp = render_cmd(&largs);
         if link_kind == 1 {
             fp.push_str(" +archive");

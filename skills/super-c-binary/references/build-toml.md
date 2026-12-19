@@ -108,7 +108,7 @@ keys (last wins). Both key the emit stamp and native object keys. `-march=C` ali
 
 - **Cache layout (`$SC_CACHE_DIR`, else `~/.super-c/cache`):** three shared directories across all
   projects and scripts: `<base>/.prelude` (prelude images), `<base>/.prove` (proof records), and
-  `<base>/.obj` (shared `std` native objects).
+  `<base>/.obj` (shared native objects).
   Sweeps run at most every 30 min after builds (or via `super-c clean`); `super-c clean --full`
   deletes out-dir and emitted trees below root without removing the shared cache.
 - **Prelude image (`<base>/.prelude/<key><compiler>.img`):** caches checked std prelude keyed by
@@ -123,9 +123,11 @@ keys (last wins). Both key the emit stamp and native object keys. `-march=C` ali
   spec hashes still match. `SC_PROVE_FULL_STD=1` (or a comma-separated `std::...` module list)
   writes subset-independent `std` records; read-only bundled `std` proofs resolve from
   `SC_STD_PROVE_DIR` or `<std_root>/../prove`. `SC_CEMIT_STATS=1` reports hit/miss counts.
-- **Shared `std` object cache (`<base>/.obj/<key>`):** reuses compiled non-prelude `std` native
-  objects (`SCO1` envelope with IPRA clobber masks and byte hash) across cold builds when target,
-  profile, compiler, and inputs match. Disable with `SC_NO_CACHE=1`.
+- **Shared native object cache (`<base>/.obj/<key>`):** reuses compiled native objects (`SCO1`
+  envelope with IPRA clobber masks and byte hash) across cold builds and worktrees for both `std`
+  and user packages when target, profile, compiler, and inputs match (debug builds include
+  `comp_dir`). Sweeps enforce idle retention and a 1 GiB LRU cap (`sweep_objs`). Disable with
+  `SC_NO_CACHE=1` or `SC_NO_EMIT_CACHE=1`.
 - **Unity & pack C units (`--emit-c`):** small trees (< 2 MiB) compile via `__sc_unity.c`; larger
   trees pack small units (< 64 KiB) into ~256 KiB `__sc_pack<k>.c` files.
 - **Wasm C library (`--target=wasm`):** links `std::rt::libc`, `std::rt::libm`, and
