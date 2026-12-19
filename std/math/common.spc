@@ -93,9 +93,7 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Abs {
     pub fn abs(self: Vec<T, N>) Vec<T, N> {
         let mut r = self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = abs_of(self.e[i]);
-            }
+            r.e[i] = abs_of(self.e[i]);
         }
         return r;
     }
@@ -105,9 +103,7 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Abs {
     pub fn abs(self: Mat<T, C, R>) Mat<T, C, R> {
         let mut m = self;
         for i in 0..C {
-            unsafe {
-                m.c[i] = Abs::abs(self.c[i]);
-            }
+            m.c[i] = Abs::abs(self.c[i]);
         }
         return m;
     }
@@ -389,10 +385,8 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Mix<Vec<bool, N>> {
             }
             invariant forall k in i..N { r.e[k] == self.e[k] }
         {
-            unsafe {
-                if a.e[i] {
-                    r.e[i] = y.e[i];
-                }
+            if a.e[i] {
+                r.e[i] = y.e[i];
             }
         }
         return r;
@@ -426,9 +420,7 @@ extend<T: Scalar, U: Float> Mat<T, 4, 4> as Mix<Mat<U, 4, 4>> {
 fn mix_vec<T: Scalar, U: Float, const N: usize>(x: Vec<T, N>, y: Vec<T, N>, a: Vec<U, N>) Vec<T, N> {
     let mut r = x;
     for i in 0..N {
-        unsafe {
-            r.e[i] = lerp(x.e[i], y.e[i], a.e[i]);
-        }
+        r.e[i] = lerp(x.e[i], y.e[i], a.e[i]);
     }
     return r;
 }
@@ -440,9 +432,7 @@ fn mix_mat<T: Scalar, U: Float, const C: usize, const R: usize>(x: Mat<T, C, R>,
 > {
     let mut m = x;
     for i in 0..C {
-        unsafe {
-            m.c[i] = mix_vec(x.c[i], y.c[i], a.c[i]);
-        }
+        m.c[i] = mix_vec(x.c[i], y.c[i], a.c[i]);
     }
     return m;
 }
@@ -530,9 +520,7 @@ extend<T: Float, const N: usize> Vec<T, N> as Classify {
         for i in 0..N
             invariant forall k in 0..i { r.e[k] == self.e[k].is_nan() }
         {
-            unsafe {
-                r.e[i] = self.e[i].is_nan();
-            }
+            r.e[i] = self.e[i].is_nan();
         }
         return r;
     }
@@ -543,9 +531,7 @@ extend<T: Float, const N: usize> Vec<T, N> as Classify {
         for i in 0..N
             invariant forall k in 0..i { r.e[k] == self.e[k].is_inf() }
         {
-            unsafe {
-                r.e[i] = self.e[i].is_inf();
-            }
+            r.e[i] = self.e[i].is_inf();
         }
         return r;
     }
@@ -595,9 +581,7 @@ extend<const N: usize> Vec<f32, N> as FloatBits {
         for i in 0..N
             invariant forall k in 0..i { r.e[k] == self.e[k].bits_int() }
         {
-            unsafe {
-                r.e[i] = self.e[i].bits_int();
-            }
+            r.e[i] = self.e[i].bits_int();
         }
         return r;
     }
@@ -608,9 +592,7 @@ extend<const N: usize> Vec<f32, N> as FloatBits {
         for i in 0..N
             invariant forall k in 0..i { r.e[k] == self.e[k].bits_uint() }
         {
-            unsafe {
-                r.e[i] = self.e[i].bits_uint();
-            }
+            r.e[i] = self.e[i].bits_uint();
         }
         return r;
     }
@@ -660,9 +642,7 @@ extend<const N: usize> Vec<i32, N> as IntBits<i32> {
         for i in 0..N
             invariant forall k in 0..i { r.e[k].to_bits() == self.e[k] as u32 }
         {
-            unsafe {
-                r.e[i] = f32::from_bits_int(self.e[i]);
-            }
+            r.e[i] = f32::from_bits_int(self.e[i]);
         }
         return r;
     }
@@ -677,9 +657,7 @@ extend<const N: usize> Vec<u32, N> as IntBits<u32> {
         for i in 0..N
             invariant forall k in 0..i { r.e[k].to_bits() == self.e[k] }
         {
-            unsafe {
-                r.e[i] = f32::from_bits_uint(self.e[i]);
-            }
+            r.e[i] = f32::from_bits_uint(self.e[i]);
         }
         return r;
     }
@@ -776,38 +754,30 @@ extend<T: Float, const N: usize> Vec<T, N> as IntShaped {
         let mut m = self;
         let mut e = Vec::<i32, N>::zero();
         for i in 0..N {
-            unsafe {
-                let (a, b) = self.e[i].frexp();
-                m.e[i] = a;
-                e.e[i] = b;
-            }
+            let (a, b) = self.e[i].frexp();
+            m.e[i] = a;
+            e.e[i] = b;
         }
         return (m, e);
     }
     pub fn ldexp(self: Vec<T, N>, exp: Vec<i32, N>) Vec<T, N> {
         let mut r = self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i].ldexp(exp.e[i]);
-            }
+            r.e[i] = self.e[i].ldexp(exp.e[i]);
         }
         return r;
     }
     pub fn iround(self: Vec<T, N>) Vec<i32, N> {
         let mut r = Vec::<i32, N>::zero();
         for i in 0..N {
-            unsafe {
-                r.e[i] = iround_of(self.e[i]);
-            }
+            r.e[i] = iround_of(self.e[i]);
         }
         return r;
     }
     pub fn uround(self: Vec<T, N>) Vec<u32, N> {
         let mut r = Vec::<u32, N>::zero();
         for i in 0..N {
-            unsafe {
-                r.e[i] = uround_of(self.e[i]);
-            }
+            r.e[i] = uround_of(self.e[i]);
         }
         return r;
     }
@@ -1062,9 +1032,7 @@ pub interface CompScalar: Scalar {
 pub fn comp_normalize<F: Float, T: CompScalar, const N: usize>(v: Vec<T, N>) Vec<F, N> {
     let mut r = Vec::<F, N>::zero();
     for i in 0..N {
-        unsafe {
-            r.e[i] = v.e[i].comp_normalize::<F>();
-        }
+        r.e[i] = v.e[i].comp_normalize::<F>();
     }
     return r;
 }
@@ -1075,9 +1043,7 @@ pub fn comp_normalize<F: Float, T: CompScalar, const N: usize>(v: Vec<T, N>) Vec
 pub fn comp_scale<T: CompScalar, F: Float, const N: usize>(v: Vec<F, N>) Vec<T, N> {
     let mut r = Vec::<T, N>::zero();
     for i in 0..N {
-        unsafe {
-            r.e[i] = T::comp_scale(v.e[i]);
-        }
+        r.e[i] = T::comp_scale(v.e[i]);
     }
     return r;
 }
@@ -1122,7 +1088,7 @@ extend f64 as CompScalar {
 pub fn comp_add<T: Scalar, const N: usize>(v: Vec<T, N>) T {
     let mut r = T::zero();
     for i in 0..N {
-        r = r + unsafe v.e[i];
+        r = r + v.e[i];
     }
     return r;
 }
@@ -1131,7 +1097,7 @@ pub fn comp_add<T: Scalar, const N: usize>(v: Vec<T, N>) T {
 pub fn comp_mul<T: Scalar, const N: usize>(v: Vec<T, N>) T {
     let mut r = T::one();
     for i in 0..N {
-        r = r * unsafe v.e[i];
+        r = r * v.e[i];
     }
     return r;
 }
@@ -1145,7 +1111,7 @@ pub const fn comp_min<T: Scalar, const N: usize>(v: Vec<T, N>) T
     for i in 1..N
         invariant N == 1 ==> r == v.e[0]
     {
-        r = min_of(r, unsafe v.e[i]);
+        r = min_of(r, v.e[i]);
     }
     return r;
 }
@@ -1159,7 +1125,7 @@ pub const fn comp_max<T: Scalar, const N: usize>(v: Vec<T, N>) T
     for i in 1..N
         invariant N == 1 ==> r == v.e[0]
     {
-        r = max_of(r, unsafe v.e[i]);
+        r = max_of(r, v.e[i]);
     }
     return r;
 }
@@ -1168,7 +1134,7 @@ pub const fn comp_max<T: Scalar, const N: usize>(v: Vec<T, N>) T
 pub fn fcomp_min<T: Float, const N: usize>(v: Vec<T, N>) T {
     let mut r = v.e[0];
     for i in 1..N {
-        r = r.fmin(unsafe v.e[i]);
+        r = r.fmin(v.e[i]);
     }
     return r;
 }
@@ -1177,7 +1143,7 @@ pub fn fcomp_min<T: Float, const N: usize>(v: Vec<T, N>) T {
 pub fn fcomp_max<T: Float, const N: usize>(v: Vec<T, N>) T {
     let mut r = v.e[0];
     for i in 1..N {
-        r = r.fmax(unsafe v.e[i]);
+        r = r.fmax(v.e[i]);
     }
     return r;
 }

@@ -171,9 +171,26 @@ spec fn node_at<K, V>(bits: usize) *mut Leaf<K, V> {
     return ptr::from_addr_mut::<Leaf<K, V>>(bits - (bits & 1));
 }
 
+// Raw header fields of node `n`, in ghost code.
+spec fn raw_len<K, V>(n: *mut Leaf<K, V>) u16 {
+    return unsafe (*n).len;
+}
+
+spec fn raw_gi<K, V>(n: *mut Leaf<K, V>) int {
+    return unsafe (*n).gi;
+}
+
+spec fn raw_parent<K, V>(n: *mut Leaf<K, V>) *mut Leaf<K, V> {
+    return unsafe (*n).parent;
+}
+
+spec fn raw_pidx<K, V>(n: *mut Leaf<K, V>) u16 {
+    return unsafe (*n).parent_idx;
+}
+
 // The live slots of node `n`: its `len`, at most CAPACITY.
 spec fn node_len<K, V>(n: *mut Leaf<K, V>) int {
-    let l = (unsafe (*n).len) as int;
+    let l = raw_len(n) as int;
     return if l > CAPACITY as int {
         CAPACITY as int
     } else {
@@ -381,10 +398,10 @@ const CLIMB: usize = usize::MAX;
 spec fn climb_node<K, V>(n: *mut Leaf<K, V>, i: int, f: int) *mut Leaf<K, V>
     decreases f
 {
-    return if f <= 0 || i < (unsafe (*n).len) as int {
+    return if f <= 0 || i < raw_len(n) as int {
         n
     } else {
-        climb_node(unsafe (*n).parent, (unsafe (*n).parent_idx) as int, f - 1)
+        climb_node(raw_parent(n), raw_pidx(n) as int, f - 1)
     };
 }
 
@@ -392,10 +409,10 @@ spec fn climb_node<K, V>(n: *mut Leaf<K, V>, i: int, f: int) *mut Leaf<K, V>
 spec fn climb_idx<K, V>(n: *mut Leaf<K, V>, i: int, f: int) int
     decreases f
 {
-    return if f <= 0 || i < (unsafe (*n).len) as int {
+    return if f <= 0 || i < raw_len(n) as int {
         i
     } else {
-        climb_idx(unsafe (*n).parent, (unsafe (*n).parent_idx) as int, f - 1)
+        climb_idx(raw_parent(n), raw_pidx(n) as int, f - 1)
     };
 }
 
@@ -403,10 +420,10 @@ spec fn climb_idx<K, V>(n: *mut Leaf<K, V>, i: int, f: int) int
 spec fn climb_up<K, V>(n: *mut Leaf<K, V>, i: int, f: int) int
     decreases f
 {
-    return if f <= 0 || i < (unsafe (*n).len) as int {
+    return if f <= 0 || i < raw_len(n) as int {
         0
     } else {
-        climb_up(unsafe (*n).parent, (unsafe (*n).parent_idx) as int, f - 1) + 1
+        climb_up(raw_parent(n), raw_pidx(n) as int, f - 1) + 1
     };
 }
 
@@ -414,7 +431,7 @@ spec fn climb_up<K, V>(n: *mut Leaf<K, V>, i: int, f: int) int
 // levels.
 spec fn climb_ends<K, V>(n: *mut Leaf<K, V>, i: int, f: int) bool {
     let c = climb_node::<K, V>(n, i, f);
-    return climb_idx::<K, V>(n, i, f) < (unsafe (*c).len) as int && (unsafe (*c).len) as int <= CAPACITY as int;
+    return climb_idx::<K, V>(n, i, f) < raw_len(c) as int && raw_len(c) as int <= CAPACITY as int;
 }
 
 // The leftmost node `h` levels below node `n` (`Leaf::first_leaf`).
@@ -443,8 +460,8 @@ spec fn last_at<K, V>(n: *mut Leaf<K, V>, h: int) *mut Leaf<K, V>
 spec fn last_path<K, V>(n: *mut Leaf<K, V>, h: int) bool
     decreases h
 {
-    return h <= 0 || (unsafe (*n).len) as int <= CAPACITY as int && last_path(
-        node_at::<K, V>(slot_edges::<K, V>(n)[(unsafe (*n).len) as int].bits),
+    return h <= 0 || raw_len(n) as int <= CAPACITY as int && last_path(
+        node_at::<K, V>(slot_edges::<K, V>(n)[raw_len(n) as int].bits),
         h - 1,
     );
 }
@@ -1347,7 +1364,7 @@ lemma pairs_eq<K, V>(a: Seq<K>, b: Seq<V>, t: Seq<(K, V)>, n: int)
 
 // The live pairs of node `n`: each the key and value in its slot.
 lemma kvs_slots<K, V>(n: *mut Leaf<K, V>, t: Seq<(K, V)>, l: int)
-    requires node_kvs::<K, V>(n) == t && (unsafe (*n).len) as int == l && l <= CAPACITY as int
+    requires node_kvs::<K, V>(n) == t && raw_len(n) as int == l && l <= CAPACITY as int
     ensures t.len() == l && slot_keys::<K, V>(n).len() == CAPACITY as int && slot_vals::<K, V>(n).len() == CAPACITY as int
     ensures forall q in 0..l { slot_keys::<K, V>(n)[q] == t[q].0 && slot_vals::<K, V>(n)[q] == t[q].1 }
 {
@@ -1441,7 +1458,7 @@ lemma kvs_cat<K, V>(
 
 // The live pairs of node `n` with slots `ks`, `vs` and length `m`.
 lemma kvs_is<K, V>(n: *mut Leaf<K, V>, ks: Seq<K>, vs: Seq<V>, m: int)
-    requires slot_keys::<K, V>(n) == ks && slot_vals::<K, V>(n) == vs && (unsafe (*n).len) as int == m && 0 <= m && m <= CAPACITY as int
+    requires slot_keys::<K, V>(n) == ks && slot_vals::<K, V>(n) == vs && raw_len(n) as int == m && 0 <= m && m <= CAPACITY as int
     ensures node_kvs::<K, V>(n) == pairs::<K, V>(ks.take(m), vs.take(m))
 {
     kvs_def::<K, V>(n);
@@ -1449,7 +1466,7 @@ lemma kvs_is<K, V>(n: *mut Leaf<K, V>, ks: Seq<K>, vs: Seq<V>, m: int)
 
 // The live pairs of node `n` cut to `m` of its `l` pairs `t` (in slots `ks`, `vs`): `t`'s first `m`.
 lemma kvs_shrink<K, V>(n: *mut Leaf<K, V>, t: Seq<(K, V)>, ks: Seq<K>, vs: Seq<V>, l: int, m: int)
-    requires slot_keys::<K, V>(n) == ks && slot_vals::<K, V>(n) == vs && (unsafe (*n).len) as int == m && 0 <= m && m <= l && t.len() == l
+    requires slot_keys::<K, V>(n) == ks && slot_vals::<K, V>(n) == vs && raw_len(n) as int == m && 0 <= m && m <= l && t.len() == l
     requires l <= CAPACITY as int && forall q in 0..l { ks[q] == t[q].0 && vs[q] == t[q].1 }
     ensures node_kvs::<K, V>(n) == t.take(m)
 {
@@ -1459,7 +1476,7 @@ lemma kvs_shrink<K, V>(n: *mut Leaf<K, V>, t: Seq<(K, V)>, ks: Seq<K>, vs: Seq<V
 
 // The live pairs of node `n` from its slots: each the key and value of `t`'s pair.
 lemma slots_kvs<K, V>(n: *mut Leaf<K, V>, t: Seq<(K, V)>, l: int)
-    requires (unsafe (*n).len) as int == l && 0 <= l && l <= CAPACITY as int && t.len() == l
+    requires raw_len(n) as int == l && 0 <= l && l <= CAPACITY as int && t.len() == l
     requires forall q in 0..l { slot_keys::<K, V>(n)[q] == t[q].0 && slot_vals::<K, V>(n)[q] == t[q].1 }
     ensures node_kvs::<K, V>(n) == t
 {
@@ -11030,7 +11047,9 @@ const fn take_edge<K, V, A: Allocator>(n: *mut Leaf<K, V>, i: usize) Edge<K, V, 
     ensures |r| r.bits == old(slot_edges::<K, V>(n))[i as int].bits
     ensures slot_edges::<K, V>(n) == old(slot_edges::<K, V>(n)).update(i as int, Edge::<K, V, Global> { bits: 0 })
     ensures slot_keys::<K, V>(n) == old(slot_keys::<K, V>(n)) && slot_vals::<K, V>(n) == old(slot_vals::<K, V>(n))
-    ensures unsafe (*n).len == old(unsafe (*n).len) && unsafe (*n).parent == old(unsafe (*n).parent) && unsafe (*n).parent_idx == old(unsafe (*n).parent_idx) && unsafe (*n).gi == old(unsafe (*n).gi)
+    ensures raw_len(n) == old(raw_len(n)) && raw_parent(n) == old(raw_parent(n)) && raw_pidx(n) == old(raw_pidx(n)) && raw_gi(
+        n,
+    ) == old(raw_gi(n))
 {
     let e = unsafe (*(n as *mut Internal<K, V, A>)).edges[i];
     unsafe (*(n as *mut Internal<K, V, A>)).edges[i] = Edge::<K, V, A> { bits: 0 };
@@ -11046,7 +11065,9 @@ const fn put_edge<K, V, A: Allocator>(n: *mut Leaf<K, V>, i: usize, e: Edge<K, V
         Edge::<K, V, Global> { bits: old(e.bits) },
     )
     ensures slot_keys::<K, V>(n) == old(slot_keys::<K, V>(n)) && slot_vals::<K, V>(n) == old(slot_vals::<K, V>(n))
-    ensures unsafe (*n).len == old(unsafe (*n).len) && unsafe (*n).parent == old(unsafe (*n).parent) && unsafe (*n).parent_idx == old(unsafe (*n).parent_idx) && unsafe (*n).gi == old(unsafe (*n).gi)
+    ensures raw_len(n) == old(raw_len(n)) && raw_parent(n) == old(raw_parent(n)) && raw_pidx(n) == old(raw_pidx(n)) && raw_gi(
+        n,
+    ) == old(raw_gi(n))
 {
     unsafe (*(n as *mut Internal<K, V, A>)).edges[i] = e;
 }
@@ -11075,7 +11096,9 @@ const fn move_edge<K, V, A: Allocator>(n: *mut Leaf<K, V>, d: usize, s: usize)
         Edge::<K, V, Global> { bits: old(slot_edges::<K, V>(n))[s as int].bits },
     )
     ensures slot_keys::<K, V>(n) == old(slot_keys::<K, V>(n)) && slot_vals::<K, V>(n) == old(slot_vals::<K, V>(n))
-    ensures unsafe (*n).len == old(unsafe (*n).len) && unsafe (*n).parent == old(unsafe (*n).parent) && unsafe (*n).parent_idx == old(unsafe (*n).parent_idx) && unsafe (*n).gi == old(unsafe (*n).gi)
+    ensures raw_len(n) == old(raw_len(n)) && raw_parent(n) == old(raw_parent(n)) && raw_pidx(n) == old(raw_pidx(n)) && raw_gi(
+        n,
+    ) == old(raw_gi(n))
     panics if false
 {
     let e = take_edge::<K, V, A>(n, s);
@@ -11180,26 +11203,28 @@ const fn merge_nodes<K, V, A: Allocator>(p: *mut Leaf<K, V>, k: usize, l: *mut L
     A
 >
     requires nheld::<K, V, A>(p, h as int + 1) && nheld::<K, V, A>(l, h as int) && nheld::<K, V, A>(r, h as int) && p != l && p != r && l != r
-    requires k < (unsafe (*p).len) as usize && (unsafe (*p).len) as usize <= CAPACITY && (unsafe (*l).len) as int + 1 + (unsafe (*r).len) as int <= CAPACITY as int
-    ensures |g| g.bits == old(bits_of::<K, V>(slot_edges::<K, V>(p), (unsafe (*p).len) as int + 1))[k as int + 1]
+    requires k < raw_len(p) as usize && raw_len(p) as usize <= CAPACITY && raw_len(l) as int + 1 + raw_len(r) as int <= CAPACITY as int
+    ensures |g| g.bits == old(bits_of::<K, V>(slot_edges::<K, V>(p), raw_len(p) as int + 1))[k as int + 1]
     ensures node_kvs::<K, V>(l) == old(node_kvs::<K, V>(l)).push(old(node_kvs::<K, V>(p))[k as int]).concat(
         old(node_kvs::<K, V>(r)),
     )
     ensures node_kvs::<K, V>(p) == del::<(K, V)>(old(node_kvs::<K, V>(p)), k as int)
-    ensures (unsafe (*l).len) as int == old((unsafe (*l).len) as int) + 1 + old((unsafe (*r).len) as int) && (unsafe (*p).len) as int == old((unsafe (*p).len) as int) - 1
-    ensures bits_of::<K, V>(slot_edges::<K, V>(p), old((unsafe (*p).len) as int)) == del::<usize>(
-        old(bits_of::<K, V>(slot_edges::<K, V>(p), (unsafe (*p).len) as int + 1)),
+    ensures raw_len(l) as int == old(raw_len(l) as int) + 1 + old(raw_len(r) as int) && raw_len(p) as int == old(raw_len(
+        p,
+    ) as int) - 1
+    ensures bits_of::<K, V>(slot_edges::<K, V>(p), old(raw_len(p) as int)) == del::<usize>(
+        old(bits_of::<K, V>(slot_edges::<K, V>(p), raw_len(p) as int + 1)),
         k as int + 1,
     )
-    ensures h > 0 ==> bits_of::<K, V>(
-        slot_edges::<K, V>(l),
-        old((unsafe (*l).len) as int) + old((unsafe (*r).len) as int) + 2,
-    ) == old(bits_of::<K, V>(slot_edges::<K, V>(l), (unsafe (*l).len) as int + 1)).concat(
-        old(bits_of::<K, V>(slot_edges::<K, V>(r), (unsafe (*r).len) as int + 1)),
+    ensures h > 0 ==> bits_of::<K, V>(slot_edges::<K, V>(l), old(raw_len(l) as int) + old(raw_len(r) as int) + 2) == old(bits_of::<
+        K,
+        V
+    >(slot_edges::<K, V>(l), raw_len(l) as int + 1)).concat(
+        old(bits_of::<K, V>(slot_edges::<K, V>(r), raw_len(r) as int + 1)),
     )
-    ensures unsafe (*p).parent == old(unsafe (*p).parent) && unsafe (*p).parent_idx == old(unsafe (*p).parent_idx) && unsafe (*p).gi == old(unsafe (*p).gi)
-    ensures unsafe (*l).parent == old(unsafe (*l).parent) && unsafe (*l).parent_idx == old(unsafe (*l).parent_idx) && unsafe (*l).gi == old(unsafe (*l).gi)
-    ensures unsafe (*r).gi == old(unsafe (*r).gi)
+    ensures raw_parent(p) == old(raw_parent(p)) && raw_pidx(p) == old(raw_pidx(p)) && raw_gi(p) == old(raw_gi(p))
+    ensures raw_parent(l) == old(raw_parent(l)) && raw_pidx(l) == old(raw_pidx(l)) && raw_gi(l) == old(raw_gi(l))
+    ensures raw_gi(r) == old(raw_gi(r))
     ensures nheld::<K, V, A>(p, h as int + 1) && nheld::<K, V, A>(l, h as int) && nheld::<K, V, A>(r, h as int)
     panics if false
 {
@@ -11232,7 +11257,9 @@ const fn edges_del<K, V, A: Allocator>(p: *mut Leaf<K, V>, k: usize, pn: usize) 
     )
     ensures nheld::<K, V, A>(p, 1)
     ensures slot_keys::<K, V>(p) == old(slot_keys::<K, V>(p)) && slot_vals::<K, V>(p) == old(slot_vals::<K, V>(p))
-    ensures unsafe (*p).len == old(unsafe (*p).len) && unsafe (*p).parent == old(unsafe (*p).parent) && unsafe (*p).parent_idx == old(unsafe (*p).parent_idx) && unsafe (*p).gi == old(unsafe (*p).gi)
+    ensures raw_len(p) == old(raw_len(p)) && raw_parent(p) == old(raw_parent(p)) && raw_pidx(p) == old(raw_pidx(p)) && raw_gi(
+        p,
+    ) == old(raw_gi(p))
     panics if false
 {
     ghost let ep = slot_edges::<K, V>(p);
@@ -11266,7 +11293,9 @@ const fn edges_cat<K, V, A: Allocator>(l: *mut Leaf<K, V>, r: *mut Leaf<K, V>, l
     )).concat(old(bits_of::<K, V>(slot_edges::<K, V>(r), rn as int + 1)))
     ensures nheld::<K, V, A>(l, 1) && nheld::<K, V, A>(r, 1)
     ensures slot_keys::<K, V>(l) == old(slot_keys::<K, V>(l)) && slot_vals::<K, V>(l) == old(slot_vals::<K, V>(l))
-    ensures unsafe (*l).len == old(unsafe (*l).len) && unsafe (*l).parent == old(unsafe (*l).parent) && unsafe (*l).parent_idx == old(unsafe (*l).parent_idx) && unsafe (*l).gi == old(unsafe (*l).gi)
+    ensures raw_len(l) == old(raw_len(l)) && raw_parent(l) == old(raw_parent(l)) && raw_pidx(l) == old(raw_pidx(l)) && raw_gi(
+        l,
+    ) == old(raw_gi(l))
     panics if false
 {
     ghost let el = slot_edges::<K, V>(l);
@@ -11290,8 +11319,12 @@ const fn edges_right<K, V, A: Allocator>(l: *mut Leaf<K, V>, r: *mut Leaf<K, V>,
     )
     ensures slot_keys::<K, V>(l) == old(slot_keys::<K, V>(l)) && slot_vals::<K, V>(l) == old(slot_vals::<K, V>(l))
     ensures slot_keys::<K, V>(r) == old(slot_keys::<K, V>(r)) && slot_vals::<K, V>(r) == old(slot_vals::<K, V>(r))
-    ensures unsafe (*l).len == old(unsafe (*l).len) && unsafe (*l).parent == old(unsafe (*l).parent) && unsafe (*l).parent_idx == old(unsafe (*l).parent_idx) && unsafe (*l).gi == old(unsafe (*l).gi)
-    ensures unsafe (*r).len == old(unsafe (*r).len) && unsafe (*r).parent == old(unsafe (*r).parent) && unsafe (*r).parent_idx == old(unsafe (*r).parent_idx) && unsafe (*r).gi == old(unsafe (*r).gi)
+    ensures raw_len(l) == old(raw_len(l)) && raw_parent(l) == old(raw_parent(l)) && raw_pidx(l) == old(raw_pidx(l)) && raw_gi(
+        l,
+    ) == old(raw_gi(l))
+    ensures raw_len(r) == old(raw_len(r)) && raw_parent(r) == old(raw_parent(r)) && raw_pidx(r) == old(raw_pidx(r)) && raw_gi(
+        r,
+    ) == old(raw_gi(r))
     panics if false
 {
     ghost let el = slot_edges::<K, V>(l);
@@ -11340,8 +11373,12 @@ const fn edges_left<K, V, A: Allocator>(l: *mut Leaf<K, V>, r: *mut Leaf<K, V>, 
     )).skip(a as int + 1 - c as int).concat(old(bits_of::<K, V>(slot_edges::<K, V>(r), b as int + 1)))
     ensures slot_keys::<K, V>(l) == old(slot_keys::<K, V>(l)) && slot_vals::<K, V>(l) == old(slot_vals::<K, V>(l))
     ensures slot_keys::<K, V>(r) == old(slot_keys::<K, V>(r)) && slot_vals::<K, V>(r) == old(slot_vals::<K, V>(r))
-    ensures unsafe (*l).len == old(unsafe (*l).len) && unsafe (*l).parent == old(unsafe (*l).parent) && unsafe (*l).parent_idx == old(unsafe (*l).parent_idx) && unsafe (*l).gi == old(unsafe (*l).gi)
-    ensures unsafe (*r).len == old(unsafe (*r).len) && unsafe (*r).parent == old(unsafe (*r).parent) && unsafe (*r).parent_idx == old(unsafe (*r).parent_idx) && unsafe (*r).gi == old(unsafe (*r).gi)
+    ensures raw_len(l) == old(raw_len(l)) && raw_parent(l) == old(raw_parent(l)) && raw_pidx(l) == old(raw_pidx(l)) && raw_gi(
+        l,
+    ) == old(raw_gi(l))
+    ensures raw_len(r) == old(raw_len(r)) && raw_parent(r) == old(raw_parent(r)) && raw_pidx(r) == old(raw_pidx(r)) && raw_gi(
+        r,
+    ) == old(raw_gi(r))
     panics if false
 {
     ghost let el = slot_edges::<K, V>(l);
@@ -11458,8 +11495,12 @@ const fn move_edges<K, V, A: Allocator>(dst: *mut Leaf<K, V>, di: usize, src: *m
     ensures slot_keys::<K, V>(src) == old(slot_keys::<K, V>(src)) && slot_vals::<K, V>(src) == old(slot_vals::<K, V>(
         src,
     ))
-    ensures unsafe (*dst).len == old(unsafe (*dst).len) && unsafe (*dst).parent == old(unsafe (*dst).parent) && unsafe (*dst).parent_idx == old(unsafe (*dst).parent_idx) && unsafe (*dst).gi == old(unsafe (*dst).gi)
-    ensures unsafe (*src).len == old(unsafe (*src).len) && unsafe (*src).parent == old(unsafe (*src).parent) && unsafe (*src).parent_idx == old(unsafe (*src).parent_idx) && unsafe (*src).gi == old(unsafe (*src).gi)
+    ensures raw_len(dst) == old(raw_len(dst)) && raw_parent(dst) == old(raw_parent(dst)) && raw_pidx(dst) == old(raw_pidx(
+        dst,
+    )) && raw_gi(dst) == old(raw_gi(dst))
+    ensures raw_len(src) == old(raw_len(src)) && raw_parent(src) == old(raw_parent(src)) && raw_pidx(src) == old(raw_pidx(
+        src,
+    )) && raw_gi(src) == old(raw_gi(src))
     ensures old(nheld::<K, V, A>(dst, 1)) ==> nheld::<K, V, A>(dst, 1)
     ensures old(nheld::<K, V, A>(src, 1)) ==> nheld::<K, V, A>(src, 1)
     panics if false
@@ -11489,7 +11530,9 @@ const fn move_edges<K, V, A: Allocator>(dst: *mut Leaf<K, V>, di: usize, src: *m
                 K,
                 V
             >(dst))
-            invariant unsafe (*dst).len == old(unsafe (*dst).len) && unsafe (*dst).parent == old(unsafe (*dst).parent) && unsafe (*dst).parent_idx == old(unsafe (*dst).parent_idx) && unsafe (*dst).gi == old(unsafe (*dst).gi)
+            invariant raw_len(dst) == old(raw_len(dst)) && raw_parent(dst) == old(raw_parent(dst)) && raw_pidx(dst) == old(raw_pidx(
+                dst,
+            )) && raw_gi(dst) == old(raw_gi(dst))
         {
             j -= 1;
             ghost let c0 = slot_edges::<K, V>(dst);
@@ -11557,7 +11600,9 @@ const fn move_edges<K, V, A: Allocator>(dst: *mut Leaf<K, V>, di: usize, src: *m
                 K,
                 V
             >(dst))
-            invariant unsafe (*dst).len == old(unsafe (*dst).len) && unsafe (*dst).parent == old(unsafe (*dst).parent) && unsafe (*dst).parent_idx == old(unsafe (*dst).parent_idx) && unsafe (*dst).gi == old(unsafe (*dst).gi)
+            invariant raw_len(dst) == old(raw_len(dst)) && raw_parent(dst) == old(raw_parent(dst)) && raw_pidx(dst) == old(raw_pidx(
+                dst,
+            )) && raw_gi(dst) == old(raw_gi(dst))
         {
             ghost let c0 = slot_edges::<K, V>(dst);
             move_edge::<K, V, A>(dst, di + j, si + j);
@@ -11587,12 +11632,16 @@ const fn move_edges<K, V, A: Allocator>(dst: *mut Leaf<K, V>, di: usize, src: *m
                 K,
                 V
             >(dst))
-            invariant unsafe (*dst).len == old(unsafe (*dst).len) && unsafe (*dst).parent == old(unsafe (*dst).parent) && unsafe (*dst).parent_idx == old(unsafe (*dst).parent_idx) && unsafe (*dst).gi == old(unsafe (*dst).gi)
+            invariant raw_len(dst) == old(raw_len(dst)) && raw_parent(dst) == old(raw_parent(dst)) && raw_pidx(dst) == old(raw_pidx(
+                dst,
+            )) && raw_gi(dst) == old(raw_gi(dst))
             invariant slot_keys::<K, V>(src) == old(slot_keys::<K, V>(src)) && slot_vals::<K, V>(src) == old(slot_vals::<
                 K,
                 V
             >(src))
-            invariant unsafe (*src).len == old(unsafe (*src).len) && unsafe (*src).parent == old(unsafe (*src).parent) && unsafe (*src).parent_idx == old(unsafe (*src).parent_idx) && unsafe (*src).gi == old(unsafe (*src).gi)
+            invariant raw_len(src) == old(raw_len(src)) && raw_parent(src) == old(raw_parent(src)) && raw_pidx(src) == old(raw_pidx(
+                src,
+            )) && raw_gi(src) == old(raw_gi(src))
         {
             ghost let c0 = slot_edges::<K, V>(dst);
             ghost let t0 = slot_edges::<K, V>(src);
@@ -11624,8 +11673,8 @@ const fn move_edges<K, V, A: Allocator>(dst: *mut Leaf<K, V>, di: usize, src: *m
 fn new_leaf<K, V, A: Allocator>(alloc: &mut A) Edge<K, V, A>
     panics if false
     ensures |r| (r.bits & 1) == 1 && r.bits != 1 && nheld::<K, V, A>(node_at::<K, V>(r.bits), 0)
-    ensures |r| unsafe (*node_at::<K, V>(r.bits)).len == 0 && unsafe (*node_at::<K, V>(r.bits)).parent == null
-    ensures |r| unsafe (*node_at::<K, V>(r.bits)).parent_idx == 0
+    ensures |r| raw_len(node_at::<K, V>(r.bits)) == 0 && raw_parent(node_at::<K, V>(r.bits)) == null
+    ensures |r| raw_pidx(node_at::<K, V>(r.bits)) == 0
 {
     let n = (unsafe alloc.alloc(sizeof(Leaf<K, V>), alignof(Internal<K, V, A>))) as *mut Leaf<K, V>;
     n.set_parent(null, 0);
@@ -11637,7 +11686,7 @@ fn new_leaf<K, V, A: Allocator>(alloc: &mut A) Edge<K, V, A>
 fn new_internal<K, V, A: Allocator>(alloc: &mut A) Edge<K, V, A>
     panics if false
     ensures |r| (r.bits & 1) == 0 && r.bits != 0 && nheld::<K, V, A>(node_at::<K, V>(r.bits), 1)
-    ensures |r| unsafe (*node_at::<K, V>(r.bits)).parent == null
+    ensures |r| raw_parent(node_at::<K, V>(r.bits)) == null
 {
     let node = (unsafe alloc.alloc(sizeof(Internal<K, V, A>), alignof(Internal<K, V, A>))) as *mut Internal<K, V, A>;
     let n: *mut Leaf<K, V> = &mut unsafe (*node).data;
@@ -12131,7 +12180,7 @@ lemma leaf_in<K: Ord, V>(m: &Model<(K, V), K, V>, i: int, idx: int, key: K)
 // Held node `i`'s slots: its keys and values the model's, and an internal node's edges its edge bits.
 lemma held_slots<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int)
     requires m.model_wf() && 0 <= i && i < m.nodes.len() && mem_body::<K, V, A>(m, i)
-    ensures (unsafe (*m.nodes[i].ptr).len) as int == m.nodes[i].len && m.nodes[i].len <= CAPACITY as int
+    ensures raw_len(m.nodes[i].ptr) as int == m.nodes[i].len && m.nodes[i].len <= CAPACITY as int
     ensures m.nodes[i].keys.len() == m.nodes[i].len
     ensures forall j in 0..m.nodes[i].len {
         slot_keys::<K, V>(m.nodes[i].ptr)[j] == m.nodes[i].keys[j].0 && slot_vals::<K, V>(m.nodes[i].ptr)[j] == m.nodes[i].keys[j].1
@@ -12144,24 +12193,8 @@ lemma held_slots<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int)
     let n = m.nodes[i].ptr;
     let l = m.nodes[i].len;
 
-    assert node_fits::<K, V, A>(
-        n,
-        m.nodes[i].h,
-        l,
-        m.nodes[i].keys,
-        unsafe (*n).parent,
-        (unsafe (*n).parent_idx) as int,
-        m.nodes[i].edge,
-    ) by {};
-    fits_def::<K, V, A>(
-        n,
-        m.nodes[i].h,
-        l,
-        m.nodes[i].keys,
-        unsafe (*n).parent,
-        (unsafe (*n).parent_idx) as int,
-        m.nodes[i].edge,
-    );
+    assert node_fits::<K, V, A>(n, m.nodes[i].h, l, m.nodes[i].keys, raw_parent(n), raw_pidx(n) as int, m.nodes[i].edge) by {};
+    fits_def::<K, V, A>(n, m.nodes[i].h, l, m.nodes[i].keys, raw_parent(n), raw_pidx(n) as int, m.nodes[i].edge);
     let ks = slot_keys::<K, V>(n);
     let vs = slot_vals::<K, V>(n);
     assert pairs::<K, V>(ks.take(l), vs.take(l)) == m.nodes[i].keys by {};
@@ -12177,7 +12210,7 @@ lemma held_slots<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int)
 // Whether `key` is past the first `idx` keys of node `n` and before the next one: the result of a search
 // of the node's slots (`search_node`).
 spec fn slots_at<K: Ord, V>(n: *mut Leaf<K, V>, idx: int, key: K) bool {
-    let l = (unsafe (*n).len) as int;
+    let l = raw_len(n) as int;
     return 0 <= idx && idx <= l && l <= CAPACITY as int && forall j in 0..idx {
         K::less(&slot_keys::<K, V>(n)[j], &key)
     } && (idx == l || K::less(&key, &slot_keys::<K, V>(n)[idx]));
@@ -12186,7 +12219,7 @@ spec fn slots_at<K: Ord, V>(n: *mut Leaf<K, V>, idx: int, key: K) bool {
 // The model's keys of node `i` around gap `idx` where its slots put `key` there.
 lemma around_keys<K: Ord, V>(m: &Model<(K, V), K, V>, i: int, idx: int, key: K)
     requires 0 <= i && i < m.nodes.len() && slots_at::<K, V>(m.nodes[i].ptr, idx, key)
-    requires (unsafe (*m.nodes[i].ptr).len) as int == m.nodes[i].len && m.nodes[i].keys.len() == m.nodes[i].len
+    requires raw_len(m.nodes[i].ptr) as int == m.nodes[i].len && m.nodes[i].keys.len() == m.nodes[i].len
     requires forall j in 0..m.nodes[i].len { slot_keys::<K, V>(m.nodes[i].ptr)[j] == m.nodes[i].keys[j].0 }
     ensures 0 <= idx && idx <= m.nodes[i].len
     ensures idx == 0 || K::less(&m.nodes[i].keys[idx - 1].0, &key)
@@ -12213,10 +12246,10 @@ lemma step_child<K: Ord, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int, idx: 
 
 // The end of a descent at leaf `i`, whose slots put `key` at gap `idx`: `key`'s place in the map's keys.
 lemma step_leaf<K: Ord, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int, idx: int, key: K)
-    requires m.model_wf() && 0 <= i && i < m.nodes.len() && mem_body::<K, V, A>(m, i) && unsafe (*m.nodes[i].ptr).gi == i && m.nodes[i].h == 0
+    requires m.model_wf() && 0 <= i && i < m.nodes.len() && mem_body::<K, V, A>(m, i) && raw_gi(m.nodes[i].ptr) == i && m.nodes[i].h == 0
     requires in_range::<K, V>(m, i, key) && slots_at::<K, V>(m.nodes[i].ptr, idx, key)
     ensures 0 <= idx && idx <= m.nodes[i].len
-    ensures (unsafe (*m.nodes[i].ptr).len) as int == m.nodes[i].len && m.nodes[i].len <= CAPACITY as int
+    ensures raw_len(m.nodes[i].ptr) as int == m.nodes[i].len && m.nodes[i].len <= CAPACITY as int
     ensures gap_ok::<K, V>(m.gk, m.nodes[i].off + idx, key)
 {
     held_slots::<K, V, A>(m, i);
@@ -12227,10 +12260,7 @@ lemma step_leaf<K: Ord, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int, idx: i
 // A key of node `i`'s slots that `key` is equivalent to: its key in the model.
 lemma step_found<K: Ord, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int, idx: int, key: K)
     requires m.model_wf() && 0 <= i && i < m.nodes.len() && mem_body::<K, V, A>(m, i)
-    requires 0 <= idx && idx < (unsafe (*m.nodes[i].ptr).len) as int && K::equiv(
-        &key,
-        &slot_keys::<K, V>(m.nodes[i].ptr)[idx],
-    )
+    requires 0 <= idx && idx < raw_len(m.nodes[i].ptr) as int && K::equiv(&key, &slot_keys::<K, V>(m.nodes[i].ptr)[idx])
     ensures idx < m.nodes[i].len && m.nodes[i].keys.len() == m.nodes[i].len
     ensures K::equiv(&key, &m.nodes[i].keys[idx].0)
 {
@@ -12697,8 +12727,8 @@ lemma set_held<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), 
     requires set_rel::<K, V>(m0, m1, g, j, x) && m0.model_wf()
     requires forall i in 0..m0.nodes.len() { i == g || mem_held::<K, V, A>(m0, i) && mem_body::<K, V, A>(m0, i) }
     requires forall i in 0..m0.nodes.len() { mem_link::<K, V>(m0, i) }
-    requires m0.nodes[g].h >= 0 && nheld::<K, V, A>(m0.nodes[g].ptr, m0.nodes[g].h) && unsafe (*m0.nodes[g].ptr).gi == g
-    requires (unsafe (*m0.nodes[g].ptr).len) as int == m0.nodes[g].len && m0.nodes[g].len <= CAPACITY as int && node_kvs::<
+    requires m0.nodes[g].h >= 0 && nheld::<K, V, A>(m0.nodes[g].ptr, m0.nodes[g].h) && raw_gi(m0.nodes[g].ptr) == g
+    requires raw_len(m0.nodes[g].ptr) as int == m0.nodes[g].len && m0.nodes[g].len <= CAPACITY as int && node_kvs::<
         K,
         V
     >(m0.nodes[g].ptr) == m1.nodes[g].keys
@@ -12745,8 +12775,8 @@ lemma set_keys<K: Ord, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g:
 // Held leaf `g` before its pair `j` leaves: its block, slots and pairs as in the model.
 lemma take_pre<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, g: int, j: int)
     requires m0.model_wf() && 0 <= g && g < m0.nodes.len() && m0.nodes[g].h == 0 && held_m::<K, V, A>(m0, g) && 0 <= j && j < m0.nodes[g].len
-    ensures nheld::<K, V, A>(m0.nodes[g].ptr, 0) && unsafe (*m0.nodes[g].ptr).gi == g
-    ensures (unsafe (*m0.nodes[g].ptr).len) as int == m0.nodes[g].len && m0.nodes[g].len <= CAPACITY as int && m0.nodes[g].keys.len() == m0.nodes[g].len
+    ensures nheld::<K, V, A>(m0.nodes[g].ptr, 0) && raw_gi(m0.nodes[g].ptr) == g
+    ensures raw_len(m0.nodes[g].ptr) as int == m0.nodes[g].len && m0.nodes[g].len <= CAPACITY as int && m0.nodes[g].keys.len() == m0.nodes[g].len
     ensures node_kvs::<K, V>(m0.nodes[g].ptr) == m0.nodes[g].keys
     ensures (slot_keys::<K, V>(m0.nodes[g].ptr)[j], slot_vals::<K, V>(m0.nodes[g].ptr)[j]) == m0.nodes[g].keys[j]
 {
@@ -12770,8 +12800,8 @@ lemma take_pre<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, g: int, j: int)
 
 lemma val_pre<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, g: int, j: int, v: V)
     requires m0.model_wf() && 0 <= g && g < m0.nodes.len() && held_m::<K, V, A>(m0, g) && 0 <= j && j < m0.nodes[g].len
-    ensures m0.nodes[g].h >= 0 && nheld::<K, V, A>(m0.nodes[g].ptr, m0.nodes[g].h) && unsafe (*m0.nodes[g].ptr).gi == g
-    ensures (unsafe (*m0.nodes[g].ptr).len) as int == m0.nodes[g].len && m0.nodes[g].len <= CAPACITY as int && m0.nodes[g].keys.len() == m0.nodes[g].len
+    ensures m0.nodes[g].h >= 0 && nheld::<K, V, A>(m0.nodes[g].ptr, m0.nodes[g].h) && raw_gi(m0.nodes[g].ptr) == g
+    ensures raw_len(m0.nodes[g].ptr) as int == m0.nodes[g].len && m0.nodes[g].len <= CAPACITY as int && m0.nodes[g].keys.len() == m0.nodes[g].len
     ensures pairs::<K, V>(
         slot_keys::<K, V>(m0.nodes[g].ptr).take(m0.nodes[g].len),
         slot_vals::<K, V>(m0.nodes[g].ptr).update(j, v).take(m0.nodes[g].len),
@@ -12806,8 +12836,8 @@ lemma val_pre<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, g: int, j: int, v: V
 // Held node `g` before pair `x` goes in its slot `j`: its pairs with `x` there are the new model's.
 lemma kv_pre<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, g: int, j: int, x: (K, V))
     requires m0.model_wf() && 0 <= g && g < m0.nodes.len() && held_m::<K, V, A>(m0, g) && 0 <= j && j < m0.nodes[g].len
-    ensures m0.nodes[g].h >= 0 && nheld::<K, V, A>(m0.nodes[g].ptr, m0.nodes[g].h) && unsafe (*m0.nodes[g].ptr).gi == g
-    ensures (unsafe (*m0.nodes[g].ptr).len) as int == m0.nodes[g].len && m0.nodes[g].len <= CAPACITY as int && m0.nodes[g].keys.len() == m0.nodes[g].len
+    ensures m0.nodes[g].h >= 0 && nheld::<K, V, A>(m0.nodes[g].ptr, m0.nodes[g].h) && raw_gi(m0.nodes[g].ptr) == g
+    ensures raw_len(m0.nodes[g].ptr) as int == m0.nodes[g].len && m0.nodes[g].len <= CAPACITY as int && m0.nodes[g].keys.len() == m0.nodes[g].len
     ensures (slot_keys::<K, V>(m0.nodes[g].ptr)[j], slot_vals::<K, V>(m0.nodes[g].ptr)[j]) == m0.nodes[g].keys[j]
     ensures pairs::<K, V>(
         slot_keys::<K, V>(m0.nodes[g].ptr).update(j, x.0).take(m0.nodes[g].len),
@@ -12970,7 +13000,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         let (found, node, idx, _) = self.find(key);
         self.has_at(found, node, idx, key);
         if found {
-            return Some(&unsafe node.vals()[idx]);
+            return Some(node.val_ref(idx));
         }
         return None;
     }
@@ -12987,7 +13017,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         let (found, node, idx, _) = self.find(key);
         self.has_at(found, node, idx, key);
         if found {
-            return Some(&mut unsafe node.vals()[idx]);
+            return Some(node.val_mut(idx));
         }
         return None;
     }
@@ -13004,7 +13034,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         let (found, node, idx, _) = self.find(key);
         self.has_at(found, node, idx, key);
         if found {
-            return Some((&unsafe node.keys()[idx], &unsafe node.vals()[idx]));
+            return Some((node.key_ref(idx), node.val_ref(idx)));
         }
         return None;
     }
@@ -13027,7 +13057,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
             return None;
         }
         let n = self.root_node().first_leaf(self.height);
-        return Some((&unsafe n.keys()[0], &unsafe n.vals()[0]));
+        return Some((n.key_ref(0), n.val_ref(0)));
     }
 
     /// The entry with the largest key, or `None` when the map is empty.
@@ -13042,11 +13072,11 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         self.links();
         last_ok::<K, V>(&self.m, 0);
         let n = self.root_node().last_leaf(self.height);
-        ghost let q = unsafe (*n).gi;
+        ghost let q = raw_gi(n);
         self.m.fill_at(-1, q);
         link_at::<K, V>(&self.m, q);
         let i = n.len() - 1;
-        return Some((&unsafe n.keys()[i], &unsafe n.vals()[i]));
+        return Some((n.key_ref(i), n.val_ref(i)));
     }
 
     /// Whether the map has a key equivalent to `key`.
@@ -13079,12 +13109,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         let (found, node, idx, _) = self.find(&key);
         self.has_at(found, node, idx, &key);
         if found {
-            insert_equiv::<K, V>(
-                dict_of::<K, V>(self.m.gk),
-                key,
-                self.m.nodes[unsafe (*node).gi].keys[idx as int].0,
-                value,
-            );
+            insert_equiv::<K, V>(dict_of::<K, V>(self.m.gk), key, self.m.nodes[raw_gi(node)].keys[idx as int].0, value);
             let v = self.set_val(node, idx, value);
             return Some(v);
         }
@@ -13136,7 +13161,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
             assert old(self.view()).remove(*key) == old(self.view()) by {};
             return None;
         }
-        ghost let g = unsafe (*node).gi;
+        ghost let g = raw_gi(node);
         pos_ok::<K, V>(&self.m, g, idx as int);
         dict_rm::<K, V>(self.m.gk, key_pos::<K, V>(&self.m, g, idx as int), *key);
         let r = self.remove_kv(node, idx, h);
@@ -13158,7 +13183,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         held_links::<K, V, A>(&self.m);
         first_ok::<K, V>(&self.m, 0);
         let n = self.root_node().first_leaf(self.height);
-        ghost let q = unsafe (*n).gi;
+        ghost let q = raw_gi(n);
         self.m.fill_at(-1, q);
         pos_ok::<K, V>(&self.m, q, 0);
         ghost let gk0 = self.m.gk;
@@ -13184,7 +13209,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         held_links::<K, V, A>(&self.m);
         last_ok::<K, V>(&self.m, 0);
         let n = self.root_node().last_leaf(self.height);
-        ghost let q = unsafe (*n).gi;
+        ghost let q = raw_gi(n);
         self.m.fill_at(-1, q);
         link_at::<K, V>(&self.m, q);
         self.m.leaf_facts(q);
@@ -13226,7 +13251,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
             return 0;
         }
         assert(self.root_node().parent() == null, "BTreeMap: the root has a parent");
-        let n = check_node(self.root_node(), self.height, null, null, true);
+        let n = check_node::<K, V>(self.root_node(), self.height, Option::<&K>::None, Option::<&K>::None, true);
         assert(n == self.len, "BTreeMap: len differs from the element count");
         return self.height;
     }
@@ -13274,7 +13299,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
             return Vacant(e);
         }
         let (found, node, idx, h) = self.find(&key);
-        ghost let g = unsafe (*node).gi;
+        ghost let g = raw_gi(node);
         if found {
             let mut e = BTreeOccupiedEntry::<K, V, A> { map: self, node: node, idx: idx, height: h };
             ghost e.g = g;
@@ -13301,7 +13326,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
             let (g1, n, i) = self.step(g);
             ghost let q = g1.kn;
             assert self.node_held(q) by {};
-            assert unsafe (*n).gi == q by {};
+            assert raw_gi(n) == q by {};
             ghost let m_pre = self.m;
             pos_ok::<K, V>(&m_pre, q, i as int);
             sorted_one::<K, V>(m_pre.gk, key_pos::<K, V>(&m_pre, q, i as int), g.frank);
@@ -13315,7 +13340,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
                 g = g1;
             } else {
                 assert self.node_held(q) by {};
-                assert unsafe (*n).gi == q by {};
+                assert raw_gi(n) == q by {};
                 let h = self.node_height(n);
                 g = self.remove_at(n, i, h, g);
                 if self.len == 0 {
@@ -13366,10 +13391,10 @@ extend<K: Ord + Clone, V: Clone, A: Allocator> BTreeMap<K, V, A> as Clone {
             a = a1;
             self.slot_rank(a.kn, ia as int);
             // A clone may write memory: the slot's key and value in the epoch after each clone (`slot_rank`).
-            let k = unsafe na.keys()[ia].clone();
+            let k = (&unsafe na.keys()[ia]).clone();
             self.slot_rank(a.kn, ia as int);
             assert clone_keeps(&self.m.gk[r as int].0, &k) by {};
-            let v = unsafe na.vals()[ia].clone();
+            let v = (&unsafe na.vals()[ia]).clone();
             self.slot_rank(a.kn, ia as int);
             assert clone_keeps(&self.m.gk[r as int].1, &v) by {};
             if r > 0 {
@@ -13422,7 +13447,7 @@ extend<K: Ord, V: Eq, A: Allocator> BTreeMap<K, V, A> as Eq {
             b = b1;
             self.slot_rank(a.kn, ia as int);
             other.slot_rank(b.kn, ib as int);
-            let ka = unsafe na.keys()[ia].cmp(&unsafe nb.keys()[ib]) == 0;
+            let ka = (&unsafe na.keys()[ia]).cmp(&unsafe nb.keys()[ib]) == 0;
             let va = &unsafe na.vals()[ia];
             let vb = &unsafe nb.vals()[ib];
             let same = ka && va.eq(vb);
@@ -13565,11 +13590,11 @@ extend<K: Ord + Hash, V: Hash, A: Allocator> BTreeMap<K, V, A> as Hash {
 // The first of node `node`'s `len` keys not less than `key`: whether it is equivalent to `key`, and its
 // index (`len` where every key is less).
 fn search_node<K: Ord, V>(node: *mut Leaf<K, V>, key: &K) (bool, usize)
-    requires (unsafe (*node).len) as int <= CAPACITY as int
-    ensures |r| r.1 as int <= (unsafe (*node).len) as int
+    requires raw_len(node) as int <= CAPACITY as int
+    ensures |r| r.1 as int <= raw_len(node) as int
     ensures |r| forall j in 0..r.1 as int { K::less(&slot_keys::<K, V>(node)[j], key) }
-    ensures |r| r.0 ==> K::equiv(key, &slot_keys::<K, V>(node)[r.1 as int]) && r.1 as int < (unsafe (*node).len) as int
-    ensures |r| !r.0 && r.1 as int < (unsafe (*node).len) as int ==> K::less(key, &slot_keys::<K, V>(node)[r.1 as int])
+    ensures |r| r.0 ==> K::equiv(key, &slot_keys::<K, V>(node)[r.1 as int]) && r.1 as int < raw_len(node) as int
+    ensures |r| !r.0 && r.1 as int < raw_len(node) as int ==> K::less(key, &slot_keys::<K, V>(node)[r.1 as int])
     ensures |r| !r.0 ==> slots_at::<K, V>(node, r.1 as int, *key)
     panics if false
 {
@@ -13592,11 +13617,13 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
     // gap where `key` belongs; the node's height.
     fn find(self: &BTreeMap<K, V, A>, key: &K) (bool, *mut Leaf<K, V>, usize, usize)
         requires self.len != 0
-        ensures |r| 0 <= unsafe (*r.1).gi && unsafe (*r.1).gi < self.m.nodes.len() && self.m.nodes[unsafe (*r.1).gi].ptr == r.1
-        ensures |r| self.m.nodes[unsafe (*r.1).gi].h == r.3 as int
-        ensures |r| r.0 ==> r.2 as int < self.m.nodes[unsafe (*r.1).gi].len && self.m.nodes[unsafe (*r.1).gi].keys.len() == self.m.nodes[unsafe (*r.1).gi].len
-        ensures |r| r.0 ==> K::equiv(key, &self.m.nodes[unsafe (*r.1).gi].keys[r.2 as int].0)
-        ensures |r| !r.0 ==> self.leaf_at(r.1, r.2) && self.gap_at(r.1, r.2, key) && (unsafe (*r.1).len) as usize <= CAPACITY
+        ensures |r| 0 <= raw_gi(r.1) && raw_gi(r.1) < self.m.nodes.len() && self.m.nodes[raw_gi(r.1)].ptr == r.1
+        ensures |r| self.m.nodes[raw_gi(r.1)].h == r.3 as int
+        ensures |r| r.0 ==> r.2 as int < self.m.nodes[raw_gi(r.1)].len && self.m.nodes[raw_gi(r.1)].keys.len() == self.m.nodes[raw_gi(
+            r.1,
+        )].len
+        ensures |r| r.0 ==> K::equiv(key, &self.m.nodes[raw_gi(r.1)].keys[r.2 as int].0)
+        ensures |r| !r.0 ==> self.leaf_at(r.1, r.2) && self.gap_at(r.1, r.2, key) && raw_len(r.1) as usize <= CAPACITY
         panics if false
     {
         let mut node = edge_node::<K, V>(self.root.bits);
@@ -13627,11 +13654,11 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
                 self.m.nodes[i].h,
                 self.m.nodes[i].len,
                 self.m.nodes[i].keys,
-                unsafe (*node).parent,
-                (unsafe (*node).parent_idx) as int,
+                raw_parent(node),
+                raw_pidx(node) as int,
                 self.m.nodes[i].edge,
             );
-            assert mem_body::<K, V, A>(&self.m, i) && unsafe (*node).gi == i by {};
+            assert mem_body::<K, V, A>(&self.m, i) && raw_gi(node) == i by {};
             let (found, idx) = search_node::<K, V>(node, key);
             if found {
                 step_found::<K, V, A>(&self.m, i, idx as int, *key);
@@ -13695,7 +13722,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
 
     // Whether `leaf` is a leaf of the model and `idx` one of its gaps.
     spec fn leaf_at(self: &BTreeMap<K, V, A>, leaf: *mut Leaf<K, V>, idx: usize) bool {
-        let g = unsafe (*leaf).gi;
+        let g = raw_gi(leaf);
         return 0 <= g && g < self.m.nodes.len() && self.m.nodes[g].ptr == leaf && self.m.nodes[g].h == 0 && idx as int <= self.m.nodes[g].len;
     }
 
@@ -13704,25 +13731,27 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
     spec fn gap_at(self: &BTreeMap<K, V, A>, leaf: *mut Leaf<K, V>, idx: usize, key: &K) bool
         requires self.leaf_at(leaf, idx)
     {
-        return gap_ok::<K, V>(self.m.gk, self.m.nodes[unsafe (*leaf).gi].off + idx as int, *key);
+        return gap_ok::<K, V>(self.m.gk, self.m.nodes[raw_gi(leaf)].off + idx as int, *key);
     }
 
     // The rank of pair `idx` of node `node` in the map's pairs.
     spec fn rank_at(self: &BTreeMap<K, V, A>, node: *mut Leaf<K, V>, idx: usize) int
-        requires 0 <= unsafe (*node).gi && unsafe (*node).gi < self.m.nodes.len() && idx as int < self.m.nodes[unsafe (*node).gi].len
+        requires 0 <= raw_gi(node) && raw_gi(node) < self.m.nodes.len() && idx as int < self.m.nodes[raw_gi(node)].len
     {
-        return key_pos::<K, V>(&self.m, unsafe (*node).gi, idx as int);
+        return key_pos::<K, V>(&self.m, raw_gi(node), idx as int);
     }
 
     // What `find` gives of the dict: a key that it finds is a key of the dict, else `key` is none.
     lemma has_at(self: &BTreeMap<K, V, A>, found: bool, node: *mut Leaf<K, V>, idx: usize, key: &K)
-        requires 0 <= unsafe (*node).gi && unsafe (*node).gi < self.m.nodes.len() && self.m.nodes[unsafe (*node).gi].ptr == node
-        requires found ==> idx as int < self.m.nodes[unsafe (*node).gi].len && self.m.nodes[unsafe (*node).gi].keys.len() == self.m.nodes[unsafe (*node).gi].len
-        requires found ==> K::equiv(key, &self.m.nodes[unsafe (*node).gi].keys[idx as int].0)
+        requires 0 <= raw_gi(node) && raw_gi(node) < self.m.nodes.len() && self.m.nodes[raw_gi(node)].ptr == node
+        requires found ==> idx as int < self.m.nodes[raw_gi(node)].len && self.m.nodes[raw_gi(node)].keys.len() == self.m.nodes[raw_gi(
+            node,
+        )].len
+        requires found ==> K::equiv(key, &self.m.nodes[raw_gi(node)].keys[idx as int].0)
         requires !found ==> self.leaf_at(node, idx) && self.gap_at(node, idx, key)
         ensures found == self.view().has(*key)
     {
-        let g = unsafe (*node).gi;
+        let g = raw_gi(node);
         if found {
             pos_ok::<K, V>(&self.m, g, idx as int);
             K::equiv_sym(key, &self.m.nodes[g].keys[idx as int].0);
@@ -13736,16 +13765,18 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
     // Put `value` in value slot `idx` of map node `node`: the map maps the key there to `value`. The value
     // before.
     const fn set_val(self: &mut BTreeMap<K, V, A>, node: *mut Leaf<K, V>, idx: usize, value: V) V
-        requires 0 <= unsafe (*node).gi && unsafe (*node).gi < self.m.nodes.len() && self.m.nodes[unsafe (*node).gi].ptr == node
-        requires idx as int < self.m.nodes[unsafe (*node).gi].len && self.m.nodes[unsafe (*node).gi].keys.len() == self.m.nodes[unsafe (*node).gi].len
+        requires 0 <= raw_gi(node) && raw_gi(node) < self.m.nodes.len() && self.m.nodes[raw_gi(node)].ptr == node
+        requires idx as int < self.m.nodes[raw_gi(node)].len && self.m.nodes[raw_gi(node)].keys.len() == self.m.nodes[raw_gi(
+            node,
+        )].len
         ensures self.m.gk.len() == old(self.m.gk.len()) && self.len == old(self.len)
         ensures dict_of::<K, V>(self.m.gk) == old(dict_of::<K, V>(self.m.gk)).insert(
-            old(self.m.nodes[unsafe (*node).gi].keys[idx as int].0),
+            old(self.m.nodes[raw_gi(node)].keys[idx as int].0),
             value,
         )
         panics if false
     {
-        ghost let g = unsafe (*node).gi;
+        ghost let g = raw_gi(node);
         ghost let j = idx as int;
         ghost let m0 = self.m;
         assert forall i in 0..m0.nodes.len() { held_m::<K, V, A>(&m0, i) } by {};
@@ -13785,11 +13816,11 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         if self.len == usize::MAX {
             panic("BTreeMap: the length overflows");
         }
-        ghost let g = unsafe (*leaf).gi;
+        ghost let g = raw_gi(leaf);
         gap_none::<K, V>(self.m.gk, self.m.nodes[g].off + idx as int, key);
         dict_none::<K, V>(self.m.gk, key);
         let n1 = self.len + 1;
-        assert self.node_held(g) && (unsafe (*leaf).len) as usize <= CAPACITY by {};
+        assert self.node_held(g) && raw_len(leaf) as usize <= CAPACITY by {};
         if leaf.len() < CAPACITY {
             self.insert_room(leaf, idx, key, value, n1);
             return (leaf, idx);
@@ -13799,7 +13830,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         ghost let x = kept_ix(g, self.m.nodes.len());
         self.insert_full(leaf, idx, key, value, n1);
         assert self.m.nodes[x].ptr == leaf && self.m.nodes[x].h == 0 && self.m.nodes[x].off == o by {};
-        assert self.node_held(x) && (unsafe (*leaf).len) as int == self.m.nodes[x].len by {};
+        assert self.node_held(x) && raw_len(leaf) as int == self.m.nodes[x].len by {};
         let l = leaf.len();
         if idx < l {
             return (leaf, idx);
@@ -13847,14 +13878,14 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
 
     // Insert a new key at gap `idx` of `leaf`, which has room.
     fn insert_room(self: &mut BTreeMap<K, V, A>, leaf: *mut Leaf<K, V>, idx: usize, key: K, value: V, n1: usize)
-        requires n1 as int == self.len as int + 1 && self.leaf_at(leaf, idx) && (unsafe (*leaf).len) as usize < CAPACITY
+        requires n1 as int == self.len as int + 1 && self.leaf_at(leaf, idx) && raw_len(leaf) as usize < CAPACITY
         requires self.gap_at(leaf, idx, &key)
         ensures dict_of::<K, V>(self.m.gk) == old(dict_of::<K, V>(self.m.gk)).insert(key, value) && self.len == n1
     {
-        ghost let g = unsafe (*leaf).gi;
+        ghost let g = raw_gi(leaf);
         assert 0 <= g && g < self.m.nodes.len() && self.m.nodes[g].ptr == leaf && self.m.nodes[g].h == 0 by {};
         assert self.node_held(g) by {};
-        assert (unsafe (*leaf).len) as int == self.m.nodes[g].len by {};
+        assert raw_len(leaf) as int == self.m.nodes[g].len by {};
         let mut w0 = Work::<K, V> {};
         ghost w0.m = self.m;
         ghost w0.ex = -1;
@@ -13880,10 +13911,10 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
     // Insert `key` and `value` at gap `idx` of full leaf `leaf` (`insert_work`).
     fn insert_full(self: &mut BTreeMap<K, V, A>, leaf: *mut Leaf<K, V>, idx: usize, key: K, value: V, n1: usize)
         requires n1 as int == self.len as int + 1 && self.leaf_at(leaf, idx)
-        requires (unsafe (*leaf).len) as usize == CAPACITY
+        requires raw_len(leaf) as usize == CAPACITY
         requires self.gap_at(leaf, idx, &key)
         ensures dict_of::<K, V>(self.m.gk) == old(dict_of::<K, V>(self.m.gk)).insert(key, value) && self.len == n1
-        ensures leaf_kept::<K, V>(&old(self.m), &self.m, old(unsafe (*leaf).gi))
+        ensures leaf_kept::<K, V>(&old(self.m), &self.m, old(raw_gi(leaf)))
         panics if false
     {
         // Every node holds a key: a tree of fewer than usize::MAX keys is below 63 levels (`two_size`).
@@ -13894,10 +13925,10 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         if self.height >= SPARES - 1 {
             panic("BTreeMap: the tree is too high to split its full nodes");
         }
-        ghost let g = unsafe (*leaf).gi;
+        ghost let g = raw_gi(leaf);
         assert 0 <= g && g < self.m.nodes.len() && self.m.nodes[g].ptr == leaf && self.m.nodes[g].h == 0 by {};
         assert self.node_held(g) by {};
-        assert (unsafe (*leaf).len) as int == self.m.nodes[g].len && self.m.nodes[g].len == CAPACITY as int by {};
+        assert raw_len(leaf) as int == self.m.nodes[g].len && self.m.nodes[g].len == CAPACITY as int by {};
         let mut w0 = Work::<K, V> {};
         ghost w0.m = self.m;
         ghost w0.ex = -1;
@@ -13943,17 +13974,17 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         g: Gaps<K, V>,
         track: bool,
     ) ((K, V), Gaps<K, V>)
-        requires 0 <= unsafe (*node).gi && unsafe (*node).gi < self.m.nodes.len() && self.m.nodes[unsafe (*node).gi].ptr == node
-        requires self.m.nodes[unsafe (*node).gi].h == h as int && idx as int < self.m.nodes[unsafe (*node).gi].len
+        requires 0 <= raw_gi(node) && raw_gi(node) < self.m.nodes.len() && self.m.nodes[raw_gi(node)].ptr == node
+        requires self.m.nodes[raw_gi(node)].h == h as int && idx as int < self.m.nodes[raw_gi(node)].len
         requires 0 <= self.rank_at(node, idx) && self.rank_at(node, idx) < self.m.gk.len()
-        requires track ==> self.walk_at(&g) && g.frank == self.rank_at(node, idx) && (h == 0 ==> g.fleaf == unsafe (*node).gi && g.front_idx == idx)
+        requires track ==> self.walk_at(&g) && g.frank == self.rank_at(node, idx) && (h == 0 ==> g.fleaf == raw_gi(node) && g.front_idx == idx)
         ensures |r| r.0 == old(self.m.gk[self.rank_at(node, idx)])
         ensures self.m.gk == del::<(K, V)>(old(self.m.gk), old(self.rank_at(node, idx)))
         ensures self.len as int == old(self.len) as int - 1
         ensures |r| track && self.len > 0 ==> self.walk_at(&r.1) && r.1.frank == old(self.rank_at(node, idx))
         panics if false
     {
-        ghost let q = unsafe (*node).gi;
+        ghost let q = raw_gi(node);
         ghost let m0 = self.m;
         assert m0.gk.len() == self.len as int && m0.nodes[0].off == 0 && m0.nodes[0].sz == self.len as int by {};
         assert self.root.bits != 0 && m0.nodes[0].ptr == node_at::<K, V>(self.root.bits) && m0.nodes[0].h == self.height as int by {};
@@ -13999,8 +14030,8 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
 
     // Remove pair `idx` of node `node`, of height `h` (std's `remove_kv`, `remove_work`). The pair.
     fn remove_kv(self: &mut BTreeMap<K, V, A>, node: *mut Leaf<K, V>, idx: usize, h: usize) (K, V)
-        requires 0 <= unsafe (*node).gi && unsafe (*node).gi < self.m.nodes.len() && self.m.nodes[unsafe (*node).gi].ptr == node
-        requires self.m.nodes[unsafe (*node).gi].h == h as int && idx as int < self.m.nodes[unsafe (*node).gi].len
+        requires 0 <= raw_gi(node) && raw_gi(node) < self.m.nodes.len() && self.m.nodes[raw_gi(node)].ptr == node
+        requires self.m.nodes[raw_gi(node)].h == h as int && idx as int < self.m.nodes[raw_gi(node)].len
         requires 0 <= self.rank_at(node, idx) && self.rank_at(node, idx) < self.m.gk.len()
         ensures |r| r == old(self.m.gk[self.rank_at(node, idx)])
         ensures self.m.gk == del::<(K, V)>(old(self.m.gk), old(self.rank_at(node, idx)))
@@ -14044,7 +14075,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
             held_links::<K, V, A>(&m);
             first_ok::<K, V>(&m, 0);
             front = edge_node::<K, V>(rb).first_leaf(h);
-            ghost fq = unsafe (*front).gi;
+            ghost fq = raw_gi(front);
             assert drain_root::<K, V>(&m, rb) && drain_front::<K, V>(&m, fq, front, 0, 0) by {};
             assert drain_keeps::<K, V, A>(&m, 0) by {};
         }
@@ -14181,7 +14212,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         };
         self.links();
         first_ok::<K, V>(&self.m, 0);
-        ghost g.fleaf = unsafe (*g.front).gi;
+        ghost g.fleaf = raw_gi(g.front);
         ghost g.frank = 0;
         return g;
     }
@@ -14200,8 +14231,8 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         step_at::<K, V>(&self.m, g.fleaf, g.front_idx as int);
         let n0 = g.front;
         let j0 = g.front_idx;
-        ghost let kn = unsafe (*climb_node::<K, V>(n0, j0 as int, CLIMB as int)).gi;
-        ghost let nl = unsafe (*next_front::<K, V>(n0, j0 as int)).gi;
+        ghost let kn = raw_gi(climb_node::<K, V>(n0, j0 as int, CLIMB as int));
+        ghost let nl = raw_gi(next_front::<K, V>(n0, j0 as int));
         ghost let f1 = next_front::<K, V>(n0, j0 as int);
         ghost let i1 = next_idx::<K, V>(n0, j0 as int);
         assert 0 <= nl && nl < self.m.nodes.len() && self.m.nodes[nl].ptr == f1 && self.m.nodes[nl].h == 0 && 0 <= i1 && i1 <= self.m.nodes[nl].len && self.m.nodes[nl].off + i1 == g.frank + 1 by {};
@@ -14246,11 +14277,11 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
 
     // The height of node `node` above the leaves: the map's height less its parent links to the root.
     const fn node_height(self: &BTreeMap<K, V, A>, node: *mut Leaf<K, V>) usize
-        requires 0 <= unsafe (*node).gi && unsafe (*node).gi < self.m.nodes.len() && self.m.nodes[unsafe (*node).gi].ptr == node
-        ensures |r| r as int == self.m.nodes[unsafe (*node).gi].h
+        requires 0 <= raw_gi(node) && raw_gi(node) < self.m.nodes.len() && self.m.nodes[raw_gi(node)].ptr == node
+        ensures |r| r as int == self.m.nodes[raw_gi(node)].h
         panics if false
     {
-        ghost let g0 = unsafe (*node).gi;
+        ghost let g0 = raw_gi(node);
         self.links();
         self.m.wf_at(0);
         self.m.wf_at(g0);
@@ -14282,16 +14313,16 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
     // Apply `rule` to the pair at slot `i` of node `n`: the callee may write the value alone, and the model
     // takes the slot's value after it.
     fn pred_at<R: SlotRule<K, V>>(self: &mut BTreeMap<K, V, A>, n: *mut Leaf<K, V>, i: usize, rule: &R) bool
-        requires 0 <= unsafe (*n).gi && unsafe (*n).gi < self.m.nodes.len() && self.m.nodes[unsafe (*n).gi].ptr == n
-        requires i as int < self.m.nodes[unsafe (*n).gi].len
+        requires 0 <= raw_gi(n) && raw_gi(n) < self.m.nodes.len() && self.m.nodes[raw_gi(n)].ptr == n
+        requires i as int < self.m.nodes[raw_gi(n)].len
         ensures old(self.m).same_layout(&self.m)
         ensures self.len == old(self.len) && self.m.gk.len() == old(self.m.gk.len())
         ensures forall x in 0..self.m.gk.len() { self.m.gk[x].0 == old(self.m.gk)[x].0 }
     {
-        ghost let q = unsafe (*n).gi;
+        ghost let q = raw_gi(n);
         ghost let j = i as int;
         ghost let m0 = self.m;
-        assert held_m::<K, V, A>(&m0, q) && mem_held::<K, V, A>(&m0, q) && unsafe (*n).gi == q by {};
+        assert held_m::<K, V, A>(&m0, q) && mem_held::<K, V, A>(&m0, q) && raw_gi(n) == q by {};
         assert forall x in 0..m0.nodes.len() { x == q || m0.nodes[x].ptr != n } by {};
         pos_ok::<K, V>(&m0, q, j);
         self.slot_rank(q, j);
@@ -14300,7 +14331,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         ghost let l = m0.nodes[q].len;
         assert j < vs0.len() && pairs::<K, V>(ks0.take(l), vs0.take(l)) == m0.nodes[q].keys by {};
         ghost let es0 = slot_edges::<K, V>(n);
-        assert (unsafe (*n).len) as int == l && unsafe (*n).parent == m0.mparent(m0.nodes[q].par) && (unsafe (*n).parent_idx) as int == m0.nodes[q].pidx by {};
+        assert raw_len(n) as int == l && raw_parent(n) == m0.mparent(m0.nodes[q].par) && raw_pidx(n) as int == m0.nodes[q].pidx by {};
 
         assert m0.nodes[q].h == 0 || m0.nodes[q].edge.len() <= CAPACITY as int + 1 && bits_of::<K, V>(
             es0,
@@ -14320,8 +14351,8 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         m0.same_layout_filled(&m1, -1);
         m0.mparent_same(&m1, m0.nodes[q].par);
         assert slot_keys::<K, V>(n) == ks0 && slot_vals::<K, V>(n) == vs0.update(j, vs1[j]) by {};
-        assert slot_edges::<K, V>(n) == es0 && unsafe (*n).gi == q by {};
-        assert (unsafe (*n).len) as int == l && unsafe (*n).parent == m0.mparent(m0.nodes[q].par) && (unsafe (*n).parent_idx) as int == m0.nodes[q].pidx by {};
+        assert slot_edges::<K, V>(n) == es0 && raw_gi(n) == q by {};
+        assert raw_len(n) as int == l && raw_parent(n) == m0.mparent(m0.nodes[q].par) && raw_pidx(n) as int == m0.nodes[q].pidx by {};
         pairs_set::<K, V>(ks0.take(l), vs0.take(l), j, vs1[j]);
         assert vs0.update(j, vs1[j]).take(l) == vs0.take(l).update(j, vs1[j]) && ks0.take(l)[j] == m0.nodes[q].keys[j].0 by {};
         assert pairs::<K, V>(slot_keys::<K, V>(n).take(l), slot_vals::<K, V>(n).take(l)) == m1.nodes[q].keys by {};
@@ -14347,18 +14378,14 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
 
     // Remove the pair at slot `i` of node `n` (height `h`), updating leaf walk `g` at its rank (`retain`).
     fn remove_at(self: &mut BTreeMap<K, V, A>, n: *mut Leaf<K, V>, i: usize, h: usize, g: Gaps<K, V>) Gaps<K, V>
-        requires 0 <= unsafe (*n).gi && unsafe (*n).gi < self.m.nodes.len() && self.m.nodes[unsafe (*n).gi].ptr == n
-        requires self.m.nodes[unsafe (*n).gi].h == h as int && i as int < self.m.nodes[unsafe (*n).gi].len
-        requires self.walk_at(&g) && g.frank == key_pos::<K, V>(&self.m, unsafe (*n).gi, i as int)
-        requires h == 0 ==> g.fleaf == unsafe (*n).gi && g.front_idx == i
+        requires 0 <= raw_gi(n) && raw_gi(n) < self.m.nodes.len() && self.m.nodes[raw_gi(n)].ptr == n
+        requires self.m.nodes[raw_gi(n)].h == h as int && i as int < self.m.nodes[raw_gi(n)].len
+        requires self.walk_at(&g) && g.frank == key_pos::<K, V>(&self.m, raw_gi(n), i as int)
+        requires h == 0 ==> g.fleaf == raw_gi(n) && g.front_idx == i
         ensures self.len as int == old(self.len) as int - 1
-        ensures |r| self.len == 0 || self.walk_at(&r) && r.frank == old(key_pos::<K, V>(
-            &self.m,
-            unsafe (*n).gi,
-            i as int,
-        ))
+        ensures |r| self.len == 0 || self.walk_at(&r) && r.frank == old(key_pos::<K, V>(&self.m, raw_gi(n), i as int))
     {
-        ghost let q = unsafe (*n).gi;
+        ghost let q = raw_gi(n);
         pos_ok::<K, V>(&self.m, q, i as int);
         let (_kv, r) = self.remove_kv_gap(n, i, h, g, true);
         return r;
@@ -14370,17 +14397,9 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         if self.root.bits == 0 {
             return (null, 0);
         }
-        let mut strict = false;
-        let mut key: *const K = null;
-        switch *b {
-            Included(k) => {
-                strict = lower;
-                key = k;
-            },
-            Excluded(k) => {
-                strict = !lower;
-                key = k;
-            },
+        let (key, strict): (&K, bool) = switch *b {
+            Included(k) => (k, lower),
+            Excluded(k) => (k, !lower),
             Unbounded => {
                 if lower {
                     return (self.root_node().first_leaf(self.height), 0);
@@ -14391,46 +14410,48 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
                 let last = self.root_node().last_leaf(self.height);
                 return (last, last.len());
             },
-        }
+        };
         let mut node = self.root_node();
         for _ in 0..self.height {
-            node = node.edge(count_below(node, &unsafe *key, strict));
+            node = node.edge(count_below(node, key, strict));
         }
-        return (node, count_below(node, &unsafe *key, strict));
+        return (node, count_below(node, key, strict));
     }
 
     // The leaf positions that bound the keys between `lo` and `hi`; panics as `range` does.
     fn range_gaps(self: &BTreeMap<K, V, A>, lo: Bound<&K>, hi: Bound<&K>) Gaps<K, V> {
-        let mut lk: *const K = null;
-        let mut hk: *const K = null;
+        let mut lk: Option<&K> = None;
+        let mut hk: Option<&K> = None;
         let mut both_excluded = true;
         switch lo {
             Included(k) => {
-                lk = k;
+                lk = Some(k);
                 both_excluded = false;
             },
             Excluded(k) => {
-                lk = k;
+                lk = Some(k);
             },
             Unbounded => {},
         }
         switch hi {
             Included(k) => {
-                hk = k;
+                hk = Some(k);
                 both_excluded = false;
             },
             Excluded(k) => {
-                hk = k;
+                hk = Some(k);
             },
             Unbounded => {},
         }
-        if lk != null && hk != null {
-            let c = (unsafe *lk).cmp(&unsafe *hk);
-            if c > 0 {
-                panic("BTreeMap::range: start is above end");
-            }
-            if c == 0 && both_excluded {
-                panic("BTreeMap::range: start and end are equal and excluded");
+        if let Some(a) = lk {
+            if let Some(b) = hk {
+                let c = a.cmp(b);
+                if c > 0 {
+                    panic("BTreeMap::range: start is above end");
+                }
+                if c == 0 && both_excluded {
+                    panic("BTreeMap::range: start and end are equal and excluded");
+                }
             }
         }
         let (f, fi) = self.gap_of(&lo, true);
@@ -14464,12 +14485,12 @@ spec fn link_mem<K, V>(m: &Model<(K, V), K, V>, q: int) bool {
     }
     let n = m.nodes[q].ptr;
     let l = m.nodes[q].len;
-    return unsafe (*n).gi == q && 0 <= m.nodes[q].h && (unsafe (*n).len) as int == l && 0 <= l && l <= CAPACITY as int && pairs::<
+    return raw_gi(n) == q && 0 <= m.nodes[q].h && raw_len(n) as int == l && 0 <= l && l <= CAPACITY as int && pairs::<
         K,
         V
-    >(slot_keys::<K, V>(n).take(l), slot_vals::<K, V>(n).take(l)) == m.nodes[q].keys && unsafe (*n).parent == m.mparent(
+    >(slot_keys::<K, V>(n).take(l), slot_vals::<K, V>(n).take(l)) == m.nodes[q].keys && raw_parent(n) == m.mparent(
         m.nodes[q].par,
-    ) && (unsafe (*n).parent_idx) as int == m.nodes[q].pidx && (m.nodes[q].h == 0 || m.nodes[q].edge.len() <= CAPACITY as int + 1 && bits_of::<
+    ) && raw_pidx(n) as int == m.nodes[q].pidx && (m.nodes[q].h == 0 || m.nodes[q].edge.len() <= CAPACITY as int + 1 && bits_of::<
         K,
         V
     >(slot_edges::<K, V>(n), m.nodes[q].edge.len()) == m.nodes[q].edge);
@@ -14485,8 +14506,8 @@ spec fn links_ok<K, V>(m: &Model<(K, V), K, V>) bool {
 // One node's index, live count and parent link.
 lemma link_at<K, V>(m: &Model<(K, V), K, V>, q: int)
     requires links_ok::<K, V>(m) && 0 <= q && q < m.nodes.len()
-    ensures unsafe (*m.nodes[q].ptr).gi == q && 0 <= m.nodes[q].h && (unsafe (*m.nodes[q].ptr).len) as int == m.nodes[q].len && 0 <= m.nodes[q].len && m.nodes[q].len <= CAPACITY as int
-    ensures unsafe (*m.nodes[q].ptr).parent == m.mparent(m.nodes[q].par) && (unsafe (*m.nodes[q].ptr).parent_idx) as int == m.nodes[q].pidx
+    ensures raw_gi(m.nodes[q].ptr) == q && 0 <= m.nodes[q].h && raw_len(m.nodes[q].ptr) as int == m.nodes[q].len && 0 <= m.nodes[q].len && m.nodes[q].len <= CAPACITY as int
+    ensures raw_parent(m.nodes[q].ptr) == m.mparent(m.nodes[q].par) && raw_pidx(m.nodes[q].ptr) as int == m.nodes[q].pidx
 {
     assert link_mem::<K, V>(m, q) by {};
 }
@@ -14567,19 +14588,15 @@ lemma end_at<K, V>(m: &Model<(K, V), K, V>, x: int)
 
 // One level of a climb: a gap at or past `n`'s live slots climbs from its parent's gap at its edge.
 lemma climb_one<K, V>(n: *mut Leaf<K, V>, i: int, f: int)
-    requires f > 0 && i >= (unsafe (*n).len) as int
-    ensures climb_node::<K, V>(n, i, f) == climb_node::<K, V>(
-        unsafe (*n).parent,
-        (unsafe (*n).parent_idx) as int,
-        f - 1,
-    )
-    ensures climb_idx::<K, V>(n, i, f) == climb_idx::<K, V>(unsafe (*n).parent, (unsafe (*n).parent_idx) as int, f - 1)
-    ensures climb_up::<K, V>(n, i, f) == climb_up::<K, V>(unsafe (*n).parent, (unsafe (*n).parent_idx) as int, f - 1) + 1
+    requires f > 0 && i >= raw_len(n) as int
+    ensures climb_node::<K, V>(n, i, f) == climb_node::<K, V>(raw_parent(n), raw_pidx(n) as int, f - 1)
+    ensures climb_idx::<K, V>(n, i, f) == climb_idx::<K, V>(raw_parent(n), raw_pidx(n) as int, f - 1)
+    ensures climb_up::<K, V>(n, i, f) == climb_up::<K, V>(raw_parent(n), raw_pidx(n) as int, f - 1) + 1
 {}
 
 // A gap below `n`'s live count ends the climb there.
 lemma climb_stop<K, V>(n: *mut Leaf<K, V>, i: int, f: int)
-    requires i < (unsafe (*n).len) as int
+    requires i < raw_len(n) as int
     ensures climb_node::<K, V>(n, i, f) == n && climb_idx::<K, V>(n, i, f) == i && climb_up::<K, V>(n, i, f) == 0
 {}
 
@@ -14593,23 +14610,15 @@ lemma climb_at<K, V>(m: &Model<(K, V), K, V>, x: int, i: int, f: int)
     >(m, x, i) < m.gk.len()
     requires f >= m.nodes[0].h - m.nodes[x].h
     ensures climb_ends::<K, V>(m.nodes[x].ptr, i, f)
-    ensures 0 <= unsafe (*climb_node::<K, V>(m.nodes[x].ptr, i, f)).gi && unsafe (*climb_node::<K, V>(
-        m.nodes[x].ptr,
-        i,
-        f,
-    )).gi < m.nodes.len()
-    ensures m.nodes[unsafe (*climb_node::<K, V>(m.nodes[x].ptr, i, f)).gi].ptr == climb_node::<K, V>(
-        m.nodes[x].ptr,
-        i,
-        f,
-    )
-    ensures climb_idx::<K, V>(m.nodes[x].ptr, i, f) < m.nodes[unsafe (*climb_node::<K, V>(m.nodes[x].ptr, i, f)).gi].len
+    ensures 0 <= raw_gi(climb_node::<K, V>(m.nodes[x].ptr, i, f)) && raw_gi(climb_node::<K, V>(m.nodes[x].ptr, i, f)) < m.nodes.len()
+    ensures m.nodes[raw_gi(climb_node::<K, V>(m.nodes[x].ptr, i, f))].ptr == climb_node::<K, V>(m.nodes[x].ptr, i, f)
+    ensures climb_idx::<K, V>(m.nodes[x].ptr, i, f) < m.nodes[raw_gi(climb_node::<K, V>(m.nodes[x].ptr, i, f))].len
     ensures gap_pos::<K, V>(
         m,
-        unsafe (*climb_node::<K, V>(m.nodes[x].ptr, i, f)).gi,
+        raw_gi(climb_node::<K, V>(m.nodes[x].ptr, i, f)),
         climb_idx::<K, V>(m.nodes[x].ptr, i, f),
     ) == gap_pos::<K, V>(m, x, i)
-    ensures climb_up::<K, V>(m.nodes[x].ptr, i, f) == m.nodes[unsafe (*climb_node::<K, V>(m.nodes[x].ptr, i, f)).gi].h - m.nodes[x].h
+    ensures climb_up::<K, V>(m.nodes[x].ptr, i, f) == m.nodes[raw_gi(climb_node::<K, V>(m.nodes[x].ptr, i, f))].h - m.nodes[x].h
     ensures climb_up::<K, V>(m.nodes[x].ptr, i, f) >= 0
     ensures climb_up::<K, V>(m.nodes[x].ptr, i, f) == 0 ==> climb_node::<K, V>(m.nodes[x].ptr, i, f) == m.nodes[x].ptr && climb_idx::<
         K,
@@ -14628,7 +14637,7 @@ lemma climb_at<K, V>(m: &Model<(K, V), K, V>, x: int, i: int, f: int)
     up_at::<K, V>(m, x);
     let p = m.nodes[x].par;
     let pe = m.nodes[x].pidx;
-    assert unsafe (*n).parent == m.nodes[p].ptr && (unsafe (*n).parent_idx) as int == pe by {};
+    assert raw_parent(n) == m.nodes[p].ptr && raw_pidx(n) as int == pe by {};
     climb_one::<K, V>(n, i, f);
     climb_at::<K, V>(m, p, pe, f - 1);
 }
@@ -14636,19 +14645,17 @@ lemma climb_at<K, V>(m: &Model<(K, V), K, V>, x: int, i: int, f: int)
 // The leftmost leaf below node `x`: a leaf at `x`'s offset.
 lemma first_ok<K, V>(m: &Model<(K, V), K, V>, x: int)
     requires m.model_wf() && links_ok::<K, V>(m) && 0 <= x && x < m.nodes.len()
-    ensures 0 <= unsafe (*first_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h)).gi && unsafe (*first_at::<K, V>(
-        m.nodes[x].ptr,
-        m.nodes[x].h,
-    )).gi < m.nodes.len()
-    ensures m.nodes[unsafe (*first_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h)).gi].ptr == first_at::<K, V>(
+    ensures 0 <= raw_gi(first_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h)) && raw_gi(
+        first_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h),
+    ) < m.nodes.len()
+    ensures m.nodes[raw_gi(first_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h))].ptr == first_at::<K, V>(
         m.nodes[x].ptr,
         m.nodes[x].h,
     )
-    ensures m.nodes[unsafe (*first_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h)).gi].h == 0 && m.nodes[unsafe (*first_at::<
-        K,
-        V
-    >(m.nodes[x].ptr, m.nodes[x].h)).gi].off == m.nodes[x].off
-    ensures 0 <= m.nodes[unsafe (*first_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h)).gi].len
+    ensures m.nodes[raw_gi(first_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h))].h == 0 && m.nodes[raw_gi(
+        first_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h),
+    )].off == m.nodes[x].off
+    ensures 0 <= m.nodes[raw_gi(first_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h))].len
     decreases m.nodes[x].h
 {
     link_at::<K, V>(m, x);
@@ -14666,19 +14673,17 @@ lemma first_ok<K, V>(m: &Model<(K, V), K, V>, x: int)
 lemma last_ok<K, V>(m: &Model<(K, V), K, V>, x: int)
     requires m.model_wf() && links_ok::<K, V>(m) && 0 <= x && x < m.nodes.len()
     ensures last_path::<K, V>(m.nodes[x].ptr, m.nodes[x].h)
-    ensures 0 <= unsafe (*last_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h)).gi && unsafe (*last_at::<K, V>(
-        m.nodes[x].ptr,
-        m.nodes[x].h,
-    )).gi < m.nodes.len()
-    ensures m.nodes[unsafe (*last_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h)).gi].ptr == last_at::<K, V>(
+    ensures 0 <= raw_gi(last_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h)) && raw_gi(
+        last_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h),
+    ) < m.nodes.len()
+    ensures m.nodes[raw_gi(last_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h))].ptr == last_at::<K, V>(
         m.nodes[x].ptr,
         m.nodes[x].h,
     )
-    ensures m.nodes[unsafe (*last_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h)).gi].h == 0
-    ensures m.nodes[unsafe (*last_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h)).gi].off + m.nodes[unsafe (*last_at::<K, V>(
-        m.nodes[x].ptr,
-        m.nodes[x].h,
-    )).gi].sz == m.nodes[x].off + m.nodes[x].sz
+    ensures m.nodes[raw_gi(last_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h))].h == 0
+    ensures m.nodes[raw_gi(last_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h))].off + m.nodes[raw_gi(
+        last_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h),
+    )].sz == m.nodes[x].off + m.nodes[x].sz
     decreases m.nodes[x].h
 {
     link_at::<K, V>(m, x);
@@ -14731,10 +14736,9 @@ lemma step_at<K, V>(m: &Model<(K, V), K, V>, g: int, j: int)
         next_idx::<K, V>(m.nodes[g].ptr, j),
         m.nodes[g].off + j + 1,
     )
-    ensures m.nodes[unsafe (*climb_node::<K, V>(m.nodes[g].ptr, j, CLIMB as int)).gi].h == 0 ==> unsafe (*climb_node::<
-        K,
-        V
-    >(m.nodes[g].ptr, j, CLIMB as int)).gi == g && climb_idx::<K, V>(m.nodes[g].ptr, j, CLIMB as int) == j
+    ensures m.nodes[raw_gi(climb_node::<K, V>(m.nodes[g].ptr, j, CLIMB as int))].h == 0 ==> raw_gi(
+        climb_node::<K, V>(m.nodes[g].ptr, j, CLIMB as int),
+    ) == g && climb_idx::<K, V>(m.nodes[g].ptr, j, CLIMB as int) == j
 {
     let n = m.nodes[g].ptr;
     off_at::<K, V>(m, g);
@@ -14742,7 +14746,7 @@ lemma step_at<K, V>(m: &Model<(K, V), K, V>, g: int, j: int)
     let cn = climb_node::<K, V>(n, j, CLIMB as int);
     let ci = climb_idx::<K, V>(n, j, CLIMB as int);
     let up = climb_up::<K, V>(n, j, CLIMB as int);
-    let y = unsafe (*cn).gi;
+    let y = raw_gi(cn);
     pos_ok::<K, V>(m, y, ci);
     assert key_pos::<K, V>(m, y, ci) == m.nodes[g].off + j by {};
     assert climb_key::<K, V>(m, n, j, m.nodes[g].off + j) by {};
@@ -14758,14 +14762,14 @@ lemma step_at<K, V>(m: &Model<(K, V), K, V>, g: int, j: int)
 // Whether the climb from gap `j` of `n` ends at a key of model `m` at rank `r`.
 spec fn climb_key<K, V>(m: &Model<(K, V), K, V>, n: *mut Leaf<K, V>, j: int, r: int) bool {
     let cn = climb_node::<K, V>(n, j, CLIMB as int);
-    let y = unsafe (*cn).gi;
+    let y = raw_gi(cn);
     let ci = climb_idx::<K, V>(n, j, CLIMB as int);
     return 0 <= y && y < m.nodes.len() && m.nodes[y].ptr == cn && 0 <= ci && ci < m.nodes[y].len && m.nodes[y].keys.len() == m.nodes[y].len && 0 <= r && r < m.gk.len() && m.nodes[y].keys[ci] == m.gk[r];
 }
 
 // Whether gap `i` of `z` is a leaf gap of model `m` at rank `r`.
 spec fn gap_at<K, V>(m: &Model<(K, V), K, V>, z: *mut Leaf<K, V>, i: int, r: int) bool {
-    let q = unsafe (*z).gi;
+    let q = raw_gi(z);
     return 0 <= q && q < m.nodes.len() && m.nodes[q].ptr == z && m.nodes[q].h == 0 && 0 <= i && i <= m.nodes[q].len && m.nodes[q].off + i == r;
 }
 
@@ -14792,7 +14796,7 @@ lemma next_first<K, V>(m: &Model<(K, V), K, V>, y: int, ci: int)
 
 // Whether `z` is a leaf of model `m` at rank `r`: its gap 0 is.
 spec fn front_at<K, V>(m: &Model<(K, V), K, V>, z: *mut Leaf<K, V>, r: int) bool {
-    let q = unsafe (*z).gi;
+    let q = raw_gi(z);
     return 0 <= q && q < m.nodes.len() && m.nodes[q].ptr == z && m.nodes[q].h == 0 && m.nodes[q].off == r && 0 <= m.nodes[q].len;
 }
 
@@ -14803,7 +14807,7 @@ fn room_work<K, V, A: Allocator>(w0: Work<K, V>, leaf: *mut Leaf<K, V>, idx: usi
         held_m::<K, V, A>(&w0.m, i)
     }
     requires 0 <= w0.ci && w0.ci < w0.m.nodes.len() && w0.m.nodes[w0.ci].ptr == leaf && w0.m.nodes[w0.ci].h == 0
-    requires w0.m.nodes[w0.ci].len < CAPACITY as int && idx as int <= w0.m.nodes[w0.ci].len && (unsafe (*leaf).len) as int == w0.m.nodes[w0.ci].len
+    requires w0.m.nodes[w0.ci].len < CAPACITY as int && idx as int <= w0.m.nodes[w0.ci].len && raw_len(leaf) as int == w0.m.nodes[w0.ci].len
     requires w0.kv.len() == 1 && w0.kv[0] == (key, value)
     ensures |r| w0.m.ins_rel(&r.m, w0.ci, idx as int, w0.kv[0])
     ensures |r| r.m.model_wf() && forall i in 0..r.m.nodes.len() { held_m::<K, V, A>(&r.m, i) }
@@ -14849,8 +14853,8 @@ fn room_work<K, V, A: Allocator>(w0: Work<K, V>, leaf: *mut Leaf<K, V>, idx: usi
 // A new leaf from `alloc` that holds `key` -> `value` alone: a root at index 0.
 fn root_leaf<K, V, A: Allocator>(alloc: &mut A, key: K, value: V) Edge<K, V, A>
     ensures |r| (r.bits & 1) == 1 && r.bits != 1 && nheld::<K, V, A>(node_at::<K, V>(r.bits), 0)
-    ensures |r| unsafe (*node_at::<K, V>(r.bits)).len == 1 && unsafe (*node_at::<K, V>(r.bits)).parent == null
-    ensures |r| unsafe (*node_at::<K, V>(r.bits)).parent_idx == 0 && unsafe (*node_at::<K, V>(r.bits)).gi == 0
+    ensures |r| raw_len(node_at::<K, V>(r.bits)) == 1 && raw_parent(node_at::<K, V>(r.bits)) == null
+    ensures |r| raw_pidx(node_at::<K, V>(r.bits)) == 0 && raw_gi(node_at::<K, V>(r.bits)) == 0
     ensures |r| node_kvs::<K, V>(node_at::<K, V>(r.bits)) == Seq::<(K, V)>::empty().push((key, value))
     panics if false
 {
@@ -14906,8 +14910,8 @@ struct Bs<K, V> {
 // Of the old root `r` (`root_down_b`), node `n` of model `m1` after `root_rel`, whose memory was its model.
 lemma root_old_b<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, rp: *mut Leaf<K, V>, rb: usize)
     requires m0.root_rel(m1, rp, rb) && mem_body::<K, V, A>(m0, 0)
-    requires nheld::<K, V, A>(m0.nodes[0].ptr, m0.nodes[0].h) && unsafe (*m0.nodes[0].ptr).gi == m0.nodes.len()
-    requires unsafe (*m0.nodes[0].ptr).parent == rp && unsafe (*m0.nodes[0].ptr).parent_idx == 0
+    requires nheld::<K, V, A>(m0.nodes[0].ptr, m0.nodes[0].h) && raw_gi(m0.nodes[0].ptr) == m0.nodes.len()
+    requires raw_parent(m0.nodes[0].ptr) == rp && raw_pidx(m0.nodes[0].ptr) == 0
     ensures mem_held::<K, V, A>(m1, m0.nodes.len()) && mem_body::<K, V, A>(m1, m0.nodes.len()) && mem_link::<K, V>(
         m1,
         m0.nodes.len(),
@@ -15111,8 +15115,8 @@ fn root_down_w<K, V, A: Allocator>(w: Work<K, V>, r: *mut Leaf<K, V>, rp: *mut L
     ensures pend_ok::<K, V, A>(&w)
     ensures forall i in 1..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
     ensures forall i in 1..w.m.nodes.len() { mem_link::<K, V>(&w.m, i) || ex_stale::<K, V>(&w, i) }
-    ensures mem_body::<K, V, A>(&w.m, 0) && nheld::<K, V, A>(r, w.m.nodes[0].h) && unsafe (*r).gi == w.m.nodes.len()
-    ensures unsafe (*r).parent == rp && unsafe (*r).parent_idx == 0
+    ensures mem_body::<K, V, A>(&w.m, 0) && nheld::<K, V, A>(r, w.m.nodes[0].h) && raw_gi(r) == w.m.nodes.len()
+    ensures raw_parent(r) == rp && raw_pidx(r) == 0
     panics if false
 {
     assert mem_ok::<K, V, A>(&w, 0) && mem_held::<K, V, A>(&w.m, 0) && mem_body::<K, V, A>(&w.m, 0) by {};
@@ -15122,8 +15126,8 @@ fn root_down_w<K, V, A: Allocator>(w: Work<K, V>, r: *mut Leaf<K, V>, rp: *mut L
         w.m.nodes[0].h,
         w.m.nodes[0].len,
         w.m.nodes[0].keys,
-        unsafe (*r).parent,
-        (unsafe (*r).parent_idx) as int,
+        raw_parent(r),
+        raw_pidx(r) as int,
         w.m.nodes[0].edge,
     );
     r.set_parent(rp, 0);
@@ -15133,8 +15137,8 @@ fn root_down_w<K, V, A: Allocator>(w: Work<K, V>, r: *mut Leaf<K, V>, rp: *mut L
         w.m.nodes[0].h,
         w.m.nodes[0].len,
         w.m.nodes[0].keys,
-        unsafe (*r).parent,
-        (unsafe (*r).parent_idx) as int,
+        raw_parent(r),
+        raw_pidx(r) as int,
         w.m.nodes[0].edge,
     );
     fits_body::<K, V, A>(&w.m, 0, r);
@@ -15146,12 +15150,14 @@ lemma root_work_b<K, V, A: Allocator>(w: Work<K, V>, w1: Work<K, V>, rp: *mut Le
     requires w.m.root_rel(&w1.m, rp, rb) && w.ex == -1 && w.ex2 == -1 && w1.ex == -1 && w1.ex2 == -1
     requires forall i in 1..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
     requires forall i in 1..w.m.nodes.len() { mem_link::<K, V>(&w.m, i) || ex_stale::<K, V>(&w, i) }
-    requires nheld::<K, V, A>(rp, 1) && unsafe (*rp).gi == 0 && unsafe (*rp).len == 0 && unsafe (*rp).parent == null
-    requires (unsafe (*rp).parent_idx) as int == w.m.nodes[0].pidx && bits_of::<K, V>(slot_edges::<K, V>(rp), 1) == Seq::<
-        usize
-    >::empty().push(rb)
-    requires mem_body::<K, V, A>(&w.m, 0) && nheld::<K, V, A>(w.m.nodes[0].ptr, w.m.nodes[0].h) && unsafe (*w.m.nodes[0].ptr).gi == w.m.nodes.len()
-    requires unsafe (*w.m.nodes[0].ptr).parent == rp && unsafe (*w.m.nodes[0].ptr).parent_idx == 0
+    requires nheld::<K, V, A>(rp, 1) && raw_gi(rp) == 0 && raw_len(rp) == 0 && raw_parent(rp) == null
+    requires raw_pidx(rp) as int == w.m.nodes[0].pidx && bits_of::<K, V>(slot_edges::<K, V>(rp), 1) == Seq::<usize>::empty().push(
+        rb,
+    )
+    requires mem_body::<K, V, A>(&w.m, 0) && nheld::<K, V, A>(w.m.nodes[0].ptr, w.m.nodes[0].h) && raw_gi(
+        w.m.nodes[0].ptr,
+    ) == w.m.nodes.len()
+    requires raw_parent(w.m.nodes[0].ptr) == rp && raw_pidx(w.m.nodes[0].ptr) == 0
     ensures pend_ok::<K, V, A>(&w1)
     ensures forall i in 0..w1.m.nodes.len() { mem_ok::<K, V, A>(&w1, i) }
     ensures forall i in 0..w1.m.nodes.len() { mem_link::<K, V>(&w1.m, i) || ex_stale::<K, V>(&w1, i) }
@@ -15196,7 +15202,7 @@ fn bump_mem<K, V, A: Allocator>(w: Work<K, V>, r: *mut Leaf<K, V>, rp: *mut Leaf
 {
     assert mem_link::<K, V>(&w.m, 0) || ex_stale::<K, V>(&w, 0) by {};
     assert mem_link::<K, V>(&w.m, 0) by {};
-    let pidx = unsafe (*r).parent_idx;
+    let pidx = r.parent_idx() as u16;
     root_init::<K, V, A>(w, rp, rb, pidx);
     root_down_w::<K, V, A>(w, r, rp);
     ghost let m0 = w.m;
@@ -15267,9 +15273,7 @@ lemma full_up<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int)
 lemma held_read<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int)
     requires m.model_wf() && 0 <= i && i < m.nodes.len() && held_m::<K, V, A>(m, i)
     ensures held_m::<K, V, A>(m, i)
-    ensures (unsafe (*m.nodes[i].ptr).len) as int == m.nodes[i].len && unsafe (*m.nodes[i].ptr).parent == m.mparent(
-        m.nodes[i].par,
-    )
+    ensures raw_len(m.nodes[i].ptr) as int == m.nodes[i].len && raw_parent(m.nodes[i].ptr) == m.mparent(m.nodes[i].par)
 {
     held_work::<K, V, A>(m, i);
     held_slots::<K, V, A>(m, i);
@@ -15326,7 +15330,7 @@ spec fn chain_node<K, V, A: Allocator>(
     gi: int,
     es: Seq<usize>,
 ) bool {
-    return unsafe (*b).len == 0 && unsafe (*b).parent == par && (unsafe (*b).parent_idx) as int == pidx && unsafe (*b).gi == gi && (hh == 0 || es.len() <= CAPACITY as int + 1 && bits_of::<
+    return raw_len(b) == 0 && raw_parent(b) == par && raw_pidx(b) as int == pidx && raw_gi(b) == gi && (hh == 0 || es.len() <= CAPACITY as int + 1 && bits_of::<
         K,
         V
     >(slot_edges::<K, V>(b), es.len()) == es);
@@ -15340,7 +15344,7 @@ lemma chain_node_in<K, V, A: Allocator>(
     gi: int,
     es: Seq<usize>,
 )
-    requires unsafe (*b).len == 0 && unsafe (*b).parent == par && (unsafe (*b).parent_idx) as int == pidx && unsafe (*b).gi == gi
+    requires raw_len(b) == 0 && raw_parent(b) == par && raw_pidx(b) as int == pidx && raw_gi(b) == gi
     requires hh == 0 || es.len() <= CAPACITY as int + 1 && bits_of::<K, V>(slot_edges::<K, V>(b), es.len()) == es
     ensures chain_node::<K, V, A>(b, hh, par, pidx, gi, es)
 {}
@@ -15354,7 +15358,7 @@ lemma chain_node_out<K, V, A: Allocator>(
     es: Seq<usize>,
 )
     requires chain_node::<K, V, A>(b, hh, par, pidx, gi, es)
-    ensures unsafe (*b).len == 0 && unsafe (*b).parent == par && (unsafe (*b).parent_idx) as int == pidx && unsafe (*b).gi == gi
+    ensures raw_len(b) == 0 && raw_parent(b) == par && raw_pidx(b) as int == pidx && raw_gi(b) == gi
     ensures hh == 0 || es.len() <= CAPACITY as int + 1 && bits_of::<K, V>(slot_edges::<K, V>(b), es.len()) == es
 {}
 
@@ -15374,7 +15378,7 @@ fn chain_node_set<K, V, A: Allocator>(
     edge: usize,
 )
     requires hh <= 1 && pidx <= CAPACITY
-    ensures unsafe (*b).len == 0 && unsafe (*b).parent == par && (unsafe (*b).parent_idx) as int == pidx as int && unsafe (*b).gi == g.i
+    ensures raw_len(b) == 0 && raw_parent(b) == par && raw_pidx(b) as int == pidx as int && raw_gi(b) == g.i
     ensures hh == 0 || bits_of::<K, V>(slot_edges::<K, V>(b), 1) == Seq::<usize>::empty().push(edge)
     panics if false
 {
@@ -15494,13 +15498,13 @@ fn spine_init<K, V, A: Allocator>(
 // Held internal node `i` of model `m` (`held_m`): its memory, field by field.
 lemma held_node<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int)
     requires held_m::<K, V, A>(m, i) && m.nodes[i].h > 0
-    ensures nheld::<K, V, A>(m.nodes[i].ptr, m.nodes[i].h) && unsafe (*m.nodes[i].ptr).gi == i && (unsafe (*m.nodes[i].ptr).len) as int == m.nodes[i].len
+    ensures nheld::<K, V, A>(m.nodes[i].ptr, m.nodes[i].h) && raw_gi(m.nodes[i].ptr) == i && raw_len(m.nodes[i].ptr) as int == m.nodes[i].len
     ensures node_kvs::<K, V>(m.nodes[i].ptr) == m.nodes[i].keys
     ensures m.nodes[i].edge.len() <= CAPACITY as int + 1 && bits_of::<K, V>(
         slot_edges::<K, V>(m.nodes[i].ptr),
         m.nodes[i].edge.len(),
     ) == m.nodes[i].edge
-    ensures unsafe (*m.nodes[i].ptr).parent == m.mparent(m.nodes[i].par) && (unsafe (*m.nodes[i].ptr).parent_idx) as int == m.nodes[i].pidx
+    ensures raw_parent(m.nodes[i].ptr) == m.mparent(m.nodes[i].par) && raw_pidx(m.nodes[i].ptr) as int == m.nodes[i].pidx
 {}
 
 // A block held at one height is held at another of the same kind: a leaf's, or an internal node's.
@@ -15550,10 +15554,10 @@ fn chain_top<K, V, A: Allocator>(b: Bs<K, V>, o: *mut Leaf<K, V>, g: Gi, key: K,
     requires b.m.nodes[g.i].len < CAPACITY as int && b.m.nodes[g.i].keys.len() == b.m.nodes[g.i].len && b.m.nodes[g.i].edge.len() == b.m.nodes[g.i].len + 1
     ensures forall i in 0..b.m.nodes.len() { mem_held::<K, V, A>(&b.m, i) }
     ensures forall i in 0..b.m.nodes.len() { i == g.i || mem_body::<K, V, A>(&b.m, i) && mem_link::<K, V>(&b.m, i) }
-    ensures (unsafe (*o).len) as int == b.m.nodes[g.i].len + 1
+    ensures raw_len(o) as int == b.m.nodes[g.i].len + 1
     ensures node_kvs::<K, V>(o) == b.m.nodes[g.i].keys.push((key, value))
     ensures bits_of::<K, V>(slot_edges::<K, V>(o), b.m.nodes[g.i].len + 2) == b.m.nodes[g.i].edge.push(bits)
-    ensures unsafe (*o).parent == b.m.mparent(b.m.nodes[g.i].par) && (unsafe (*o).parent_idx) as int == b.m.nodes[g.i].pidx
+    ensures raw_parent(o) == b.m.mparent(b.m.nodes[g.i].par) && raw_pidx(o) as int == b.m.nodes[g.i].pidx
     panics if false
 {
     ghost let m = b.m;
@@ -15635,12 +15639,12 @@ fn chain_mem<K, V, A: Allocator>(
     ensures forall i in 0..b.m.nodes.len() { mem_held::<K, V, A>(&b.m, i) }
     ensures forall i in 0..b.m.nodes.len() { i == g.i || mem_body::<K, V, A>(&b.m, i) && mem_link::<K, V>(&b.m, i) }
     ensures forall t in 0..h as int { spine_at::<K, V, A>(sp.s, h as int, t, o, b.m.nodes[g.i].len, b.m.nodes.len()) }
-    ensures (unsafe (*o).len) as int == b.m.nodes[g.i].len + 1
+    ensures raw_len(o) as int == b.m.nodes[g.i].len + 1
     ensures node_kvs::<K, V>(o) == b.m.nodes[g.i].keys.push((key, value))
     ensures bits_of::<K, V>(slot_edges::<K, V>(o), b.m.nodes[g.i].len + 2) == b.m.nodes[g.i].edge.push(
         ebits::<K, V>(sp.s[h as int - 1], h == 1),
     )
-    ensures unsafe (*o).parent == b.m.mparent(b.m.nodes[g.i].par) && (unsafe (*o).parent_idx) as int == b.m.nodes[g.i].pidx
+    ensures raw_parent(o) == b.m.mparent(b.m.nodes[g.i].par) && raw_pidx(o) as int == b.m.nodes[g.i].pidx
     panics if false
 {
     held_node::<K, V, A>(&b.m, g.i);
@@ -15665,7 +15669,7 @@ fn push_room_w<K, V, A: Allocator>(s: Bs<K, V>, t: *mut Leaf<K, V>, key: K, valu
     requires s.m.model_wf() && s.m.nodes[0].off == 0 && s.m.nodes[0].sz == s.m.gk.len() && forall i in 0..s.m.nodes.len() {
         held_m::<K, V, A>(&s.m, i)
     }
-    requires border_ok::<K, V>(&s.m, s.rbn) && t == s.m.nodes[s.rbn[s.m.nodes[0].h]].ptr && (unsafe (*t).len) as usize < CAPACITY
+    requires border_ok::<K, V>(&s.m, s.rbn) && t == s.m.nodes[s.rbn[s.m.nodes[0].h]].ptr && raw_len(t) as usize < CAPACITY
     requires s.m.nodes[0].h == 0 || s.m.nodes[0].len >= 1
     ensures |r| r.rbn == s.rbn && r.m.model_wf() && border_ok::<K, V>(&r.m, r.rbn)
     ensures |r| r.m.nodes[0].h == 0 || r.m.nodes[0].len >= 1
@@ -16481,7 +16485,7 @@ extend<K: Ord, V, A: Allocator> Builder<K, V, A> {
     // `push_last` past the full tail leaf: up the border to the first node with room (`push_open`), or to the
     // root, full, under a new root (`push_grow`) (std's `push_last`).
     fn push_full(self: &mut Builder<K, V, A>, key: K, value: V)
-        requires self.root.bits != 0 && (unsafe (*self.tail).len) as usize >= CAPACITY && sorted_kv::<K, V>(
+        requires self.root.bits != 0 && raw_len(self.tail) as usize >= CAPACITY && sorted_kv::<K, V>(
             self.m.gk.push((key, value)),
         )
         requires self.len < usize::MAX
@@ -16574,7 +16578,7 @@ extend<K: Ord, V, A: Allocator> Builder<K, V, A> {
 
     // `push_last` into the tail leaf, which has room.
     fn push_room(self: &mut Builder<K, V, A>, key: K, value: V)
-        requires self.root.bits != 0 && (unsafe (*self.tail).len) as usize < CAPACITY && sorted_kv::<K, V>(
+        requires self.root.bits != 0 && raw_len(self.tail) as usize < CAPACITY && sorted_kv::<K, V>(
             self.m.gk.push((key, value)),
         )
         requires self.len < usize::MAX
@@ -17082,23 +17086,23 @@ extend<'a, K: Ord, V: Default, A: Allocator> BTreeEntry<'a, K, V, A> {
 extend<'a, K: Ord, V, A: Allocator> BTreeOccupiedEntry<'a, K, V, A> {
     /// The stored key.
     pub const fn key(self: &BTreeOccupiedEntry<'a, K, V, A>) &K {
-        return &unsafe (*self.node).keys[self.idx];
+        return self.node.key_ref(self.idx);
     }
 
     /// A borrow of the value.
     pub const fn get(self: &BTreeOccupiedEntry<'a, K, V, A>) &V {
-        return &unsafe (*self.node).vals[self.idx];
+        return self.node.val_ref(self.idx);
     }
 
     /// A mutable borrow of the value, for as long as the entry lives.
     pub const fn get_mut(self: &mut BTreeOccupiedEntry<'a, K, V, A>) &mut V {
-        return &mut unsafe (*self.node).vals[self.idx];
+        return self.node.val_mut(self.idx);
     }
 
     /// The value, borrowed for as long as the map borrow of the entry.
     pub const fn into_mut(self: BTreeOccupiedEntry<'a, K, V, A>) &'a mut V {
         return switch self {
-            BTreeOccupiedEntry { map: _map, node: node, idx: idx, height: _h } => &mut unsafe (*node).vals[idx],
+            BTreeOccupiedEntry { map: _map, node: node, idx: idx, height: _h } => node.val_mut(idx),
         };
     }
 
@@ -17119,7 +17123,7 @@ extend<'a, K: Ord, V, A: Allocator> BTreeOccupiedEntry<'a, K, V, A> {
     /// Remove the entry from the map and return its value; the stored key is dropped.
     pub fn remove(self: BTreeOccupiedEntry<'a, K, V, A>) V {
         ghost let g = self.g;
-        assert self.map.node_held(g) && unsafe (*self.node).gi == g by {};
+        assert self.map.node_held(g) && raw_gi(self.node) == g by {};
         switch self {
             BTreeOccupiedEntry { map: map, node: node, idx: idx, height: height } => {
                 pos_ok::<K, V>(&map.m, g, idx as int);
@@ -17141,16 +17145,16 @@ extend<'a, K: Ord, V, A: Allocator> BTreeVacantEntry<'a, K, V, A> {
         panics if self.map.len == usize::MAX
     {
         ghost let g = self.g;
-        assert self.map.len == 0 || self.map.node_held(g) && unsafe (*self.leaf).gi == g by {};
+        assert self.map.len == 0 || self.map.node_held(g) && raw_gi(self.leaf) == g by {};
         switch self {
             BTreeVacantEntry { map: map, key: key, leaf: leaf, idx: idx } => {
                 if map.len == 0 {
                     dict_none::<K, V>(map.m.gk, key);
                     map.insert_root(key, value);
-                    return &mut unsafe (*map.root_node()).vals[0];
+                    return map.root_node().val_mut(0);
                 }
                 let (n, i) = map.insert_gap(leaf, idx, key, value);
-                return &mut unsafe (*n).vals[i];
+                return n.val_mut(i);
             },
         }
     }
@@ -17179,37 +17183,37 @@ pub struct BTreeSetRange<'a, T> {
 pub struct BTreeUnion<'a, T> {
     a: BTreeSetIter<'a, T>,
     b: BTreeSetIter<'a, T>,
-    pa: *const T, // the next element of `a`, null at its end
-    pb: *const T,
+    pa: Option<&'a T>, // the next element of `a`, None at its end
+    pb: Option<&'a T>,
 }
 
 /// The elements of both sets, in order.
 pub struct BTreeIntersection<'a, T> {
     a: BTreeSetIter<'a, T>,
     b: BTreeSetIter<'a, T>,
-    pa: *const T,
-    pb: *const T,
+    pa: Option<&'a T>,
+    pb: Option<&'a T>,
 }
 
 /// The elements of the first set that are not in the second, in order.
 pub struct BTreeDifference<'a, T> {
     a: BTreeSetIter<'a, T>,
     b: BTreeSetIter<'a, T>,
-    pa: *const T,
-    pb: *const T,
+    pa: Option<&'a T>,
+    pb: Option<&'a T>,
 }
 
 /// The elements of exactly one of the two sets, in order.
 pub struct BTreeSymmetricDifference<'a, T> {
     a: BTreeSetIter<'a, T>,
     b: BTreeSetIter<'a, T>,
-    pa: *const T,
-    pb: *const T,
+    pa: Option<&'a T>,
+    pb: Option<&'a T>,
 }
 
 // The elements below `node` of height `h`, after checking them; every key lies strictly between `lo`
-// and `hi` (null: unbounded).
-fn check_node<K: Ord, V>(node: *mut Leaf<K, V>, h: usize, lo: *const K, hi: *const K, root: bool) usize {
+// and `hi` (None: unbounded).
+fn check_node<K: Ord, V>(node: *mut Leaf<K, V>, h: usize, lo: Option<&K>, hi: Option<&K>, root: bool) usize {
     let n = node.len();
     assert(n <= CAPACITY, "BTreeMap: a node holds more than CAPACITY keys");
     if root {
@@ -17217,16 +17221,15 @@ fn check_node<K: Ord, V>(node: *mut Leaf<K, V>, h: usize, lo: *const K, hi: *con
     } else {
         assert(n >= MIN_LEN, "BTreeMap: a node below MIN_LEN keys");
     }
-    let kp = node.keys();
     for i in 0..n {
         if i > 0 {
-            assert((unsafe kp[i - 1]).cmp(&unsafe kp[i]) < 0, "BTreeMap: keys out of order in a node");
+            assert(node.key_ref(i - 1).cmp(node.key_ref(i)) < 0, "BTreeMap: keys out of order in a node");
         }
-        if lo != null {
-            assert((unsafe *lo).cmp(&unsafe kp[i]) < 0, "BTreeMap: a key below its subtree's bound");
+        if let Some(l) = lo {
+            assert(l.cmp(node.key_ref(i)) < 0, "BTreeMap: a key below its subtree's bound");
         }
-        if hi != null {
-            assert((unsafe kp[i]).cmp(&unsafe *hi) < 0, "BTreeMap: a key above its subtree's bound");
+        if let Some(u) = hi {
+            assert(node.key_ref(i).cmp(u) < 0, "BTreeMap: a key above its subtree's bound");
         }
     }
     if h == 0 {
@@ -17237,15 +17240,15 @@ fn check_node<K: Ord, V>(node: *mut Leaf<K, V>, h: usize, lo: *const K, hi: *con
         let child = node.edge(i);
         assert(child.parent() == node, "BTreeMap: a child does not link to its parent");
         assert(child.parent_idx() == i, "BTreeMap: a child links to the wrong parent edge");
-        let clo: *const K = if i == 0 {
+        let clo: Option<&K> = if i == 0 {
             lo
         } else {
-            &unsafe kp[i - 1]
+            Some(node.key_ref(i - 1))
         };
-        let chi: *const K = if i == n {
+        let chi: Option<&K> = if i == n {
             hi
         } else {
-            &unsafe kp[i]
+            Some(node.key_ref(i))
         };
         count += check_node(child, h - 1, clo, chi, false);
     }
@@ -17391,8 +17394,8 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
     pub const fn union_with<'s>(self: &'s BTreeSet<T, A>, other: &'s BTreeSet<T, A>) BTreeUnion<'s, T> {
         let mut a = self.iter();
         let mut b = other.iter();
-        let pa = next_ptr(&mut a);
-        let pb = next_ptr(&mut b);
+        let pa = a.next_ref();
+        let pb = b.next_ref();
         return BTreeUnion::<T> { a: a, b: b, pa: pa, pb: pb };
     }
 
@@ -17400,8 +17403,8 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
     pub const fn intersection<'s>(self: &'s BTreeSet<T, A>, other: &'s BTreeSet<T, A>) BTreeIntersection<'s, T> {
         let mut a = self.iter();
         let mut b = other.iter();
-        let pa = next_ptr(&mut a);
-        let pb = next_ptr(&mut b);
+        let pa = a.next_ref();
+        let pb = b.next_ref();
         return BTreeIntersection::<T> { a: a, b: b, pa: pa, pb: pb };
     }
 
@@ -17409,8 +17412,8 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
     pub const fn difference<'s>(self: &'s BTreeSet<T, A>, other: &'s BTreeSet<T, A>) BTreeDifference<'s, T> {
         let mut a = self.iter();
         let mut b = other.iter();
-        let pa = next_ptr(&mut a);
-        let pb = next_ptr(&mut b);
+        let pa = a.next_ref();
+        let pb = b.next_ref();
         return BTreeDifference::<T> { a: a, b: b, pa: pa, pb: pb };
     }
 
@@ -17421,8 +17424,8 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
     > {
         let mut a = self.iter();
         let mut b = other.iter();
-        let pa = next_ptr(&mut a);
-        let pb = next_ptr(&mut b);
+        let pa = a.next_ref();
+        let pb = b.next_ref();
         return BTreeSymmetricDifference::<T> { a: a, b: b, pa: pa, pb: pb };
     }
 
@@ -17432,20 +17435,21 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
             return false;
         }
         let mut b = other.iter();
-        let mut pb = next_ptr(&mut b);
+        let mut pb = b.next_ref();
         let mut a = self.iter();
         while let Some(x) = a.next() {
             loop {
-                if pb == null {
+                if let Some(y) = pb {
+                    let c = x.cmp(y);
+                    if c < 0 {
+                        return false;
+                    }
+                    pb = b.next_ref();
+                    if c == 0 {
+                        break;
+                    }
+                } else {
                     return false;
-                }
-                let c = x.cmp(&unsafe *pb);
-                if c < 0 {
-                    return false;
-                }
-                pb = next_ptr(&mut b);
-                if c == 0 {
-                    break;
                 }
             }
         }
@@ -17481,19 +17485,9 @@ extend<T: Ord, A: Allocator + Default> BTreeSet<T, A> {
     }
 }
 
-// The next element of a set iterator as a pointer, null at its end.
-const fn next_ptr<'a, T>(it: &mut BTreeSetIter<'a, T>) *const T
-    ensures |r| old(it.it.len) == 0 ==> r == null && it.it.len == 0
-    ensures |r| old(it.it.len) > 0 ==> it.it.len == old(it.it.len) - 1
-{
-    if let Some(x) = it.next() {
-        return x;
-    }
-    return null;
-}
-
-extend<'a, T> BTreeSetIter<'a, T> as Iterator<&T> {
-    pub fn next(self: &mut BTreeSetIter<'a, T>) Option<&T>
+// The next element of a set iterator, borrowing the set for `'a`.
+extend<'a, T> BTreeSetIter<'a, T> {
+    const fn next_ref(self: &mut BTreeSetIter<'a, T>) Option<&'a T>
         ensures |r| old(self.it.len) == 0 ==> r.is_none() && self.it.len == 0
         ensures |r| old(self.it.len) > 0 ==> r.is_some() && self.it.len == old(self.it.len) - 1
     {
@@ -17502,7 +17496,16 @@ extend<'a, T> BTreeSetIter<'a, T> as Iterator<&T> {
         }
         self.it.len -= 1;
         let (n, i) = self.it.gaps.iter_next_kv();
-        return Some(&unsafe n.keys()[i]);
+        return Some(n.key_ref(i));
+    }
+}
+
+extend<'a, T> BTreeSetIter<'a, T> as Iterator<&T> {
+    pub fn next(self: &mut BTreeSetIter<'a, T>) Option<&T>
+        ensures |r| old(self.it.len) == 0 ==> r.is_none() && self.it.len == 0
+        ensures |r| old(self.it.len) > 0 ==> r.is_some() && self.it.len == old(self.it.len) - 1
+    {
+        return self.next_ref();
     }
 
     pub fn size_hint(self: &BTreeSetIter<'a, T>) (usize, Option<usize>)
@@ -17522,7 +17525,7 @@ extend<'a, T> BTreeSetIter<'a, T> as DoubleEndedIterator<&T> {
         }
         self.it.len -= 1;
         let (n, i) = self.it.gaps.iter_next_back_kv();
-        return Some(&unsafe n.keys()[i]);
+        return Some(n.key_ref(i));
     }
 }
 
@@ -17535,7 +17538,7 @@ extend<'a, T> BTreeSetRange<'a, T> as Iterator<&T> {
             return None;
         }
         let (n, i) = self.it.gaps.iter_next_kv();
-        return Some(&unsafe n.keys()[i]);
+        return Some(n.key_ref(i));
     }
 }
 
@@ -17548,126 +17551,129 @@ extend<'a, T> BTreeSetRange<'a, T> as DoubleEndedIterator<&T> {
             return None;
         }
         let (n, i) = self.it.gaps.iter_next_back_kv();
-        return Some(&unsafe n.keys()[i]);
+        return Some(n.key_ref(i));
     }
 }
 
 extend<'a, T: Ord> BTreeUnion<'a, T> as Iterator<&T> {
     pub fn next(self: &mut BTreeUnion<'a, T>) Option<&T>
-        ensures |r| r.is_none() ==> self.pa == null && self.pb == null
+        ensures |r| r.is_none() ==> self.pa.is_none() && self.pb.is_none()
         ensures |r| self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
     {
-        let r = self.pa;
-        if r == null {
-            if self.pb == null {
-                return None;
+        if let Some(r) = self.pa {
+            if let Some(rb) = self.pb {
+                let c = r.cmp(rb);
+                if c > 0 {
+                    self.pb = self.b.next_ref();
+                    return Some(rb);
+                }
+                if c == 0 {
+                    self.pb = self.b.next_ref();
+                }
             }
-            let rb = self.pb;
-            self.pb = next_ptr(&mut self.b);
-            return Some(unsafe &*rb);
+            self.pa = self.a.next_ref();
+            return Some(r);
         }
-        if self.pb != null {
-            let c = (unsafe *r).cmp(&unsafe *self.pb);
-            if c > 0 {
-                let rb = self.pb;
-                self.pb = next_ptr(&mut self.b);
-                return Some(unsafe &*rb);
-            }
-            if c == 0 {
-                self.pb = next_ptr(&mut self.b);
-            }
+        if let Some(rb) = self.pb {
+            self.pb = self.b.next_ref();
+            return Some(rb);
         }
-        self.pa = next_ptr(&mut self.a);
-        return Some(unsafe &*r);
+        return None;
     }
 }
 
 extend<'a, T: Ord> BTreeIntersection<'a, T> as Iterator<&T> {
     pub fn next(self: &mut BTreeIntersection<'a, T>) Option<&T>
-        ensures |r| r.is_none() ==> self.pa == null || self.pb == null
-        ensures |r| self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
-    {
-        while self.pa != null && self.pb != null
-            invariant self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
-        {
-            let c = (unsafe *self.pa).cmp(&unsafe *self.pb);
-            if c < 0 {
-                self.pa = next_ptr(&mut self.a);
-            } else if c > 0 {
-                self.pb = next_ptr(&mut self.b);
-            } else {
-                let r = self.pa;
-                self.pa = next_ptr(&mut self.a);
-                self.pb = next_ptr(&mut self.b);
-                return Some(unsafe &*r);
-            }
-        }
-        return None;
-    }
-}
-
-extend<'a, T: Ord> BTreeDifference<'a, T> as Iterator<&T> {
-    pub fn next(self: &mut BTreeDifference<'a, T>) Option<&T>
-        ensures |r| r.is_none() ==> self.pa == null
-        ensures |r| self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
-    {
-        while self.pa != null
-            invariant self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
-        {
-            if self.pb == null {
-                let r = self.pa;
-                self.pa = next_ptr(&mut self.a);
-                return Some(unsafe &*r);
-            }
-            let c = (unsafe *self.pa).cmp(&unsafe *self.pb);
-            if c < 0 {
-                let r = self.pa;
-                self.pa = next_ptr(&mut self.a);
-                return Some(unsafe &*r);
-            }
-            if c == 0 {
-                self.pa = next_ptr(&mut self.a);
-            }
-            self.pb = next_ptr(&mut self.b);
-        }
-        return None;
-    }
-}
-
-extend<'a, T: Ord> BTreeSymmetricDifference<'a, T> as Iterator<&T> {
-    pub fn next(self: &mut BTreeSymmetricDifference<'a, T>) Option<&T>
-        ensures |r| r.is_none() ==> self.pa == null && self.pb == null
+        ensures |r| r.is_none() ==> self.pa.is_none() || self.pb.is_none()
         ensures |r| self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
     {
         loop
             invariant self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
         {
-            if self.pa == null {
-                if self.pb == null {
+            if let Some(ra) = self.pa {
+                if let Some(rb) = self.pb {
+                    let c = ra.cmp(rb);
+                    if c < 0 {
+                        self.pa = self.a.next_ref();
+                    } else if c > 0 {
+                        self.pb = self.b.next_ref();
+                    } else {
+                        self.pa = self.a.next_ref();
+                        self.pb = self.b.next_ref();
+                        return Some(ra);
+                    }
+                } else {
                     return None;
                 }
-                let rb = self.pb;
-                self.pb = next_ptr(&mut self.b);
-                return Some(unsafe &*rb);
+            } else {
+                return None;
             }
-            if self.pb == null {
-                let ra = self.pa;
-                self.pa = next_ptr(&mut self.a);
-                return Some(unsafe &*ra);
+        }
+    }
+}
+
+extend<'a, T: Ord> BTreeDifference<'a, T> as Iterator<&T> {
+    pub fn next(self: &mut BTreeDifference<'a, T>) Option<&T>
+        ensures |r| r.is_none() ==> self.pa.is_none()
+        ensures |r| self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
+    {
+        loop
+            invariant self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
+        {
+            if let Some(ra) = self.pa {
+                if let Some(rb) = self.pb {
+                    let c = ra.cmp(rb);
+                    if c < 0 {
+                        self.pa = self.a.next_ref();
+                        return Some(ra);
+                    }
+                    if c == 0 {
+                        self.pa = self.a.next_ref();
+                    }
+                    self.pb = self.b.next_ref();
+                } else {
+                    self.pa = self.a.next_ref();
+                    return Some(ra);
+                }
+            } else {
+                return None;
             }
-            let c = (unsafe *self.pa).cmp(&unsafe *self.pb);
-            if c < 0 {
-                let ra = self.pa;
-                self.pa = next_ptr(&mut self.a);
-                return Some(unsafe &*ra);
+        }
+    }
+}
+
+extend<'a, T: Ord> BTreeSymmetricDifference<'a, T> as Iterator<&T> {
+    pub fn next(self: &mut BTreeSymmetricDifference<'a, T>) Option<&T>
+        ensures |r| r.is_none() ==> self.pa.is_none() && self.pb.is_none()
+        ensures |r| self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
+    {
+        loop
+            invariant self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
+        {
+            if let Some(ra) = self.pa {
+                if let Some(rb) = self.pb {
+                    let c = ra.cmp(rb);
+                    if c < 0 {
+                        self.pa = self.a.next_ref();
+                        return Some(ra);
+                    }
+                    if c > 0 {
+                        self.pb = self.b.next_ref();
+                        return Some(rb);
+                    }
+                    self.pa = self.a.next_ref();
+                    self.pb = self.b.next_ref();
+                } else {
+                    self.pa = self.a.next_ref();
+                    return Some(ra);
+                }
+            } else {
+                if let Some(rb) = self.pb {
+                    self.pb = self.b.next_ref();
+                    return Some(rb);
+                }
+                return None;
             }
-            if c > 0 {
-                let rb = self.pb;
-                self.pb = next_ptr(&mut self.b);
-                return Some(unsafe &*rb);
-            }
-            self.pa = next_ptr(&mut self.a);
-            self.pb = next_ptr(&mut self.b);
         }
     }
 }
@@ -17906,10 +17912,9 @@ extend<K, V> Gaps<K, V> {
 
 // The leaf gap of `key` in `node`: the count of keys below it, or with `strict` at most it.
 fn count_below<K: Ord, V>(node: *mut Leaf<K, V>, key: &K, strict: bool) usize {
-    let kp = node.keys();
     let n = node.len();
     for i in 0..n {
-        let c = key.cmp(&unsafe kp[i]);
+        let c = key.cmp(node.key_ref(i));
         if c < 0 || c == 0 && strict {
             return i;
         }
@@ -18024,7 +18029,7 @@ extend<'a, K, V> BTreeIter<'a, K, V> as Iterator<(&K, &V)> {
         }
         self.len -= 1;
         let (n, i) = self.gaps.iter_next_kv();
-        return Some((&unsafe n.keys()[i], &unsafe n.vals()[i]));
+        return Some((n.key_ref(i), n.val_ref(i)));
     }
 
     pub fn size_hint(self: &BTreeIter<'a, K, V>) (usize, Option<usize>)
@@ -18044,7 +18049,7 @@ extend<'a, K, V> BTreeIter<'a, K, V> as DoubleEndedIterator<(&K, &V)> {
         }
         self.len -= 1;
         let (n, i) = self.gaps.iter_next_back_kv();
-        return Some((&unsafe n.keys()[i], &unsafe n.vals()[i]));
+        return Some((n.key_ref(i), n.val_ref(i)));
     }
 }
 
@@ -18058,7 +18063,7 @@ extend<'a, K, V> BTreeIterMut<'a, K, V> as Iterator<(&K, &mut V)> {
         }
         self.len -= 1;
         let (n, i) = self.gaps.iter_next_kv();
-        return Some((&unsafe n.keys()[i], &mut unsafe n.vals()[i]));
+        return Some((n.key_ref(i), n.val_mut(i)));
     }
 
     pub fn size_hint(self: &BTreeIterMut<'a, K, V>) (usize, Option<usize>)
@@ -18078,7 +18083,7 @@ extend<'a, K, V> BTreeIterMut<'a, K, V> as DoubleEndedIterator<(&K, &mut V)> {
         }
         self.len -= 1;
         let (n, i) = self.gaps.iter_next_back_kv();
-        return Some((&unsafe n.keys()[i], &mut unsafe n.vals()[i]));
+        return Some((n.key_ref(i), n.val_mut(i)));
     }
 }
 
@@ -18092,7 +18097,7 @@ extend<'a, K, V> BTreeKeys<'a, K, V> as Iterator<&K> {
         }
         self.it.len -= 1;
         let (n, i) = self.it.gaps.iter_next_kv();
-        return Some(&unsafe n.keys()[i]);
+        return Some(n.key_ref(i));
     }
 
     pub fn size_hint(self: &BTreeKeys<'a, K, V>) (usize, Option<usize>)
@@ -18112,7 +18117,7 @@ extend<'a, K, V> BTreeKeys<'a, K, V> as DoubleEndedIterator<&K> {
         }
         self.it.len -= 1;
         let (n, i) = self.it.gaps.iter_next_back_kv();
-        return Some(&unsafe n.keys()[i]);
+        return Some(n.key_ref(i));
     }
 }
 
@@ -18126,7 +18131,7 @@ extend<'a, K, V> BTreeValues<'a, K, V> as Iterator<&V> {
         }
         self.it.len -= 1;
         let (n, i) = self.it.gaps.iter_next_kv();
-        return Some(&unsafe n.vals()[i]);
+        return Some(n.val_ref(i));
     }
 
     pub fn size_hint(self: &BTreeValues<'a, K, V>) (usize, Option<usize>)
@@ -18146,7 +18151,7 @@ extend<'a, K, V> BTreeValues<'a, K, V> as DoubleEndedIterator<&V> {
         }
         self.it.len -= 1;
         let (n, i) = self.it.gaps.iter_next_back_kv();
-        return Some(&unsafe n.vals()[i]);
+        return Some(n.val_ref(i));
     }
 }
 
@@ -18160,7 +18165,7 @@ extend<'a, K, V> BTreeValuesMut<'a, K, V> as Iterator<&mut V> {
         }
         self.it.len -= 1;
         let (n, i) = self.it.gaps.iter_next_kv();
-        return Some(&mut unsafe n.vals()[i]);
+        return Some(n.val_mut(i));
     }
 
     pub fn size_hint(self: &BTreeValuesMut<'a, K, V>) (usize, Option<usize>)
@@ -18180,7 +18185,7 @@ extend<'a, K, V> BTreeValuesMut<'a, K, V> as DoubleEndedIterator<&mut V> {
         }
         self.it.len -= 1;
         let (n, i) = self.it.gaps.iter_next_back_kv();
-        return Some(&mut unsafe n.vals()[i]);
+        return Some(n.val_mut(i));
     }
 }
 
@@ -18193,7 +18198,7 @@ extend<'a, K, V> BTreeRange<'a, K, V> as Iterator<(&K, &V)> {
             return None;
         }
         let (n, i) = self.gaps.iter_next_kv();
-        return Some((&unsafe n.keys()[i], &unsafe n.vals()[i]));
+        return Some((n.key_ref(i), n.val_ref(i)));
     }
 }
 
@@ -18206,7 +18211,7 @@ extend<'a, K, V> BTreeRange<'a, K, V> as DoubleEndedIterator<(&K, &V)> {
             return None;
         }
         let (n, i) = self.gaps.iter_next_back_kv();
-        return Some((&unsafe n.keys()[i], &unsafe n.vals()[i]));
+        return Some((n.key_ref(i), n.val_ref(i)));
     }
 }
 
@@ -18259,26 +18264,50 @@ extend<K, V> Leaf<K, V> {
         return &mut unsafe (*self).vals[0];
     }
 
+    @always_inline
+    const fn key_ref<'a>(self: *mut Leaf<K, V>, i: usize) &'a K {
+        unsafe {
+            let p = (&(*self).keys[0]) as *const K;
+            return &p[i];
+        }
+    }
+
+    @always_inline
+    const fn val_ref<'a>(self: *mut Leaf<K, V>, i: usize) &'a V {
+        unsafe {
+            let p = (&(*self).vals[0]) as *const V;
+            return &p[i];
+        }
+    }
+
+    @always_inline
+    const fn val_mut<'a>(self: *mut Leaf<K, V>, i: usize) &'a mut V {
+        unsafe {
+            let p = (&mut (*self).vals[0]) as *mut V;
+            return &mut p[i];
+        }
+    }
+
     // Node accessors through the raw node pointer. Each caller proves `self` is a live node, and an index
     // is inside the slots the access needs; the edge accessors need an internal node.
 
     @always_inline
     const fn len(self: *mut Leaf<K, V>) usize
-        ensures |r| r == (unsafe (*self).len) as usize
+        ensures |r| r == raw_len(self) as usize
     {
         return (unsafe (*self).len) as usize;
     }
 
     @always_inline
     const fn parent(self: *mut Leaf<K, V>) *mut Leaf<K, V>
-        ensures |r| r == unsafe (*self).parent
+        ensures |r| r == raw_parent(self)
     {
         return unsafe (*self).parent;
     }
 
     @always_inline
     const fn parent_idx(self: *mut Leaf<K, V>) usize
-        ensures |r| r == (unsafe (*self).parent_idx) as usize
+        ensures |r| r == raw_pidx(self) as usize
     {
         return (unsafe (*self).parent_idx) as usize;
     }
@@ -18303,7 +18332,9 @@ extend<K, V> Leaf<K, V> {
             K,
             V
         >(self))
-        ensures unsafe (*self).len == old(unsafe (*self).len) && unsafe (*self).parent == old(unsafe (*self).parent) && unsafe (*self).parent_idx == old(unsafe (*self).parent_idx) && unsafe (*self).gi == old(unsafe (*self).gi)
+        ensures raw_len(self) == old(raw_len(self)) && raw_parent(self) == old(raw_parent(self)) && raw_pidx(self) == old(raw_pidx(
+            self,
+        )) && raw_gi(self) == old(raw_gi(self))
     {
         let v = unsafe self.vals()[idx];
         unsafe self.vals()[idx] = value;
@@ -18313,10 +18344,12 @@ extend<K, V> Leaf<K, V> {
     @always_inline
     const fn set_len(self: *mut Leaf<K, V>, n: usize)
         requires n <= CAPACITY
-        ensures (unsafe (*self).len) as usize == n
+        ensures raw_len(self) as usize == n
         ensures slot_keys::<K, V>(self) == old(slot_keys::<K, V>(self))
         ensures slot_vals::<K, V>(self) == old(slot_vals::<K, V>(self))
-        ensures unsafe (*self).parent == old(unsafe (*self).parent) && unsafe (*self).parent_idx == old(unsafe (*self).parent_idx) && unsafe (*self).gi == old(unsafe (*self).gi)
+        ensures raw_parent(self) == old(raw_parent(self)) && raw_pidx(self) == old(raw_pidx(self)) && raw_gi(self) == old(raw_gi(
+            self,
+        ))
         ensures slot_edges::<K, V>(self) == old(slot_edges::<K, V>(self))
     {
         unsafe (*self).len = n as u16;
@@ -18325,8 +18358,8 @@ extend<K, V> Leaf<K, V> {
     @always_inline
     const fn set_parent(self: *mut Leaf<K, V>, parent: *mut Leaf<K, V>, idx: usize)
         requires idx <= CAPACITY
-        ensures unsafe (*self).parent == parent && (unsafe (*self).parent_idx) as usize == idx
-        ensures unsafe (*self).len == old(unsafe (*self).len) && unsafe (*self).gi == old(unsafe (*self).gi)
+        ensures raw_parent(self) == parent && raw_pidx(self) as usize == idx
+        ensures raw_len(self) == old(raw_len(self)) && raw_gi(self) == old(raw_gi(self))
         ensures slot_keys::<K, V>(self) == old(slot_keys::<K, V>(self))
         ensures slot_vals::<K, V>(self) == old(slot_vals::<K, V>(self))
         ensures slot_edges::<K, V>(self) == old(slot_edges::<K, V>(self))
@@ -18339,8 +18372,8 @@ extend<K, V> Leaf<K, V> {
     // Its index in its parent as `idx`, whatever it is: a root's.
     @always_inline
     const fn set_pidx(self: *mut Leaf<K, V>, idx: u16)
-        ensures unsafe (*self).parent_idx == idx && unsafe (*self).parent == old(unsafe (*self).parent)
-        ensures unsafe (*self).len == old(unsafe (*self).len) && unsafe (*self).gi == old(unsafe (*self).gi)
+        ensures raw_pidx(self) == idx && raw_parent(self) == old(raw_parent(self))
+        ensures raw_len(self) == old(raw_len(self)) && raw_gi(self) == old(raw_gi(self))
         ensures slot_keys::<K, V>(self) == old(slot_keys::<K, V>(self))
         ensures slot_vals::<K, V>(self) == old(slot_vals::<K, V>(self))
         ensures slot_edges::<K, V>(self) == old(slot_edges::<K, V>(self))
@@ -18367,8 +18400,10 @@ extend<K, V> Leaf<K, V> {
             si as int,
             n as int,
         )
-        ensures unsafe (*self).len == old(unsafe (*self).len)
-        ensures unsafe (*self).parent == old(unsafe (*self).parent) && unsafe (*self).parent_idx == old(unsafe (*self).parent_idx) && unsafe (*self).gi == old(unsafe (*self).gi)
+        ensures raw_len(self) == old(raw_len(self))
+        ensures raw_parent(self) == old(raw_parent(self)) && raw_pidx(self) == old(raw_pidx(self)) && raw_gi(self) == old(raw_gi(
+            self,
+        ))
         ensures slot_edges::<K, V>(self) == old(slot_edges::<K, V>(self))
     {
         unsafe memmove(self.keys() + di, self.keys() + si, n * sizeof(K));
@@ -18400,9 +18435,13 @@ extend<K, V> Leaf<K, V> {
         ensures slot_keys::<K, V>(src) == old(slot_keys::<K, V>(src)) && slot_vals::<K, V>(src) == old(slot_vals::<K, V>(
             src,
         ))
-        ensures unsafe (*self).len == old(unsafe (*self).len) && unsafe (*src).len == old(unsafe (*src).len)
-        ensures unsafe (*self).parent == old(unsafe (*self).parent) && unsafe (*self).parent_idx == old(unsafe (*self).parent_idx) && unsafe (*self).gi == old(unsafe (*self).gi)
-        ensures unsafe (*src).parent == old(unsafe (*src).parent) && unsafe (*src).parent_idx == old(unsafe (*src).parent_idx) && unsafe (*src).gi == old(unsafe (*src).gi)
+        ensures raw_len(self) == old(raw_len(self)) && raw_len(src) == old(raw_len(src))
+        ensures raw_parent(self) == old(raw_parent(self)) && raw_pidx(self) == old(raw_pidx(self)) && raw_gi(self) == old(raw_gi(
+            self,
+        ))
+        ensures raw_parent(src) == old(raw_parent(src)) && raw_pidx(src) == old(raw_pidx(src)) && raw_gi(src) == old(raw_gi(
+            src,
+        ))
         ensures old(nheld::<K, V, A>(self, 0)) ==> nheld::<K, V, A>(self, 0)
         ensures old(nheld::<K, V, A>(self, 1)) ==> nheld::<K, V, A>(self, 1)
         ensures old(nheld::<K, V, A>(src, 0)) ==> nheld::<K, V, A>(src, 0)
@@ -18424,7 +18463,7 @@ extend<K, V> Leaf<K, V> {
     // move one edge up; their parent links are the caller's.
     const fn insert_fit_edge<A: Allocator>(self: *mut Leaf<K, V>, idx: usize, key: K, value: V, edge: Edge<K, V, A>)
         requires nheld::<K, V, A>(self, 1)
-        requires (unsafe (*self).len) as usize < CAPACITY && idx <= (unsafe (*self).len) as usize
+        requires raw_len(self) as usize < CAPACITY && idx <= raw_len(self) as usize
         ensures nheld::<K, V, A>(self, 1)
         ensures node_keys::<K, V>(self) == old(node_keys::<K, V>(self)).take(idx as int).push(key).concat(
             old(node_keys::<K, V>(self)).skip(idx as int),
@@ -18440,10 +18479,12 @@ extend<K, V> Leaf<K, V> {
             idx as int + 2,
             old(slot_edges::<K, V>(self)),
             idx as int + 1,
-            old(unsafe (*self).len) as int - idx as int,
+            old(raw_len(self)) as int - idx as int,
         ).update(idx as int + 1, Edge::<K, V, Global> { bits: old(edge.bits) })
-        ensures unsafe (*self).len == old(unsafe (*self).len) + 1
-        ensures unsafe (*self).parent == old(unsafe (*self).parent) && unsafe (*self).parent_idx == old(unsafe (*self).parent_idx) && unsafe (*self).gi == old(unsafe (*self).gi)
+        ensures raw_len(self) == old(raw_len(self)) + 1
+        ensures raw_parent(self) == old(raw_parent(self)) && raw_pidx(self) == old(raw_pidx(self)) && raw_gi(self) == old(raw_gi(
+            self,
+        ))
         panics if false
         panics if false
     {
@@ -18475,13 +18516,13 @@ extend<K, V> Leaf<K, V> {
     // moved children's parent links are the caller's.
     const fn split<A: Allocator>(self: *mut Leaf<K, V>, right: *mut Leaf<K, V>, mid: usize, internal: bool) (K, V)
         requires nheld::<K, V, A>(self, kind_h(internal)) && nheld::<K, V, A>(right, kind_h(internal)) && self != right
-        requires (unsafe (*self).len) as usize == CAPACITY && mid < CAPACITY
+        requires raw_len(self) as usize == CAPACITY && mid < CAPACITY
         ensures |r| r.0 == old(node_keys::<K, V>(self))[mid as int] && r.1 == old(node_vals::<K, V>(self))[mid as int]
         ensures node_keys::<K, V>(self) == old(node_keys::<K, V>(self)).take(mid as int)
         ensures node_vals::<K, V>(self) == old(node_vals::<K, V>(self)).take(mid as int)
         ensures node_keys::<K, V>(right) == old(node_keys::<K, V>(self)).skip(mid as int + 1)
         ensures node_vals::<K, V>(right) == old(node_vals::<K, V>(self)).skip(mid as int + 1)
-        ensures (unsafe (*self).len) as usize == mid && (unsafe (*right).len) as usize == CAPACITY - mid - 1
+        ensures raw_len(self) as usize == mid && raw_len(right) as usize == CAPACITY - mid - 1
         ensures internal ==> slot_edges::<K, V>(self).take(mid as int + 1) == old(slot_edges::<K, V>(self)).take(
             mid as int + 1,
         )
@@ -18493,8 +18534,12 @@ extend<K, V> Leaf<K, V> {
             CAPACITY as int - mid as int,
         )
         ensures nheld::<K, V, A>(self, kind_h(internal)) && nheld::<K, V, A>(right, kind_h(internal))
-        ensures unsafe (*self).parent == old(unsafe (*self).parent) && unsafe (*self).parent_idx == old(unsafe (*self).parent_idx) && unsafe (*self).gi == old(unsafe (*self).gi)
-        ensures unsafe (*right).parent == old(unsafe (*right).parent) && unsafe (*right).parent_idx == old(unsafe (*right).parent_idx) && unsafe (*right).gi == old(unsafe (*right).gi)
+        ensures raw_parent(self) == old(raw_parent(self)) && raw_pidx(self) == old(raw_pidx(self)) && raw_gi(self) == old(raw_gi(
+            self,
+        ))
+        ensures raw_parent(right) == old(raw_parent(right)) && raw_pidx(right) == old(raw_pidx(right)) && raw_gi(right) == old(raw_gi(
+            right,
+        ))
         panics if false
     {
         let n = self.len();
@@ -18521,7 +18566,7 @@ extend<K, V> Leaf<K, V> {
     // Take the key and value at `idx` out of a node: the slots after it move down one.
     const fn remove_fit<A: Allocator>(self: *mut Leaf<K, V>, idx: usize) (K, V)
         requires nheld::<K, V, A>(self, 0) || nheld::<K, V, A>(self, 1)
-        requires idx < (unsafe (*self).len) as usize && (unsafe (*self).len) as usize <= CAPACITY
+        requires idx < raw_len(self) as usize && raw_len(self) as usize <= CAPACITY
         ensures old(nheld::<K, V, A>(self, 0)) ==> nheld::<K, V, A>(self, 0)
         ensures old(nheld::<K, V, A>(self, 1)) ==> nheld::<K, V, A>(self, 1) && slot_edges::<K, V>(self) == old(slot_edges::<
             K,
@@ -18529,8 +18574,10 @@ extend<K, V> Leaf<K, V> {
         >(self))
         ensures |r| r.0 == old(slot_keys::<K, V>(self))[idx as int] && r.1 == old(slot_vals::<K, V>(self))[idx as int]
         ensures node_kvs::<K, V>(self) == del::<(K, V)>(old(node_kvs::<K, V>(self)), idx as int)
-        ensures (unsafe (*self).len) as int == old((unsafe (*self).len) as int) - 1
-        ensures unsafe (*self).parent == old(unsafe (*self).parent) && unsafe (*self).parent_idx == old(unsafe (*self).parent_idx) && unsafe (*self).gi == old(unsafe (*self).gi)
+        ensures raw_len(self) as int == old(raw_len(self) as int) - 1
+        ensures raw_parent(self) == old(raw_parent(self)) && raw_pidx(self) == old(raw_pidx(self)) && raw_gi(self) == old(raw_gi(
+            self,
+        ))
         panics if false
     {
         let n = self.len();
@@ -18566,8 +18613,12 @@ extend<K, V> Leaf<K, V> {
         ensures slot_keys::<K, V>(src) == old(slot_keys::<K, V>(src)) && slot_vals::<K, V>(src) == old(slot_vals::<K, V>(
             src,
         ))
-        ensures unsafe (*self).len == old(unsafe (*self).len) && unsafe (*self).parent == old(unsafe (*self).parent) && unsafe (*self).parent_idx == old(unsafe (*self).parent_idx) && unsafe (*self).gi == old(unsafe (*self).gi)
-        ensures unsafe (*src).len == old(unsafe (*src).len) && unsafe (*src).parent == old(unsafe (*src).parent) && unsafe (*src).parent_idx == old(unsafe (*src).parent_idx) && unsafe (*src).gi == old(unsafe (*src).gi)
+        ensures raw_len(self) == old(raw_len(self)) && raw_parent(self) == old(raw_parent(self)) && raw_pidx(self) == old(raw_pidx(
+            self,
+        )) && raw_gi(self) == old(raw_gi(self))
+        ensures raw_len(src) == old(raw_len(src)) && raw_parent(src) == old(raw_parent(src)) && raw_pidx(src) == old(raw_pidx(
+            src,
+        )) && raw_gi(src) == old(raw_gi(src))
         ensures old(nheld::<K, V, A>(self, 0)) ==> nheld::<K, V, A>(self, 0)
         ensures old(nheld::<K, V, A>(self, 1)) ==> nheld::<K, V, A>(self, 1) && slot_edges::<K, V>(self) == old(slot_edges::<
             K,
@@ -18608,8 +18659,12 @@ extend<K, V> Leaf<K, V> {
             si as int,
             old(slot_vals::<K, V>(self))[di as int],
         )
-        ensures unsafe (*self).len == old(unsafe (*self).len) && unsafe (*self).parent == old(unsafe (*self).parent) && unsafe (*self).parent_idx == old(unsafe (*self).parent_idx) && unsafe (*self).gi == old(unsafe (*self).gi)
-        ensures unsafe (*src).len == old(unsafe (*src).len) && unsafe (*src).parent == old(unsafe (*src).parent) && unsafe (*src).parent_idx == old(unsafe (*src).parent_idx) && unsafe (*src).gi == old(unsafe (*src).gi)
+        ensures raw_len(self) == old(raw_len(self)) && raw_parent(self) == old(raw_parent(self)) && raw_pidx(self) == old(raw_pidx(
+            self,
+        )) && raw_gi(self) == old(raw_gi(self))
+        ensures raw_len(src) == old(raw_len(src)) && raw_parent(src) == old(raw_parent(src)) && raw_pidx(src) == old(raw_pidx(
+            src,
+        )) && raw_gi(src) == old(raw_gi(src))
         ensures old(nheld::<K, V, A>(self, 0)) ==> nheld::<K, V, A>(self, 0)
         ensures old(nheld::<K, V, A>(self, 1)) ==> nheld::<K, V, A>(self, 1) && slot_edges::<K, V>(self) == old(slot_edges::<
             K,
@@ -18644,20 +18699,22 @@ extend<K, V> Leaf<K, V> {
             1,
         ) && nheld::<K, V, A>(r, 1))
         requires self != l && self != r && l != r
-        requires kv < (unsafe (*self).len) as usize && (unsafe (*self).len) as usize <= CAPACITY
-        requires 0 < c && c <= (unsafe (*l).len) as usize && (unsafe (*l).len) as usize <= CAPACITY && (unsafe (*r).len) as usize + c <= CAPACITY
-        ensures node_kvs::<K, V>(l) == old(node_kvs::<K, V>(l)).take(old((unsafe (*l).len) as int) - c as int)
-        ensures node_kvs::<K, V>(r) == old(node_kvs::<K, V>(l)).skip(old((unsafe (*l).len) as int) - c as int + 1).push(
+        requires kv < raw_len(self) as usize && raw_len(self) as usize <= CAPACITY
+        requires 0 < c && c <= raw_len(l) as usize && raw_len(l) as usize <= CAPACITY && raw_len(r) as usize + c <= CAPACITY
+        ensures node_kvs::<K, V>(l) == old(node_kvs::<K, V>(l)).take(old(raw_len(l) as int) - c as int)
+        ensures node_kvs::<K, V>(r) == old(node_kvs::<K, V>(l)).skip(old(raw_len(l) as int) - c as int + 1).push(
             old(node_kvs::<K, V>(self))[kv as int],
         ).concat(old(node_kvs::<K, V>(r)))
         ensures node_kvs::<K, V>(self) == old(node_kvs::<K, V>(self)).update(
             kv as int,
-            old(node_kvs::<K, V>(l))[old((unsafe (*l).len) as int) - c as int],
+            old(node_kvs::<K, V>(l))[old(raw_len(l) as int) - c as int],
         )
-        ensures (unsafe (*l).len) as int == old((unsafe (*l).len) as int) - c as int && (unsafe (*r).len) as int == old((unsafe (*r).len) as int) + c as int
-        ensures unsafe (*self).len == old(unsafe (*self).len) && unsafe (*self).parent == old(unsafe (*self).parent) && unsafe (*self).parent_idx == old(unsafe (*self).parent_idx) && unsafe (*self).gi == old(unsafe (*self).gi)
-        ensures unsafe (*l).parent == old(unsafe (*l).parent) && unsafe (*l).parent_idx == old(unsafe (*l).parent_idx) && unsafe (*l).gi == old(unsafe (*l).gi)
-        ensures unsafe (*r).parent == old(unsafe (*r).parent) && unsafe (*r).parent_idx == old(unsafe (*r).parent_idx) && unsafe (*r).gi == old(unsafe (*r).gi)
+        ensures raw_len(l) as int == old(raw_len(l) as int) - c as int && raw_len(r) as int == old(raw_len(r) as int) + c as int
+        ensures raw_len(self) == old(raw_len(self)) && raw_parent(self) == old(raw_parent(self)) && raw_pidx(self) == old(raw_pidx(
+            self,
+        )) && raw_gi(self) == old(raw_gi(self))
+        ensures raw_parent(l) == old(raw_parent(l)) && raw_pidx(l) == old(raw_pidx(l)) && raw_gi(l) == old(raw_gi(l))
+        ensures raw_parent(r) == old(raw_parent(r)) && raw_pidx(r) == old(raw_pidx(r)) && raw_gi(r) == old(raw_gi(r))
         ensures nheld::<K, V, A>(self, 1) && slot_edges::<K, V>(self) == old(slot_edges::<K, V>(self))
         ensures old(nheld::<K, V, A>(l, 0)) ==> nheld::<K, V, A>(l, 0) && nheld::<K, V, A>(r, 0)
         ensures old(nheld::<K, V, A>(l, 1)) ==> nheld::<K, V, A>(l, 1) && nheld::<K, V, A>(r, 1) && slot_edges::<K, V>(
@@ -18748,26 +18805,28 @@ extend<K, V> Leaf<K, V> {
             r,
             h as int,
         ) && self != l && self != r && l != r
-        requires kv < (unsafe (*self).len) as usize && (unsafe (*self).len) as usize <= CAPACITY
-        requires 0 < (unsafe (*r).len) as usize && (unsafe (*r).len) as usize <= CAPACITY && (unsafe (*l).len) as usize < CAPACITY
+        requires kv < raw_len(self) as usize && raw_len(self) as usize <= CAPACITY
+        requires 0 < raw_len(r) as usize && raw_len(r) as usize <= CAPACITY && raw_len(l) as usize < CAPACITY
         ensures node_kvs::<K, V>(l) == old(node_kvs::<K, V>(l)).push(old(node_kvs::<K, V>(self))[kv as int])
         ensures node_kvs::<K, V>(r) == old(node_kvs::<K, V>(r)).skip(1)
         ensures node_kvs::<K, V>(self) == old(node_kvs::<K, V>(self)).update(kv as int, old(node_kvs::<K, V>(r))[0])
-        ensures (unsafe (*l).len) as int == old((unsafe (*l).len) as int) + 1 && (unsafe (*r).len) as int == old((unsafe (*r).len) as int) - 1
-        ensures unsafe (*self).len == old(unsafe (*self).len) && unsafe (*self).parent == old(unsafe (*self).parent) && unsafe (*self).parent_idx == old(unsafe (*self).parent_idx) && unsafe (*self).gi == old(unsafe (*self).gi)
-        ensures unsafe (*l).parent == old(unsafe (*l).parent) && unsafe (*l).parent_idx == old(unsafe (*l).parent_idx) && unsafe (*l).gi == old(unsafe (*l).gi)
-        ensures unsafe (*r).parent == old(unsafe (*r).parent) && unsafe (*r).parent_idx == old(unsafe (*r).parent_idx) && unsafe (*r).gi == old(unsafe (*r).gi)
+        ensures raw_len(l) as int == old(raw_len(l) as int) + 1 && raw_len(r) as int == old(raw_len(r) as int) - 1
+        ensures raw_len(self) == old(raw_len(self)) && raw_parent(self) == old(raw_parent(self)) && raw_pidx(self) == old(raw_pidx(
+            self,
+        )) && raw_gi(self) == old(raw_gi(self))
+        ensures raw_parent(l) == old(raw_parent(l)) && raw_pidx(l) == old(raw_pidx(l)) && raw_gi(l) == old(raw_gi(l))
+        ensures raw_parent(r) == old(raw_parent(r)) && raw_pidx(r) == old(raw_pidx(r)) && raw_gi(r) == old(raw_gi(r))
         ensures nheld::<K, V, A>(self, h as int + 1) && nheld::<K, V, A>(l, h as int) && nheld::<K, V, A>(r, h as int) && slot_edges::<
             K,
             V
         >(self) == old(slot_edges::<K, V>(self))
-        ensures bits_of::<K, V>(slot_edges::<K, V>(l), old((unsafe (*l).len) as int) + 2) == old(bits_of::<K, V>(
+        ensures bits_of::<K, V>(slot_edges::<K, V>(l), old(raw_len(l) as int) + 2) == old(bits_of::<K, V>(
             slot_edges::<K, V>(l),
-            (unsafe (*l).len) as int + 1,
-        )).push(old(bits_of::<K, V>(slot_edges::<K, V>(r), (unsafe (*r).len) as int + 1))[0])
-        ensures bits_of::<K, V>(slot_edges::<K, V>(r), old((unsafe (*r).len) as int)) == old(bits_of::<K, V>(
+            raw_len(l) as int + 1,
+        )).push(old(bits_of::<K, V>(slot_edges::<K, V>(r), raw_len(r) as int + 1))[0])
+        ensures bits_of::<K, V>(slot_edges::<K, V>(r), old(raw_len(r) as int)) == old(bits_of::<K, V>(
             slot_edges::<K, V>(r),
-            (unsafe (*r).len) as int + 1,
+            raw_len(r) as int + 1,
         )).skip(1)
         panics if false
     {
@@ -18800,33 +18859,35 @@ extend<K, V> Leaf<K, V> {
             r,
             h as int,
         ) && self != l && self != r && l != r
-        requires kv < (unsafe (*self).len) as usize && (unsafe (*self).len) as usize <= CAPACITY
-        requires 0 < c && c <= (unsafe (*l).len) as usize && (unsafe (*l).len) as usize <= CAPACITY && (unsafe (*r).len) as usize + c <= CAPACITY
-        ensures node_kvs::<K, V>(l) == old(node_kvs::<K, V>(l)).take(old((unsafe (*l).len) as int) - c as int)
-        ensures node_kvs::<K, V>(r) == old(node_kvs::<K, V>(l)).skip(old((unsafe (*l).len) as int) - c as int + 1).push(
+        requires kv < raw_len(self) as usize && raw_len(self) as usize <= CAPACITY
+        requires 0 < c && c <= raw_len(l) as usize && raw_len(l) as usize <= CAPACITY && raw_len(r) as usize + c <= CAPACITY
+        ensures node_kvs::<K, V>(l) == old(node_kvs::<K, V>(l)).take(old(raw_len(l) as int) - c as int)
+        ensures node_kvs::<K, V>(r) == old(node_kvs::<K, V>(l)).skip(old(raw_len(l) as int) - c as int + 1).push(
             old(node_kvs::<K, V>(self))[kv as int],
         ).concat(old(node_kvs::<K, V>(r)))
         ensures node_kvs::<K, V>(self) == old(node_kvs::<K, V>(self)).update(
             kv as int,
-            old(node_kvs::<K, V>(l))[old((unsafe (*l).len) as int) - c as int],
+            old(node_kvs::<K, V>(l))[old(raw_len(l) as int) - c as int],
         )
-        ensures (unsafe (*l).len) as int == old((unsafe (*l).len) as int) - c as int && (unsafe (*r).len) as int == old((unsafe (*r).len) as int) + c as int
-        ensures unsafe (*self).len == old(unsafe (*self).len) && unsafe (*self).parent == old(unsafe (*self).parent) && unsafe (*self).parent_idx == old(unsafe (*self).parent_idx) && unsafe (*self).gi == old(unsafe (*self).gi)
-        ensures unsafe (*l).parent == old(unsafe (*l).parent) && unsafe (*l).parent_idx == old(unsafe (*l).parent_idx) && unsafe (*l).gi == old(unsafe (*l).gi)
-        ensures unsafe (*r).parent == old(unsafe (*r).parent) && unsafe (*r).parent_idx == old(unsafe (*r).parent_idx) && unsafe (*r).gi == old(unsafe (*r).gi)
+        ensures raw_len(l) as int == old(raw_len(l) as int) - c as int && raw_len(r) as int == old(raw_len(r) as int) + c as int
+        ensures raw_len(self) == old(raw_len(self)) && raw_parent(self) == old(raw_parent(self)) && raw_pidx(self) == old(raw_pidx(
+            self,
+        )) && raw_gi(self) == old(raw_gi(self))
+        ensures raw_parent(l) == old(raw_parent(l)) && raw_pidx(l) == old(raw_pidx(l)) && raw_gi(l) == old(raw_gi(l))
+        ensures raw_parent(r) == old(raw_parent(r)) && raw_pidx(r) == old(raw_pidx(r)) && raw_gi(r) == old(raw_gi(r))
         ensures nheld::<K, V, A>(self, h as int + 1) && nheld::<K, V, A>(l, h as int) && nheld::<K, V, A>(r, h as int) && slot_edges::<
             K,
             V
         >(self) == old(slot_edges::<K, V>(self))
-        ensures bits_of::<K, V>(slot_edges::<K, V>(l), old((unsafe (*l).len) as int) + 1 - c as int) == old(bits_of::<
-            K,
-            V
-        >(slot_edges::<K, V>(l), (unsafe (*l).len) as int + 1)).take(old((unsafe (*l).len) as int) + 1 - c as int)
-        ensures bits_of::<K, V>(slot_edges::<K, V>(r), old((unsafe (*r).len) as int) + 1 + c as int) == old(bits_of::<
-            K,
-            V
-        >(slot_edges::<K, V>(l), (unsafe (*l).len) as int + 1)).skip(old((unsafe (*l).len) as int) + 1 - c as int).concat(
-            old(bits_of::<K, V>(slot_edges::<K, V>(r), (unsafe (*r).len) as int + 1)),
+        ensures bits_of::<K, V>(slot_edges::<K, V>(l), old(raw_len(l) as int) + 1 - c as int) == old(bits_of::<K, V>(
+            slot_edges::<K, V>(l),
+            raw_len(l) as int + 1,
+        )).take(old(raw_len(l) as int) + 1 - c as int)
+        ensures bits_of::<K, V>(slot_edges::<K, V>(r), old(raw_len(r) as int) + 1 + c as int) == old(bits_of::<K, V>(
+            slot_edges::<K, V>(l),
+            raw_len(l) as int + 1,
+        )).skip(old(raw_len(l) as int) + 1 - c as int).concat(
+            old(bits_of::<K, V>(slot_edges::<K, V>(r), raw_len(r) as int + 1)),
         )
         panics if false
     {
@@ -18850,15 +18911,17 @@ extend<K, V> Leaf<K, V> {
             1,
         ) && nheld::<K, V, A>(r, 1))
         requires self != l && self != r && l != r
-        requires kv < (unsafe (*self).len) as usize && (unsafe (*self).len) as usize <= CAPACITY
-        requires 0 < (unsafe (*r).len) as usize && (unsafe (*r).len) as usize <= CAPACITY && (unsafe (*l).len) as usize < CAPACITY
+        requires kv < raw_len(self) as usize && raw_len(self) as usize <= CAPACITY
+        requires 0 < raw_len(r) as usize && raw_len(r) as usize <= CAPACITY && raw_len(l) as usize < CAPACITY
         ensures node_kvs::<K, V>(l) == old(node_kvs::<K, V>(l)).push(old(node_kvs::<K, V>(self))[kv as int])
         ensures node_kvs::<K, V>(r) == old(node_kvs::<K, V>(r)).skip(1)
         ensures node_kvs::<K, V>(self) == old(node_kvs::<K, V>(self)).update(kv as int, old(node_kvs::<K, V>(r))[0])
-        ensures (unsafe (*l).len) as int == old((unsafe (*l).len) as int) + 1 && (unsafe (*r).len) as int == old((unsafe (*r).len) as int) - 1
-        ensures unsafe (*self).len == old(unsafe (*self).len) && unsafe (*self).parent == old(unsafe (*self).parent) && unsafe (*self).parent_idx == old(unsafe (*self).parent_idx) && unsafe (*self).gi == old(unsafe (*self).gi)
-        ensures unsafe (*l).parent == old(unsafe (*l).parent) && unsafe (*l).parent_idx == old(unsafe (*l).parent_idx) && unsafe (*l).gi == old(unsafe (*l).gi)
-        ensures unsafe (*r).parent == old(unsafe (*r).parent) && unsafe (*r).parent_idx == old(unsafe (*r).parent_idx) && unsafe (*r).gi == old(unsafe (*r).gi)
+        ensures raw_len(l) as int == old(raw_len(l) as int) + 1 && raw_len(r) as int == old(raw_len(r) as int) - 1
+        ensures raw_len(self) == old(raw_len(self)) && raw_parent(self) == old(raw_parent(self)) && raw_pidx(self) == old(raw_pidx(
+            self,
+        )) && raw_gi(self) == old(raw_gi(self))
+        ensures raw_parent(l) == old(raw_parent(l)) && raw_pidx(l) == old(raw_pidx(l)) && raw_gi(l) == old(raw_gi(l))
+        ensures raw_parent(r) == old(raw_parent(r)) && raw_pidx(r) == old(raw_pidx(r)) && raw_gi(r) == old(raw_gi(r))
         ensures nheld::<K, V, A>(self, 1) && slot_edges::<K, V>(self) == old(slot_edges::<K, V>(self))
         ensures old(nheld::<K, V, A>(l, 0)) ==> nheld::<K, V, A>(l, 0) && nheld::<K, V, A>(r, 0)
         ensures old(nheld::<K, V, A>(l, 1)) ==> nheld::<K, V, A>(l, 1) && nheld::<K, V, A>(r, 1) && slot_edges::<K, V>(
@@ -18935,17 +18998,19 @@ extend<K, V> Leaf<K, V> {
             1,
         ) && nheld::<K, V, A>(r, 1))
         requires self != l && self != r && l != r
-        requires kv < (unsafe (*self).len) as usize && (unsafe (*self).len) as usize <= CAPACITY
-        requires (unsafe (*l).len) as usize + 1 + (unsafe (*r).len) as usize <= CAPACITY
+        requires kv < raw_len(self) as usize && raw_len(self) as usize <= CAPACITY
+        requires raw_len(l) as usize + 1 + raw_len(r) as usize <= CAPACITY
         ensures node_kvs::<K, V>(l) == old(node_kvs::<K, V>(l)).push(old(node_kvs::<K, V>(self))[kv as int]).concat(
             old(node_kvs::<K, V>(r)),
         )
         ensures node_kvs::<K, V>(self) == del::<(K, V)>(old(node_kvs::<K, V>(self)), kv as int)
-        ensures (unsafe (*l).len) as int == old((unsafe (*l).len) as int) + 1 + old((unsafe (*r).len) as int)
-        ensures (unsafe (*self).len) as int == old((unsafe (*self).len) as int) - 1
-        ensures unsafe (*self).parent == old(unsafe (*self).parent) && unsafe (*self).parent_idx == old(unsafe (*self).parent_idx) && unsafe (*self).gi == old(unsafe (*self).gi)
-        ensures unsafe (*l).parent == old(unsafe (*l).parent) && unsafe (*l).parent_idx == old(unsafe (*l).parent_idx) && unsafe (*l).gi == old(unsafe (*l).gi)
-        ensures unsafe (*r).gi == old(unsafe (*r).gi)
+        ensures raw_len(l) as int == old(raw_len(l) as int) + 1 + old(raw_len(r) as int)
+        ensures raw_len(self) as int == old(raw_len(self) as int) - 1
+        ensures raw_parent(self) == old(raw_parent(self)) && raw_pidx(self) == old(raw_pidx(self)) && raw_gi(self) == old(raw_gi(
+            self,
+        ))
+        ensures raw_parent(l) == old(raw_parent(l)) && raw_pidx(l) == old(raw_pidx(l)) && raw_gi(l) == old(raw_gi(l))
+        ensures raw_gi(r) == old(raw_gi(r))
         ensures nheld::<K, V, A>(self, 1) && slot_edges::<K, V>(self) == old(slot_edges::<K, V>(self))
         ensures old(nheld::<K, V, A>(l, 0)) ==> nheld::<K, V, A>(l, 0) && nheld::<K, V, A>(r, 0)
         ensures old(nheld::<K, V, A>(l, 1)) ==> nheld::<K, V, A>(l, 1) && nheld::<K, V, A>(r, 1) && slot_edges::<K, V>(
@@ -18958,7 +19023,7 @@ extend<K, V> Leaf<K, V> {
         let pn = self.len();
         ghost let lk = node_kvs::<K, V>(l);
         ghost let rk = node_kvs::<K, V>(r);
-        ghost let rg = unsafe (*r).gi;
+        ghost let rg = raw_gi(r);
         ghost let pk = node_kvs::<K, V>(self);
         kvs_slots::<K, V>(l, lk, ln as int);
         kvs_slots::<K, V>(r, rk, rn as int);
@@ -18977,23 +19042,23 @@ extend<K, V> Leaf<K, V> {
         assert slot_keys::<K, V>(r) == rks && slot_vals::<K, V>(r) == rvs && slot_keys::<K, V>(self) == pks && slot_vals::<
             K,
             V
-        >(self) == pvs && unsafe (*r).gi == rg by {};
+        >(self) == pvs && raw_gi(r) == rg by {};
         l.copy_kvs::<A>(ln + 1, r, 0, rn);
         ghost let lk2 = slot_keys::<K, V>(l);
         ghost let lv2 = slot_vals::<K, V>(l);
-        assert slot_keys::<K, V>(self) == pks && slot_vals::<K, V>(self) == pvs && unsafe (*r).gi == rg by {};
+        assert slot_keys::<K, V>(self) == pks && slot_vals::<K, V>(self) == pvs && raw_gi(r) == rg by {};
         l.set_len(ln + 1 + rn);
 
         assert slot_keys::<K, V>(self) == pks && slot_vals::<K, V>(self) == pvs && slot_keys::<K, V>(l) == lk2 && slot_vals::<
             K,
             V
-        >(l) == lv2 && unsafe (*r).gi == rg by {};
+        >(l) == lv2 && raw_gi(r) == rg by {};
         self.shift_kvs(kv, kv + 1, pn - kv - 1);
         ghost let pk1 = slot_keys::<K, V>(self);
         ghost let pv1 = slot_vals::<K, V>(self);
-        assert slot_keys::<K, V>(l) == lk2 && slot_vals::<K, V>(l) == lv2 && unsafe (*r).gi == rg by {};
+        assert slot_keys::<K, V>(l) == lk2 && slot_vals::<K, V>(l) == lv2 && raw_gi(r) == rg by {};
         self.set_len(pn - 1);
-        assert slot_keys::<K, V>(l) == lk2 && slot_vals::<K, V>(l) == lv2 && unsafe (*r).gi == rg by {};
+        assert slot_keys::<K, V>(l) == lk2 && slot_vals::<K, V>(l) == lv2 && raw_gi(r) == rg by {};
         assert pks[kv as int] == pk[kv as int].0 && pvs[kv as int] == pk[kv as int].1 by {};
         kvs_cat::<K, V>(lk, pk[kv as int], rk, lks, lvs, rks, rvs, lk1, lv1, lk2, lv2, ln as int, rn as int);
         kvs_is::<K, V>(l, lk2, lv2, ln as int + 1 + rn as int);
@@ -19006,7 +19071,7 @@ extend<K, V> Leaf<K, V> {
     // Insert into a node with room, at key index `idx`.
     const fn insert_fit<A: Allocator>(self: *mut Leaf<K, V>, idx: usize, key: K, value: V)
         requires nheld::<K, V, A>(self, 0) || nheld::<K, V, A>(self, 1)
-        requires (unsafe (*self).len) as usize < CAPACITY && idx <= (unsafe (*self).len) as usize
+        requires raw_len(self) as usize < CAPACITY && idx <= raw_len(self) as usize
         ensures old(nheld::<K, V, A>(self, 0)) ==> nheld::<K, V, A>(self, 0)
         ensures old(nheld::<K, V, A>(self, 1)) ==> nheld::<K, V, A>(self, 1) && slot_edges::<K, V>(self) == old(slot_edges::<
             K,
@@ -19021,16 +19086,18 @@ extend<K, V> Leaf<K, V> {
         ensures node_kvs::<K, V>(self) == old(node_kvs::<K, V>(self)).take(idx as int).push((key, value)).concat(
             old(node_kvs::<K, V>(self)).skip(idx as int),
         )
-        ensures unsafe (*self).len == old(unsafe (*self).len) + 1
-        ensures unsafe (*self).parent == old(unsafe (*self).parent) && unsafe (*self).parent_idx == old(unsafe (*self).parent_idx) && unsafe (*self).gi == old(unsafe (*self).gi)
+        ensures raw_len(self) == old(raw_len(self)) + 1
+        ensures raw_parent(self) == old(raw_parent(self)) && raw_pidx(self) == old(raw_pidx(self)) && raw_gi(self) == old(raw_gi(
+            self,
+        ))
     {
         pairs_ins::<K, V>(node_keys::<K, V>(self), node_vals::<K, V>(self), idx as int, key, value);
         let n = self.len();
-        ghost let fr = (unsafe (*self).parent, unsafe (*self).parent_idx, unsafe (*self).gi);
+        ghost let fr = (raw_parent(self), raw_pidx(self), raw_gi(self));
         ghost let k0 = slot_keys::<K, V>(self);
         ghost let v0 = slot_vals::<K, V>(self);
         self.shift_kvs(idx + 1, idx, n - idx);
-        assert unsafe (*self).parent == fr.0 && unsafe (*self).parent_idx == fr.1 && unsafe (*self).gi == fr.2 by {};
+        assert raw_parent(self) == fr.0 && raw_pidx(self) == fr.1 && raw_gi(self) == fr.2 by {};
         ghost let k1 = slot_keys::<K, V>(self);
         ghost let v1 = slot_vals::<K, V>(self);
         assert forall j in 0..idx as int { k1[j] == k0[j] && v1[j] == v0[j] } by {
@@ -19042,14 +19109,14 @@ extend<K, V> Leaf<K, V> {
             moved_up::<V>(v0, v1, idx as int, n as int);
         };
         unsafe self.keys()[idx] = key;
-        assert unsafe (*self).parent == fr.0 && unsafe (*self).parent_idx == fr.1 && unsafe (*self).gi == fr.2 by {};
+        assert raw_parent(self) == fr.0 && raw_pidx(self) == fr.1 && raw_gi(self) == fr.2 by {};
         assert slot_keys::<K, V>(self) == k1.update(idx as int, key) by {};
         unsafe self.vals()[idx] = value;
-        assert unsafe (*self).parent == fr.0 && unsafe (*self).parent_idx == fr.1 && unsafe (*self).gi == fr.2 by {};
+        assert raw_parent(self) == fr.0 && raw_pidx(self) == fr.1 && raw_gi(self) == fr.2 by {};
         assert slot_keys::<K, V>(self) == k1.update(idx as int, key) by {};
         assert slot_vals::<K, V>(self) == v1.update(idx as int, value) by {};
         self.set_len(n + 1);
-        assert unsafe (*self).parent == fr.0 && unsafe (*self).parent_idx == fr.1 && unsafe (*self).gi == fr.2 by {};
+        assert raw_parent(self) == fr.0 && raw_pidx(self) == fr.1 && raw_gi(self) == fr.2 by {};
 
         assert node_keys::<K, V>(self) == k0.take(n as int).take(idx as int).push(key).concat(
             k0.take(n as int).skip(idx as int),
@@ -19070,8 +19137,8 @@ extend<K, V> Leaf<K, V> {
 lemma up_node_w<K, V, A: Allocator>(w: Work<K, V>, q: int)
     requires w.m.model_wf() && forall i in 0..w.m.nodes.len() { held_m::<K, V, A>(&w.m, i) } && 0 < q && q < w.m.nodes.len()
     ensures 0 <= w.m.nodes[q].par && w.m.nodes[q].par < w.m.nodes.len() && w.m.nodes[w.m.nodes[q].par].h == w.m.nodes[q].h + 1
-    ensures unsafe (*w.m.nodes[q].ptr).parent == w.m.nodes[w.m.nodes[q].par].ptr
-    ensures unsafe (*w.m.nodes[w.m.nodes[q].par].ptr).gi == w.m.nodes[q].par && (unsafe (*w.m.nodes[w.m.nodes[q].par].ptr).len) as int == w.m.nodes[w.m.nodes[q].par].len
+    ensures raw_parent(w.m.nodes[q].ptr) == w.m.nodes[w.m.nodes[q].par].ptr
+    ensures raw_gi(w.m.nodes[w.m.nodes[q].par].ptr) == w.m.nodes[q].par && raw_len(w.m.nodes[w.m.nodes[q].par].ptr) as int == w.m.nodes[w.m.nodes[q].par].len
     ensures w.m.nodes[w.m.nodes[q].par].len <= CAPACITY as int && w.m.nodes[w.m.nodes[q].par].h <= w.m.nodes[0].h
     ensures forall i in 0..w.m.nodes.len() { held_m::<K, V, A>(&w.m, i) }
 {
@@ -19109,7 +19176,7 @@ fn full_path_w<K, V, A: Allocator>(w: Work<K, V>, height: usize, leaf: *mut Leaf
     let mut d: usize = 0;
     let mut n = leaf;
     loop
-        invariant pt.p.len() == d as int + 1 && pt.p[d as int] == unsafe (*n).gi && pt.p[0] == g && d <= height
+        invariant pt.p.len() == d as int + 1 && pt.p[d as int] == raw_gi(n) && pt.p[0] == g && d <= height
         invariant 0 <= pt.p[d as int] && pt.p[d as int] < w.m.nodes.len() && n == w.m.nodes[pt.p[d as int]].ptr
         invariant forall k in 0..d as int + 1 { w.m.path_at(pt.p, k) }
         invariant forall i in 0..w.m.nodes.len() { held_m::<K, V, A>(&w.m, i) }
@@ -19132,7 +19199,7 @@ fn full_path_w<K, V, A: Allocator>(w: Work<K, V>, height: usize, leaf: *mut Leaf
             return (d, p, pt);
         }
         ghost let pn = w.m.nodes[q].par;
-        assert unsafe (*p).gi == pn && w.m.nodes[pn].len == CAPACITY as int && w.m.nodes[pn].h == d as int + 1 by {};
+        assert raw_gi(p) == pn && w.m.nodes[pn].len == CAPACITY as int && w.m.nodes[pn].h == d as int + 1 by {};
         w.m.path_ext(pt.p, d as int, pn);
         ghost pt.p = pt.p.push(pn);
         d += 1;
@@ -19276,8 +19343,8 @@ spec fn mem_body<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int) bool {
         m.nodes[i].h,
         m.nodes[i].len,
         m.nodes[i].keys,
-        unsafe (*n).parent,
-        (unsafe (*n).parent_idx) as int,
+        raw_parent(n),
+        raw_pidx(n) as int,
         m.nodes[i].edge,
     );
 }
@@ -19288,7 +19355,7 @@ spec fn mem_link<K, V>(m: &Model<(K, V), K, V>, i: int) bool {
         return false;
     }
     let n = m.nodes[i].ptr;
-    return unsafe (*n).parent == m.mparent(m.nodes[i].par) && (unsafe (*n).parent_idx) as int == m.nodes[i].pidx;
+    return raw_parent(n) == m.mparent(m.nodes[i].par) && raw_pidx(n) as int == m.nodes[i].pidx;
 }
 
 // Whether node `i` is a child of the parent with an insert pending (`ex2`) after its pending edge: a link
@@ -19360,53 +19427,53 @@ lemma kid_unique<K, V>(m: &Model<(K, V), K, V>, ci: int, j: int)
 
 // Unfold `mem_held` and `mem_body` of `child` before `set_parent`, and refold them with `mem_link` after.
 lemma relink_pre<K, V, A: Allocator>(m: &Model<(K, V), K, V>, child: *mut Leaf<K, V>)
-    requires 0 <= unsafe (*child).gi && unsafe (*child).gi < m.nodes.len() && child == m.nodes[unsafe (*child).gi].ptr
-    requires mem_held::<K, V, A>(m, unsafe (*child).gi) && mem_body::<K, V, A>(m, unsafe (*child).gi)
-    ensures m.nodes[unsafe (*child).gi].h >= 0 && nheld::<K, V, A>(child, m.nodes[unsafe (*child).gi].h)
-    ensures (unsafe (*child).len) as int == m.nodes[unsafe (*child).gi].len && m.nodes[unsafe (*child).gi].len <= CAPACITY as int
-    ensures node_kvs::<K, V>(child) == m.nodes[unsafe (*child).gi].keys
-    ensures m.nodes[unsafe (*child).gi].h == 0 || m.nodes[unsafe (*child).gi].edge.len() <= CAPACITY as int + 1 && bits_of::<
-        K,
-        V
-    >(slot_edges::<K, V>(child), m.nodes[unsafe (*child).gi].edge.len()) == m.nodes[unsafe (*child).gi].edge
+    requires 0 <= raw_gi(child) && raw_gi(child) < m.nodes.len() && child == m.nodes[raw_gi(child)].ptr
+    requires mem_held::<K, V, A>(m, raw_gi(child)) && mem_body::<K, V, A>(m, raw_gi(child))
+    ensures m.nodes[raw_gi(child)].h >= 0 && nheld::<K, V, A>(child, m.nodes[raw_gi(child)].h)
+    ensures raw_len(child) as int == m.nodes[raw_gi(child)].len && m.nodes[raw_gi(child)].len <= CAPACITY as int
+    ensures node_kvs::<K, V>(child) == m.nodes[raw_gi(child)].keys
+    ensures m.nodes[raw_gi(child)].h == 0 || m.nodes[raw_gi(child)].edge.len() <= CAPACITY as int + 1 && bits_of::<K, V>(
+        slot_edges::<K, V>(child),
+        m.nodes[raw_gi(child)].edge.len(),
+    ) == m.nodes[raw_gi(child)].edge
 {
-    let x = unsafe (*child).gi;
+    let x = raw_gi(child);
     fits_def::<K, V, A>(
         child,
         m.nodes[x].h,
         m.nodes[x].len,
         m.nodes[x].keys,
-        unsafe (*child).parent,
-        (unsafe (*child).parent_idx) as int,
+        raw_parent(child),
+        raw_pidx(child) as int,
         m.nodes[x].edge,
     );
 }
 
 lemma relink_post<K, V, A: Allocator>(m: &Model<(K, V), K, V>, child: *mut Leaf<K, V>, c: *mut Leaf<K, V>, j: usize)
-    requires 0 <= unsafe (*child).gi && unsafe (*child).gi < m.nodes.len() && child == m.nodes[unsafe (*child).gi].ptr
-    requires 0 <= m.nodes[unsafe (*child).gi].par && m.nodes[unsafe (*child).gi].par < m.nodes.len()
-    requires m.nodes[m.nodes[unsafe (*child).gi].par].ptr == c && m.nodes[unsafe (*child).gi].pidx == j as int
-    requires unsafe (*child).parent == c && (unsafe (*child).parent_idx) as usize == j
-    requires m.nodes[unsafe (*child).gi].h >= 0 && nheld::<K, V, A>(child, m.nodes[unsafe (*child).gi].h)
-    requires (unsafe (*child).len) as int == m.nodes[unsafe (*child).gi].len && m.nodes[unsafe (*child).gi].len <= CAPACITY as int
-    requires node_kvs::<K, V>(child) == m.nodes[unsafe (*child).gi].keys
-    requires m.nodes[unsafe (*child).gi].h == 0 || m.nodes[unsafe (*child).gi].edge.len() <= CAPACITY as int + 1 && bits_of::<
+    requires 0 <= raw_gi(child) && raw_gi(child) < m.nodes.len() && child == m.nodes[raw_gi(child)].ptr
+    requires 0 <= m.nodes[raw_gi(child)].par && m.nodes[raw_gi(child)].par < m.nodes.len()
+    requires m.nodes[m.nodes[raw_gi(child)].par].ptr == c && m.nodes[raw_gi(child)].pidx == j as int
+    requires raw_parent(child) == c && raw_pidx(child) as usize == j
+    requires m.nodes[raw_gi(child)].h >= 0 && nheld::<K, V, A>(child, m.nodes[raw_gi(child)].h)
+    requires raw_len(child) as int == m.nodes[raw_gi(child)].len && m.nodes[raw_gi(child)].len <= CAPACITY as int
+    requires node_kvs::<K, V>(child) == m.nodes[raw_gi(child)].keys
+    requires m.nodes[raw_gi(child)].h == 0 || m.nodes[raw_gi(child)].edge.len() <= CAPACITY as int + 1 && bits_of::<
         K,
         V
-    >(slot_edges::<K, V>(child), m.nodes[unsafe (*child).gi].edge.len()) == m.nodes[unsafe (*child).gi].edge
-    ensures mem_held::<K, V, A>(m, unsafe (*child).gi) && mem_body::<K, V, A>(m, unsafe (*child).gi) && mem_link::<K, V>(
+    >(slot_edges::<K, V>(child), m.nodes[raw_gi(child)].edge.len()) == m.nodes[raw_gi(child)].edge
+    ensures mem_held::<K, V, A>(m, raw_gi(child)) && mem_body::<K, V, A>(m, raw_gi(child)) && mem_link::<K, V>(
         m,
-        unsafe (*child).gi,
+        raw_gi(child),
     )
 {
-    let x = unsafe (*child).gi;
+    let x = raw_gi(child);
     fits_def::<K, V, A>(
         child,
         m.nodes[x].h,
         m.nodes[x].len,
         m.nodes[x].keys,
-        unsafe (*child).parent,
-        (unsafe (*child).parent_idx) as int,
+        raw_parent(child),
+        raw_pidx(child) as int,
         m.nodes[x].edge,
     );
 }
@@ -19454,8 +19521,8 @@ fn adopt_kids<K, V, A: Allocator>(w: Work<K, V>, c: *mut Leaf<K, V>, lo: usize, 
             w.m.nodes[w.ci].h,
             w.m.nodes[w.ci].len,
             w.m.nodes[w.ci].keys,
-            unsafe (*c).parent,
-            (unsafe (*c).parent_idx) as int,
+            raw_parent(c),
+            raw_pidx(c) as int,
             w.m.nodes[w.ci].edge,
         );
         bits_at::<K, V>(slot_edges::<K, V>(c), w.m.nodes[w.ci].edge.len());
@@ -19575,13 +19642,15 @@ spec fn node_fits<K, V, A: Allocator>(
     pidx: int,
     es: Seq<usize>,
 ) bool {
-    let l = (unsafe (*n).len) as int;
+    let l = raw_len(n) as int;
     let ks: []K = unsafe (*n).keys;
     let vs: []V = unsafe (*n).vals;
-    return h >= 0 && l == len && l <= CAPACITY as int && pairs::<K, V>(ks.view().take(l), vs.view().take(l)) == keys && unsafe (*n).parent == par && (unsafe (*n).parent_idx) as int == pidx && (h == 0 || es.len() <= CAPACITY as int + 1 && bits_of::<
-        K,
-        V
-    >(slot_edges::<K, V>(n), es.len()) == es);
+    return h >= 0 && l == len && l <= CAPACITY as int && pairs::<K, V>(ks.view().take(l), vs.view().take(l)) == keys && raw_parent(
+        n,
+    ) == par && raw_pidx(n) as int == pidx && (h == 0 || es.len() <= CAPACITY as int + 1 && bits_of::<K, V>(
+        slot_edges::<K, V>(n),
+        es.len(),
+    ) == es);
 }
 
 // `node_fits`'s definition.
@@ -19594,10 +19663,10 @@ lemma fits_def<K, V, A: Allocator>(
     pidx: int,
     es: Seq<usize>,
 )
-    ensures node_fits::<K, V, A>(n, h, len, keys, par, pidx, es) == (h >= 0 && (unsafe (*n).len) as int == len && 0 <= len && len <= CAPACITY as int && kvs_take::<
+    ensures node_fits::<K, V, A>(n, h, len, keys, par, pidx, es) == (h >= 0 && raw_len(n) as int == len && 0 <= len && len <= CAPACITY as int && kvs_take::<
         K,
         V
-    >(n, len) == keys && unsafe (*n).parent == par && (unsafe (*n).parent_idx) as int == pidx && (h == 0 || es.len() <= CAPACITY as int + 1 && bits_of::<
+    >(n, len) == keys && raw_parent(n) == par && raw_pidx(n) as int == pidx && (h == 0 || es.len() <= CAPACITY as int + 1 && bits_of::<
         K,
         V
     >(slot_edges::<K, V>(n), es.len()) == es))
@@ -19645,8 +19714,8 @@ spec fn pend_body<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int, at: int) 
         m.nodes[i].h,
         m.nodes[i].len - 1,
         del::<(K, V)>(m.nodes[i].keys, at),
-        unsafe (*n).parent,
-        (unsafe (*n).parent_idx) as int,
+        raw_parent(n),
+        raw_pidx(n) as int,
         if m.nodes[i].h == 0 {
             m.nodes[i].edge
         } else {
@@ -19670,7 +19739,7 @@ fn fit_node<K, V, A: Allocator>(
     requires 0 <= w.ci && (!internal || w.slo <= at as int + 1)
     requires w.ci < w.m.nodes.len() && w.m.nodes[w.ci].ptr == c && w.ex == w.ci && w.ex2 != w.ci
     requires w.m.nodes[w.ci].h == 0 == !internal && w.m.nodes[w.ci].h >= 0
-    requires (unsafe (*c).len) as usize < CAPACITY && at <= (unsafe (*c).len) as usize
+    requires raw_len(c) as usize < CAPACITY && at <= raw_len(c) as usize
     requires pend_ok::<K, V, A>(&w)
     requires forall i in 0..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
     requires forall i in 0..w.m.nodes.len() {
@@ -19689,10 +19758,10 @@ fn fit_node<K, V, A: Allocator>(
         at as int + 2,
         old(slot_edges::<K, V>(c)),
         at as int + 1,
-        old(unsafe (*c).len) as int - at as int,
+        old(raw_len(c)) as int - at as int,
     ).update(at as int + 1, Edge::<K, V, Global> { bits: old(e.bits) })
-    ensures unsafe (*c).len == old(unsafe (*c).len) + 1
-    ensures unsafe (*c).parent == old(unsafe (*c).parent) && unsafe (*c).parent_idx == old(unsafe (*c).parent_idx) && unsafe (*c).gi == old(unsafe (*c).gi)
+    ensures raw_len(c) == old(raw_len(c)) + 1
+    ensures raw_parent(c) == old(raw_parent(c)) && raw_pidx(c) == old(raw_pidx(c)) && raw_gi(c) == old(raw_gi(c))
     panics if false
 {
     assert mem_ok::<K, V, A>(&w, w.ci) && mem_held::<K, V, A>(&w.m, w.ci) by {};
@@ -19710,10 +19779,9 @@ fn fit_node<K, V, A: Allocator>(
 // Node `g`'s memory is its model where its fields are its model's.
 lemma body_of<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int)
     requires 0 <= g && g < m.nodes.len() && m.nodes[g].h >= 0
-    requires (unsafe (*m.nodes[g].ptr).len) as int == m.nodes[g].len && m.nodes[g].len <= CAPACITY as int && node_kvs::<
-        K,
-        V
-    >(m.nodes[g].ptr) == m.nodes[g].keys
+    requires raw_len(m.nodes[g].ptr) as int == m.nodes[g].len && m.nodes[g].len <= CAPACITY as int && node_kvs::<K, V>(
+        m.nodes[g].ptr,
+    ) == m.nodes[g].keys
     requires m.nodes[g].h == 0 || m.nodes[g].edge.len() <= CAPACITY as int + 1 && bits_of::<K, V>(
         slot_edges::<K, V>(m.nodes[g].ptr),
         m.nodes[g].edge.len(),
@@ -19726,8 +19794,8 @@ lemma body_of<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int)
         m.nodes[g].h,
         m.nodes[g].len,
         m.nodes[g].keys,
-        unsafe (*n).parent,
-        (unsafe (*n).parent_idx) as int,
+        raw_parent(n),
+        raw_pidx(n) as int,
         m.nodes[g].edge,
     );
 }
@@ -19736,9 +19804,10 @@ lemma body_of<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int)
 lemma pend_inner<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int)
     requires 0 <= g && g < m.nodes.len() && pend_body::<K, V, A>(m, g, at)
     requires m.nodes[g].h > 0 && 0 <= at && at < m.nodes[g].len && m.nodes[g].keys.len() == m.nodes[g].len && m.nodes[g].edge.len() == m.nodes[g].len + 1
-    ensures (unsafe (*m.nodes[g].ptr).len) as int == m.nodes[g].len - 1 && node_kvs::<K, V>(m.nodes[g].ptr) == del::<
-        (K, V)
-    >(m.nodes[g].keys, at)
+    ensures raw_len(m.nodes[g].ptr) as int == m.nodes[g].len - 1 && node_kvs::<K, V>(m.nodes[g].ptr) == del::<(K, V)>(
+        m.nodes[g].keys,
+        at,
+    )
     ensures bits_of::<K, V>(slot_edges::<K, V>(m.nodes[g].ptr), m.nodes[g].len) == del::<usize>(m.nodes[g].edge, at + 1)
 {
     let n = m.nodes[g].ptr;
@@ -19748,8 +19817,8 @@ lemma pend_inner<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int)
         m.nodes[g].h,
         m.nodes[g].len - 1,
         del::<(K, V)>(m.nodes[g].keys, at),
-        unsafe (*n).parent,
-        (unsafe (*n).parent_idx) as int,
+        raw_parent(n),
+        raw_pidx(n) as int,
         del::<usize>(m.nodes[g].edge, at + 1),
     );
 }
@@ -19799,8 +19868,8 @@ fn refit_leaf<K, V, A: Allocator>(w: Work<K, V>, c: *mut Leaf<K, V>, at: usize, 
         w.m.nodes[g].h,
         w.m.nodes[g].len - 1,
         del::<(K, V)>(ks, at as int),
-        unsafe (*c).parent,
-        (unsafe (*c).parent_idx) as int,
+        raw_parent(c),
+        raw_pidx(c) as int,
         es,
     );
     let n = c.len();
@@ -20039,22 +20108,22 @@ fn split_node<K, V, A: Allocator>(w: Work<K, V>, c: *mut Leaf<K, V>, pr: *mut Le
     requires w.ci < w.m.nodes.len() && w.m.nodes[w.ci].ptr == c && w.ex == w.ci && w.ex2 < 0
     requires w.m.nodes[w.ci].h == 0 == !internal && w.m.nodes[w.ci].h >= 0
     requires nheld::<K, V, A>(pr, w.m.nodes[w.ci].h) && forall i in 0..w.m.nodes.len() { w.m.nodes[i].ptr != pr }
-    requires (unsafe (*c).len) as usize == CAPACITY && mid < CAPACITY
+    requires raw_len(c) as usize == CAPACITY && mid < CAPACITY
     requires forall i in 0..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
     requires forall i in 0..w.m.nodes.len() { mem_link::<K, V>(&w.m, i) || internal && ex_stale::<K, V>(&w, i) }
     ensures forall i in 0..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
     ensures forall i in 0..w.m.nodes.len() { mem_link::<K, V>(&w.m, i) || internal && ex_stale::<K, V>(&w, i) }
-    ensures nheld::<K, V, A>(pr, w.m.nodes[w.ci].h) && unsafe (*pr).gi == w.m.nodes.len()
+    ensures nheld::<K, V, A>(pr, w.m.nodes[w.ci].h) && raw_gi(pr) == w.m.nodes.len()
     ensures |r| (r.0, r.1) == old(node_kvs::<K, V>(c))[mid as int]
     ensures node_kvs::<K, V>(c) == old(node_kvs::<K, V>(c)).take(mid as int)
     ensures node_kvs::<K, V>(pr) == old(node_kvs::<K, V>(c)).skip(mid as int + 1)
-    ensures (unsafe (*c).len) as usize == mid && (unsafe (*pr).len) as usize == CAPACITY - mid - 1
+    ensures raw_len(c) as usize == mid && raw_len(pr) as usize == CAPACITY - mid - 1
     ensures internal ==> slot_edges::<K, V>(c).take(mid as int + 1) == old(slot_edges::<K, V>(c)).take(mid as int + 1)
     ensures internal ==> slot_edges::<K, V>(pr).take(CAPACITY as int - mid as int) == old(slot_edges::<K, V>(c)).subrange(
         mid as int + 1,
         CAPACITY as int + 1,
     )
-    ensures unsafe (*c).parent == old(unsafe (*c).parent) && unsafe (*c).parent_idx == old(unsafe (*c).parent_idx) && unsafe (*c).gi == old(unsafe (*c).gi)
+    ensures raw_parent(c) == old(raw_parent(c)) && raw_pidx(c) == old(raw_pidx(c)) && raw_gi(c) == old(raw_gi(c))
     panics if false
 {
     assert mem_held::<K, V, A>(&w.m, w.ci) && forall i in 0..w.m.nodes.len() { i == w.ci || w.m.nodes[i].ptr != c } by {};
@@ -20402,9 +20471,10 @@ lemma del_skip<T>(k: Seq<T>, u: int, at: int)
 lemma pend_leaf<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int)
     requires 0 <= g && g < m.nodes.len() && pend_body::<K, V, A>(m, g, at)
     requires m.nodes[g].h == 0 && 0 <= at && at < m.nodes[g].len && m.nodes[g].keys.len() == m.nodes[g].len
-    ensures (unsafe (*m.nodes[g].ptr).len) as int == m.nodes[g].len - 1 && node_kvs::<K, V>(m.nodes[g].ptr) == del::<
-        (K, V)
-    >(m.nodes[g].keys, at)
+    ensures raw_len(m.nodes[g].ptr) as int == m.nodes[g].len - 1 && node_kvs::<K, V>(m.nodes[g].ptr) == del::<(K, V)>(
+        m.nodes[g].keys,
+        at,
+    )
 {
     let n = m.nodes[g].ptr;
     fits_def::<K, V, A>(
@@ -20412,8 +20482,8 @@ lemma pend_leaf<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int)
         0,
         m.nodes[g].len - 1,
         del::<(K, V)>(m.nodes[g].keys, at),
-        unsafe (*n).parent,
-        (unsafe (*n).parent_idx) as int,
+        raw_parent(n),
+        raw_pidx(n) as int,
         m.nodes[g].edge,
     );
 }
@@ -20421,7 +20491,7 @@ lemma pend_leaf<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int)
 // A leaf whose memory is its model without key `at` has that insert pending (`pend_body`).
 lemma pend_from<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int)
     requires 0 <= g && g < m.nodes.len() && m.nodes[g].h == 0 && 0 <= at && at < m.nodes[g].keys.len()
-    requires (unsafe (*m.nodes[g].ptr).len) as int == m.nodes[g].len - 1 && m.nodes[g].len - 1 <= CAPACITY as int
+    requires raw_len(m.nodes[g].ptr) as int == m.nodes[g].len - 1 && m.nodes[g].len - 1 <= CAPACITY as int
     requires node_kvs::<K, V>(m.nodes[g].ptr) == del::<(K, V)>(m.nodes[g].keys, at)
     ensures pend_body::<K, V, A>(m, g, at)
 {
@@ -20431,8 +20501,8 @@ lemma pend_from<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int)
         0,
         m.nodes[g].len - 1,
         del::<(K, V)>(m.nodes[g].keys, at),
-        unsafe (*n).parent,
-        (unsafe (*n).parent_idx) as int,
+        raw_parent(n),
+        raw_pidx(n) as int,
         m.nodes[g].edge,
     );
 }
@@ -20458,7 +20528,7 @@ lemma retarget<K, V, A: Allocator>(
     requires o == c || o == w.m.nodes.len()
     requires wt.ex == c + w.m.nodes.len() - o && mem_body::<K, V, A>(&wt.m, o)
     requires forall i in 0..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
-    requires nheld::<K, V, A>(rp, w.m.nodes[c].h) && unsafe (*rp).gi == w.m.nodes.len()
+    requires nheld::<K, V, A>(rp, w.m.nodes[c].h) && raw_gi(rp) == w.m.nodes.len()
     requires forall i in 0..w.m.nodes.len() { kept_ok::<K, V, A>(&wt, c, i) }
     ensures forall i in 0..wt.m.nodes.len() { mem_ok::<K, V, A>(&wt, i) }
 {
@@ -20499,10 +20569,7 @@ fn split_inner_a<K, V, A: Allocator>(
     requires left && mid as int + 1 == split_s(w.exat) && at as int == w.exat && w.exat <= mid as int || !left && mid as int == split_s(
         w.exat,
     ) && mid as int < w.exat && at as int == w.exat - mid as int - 1
-    requires (unsafe (*c).len) as usize == CAPACITY && node_kvs::<K, V>(c) == del::<(K, V)>(
-        w.m.nodes[w.ci].keys,
-        w.exat,
-    )
+    requires raw_len(c) as usize == CAPACITY && node_kvs::<K, V>(c) == del::<(K, V)>(w.m.nodes[w.ci].keys, w.exat)
     requires bits_of::<K, V>(slot_edges::<K, V>(c), CAPACITY as int + 1) == del::<usize>(
         w.m.nodes[w.ci].edge,
         w.exat + 1,
@@ -20514,11 +20581,11 @@ fn split_inner_a<K, V, A: Allocator>(
     requires forall i in 0..w.m.nodes.len() { mem_link::<K, V>(&w.m, i) || ex_stale::<K, V>(&w, i) }
     ensures |r| r == old(node_kvs::<K, V>(c))[mid as int]
     ensures forall i in 0..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
-    ensures nheld::<K, V, A>(pr, w.m.nodes[w.ci].h) && unsafe (*pr).gi == w.m.nodes.len()
+    ensures nheld::<K, V, A>(pr, w.m.nodes[w.ci].h) && raw_gi(pr) == w.m.nodes.len()
     ensures forall i in 0..w.m.nodes.len() { i == w.ci || mem_body::<K, V, A>(&w.m, i) }
     ensures forall i in 0..w.m.nodes.len() { mem_link::<K, V>(&w.m, i) || ex_stale::<K, V>(&w, i) }
     ensures left ==> pend_body::<K, V, A>(&w2.m, w.ci, w.exat) && mem_body::<K, V, A>(&w2.m, w.m.nodes.len())
-    ensures left ==> (unsafe (*pr).len) as int == w2.m.nodes[w.m.nodes.len()].len && w2.m.nodes[w.m.nodes.len()].len < CAPACITY as int
+    ensures left ==> raw_len(pr) as int == w2.m.nodes[w.m.nodes.len()].len && w2.m.nodes[w.m.nodes.len()].len < CAPACITY as int
     ensures !left ==> mem_body::<K, V, A>(&w2.m, w.ci) && w2.m.nodes[w.ci].len == mid as int && pend_body::<K, V, A>(
         &w2.m,
         w.m.nodes.len(),
@@ -20604,7 +20671,7 @@ fn split_leaf_a<K, V, A: Allocator>(
     requires w.ci < w.m.nodes.len() && w.m.nodes[w.ci].ptr == c && w.m.nodes[w.ci].h == 0
     requires w.ex == w.ci && 0 <= w.exat && w.exat < w.m.nodes[w.ci].len && w.ex2 == -1 && pend_ok::<K, V, A>(&w)
     requires w.m.nodes[w.ci].len == CAPACITY as int + 1 && w.m.nodes[w.ci].keys.len() == w.m.nodes[w.ci].len && mid < CAPACITY
-    requires (unsafe (*c).len) as usize == CAPACITY
+    requires raw_len(c) as usize == CAPACITY
     requires nheld::<K, V, A>(pr, 0) && forall i in 0..w.m.nodes.len() { w.m.nodes[i].ptr != pr }
     requires w.m.split_rel(&w2.m, w.ci, split_s(w.exat), pr, rb)
     requires w2.ex2 == w.m.nodes[w.ci].par && w2.exat2 == w.m.nodes[w.ci].pidx
@@ -20612,12 +20679,12 @@ fn split_leaf_a<K, V, A: Allocator>(
     requires forall i in 0..w.m.nodes.len() { mem_link::<K, V>(&w.m, i) }
     ensures |r| r == old(node_kvs::<K, V>(c))[mid as int]
     ensures forall i in 0..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
-    ensures nheld::<K, V, A>(pr, 0) && unsafe (*pr).gi == w.m.nodes.len()
+    ensures nheld::<K, V, A>(pr, 0) && raw_gi(pr) == w.m.nodes.len()
     ensures forall i in 0..w.m.nodes.len() { kept_ok::<K, V, A>(&w2, w.ci, i) }
     ensures pend_body::<K, V, A>(&w2.m, w2.ex2, w2.exat2)
     ensures forall i in 0..w2.m.nodes.len() { mem_link::<K, V>(&w2.m, i) || up_stale::<K, V>(&w2, i) }
-    ensures node_kvs::<K, V>(c) == old(node_kvs::<K, V>(c)).take(mid as int) && (unsafe (*c).len) as usize == mid
-    ensures node_kvs::<K, V>(pr) == old(node_kvs::<K, V>(c)).skip(mid as int + 1) && (unsafe (*pr).len) as usize == CAPACITY - mid - 1
+    ensures node_kvs::<K, V>(c) == old(node_kvs::<K, V>(c)).take(mid as int) && raw_len(c) as usize == mid
+    ensures node_kvs::<K, V>(pr) == old(node_kvs::<K, V>(c)).skip(mid as int + 1) && raw_len(pr) as usize == CAPACITY - mid - 1
     panics if false
 {
     ghost let g = w.ci;
@@ -20689,8 +20756,8 @@ lemma half_left<K, V, A: Allocator>(
     requires 0 <= g && g < m.nodes.len() && m.nodes[g].ptr == c && m.nodes[g].h == 0
     requires m.nodes[g].len == CAPACITY as int + 1 && m.nodes[g].keys.len() == m.nodes[g].len && 0 <= idx && idx <= mid && mid < CAPACITY as int
     requires m.split_rel(m2, g, mid + 1, pr, rb)
-    requires node_kvs::<K, V>(c) == del::<(K, V)>(m.nodes[g].keys, idx).take(mid) && (unsafe (*c).len) as int == mid
-    requires node_kvs::<K, V>(pr) == del::<(K, V)>(m.nodes[g].keys, idx).skip(mid + 1) && (unsafe (*pr).len) as int == CAPACITY as int - mid - 1
+    requires node_kvs::<K, V>(c) == del::<(K, V)>(m.nodes[g].keys, idx).take(mid) && raw_len(c) as int == mid
+    requires node_kvs::<K, V>(pr) == del::<(K, V)>(m.nodes[g].keys, idx).skip(mid + 1) && raw_len(pr) as int == CAPACITY as int - mid - 1
     ensures mem_body::<K, V, A>(m2, m.nodes.len()) && pend_body::<K, V, A>(m2, g, idx)
     ensures m2.nodes[g].keys[idx] == m.nodes[g].keys[idx] && m2.nodes[g].len <= CAPACITY as int && idx < m2.nodes[g].len && m2.nodes[g].keys.len() == m2.nodes[g].len
     ensures m2.nodes[g].h == 0 && m2.nodes[g].ptr == c
@@ -20727,8 +20794,8 @@ lemma half_right<K, V, A: Allocator>(
     requires m.nodes[g].len == CAPACITY as int + 1 && m.nodes[g].keys.len() == m.nodes[g].len && 0 <= mid && mid < idx && idx < m.nodes[g].len
     requires at == idx - mid - 1 && mid < CAPACITY as int
     requires m.split_rel(m2, g, mid, pr, rb)
-    requires node_kvs::<K, V>(c) == del::<(K, V)>(m.nodes[g].keys, idx).take(mid) && (unsafe (*c).len) as int == mid
-    requires node_kvs::<K, V>(pr) == del::<(K, V)>(m.nodes[g].keys, idx).skip(mid + 1) && (unsafe (*pr).len) as int == CAPACITY as int - mid - 1
+    requires node_kvs::<K, V>(c) == del::<(K, V)>(m.nodes[g].keys, idx).take(mid) && raw_len(c) as int == mid
+    requires node_kvs::<K, V>(pr) == del::<(K, V)>(m.nodes[g].keys, idx).skip(mid + 1) && raw_len(pr) as int == CAPACITY as int - mid - 1
     ensures mem_body::<K, V, A>(m2, g) && pend_body::<K, V, A>(m2, m.nodes.len(), at)
     ensures m2.nodes[m.nodes.len()].keys[at] == m.nodes[g].keys[idx] && m2.nodes[m.nodes.len()].len <= CAPACITY as int && at < m2.nodes[m.nodes.len()].len
     ensures m2.nodes[m.nodes.len()].keys.len() == m2.nodes[m.nodes.len()].len && m2.nodes[m.nodes.len()].h == 0 && m2.nodes[m.nodes.len()].ptr == pr
@@ -20768,7 +20835,7 @@ lemma del_take_before<T>(k: Seq<T>, a: int, t: int)
 lemma pend_from_in<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int)
     requires 0 <= g && g < m.nodes.len() && m.nodes[g].h > 0 && 0 <= at && at < m.nodes[g].keys.len()
     requires m.nodes[g].edge.len() == m.nodes[g].len + 1 && m.nodes[g].keys.len() == m.nodes[g].len
-    requires (unsafe (*m.nodes[g].ptr).len) as int == m.nodes[g].len - 1 && m.nodes[g].len - 1 <= CAPACITY as int
+    requires raw_len(m.nodes[g].ptr) as int == m.nodes[g].len - 1 && m.nodes[g].len - 1 <= CAPACITY as int
     requires node_kvs::<K, V>(m.nodes[g].ptr) == del::<(K, V)>(m.nodes[g].keys, at)
     requires bits_of::<K, V>(slot_edges::<K, V>(m.nodes[g].ptr), m.nodes[g].len) == del::<usize>(
         m.nodes[g].edge,
@@ -20783,8 +20850,8 @@ lemma pend_from_in<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int)
         m.nodes[g].h,
         m.nodes[g].len - 1,
         del::<(K, V)>(m.nodes[g].keys, at),
-        unsafe (*n).parent,
-        (unsafe (*n).parent_idx) as int,
+        raw_parent(n),
+        raw_pidx(n) as int,
         del::<usize>(m.nodes[g].edge, at + 1),
     );
 }
@@ -20810,7 +20877,7 @@ lemma left_c_in<K, V, A: Allocator>(
         m.nodes[g].edge,
         j + 1,
     )
-    requires node_kvs::<K, V>(c) == del::<(K, V)>(m.nodes[g].keys, j).take(mid) && (unsafe (*c).len) as int == mid
+    requires node_kvs::<K, V>(c) == del::<(K, V)>(m.nodes[g].keys, j).take(mid) && raw_len(c) as int == mid
     requires slot_edges::<K, V>(c).len() == CAPACITY as int + 1 && slot_edges::<K, V>(c).take(mid + 1) == olde.take(
         mid + 1,
     )
@@ -20854,7 +20921,7 @@ lemma left_n_in<K, V, A: Allocator>(
         m.nodes[g].edge,
         j + 1,
     )
-    requires node_kvs::<K, V>(pr) == del::<(K, V)>(m.nodes[g].keys, j).skip(mid + 1) && (unsafe (*pr).len) as int == CAPACITY as int - mid - 1
+    requires node_kvs::<K, V>(pr) == del::<(K, V)>(m.nodes[g].keys, j).skip(mid + 1) && raw_len(pr) as int == CAPACITY as int - mid - 1
     requires slot_edges::<K, V>(pr).len() == CAPACITY as int + 1
     requires slot_edges::<K, V>(pr).take(CAPACITY as int - mid) == olde.subrange(mid + 1, CAPACITY as int + 1)
     ensures mem_body::<K, V, A>(m2, m.nodes.len()) && m2.nodes[m.nodes.len()].len == CAPACITY as int - mid - 1
@@ -20896,7 +20963,7 @@ lemma right_c_in<K, V, A: Allocator>(
         m.nodes[g].edge,
         j + 1,
     )
-    requires node_kvs::<K, V>(c) == del::<(K, V)>(m.nodes[g].keys, j).take(mid) && (unsafe (*c).len) as int == mid
+    requires node_kvs::<K, V>(c) == del::<(K, V)>(m.nodes[g].keys, j).take(mid) && raw_len(c) as int == mid
     requires slot_edges::<K, V>(c).len() == CAPACITY as int + 1 && slot_edges::<K, V>(c).take(mid + 1) == olde.take(
         mid + 1,
     )
@@ -20938,7 +21005,7 @@ lemma right_n_in<K, V, A: Allocator>(
         m.nodes[g].edge,
         j + 1,
     )
-    requires node_kvs::<K, V>(pr) == del::<(K, V)>(m.nodes[g].keys, j).skip(mid + 1) && (unsafe (*pr).len) as int == CAPACITY as int - mid - 1
+    requires node_kvs::<K, V>(pr) == del::<(K, V)>(m.nodes[g].keys, j).skip(mid + 1) && raw_len(pr) as int == CAPACITY as int - mid - 1
     requires slot_edges::<K, V>(pr).len() == CAPACITY as int + 1
     requires slot_edges::<K, V>(pr).take(CAPACITY as int - mid) == olde.subrange(mid + 1, CAPACITY as int + 1)
     requires at == j - mid - 1
@@ -21158,9 +21225,9 @@ fn adopt_new_in<K, V, A: Allocator>(w: Work<K, V>, w2: Work<K, V>, pr: *mut Leaf
     requires w2.ex == w.ci && w2.exat == w.exat && mem_body::<K, V, A>(&w2.m, w.m.nodes.len()) && pend_ok::<K, V, A>(
         &w2,
     )
-    requires (unsafe (*pr).len) as int == w2.m.nodes[w.m.nodes.len()].len && w2.m.nodes[w.m.nodes.len()].len < CAPACITY as int
+    requires raw_len(pr) as int == w2.m.nodes[w.m.nodes.len()].len && w2.m.nodes[w.m.nodes.len()].len < CAPACITY as int
     requires forall i in 0..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
-    requires nheld::<K, V, A>(pr, w.m.nodes[w.ci].h) && unsafe (*pr).gi == w.m.nodes.len()
+    requires nheld::<K, V, A>(pr, w.m.nodes[w.ci].h) && raw_gi(pr) == w.m.nodes.len()
     requires forall i in 0..w.m.nodes.len() { kept_ok::<K, V, A>(&w2, w.ci, i) }
     requires forall i in 0..w2.m.nodes.len() {
         mem_link::<K, V>(&w2.m, i) || w2.m.nodes[i].par == w.m.nodes[w.ci].par && w.m.nodes[w.ci].pidx + 1 <= w2.m.nodes[i].pidx || w2.m.nodes[i].par == w.ci && w.exat + 1 <= w2.m.nodes[i].pidx && w2.m.nodes[i].pidx < w2.m.nodes[w.ci].len + 1 || w2.m.nodes[i].par == w.m.nodes.len() && 0 <= w2.m.nodes[i].pidx && w2.m.nodes[i].pidx < w2.m.nodes[w.m.nodes.len()].len + 1
@@ -21281,12 +21348,12 @@ fn finish_half<K, V, A: Allocator>(
     requires w2.ex == half_of(left, w.ci, w.m.nodes.len()) && w2.ci == w2.ex && w2.exat == at as int
     requires w1.m == w2.m && w1.ex == w2.ex2 && w1.exat == w2.exat2 && w1.ex2 == -1
     requires forall i in 0..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
-    requires nheld::<K, V, A>(pr, w.m.nodes[w.ci].h) && unsafe (*pr).gi == w.m.nodes.len()
+    requires nheld::<K, V, A>(pr, w.m.nodes[w.ci].h) && raw_gi(pr) == w.m.nodes.len()
     requires forall i in 0..w.m.nodes.len() { kept_ok::<K, V, A>(&w2, w.ci, i) }
     requires pend_body::<K, V, A>(&w2.m, w2.ex2, w2.exat2)
     requires forall i in 0..w2.m.nodes.len() { mem_link::<K, V>(&w2.m, i) || up_stale::<K, V>(&w2, i) }
-    requires node_kvs::<K, V>(c) == del::<(K, V)>(w.m.nodes[w.ci].keys, idx as int).take(mid as int) && (unsafe (*c).len) as usize == mid
-    requires node_kvs::<K, V>(pr) == del::<(K, V)>(w.m.nodes[w.ci].keys, idx as int).skip(mid as int + 1) && (unsafe (*pr).len) as usize == CAPACITY - mid - 1
+    requires node_kvs::<K, V>(c) == del::<(K, V)>(w.m.nodes[w.ci].keys, idx as int).take(mid as int) && raw_len(c) as usize == mid
+    requires node_kvs::<K, V>(pr) == del::<(K, V)>(w.m.nodes[w.ci].keys, idx as int).skip(mid as int + 1) && raw_len(pr) as usize == CAPACITY - mid - 1
     ensures pend_ok::<K, V, A>(&w1)
     ensures forall i in 0..w1.m.nodes.len() { mem_ok::<K, V, A>(&w1, i) }
     ensures forall i in 0..w1.m.nodes.len() {
@@ -21458,7 +21525,7 @@ fn finish_in<K, V, A: Allocator>(
     requires w.ex == w.ci && w.ex2 < 0 && 0 <= w.ci && w.ci < w.m.nodes.len() && w.m.nodes[w.ci].h > 0
     requires w.m.split_rel(&w2.m, w.ci, split_s(w.exat), pr, rb) && w2.ex2 == w.m.nodes[w.ci].par && w2.exat2 == w.m.nodes[w.ci].pidx
     requires forall i in 0..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
-    requires nheld::<K, V, A>(pr, w.m.nodes[w.ci].h) && unsafe (*pr).gi == w.m.nodes.len()
+    requires nheld::<K, V, A>(pr, w.m.nodes[w.ci].h) && raw_gi(pr) == w.m.nodes.len()
     requires forall i in 0..w.m.nodes.len() { kept_ok::<K, V, A>(&w2, w.ci, i) }
     requires forall i in 0..w2.m.nodes.len() {
         mem_link::<K, V>(&w2.m, i) || w2.m.nodes[i].par == w.m.nodes[w.ci].par && w.m.nodes[w.ci].pidx + 1 <= w2.m.nodes[i].pidx || w2.m.nodes[i].par == w.ci && w.exat + 1 <= w2.m.nodes[i].pidx && w2.m.nodes[i].pidx < w2.m.nodes[w.ci].len + 1 || w2.m.nodes[i].par == w.m.nodes.len() && 0 <= w2.m.nodes[i].pidx && w2.m.nodes[i].pidx < w2.m.nodes[w.m.nodes.len()].len + 1
@@ -21478,7 +21545,7 @@ fn finish_in<K, V, A: Allocator>(
         K,
         V,
         A
-    >(&w2.m, w.m.nodes.len()) && (unsafe (*pr).len) as int == w2.m.nodes[w.m.nodes.len()].len && w2.m.nodes[w.m.nodes.len()].len < CAPACITY as int
+    >(&w2.m, w.m.nodes.len()) && raw_len(pr) as int == w2.m.nodes[w.m.nodes.len()].len && w2.m.nodes[w.m.nodes.len()].len < CAPACITY as int
     requires !left ==> w2.ex == w.m.nodes.len() && w2.slo == 0 && w2.m.nodes[w2.ci].ptr == pr && mem_body::<K, V, A>(
         &w2.m,
         w.ci,
@@ -21595,8 +21662,8 @@ lemma pend_of<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K
         0,
         m0.nodes[g].len,
         m0.nodes[g].keys,
-        unsafe (*n0).parent,
-        (unsafe (*n0).parent_idx) as int,
+        raw_parent(n0),
+        raw_pidx(n0) as int,
         m0.nodes[g].edge,
     ) by {};
 }
@@ -21862,10 +21929,8 @@ fn root_init<K, V, A: Allocator>(w: Work<K, V>, rp: *mut Leaf<K, V>, rb: usize, 
     ensures pend_ok::<K, V, A>(&w)
     ensures forall i in 0..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
     ensures forall i in 0..w.m.nodes.len() { mem_link::<K, V>(&w.m, i) || ex_stale::<K, V>(&w, i) }
-    ensures nheld::<K, V, A>(rp, 1) && unsafe (*rp).gi == 0 && unsafe (*rp).len == 0 && unsafe (*rp).parent == null
-    ensures unsafe (*rp).parent_idx == pidx && bits_of::<K, V>(slot_edges::<K, V>(rp), 1) == Seq::<usize>::empty().push(
-        rb,
-    )
+    ensures nheld::<K, V, A>(rp, 1) && raw_gi(rp) == 0 && raw_len(rp) == 0 && raw_parent(rp) == null
+    ensures raw_pidx(rp) == pidx && bits_of::<K, V>(slot_edges::<K, V>(rp), 1) == Seq::<usize>::empty().push(rb)
     panics if false
 {
     rp.set_parent(null, 0);
@@ -21892,20 +21957,12 @@ lemma pend_kept<K, V, A: Allocator>(
     } else {
         del::<usize>(m.nodes[g].edge, at + 1)
     }
-    requires (unsafe (*r).len) as int == m.nodes[g].len - 1 && m.nodes[g].len - 1 <= CAPACITY as int && m.nodes[g].h >= 0
+    requires raw_len(r) as int == m.nodes[g].len - 1 && m.nodes[g].len - 1 <= CAPACITY as int && m.nodes[g].h >= 0
     requires kvs_take::<K, V>(r, m.nodes[g].len - 1) == ks
     requires m.nodes[g].h == 0 || es.len() <= CAPACITY as int + 1 && bits_of::<K, V>(slot_edges::<K, V>(r), es.len()) == es
     ensures pend_body::<K, V, A>(m, g, at)
 {
-    fits_def::<K, V, A>(
-        r,
-        m.nodes[g].h,
-        m.nodes[g].len - 1,
-        ks,
-        unsafe (*r).parent,
-        (unsafe (*r).parent_idx) as int,
-        es,
-    );
+    fits_def::<K, V, A>(r, m.nodes[g].h, m.nodes[g].len - 1, ks, raw_parent(r), raw_pidx(r) as int, es);
 }
 
 // The parts of `pend_body` at `at` of node `g`, `r`.
@@ -21913,7 +21970,7 @@ lemma pend_parts<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int, r
     requires pend_body::<K, V, A>(m, g, at) && m.nodes[g].ptr == r
     ensures 0 <= g && g < m.nodes.len() && 0 <= at && at < m.nodes[g].keys.len()
     ensures m.nodes[g].h == 0 || at + 1 < m.nodes[g].edge.len()
-    ensures (unsafe (*r).len) as int == m.nodes[g].len - 1 && m.nodes[g].len - 1 <= CAPACITY as int && m.nodes[g].h >= 0
+    ensures raw_len(r) as int == m.nodes[g].len - 1 && m.nodes[g].len - 1 <= CAPACITY as int && m.nodes[g].h >= 0
     ensures kvs_take::<K, V>(r, m.nodes[g].len - 1) == del::<(K, V)>(m.nodes[g].keys, at)
     ensures m.nodes[g].h == 0 || del::<usize>(m.nodes[g].edge, at + 1).len() <= CAPACITY as int + 1 && bits_of::<K, V>(
         slot_edges::<K, V>(r),
@@ -21930,8 +21987,8 @@ lemma pend_parts<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int, r
         m.nodes[g].h,
         m.nodes[g].len - 1,
         del::<(K, V)>(m.nodes[g].keys, at),
-        unsafe (*r).parent,
-        (unsafe (*r).parent_idx) as int,
+        raw_parent(r),
+        raw_pidx(r) as int,
         es,
     );
 }
@@ -21945,7 +22002,7 @@ fn root_down<K, V, A: Allocator>(w: Work<K, V>, r: *mut Leaf<K, V>, rp: *mut Lea
     ensures pend_ok::<K, V, A>(&w)
     ensures forall i in 1..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
     ensures forall i in 1..w.m.nodes.len() { mem_link::<K, V>(&w.m, i) || ex_stale::<K, V>(&w, i) }
-    ensures nheld::<K, V, A>(r, w.m.nodes[0].h) && unsafe (*r).gi == w.m.nodes.len() && unsafe (*r).parent == rp && unsafe (*r).parent_idx == 0
+    ensures nheld::<K, V, A>(r, w.m.nodes[0].h) && raw_gi(r) == w.m.nodes.len() && raw_parent(r) == rp && raw_pidx(r) == 0
     panics if false
 {
     assert mem_held::<K, V, A>(&w.m, 0) by {};
@@ -22005,10 +22062,10 @@ lemma root_node<K, V, A: Allocator>(w: Work<K, V>, w1: Work<K, V>, rp: *mut Leaf
 // Of the new root `rp` (`root_init`), node 0 of model `m1` after `root_rel`: held, its memory, its link.
 lemma root_top<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, rp: *mut Leaf<K, V>, rb: usize)
     requires m0.root_rel(m1, rp, rb)
-    requires nheld::<K, V, A>(rp, 1) && unsafe (*rp).gi == 0 && unsafe (*rp).len == 0 && unsafe (*rp).parent == null
-    requires (unsafe (*rp).parent_idx) as int == m0.nodes[0].pidx && bits_of::<K, V>(slot_edges::<K, V>(rp), 1) == Seq::<
-        usize
-    >::empty().push(rb)
+    requires nheld::<K, V, A>(rp, 1) && raw_gi(rp) == 0 && raw_len(rp) == 0 && raw_parent(rp) == null
+    requires raw_pidx(rp) as int == m0.nodes[0].pidx && bits_of::<K, V>(slot_edges::<K, V>(rp), 1) == Seq::<usize>::empty().push(
+        rb,
+    )
     ensures mem_held::<K, V, A>(m1, 0) && mem_body::<K, V, A>(m1, 0) && mem_link::<K, V>(m1, 0)
 {
     m0.root_lens(m1, rp, rb);
@@ -22040,8 +22097,8 @@ lemma root_old<K, V, A: Allocator>(
     i: int,
 )
     requires m0.root_rel(m1, rp, rb) && pend_body::<K, V, A>(m0, 0, at) && i == m0.nodes.len()
-    requires nheld::<K, V, A>(m0.nodes[0].ptr, m0.nodes[0].h) && unsafe (*m0.nodes[0].ptr).gi == m0.nodes.len()
-    requires unsafe (*m0.nodes[0].ptr).parent == rp && unsafe (*m0.nodes[0].ptr).parent_idx == 0
+    requires nheld::<K, V, A>(m0.nodes[0].ptr, m0.nodes[0].h) && raw_gi(m0.nodes[0].ptr) == m0.nodes.len()
+    requires raw_parent(m0.nodes[0].ptr) == rp && raw_pidx(m0.nodes[0].ptr) == 0
     ensures mem_held::<K, V, A>(m1, i) && mem_link::<K, V>(m1, i) && pend_body::<K, V, A>(m1, i, at)
 {
     let n = m0.nodes.len();
@@ -22067,12 +22124,12 @@ lemma root_work<K, V, A: Allocator>(w: Work<K, V>, w1: Work<K, V>, rp: *mut Leaf
     requires pend_ok::<K, V, A>(&w) && forall i in 0..w.m.nodes.len() { w.m.nodes[i].ptr != rp }
     requires forall i in 1..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
     requires forall i in 1..w.m.nodes.len() { mem_link::<K, V>(&w.m, i) || ex_stale::<K, V>(&w, i) }
-    requires nheld::<K, V, A>(rp, 1) && unsafe (*rp).gi == 0 && unsafe (*rp).len == 0 && unsafe (*rp).parent == null
-    requires (unsafe (*rp).parent_idx) as int == w.m.nodes[0].pidx && bits_of::<K, V>(slot_edges::<K, V>(rp), 1) == Seq::<
-        usize
-    >::empty().push(rb)
-    requires nheld::<K, V, A>(w.m.nodes[0].ptr, w.m.nodes[0].h) && unsafe (*w.m.nodes[0].ptr).gi == w.m.nodes.len()
-    requires unsafe (*w.m.nodes[0].ptr).parent == rp && unsafe (*w.m.nodes[0].ptr).parent_idx == 0
+    requires nheld::<K, V, A>(rp, 1) && raw_gi(rp) == 0 && raw_len(rp) == 0 && raw_parent(rp) == null
+    requires raw_pidx(rp) as int == w.m.nodes[0].pidx && bits_of::<K, V>(slot_edges::<K, V>(rp), 1) == Seq::<usize>::empty().push(
+        rb,
+    )
+    requires nheld::<K, V, A>(w.m.nodes[0].ptr, w.m.nodes[0].h) && raw_gi(w.m.nodes[0].ptr) == w.m.nodes.len()
+    requires raw_parent(w.m.nodes[0].ptr) == rp && raw_pidx(w.m.nodes[0].ptr) == 0
     ensures pend_ok::<K, V, A>(&w1)
     ensures forall i in 0..w1.m.nodes.len() { mem_ok::<K, V, A>(&w1, i) }
     ensures forall i in 0..w1.m.nodes.len() { mem_link::<K, V>(&w1.m, i) || ex_stale::<K, V>(&w1, i) }
@@ -22127,10 +22184,10 @@ lemma work_ends<K, V, A: Allocator>(w: Work<K, V>, n: int)
 // `root_top` as node `i`, 0, of change `w1`.
 lemma root_top_w<K, V, A: Allocator>(w: Work<K, V>, w1: Work<K, V>, rp: *mut Leaf<K, V>, rb: usize, i: int)
     requires w.m.root_rel(&w1.m, rp, rb) && i == 0
-    requires nheld::<K, V, A>(rp, 1) && unsafe (*rp).gi == 0 && unsafe (*rp).len == 0 && unsafe (*rp).parent == null
-    requires (unsafe (*rp).parent_idx) as int == w.m.nodes[0].pidx && bits_of::<K, V>(slot_edges::<K, V>(rp), 1) == Seq::<
-        usize
-    >::empty().push(rb)
+    requires nheld::<K, V, A>(rp, 1) && raw_gi(rp) == 0 && raw_len(rp) == 0 && raw_parent(rp) == null
+    requires raw_pidx(rp) as int == w.m.nodes[0].pidx && bits_of::<K, V>(slot_edges::<K, V>(rp), 1) == Seq::<usize>::empty().push(
+        rb,
+    )
     ensures mem_ok::<K, V, A>(&w1, i) && (mem_link::<K, V>(&w1.m, i) || ex_stale::<K, V>(&w1, i)) && w1.m.nodes[i].ptr == rp
 {
     root_top::<K, V, A>(&w.m, &w1.m, rp, rb);
@@ -22140,8 +22197,8 @@ lemma root_top_w<K, V, A: Allocator>(w: Work<K, V>, w1: Work<K, V>, rp: *mut Lea
 // `root_old` as node `i`, the one with the insert pending, of change `w1`.
 lemma root_old_w<K, V, A: Allocator>(w: Work<K, V>, w1: Work<K, V>, rp: *mut Leaf<K, V>, rb: usize, i: int)
     requires w.m.root_rel(&w1.m, rp, rb) && pend_body::<K, V, A>(&w.m, 0, w.exat) && i == w.m.nodes.len() && w1.ex == i
-    requires nheld::<K, V, A>(w.m.nodes[0].ptr, w.m.nodes[0].h) && unsafe (*w.m.nodes[0].ptr).gi == w.m.nodes.len()
-    requires unsafe (*w.m.nodes[0].ptr).parent == rp && unsafe (*w.m.nodes[0].ptr).parent_idx == 0
+    requires nheld::<K, V, A>(w.m.nodes[0].ptr, w.m.nodes[0].h) && raw_gi(w.m.nodes[0].ptr) == w.m.nodes.len()
+    requires raw_parent(w.m.nodes[0].ptr) == rp && raw_pidx(w.m.nodes[0].ptr) == 0
     ensures mem_ok::<K, V, A>(&w1, i) && (mem_link::<K, V>(&w1.m, i) || ex_stale::<K, V>(&w1, i)) && pend_body::<
         K,
         V,
@@ -22172,7 +22229,7 @@ fn grow_root<K, V, A: Allocator>(w: Work<K, V>, r: *mut Leaf<K, V>, rb: usize, r
     assert mem_link::<K, V>(&w.m, 0) || ex_stale::<K, V>(&w, 0) by {};
     assert w.m.over_ok(0) && w.m.up_ok(0) && w.m.nodes[0].par == -1 by {};
     assert mem_link::<K, V>(&w.m, 0) by {};
-    let pidx = unsafe (*r).parent_idx;
+    let pidx = r.parent_idx() as u16;
     root_init::<K, V, A>(w, rp, rb, pidx);
     root_down::<K, V, A>(w, r, rp);
     ghost let m0 = w.m;
@@ -22576,8 +22633,8 @@ fn split_up_in<K, V, A: Allocator>(
     ci_link::<K, V>(w);
     par_hs::<K, V>(&w.m, w.ci, w.ci);
     par_node::<K, V>(&w.m, w.ci);
-    let pn = unsafe (*c).parent;
-    let pi = unsafe (*c).parent_idx;
+    let pn = c.parent();
+    let pi = c.parent_idx() as u16;
     // The spare is no node: their indexes are not negative.
     in_bits::<K, V>(pr);
     let rb = pr as usize;
@@ -22639,8 +22696,8 @@ fn split_up_leaf<K, V, A: Allocator>(
     leaf_links::<K, V>(w);
     par_hs::<K, V>(&w.m, w.ci, w.ci);
     par_node::<K, V>(&w.m, w.ci);
-    let pn = unsafe (*c).parent;
-    let pi = unsafe (*c).parent_idx;
+    let pn = c.parent();
+    let pi = c.parent_idx() as u16;
     leaf_bits::<K, V>(pr);
     let rb = pr as usize + 1;
     w.m.parent_of(w.ci);
@@ -22931,7 +22988,7 @@ lemma kept_up<K, V>(
 // The parent link of node `i`, in the model (`mem_link`), not the root's: its parent's block and edge.
 lemma par_node<K, V>(m: &Model<(K, V), K, V>, i: int)
     requires mem_link::<K, V>(m, i) && 0 <= m.nodes[i].par && m.nodes[i].par < m.nodes.len()
-    ensures unsafe (*m.nodes[i].ptr).parent == m.nodes[m.nodes[i].par].ptr && (unsafe (*m.nodes[i].ptr).parent_idx) as int == m.nodes[i].pidx
+    ensures raw_parent(m.nodes[i].ptr) == m.nodes[m.nodes[i].par].ptr && raw_pidx(m.nodes[i].ptr) as int == m.nodes[i].pidx
 {}
 
 // Node `w.ci`, over-full with an insert pending, not the root: its link is in the model.
@@ -23936,7 +23993,7 @@ fn swap_succ<K, V, A: Allocator>(w: Rem<K, V>, node: *mut Leaf<K, V>, idx: usize
     held_links::<K, V, A>(&m0);
     held_works::<K, V, A>(&m0);
     next_first::<K, V>(&m0, g, idx as int);
-    ghost let q = unsafe (*leaf).gi;
+    ghost let q = raw_gi(leaf);
     m0.fill_at(-1, q);
     pos_ok::<K, V>(&m0, g, idx as int);
     pos_ok::<K, V>(&m0, q, 0);
@@ -24044,14 +24101,14 @@ fn rem_leaf<K, V, A: Allocator>(w: Rem<K, V>, leaf: *mut Leaf<K, V>, j: usize) (
     assert m0.leaf_keys(g) by {};
     assert m0.gk[p] == m0.nodes[g].keys[j as int] by {};
     assert mem_held::<K, V, A>(&m0, g) && mem_link::<K, V>(&m0, g) && m0.nodes[g].ptr == leaf && m0.nodes[g].h == 0 by {};
-    ghost let par0 = unsafe (*leaf).parent;
-    ghost let pidx0 = unsafe (*leaf).parent_idx;
+    ghost let par0 = raw_parent(leaf);
+    ghost let pidx0 = raw_pidx(leaf);
     let (k, v) = leaf.remove_fit::<A>(j);
-    assert node_kvs::<K, V>(leaf) == m1.nodes[g].keys && (unsafe (*leaf).len) as int == m1.nodes[g].len by {};
+    assert node_kvs::<K, V>(leaf) == m1.nodes[g].keys && raw_len(leaf) as int == m1.nodes[g].len by {};
     body_of::<K, V, A>(&m1, g);
     m0.same_shape_ptrs_pars(&m1);
     m0.mparent_same(&m1, m0.nodes[g].par);
-    assert nheld::<K, V, A>(leaf, 0) && unsafe (*leaf).parent == par0 && unsafe (*leaf).parent_idx == pidx0 by {};
+    assert nheld::<K, V, A>(leaf, 0) && raw_parent(leaf) == par0 && raw_pidx(leaf) == pidx0 by {};
     assert mem_held::<K, V, A>(&m1, g) && mem_body::<K, V, A>(&m1, g) && mem_link::<K, V>(&m1, g) by {};
     del_other_nodes::<K, V>(&m0, &m1, g, j as int);
     but_held::<K, V, A>(&m0, &m1, g, g);
@@ -24130,8 +24187,8 @@ fn adopt_ad<K, V, A: Allocator>(w: &Ad<K, V>, c: *mut Leaf<K, V>, lo: usize, hi:
             w.m.nodes[w.c1].h,
             w.m.nodes[w.c1].len,
             w.m.nodes[w.c1].keys,
-            unsafe (*c).parent,
-            (unsafe (*c).parent_idx) as int,
+            raw_parent(c),
+            raw_pidx(c) as int,
             w.m.nodes[w.c1].edge,
         );
         bits_at::<K, V>(slot_edges::<K, V>(c), w.m.nodes[w.c1].edge.len());
@@ -24428,7 +24485,7 @@ lemma nodes_apart<K, V>(m: &Model<(K, V), K, V>, x: int)
     ensures forall i in 0..m.nodes.len() { i == x || m.nodes[i].ptr != m.nodes[x].ptr }
 {
     link_at::<K, V>(m, x);
-    assert forall i in 0..m.nodes.len() { unsafe (*m.nodes[i].ptr).gi == i } by {
+    assert forall i in 0..m.nodes.len() { raw_gi(m.nodes[i].ptr) == i } by {
         assert forall i in 0..m.nodes.len() { link_mem::<K, V>(m, i) } by {};
     };
 }
@@ -24448,7 +24505,7 @@ lemma edges_link<K, V>(m: &Model<(K, V), K, V>, q: int)
 // Node `q`'s length, pairs and, above the leaves, its edge bits are those of `m`.
 lemma node_link<K, V>(m: &Model<(K, V), K, V>, q: int)
     requires links_ok::<K, V>(m) && m.model_wf() && 0 <= q && q < m.nodes.len()
-    ensures (unsafe (*m.nodes[q].ptr).len) as int == m.nodes[q].len && node_kvs::<K, V>(m.nodes[q].ptr) == m.nodes[q].keys
+    ensures raw_len(m.nodes[q].ptr) as int == m.nodes[q].len && node_kvs::<K, V>(m.nodes[q].ptr) == m.nodes[q].keys
     ensures m.nodes[q].h > 0 ==> bits_of::<K, V>(slot_edges::<K, V>(m.nodes[q].ptr), m.nodes[q].len + 1) == m.nodes[q].edge
 {
     kvs_link::<K, V>(m, q);
@@ -24460,7 +24517,7 @@ lemma node_link<K, V>(m: &Model<(K, V), K, V>, q: int)
 
 lemma kvs_link<K, V>(m: &Model<(K, V), K, V>, q: int)
     requires links_ok::<K, V>(m) && 0 <= q && q < m.nodes.len()
-    ensures node_kvs::<K, V>(m.nodes[q].ptr) == m.nodes[q].keys && (unsafe (*m.nodes[q].ptr).len) as int == m.nodes[q].len
+    ensures node_kvs::<K, V>(m.nodes[q].ptr) == m.nodes[q].keys && raw_len(m.nodes[q].ptr) as int == m.nodes[q].len
 {
     assert link_mem::<K, V>(m, q) by {};
     kvs_is::<K, V>(m.nodes[q].ptr, slot_keys::<K, V>(m.nodes[q].ptr), slot_vals::<K, V>(m.nodes[q].ptr), m.nodes[q].len);
@@ -24477,8 +24534,8 @@ lemma pair_nodes<K, V>(m: &Model<(K, V), K, V>, pi: int, k: int, li: int, ri: in
         slot_edges::<K, V>(p)[k + 1].bits,
     ) == m.nodes[ri].ptr
     ensures p != m.nodes[li].ptr && p != m.nodes[ri].ptr && m.nodes[li].ptr != m.nodes[ri].ptr && m.nodes[pi].len <= CAPACITY as int
-    ensures (unsafe (*m.nodes[li].ptr).len) as int == m.nodes[li].len && (unsafe (*m.nodes[ri].ptr).len) as int == m.nodes[ri].len
-    ensures (unsafe (*p).len) as int == m.nodes[pi].len && m.nodes[li].len <= CAPACITY as int && m.nodes[ri].len <= CAPACITY as int
+    ensures raw_len(m.nodes[li].ptr) as int == m.nodes[li].len && raw_len(m.nodes[ri].ptr) as int == m.nodes[ri].len
+    ensures raw_len(p) as int == m.nodes[pi].len && m.nodes[li].len <= CAPACITY as int && m.nodes[ri].len <= CAPACITY as int
     ensures forall i in 0..m.nodes.len() {
         i == li || i == ri || i == pi || m.nodes[i].ptr != m.nodes[li].ptr && m.nodes[i].ptr != m.nodes[ri].ptr && m.nodes[i].ptr != p
     }
@@ -24520,13 +24577,15 @@ fn steal_lf_mem<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, 
     }
     ensures mem_held::<K, V, A>(&w.m, w.cx) && mem_held::<K, V, A>(&w.m, w.cy) && mem_held::<K, V, A>(&w.m, w.ci)
     ensures mem_link::<K, V>(&w.m, w.cx) && mem_link::<K, V>(&w.m, w.cy) && mem_link::<K, V>(&w.m, w.ci)
-    ensures (unsafe (*w.m.nodes[w.ci].ptr).len) as int == w.m.nodes[w.ci].len
+    ensures raw_len(w.m.nodes[w.ci].ptr) as int == w.m.nodes[w.ci].len
     ensures w.m.nodes[w.ci].edge.len() <= CAPACITY as int + 1 && bits_of::<K, V>(
         slot_edges::<K, V>(w.m.nodes[w.ci].ptr),
         w.m.nodes[w.ci].edge.len(),
     ) == w.m.nodes[w.ci].edge
-    ensures right ==> (unsafe (*w.m.nodes[w.cx].ptr).len) as int == w.m.nodes[w.cx].len + 1 && (unsafe (*w.m.nodes[w.cy].ptr).len) as int == w.m.nodes[w.cy].len - 1
-    ensures !right ==> (unsafe (*w.m.nodes[w.cx].ptr).len) as int == w.m.nodes[w.cx].len - c as int && (unsafe (*w.m.nodes[w.cy].ptr).len) as int == w.m.nodes[w.cy].len + c as int
+    ensures right ==> raw_len(w.m.nodes[w.cx].ptr) as int == w.m.nodes[w.cx].len + 1 && raw_len(w.m.nodes[w.cy].ptr) as int == w.m.nodes[w.cy].len - 1
+    ensures !right ==> raw_len(w.m.nodes[w.cx].ptr) as int == w.m.nodes[w.cx].len - c as int && raw_len(
+        w.m.nodes[w.cy].ptr,
+    ) as int == w.m.nodes[w.cy].len + c as int
     ensures right ==> node_kvs::<K, V>(w.m.nodes[w.cx].ptr) == w.m.nodes[w.cx].keys.push(w.m.nodes[w.ci].keys[k as int]) && node_kvs::<
         K,
         V
@@ -25132,7 +25191,7 @@ lemma in_three<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, k: i
     ) && w.m.ird_ups(m1, w.ci, k, a)
     requires m1.model_wf() && w.m.same_ptrs_hs(m1)
     requires mem_link::<K, V>(&w.m, w.cx) && mem_link::<K, V>(&w.m, w.cy) && mem_link::<K, V>(&w.m, w.ci)
-    requires (unsafe (*w.m.nodes[w.ci].ptr).len) as int == w.m.nodes[w.ci].len
+    requires raw_len(w.m.nodes[w.ci].ptr) as int == w.m.nodes[w.ci].len
     requires w.m.nodes[w.ci].edge.len() <= CAPACITY as int + 1 && bits_of::<K, V>(
         slot_edges::<K, V>(w.m.nodes[w.ci].ptr),
         w.m.nodes[w.ci].edge.len(),
@@ -25141,7 +25200,7 @@ lemma in_three<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, k: i
         K,
         V
     >(w.m.nodes[w.ci].ptr) == m1.nodes[w.ci].keys
-    requires (unsafe (*w.m.nodes[w.cx].ptr).len) as int == m1.nodes[w.cx].len && (unsafe (*w.m.nodes[w.cy].ptr).len) as int == m1.nodes[w.cy].len
+    requires raw_len(w.m.nodes[w.cx].ptr) as int == m1.nodes[w.cx].len && raw_len(w.m.nodes[w.cy].ptr) as int == m1.nodes[w.cy].len
     requires bits_of::<K, V>(slot_edges::<K, V>(w.m.nodes[w.cx].ptr), m1.nodes[w.cx].edge.len()) == m1.nodes[w.cx].edge && bits_of::<
         K,
         V
@@ -25201,7 +25260,9 @@ fn steal_in_pre<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, 
     ensures mem_held::<K, V, A>(&w.m, w.cx) && mem_held::<K, V, A>(&w.m, w.cy) && mem_held::<K, V, A>(&w.m, w.ci)
     ensures mem_link::<K, V>(&w.m, w.cx) && mem_link::<K, V>(&w.m, w.cy) && mem_link::<K, V>(&w.m, w.ci)
     ensures w.m.nodes[w.cx].h == h as int && w.m.nodes[w.cy].h == h as int && w.m.nodes[w.ci].h == h as int + 1
-    ensures (unsafe (*w.m.nodes[w.ci].ptr).len) as int == w.m.nodes[w.ci].len && (unsafe (*w.m.nodes[w.cx].ptr).len) as int == w.m.nodes[w.cx].len && (unsafe (*w.m.nodes[w.cy].ptr).len) as int == w.m.nodes[w.cy].len
+    ensures raw_len(w.m.nodes[w.ci].ptr) as int == w.m.nodes[w.ci].len && raw_len(w.m.nodes[w.cx].ptr) as int == w.m.nodes[w.cx].len && raw_len(
+        w.m.nodes[w.cy].ptr,
+    ) as int == w.m.nodes[w.cy].len
     ensures 0 <= w.m.nodes[w.cx].len && 0 <= w.m.nodes[w.cy].len && w.m.nodes[w.ci].len <= CAPACITY as int && w.m.nodes[w.cx].len <= CAPACITY as int && w.m.nodes[w.cy].len <= CAPACITY as int
     ensures node_kvs::<K, V>(w.m.nodes[w.cx].ptr) == w.m.nodes[w.cx].keys && node_kvs::<K, V>(w.m.nodes[w.cy].ptr) == w.m.nodes[w.cy].keys && node_kvs::<
         K,
@@ -25258,7 +25319,9 @@ fn steal_in_op<K, V, A: Allocator>(
     requires mem_held::<K, V, A>(&w.m, w.cx) && mem_held::<K, V, A>(&w.m, w.cy) && mem_held::<K, V, A>(&w.m, w.ci)
     requires mem_link::<K, V>(&w.m, w.cx) && mem_link::<K, V>(&w.m, w.cy) && mem_link::<K, V>(&w.m, w.ci)
     requires w.m.nodes[w.cx].h == h as int && w.m.nodes[w.cy].h == h as int && w.m.nodes[w.ci].h == h as int + 1
-    requires (unsafe (*w.m.nodes[w.ci].ptr).len) as int == w.m.nodes[w.ci].len && (unsafe (*w.m.nodes[w.cx].ptr).len) as int == w.m.nodes[w.cx].len && (unsafe (*w.m.nodes[w.cy].ptr).len) as int == w.m.nodes[w.cy].len
+    requires raw_len(w.m.nodes[w.ci].ptr) as int == w.m.nodes[w.ci].len && raw_len(w.m.nodes[w.cx].ptr) as int == w.m.nodes[w.cx].len && raw_len(
+        w.m.nodes[w.cy].ptr,
+    ) as int == w.m.nodes[w.cy].len
     requires 0 <= w.m.nodes[w.cx].len && 0 <= w.m.nodes[w.cy].len && w.m.nodes[w.ci].len <= CAPACITY as int && w.m.nodes[w.cx].len <= CAPACITY as int && w.m.nodes[w.cy].len <= CAPACITY as int
     requires node_kvs::<K, V>(w.m.nodes[w.cx].ptr) == w.m.nodes[w.cx].keys && node_kvs::<K, V>(w.m.nodes[w.cy].ptr) == w.m.nodes[w.cy].keys && node_kvs::<
         K,
@@ -25285,13 +25348,15 @@ fn steal_in_op<K, V, A: Allocator>(
     }
     ensures mem_held::<K, V, A>(&w.m, w.cx) && mem_held::<K, V, A>(&w.m, w.cy) && mem_held::<K, V, A>(&w.m, w.ci)
     ensures mem_link::<K, V>(&w.m, w.cx) && mem_link::<K, V>(&w.m, w.cy) && mem_link::<K, V>(&w.m, w.ci)
-    ensures (unsafe (*w.m.nodes[w.ci].ptr).len) as int == w.m.nodes[w.ci].len
+    ensures raw_len(w.m.nodes[w.ci].ptr) as int == w.m.nodes[w.ci].len
     ensures w.m.nodes[w.ci].edge.len() <= CAPACITY as int + 1 && bits_of::<K, V>(
         slot_edges::<K, V>(w.m.nodes[w.ci].ptr),
         w.m.nodes[w.ci].edge.len(),
     ) == w.m.nodes[w.ci].edge
-    ensures right ==> (unsafe (*w.m.nodes[w.cx].ptr).len) as int == w.m.nodes[w.cx].len + 1 && (unsafe (*w.m.nodes[w.cy].ptr).len) as int == w.m.nodes[w.cy].len - 1
-    ensures !right ==> (unsafe (*w.m.nodes[w.cx].ptr).len) as int == w.m.nodes[w.cx].len - c as int && (unsafe (*w.m.nodes[w.cy].ptr).len) as int == w.m.nodes[w.cy].len + c as int
+    ensures right ==> raw_len(w.m.nodes[w.cx].ptr) as int == w.m.nodes[w.cx].len + 1 && raw_len(w.m.nodes[w.cy].ptr) as int == w.m.nodes[w.cy].len - 1
+    ensures !right ==> raw_len(w.m.nodes[w.cx].ptr) as int == w.m.nodes[w.cx].len - c as int && raw_len(
+        w.m.nodes[w.cy].ptr,
+    ) as int == w.m.nodes[w.cy].len + c as int
     ensures right ==> node_kvs::<K, V>(w.m.nodes[w.cx].ptr) == w.m.nodes[w.cx].keys.push(w.m.nodes[w.ci].keys[k as int]) && node_kvs::<
         K,
         V
@@ -25371,8 +25436,8 @@ fn steal_lf<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, righ
             node_kvs::<K, V>(w.m.nodes[li].ptr),
             node_kvs::<K, V>(w.m.nodes[ri].ptr),
             node_kvs::<K, V>(w.m.nodes[pi].ptr),
-            (unsafe (*w.m.nodes[li].ptr).len) as int,
-            (unsafe (*w.m.nodes[ri].ptr).len) as int,
+            raw_len(w.m.nodes[li].ptr) as int,
+            raw_len(w.m.nodes[ri].ptr) as int,
         );
     } else {
         in_kv_l::<K, V>(
@@ -25384,8 +25449,8 @@ fn steal_lf<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, righ
             node_kvs::<K, V>(w.m.nodes[li].ptr),
             node_kvs::<K, V>(w.m.nodes[ri].ptr),
             node_kvs::<K, V>(w.m.nodes[pi].ptr),
-            (unsafe (*w.m.nodes[li].ptr).len) as int,
-            (unsafe (*w.m.nodes[ri].ptr).len) as int,
+            raw_len(w.m.nodes[li].ptr) as int,
+            raw_len(w.m.nodes[ri].ptr) as int,
         );
     }
     let mut w1 = Rem::<K, V> {};
@@ -25828,7 +25893,7 @@ lemma mgd_lnk<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), 
 // The left node of a merge and drop (`merge_models`) after its memory (`mg_mem`): its memory and parent link the model's.
 lemma mgd_lb<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>, k: int)
     requires merge_models::<K, V>(w, m1, m2, k) && mem_link::<K, V>(&w.m, w.cx)
-    requires (unsafe (*w.m.nodes[w.cx].ptr).len) as int == w.m.nodes[w.cx].len + 1 + w.m.nodes[w.cy].len
+    requires raw_len(w.m.nodes[w.cx].ptr) as int == w.m.nodes[w.cx].len + 1 + w.m.nodes[w.cy].len
     requires node_kvs::<K, V>(w.m.nodes[w.cx].ptr) == w.m.nodes[w.cx].keys.push(w.m.nodes[w.ci].keys[k]).concat(
         w.m.nodes[w.cy].keys,
     )
@@ -25863,9 +25928,9 @@ lemma mgd_lb<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &M
 // The parent of a merge and drop (`merge_models`) after its memory (`mg_mem`): its memory and parent link the model's.
 lemma mgd_pb<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>, k: int)
     requires merge_models::<K, V>(w, m1, m2, k) && mem_link::<K, V>(&w.m, w.ci)
-    requires (unsafe (*w.m.nodes[w.ci].ptr).len) as int == w.m.nodes[w.ci].len - 1 && node_kvs::<K, V>(
-        w.m.nodes[w.ci].ptr,
-    ) == del::<(K, V)>(w.m.nodes[w.ci].keys, k)
+    requires raw_len(w.m.nodes[w.ci].ptr) as int == w.m.nodes[w.ci].len - 1 && node_kvs::<K, V>(w.m.nodes[w.ci].ptr) == del::<
+        (K, V)
+    >(w.m.nodes[w.ci].keys, k)
     requires bits_of::<K, V>(slot_edges::<K, V>(w.m.nodes[w.ci].ptr), w.m.nodes[w.ci].len) == del::<usize>(
         w.m.nodes[w.ci].edge,
         k + 1,
@@ -25948,17 +26013,17 @@ lemma mg_wgi<K, V, A: Allocator>(w: Rem<K, V>, ad: &Ad<K, V>, k: usize)
         ad.m.nodes[tj].h,
         ad.m.nodes[tj].len,
         ad.m.nodes[tj].keys,
-        unsafe (*t).parent,
-        (unsafe (*t).parent_idx) as int,
+        raw_parent(t),
+        raw_pidx(t) as int,
         ad.m.nodes[tj].edge,
     );
-    let l0 = unsafe (*t).len;
+    let l0 = raw_len(t);
     let kv0 = kvs_take::<K, V>(t, ad.m.nodes[tj].len);
     let e0 = slot_edges::<K, V>(t);
-    let p0 = unsafe (*t).parent;
-    let i0 = unsafe (*t).parent_idx;
+    let p0 = raw_parent(t);
+    let i0 = raw_pidx(t);
     ghost unsafe (*t).gi = tj;
-    assert unsafe (*t).len == l0 && unsafe (*t).parent == p0 && unsafe (*t).parent_idx == i0 by {};
+    assert raw_len(t) == l0 && raw_parent(t) == p0 && raw_pidx(t) == i0 by {};
     assert kvs_take::<K, V>(t, ad.m.nodes[tj].len) == kv0 by {};
     assert slot_edges::<K, V>(t) == e0 by {};
     fits_def::<K, V, A>(
@@ -25966,8 +26031,8 @@ lemma mg_wgi<K, V, A: Allocator>(w: Rem<K, V>, ad: &Ad<K, V>, k: usize)
         ad.m.nodes[tj].h,
         ad.m.nodes[tj].len,
         ad.m.nodes[tj].keys,
-        unsafe (*t).parent,
-        (unsafe (*t).parent_idx) as int,
+        raw_parent(t),
+        raw_pidx(t) as int,
         ad.m.nodes[tj].edge,
     );
     assert mem_held::<K, V, A>(&ad.m, tj) by {};
@@ -26006,7 +26071,7 @@ lemma held_mv_a<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m2: &Model<(K, V),
     requires m0.nodes.len() >= 2 && 0 <= y && y < m0.nodes.len() - 1 && m0.drop_ptrs_hs(m2, y)
     requires forall i in 0..m0.nodes.len() { i == y || mem_held::<K, V, A>(m0, i) }
     ensures forall j in 0..m0.nodes.len() - 1 { j == y || mem_held::<K, V, A>(m2, j) }
-    ensures m2.nodes[y].h >= 0 && nheld::<K, V, A>(m2.nodes[y].ptr, m2.nodes[y].h) && unsafe (*m2.nodes[y].ptr).gi == m0.nodes.len() - 1
+    ensures m2.nodes[y].h >= 0 && nheld::<K, V, A>(m2.nodes[y].ptr, m2.nodes[y].h) && raw_gi(m2.nodes[y].ptr) == m0.nodes.len() - 1
     ensures forall j in 0..m0.nodes.len() - 1 { j == y || m2.nodes[j].ptr != m2.nodes[y].ptr }
 {
     let n = m0.nodes.len();
@@ -26031,7 +26096,7 @@ lemma held_mv_b<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m2: &Model<(K, V),
     requires m0.nodes.len() >= 2 && y == m0.nodes.len() - 1 && 0 <= z && z < y && m0.drop_ptrs_hs(m2, y)
     requires forall i in 0..m0.nodes.len() { i == y || mem_held::<K, V, A>(m0, i) }
     ensures forall j in 0..m0.nodes.len() - 1 { j == z || mem_held::<K, V, A>(m2, j) }
-    ensures m2.nodes[z].h >= 0 && nheld::<K, V, A>(m2.nodes[z].ptr, m2.nodes[z].h) && unsafe (*m2.nodes[z].ptr).gi == z
+    ensures m2.nodes[z].h >= 0 && nheld::<K, V, A>(m2.nodes[z].ptr, m2.nodes[z].h) && raw_gi(m2.nodes[z].ptr) == z
     ensures forall j in 0..m0.nodes.len() - 1 { j == z || m2.nodes[j].ptr != m2.nodes[z].ptr }
 {
     let n = m0.nodes.len();
@@ -26110,7 +26175,7 @@ lemma mgd_all<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, ad: &
         i == w.cx || i == w.cy || i == w.ci || w.m.nodes[i].ptr != w.m.nodes[w.cx].ptr && w.m.nodes[i].ptr != w.m.nodes[w.cy].ptr && w.m.nodes[i].ptr != w.m.nodes[w.ci].ptr
     }
     requires w.m.nodes[w.cx].ptr != w.m.nodes[w.cy].ptr && w.m.nodes[w.cx].ptr != w.m.nodes[w.ci].ptr && w.m.nodes[w.cy].ptr != w.m.nodes[w.ci].ptr
-    requires (unsafe (*w.m.nodes[w.cx].ptr).len) as int == w.m.nodes[w.cx].len + 1 + w.m.nodes[w.cy].len
+    requires raw_len(w.m.nodes[w.cx].ptr) as int == w.m.nodes[w.cx].len + 1 + w.m.nodes[w.cy].len
     requires node_kvs::<K, V>(w.m.nodes[w.cx].ptr) == w.m.nodes[w.cx].keys.push(w.m.nodes[w.ci].keys[k]).concat(
         w.m.nodes[w.cy].keys,
     )
@@ -26118,9 +26183,9 @@ lemma mgd_all<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, ad: &
         slot_edges::<K, V>(w.m.nodes[w.cx].ptr),
         w.m.nodes[w.cx].len + w.m.nodes[w.cy].len + 2,
     ) == w.m.nodes[w.cx].edge.concat(w.m.nodes[w.cy].edge)
-    requires (unsafe (*w.m.nodes[w.ci].ptr).len) as int == w.m.nodes[w.ci].len - 1 && node_kvs::<K, V>(
-        w.m.nodes[w.ci].ptr,
-    ) == del::<(K, V)>(w.m.nodes[w.ci].keys, k)
+    requires raw_len(w.m.nodes[w.ci].ptr) as int == w.m.nodes[w.ci].len - 1 && node_kvs::<K, V>(w.m.nodes[w.ci].ptr) == del::<
+        (K, V)
+    >(w.m.nodes[w.ci].keys, k)
     requires bits_of::<K, V>(slot_edges::<K, V>(w.m.nodes[w.ci].ptr), w.m.nodes[w.ci].len) == del::<usize>(
         w.m.nodes[w.ci].edge,
         k + 1,
@@ -26351,8 +26416,8 @@ lemma fits_body<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int, n: *mut Lea
         m.nodes[i].h,
         m.nodes[i].len,
         m.nodes[i].keys,
-        unsafe (*n).parent,
-        (unsafe (*n).parent_idx) as int,
+        raw_parent(n),
+        raw_pidx(n) as int,
         m.nodes[i].edge,
     )
     ensures mem_body::<K, V, A>(m, i)
@@ -26394,7 +26459,7 @@ fn sh_pre_m<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, h: usize) *mut
     }
     ensures w.m.nodes[w.cx].ptr != w.m.nodes[w.ci].ptr
     ensures 0 <= w.m.nodes[w.cx].len && w.m.nodes[w.cx].len <= CAPACITY as int && w.m.nodes[w.cx].h == w.m.nodes[w.ci].h - 1
-    ensures (unsafe (*w.m.nodes[w.cx].ptr).len) as int == w.m.nodes[w.cx].len && node_kvs::<K, V>(w.m.nodes[w.cx].ptr) == w.m.nodes[w.cx].keys
+    ensures raw_len(w.m.nodes[w.cx].ptr) as int == w.m.nodes[w.cx].len && node_kvs::<K, V>(w.m.nodes[w.cx].ptr) == w.m.nodes[w.cx].keys
     ensures w.m.nodes[w.cx].h > 0 ==> bits_of::<K, V>(slot_edges::<K, V>(w.m.nodes[w.cx].ptr), w.m.nodes[w.cx].len + 1) == w.m.nodes[w.cx].edge
     panics if false
 {
@@ -26426,8 +26491,8 @@ const fn shrink_nodes<K, V, A: Allocator>(
     requires nheld::<K, V, A>(p, h as int) && nheld::<K, V, A>(c, h as int - 1) && p != c && h > 0
     requires 0 <= w.cx && w.cx < w.m.nodes.len() && w.m.nodes[w.cx].ptr == c
     ensures |g| g.0.bits == old(slot_edges::<K, V>(p))[0].bits && g.1.bits == e.bits
-    ensures unsafe (*w.m.nodes[w.cx].ptr).parent == null && unsafe (*w.m.nodes[w.cx].ptr).parent_idx == 0
-    ensures unsafe (*w.m.nodes[w.cx].ptr).len == old(unsafe (*w.m.nodes[w.cx].ptr).len) && unsafe (*w.m.nodes[w.cx].ptr).gi == 0
+    ensures raw_parent(w.m.nodes[w.cx].ptr) == null && raw_pidx(w.m.nodes[w.cx].ptr) == 0
+    ensures raw_len(w.m.nodes[w.cx].ptr) == old(raw_len(w.m.nodes[w.cx].ptr)) && raw_gi(w.m.nodes[w.cx].ptr) == 0
     ensures slot_edges::<K, V>(w.m.nodes[w.cx].ptr) == old(slot_edges::<K, V>(w.m.nodes[w.cx].ptr))
     ensures slot_keys::<K, V>(w.m.nodes[w.cx].ptr) == old(slot_keys::<K, V>(w.m.nodes[w.cx].ptr)) && slot_vals::<K, V>(
         w.m.nodes[w.cx].ptr,
@@ -26499,7 +26564,7 @@ lemma shd_one<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &
 // The root of the model after a shrink (`shrink_models`): the old root's child, its memory the model's.
 lemma shd_root<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>)
     requires shrink_models::<K, V>(w, m1, m2) && mem_body::<K, V, A>(&w.m, w.cx)
-    requires unsafe (*w.m.nodes[w.cx].ptr).parent == null && unsafe (*w.m.nodes[w.cx].ptr).parent_idx == 0
+    requires raw_parent(w.m.nodes[w.cx].ptr) == null && raw_pidx(w.m.nodes[w.cx].ptr) == 0
     ensures mem_body::<K, V, A>(m2, 0) && mem_link::<K, V>(m2, 0)
 {
     shd_out::<K, V>(w, m1, m2);
@@ -26519,7 +26584,7 @@ lemma shd_all<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &
         i == 0 || i == w.cx || mem_body::<K, V, A>(&w.m, i) && mem_link::<K, V>(&w.m, i)
     }
     requires mem_body::<K, V, A>(&w.m, w.cx)
-    requires unsafe (*w.m.nodes[w.cx].ptr).parent == null && unsafe (*w.m.nodes[w.cx].ptr).parent_idx == 0
+    requires raw_parent(w.m.nodes[w.cx].ptr) == null && raw_pidx(w.m.nodes[w.cx].ptr) == 0
     ensures forall j in 0..m1.nodes.len() - 1 { mem_body::<K, V, A>(m2, j) }
     ensures forall j in 0..m1.nodes.len() - 1 { mem_link::<K, V>(m2, j) }
 {
@@ -26546,7 +26611,9 @@ lemma shd_all<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &
 lemma shrink_held_at<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>)
     requires w.m.nodes.len() > 0 && w.m.nodes[0].ch.len() > 0 && w.cx == w.m.nodes[0].ch[0] && w.m.sh_rel(m1)
     requires forall i in 0..w.m.nodes.len() { i == 0 || i == w.cx || mem_held::<K, V, A>(&w.m, i) }
-    requires w.m.nodes[w.cx].h >= 0 && nheld::<K, V, A>(w.m.nodes[w.cx].ptr, w.m.nodes[w.cx].h) && unsafe (*w.m.nodes[w.cx].ptr).gi == 0
+    requires w.m.nodes[w.cx].h >= 0 && nheld::<K, V, A>(w.m.nodes[w.cx].ptr, w.m.nodes[w.cx].h) && raw_gi(
+        w.m.nodes[w.cx].ptr,
+    ) == 0
     ensures forall i in 0..m1.nodes.len() { i == w.cx || mem_held::<K, V, A>(m1, i) }
 {
     let n = w.m.nodes.len();
@@ -26603,10 +26670,12 @@ fn sh_mem<K, V, A: Allocator>(w: Rem<K, V>, alloc: &mut A, e: Edge<K, V, A>, p: 
     ensures forall i in 0..w.m.nodes.len() {
         i == w.ci || i == w.cx || mem_body::<K, V, A>(&w.m, i) && mem_link::<K, V>(&w.m, i)
     }
-    ensures w.m.nodes[w.cx].h >= 0 && nheld::<K, V, A>(w.m.nodes[w.cx].ptr, w.m.nodes[w.cx].h) && unsafe (*w.m.nodes[w.cx].ptr).gi == 0
+    ensures w.m.nodes[w.cx].h >= 0 && nheld::<K, V, A>(w.m.nodes[w.cx].ptr, w.m.nodes[w.cx].h) && raw_gi(
+        w.m.nodes[w.cx].ptr,
+    ) == 0
     ensures mem_body::<K, V, A>(&w.m, w.cx)
-    ensures (unsafe (*w.m.nodes[w.cx].ptr).len) as int == w.m.nodes[w.cx].len
-    ensures unsafe (*w.m.nodes[w.cx].ptr).parent == null && unsafe (*w.m.nodes[w.cx].ptr).parent_idx == 0
+    ensures raw_len(w.m.nodes[w.cx].ptr) as int == w.m.nodes[w.cx].len
+    ensures raw_parent(w.m.nodes[w.cx].ptr) == null && raw_pidx(w.m.nodes[w.cx].ptr) == 0
     panics if false
 {
     let ch = sh_pre_m::<K, V, A>(w, p, h);
@@ -28029,13 +28098,13 @@ lemma chain_body_o<K, V, A: Allocator>(
     x: (K, V),
 )
     requires chain_rel::<K, V>(m0, m1, o, ns, x) && m0.model_wf() && m0.nodes[o].len < CAPACITY as int
-    requires (unsafe (*m0.nodes[o].ptr).len) as int == m0.nodes[o].len + 1 && node_kvs::<K, V>(m0.nodes[o].ptr) == m0.nodes[o].keys.push(
+    requires raw_len(m0.nodes[o].ptr) as int == m0.nodes[o].len + 1 && node_kvs::<K, V>(m0.nodes[o].ptr) == m0.nodes[o].keys.push(
         x,
     )
     requires bits_of::<K, V>(slot_edges::<K, V>(m0.nodes[o].ptr), m0.nodes[o].len + 2) == m0.nodes[o].edge.push(
         ebits::<K, V>(ns[0], ns.len() == 1),
     )
-    requires unsafe (*m0.nodes[o].ptr).parent == m0.mparent(m0.nodes[o].par) && (unsafe (*m0.nodes[o].ptr).parent_idx) as int == m0.nodes[o].pidx
+    requires raw_parent(m0.nodes[o].ptr) == m0.mparent(m0.nodes[o].par) && raw_pidx(m0.nodes[o].ptr) as int == m0.nodes[o].pidx
     ensures mem_body::<K, V, A>(m1, o) && mem_link::<K, V>(m1, o)
     ensures m1.nodes[o].ptr == m0.nodes[o].ptr && m1.nodes[o].h == m0.nodes[o].h
 {
@@ -28072,7 +28141,7 @@ lemma chain_body_new<K, V, A: Allocator>(
     requires m0.nodes[o].ptr == op && spine_at::<K, V, A>(s, hn, t, op, m0.nodes[o].len, m0.nodes.len())
     ensures mem_body::<K, V, A>(m1, m0.nodes.len() + t) && mem_link::<K, V>(m1, m0.nodes.len() + t)
     ensures m1.nodes[m0.nodes.len() + t].ptr == s[hn - 1 - t] && m1.nodes[m0.nodes.len() + t].h == hn - 1 - t
-    ensures unsafe (*s[hn - 1 - t]).gi == m0.nodes.len() + t
+    ensures raw_gi(s[hn - 1 - t]) == m0.nodes.len() + t
 {
     let h = hn;
     let n = m0.nodes.len();
@@ -28145,11 +28214,11 @@ lemma chain_held<K, V, A: Allocator>(
     ) && m0.nodes[o].ptr == op
     requires forall i in 0..m0.nodes.len() { mem_held::<K, V, A>(m0, i) }
     requires forall i in 0..m0.nodes.len() { i == o || mem_body::<K, V, A>(m0, i) && mem_link::<K, V>(m0, i) }
-    requires (unsafe (*op).len) as int == m0.nodes[o].len + 1 && node_kvs::<K, V>(op) == m0.nodes[o].keys.push(x)
+    requires raw_len(op) as int == m0.nodes[o].len + 1 && node_kvs::<K, V>(op) == m0.nodes[o].keys.push(x)
     requires bits_of::<K, V>(slot_edges::<K, V>(op), m0.nodes[o].len + 2) == m0.nodes[o].edge.push(
         ebits::<K, V>(s[hn - 1], hn == 1),
     )
-    requires unsafe (*op).parent == m0.mparent(m0.nodes[o].par) && (unsafe (*op).parent_idx) as int == m0.nodes[o].pidx
+    requires raw_parent(op) == m0.mparent(m0.nodes[o].par) && raw_pidx(op) as int == m0.nodes[o].pidx
     requires forall t in 0..hn { spine_at::<K, V, A>(s, hn, t, op, m0.nodes[o].len, m0.nodes.len()) }
     requires forall j in 0..hn { nheld::<K, V, A>(s[j], spare_h(j)) }
     ensures forall i in 0..m1.nodes.len() { held_m::<K, V, A>(m1, i) }
@@ -28481,7 +28550,7 @@ lemma kid_mem<K, V>(m: &Model<(K, V), K, V>, q: int, e: int)
     ensures m.nodes[q].ch.len() == m.nodes[q].len + 1 && m.nodes[q].len <= CAPACITY as int
     ensures 0 <= m.nodes[q].ch[e] && m.nodes[q].ch[e] < m.nodes.len() && m.nodes[m.nodes[q].ch[e]].h == m.nodes[q].h - 1
     ensures node_at::<K, V>(slot_edges::<K, V>(m.nodes[q].ptr)[e].bits) == m.nodes[m.nodes[q].ch[e]].ptr
-    ensures (unsafe (*m.nodes[m.nodes[q].ch[e]].ptr).len) as int == m.nodes[m.nodes[q].ch[e]].len
+    ensures raw_len(m.nodes[m.nodes[q].ch[e]].ptr) as int == m.nodes[m.nodes[q].ch[e]].len
 {
     edge_kid::<K, V>(m, q, e);
     edge_at::<K, V>(m, q, e);
@@ -28493,8 +28562,8 @@ lemma par_mem<K, V>(m: &Model<(K, V), K, V>, i: int)
     requires links_ok::<K, V>(m) && m.model_wf() && 0 < i && i < m.nodes.len()
     ensures 0 <= m.nodes[i].par && m.nodes[i].par < m.nodes.len() && 0 <= m.nodes[i].pidx && m.nodes[i].pidx <= m.nodes[m.nodes[i].par].len
     ensures m.nodes[m.nodes[i].par].h == m.nodes[i].h + 1 && m.nodes[m.nodes[i].par].ch[m.nodes[i].pidx] == i
-    ensures unsafe (*m.nodes[i].ptr).parent == m.nodes[m.nodes[i].par].ptr && (unsafe (*m.nodes[i].ptr).parent_idx) as int == m.nodes[i].pidx
-    ensures (unsafe (*m.nodes[i].ptr).len) as int == m.nodes[i].len
+    ensures raw_parent(m.nodes[i].ptr) == m.nodes[m.nodes[i].par].ptr && raw_pidx(m.nodes[i].ptr) as int == m.nodes[i].pidx
+    ensures raw_len(m.nodes[i].ptr) as int == m.nodes[i].len
 {
     up_at::<K, V>(m, i);
     m.wf_at(i);
@@ -28908,7 +28977,9 @@ fn mg_pre<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, h: usi
         i == w.cx || i == w.cy || i == w.ci || w.m.nodes[i].ptr != w.m.nodes[w.cx].ptr && w.m.nodes[i].ptr != w.m.nodes[w.cy].ptr && w.m.nodes[i].ptr != w.m.nodes[w.ci].ptr
     }
     ensures w.m.nodes[w.cx].ptr != w.m.nodes[w.cy].ptr && w.m.nodes[w.cx].ptr != w.m.nodes[w.ci].ptr && w.m.nodes[w.cy].ptr != w.m.nodes[w.ci].ptr
-    ensures (unsafe (*w.m.nodes[w.ci].ptr).len) as int == w.m.nodes[w.ci].len && (unsafe (*w.m.nodes[w.cx].ptr).len) as int == w.m.nodes[w.cx].len && (unsafe (*w.m.nodes[w.cy].ptr).len) as int == w.m.nodes[w.cy].len
+    ensures raw_len(w.m.nodes[w.ci].ptr) as int == w.m.nodes[w.ci].len && raw_len(w.m.nodes[w.cx].ptr) as int == w.m.nodes[w.cx].len && raw_len(
+        w.m.nodes[w.cy].ptr,
+    ) as int == w.m.nodes[w.cy].len
     ensures node_kvs::<K, V>(w.m.nodes[w.cx].ptr) == w.m.nodes[w.cx].keys && node_kvs::<K, V>(w.m.nodes[w.cy].ptr) == w.m.nodes[w.cy].keys && node_kvs::<
         K,
         V
@@ -28965,7 +29036,7 @@ fn mg_merge_step<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize,
         i == w.cx || i == w.cy || i == w.ci || w.m.nodes[i].ptr != w.m.nodes[w.cx].ptr && w.m.nodes[i].ptr != w.m.nodes[w.cy].ptr && w.m.nodes[i].ptr != w.m.nodes[w.ci].ptr
     }
     ensures w.m.nodes[w.cx].ptr != w.m.nodes[w.cy].ptr && w.m.nodes[w.cx].ptr != w.m.nodes[w.ci].ptr && w.m.nodes[w.cy].ptr != w.m.nodes[w.ci].ptr
-    ensures (unsafe (*w.m.nodes[w.ci].ptr).len) as int == w.m.nodes[w.ci].len - 1 && (unsafe (*w.m.nodes[w.cx].ptr).len) as int == w.m.nodes[w.cx].len + 1 + w.m.nodes[w.cy].len
+    ensures raw_len(w.m.nodes[w.ci].ptr) as int == w.m.nodes[w.ci].len - 1 && raw_len(w.m.nodes[w.cx].ptr) as int == w.m.nodes[w.cx].len + 1 + w.m.nodes[w.cy].len
     ensures node_kvs::<K, V>(w.m.nodes[w.cx].ptr) == w.m.nodes[w.cx].keys.push(w.m.nodes[w.ci].keys[k as int]).concat(
         w.m.nodes[w.cy].keys,
     )
@@ -29032,7 +29103,9 @@ fn mg_free_node<K, V, A: Allocator>(w: Rem<K, V>, alloc: &mut A, g: Edge<K, V, A
         K,
         V
     >(&w.m, w.ci)
-    ensures unsafe (*w.m.nodes[w.ci].ptr).len == old(unsafe (*w.m.nodes[w.ci].ptr).len) && unsafe (*w.m.nodes[w.cx].ptr).len == old(unsafe (*w.m.nodes[w.cx].ptr).len)
+    ensures raw_len(w.m.nodes[w.ci].ptr) == old(raw_len(w.m.nodes[w.ci].ptr)) && raw_len(w.m.nodes[w.cx].ptr) == old(raw_len(
+        w.m.nodes[w.cx].ptr,
+    ))
     ensures node_kvs::<K, V>(w.m.nodes[w.cx].ptr) == old(node_kvs::<K, V>(w.m.nodes[w.cx].ptr)) && node_kvs::<K, V>(
         w.m.nodes[w.ci].ptr,
     ) == old(node_kvs::<K, V>(w.m.nodes[w.ci].ptr))
@@ -29064,7 +29137,7 @@ fn mg_mem<K, V, A: Allocator>(w: Rem<K, V>, alloc: &mut A, p: *mut Leaf<K, V>, k
         i == w.cx || i == w.cy || i == w.ci || w.m.nodes[i].ptr != w.m.nodes[w.cx].ptr && w.m.nodes[i].ptr != w.m.nodes[w.cy].ptr && w.m.nodes[i].ptr != w.m.nodes[w.ci].ptr
     }
     ensures w.m.nodes[w.cx].ptr != w.m.nodes[w.cy].ptr && w.m.nodes[w.cx].ptr != w.m.nodes[w.ci].ptr && w.m.nodes[w.cy].ptr != w.m.nodes[w.ci].ptr
-    ensures (unsafe (*w.m.nodes[w.ci].ptr).len) as int == w.m.nodes[w.ci].len - 1 && (unsafe (*w.m.nodes[w.cx].ptr).len) as int == w.m.nodes[w.cx].len + 1 + w.m.nodes[w.cy].len
+    ensures raw_len(w.m.nodes[w.ci].ptr) as int == w.m.nodes[w.ci].len - 1 && raw_len(w.m.nodes[w.cx].ptr) as int == w.m.nodes[w.cx].len + 1 + w.m.nodes[w.cy].len
     ensures node_kvs::<K, V>(w.m.nodes[w.cx].ptr) == w.m.nodes[w.cx].keys.push(w.m.nodes[w.ci].keys[k as int]).concat(
         w.m.nodes[w.cy].keys,
     )
@@ -29111,13 +29184,15 @@ fn steal_in_mem<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, 
     }
     ensures mem_held::<K, V, A>(&w.m, w.cx) && mem_held::<K, V, A>(&w.m, w.cy) && mem_held::<K, V, A>(&w.m, w.ci)
     ensures mem_link::<K, V>(&w.m, w.cx) && mem_link::<K, V>(&w.m, w.cy) && mem_link::<K, V>(&w.m, w.ci)
-    ensures (unsafe (*w.m.nodes[w.ci].ptr).len) as int == w.m.nodes[w.ci].len
+    ensures raw_len(w.m.nodes[w.ci].ptr) as int == w.m.nodes[w.ci].len
     ensures w.m.nodes[w.ci].edge.len() <= CAPACITY as int + 1 && bits_of::<K, V>(
         slot_edges::<K, V>(w.m.nodes[w.ci].ptr),
         w.m.nodes[w.ci].edge.len(),
     ) == w.m.nodes[w.ci].edge
-    ensures right ==> (unsafe (*w.m.nodes[w.cx].ptr).len) as int == w.m.nodes[w.cx].len + 1 && (unsafe (*w.m.nodes[w.cy].ptr).len) as int == w.m.nodes[w.cy].len - 1
-    ensures !right ==> (unsafe (*w.m.nodes[w.cx].ptr).len) as int == w.m.nodes[w.cx].len - c as int && (unsafe (*w.m.nodes[w.cy].ptr).len) as int == w.m.nodes[w.cy].len + c as int
+    ensures right ==> raw_len(w.m.nodes[w.cx].ptr) as int == w.m.nodes[w.cx].len + 1 && raw_len(w.m.nodes[w.cy].ptr) as int == w.m.nodes[w.cy].len - 1
+    ensures !right ==> raw_len(w.m.nodes[w.cx].ptr) as int == w.m.nodes[w.cx].len - c as int && raw_len(
+        w.m.nodes[w.cy].ptr,
+    ) as int == w.m.nodes[w.cy].len + c as int
     ensures right ==> node_kvs::<K, V>(w.m.nodes[w.cx].ptr) == w.m.nodes[w.cx].keys.push(w.m.nodes[w.ci].keys[k as int]) && node_kvs::<
         K,
         V
@@ -29270,8 +29345,8 @@ fn steal_in<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, righ
             node_kvs::<K, V>(l),
             node_kvs::<K, V>(r),
             node_kvs::<K, V>(p),
-            (unsafe (*l).len) as int,
-            (unsafe (*r).len) as int,
+            raw_len(l) as int,
+            raw_len(r) as int,
         );
         in_ed_r::<K, V>(&w, &ad.m, k as int, a);
     } else {
@@ -29284,8 +29359,8 @@ fn steal_in<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, righ
             node_kvs::<K, V>(l),
             node_kvs::<K, V>(r),
             node_kvs::<K, V>(p),
-            (unsafe (*l).len) as int,
-            (unsafe (*r).len) as int,
+            raw_len(l) as int,
+            raw_len(r) as int,
         );
         in_ed_l::<K, V>(&w, &ad.m, k as int, c as int, a);
     }
@@ -29295,8 +29370,8 @@ fn steal_in<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, righ
     links_after_steal::<K, V>(&ad, w.cx, w.cy, w.ci);
     ad.m.keys_len(li);
     ad.m.keys_len(ri);
-    let hi = (unsafe (*r).len) as usize + 1;
-    let al = (unsafe (*l).len) as usize;
+    let hi = r.len() + 1;
+    let al = l.len();
     w.m.same_ptrs_hs_at(&ad.m, li);
     w.m.same_ptrs_hs_at(&ad.m, ri);
     ad_kids::<K, V>(&ad, 0, al as int, al as int + 1, right);
@@ -29330,15 +29405,15 @@ lemma close_steal_leaf<K, V, A: Allocator>(w0: &Rem<K, V>, w1: &Rem<K, V>)
     }
     requires mem_held::<K, V, A>(&w0.m, w0.cx) && mem_held::<K, V, A>(&w0.m, w0.cy) && mem_held::<K, V, A>(&w0.m, w0.ci)
     requires mem_link::<K, V>(&w0.m, w0.cx) && mem_link::<K, V>(&w0.m, w0.cy) && mem_link::<K, V>(&w0.m, w0.ci)
-    requires (unsafe (*w0.m.nodes[w0.cx].ptr).len) as int == w1.m.nodes[w0.cx].len && w1.m.nodes[w0.cx].len <= CAPACITY as int && node_kvs::<
+    requires raw_len(w0.m.nodes[w0.cx].ptr) as int == w1.m.nodes[w0.cx].len && w1.m.nodes[w0.cx].len <= CAPACITY as int && node_kvs::<
         K,
         V
     >(w0.m.nodes[w0.cx].ptr) == w1.m.nodes[w0.cx].keys
-    requires (unsafe (*w0.m.nodes[w0.cy].ptr).len) as int == w1.m.nodes[w0.cy].len && w1.m.nodes[w0.cy].len <= CAPACITY as int && node_kvs::<
+    requires raw_len(w0.m.nodes[w0.cy].ptr) as int == w1.m.nodes[w0.cy].len && w1.m.nodes[w0.cy].len <= CAPACITY as int && node_kvs::<
         K,
         V
     >(w0.m.nodes[w0.cy].ptr) == w1.m.nodes[w0.cy].keys
-    requires (unsafe (*w0.m.nodes[w0.ci].ptr).len) as int == w1.m.nodes[w0.ci].len && w1.m.nodes[w0.ci].len <= CAPACITY as int && node_kvs::<
+    requires raw_len(w0.m.nodes[w0.ci].ptr) as int == w1.m.nodes[w0.ci].len && w1.m.nodes[w0.ci].len <= CAPACITY as int && node_kvs::<
         K,
         V
     >(w0.m.nodes[w0.ci].ptr) == w1.m.nodes[w0.ci].keys

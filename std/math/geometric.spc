@@ -245,13 +245,11 @@ extend<T: Float, const N: usize> Vec<T, N> as Dot<T> {
     pub fn dot(self: Vec<T, N>, y: Vec<T, N>) T {
         let p = self * y;
         if N == 4 {
-            unsafe {
-                return p.e[0] + p.e[1] + (p.e[2] + p.e[3]);
-            }
+            return p.at(0) + p.at(1) + (p.at(2) + p.at(3));
         }
-        let mut s = unsafe p.e[0];
+        let mut s = p.e[0];
         for i in 1..N {
-            s = s + unsafe p.e[i];
+            s = s + p.e[i];
         }
         return s;
     }
@@ -334,9 +332,7 @@ extend<T: Float, const N: usize> Vec<T, N> as Refract<T> {
         let s = eta * d + k.sqrt();
         let mut r = self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = eta * self.e[i] - s * n.e[i];
-            }
+            r.e[i] = eta * self.e[i] - s * n.e[i];
         }
         return r;
     }

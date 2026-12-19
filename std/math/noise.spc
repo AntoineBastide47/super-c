@@ -105,9 +105,7 @@ fn taylor_inv_sqrt_of<T: Float>(r: T) T {
 fn mod289<T: Float, const N: usize>(x: Vec<T, N>) Vec<T, N> {
     let mut r = x;
     for i in 0..N {
-        unsafe {
-            r.e[i] = mod289_of(x.e[i]);
-        }
+        r.e[i] = mod289_of(x.e[i]);
     }
     return r;
 }
@@ -116,9 +114,7 @@ fn mod289<T: Float, const N: usize>(x: Vec<T, N>) Vec<T, N> {
 fn permute<T: Float, const N: usize>(x: Vec<T, N>) Vec<T, N> {
     let mut r = x;
     for i in 0..N {
-        unsafe {
-            r.e[i] = permute_of(x.e[i]);
-        }
+        r.e[i] = permute_of(x.e[i]);
     }
     return r;
 }
@@ -127,9 +123,7 @@ fn permute<T: Float, const N: usize>(x: Vec<T, N>) Vec<T, N> {
 fn taylor_inv_sqrt<T: Float, const N: usize>(r: Vec<T, N>) Vec<T, N> {
     let mut o = r;
     for i in 0..N {
-        unsafe {
-            o.e[i] = taylor_inv_sqrt_of(r.e[i]);
-        }
+        o.e[i] = taylor_inv_sqrt_of(r.e[i]);
     }
     return o;
 }
@@ -523,13 +517,11 @@ fn grad4<T: Float>(j: T, ip: Vec<T, 4>) Vec<T, 4> {
     let p_w = T::from_f64(1.5) - dot(abs(p_xyz), Vec::<T, 3>::splat(T::one()));
     let mut s = p_xyz.append(p_w);
     for k in 0..4 {
-        unsafe {
-            s.e[k] = if s.e[k].less(T::zero()) {
-                T::one()
-            } else {
-                T::zero()
-            };
-        }
+        s.e[k] = if s.e[k].less(T::zero()) {
+            T::one()
+        } else {
+            T::zero()
+        };
     }
     p_xyz = p_xyz + (s.truncate::<3>() * T::from_i64(2) - T::one()) * s.e[3];
     return p_xyz.append(p_w);

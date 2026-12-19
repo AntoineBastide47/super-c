@@ -3038,11 +3038,22 @@ extend Bce {
         }
     }
 
-    /// `x + y` (operands `xo`, `yo`, either order) where a fact `x <= d` (or `x < d + 1`) names a
-    /// difference `d = a - y` (`diffof`) that is exact (overflow traps, or `y <= a`): the sum is at
-    /// most `a`, and exact. Returns `a`'s key, or none.
-    /// Its steps are proved by the lemmas at the end of the file: `bc_window`.
-    fn window_fact(self: &Self, b: &ir::CoreBody, xo: u32, yo: u32) fx::VKey {
+    /// `x + y` (operands `xo`, `yo`, either order) bounded by either:
+    /// 1. `x < d` / `x <= d` (`x < d + 1`) where `d = a - y` (`diffof`) is exact (overflow traps, or
+    ///    `y <= a`), giving `x + y < a` (`strict = true`) or `x + y <= a` (`strict = false`); or
+    /// 2. unsigned `x <= m` (`m = const_hi <= 63`) and `y + k <= a` (`k > m`) or `y + k < a`
+    ///    (`k >= m`) where `y + k` does not wrap (`sum_ok`), giving `x + y < a` (`strict = true`),
+    ///    or `y + m <= a` giving `x + y <= a` (`strict = false`).
+    /// Its steps are proved by `bc_window`, `bc_window_strict`, and `bc_window_off`.
+    fn window_fact(self: &Self, b: &ir::CoreBody, xo: u32, yo: u32, strict: &mut bool, out_lp: &mut LenBind) fx::VKey {
+        *strict = false;
+        *out_lp = lenbind_none();
+        let nf = self.facts.len();
+        if nf == 0 {
+            return fx::vkey_none();
+        }
+        let mut best_a = fx::vkey_none();
+        let mut best_lp = lenbind_none();
         for side in 0..2u32 {
             let xk = self.vkey(
                 b,
@@ -3063,26 +3074,105 @@ extend Bce {
             if !xk.is_local || !yk.is_local || xk.off != 0 {
                 continue;
             }
-            for i in 0..self.facts.len() {
+            let yb = if yk.off == 0 {
+                *self.diffof.at(yk.l as usize)
+            } else {
+                DiffBind { a: fx::vkey_none(), b: fx::vkey_none(), my_v: 0, ok: false }
+            };
+            let yb_ok = yb.ok && yb.my_v == yk.v && yb.b.is_local && yb.b.off == 0;
+            let mut has_yoff = false;
+            for i in 0..nf {
                 let f = *self.facts.at(i);
-                if f.iconst || f.il != xk.l || f.iv != xk.v || f.ioff != 0 || !f.ln_ok || !(f.kind == 1 && f.ln_off == 0 || f.kind == 0 && f.ln_off == 1) {
+                if !f.iconst && f.il == yk.l && f.iv == yk.v && f.ioff > 0 && f.ioff <= 64 && f.ln_off == 0 && (f.ln_ok || f.lp_ok) {
+                    has_yoff = true;
+                }
+                if f.iconst || f.il != xk.l || f.iv != xk.v || f.ioff != 0 || !f.ln_ok {
+                    continue;
+                }
+                let is_strict = f.kind == 0 && f.ln_off == 0;
+                if !is_strict && !(f.kind == 1 && f.ln_off == 0 || f.kind == 0 && f.ln_off == 1) {
                     continue;
                 }
                 let db = *self.diffof.at(f.ln_l as usize);
-                if !db.ok || db.my_v != f.ln_v || !same_key(&db.b, &yk) {
-                    continue;
+                if db.ok && db.my_v == f.ln_v && same_key(&db.b, &yk) {
+                    let alp = if db.a.off == 0 && self.fx.ver(db.a.l) == db.a.v {
+                        self.len_place_of(db.a.l)
+                    } else {
+                        lenbind_none()
+                    };
+                    if self.traps || self.fold_proved(b, &db.b, &db.a, &alp, true) {
+                        if is_strict {
+                            *strict = true;
+                            *out_lp = alp;
+                            return db.a;
+                        }
+                        if !best_a.is_local && !best_lp.ok {
+                            best_a = db.a;
+                            best_lp = alp;
+                        }
+                    }
                 }
-                let alp = if db.a.off == 0 && self.fx.ver(db.a.l) == db.a.v {
-                    self.len_place_of(db.a.l)
-                } else {
-                    lenbind_none()
-                };
-                if self.traps || self.fold_proved(b, &db.b, &db.a, &alp, true) {
-                    return db.a;
+                if yb_ok && yb.b.l == f.ln_l && yb.b.v == f.ln_v {
+                    let alp = if yb.a.off == 0 && self.fx.ver(yb.a.l) == yb.a.v {
+                        self.len_place_of(yb.a.l)
+                    } else {
+                        lenbind_none()
+                    };
+                    if self.traps || self.fold_proved(b, &yb.b, &yb.a, &alp, true) {
+                        if is_strict {
+                            *strict = true;
+                            *out_lp = alp;
+                            return yb.a;
+                        }
+                        if !best_a.is_local && !best_lp.ok {
+                            best_a = yb.a;
+                            best_lp = alp;
+                        }
+                    }
+                }
+            }
+            if has_yoff && yk.off == 0 && self.uns_ty(b, b.local(xk.l).ty) && self.uns_ty(b, b.local(yk.l).ty) {
+                let m = self.const_hi(b, xk.l, xk.v, 0, 1);
+                if m >= 0 && m <= 63 {
+                    for i in 0..nf {
+                        let f = *self.facts.at(i);
+                        if f.iconst || f.il != yk.l || f.iv != yk.v || f.ioff <= 0 || f.ioff > 64 || f.ln_off != 0 || !f.ln_ok && !f.lp_ok {
+                            continue;
+                        }
+                        let is_strict = f.kind == 1 && f.ioff > m || f.kind == 0 && f.ioff >= m;
+                        if !is_strict && !(f.kind == 1 && f.ioff == m) {
+                            continue;
+                        }
+                        if !self.sum_ok(b, yk.l, yk.v, f.ioff) {
+                            continue;
+                        }
+                        let lp = if f.lp_ok {
+                            fact_lp(&f)
+                        } else if f.ln_ok && self.fx.ver(f.ln_l) == f.ln_v {
+                            self.len_place_of(f.ln_l)
+                        } else {
+                            lenbind_none()
+                        };
+                        let ka = if f.ln_ok {
+                            fx::VKey { is_const: false, c: 0, is_local: true, l: f.ln_l, v: f.ln_v, off: 0 }
+                        } else {
+                            fx::vkey_none()
+                        };
+                        if is_strict {
+                            *strict = true;
+                            *out_lp = lp;
+                            return ka;
+                        }
+                        if !best_a.is_local && !best_lp.ok {
+                            best_a = ka;
+                            best_lp = lp;
+                        }
+                    }
                 }
             }
         }
-        return fx::vkey_none();
+        *out_lp = best_lp;
+        return best_a;
     }
 
     /// Is `rv` (a binary operation) the midpoint `m = lo + (x - lo) / c` (`c >= 2`, or `>> c` with
@@ -3761,9 +3851,13 @@ extend Bce {
             if val != eb.ne {
                 if (eb.a.is_const || eb.a.is_local) && (eb.b.is_local || eb.b_lp.ok || eb.b.is_const) {
                     self.edge_fact(true, eb.a, eb.b, eb.b_lp, st0);
+                } else if !eb.a.is_const && !eb.a.is_local && eb.a_lp.ok && (eb.b.is_local || eb.b_lp.ok || eb.b.is_const) {
+                    self.place_fact(true, &eb.a_lp, &eb.b, &eb.b_lp, st0);
                 }
                 if (eb.b.is_const || eb.b.is_local) && (eb.a.is_local || eb.a_lp.ok || eb.a.is_const) {
                     self.edge_fact(true, eb.b, eb.a, eb.a_lp, st0);
+                } else if !eb.b.is_const && !eb.b.is_local && eb.b_lp.ok && (eb.a.is_local || eb.a_lp.ok || eb.a.is_const) {
+                    self.place_fact(true, &eb.b_lp, &eb.a, &eb.a_lp, st0);
                 }
             } else if eb.uns && eb.b.is_const && eb.b.c == 0 && (eb.a.is_local || eb.a_lp.ok) {
                 self.edge_fact(false, eb.b, eb.a, eb.a_lp, st0);
@@ -4331,12 +4425,14 @@ extend Bce {
                 }
             }
         }
-        // `x + b` with `x <= a - b` (a window's end, `i + k` for `i < len - k + 1`) is at most `a`
+        // `x + b` with `x < a - b` / `x <= a - b`, or `x <= m` with `b + k <= a` (`k > m`)
+        let mut win_strict = false;
+        let mut win_lp = lenbind_none();
         let win_a = if !self.no_bnd && dest != ir::IR_NONE && rv.kind == ir::RV_BINARY && rop == tt::TokenType::Plus as u8 && self.uns_ty(
             b,
             rv.target,
         ) {
-            self.window_fact(b, rv.a, rv.b)
+            self.window_fact(b, rv.a, rv.b, &mut win_strict, &mut win_lp)
         } else {
             fx::vkey_none()
         };
@@ -4432,14 +4528,16 @@ extend Bce {
         if self.fx.cast_prev != ir::IR_NONE {
             self.rename_facts(self.fx.cast_prev, self.fx.cast_prev_v, dest, dv);
         }
-        if win_a.is_local {
+        if win_a.is_local || win_lp.ok {
             let dk = fx::VKey { is_const: false, c: 0, is_local: true, l: dest, v: dv, off: 0 };
-            let alp = if win_a.off == 0 {
+            let alp = if win_lp.ok {
+                win_lp
+            } else if win_a.is_local && win_a.off == 0 {
                 self.len_place_of(win_a.l)
             } else {
                 lenbind_none()
             };
-            self.stmt_fact(1, &dk, &win_a, &alp);
+            self.stmt_fact(pick(win_strict, 0u8, 1u8), &dk, &win_a, &alp);
         }
         if mid_k != 2 && (mid_x.is_local || mid_x.is_const) {
             let dk = fx::VKey { is_const: false, c: 0, is_local: true, l: dest, v: dv, off: 0 };
@@ -4543,6 +4641,12 @@ extend Bce {
                         self.lenof.set(dest as usize, lenbind_at(slb, dv));
                         self.note_read(dest);
                     }
+                    if srcl != dest {
+                        let sdb = *self.diffof.at(srcl as usize);
+                        if sdb.ok && sdb.my_v == self.fx.ver(srcl) {
+                            self.diffof.set(dest as usize, DiffBind { a: sdb.a, b: sdb.b, my_v: dv, ok: true });
+                        }
+                    }
                 }
             }
         }
@@ -4629,6 +4733,31 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
                     has_arr_sbk = true;
                 } else if sk == ir::SBK_ELEM_PTR || sk == ir::SBK_STR_BYTE_AT || sk == ir::SBK_ELEM_SET || sk == ir::SBK_SLICE_SET || sk == ir::SBK_STR_SLICE {
                     sbk_cnt += 1;
+                }
+            }
+        }
+    }
+    if !checks && !any_panic && !has_arr_sbk && sbk_cnt == 1 && !has_len && has_branch {
+        for i in 0..b.rvalues_len() {
+            let k = b.rvalue_ref(i as u32);
+            if k.kind == ir::RV_USE {
+                let op = b.operand(k.a);
+                if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
+                    let p = b.place(op.data);
+                    if p.proj_len != 0 {
+                        let last = b.proj(p.proj_start + p.proj_len - 1);
+                        if last.kind == ir::PJ_FIELD && last.data != ir::PJ_UNION_FIELD {
+                            let vt = if p.proj_len == 1 {
+                                b.local(p.base).ty
+                            } else {
+                                b.proj(p.proj_start + p.proj_len - 2).ty
+                            };
+                            if z.fx.is_prelude_field(b, vt, last.sub, "len") {
+                                has_len = true;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -5566,4 +5695,11 @@ lemma bc_slow_iv_le(w: int, m: int, y: int, inc: bool)
     } else {
         w
     } <= y
+{}
+
+// Bounded-offset window addition (`window_fact`): `0 <= x <= m` with `y + k <= a` (`k > m`) or
+// `y + k < a` (`k >= m`) gives `x + y < a`.
+lemma bc_window_off(x: int, y: int, a: int, m: int, k: int)
+    requires 0 <= x && 0 <= y
+    ensures !(x <= m && (k > m && y + k <= a || k >= m && y + k < a)) || x + y < a
 {}

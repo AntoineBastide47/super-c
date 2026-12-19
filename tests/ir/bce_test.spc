@@ -506,6 +506,63 @@ fn bce_bsgap(a: []i32, lo0: usize) i32 {
     }
     return 0;
 }
+fn bce_win_strict(a: []i32, i: usize) i32 {
+    let n = a.len();
+    let mut s: i32 = 0;
+    if i < n {
+        for k in 0..n - i {
+            s += a[i + k];
+        }
+    }
+    return s;
+}
+fn bce_win_sym(a: []i32, b: []i32) i32 {
+    let al = a.len();
+    let bl = b.len();
+    if bl > al {
+        return 0;
+    }
+    let off = al - bl;
+    let mut s: i32 = 0;
+    for i in 0..bl {
+        s += a[off + i] + b[i];
+    }
+    return s;
+}
+fn bce_win_off(a: []i32) i32 {
+    let n = a.len();
+    let mut i: usize = 0;
+    let mut s: i32 = 0;
+    while i + 8 <= n {
+        for k in 0..8usize {
+            s += a[i + k];
+        }
+        i += 8;
+    }
+    return s;
+}
+fn bce_win_off_oob(a: []i32) i32 {
+    let n = a.len();
+    let mut i: usize = 0;
+    let mut s: i32 = 0;
+    while i + 8 <= n {
+        for k in 0..9usize {
+            s += a[i + k];
+        }
+        i += 8;
+    }
+    return s;
+}
+fn bce_eq_len_field(a: []i32, b: []i32) i32 {
+    if a.len() != b.len() {
+        return 0;
+    }
+    let mut s: i32 = 0;
+    for i in 0..a.len() {
+        s += a[i] + b[i];
+    }
+    return s;
+}
 )";
     let c = h::compile_c_user(SRC);
     assert(c.ok(), "slice offset cases compile");
@@ -539,6 +596,17 @@ fn bce_bsgap(a: []i32, lo0: usize) i32 {
         "__sc_bounds(",
         true,
     );
+    check_in_fn("strict window tail loop", code, "int32_t bce_win_strict(", "__sc_bounds(", false);
+    check_in_fn("symmetric window suffix loop", code, "int32_t bce_win_sym(", "__sc_bounds(", false);
+    check_in_fn("bounded-offset window chunk loop", code, "int32_t bce_win_off(", "__sc_bounds(", false);
+    check_in_fn(
+        "bounded-offset past chunk width keeps the check",
+        code,
+        "int32_t bce_win_off_oob(",
+        "__sc_bounds(",
+        true,
+    );
+    check_in_fn("equal slice len fields propagate", code, "int32_t bce_eq_len_field(", "__sc_bounds(", false);
 }
 
 @test

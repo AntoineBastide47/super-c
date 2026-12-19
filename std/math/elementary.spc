@@ -43,27 +43,21 @@ extend<T: Float, const N: usize> Vec<T, N> as Exponential {
     pub fn exp(self: Vec<T, N>) Vec<T, N> {
         let mut r = self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i].exp();
-            }
+            r.e[i] = self.e[i].exp();
         }
         return r;
     }
     pub fn log(self: Vec<T, N>) Vec<T, N> {
         let mut r = self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i].ln();
-            }
+            r.e[i] = self.e[i].ln();
         }
         return r;
     }
     pub fn sqrt(self: Vec<T, N>) Vec<T, N> {
         let mut r = self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i].sqrt();
-            }
+            r.e[i] = self.e[i].sqrt();
         }
         return r;
     }
@@ -91,9 +85,7 @@ extend<T: Float, const N: usize> Vec<T, N> as Pow<Vec<T, N>> {
     pub fn pow(self: Vec<T, N>, exponent: Vec<T, N>) Vec<T, N> {
         let mut r = self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i].pow(exponent.e[i]);
-            }
+            r.e[i] = self.e[i].pow(exponent.e[i]);
         }
         return r;
     }

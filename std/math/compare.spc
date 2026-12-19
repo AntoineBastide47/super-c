@@ -82,7 +82,7 @@ pub const fn any<const N: usize>(v: Vec<bool, N>) bool
     for i in 0..N
         invariant r == exists k in 0..i { v.e[k] }
     {
-        r = r || unsafe v.e[i];
+        r = r || v.e[i];
     }
     return r;
 }
@@ -96,7 +96,7 @@ pub const fn all<const N: usize>(v: Vec<bool, N>) bool
     for i in 0..N
         invariant r == forall k in 0..i { v.e[k] }
     {
-        r = r && unsafe v.e[i];
+        r = r && v.e[i];
     }
     return r;
 }
@@ -110,9 +110,7 @@ pub const fn not_<const N: usize>(v: Vec<bool, N>) Vec<bool, N>
     for i in 0..N
         invariant forall k in 0..i { r.e[k] == !v.e[k] }
     {
-        unsafe {
-            r.e[i] = !v.e[i];
-        }
+        r.e[i] = !v.e[i];
     }
     return r;
 }
@@ -274,9 +272,7 @@ extend<T: Elem, const N: usize> Vec<T, N> as Relational {
         for i in 0..N
             invariant forall k in 0..i { r.e[k] == self.e[k].equal(y.e[k]) }
         {
-            unsafe {
-                r.e[i] = self.e[i].equal(y.e[i]);
-            }
+            r.e[i] = self.e[i].equal(y.e[i]);
         }
         return r;
     }
@@ -287,9 +283,7 @@ extend<T: Elem, const N: usize> Vec<T, N> as Relational {
         for i in 0..N
             invariant forall k in 0..i { r.e[k] == self.e[k].not_equal(y.e[k]) }
         {
-            unsafe {
-                r.e[i] = self.e[i].not_equal(y.e[i]);
-            }
+            r.e[i] = self.e[i].not_equal(y.e[i]);
         }
         return r;
     }
@@ -333,11 +327,9 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Relational {
                 invariant b == col_all_eq(self.c[i], y.c[i], j)
                 invariant b ==> forall m in 0..j { self.c[i].e[m].equal(y.c[i].e[m]) }
             {
-                b = b && unsafe self.c[i].e[j].equal(y.c[i].e[j]);
+                b = b && self.c[i].e[j].equal(y.c[i].e[j]);
             }
-            unsafe {
-                r.e[i] = b;
-            }
+            r.e[i] = b;
         }
         return r;
     }
@@ -355,11 +347,9 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Relational {
                 invariant b == col_any_neq(self.c[i], y.c[i], j)
                 invariant !b ==> forall m in 0..j { !self.c[i].e[m].not_equal(y.c[i].e[m]) }
             {
-                b = b || unsafe self.c[i].e[j].not_equal(y.c[i].e[j]);
+                b = b || self.c[i].e[j].not_equal(y.c[i].e[j]);
             }
-            unsafe {
-                r.e[i] = b;
-            }
+            r.e[i] = b;
         }
         return r;
     }
@@ -373,9 +363,7 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Ordered {
         for i in 0..N
             invariant forall k in 0..i { r.e[k] == self.e[k].less(y.e[k]) }
         {
-            unsafe {
-                r.e[i] = self.e[i].less(y.e[i]);
-            }
+            r.e[i] = self.e[i].less(y.e[i]);
         }
         return r;
     }
@@ -386,9 +374,7 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Ordered {
         for i in 0..N
             invariant forall k in 0..i { r.e[k] == self.e[k].less_equal(y.e[k]) }
         {
-            unsafe {
-                r.e[i] = self.e[i].less_equal(y.e[i]);
-            }
+            r.e[i] = self.e[i].less_equal(y.e[i]);
         }
         return r;
     }
@@ -399,9 +385,7 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Ordered {
         for i in 0..N
             invariant forall k in 0..i { r.e[k] == self.e[k].greater(y.e[k]) }
         {
-            unsafe {
-                r.e[i] = self.e[i].greater(y.e[i]);
-            }
+            r.e[i] = self.e[i].greater(y.e[i]);
         }
         return r;
     }
@@ -412,9 +396,7 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Ordered {
         for i in 0..N
             invariant forall k in 0..i { r.e[k] == self.e[k].greater_equal(y.e[k]) }
         {
-            unsafe {
-                r.e[i] = self.e[i].greater_equal(y.e[i]);
-            }
+            r.e[i] = self.e[i].greater_equal(y.e[i]);
         }
         return r;
     }
@@ -425,18 +407,14 @@ extend<T: Scalar, const N: usize> Vec<T, N> as EqualEps<Vec<T, N>> {
     pub fn equal_eps(self: Vec<T, N>, y: Vec<T, N>, eps: Vec<T, N>) Vec<bool, N> {
         let mut r = Vec::<bool, N>::splat(true);
         for i in 0..N {
-            unsafe {
-                r.e[i] = scalar_abs(self.e[i] - y.e[i]).less_equal(eps.e[i]);
-            }
+            r.e[i] = scalar_abs(self.e[i] - y.e[i]).less_equal(eps.e[i]);
         }
         return r;
     }
     pub fn not_equal_eps(self: Vec<T, N>, y: Vec<T, N>, eps: Vec<T, N>) Vec<bool, N> {
         let mut r = Vec::<bool, N>::splat(true);
         for i in 0..N {
-            unsafe {
-                r.e[i] = scalar_abs(self.e[i] - y.e[i]).greater(eps.e[i]);
-            }
+            r.e[i] = scalar_abs(self.e[i] - y.e[i]).greater(eps.e[i]);
         }
         return r;
     }
@@ -457,18 +435,14 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as EqualEps<Vec<T
     pub fn equal_eps(self: Mat<T, C, R>, y: Mat<T, C, R>, eps: Vec<T, C>) Vec<bool, C> {
         let mut r = Vec::<bool, C>::splat(true);
         for i in 0..C {
-            unsafe {
-                r.e[i] = all(self.c[i].equal_eps(y.c[i], eps.e[i]));
-            }
+            r.e[i] = all(self.c[i].equal_eps(y.c[i], eps.e[i]));
         }
         return r;
     }
     pub fn not_equal_eps(self: Mat<T, C, R>, y: Mat<T, C, R>, eps: Vec<T, C>) Vec<bool, C> {
         let mut r = Vec::<bool, C>::splat(true);
         for i in 0..C {
-            unsafe {
-                r.e[i] = any(self.c[i].not_equal_eps(y.c[i], eps.e[i]));
-            }
+            r.e[i] = any(self.c[i].not_equal_eps(y.c[i], eps.e[i]));
         }
         return r;
     }
@@ -510,18 +484,14 @@ extend<T: Scalar, const N: usize> Vec<T, N> as EpsilonEqual<Vec<T, N>> {
     pub fn epsilon_equal(self: Vec<T, N>, y: Vec<T, N>, eps: Vec<T, N>) Vec<bool, N> {
         let mut r = Vec::<bool, N>::splat(true);
         for i in 0..N {
-            unsafe {
-                r.e[i] = scalar_abs(self.e[i] - y.e[i]).less(eps.e[i]);
-            }
+            r.e[i] = scalar_abs(self.e[i] - y.e[i]).less(eps.e[i]);
         }
         return r;
     }
     pub fn epsilon_not_equal(self: Vec<T, N>, y: Vec<T, N>, eps: Vec<T, N>) Vec<bool, N> {
         let mut r = Vec::<bool, N>::splat(true);
         for i in 0..N {
-            unsafe {
-                r.e[i] = scalar_abs(self.e[i] - y.e[i]).greater_equal(eps.e[i]);
-            }
+            r.e[i] = scalar_abs(self.e[i] - y.e[i]).greater_equal(eps.e[i]);
         }
         return r;
     }
@@ -552,9 +522,7 @@ extend<T: Float, const N: usize> Vec<T, N> as EqualUlps<Vec<i32, N>> {
     pub fn equal_ulps(self: Vec<T, N>, y: Vec<T, N>, max_ulps: Vec<i32, N>) Vec<bool, N> {
         let mut r = Vec::<bool, N>::splat(false);
         for i in 0..N {
-            unsafe {
-                r.e[i] = component_equal_ulps(self.e[i], y.e[i], max_ulps.e[i]);
-            }
+            r.e[i] = component_equal_ulps(self.e[i], y.e[i], max_ulps.e[i]);
         }
         return r;
     }
@@ -578,18 +546,14 @@ extend<T: Float, const C: usize, const R: usize> Mat<T, C, R> as EqualUlps<Vec<i
     pub fn equal_ulps(self: Mat<T, C, R>, y: Mat<T, C, R>, max_ulps: Vec<i32, C>) Vec<bool, C> {
         let mut r = Vec::<bool, C>::splat(true);
         for i in 0..C {
-            unsafe {
-                r.e[i] = all(self.c[i].equal_ulps(y.c[i], max_ulps.e[i]));
-            }
+            r.e[i] = all(self.c[i].equal_ulps(y.c[i], max_ulps.e[i]));
         }
         return r;
     }
     pub fn not_equal_ulps(self: Mat<T, C, R>, y: Mat<T, C, R>, max_ulps: Vec<i32, C>) Vec<bool, C> {
         let mut r = Vec::<bool, C>::splat(true);
         for i in 0..C {
-            unsafe {
-                r.e[i] = any(self.c[i].not_equal_ulps(y.c[i], max_ulps.e[i]));
-            }
+            r.e[i] = any(self.c[i].not_equal_ulps(y.c[i], max_ulps.e[i]));
         }
         return r;
     }
@@ -619,18 +583,14 @@ extend<T: Float, const N: usize> Vec<T, N> as FloatUlps<Vec<i32, N>> {
     pub fn next_float_ulps(self: Vec<T, N>, ulps: Vec<i32, N>) Vec<T, N> {
         let mut r = self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = step_ulps(self.e[i], ulps.e[i], T::max_finite());
-            }
+            r.e[i] = step_ulps(self.e[i], ulps.e[i], T::max_finite());
         }
         return r;
     }
     pub fn prev_float_ulps(self: Vec<T, N>, ulps: Vec<i32, N>) Vec<T, N> {
         let mut r = self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = step_ulps(self.e[i], ulps.e[i], T::min_positive());
-            }
+            r.e[i] = step_ulps(self.e[i], ulps.e[i], T::min_positive());
         }
         return r;
     }
@@ -681,9 +641,7 @@ extend<const N: usize> Vec<f32, N> as FloatDistance {
     pub fn float_distance(self: Vec<f32, N>, y: Vec<f32, N>) Vec<i32, N> {
         let mut r = Vec::<i32, N>::zero();
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i].float_distance(y.e[i]);
-            }
+            r.e[i] = self.e[i].float_distance(y.e[i]);
         }
         return r;
     }
@@ -694,9 +652,7 @@ extend<const N: usize> Vec<f64, N> as FloatDistance {
     pub fn float_distance(self: Vec<f64, N>, y: Vec<f64, N>) Vec<i64, N> {
         let mut r = Vec::<i64, N>::zero();
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i].float_distance(y.e[i]);
-            }
+            r.e[i] = self.e[i].float_distance(y.e[i]);
         }
         return r;
     }
@@ -708,9 +664,7 @@ extend<const N: usize> Vec<sf::f16, N> as FloatDistance {
     pub fn float_distance(self: Vec<sf::f16, N>, y: Vec<sf::f16, N>) Vec<si::Int<16>, N> {
         let mut r = Vec::<si::Int<16>, N>::zero();
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i].float_distance(y.e[i]);
-            }
+            r.e[i] = self.e[i].float_distance(y.e[i]);
         }
         return r;
     }
@@ -721,9 +675,7 @@ extend<const N: usize> Vec<sf::bf16, N> as FloatDistance {
     pub fn float_distance(self: Vec<sf::bf16, N>, y: Vec<sf::bf16, N>) Vec<si::Int<16>, N> {
         let mut r = Vec::<si::Int<16>, N>::zero();
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i].float_distance(y.e[i]);
-            }
+            r.e[i] = self.e[i].float_distance(y.e[i]);
         }
         return r;
     }
@@ -734,9 +686,7 @@ extend<const N: usize> Vec<sf::f128, N> as FloatDistance {
     pub fn float_distance(self: Vec<sf::f128, N>, y: Vec<sf::f128, N>) Vec<si::Int<128>, N> {
         let mut r = Vec::<si::Int<128>, N>::zero();
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i].float_distance(y.e[i]);
-            }
+            r.e[i] = self.e[i].float_distance(y.e[i]);
         }
         return r;
     }
@@ -747,9 +697,7 @@ extend<const N: usize> Vec<sf::f256, N> as FloatDistance {
     pub fn float_distance(self: Vec<sf::f256, N>, y: Vec<sf::f256, N>) Vec<si::Int<256>, N> {
         let mut r = Vec::<si::Int<256>, N>::zero();
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i].float_distance(y.e[i]);
-            }
+            r.e[i] = self.e[i].float_distance(y.e[i]);
         }
         return r;
     }
@@ -760,9 +708,7 @@ extend<const N: usize> Vec<sf::f8e5m2, N> as FloatDistance {
     pub fn float_distance(self: Vec<sf::f8e5m2, N>, y: Vec<sf::f8e5m2, N>) Vec<si::Int<8>, N> {
         let mut r = Vec::<si::Int<8>, N>::zero();
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i].float_distance(y.e[i]);
-            }
+            r.e[i] = self.e[i].float_distance(y.e[i]);
         }
         return r;
     }
@@ -773,9 +719,7 @@ extend<const N: usize> Vec<sf::f8e4m3fn, N> as FloatDistance {
     pub fn float_distance(self: Vec<sf::f8e4m3fn, N>, y: Vec<sf::f8e4m3fn, N>) Vec<si::Int<8>, N> {
         let mut r = Vec::<si::Int<8>, N>::zero();
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i].float_distance(y.e[i]);
-            }
+            r.e[i] = self.e[i].float_distance(y.e[i]);
         }
         return r;
     }

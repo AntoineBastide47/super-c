@@ -187,7 +187,7 @@ extend Selector {
         let mut c: usize = 0;
         for i in 0..self.n {
             if self.arm_ready(i) {
-                unsafe ready[c] = i;
+                ready[c] = i;
                 c = c + 1;
             }
         }
@@ -195,20 +195,15 @@ extend Selector {
             return TimedOut;
         }
         let pick = (self.next_rand() % c as u64) as usize;
-        return Ready(
-            unsafe {
-                ready[pick]
-            },
-        );
+        return Ready(ready[pick]);
     }
-    // Ask one arm whether it would proceed, under its channel's lock. Every index here is below `n`, which
-    // `push` keeps at or below `MAX_ARMS`: the unsafety is the missing bounds check, nothing more.
+    // Ask one arm whether it would proceed, under its channel's lock.
     fn arm_ready(self: &Selector, i: usize) bool {
-        let f = unsafe self.arms[i].ready;
-        let raw = unsafe self.arms[i].raw;
+        let f = self.arms[i].ready;
+        let raw = self.arms[i].raw;
         // `select_ready` is called WITH the lock held, per `Selectable`.
         unsafe sync::raw_mutex_lock(raw);
-        let r = f(unsafe self.arms[i].obj);
+        let r = f(self.arms[i].obj);
         unsafe sync::raw_mutex_unlock(raw);
         return r;
     }
@@ -230,8 +225,8 @@ extend Selector {
         let co = runtime::current();
         self.lock_all();
         for i in 0..self.n {
-            let f = unsafe self.arms[i].ready;
-            if f(unsafe self.arms[i].obj) {
+            let f = self.arms[i].ready;
+            if f(self.arms[i].obj) {
                 self.unlock_all();
                 return runtime::WR_NONE;
             }
@@ -247,7 +242,7 @@ extend Selector {
         let claim = &mut self.woken;
         let mut word: i32 = 0;
         for i in 0..self.n {
-            unsafe self.arms[i].w = sync::Waiter {
+            self.arms[i].w = sync::Waiter {
                 co: co,
                 token: token,
                 arm: i as i32,
@@ -255,8 +250,8 @@ extend Selector {
                 claim: claim,
                 os: &mut word,
             };
-            let cv = unsafe self.arms[i].cv;
-            let wp = &mut unsafe self.arms[i].w;
+            let cv = self.arms[i].cv;
+            let wp = &mut self.arms[i].w;
             // Every arm's lock is held: see `lock_all`.
             unsafe (*cv).register(wp);
         }
@@ -274,10 +269,10 @@ extend Selector {
         // Our nodes outlive the wake: a notify pops only the one it used, and a deadline or a cancel pops
         // none. Every losing arm is unregistered in the stable lock order before anything else happens.
         for i in 0..self.n {
-            let cv = unsafe self.arms[i].cv;
-            let raw = unsafe self.arms[i].raw;
+            let cv = self.arms[i].cv;
+            let raw = self.arms[i].raw;
             unsafe sync::raw_mutex_lock(raw);
-            let wp = &mut unsafe self.arms[i].w;
+            let wp = &mut self.arms[i].w;
             // Unlinked before this frame dies, which is what the node's owner owes.
             unsafe (*cv).unregister(wp);
             unsafe sync::raw_mutex_unlock(raw);
@@ -301,30 +296,30 @@ extend Selector {
     fn lock_all(self: &mut Selector) {
         for i in 0..self.n {
             let mut j = i;
-            while j > 0 && (unsafe self.arms[self.order[j - 1]].raw) as usize > (unsafe self.arms[i].raw) as usize {
-                unsafe self.order[j] = unsafe self.order[j - 1];
+            while j > 0 && self.arms[self.order[j - 1]].raw as usize > self.arms[i].raw as usize {
+                self.order[j] = self.order[j - 1];
                 j = j - 1;
             }
-            unsafe self.order[j] = i;
+            self.order[j] = i;
         }
         for k in 0..self.n {
-            let i = unsafe self.order[k];
-            if k > 0 && unsafe self.arms[i].raw == unsafe self.arms[self.order[k - 1]].raw {
+            let i = self.order[k];
+            if k > 0 && self.arms[i].raw == self.arms[self.order[k - 1]].raw {
                 continue;
             }
-            unsafe sync::raw_mutex_lock(unsafe self.arms[i].raw);
+            unsafe sync::raw_mutex_lock(self.arms[i].raw);
         }
     }
     /// Release every lock `lock_all` took, skipping the duplicates it skipped. `pub` for linkage: the park
     /// hand-off reaches it through a raw pointer.
     pub fn unlock_all(self: &Selector) {
         for k in 0..self.n {
-            let i = unsafe self.order[k];
-            if k > 0 && unsafe self.arms[i].raw == unsafe self.arms[self.order[k - 1]].raw {
+            let i = self.order[k];
+            if k > 0 && self.arms[i].raw == self.arms[self.order[k - 1]].raw {
                 // One channel armed twice (send and recv): one lock, taken once.
                 continue;
             }
-            unsafe sync::raw_mutex_unlock(unsafe self.arms[i].raw);
+            unsafe sync::raw_mutex_unlock(self.arms[i].raw);
         }
     }
     /// Record one type-erased arm. `pub` for linkage: `arm_recv`/`arm_send` are generic, so they are
@@ -340,10 +335,10 @@ extend Selector {
             panic("select: too many arms");
         }
         let i = self.n;
-        unsafe self.arms[i].obj = obj;
-        unsafe self.arms[i].ready = ready;
-        unsafe self.arms[i].raw = raw;
-        unsafe self.arms[i].cv = cv;
+        self.arms[i].obj = obj;
+        self.arms[i].ready = ready;
+        self.arms[i].raw = raw;
+        self.arms[i].cv = cv;
         self.n = i + 1;
         return i;
     }

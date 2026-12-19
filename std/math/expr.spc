@@ -152,11 +152,8 @@ pub fn assign<T: Scalar, E: Elems<T>>(dst: []mut T, e: Ex<T, E>) {
     if e.e.len() != n {
         panic("expr::assign: the lengths differ");
     }
-    let p = dst.as_mut_ptr();
     for i in 0..n {
-        unsafe {
-            p[i] = e.e.at(i);
-        }
+        dst[i] = e.e.at(i);
     }
 }
 

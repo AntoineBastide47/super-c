@@ -8843,7 +8843,7 @@ fn sort_stable_impl<T, A: Allocator, L: SortLess<T>>(v: []mut T, alloc0: A, less
         return;
     }
     let mut asc: usize = 1;
-    while asc < n && !less.lt(&unsafe v.ptr[asc], &unsafe v.ptr[asc - 1])
+    while asc < n && !less.lt(&v[asc], &v[asc - 1])
         invariant 1 <= asc && asc <= n && v.view().len() == s0.len()
         invariant cell_free::<T>() ==> v.view() == s0
         invariant cell_free::<T>() && L::ordered() ==> forall k in 0..asc as int - 1 { !L::lt_spec(&s0[k + 1], &s0[k]) }
@@ -8864,7 +8864,7 @@ fn sort_stable_impl<T, A: Allocator, L: SortLess<T>>(v: []mut T, alloc0: A, less
     let mut desc: usize = 0;
     if asc == 1 {
         desc = 1;
-        while desc < n && less.lt(&unsafe v.ptr[desc], &unsafe v.ptr[desc - 1])
+        while desc < n && less.lt(&v[desc], &v[desc - 1])
             invariant 1 <= desc && desc <= n && v.view().len() == s0.len()
             invariant cell_free::<T>() ==> v.view() == s0
             invariant cell_free::<T>() && L::ordered() ==> forall k in 0..desc as int - 1 {
@@ -11013,7 +11013,7 @@ fn sort_stable_in_place_impl<T, L: SortLess<T>>(v: []mut T, less: L)
         return;
     }
     let mut i: usize = 1;
-    while i < n && !less.lt(&unsafe v.ptr[i], &unsafe v.ptr[i - 1])
+    while i < n && !less.lt(&v[i], &v[i - 1])
         invariant 1 <= i && i <= n && v.view().len() == s0.len()
         invariant cell_free::<T>() ==> v.view() == s0
         invariant cell_free::<T>() && L::ordered() ==> forall k in 0..i as int - 1 { !L::lt_spec(&s0[k + 1], &s0[k]) }
@@ -11033,7 +11033,7 @@ fn sort_stable_in_place_impl<T, L: SortLess<T>>(v: []mut T, less: L)
     }
     if i == 1 {
         let mut j: usize = 2;
-        while j < n && less.lt(&unsafe v.ptr[j], &unsafe v.ptr[j - 1])
+        while j < n && less.lt(&v[j], &v[j - 1])
             invariant 2 <= j && j <= n && v.view().len() == s0.len()
             invariant cell_free::<T>() ==> v.view() == s0
             invariant cell_free::<T>() && L::ordered() ==> forall k in 0..j as int - 1 {
@@ -12632,7 +12632,7 @@ fn sort_stable_radix_in<T: Ord, A: Allocator>(v: []mut T, alloc0: A, signed: boo
 {
     ghost let s0 = v.view();
     let n = v.len();
-    if n >= 32 && !(unsafe v.ptr[1].cmp(&unsafe v.ptr[0]) < 0) {
+    if n >= 32 && !(v[1].cmp(&v[0]) < 0) {
         let (handled, sorted) = simd_is_sorted_mut_dispatch(v);
         if handled {
             if sorted {
@@ -12651,7 +12651,7 @@ fn sort_stable_radix_in<T: Ord, A: Allocator>(v: []mut T, alloc0: A, signed: boo
         }
     }
     let mut i: usize = 1;
-    while i < n && !(unsafe v.ptr[i].cmp(&unsafe v.ptr[i - 1]) < 0)
+    while i < n && !(v[i].cmp(&v[i - 1]) < 0)
         invariant 1 <= i && i <= n && v.view() == s0
         invariant forall k in 0..i as int - 1 { !T::less(&s0[k + 1], &s0[k]) }
         decreases n as int - i as int
@@ -12668,7 +12668,7 @@ fn sort_stable_radix_in<T: Ord, A: Allocator>(v: []mut T, alloc0: A, signed: boo
     }
     if i == 1 {
         let mut j: usize = 2;
-        while j < n && unsafe v.ptr[j].cmp(&unsafe v.ptr[j - 1]) < 0
+        while j < n && v[j].cmp(&v[j - 1]) < 0
             invariant 2 <= j && j <= n && v.view() == s0
             invariant forall k in 0..j as int - 1 { T::less(&s0[k + 1], &s0[k]) }
             decreases n as int - j as int
@@ -13313,7 +13313,7 @@ fn seq_dedup<T, S: SortSame<T>>(v: []mut T, same: S) usize
         invariant v.view().len() == s0.len()
         invariant cell_free::<T>() ==> seq_perm(v.view(), s0)
     {
-        if !same.same(&unsafe v.ptr[w - 1], &unsafe v.ptr[r]) {
+        if !same.same(&unsafe v.ptr[w - 1], &v[r]) {
             if r != w {
                 ghost let sb = v.view();
                 slice_swap(v, r, w);
@@ -13462,7 +13462,7 @@ extend<T> Slice<T> {
     pub fn is_sorted_by<F: fn(&T, &T) i32>(self: &Slice<T>, cmp: F) bool {
         let mut i: usize = 1;
         while i < self.len {
-            if cmp(&unsafe self.ptr[i - 1], &unsafe self.ptr[i]) > 0 {
+            if cmp(&self[i - 1], &self[i]) > 0 {
                 return false;
             }
             i += 1;
@@ -13474,7 +13474,7 @@ extend<T> Slice<T> {
     pub fn is_sorted_by_key<K: Ord, F: fn(&T) K>(self: &Slice<T>, key: F) bool {
         let mut i: usize = 1;
         while i < self.len {
-            if key(&unsafe self.ptr[i]) < key(&unsafe self.ptr[i - 1]) {
+            if key(&self[i]) < key(&self[i - 1]) {
                 return false;
             }
             i += 1;
@@ -13485,11 +13485,11 @@ extend<T> Slice<T> {
     /// True when every element that satisfies `pred` comes before every one that does not.
     pub fn is_partitioned<P: fn(&T) bool>(self: &Slice<T>, pred: P) bool {
         let mut i: usize = 0;
-        while i < self.len && pred(&unsafe self.ptr[i]) {
+        while i < self.len && pred(&self[i]) {
             i += 1;
         }
         while i < self.len {
-            if pred(&unsafe self.ptr[i]) {
+            if pred(&self[i]) {
                 return false;
             }
             i += 1;
@@ -13501,7 +13501,7 @@ extend<T> Slice<T> {
     pub fn is_heap_by<F: fn(&T, &T) i32>(self: &Slice<T>, cmp: F) bool {
         let mut i: usize = 1;
         while i < self.len {
-            if cmp(&unsafe self.ptr[(i - 1) / 2], &unsafe self.ptr[i]) < 0 {
+            if cmp(&self[(i - 1) / 2], &self[i]) < 0 {
                 return false;
             }
             i += 1;
@@ -13661,7 +13661,7 @@ extend<T: Ord> Slice<T> {
             invariant forall k in 0..i as int - 1 { !T::less(&self.view()[k + 1], &self.view()[k]) }
             decreases self.len as int - i as int
         {
-            if (unsafe self.ptr[i]).cmp(&unsafe self.ptr[i - 1]) < 0 {
+            if self[i].cmp(&self[i - 1]) < 0 {
                 return false;
             }
             i += 1;
@@ -13680,7 +13680,7 @@ extend<T: Ord> Slice<T> {
             invariant forall k in 1..i as int { !T::less(&self.view()[(k - 1) / 2], &self.view()[k]) }
             decreases self.len as int - i as int
         {
-            if (unsafe self.ptr[(i - 1) / 2]).cmp(&unsafe self.ptr[i]) < 0 {
+            if self[(i - 1) / 2].cmp(&self[i]) < 0 {
                 return false;
             }
             i += 1;
@@ -13698,7 +13698,7 @@ extend<T: Eq> Slice<T> {
         for i in 0..self.len
             invariant forall k in 0..i as int { !T::equiv(&self.view()[k], x) }
         {
-            if unsafe self.ptr[i] == *x {
+            if self[i] == *x {
                 return true;
             }
         }
@@ -13716,7 +13716,7 @@ extend<T: Eq> Slice<T> {
         for i in 0..prefix.len
             invariant forall k in 0..i as int { T::equiv(&self.view()[k], &prefix.view()[k]) }
         {
-            if unsafe self.ptr[i] != unsafe prefix.ptr[i] {
+            if self[i] != prefix[i] {
                 return false;
             }
         }
@@ -13731,14 +13731,16 @@ extend<T: Eq> Slice<T> {
         ))
         panics if false
     {
-        if suffix.len > self.len {
+        let sl = self.len;
+        let fl = suffix.len;
+        if fl > sl {
             return false;
         }
-        let off = self.len - suffix.len;
-        for i in 0..suffix.len
+        let off = sl - fl;
+        for i in 0..fl
             invariant forall k in 0..i as int { T::equiv(&self.view()[off as int + k], &suffix.view()[k]) }
         {
-            if unsafe self.ptr[off + i] != unsafe suffix.ptr[i] {
+            if self[off + i] != suffix[i] {
                 return false;
             }
         }
@@ -13765,7 +13767,7 @@ extend<T: Eq> Slice<T> as Eq {
         for i in 0..self.len
             invariant forall k in 0..i as int { T::equiv(&self.view()[k], &other.view()[k]) }
         {
-            if unsafe self.ptr[i] != unsafe other.ptr[i] {
+            if self[i] != other[i] {
                 return false;
             }
         }
@@ -13793,11 +13795,17 @@ extend<T: Ord> Slice<T> as Ord {
     }
 
     pub fn cmp(self: &Slice<T>, other: &Slice<T>) i32 {
-        let n = self.len.min(other.len);
+        let al = self.len;
+        let bl = other.len;
+        let n = if al < bl {
+            al
+        } else {
+            bl
+        };
         for i in 0..n
             invariant forall k in 0..i as int { T::equiv(&self.view()[k], &other.view()[k]) }
         {
-            let c = (unsafe self.ptr[i]).cmp(&unsafe other.ptr[i]);
+            let c = self[i].cmp(&other[i]);
             if c != 0 {
                 seq_diff_is(self.view(), other.view(), i as int);
                 seq_diff_sym(self.view(), other.view());
@@ -13852,7 +13860,7 @@ extend<T: Hash> Slice<T> as Hash {
                 chunks_of(Seq::<Seq<u8>>::empty().push(le_u64(self.len as u64)), self.view(), i as int),
                 self.view()[i as int].hash_chunks(),
             );
-            (unsafe self.ptr[i]).hash_into(h);
+            self[i].hash_into(h);
         }
     }
 }
@@ -13865,7 +13873,7 @@ extend<T: Format> Slice<T> as Format {
             if i > 0 {
                 s.push_str(", ");
             }
-            let es = (unsafe self.ptr[i]).fmt();
+            let es = self[i].fmt();
             s.push_string(&es);
         }
         s.push_str("]");
@@ -22560,7 +22568,7 @@ const fn simd_count_hist_u8(v: []mut u8, counts: &mut [usize; 256])
         }
         decreases n - i
     {
-        let x = unsafe v.ptr[i];
+        let x = v[i];
         let b = x as usize;
         seq_count_le_len(s0.take(i as int), x);
         ghost let bi = b as int;
@@ -22761,7 +22769,7 @@ const fn simd_count_hist_i8(v: []mut i8, counts: &mut [usize; 256])
         }
         decreases n - i
     {
-        let x = unsafe v.ptr[i];
+        let x = v[i];
         let b = (x as u8 ^ 0x80u8) as usize;
         i8_xor80_props(x, 0);
         seq_count_le_len(s0.take(i as int), x);
@@ -26988,7 +26996,7 @@ extend<T: Eq> SliceMut<T> {
             invariant 1 <= w && w <= r && r <= n
             invariant self.view().len() == s0.len() && seq_perm(self.view(), s0)
         {
-            if unsafe self.ptr[w - 1] != unsafe self.ptr[r] {
+            if unsafe self.ptr[w - 1] != self[r] {
                 if r != w {
                     ghost let sb = self.view();
                     slice_swap(self, r, w);
@@ -27005,16 +27013,14 @@ extend<T: Clone> SliceMut<T> {
     /// Overwrite every element with a clone of `value` (the last takes `value` itself), freeing each
     /// replaced element.
     pub fn fill(self: SliceMut<T>, value: T) {
-        if self.len == 0 {
+        let n = self.len;
+        if n == 0 {
             return;
         }
-        // A store through the raw pointer frees nothing, so each replaced element is freed first.
-        for i in 0..self.len - 1 {
-            unsafe self.ptr[i].free();
-            unsafe self.ptr[i] = value.clone();
+        for i in 0..n - 1 {
+            self[i] = value.clone();
         }
-        unsafe self.ptr[self.len - 1].free();
-        unsafe self.ptr[self.len - 1] = value;
+        self[n - 1] = value;
     }
 
     /// Overwrite every element with a clone of the same element of `src`; panics on a length mismatch.
@@ -27023,8 +27029,7 @@ extend<T: Clone> SliceMut<T> {
             panic("SliceMut::clone_from_slice: length mismatch");
         }
         for i in 0..self.len {
-            unsafe self.ptr[i].free();
-            unsafe self.ptr[i] = (unsafe src.ptr[i]).clone();
+            self[i] = src[i].clone();
         }
     }
 }

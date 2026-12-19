@@ -125,7 +125,7 @@ extend DefaultHasher as Hasher {
             for k in 0..8usize
                 invariant w == le_word(bytes.view(), i as int, k as int)
             {
-                w = w | (unsafe bytes.ptr[i + k]) as u64 << (8 * k) as u64;
+                w = w | bytes[i + k] as u64 << (8 * k) as u64;
             }
             self.h = hash_mix(self.h, w);
             i += 8;
@@ -135,7 +135,7 @@ extend DefaultHasher as Hasher {
             for k in 0..n - i
                 invariant w == le_word(bytes.view(), i as int, k as int)
             {
-                w = w | (unsafe bytes.ptr[i + k]) as u64 << (8 * k) as u64;
+                w = w | bytes[i + k] as u64 << (8 * k) as u64;
             }
             self.h = hash_mix(self.h, (n - i) as u64 << 56 | w);
         }

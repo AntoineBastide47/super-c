@@ -1055,9 +1055,10 @@ pub unsafe fn sc_bs_cpu_model(buf: *mut char, cap: usize) i32 {
             }
             break;
         }
-        for i in 0..got as usize {
-            let c = unsafe chunk[i];
-            unsafe line[n] = c;
+        let n_got = (got as usize).min(4096);
+        for i in 0..n_got {
+            let c = chunk[i];
+            line[n] = c;
             n += 1;
             if c == b'\n' || n == CPUINFO_LINE {
                 rc = cpu_model_line(line, n, buf, cap);

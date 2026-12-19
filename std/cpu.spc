@@ -288,7 +288,7 @@ extend CpuFeatures {
         panics if false
     {
         let i = f as u64;
-        return i < 128 && (unsafe self.bits[(i / 64) as usize] >> i % 64 & 1) != 0;
+        return i < 128 && (self.bits[(i / 64) as usize] >> i % 64 & 1) != 0;
     }
 
     /// Whether the set holds every feature of `o`.

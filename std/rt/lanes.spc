@@ -41,7 +41,7 @@ extend Msg {
     const fn add(self: &mut Self, s: str) {
         for k in 0..s.len() {
             if self.len < MSG - 1 {
-                unsafe self.b[self.len] = s.byte_at(k) as char;
+                self.b[self.len] = s.byte_at(k) as char;
                 self.len += 1;
             }
         }
@@ -53,18 +53,18 @@ extend Msg {
         let mut i: usize = 20;
         let mut x = v;
         // At most 20 digits.
-        loop {
+        while i > 0 {
             i -= 1;
-            unsafe d[i] = b'0' + (x % 10) as u8;
+            d[i] = b'0' + (x % 10) as u8;
             x /= 10;
             if x == 0 {
                 break;
             }
         }
         for k in i..20 {
-            let c = unsafe d[k];
+            let c = d[k];
             if self.len < MSG - 1 {
-                unsafe self.b[self.len] = c as char;
+                self.b[self.len] = c as char;
                 self.len += 1;
             }
         }
@@ -73,7 +73,12 @@ extend Msg {
     // `self` through the runtime's trap.
     @noreturn
     fn raise(self: &mut Self) {
-        unsafe self.b[self.len] = 0 as char;
+        let pos = if self.len < MSG {
+            self.len
+        } else {
+            MSG - 1
+        };
+        self.b[pos] = 0 as char;
         panic_with(&self.b[0]);
     }
 }

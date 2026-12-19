@@ -20,11 +20,9 @@ import std::simd::matrix;
 /// The squared length of `v`: `fma(v[N-1], v[N-1], .. fma(v[1], v[1], v[0] * v[0]))`.
 pub fn length2_fused<T: Float, const N: usize>(v: Vec<T, N>) T {
     static_assert(N >= 1, "length2_fused of an empty vector");
-    let mut s = unsafe v.e[0] * v.e[0];
+    let mut s = v.e[0] * v.e[0];
     for i in 1..N {
-        unsafe {
-            s = v.e[i].fma(v.e[i], s);
-        }
+        s = v.e[i].fma(v.e[i], s);
     }
     return s;
 }
@@ -189,16 +187,12 @@ extend f64 as LargeElem {
 fn dot_fused<T: Float>(a: []T, b: []T) T {
     let mut acc: [T; 16] = [T::zero(); 16];
     for i in 0..a.len() {
-        unsafe {
-            acc[i % 16] = a[i].fma(b[i], acc[i % 16]);
-        }
+        acc[i % 16] = a[i].fma(b[i], acc[i % 16]);
     }
     let mut w: usize = 8;
     while w >= 1 {
         for j in 0..w {
-            unsafe {
-                acc[j] = acc[j] + acc[j + w];
-            }
+            acc[j] = acc[j] + acc[j + w];
         }
         w /= 2;
     }
@@ -709,11 +703,9 @@ pub fn mul_fused<T: LargeElem + Float, const C: usize, const R: usize, const K: 
     if C * R * K < 32768 {
         for j in 0..K {
             for p in 0..C {
-                unsafe {
-                    let s = b.c[j].e[p];
-                    for i in 0..R {
-                        out.c[j].e[i] = a.c[p].e[i].fma(s, out.c[j].e[i]);
-                    }
+                let s = b.c[j].e[p];
+                for i in 0..R {
+                    out.c[j].e[i] = a.c[p].e[i].fma(s, out.c[j].e[i]);
                 }
             }
         }

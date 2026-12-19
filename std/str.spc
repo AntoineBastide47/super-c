@@ -418,7 +418,7 @@ extend str {
     /// it holds none. The safe form of `from_cstr` for a buffer the program owns.
     pub const fn from_cbuf<'a>(buf: Slice<'a, char>) str<'a> {
         let mut n: usize = 0;
-        while n < buf.len && unsafe buf.ptr[n] != 0 as char {
+        while n < buf.len && buf[n] != 0 as char {
             n += 1;
         }
         return unsafe str::from_raw(buf.ptr as *const u8, n);
@@ -568,7 +568,7 @@ extend str {
             assert utf8_seq_len(bytes.view(), start as int) == 1 by {};
             start = start + 1;
         }
-        let r = str { ptr: unsafe (self.ptr + start), len: self.len - start };
+        let r = self.slice(start, self.len);
         assert utf8_valid_from(self.view(), 0) ==> utf8_valid_from(r.view(), 0) by {
             if utf8_valid_from(self.view(), 0) {
                 assert r.view().skip(0) == self.view().skip(start as int) by {};
@@ -629,7 +629,7 @@ extend str {
         for i in 0..self.len
             invariant count <= i
         {
-            if (unsafe self.ptr[i] & 0xC0) != 0x80 {
+            if (self.byte_at(i) & 0xC0) != 0x80 {
                 count = count + 1;
             }
         }
@@ -1448,7 +1448,7 @@ extend DecDigits {
             let n: i64 = if self.dp >= 9 {
                 27
             } else {
-                unsafe DEC_POW2[self.dp as usize]
+                DEC_POW2[self.dp as usize]
             };
             self.shift(0 - n);
             exp += n;
@@ -1457,7 +1457,7 @@ extend DecDigits {
             let n: i64 = if 0 - self.dp >= 9 {
                 27
             } else {
-                unsafe DEC_POW2[(0 - self.dp) as usize]
+                DEC_POW2[(0 - self.dp) as usize]
             };
             self.shift(n);
             exp -= n;

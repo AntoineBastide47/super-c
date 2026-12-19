@@ -648,7 +648,7 @@ pub const fn strsignal(sig: i32) *mut char {
     } else {
         sig as usize
     };
-    return cast_mut((unsafe SIG_NAMES[i].ptr()) as *const char);
+    return cast_mut(SIG_NAMES[i].ptr() as *const char);
 }
 
 /// Make `func` the handler of `sig`; the previous one, or `SIG_ERR` with EINVAL for a signal out of range,
@@ -678,7 +678,7 @@ pub fn raise(sig: i32) i32 {
         return 0;
     }
     let kind = if sig < 32 {
-        unsafe SIG_DEFAULT[sig as usize]
+        SIG_DEFAULT[sig as usize]
     } else {
         4u8
     };
@@ -2461,9 +2461,9 @@ fn strftime_one(s: &mut [u8; 100], l: &mut usize, f: u8, t: &tm, pad: u8) *const
         number = false;
         if t.tm_wday as u32 <= 6 {
             text = if f == 97 {
-                unsafe ABDAY_NAMES[t.tm_wday as usize].ptr()
+                ABDAY_NAMES[t.tm_wday as usize].ptr()
             } else {
-                unsafe DAY_NAMES[t.tm_wday as usize].ptr()
+                DAY_NAMES[t.tm_wday as usize].ptr()
             };
         }
     } else if f == 104 || f == 98 || f == 66 {
@@ -2471,9 +2471,9 @@ fn strftime_one(s: &mut [u8; 100], l: &mut usize, f: u8, t: &tm, pad: u8) *const
         number = false;
         if t.tm_mon as u32 <= 11 {
             text = if f == 66 {
-                unsafe MONTH_NAMES[t.tm_mon as usize].ptr()
+                MONTH_NAMES[t.tm_mon as usize].ptr()
             } else {
-                unsafe ABMON_NAMES[t.tm_mon as usize].ptr()
+                ABMON_NAMES[t.tm_mon as usize].ptr()
             };
         }
     } else if f == 99 {
@@ -3707,62 +3707,62 @@ pub fn realpath(path: *const char, out: *mut char) *mut char {
     let mut cnt: usize = 0;
     let mut nup: usize = 0;
     let mut check_dir = false;
-    copy(unsafe &mut stack[p], path as *const u8, len + 1);
+    copy(&mut stack[p], path as *const u8, len + 1);
     // Each pass moves one component to `output`, or replaces a link by its target (at most 40 links, as
     // SYMLOOP_MAX allows); the slashes after a component go with it.
     loop {
-        if unsafe stack[p] == 47 {
+        if stack[p] == 47 {
             // A path starting with '/' resets the output; an initial "//" (and no third '/') stays.
             check_dir = false;
             nup = 0;
             q = 0;
-            unsafe output[q] = 47;
+            output[q] = 47;
             q += 1;
             p += 1;
-            if unsafe stack[p] == 47 && unsafe stack[p + 1] != 47 {
-                unsafe output[q] = 47;
+            if stack[p] == 47 && stack[p + 1] != 47 {
+                output[q] = 47;
                 q += 1;
             }
-            p += slash_len(unsafe &stack[p]);
+            p += slash_len(&stack[p]);
             continue;
         }
-        let l0 = chrnul(unsafe &stack[p], 47) as usize - (unsafe &stack[p]) as usize;
+        let l0 = chrnul(&stack[p], 47) as usize - (&stack[p]) as usize;
         let mut l = l0;
         if l == 0 && !check_dir {
             break;
         }
-        if l == 1 && unsafe stack[p] == 46 {
+        if l == 1 && stack[p] == 46 {
             p += l;
-            p += slash_len(unsafe &stack[p]);
+            p += slash_len(&stack[p]);
             continue;
         }
         // The component goes onto the output at once, for readlink, but the output grows past it only
         // once it is known not to be a link.
-        if q != 0 && unsafe output[q - 1] != 47 {
+        if q != 0 && output[q - 1] != 47 {
             if p == 0 {
                 set_errno(ENAMETOOLONG);
                 return null;
             }
             p -= 1;
-            unsafe stack[p] = 47;
+            stack[p] = 47;
             l += 1;
         }
         if q + l >= 4096 {
             set_errno(ENAMETOOLONG);
             return null;
         }
-        copy(unsafe &mut output[q], unsafe &stack[p], l);
-        unsafe output[q + l] = 0;
+        copy(&mut output[q], &stack[p], l);
+        output[q + l] = 0;
         p += l;
         let mut up = false;
         let mut link = true;
-        if l0 == 2 && unsafe stack[p - 2] == 46 && unsafe stack[p - 1] == 46 {
+        if l0 == 2 && stack[p - 2] == 46 && stack[p - 1] == 46 {
             up = true;
             // ".." cancels a known component; with none, it is kept for the working directory.
             if q <= 3 * nup {
                 nup += 1;
                 q += l;
-                p += slash_len(unsafe &stack[p]);
+                p += slash_len(&stack[p]);
                 continue;
             }
             // Components already known to be directories need no readlink for "..".
@@ -3788,11 +3788,11 @@ pub fn realpath(path: *const char, out: *mut char) *mut char {
                 }
                 let ku = k as usize;
                 // Link contents ending in '/' drop the slashes already on the stack.
-                if unsafe stack[ku - 1] == 47 {
-                    p += slash_len(unsafe &stack[p]);
+                if stack[ku - 1] == 47 {
+                    p += slash_len(&stack[p]);
                 }
                 p -= ku;
-                let _ = memmove((unsafe &mut stack[p]) as *mut u8, (&stack[0]) as *const u8, ku);
+                let _ = memmove((&mut stack[p]) as *mut u8, (&stack[0]) as *const u8, ku);
                 continue;
             }
             if unsafe ERRNO != EINVAL {
@@ -3801,22 +3801,22 @@ pub fn realpath(path: *const char, out: *mut char) *mut char {
         }
         check_dir = false;
         if up {
-            while q != 0 && unsafe output[q - 1] != 47 {
+            while q != 0 && output[q - 1] != 47 {
                 q -= 1;
             }
             if q > 1 && (q > 2 || output[0] != 47) {
                 q -= 1;
             }
-            p += slash_len(unsafe &stack[p]);
+            p += slash_len(&stack[p]);
             continue;
         }
         if l0 != 0 {
             q += l;
         }
-        check_dir = unsafe stack[p] != 0;
-        p += slash_len(unsafe &stack[p]);
+        check_dir = stack[p] != 0;
+        p += slash_len(&stack[p]);
     }
-    unsafe output[q] = 0;
+    output[q] = 0;
     if output[0] != 47 {
         if getcwd(((&mut stack[0]) as *mut u8) as *mut char, 4097) == null {
             return null;
@@ -3826,7 +3826,7 @@ pub fn realpath(path: *const char, out: *mut char) *mut char {
         let mut pp: usize = 0;
         while nup > 0 {
             nup -= 1;
-            while l > 1 && unsafe stack[l - 1] != 47 {
+            while l > 1 && stack[l - 1] != 47 {
                 l -= 1;
             }
             if l > 1 {
@@ -3837,15 +3837,15 @@ pub fn realpath(path: *const char, out: *mut char) *mut char {
                 pp += 1;
             }
         }
-        if q - pp != 0 && unsafe stack[l - 1] != 47 {
-            unsafe stack[l] = 47;
+        if q - pp != 0 && stack[l - 1] != 47 {
+            stack[l] = 47;
             l += 1;
         }
         if l + (q - pp) + 1 >= 4096 {
             set_errno(ENAMETOOLONG);
             return null;
         }
-        let _ = memmove((unsafe &mut output[l]) as *mut u8, (unsafe &output[pp]) as *const u8, q - pp + 1);
+        let _ = memmove((&mut output[l]) as *mut u8, (&output[pp]) as *const u8, q - pp + 1);
         copy(&mut output[0], &stack[0], l);
         q = l + q - pp;
     }
@@ -5094,15 +5094,15 @@ pub fn setlocale(cat: i32, name: *const char) *mut char {
             let len = z as usize - p as usize;
             if len <= LOCALE_NAME_MAX {
                 copy(&mut part[0], p, len);
-                unsafe part[len] = 0;
+                part[len] = 0;
                 if unsafe *z != 0 {
                     p = unsafe (z + 1);
                 }
             }
-            unsafe tmp[i] = get_locale(i as i32, &part[0]);
+            tmp[i] = get_locale(i as i32, &part[0]);
         }
         for i in 0..6usize {
-            unsafe LOC_CAT[i] = unsafe tmp[i];
+            unsafe LOC_CAT[i] = tmp[i];
         }
     }
     let mut same: usize = 0;
@@ -5253,7 +5253,7 @@ pub const fn strerror(code: i32) *mut char {
     } else {
         code as usize
     };
-    return cast_mut((unsafe ERR_MSG[i].ptr()) as *const char);
+    return cast_mut(ERR_MSG[i].ptr() as *const char);
 }
 
 // ---- printf --------------------------------------------------------------------------------------------
@@ -5564,7 +5564,7 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
     }
     let r = a;
     let mut z = a;
-    unsafe big[z] = (m >> 24) as u32;
+    big[z] = (m >> 24) as u32;
     z += 1;
     let mut rem = m & 0xFFFFFF;
     let mut den: u32 = 24;
@@ -5572,12 +5572,12 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
         // rem / 2^den times 10^9 = rem * 1953125 / 2^(den - 9).
         let v = rem * 1953125;
         if den <= 9 {
-            unsafe big[z] = (v << 9 - den) as u32;
+            big[z] = (v << 9 - den) as u32;
             z += 1;
             rem = 0;
         } else {
             den -= 9;
-            unsafe big[z] = (v >> den) as u32;
+            big[z] = (v >> den) as u32;
             z += 1;
             rem = v & (1u64 << den) - 1;
         }
@@ -5588,15 +5588,15 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
         let mut d = z;
         while d > a {
             d -= 1;
-            let x = ((unsafe big[d]) as u64 << sh) + carry as u64;
-            unsafe big[d] = (x % 1000000000) as u32;
+            let x = (big[d] as u64 << sh) + carry as u64;
+            big[d] = (x % 1000000000) as u32;
             carry = (x / 1000000000) as u32;
         }
         if carry != 0 {
             a -= 1;
-            unsafe big[a] = carry;
+            big[a] = carry;
         }
-        while z > a && unsafe big[z - 1] == 0 {
+        while z > a && big[z - 1] == 0 {
             z -= 1;
         }
         e2 -= sh as i32;
@@ -5607,15 +5607,15 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
         // musl's count of words worth computing: the precision and long double's 113 / 3 guard digits.
         let need = 1 + (p as usize + 37 + 8) / 9;
         for d in a..z {
-            let rm = unsafe big[d] & (1u32 << sh) - 1;
-            unsafe big[d] = (unsafe big[d] >> sh) + carry;
+            let rm = big[d] & (1u32 << sh) - 1;
+            big[d] = (big[d] >> sh) + carry;
             carry = (1000000000u32 >> sh) * rm;
         }
-        if unsafe big[a] == 0 {
+        if big[a] == 0 {
             a += 1;
         }
         if carry != 0 {
-            unsafe big[z] = carry;
+            big[z] = carry;
             z += 1;
         }
         let b = if (t | 32) == 102 {
@@ -5632,7 +5632,7 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
     if a < z {
         e = (9 * (r as isize - a as isize)) as i32;
         let mut i: u32 = 10;
-        while unsafe big[a] >= i {
+        while big[a] >= i {
             i *= 10;
             e += 1;
         }
@@ -5651,12 +5651,12 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
             i *= 10;
             j += 1;
         }
-        let x = unsafe big[d] % i;
+        let x = big[d] % i;
         // Any significant digits past j?
         if x != 0 || d + 1 != z {
             // musl decides by adding round + small in long double under the current rounding mode, which
             // wasm fixes to nearest-even: up when past half, or at an exact half with an odd kept digit.
-            let odd = (unsafe big[d] / i & 1) != 0 || i == 1000000000 && d > a && (unsafe big[d - 1] & 1) != 0;
+            let odd = (big[d] / i & 1) != 0 || i == 1000000000 && d > a && (big[d - 1] & 1) != 0;
             let up = if x < i / 2 {
                 false
             } else if x == i / 2 && d + 1 == z {
@@ -5664,22 +5664,22 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
             } else {
                 true
             };
-            unsafe big[d] -= x;
+            big[d] -= x;
             if up {
-                unsafe big[d] += i;
+                big[d] += i;
                 let mut dd = d;
-                while unsafe big[dd] > 999999999 {
-                    unsafe big[dd] = 0;
+                while big[dd] > 999999999 {
+                    big[dd] = 0;
                     if dd == a {
                         a -= 1;
-                        unsafe big[a] = 0;
+                        big[a] = 0;
                     }
                     dd -= 1;
-                    unsafe big[dd] += 1;
+                    big[dd] += 1;
                 }
                 e = (9 * (r as isize - a as isize)) as i32;
                 let mut i2: u32 = 10;
-                while unsafe big[a] >= i2 {
+                while big[a] >= i2 {
                     i2 *= 10;
                     e += 1;
                 }
@@ -5689,7 +5689,7 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
             z = d + 1;
         }
     }
-    while z > a && unsafe big[z - 1] == 0 {
+    while z > a && big[z - 1] == 0 {
         z -= 1;
     }
     if (t | 32) == 103 {
@@ -5706,10 +5706,10 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
         if (fl & ALT_FORM) == 0 {
             // Count trailing zeros in the last word.
             let mut tz: i32 = 9;
-            if z > a && unsafe big[z - 1] != 0 {
+            if z > a && big[z - 1] != 0 {
                 tz = 0;
                 let mut i: u32 = 10;
-                while unsafe big[z - 1] % i == 0 {
+                while big[z - 1] % i == 0 {
                     i *= 10;
                     tz += 1;
                 }
@@ -5775,7 +5775,7 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
         }
         let mut d = a;
         while d <= r {
-            let mut s = fmt_u(unsafe big[d], b9);
+            let mut s = fmt_u(big[d], b9);
             if d != a {
                 while s > bufp {
                     s = unsafe (s - 1);
@@ -5792,7 +5792,7 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
             out(o, ".".ptr(), 1);
         }
         while d < z && p > 0 {
-            let mut s = fmt_u(unsafe big[d], b9);
+            let mut s = fmt_u(big[d], b9);
             while s > bufp {
                 s = unsafe (s - 1);
                 unsafe *s = 48;
@@ -5808,7 +5808,7 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
         }
         let mut d = a;
         while d < z && p >= 0 {
-            let mut s = fmt_u(unsafe big[d], b9);
+            let mut s = fmt_u(big[d], b9);
             if s == b9 {
                 s = unsafe (s - 1);
                 unsafe *s = 48;
@@ -6547,7 +6547,7 @@ fn printf_core(o0: *mut Out, fmt: *const char, ap: &mut va_list, nl_arg: *mut Ar
                 return -1;
             }
             ps = st;
-            st = unsafe PF_STATES[(st * 58 + c - 65) as usize];
+            st = PF_STATES[(st * 58 + c - 65) as usize];
             s = unsafe (s + 1);
             if st.wrapping_sub(1) >= S_STOP {
                 break;
@@ -6998,7 +6998,7 @@ fn mb_byte(st: &mut u32, b: u8, wc: &mut i32) i32 {
             set_errno(25);
             return -1;
         }
-        *st = unsafe BITTAB[(b - 0xc2) as usize];
+        *st = BITTAB[(b - 0xc2) as usize];
         return -2;
     }
     let b3 = (b >> 3) as i32;
@@ -7185,12 +7185,12 @@ fn vscan(f: &mut Scan, fmt: *const char, ap0: va_list) i32 {
         if t == 115 || t == 99 || t == 91 {
             if t == 99 || t == 115 {
                 for i in 0..257usize {
-                    unsafe scanset[i] = 255;
+                    scanset[i] = 255;
                 }
                 scanset[0] = 0;
                 if t == 115 {
                     for w in [9u8, 10, 11, 12, 13, 32] {
-                        unsafe scanset[1 + w as usize] = 0;
+                        scanset[1 + w as usize] = 0;
                     }
                 }
             } else {
@@ -7201,7 +7201,7 @@ fn vscan(f: &mut Scan, fmt: *const char, ap0: va_list) i32 {
                     invert = 1;
                 }
                 for i in 0..257usize {
-                    unsafe scanset[i] = invert;
+                    scanset[i] = invert;
                 }
                 scanset[0] = 0;
                 if unsafe p[0] == 45 {
@@ -7220,11 +7220,11 @@ fn vscan(f: &mut Scan, fmt: *const char, ap0: va_list) i32 {
                         let mut c = unsafe *(p - 1);
                         p = unsafe (p + 1);
                         while c < unsafe p[0] {
-                            unsafe scanset[1 + c as usize] = 1 - invert;
+                            scanset[1 + c as usize] = 1 - invert;
                             c += 1;
                         }
                     }
-                    unsafe scanset[1 + (unsafe p[0]) as usize] = 1 - invert;
+                    scanset[1 + (unsafe p[0]) as usize] = 1 - invert;
                     p = unsafe (p + 1);
                 }
                 if failed != 0 {
@@ -7251,7 +7251,7 @@ fn vscan(f: &mut Scan, fmt: *const char, ap0: va_list) i32 {
                 }
                 let mut st: u32 = 0;
                 let mut c = f.get();
-                while unsafe scanset[(c + 1) as usize] != 0 {
+                while scanset[(c + 1) as usize] != 0 {
                     let mut wc: i32 = 0;
                     let r = mb_byte(&mut st, c as u8, &mut wc);
                     if r == -1 {
@@ -7289,7 +7289,7 @@ fn vscan(f: &mut Scan, fmt: *const char, ap0: va_list) i32 {
                     break;
                 }
                 let mut c = f.get();
-                while unsafe scanset[(c + 1) as usize] != 0 {
+                while scanset[(c + 1) as usize] != 0 {
                     unsafe s[i] = c as u8;
                     i += 1;
                     if i == k {
@@ -7309,13 +7309,13 @@ fn vscan(f: &mut Scan, fmt: *const char, ap0: va_list) i32 {
             } else if dest != null {
                 s = dest as *mut u8;
                 let mut c = f.get();
-                while unsafe scanset[(c + 1) as usize] != 0 {
+                while scanset[(c + 1) as usize] != 0 {
                     unsafe s[i] = c as u8;
                     i += 1;
                     c = f.get();
                 }
             } else {
-                while unsafe scanset[(f.get() + 1) as usize] != 0 {}
+                while scanset[(f.get() + 1) as usize] != 0 {}
             }
             f.unget();
             if scnt(f) == 0 || t == 99 && scnt(f) != width as u64 {
@@ -7550,9 +7550,9 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
                 lnz = dc;
             }
             if j != 0 {
-                unsafe x[k] = unsafe x[k] * 10 + (c - 48) as u32;
+                x[k] = x[k] * 10 + (c - 48) as u32;
             } else {
-                unsafe x[k] = (c - 48) as u32;
+                x[k] = (c - 48) as u32;
             }
             j += 1;
             if j == 9 {
@@ -7611,7 +7611,7 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
     // Align an incomplete last word.
     if j != 0 {
         while j < 9 {
-            unsafe x[k] *= 10;
+            x[k] *= 10;
             j += 1;
         }
         k += 1;
@@ -7626,15 +7626,15 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
             return sg * x[0] as f64;
         }
         if rp < 9 {
-            return sg * x[0] as f64 / (unsafe P10S[(8 - rp) as usize]) as f64;
+            return sg * x[0] as f64 / P10S[(8 - rp) as usize] as f64;
         }
         let bitlim = bits - 3 * (rp - 9);
         if bitlim > 30 || x[0] >> bitlim as u32 == 0 {
-            return sg * x[0] as f64 * (unsafe P10S[(rp - 10) as usize]) as f64;
+            return sg * x[0] as f64 * P10S[(rp - 10) as usize] as f64;
         }
     }
     // Drop trailing zeros.
-    while unsafe x[z - 1] == 0 {
+    while x[z - 1] == 0 {
         z -= 1;
     }
     // Align the radix point to a word boundary.
@@ -7644,40 +7644,40 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
         } else {
             rp % 9 + 9
         };
-        let p10 = unsafe P10S[(8 - rpm9) as usize];
+        let p10 = P10S[(8 - rpm9) as usize];
         let mut carry: u32 = 0;
         k = a;
         while k != z {
-            let tmp = unsafe x[k] % p10;
-            unsafe x[k] = unsafe x[k] / p10 + carry;
+            let tmp = x[k] % p10;
+            x[k] = x[k] / p10 + carry;
             carry = 1000000000 / p10 * tmp;
-            if k == a && unsafe x[k] == 0 {
+            if k == a && x[k] == 0 {
                 a = a + 1 & KMASK;
                 rp -= 9;
             }
             k += 1;
         }
         if carry != 0 {
-            unsafe x[z] = carry;
+            x[z] = carry;
             z += 1;
         }
         rp += 9 - rpm9;
     }
     // Upscale until the wanted bits are left of the radix point.
-    while rp < 18 || rp == 18 && unsafe x[a] < TH[0] {
+    while rp < 18 || rp == 18 && x[a] < TH[0] {
         let mut carry: u32 = 0;
         e2 -= 29;
         k = z + KMASK & KMASK;
         loop {
-            let tmp = ((unsafe x[k]) as u64 << 29) + carry as u64;
+            let tmp = (x[k] as u64 << 29) + carry as u64;
             if tmp > 1000000000 {
                 carry = (tmp / 1000000000) as u32;
-                unsafe x[k] = (tmp % 1000000000) as u32;
+                x[k] = (tmp % 1000000000) as u32;
             } else {
                 carry = 0;
-                unsafe x[k] = tmp as u32;
+                x[k] = tmp as u32;
             }
-            if k == (z + KMASK & KMASK) && k != a && unsafe x[k] == 0 {
+            if k == (z + KMASK & KMASK) && k != a && x[k] == 0 {
                 z = k;
             }
             if k == a {
@@ -7690,9 +7690,9 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
             a = a + KMASK & KMASK;
             if a == z {
                 z = z + KMASK & KMASK;
-                unsafe x[z + KMASK & KMASK] |= unsafe x[z];
+                x[z + KMASK & KMASK] |= x[z];
             }
-            unsafe x[a] = carry;
+            x[a] = carry;
         }
     }
     // Downscale until exactly the wanted bits are left of the radix point.
@@ -7703,11 +7703,11 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
         i = 0;
         while i < 2 {
             k = a + i & KMASK;
-            if k == z || unsafe x[k] < unsafe TH[i] {
+            if k == z || x[k] < TH[i] {
                 i = 2;
                 break;
             }
-            if unsafe x[a + i & KMASK] > unsafe TH[i] {
+            if x[a + i & KMASK] > TH[i] {
                 break;
             }
             i += 1;
@@ -7721,10 +7721,10 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
         e2 += sh as i32;
         k = a;
         while k != z {
-            let tmp = unsafe x[k] & (1u32 << sh) - 1;
-            unsafe x[k] = (unsafe x[k] >> sh) + carry;
+            let tmp = x[k] & (1u32 << sh) - 1;
+            x[k] = (x[k] >> sh) + carry;
             carry = (1000000000u32 >> sh) * tmp;
-            if k == a && unsafe x[k] == 0 {
+            if k == a && x[k] == 0 {
                 a = a + 1 & KMASK;
                 i = i.wrapping_sub(1);
                 rp -= 9;
@@ -7733,10 +7733,10 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
         }
         if carry != 0 {
             if (z + 1 & KMASK) != a {
-                unsafe x[z] = carry;
+                x[z] = carry;
                 z = z + 1 & KMASK;
             } else {
-                unsafe x[z + KMASK & KMASK] |= 1;
+                x[z + KMASK & KMASK] |= 1;
             }
         }
     }
@@ -7746,9 +7746,9 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
     while i < 2 {
         if (a + i & KMASK) == z {
             z = z + 1 & KMASK;
-            unsafe x[z + KMASK & KMASK] = 0;
+            x[z + KMASK & KMASK] = 0;
         }
-        y = 1000000000.0 * y + (unsafe x[a + i & KMASK]) as f64;
+        y = 1000000000.0 * y + x[a + i & KMASK] as f64;
         i += 1;
     }
     y *= sg;
@@ -7769,7 +7769,7 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
     }
     // The rest of the decimal input decides the rounding.
     if (a + i & KMASK) != z {
-        let t = unsafe x[a + i & KMASK];
+        let t = x[a + i & KMASK];
         if t < 500000000 && (t != 0 || (a + i + 1 & KMASK) != z) {
             frac += 0.25 * sg;
         } else if t > 500000000 {
@@ -8147,12 +8147,12 @@ fn sift(head0: *mut u8, width: usize, cmp: fn(*const void, *const void) i32, psh
             break;
         }
         if cmp(lf, rt) >= 0 {
-            unsafe ar[i] = lf;
+            ar[i] = lf;
             i += 1;
             head = lf;
             pshift -= 1;
         } else {
-            unsafe ar[i] = rt;
+            ar[i] = rt;
             i += 1;
             head = rt;
             pshift -= 2;
@@ -8189,7 +8189,7 @@ fn trinkle(
                 break;
             }
         }
-        unsafe ar[i] = stepson;
+        ar[i] = stepson;
         i += 1;
         head = stepson;
         let trail = pntz(&p);
@@ -8220,8 +8220,8 @@ pub fn qsort(base: *mut void, n: usize, width: usize, cmp: fn(*const void, *cons
     lp[1] = width;
     let mut i: usize = 2;
     while i < 48 {
-        unsafe lp[i] = unsafe lp[i - 2].wrapping_add(unsafe lp[i - 1]).wrapping_add(width);
-        if unsafe lp[i] >= size {
+        lp[i] = lp[i - 2].wrapping_add(lp[i - 1]).wrapping_add(width);
+        if lp[i] >= size {
             break;
         }
         i += 1;
@@ -8232,7 +8232,7 @@ pub fn qsort(base: *mut void, n: usize, width: usize, cmp: fn(*const void, *cons
             shr2(&mut p, 2);
             pshift += 2;
         } else {
-            if unsafe lp[(pshift - 1) as usize] >= high as usize - head as usize {
+            if lp[(pshift - 1) as usize] >= high as usize - head as usize {
                 trinkle(head, width, cmp, &p, pshift, false, &lp);
             } else {
                 sift(head, width, cmp, pshift, &lp);

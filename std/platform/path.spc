@@ -126,7 +126,7 @@ extend NativePath {
     fn fill(self: &mut NativePath, p: str) bool {
         if p.len() < INLINE_UNITS {
             for i in 0..p.len() {
-                unsafe self.inline[i] = p.byte_at(i);
+                self.inline[i] = p.byte_at(i);
             }
             return true;
         }

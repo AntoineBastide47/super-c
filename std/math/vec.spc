@@ -104,7 +104,7 @@ extend<T: Elem, const N: usize> Vec<T, N> {
         panics if false
     {
         static_assert(I < N && J < N, "swizzle index out of range");
-        return Vec::<T, 2> { e: [unsafe self.e[I], unsafe self.e[J]] };
+        return Vec::<T, 2> { e: [self.e[I], self.e[J]] };
     }
     /// The components `I`, `J`, `K`.
     pub const fn swizzle3<const I: usize, const J: usize, const K: usize>(self: Vec<T, N>) Vec<T, 3>
@@ -112,7 +112,7 @@ extend<T: Elem, const N: usize> Vec<T, N> {
         panics if false
     {
         static_assert(I < N && J < N && K < N, "swizzle index out of range");
-        return Vec::<T, 3> { e: [unsafe self.e[I], unsafe self.e[J], unsafe self.e[K]] };
+        return Vec::<T, 3> { e: [self.e[I], self.e[J], self.e[K]] };
     }
     /// The components `I`, `J`, `K`, `L`.
     pub const fn swizzle4<const I: usize, const J: usize, const K: usize, const L: usize>(self: Vec<T, N>) Vec<T, 4>
@@ -120,7 +120,7 @@ extend<T: Elem, const N: usize> Vec<T, N> {
         panics if false
     {
         static_assert(I < N && J < N && K < N && L < N, "swizzle index out of range");
-        return Vec::<T, 4> { e: [unsafe self.e[I], unsafe self.e[J], unsafe self.e[K], unsafe self.e[L]] };
+        return Vec::<T, 4> { e: [self.e[I], self.e[J], self.e[K], self.e[L]] };
     }
     /// The first M components, M <= N. A longer M is a compile error.
     pub const fn truncate<const M: usize>(self: Vec<T, N>) Vec<T, M>
@@ -128,13 +128,11 @@ extend<T: Elem, const N: usize> Vec<T, N> {
         panics if false
     {
         static_assert(M <= N, "truncate to more components than the vector has");
-        let mut r = Vec::<T, M> { e: [unsafe self.e[0]; M] };
+        let mut r = Vec::<T, M> { e: [self.e[0]; M] };
         for i in 0..M
             invariant forall k in 0..i { r.e[k] == self.e[k] }
         {
-            unsafe {
-                r.e[i] = self.e[i];
-            }
+            r.e[i] = self.e[i];
         }
         return r;
     }
@@ -149,9 +147,7 @@ extend<T: Elem, const N: usize> Vec<T, N> {
             invariant r.e[N] == s
             invariant forall k in 0..i { r.e[k] == self.e[k] }
         {
-            unsafe {
-                r.e[i] = self.e[i];
-            }
+            r.e[i] = self.e[i];
         }
         return r;
     }
@@ -161,21 +157,17 @@ extend<T: Elem, const N: usize> Vec<T, N> {
         ensures |r| forall i in 0..N { r.e[i] == self.e[i] } && forall j in 0..M { r.e[N + j] == b.e[j] }
         panics if false
     {
-        let mut r = Vec::<T, {N + M}> { e: [unsafe b.e[0]; N + M] };
+        let mut r = Vec::<T, {N + M}> { e: [b.e[0]; N + M] };
         for i in 0..N
             invariant forall k in 0..i { r.e[k] == self.e[k] }
         {
-            unsafe {
-                r.e[i] = self.e[i];
-            }
+            r.e[i] = self.e[i];
         }
         for i in 0..M
             invariant forall k in 0..N { r.e[k] == self.e[k] }
             invariant forall k in 0..i { r.e[N + k] == b.e[k] }
         {
-            unsafe {
-                r.e[N + i] = b.e[i];
-            }
+            r.e[N + i] = b.e[i];
         }
         return r;
     }
@@ -193,9 +185,7 @@ extend<T: Scalar, const N: usize> Vec<T, N> {
     pub fn cast<U: Scalar>(self: Vec<T, N>) Vec<U, N> {
         let mut r = Vec::<U, N> { e: [U::zero(); N] };
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i].cast::<U>();
-            }
+            r.e[i] = self.e[i].cast::<U>();
         }
         return r;
     }
@@ -260,12 +250,10 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Gen<T> {
         return N;
     }
     pub const fn at(self: &Vec<T, N>, i: usize) T {
-        return unsafe self.e[i];
+        return self.e[i];
     }
     pub const fn put(self: &mut Vec<T, N>, i: usize, v: T) {
-        unsafe {
-            self.e[i] = v;
-        }
+        self.e[i] = v;
     }
     pub const fn of(v: T) Vec<T, N> {
         return Vec::<T, N> { e: [v; N] };
@@ -427,7 +415,7 @@ extend<T: Elem, const N: usize> Vec<T, N> as Index<T, []T> {
         if i >= N {
             panic_parts(type_info::<Self>().qualified_name, "[i]: index out of bounds");
         }
-        return &unsafe self.e[i];
+        return &self.e[i];
     }
     pub fn index_range(self: &Vec<T, N>, r: Range<usize>) []T {
         let (lo, hi) = range_bounds(r, N, "Vec<T, N>");
@@ -453,7 +441,7 @@ extend<T: Elem, const N: usize> Vec<T, N> as IndexMut<T, []mut T> {
         if i >= N {
             panic_parts(type_info::<Self>().qualified_name, "[i]: index out of bounds");
         }
-        return &mut unsafe self.e[i];
+        return &mut self.e[i];
     }
     pub fn index_range_mut(self: &mut Vec<T, N>, r: Range<usize>) []mut T {
         let (lo, hi) = range_bounds(r, N, "Vec<T, N>");
@@ -467,9 +455,7 @@ extend<const N: usize> Vec<bool, N> as BitAnd {
     pub fn bit_and(self: &Vec<bool, N>, other: &Vec<bool, N>) Vec<bool, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] && other.e[i];
-            }
+            r.e[i] = self.e[i] && other.e[i];
         }
         return r;
     }
@@ -481,9 +467,7 @@ extend<const N: usize> Vec<bool, N> as BitOr {
     pub fn bit_or(self: &Vec<bool, N>, other: &Vec<bool, N>) Vec<bool, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] || other.e[i];
-            }
+            r.e[i] = self.e[i] || other.e[i];
         }
         return r;
     }
@@ -530,13 +514,11 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Neg {
     pub fn neg(self: &Vec<T, N>) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = if N >= 3 {
-                    T::zero() - self.e[i]
-                } else {
-                    -self.e[i]
-                };
-            }
+            r.e[i] = if N >= 3 {
+                T::zero() - self.e[i]
+            } else {
+                -self.e[i]
+            };
         }
         return r;
     }
@@ -547,9 +529,7 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Add {
     pub fn add(self: &Vec<T, N>, other: &Vec<T, N>) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] + other.e[i];
-            }
+            r.e[i] = self.e[i] + other.e[i];
         }
         return r;
     }
@@ -560,9 +540,7 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Sub {
     pub fn sub(self: &Vec<T, N>, other: &Vec<T, N>) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] - other.e[i];
-            }
+            r.e[i] = self.e[i] - other.e[i];
         }
         return r;
     }
@@ -573,9 +551,7 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Mul {
     pub fn mul(self: &Vec<T, N>, other: &Vec<T, N>) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] * other.e[i];
-            }
+            r.e[i] = self.e[i] * other.e[i];
         }
         return r;
     }
@@ -586,9 +562,7 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Div {
     pub fn div(self: &Vec<T, N>, other: &Vec<T, N>) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] / other.e[i];
-            }
+            r.e[i] = self.e[i] / other.e[i];
         }
         return r;
     }
@@ -599,9 +573,7 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Add<T> {
     pub fn add(self: &Vec<T, N>, s: &T) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] + *s;
-            }
+            r.e[i] = self.e[i] + *s;
         }
         return r;
     }
@@ -612,9 +584,7 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Sub<T> {
     pub fn sub(self: &Vec<T, N>, s: &T) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] - *s;
-            }
+            r.e[i] = self.e[i] - *s;
         }
         return r;
     }
@@ -625,9 +595,7 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Mul<T> {
     pub fn mul(self: &Vec<T, N>, s: &T) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] * *s;
-            }
+            r.e[i] = self.e[i] * *s;
         }
         return r;
     }
@@ -638,9 +606,7 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Div<T> {
     pub fn div(self: &Vec<T, N>, s: &T) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] / *s;
-            }
+            r.e[i] = self.e[i] / *s;
         }
         return r;
     }
@@ -651,9 +617,7 @@ extend<T: Scalar, const N: usize> T as Add<Vec<T, N>> {
     pub fn add(self: &T, v: &Vec<T, N>) Vec<T, N> {
         let mut r = *v;
         for i in 0..N {
-            unsafe {
-                r.e[i] = *self + v.e[i];
-            }
+            r.e[i] = *self + v.e[i];
         }
         return r;
     }
@@ -664,9 +628,7 @@ extend<T: Scalar, const N: usize> T as Sub<Vec<T, N>> {
     pub fn sub(self: &T, v: &Vec<T, N>) Vec<T, N> {
         let mut r = *v;
         for i in 0..N {
-            unsafe {
-                r.e[i] = *self - v.e[i];
-            }
+            r.e[i] = *self - v.e[i];
         }
         return r;
     }
@@ -677,9 +639,7 @@ extend<T: Scalar, const N: usize> T as Mul<Vec<T, N>> {
     pub fn mul(self: &T, v: &Vec<T, N>) Vec<T, N> {
         let mut r = *v;
         for i in 0..N {
-            unsafe {
-                r.e[i] = *self * v.e[i];
-            }
+            r.e[i] = *self * v.e[i];
         }
         return r;
     }
@@ -690,9 +650,7 @@ extend<T: Scalar, const N: usize> T as Div<Vec<T, N>> {
     pub fn div(self: &T, v: &Vec<T, N>) Vec<T, N> {
         let mut r = *v;
         for i in 0..N {
-            unsafe {
-                r.e[i] = *self / v.e[i];
-            }
+            r.e[i] = *self / v.e[i];
         }
         return r;
     }
@@ -703,9 +661,7 @@ extend<T: Int, const N: usize> Vec<T, N> as Rem {
     pub fn rem(self: &Vec<T, N>, other: &Vec<T, N>) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] % other.e[i];
-            }
+            r.e[i] = self.e[i] % other.e[i];
         }
         return r;
     }
@@ -716,9 +672,7 @@ extend<T: Int, const N: usize> Vec<T, N> as Rem<T> {
     pub fn rem(self: &Vec<T, N>, s: &T) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] % *s;
-            }
+            r.e[i] = self.e[i] % *s;
         }
         return r;
     }
@@ -729,9 +683,7 @@ extend<T: Int, const N: usize> T as Rem<Vec<T, N>> {
     pub fn rem(self: &T, v: &Vec<T, N>) Vec<T, N> {
         let mut r = *v;
         for i in 0..N {
-            unsafe {
-                r.e[i] = *self % v.e[i];
-            }
+            r.e[i] = *self % v.e[i];
         }
         return r;
     }
@@ -742,9 +694,7 @@ extend<T: Int, const N: usize> Vec<T, N> as BitAnd {
     pub fn bit_and(self: &Vec<T, N>, other: &Vec<T, N>) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] & other.e[i];
-            }
+            r.e[i] = self.e[i] & other.e[i];
         }
         return r;
     }
@@ -755,9 +705,7 @@ extend<T: Int, const N: usize> Vec<T, N> as BitAnd<T> {
     pub fn bit_and(self: &Vec<T, N>, s: &T) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] & *s;
-            }
+            r.e[i] = self.e[i] & *s;
         }
         return r;
     }
@@ -768,9 +716,7 @@ extend<T: Int, const N: usize> T as BitAnd<Vec<T, N>> {
     pub fn bit_and(self: &T, v: &Vec<T, N>) Vec<T, N> {
         let mut r = *v;
         for i in 0..N {
-            unsafe {
-                r.e[i] = *self & v.e[i];
-            }
+            r.e[i] = *self & v.e[i];
         }
         return r;
     }
@@ -781,9 +727,7 @@ extend<T: Int, const N: usize> Vec<T, N> as BitOr {
     pub fn bit_or(self: &Vec<T, N>, other: &Vec<T, N>) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] | other.e[i];
-            }
+            r.e[i] = self.e[i] | other.e[i];
         }
         return r;
     }
@@ -794,9 +738,7 @@ extend<T: Int, const N: usize> Vec<T, N> as BitOr<T> {
     pub fn bit_or(self: &Vec<T, N>, s: &T) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] | *s;
-            }
+            r.e[i] = self.e[i] | *s;
         }
         return r;
     }
@@ -807,9 +749,7 @@ extend<T: Int, const N: usize> T as BitOr<Vec<T, N>> {
     pub fn bit_or(self: &T, v: &Vec<T, N>) Vec<T, N> {
         let mut r = *v;
         for i in 0..N {
-            unsafe {
-                r.e[i] = *self | v.e[i];
-            }
+            r.e[i] = *self | v.e[i];
         }
         return r;
     }
@@ -820,9 +760,7 @@ extend<T: Int, const N: usize> Vec<T, N> as BitXor {
     pub fn bit_xor(self: &Vec<T, N>, other: &Vec<T, N>) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] ^ other.e[i];
-            }
+            r.e[i] = self.e[i] ^ other.e[i];
         }
         return r;
     }
@@ -833,9 +771,7 @@ extend<T: Int, const N: usize> Vec<T, N> as BitXor<T> {
     pub fn bit_xor(self: &Vec<T, N>, s: &T) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] ^ *s;
-            }
+            r.e[i] = self.e[i] ^ *s;
         }
         return r;
     }
@@ -846,9 +782,7 @@ extend<T: Int, const N: usize> T as BitXor<Vec<T, N>> {
     pub fn bit_xor(self: &T, v: &Vec<T, N>) Vec<T, N> {
         let mut r = *v;
         for i in 0..N {
-            unsafe {
-                r.e[i] = *self ^ v.e[i];
-            }
+            r.e[i] = *self ^ v.e[i];
         }
         return r;
     }
@@ -859,9 +793,7 @@ extend<T: Int, const N: usize> Vec<T, N> as BitNot {
     pub fn bit_not(self: &Vec<T, N>) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = ~self.e[i];
-            }
+            r.e[i] = ~self.e[i];
         }
         return r;
     }
@@ -872,9 +804,7 @@ extend<T: Int, const N: usize> Vec<T, N> as Shl<Vec<T, N>> {
     pub fn shl(self: &Vec<T, N>, n: Vec<T, N>) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] << n.e[i];
-            }
+            r.e[i] = self.e[i] << n.e[i];
         }
         return r;
     }
@@ -885,9 +815,7 @@ extend<T: Int, const N: usize> Vec<T, N> as Shl<T> {
     pub fn shl(self: &Vec<T, N>, n: T) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] << n;
-            }
+            r.e[i] = self.e[i] << n;
         }
         return r;
     }
@@ -898,9 +826,7 @@ extend<T: Int, const N: usize> T as Shl<Vec<T, N>> {
     pub fn shl(self: &T, n: Vec<T, N>) Vec<T, N> {
         let mut r = n;
         for i in 0..N {
-            unsafe {
-                r.e[i] = *self << n.e[i];
-            }
+            r.e[i] = *self << n.e[i];
         }
         return r;
     }
@@ -911,9 +837,7 @@ extend<T: Int, const N: usize> Vec<T, N> as Shr<Vec<T, N>> {
     pub fn shr(self: &Vec<T, N>, n: Vec<T, N>) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] >> n.e[i];
-            }
+            r.e[i] = self.e[i] >> n.e[i];
         }
         return r;
     }
@@ -924,9 +848,7 @@ extend<T: Int, const N: usize> Vec<T, N> as Shr<T> {
     pub fn shr(self: &Vec<T, N>, n: T) Vec<T, N> {
         let mut r = *self;
         for i in 0..N {
-            unsafe {
-                r.e[i] = self.e[i] >> n;
-            }
+            r.e[i] = self.e[i] >> n;
         }
         return r;
     }
@@ -937,9 +859,7 @@ extend<T: Int, const N: usize> T as Shr<Vec<T, N>> {
     pub fn shr(self: &T, n: Vec<T, N>) Vec<T, N> {
         let mut r = n;
         for i in 0..N {
-            unsafe {
-                r.e[i] = *self >> n.e[i];
-            }
+            r.e[i] = *self >> n.e[i];
         }
         return r;
     }
@@ -997,9 +917,7 @@ const fn resize<T: Elem, const M: usize, const K: usize>(v: Vec<T, M>, fill: Vec
     let mut r = fill;
     for i in 0..K {
         if i < M {
-            unsafe {
-                r.e[i] = v.e[i];
-            }
+            r.e[i] = v.e[i];
         }
     }
     return r;

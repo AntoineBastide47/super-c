@@ -129,9 +129,7 @@ pub fn shear<T: Scalar>(m: Mat<T, 4, 4>, p: Vec<T, 3>, l_x: Vec<T, 2>, l_y: Vec<
     let s = shear_matrix(p, l_x, l_y, l_z);
     let mut r = m;
     for k in 0..4 {
-        unsafe {
-            r.c[k] = m.c[0] * s.c[k].e[0] + m.c[1] * s.c[k].e[1] + m.c[2] * s.c[k].e[2] + m.c[3] * s.c[k].e[3];
-        }
+        r.c[k] = m.c[0] * s.c[k].e[0] + m.c[1] * s.c[k].e[1] + m.c[2] * s.c[k].e[2] + m.c[3] * s.c[k].e[3];
     }
     return r;
 }
@@ -264,9 +262,7 @@ pub fn decompose<T: Float>(m: Mat<T, 4, 4>) (bool, Vec<T, 3>, Quat<T>, Vec<T, 3>
     }
     for i in 0..4 {
         for j in 0..4 {
-            unsafe {
-                local.c[i].e[j] = local.c[i].e[j] / local.c[3].e[3];
-            }
+            local.c[i].e[j] = local.c[i].e[j] / local.c[3].e[3];
         }
     }
     let mut perspective_matrix = local;
@@ -341,19 +337,18 @@ fn decompose_orientation<T: Float>(rows: [Vec<T, 3>; 3]) Quat<T> {
     if rows[1].e[1].greater(rows[0].e[0]) {
         i = 1;
     }
-    if rows[2].e[2].greater(unsafe rows[i][i]) {
+    if rows[2].e[2].greater(rows[i][i]) {
         i = 2;
     }
     let j = (i + 1) % 3;
     let k = (j + 1) % 3;
-    unsafe {
-        let root = (rows[i][i] - rows[j][j] - rows[k][k] + T::one()).sqrt();
-        q[i] = T::from_f64(0.5) * root;
-        let half_over_root = T::from_f64(0.5) / root;
-        q[j] = half_over_root * (rows[i][j] + rows[j][i]);
-        q[k] = half_over_root * (rows[i][k] + rows[k][i]);
-        q.w = half_over_root * (rows[j][k] - rows[k][j]);
-    }
+    let root = (rows[i][i] - rows[j][j] - rows[k][k] + T::one()).sqrt();
+    q[i] = T::from_f64(0.5) * root;
+    let half_over_root = T::from_f64(0.5) / root;
+    q[j] = half_over_root * (rows[i][j] + rows[j][i]);
+    q[k] = half_over_root * (rows[i][k] + rows[k][i]);
+    q.w = half_over_root * (rows[j][k] - rows[k][j]);
+
     return q;
 }
 

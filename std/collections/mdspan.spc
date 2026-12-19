@@ -610,11 +610,10 @@ const fn dense_shape<const R: usize>(extents: [usize; R], last_fastest: bool) Re
         } else {
             k
         };
-        unsafe {
-            strides[d] = step;
-        }
+        strides[d] = step;
+
         if k + 1 < R {
-            let (next, overflow) = step.overflowing_mul(unsafe extents[d]);
+            let (next, overflow) = step.overflowing_mul(extents[d]);
             if overflow {
                 return Err(Overflow);
             }
@@ -645,9 +644,9 @@ const fn checked_span<const R: usize>(shape: &Shape<R>, len: usize) Result<usize
         invariant last as int == shape_max_off(av(shape.extents), av(shape.strides), k as int)
     {
         non_empty_at(av(shape.extents), R as int, k as int);
-        let extent = unsafe shape.extents[k];
+        let extent = shape.extents[k];
         let (c, count_overflow) = count.overflowing_mul(extent);
-        let (term, term_overflow) = (extent - 1).overflowing_mul(unsafe shape.strides[k]);
+        let (term, term_overflow) = (extent - 1).overflowing_mul(shape.strides[k]);
         let (l, last_overflow) = last.overflowing_add(term);
         if count_overflow || term_overflow || last_overflow {
             return Err(Overflow);
@@ -675,23 +674,21 @@ const fn moving_dims<const R: usize>(shape: &Shape<R>) ([usize; R], [usize; R], 
     for k in 0..R
         invariant n <= k
     {
-        let (e, s) = unsafe (shape.extents[k], shape.strides[k]);
+        let (e, s) = (shape.extents[k], shape.strides[k]);
         if e > 1 && s > 0 {
             let mut j = n;
-            while j > 0 && unsafe strides[j - 1] > s
+            while j > 0 && strides[j - 1] > s
                 invariant j <= n
                 decreases j
             {
-                unsafe {
-                    strides[j] = strides[j - 1];
-                    extents[j] = extents[j - 1];
-                }
+                strides[j] = strides[j - 1];
+                extents[j] = extents[j - 1];
+
                 j -= 1;
             }
-            unsafe {
-                strides[j] = s;
-                extents[j] = e;
-            }
+            strides[j] = s;
+            extents[j] = e;
+
             n += 1;
         }
     }
@@ -706,7 +703,7 @@ extend<const R: usize> Shape<R> {
         if d >= R {
             panic("mdspan: dimension out of range");
         }
-        return unsafe self.extents[d];
+        return self.extents[d];
     }
 
     const fn stride(self: &Shape<R>, d: usize) usize
@@ -716,7 +713,7 @@ extend<const R: usize> Shape<R> {
         if d >= R {
             panic("mdspan: dimension out of range");
         }
-        return unsafe self.strides[d];
+        return self.strides[d];
     }
 
     // True when some extent is 0. Such a shape has no index tuple, and its strides may be any values.
@@ -726,7 +723,7 @@ extend<const R: usize> Shape<R> {
         for k in 0..R
             invariant shape_non_empty(av(self.extents), k as int)
         {
-            if unsafe self.extents[k] == 0 {
+            if self.extents[k] == 0 {
                 non_empty_zero(av(self.extents), k as int, R as int);
                 return true;
             }
@@ -751,7 +748,7 @@ extend<const R: usize> Shape<R> {
             invariant count as int == shape_prod(av(self.extents), k as int)
         {
             prod_positive(av(self.extents), k as int + 1);
-            count *= unsafe self.extents[k];
+            count *= self.extents[k];
         }
         prod_positive(av(self.extents), R as int);
         return count;
@@ -780,8 +777,8 @@ extend<const R: usize> Shape<R> {
             invariant shape_in_bounds(av(self.extents), av(idx), k as int)
             invariant offset as int == shape_offset_sum(av(self.strides), av(idx), k as int)
         {
-            let i = unsafe idx[k];
-            if i >= unsafe self.extents[k] {
+            let i = idx[k];
+            if i >= self.extents[k] {
                 in_bounds_fail(av(self.extents), av(idx), k as int, R as int);
                 panic("mdspan: index out of bounds");
             }
@@ -789,7 +786,7 @@ extend<const R: usize> Shape<R> {
             arith::mul_le(i as int, self.extents[k] as int - 1, self.strides[k] as int);
             offset_le_max(av(self.extents), av(self.strides), av(idx), k as int + 1);
             max_off_nonneg(av(self.extents), av(self.strides), k as int + 1);
-            offset += i * unsafe self.strides[k];
+            offset += i * self.strides[k];
         }
         offset_le_max(av(self.extents), av(self.strides), av(idx), R as int);
         return offset;
@@ -820,8 +817,8 @@ extend<const R: usize> Shape<R> {
             invariant shape_in_bounds(av(self.extents), av(idx), k as int)
             invariant offset as int == shape_offset_sum(av(self.strides), av(idx), k as int)
         {
-            let i = unsafe idx[k];
-            if i >= unsafe self.extents[k] {
+            let i = idx[k];
+            if i >= self.extents[k] {
                 in_bounds_fail(av(self.extents), av(idx), k as int, R as int);
                 return None;
             }
@@ -829,7 +826,7 @@ extend<const R: usize> Shape<R> {
             arith::mul_le(i as int, self.extents[k] as int - 1, self.strides[k] as int);
             offset_le_max(av(self.extents), av(self.strides), av(idx), k as int + 1);
             max_off_nonneg(av(self.extents), av(self.strides), k as int + 1);
-            offset += i * unsafe self.strides[k];
+            offset += i * self.strides[k];
         }
         offset_le_max(av(self.extents), av(self.strides), av(idx), R as int);
         return Some(offset);
@@ -855,14 +852,14 @@ extend<const R: usize> Shape<R> {
             return true;
         }
         for k in 0..R {
-            if unsafe self.extents[k] > 1 && unsafe self.strides[k] == 0 {
+            if self.extents[k] > 1 && self.strides[k] == 0 {
                 return false;
             }
         }
         let (strides, extents, n) = moving_dims(self);
         for k in 1..n {
-            let (reach, overflow) = unsafe strides[k - 1].overflowing_mul(extents[k - 1]);
-            if overflow || unsafe strides[k] < reach {
+            let (reach, overflow) = strides[k - 1].overflowing_mul(extents[k - 1]);
+            if overflow || strides[k] < reach {
                 return false;
             }
         }
@@ -879,10 +876,10 @@ extend<const R: usize> Shape<R> {
         let (strides, extents, n) = moving_dims(self);
         let mut reach: usize = 1;
         for k in 0..n {
-            if unsafe strides[k] != reach {
+            if strides[k] != reach {
                 return false;
             }
-            let (next, overflow) = unsafe strides[k].overflowing_mul(extents[k]);
+            let (next, overflow) = strides[k].overflowing_mul(extents[k]);
             if overflow {
                 return false;
             }
@@ -903,13 +900,12 @@ extend<const R: usize> Shape<R> {
         if d >= R {
             panic("mdspan::slice_dim: dimension out of range");
         }
-        if lo > hi || hi > unsafe self.extents[d] {
+        if lo > hi || hi > self.extents[d] {
             panic("mdspan::slice_dim: range out of bounds");
         }
         let mut out = *self;
-        unsafe {
-            out.extents[d] = hi - lo;
-        }
+        out.extents[d] = hi - lo;
+
         if out.is_empty() {
             max_off_nonneg(av(self.extents), av(self.strides), R as int);
             return (out, 0);
@@ -947,7 +943,7 @@ extend<const R: usize> Shape<R> {
         );
         max_off_term(av(self.extents), av(self.strides), d as int);
         arith::mul_le(lo as int, self.extents[d] as int - 1, self.strides[d] as int);
-        return (out, lo * unsafe self.strides[d]);
+        return (out, lo * self.strides[d]);
     }
 
     // `self` without dimension `d`, at index `i` of it, and the offset of that hyperplane (0 when empty).
@@ -962,7 +958,7 @@ extend<const R: usize> Shape<R> {
         if d >= R {
             panic("mdspan::fix: dimension out of range");
         }
-        if i >= unsafe self.extents[d] {
+        if i >= self.extents[d] {
             panic("mdspan::fix: index out of bounds");
         }
         let mut out = Shape::<{R - 1}> { extents: [0; R - 1], strides: [0; R - 1] };
@@ -985,10 +981,9 @@ extend<const R: usize> Shape<R> {
             if k != d {
                 ghost let pe = av(out.extents);
                 ghost let ps = av(out.strides);
-                unsafe {
-                    out.extents[j] = self.extents[k];
-                    out.strides[j] = self.strides[k];
-                }
+                out.extents[j] = self.extents[k];
+                out.strides[j] = self.strides[k];
+
                 fixed_match_keep(
                     av(self.extents),
                     av(self.strides),
@@ -1021,7 +1016,7 @@ extend<const R: usize> Shape<R> {
         );
         max_off_term(av(self.extents), av(self.strides), d as int);
         arith::mul_le(i as int, self.extents[d] as int - 1, self.strides[d] as int);
-        return (out, i * unsafe self.strides[d]);
+        return (out, i * self.strides[d]);
     }
 
     // The required span size: 0 without elements, else the largest offset plus one. Fits `usize` by the
@@ -1040,7 +1035,7 @@ extend<const R: usize> Shape<R> {
             non_empty_at(av(self.extents), R as int, k as int);
             max_off_term(av(self.extents), av(self.strides), k as int);
             max_off_nonneg(av(self.extents), av(self.strides), k as int + 1);
-            last += (unsafe self.extents[k] - 1) * unsafe self.strides[k];
+            last += (self.extents[k] - 1) * self.strides[k];
         }
         return last + 1;
     }
@@ -1215,7 +1210,7 @@ extend<'a, T, const R: usize> MdSpan<'a, T, R> {
         panics if !shape_in_bounds(av(self.shape.extents), av(idx), R as int)
     {
         let offset = self.shape.offset(idx);
-        return unsafe &*(self.data.ptr + offset);
+        return &self.data[offset];
     }
 
     /// The element at `idx`, or None when an index is not below its extent.
@@ -1223,7 +1218,7 @@ extend<'a, T, const R: usize> MdSpan<'a, T, R> {
         ensures |r| r.is_some() == shape_in_bounds(av(self.shape.extents), av(idx), R as int)
     {
         if let Some(offset) = self.shape.offset_checked(idx) {
-            return Some(unsafe &*(self.data.ptr + offset));
+            return Some(&self.data[offset]);
         }
         return None;
     }
@@ -1266,10 +1261,9 @@ extend<'a, T, const R: usize> MdSpan<'a, T, R> {
             non_empty_at(av(self.shape.extents), R as int, k as int);
             ghost let pf = av(*front);
             ghost let pb = av(*back);
-            unsafe {
-                front[k] = 0;
-                back[k] = self.shape.extents[k] - 1;
-            }
+            front[k] = 0;
+            back[k] = self.shape.extents[k] - 1;
+
             in_bounds_keep(av(self.shape.extents), pf, av(*front), k as int);
             in_bounds_keep(av(self.shape.extents), pb, av(*back), k as int);
         }
@@ -1288,13 +1282,13 @@ extend<'a, T, const R: usize> MdSpan<'a, T, R> {
         if left > 0 {
             max_off_nonneg(av(self.shape.extents), av(self.shape.strides), R as int);
             if R > 0 {
-                step = unsafe self.shape.strides[R - 1];
+                step = self.shape.strides[R - 1];
                 while outer > 0
                     invariant outer <= R && run_len > 0 && run_len <= left
                     decreases outer
                 {
                     non_empty_at(av(self.shape.extents), R as int, outer as int - 1);
-                    let (e, s) = unsafe (self.shape.extents[outer - 1], self.shape.strides[outer - 1]);
+                    let (e, s) = (self.shape.extents[outer - 1], self.shape.strides[outer - 1]);
                     let (reach, overflow) = step.overflowing_mul(run_len);
                     if e > 1 && (overflow || s != reach) {
                         break;
@@ -1475,7 +1469,7 @@ extend<'a, T, const R: usize> MdSpanMut<'a, T, R> {
         panics if !shape_in_bounds(av(self.shape.extents), av(idx), R as int)
     {
         let offset = self.shape.offset(idx);
-        return &unsafe self.data.ptr[offset];
+        return &self.data[offset];
     }
 
     /// The element at `idx`, writable. Panics: an index is not below its extent.
@@ -1483,7 +1477,7 @@ extend<'a, T, const R: usize> MdSpanMut<'a, T, R> {
         panics if !shape_in_bounds(av(self.shape.extents), av(idx), R as int)
     {
         let offset = self.shape.offset(idx);
-        return &mut unsafe self.data.ptr[offset];
+        return &mut self.data[offset];
     }
 
     /// The element at `idx`, writable, or None when an index is not below its extent.
@@ -1491,7 +1485,7 @@ extend<'a, T, const R: usize> MdSpanMut<'a, T, R> {
         ensures |r| r.is_some() == shape_in_bounds(av(self.shape.extents), av(idx), R as int)
     {
         if let Some(offset) = self.shape.offset_checked(idx) {
-            return Some(&mut unsafe self.data.ptr[offset]);
+            return Some(&mut self.data[offset]);
         }
         return None;
     }
@@ -1578,20 +1572,18 @@ extend<'a, T, const R: usize> MdIter<'a, T, R> as Iterator<&'a T> {
             {
                 d -= 1;
                 in_bounds_at(av(self.shape.extents), av(self.front), self.outer as int, d as int);
-                let (i, e, s) = unsafe (self.front[d], self.shape.extents[d], self.shape.strides[d]);
+                let (i, e, s) = (self.front[d], self.shape.extents[d], self.shape.strides[d]);
                 ghost let prev = av(self.front);
                 if i + 1 < e {
-                    unsafe {
-                        self.front[d] = i + 1;
-                    }
+                    self.front[d] = i + 1;
+
                     in_bounds_set(av(self.shape.extents), prev, av(self.front), d as int, self.outer as int);
                     offset = offset.wrapping_add(s);
                     break;
                 }
                 offset = offset.wrapping_sub(i.wrapping_mul(s));
-                unsafe {
-                    self.front[d] = 0;
-                }
+                self.front[d] = 0;
+
                 in_bounds_set(av(self.shape.extents), prev, av(self.front), d as int, self.outer as int);
             }
             self.front_offset = offset;
@@ -1633,20 +1625,18 @@ extend<'a, T, const R: usize> MdIter<'a, T, R> as DoubleEndedIterator<&'a T> {
             {
                 d -= 1;
                 in_bounds_at(av(self.shape.extents), av(self.back), self.outer as int, d as int);
-                let (i, e, s) = unsafe (self.back[d], self.shape.extents[d], self.shape.strides[d]);
+                let (i, e, s) = (self.back[d], self.shape.extents[d], self.shape.strides[d]);
                 ghost let prev = av(self.back);
                 if i > 0 {
-                    unsafe {
-                        self.back[d] = i - 1;
-                    }
+                    self.back[d] = i - 1;
+
                     in_bounds_set(av(self.shape.extents), prev, av(self.back), d as int, self.outer as int);
                     offset = offset.wrapping_sub(s);
                     break;
                 }
                 offset = offset.wrapping_add((e - 1).wrapping_mul(s));
-                unsafe {
-                    self.back[d] = e - 1;
-                }
+                self.back[d] = e - 1;
+
                 in_bounds_set(av(self.shape.extents), prev, av(self.back), d as int, self.outer as int);
             }
             self.back_offset = offset;
@@ -1672,13 +1662,13 @@ unsafe extend<'a, T: Sync, const R: usize> MdIter<'a, T, R> as Send {}
 unsafe extend<'a, T: Sync, const R: usize> MdIter<'a, T, R> as Sync {}
 
 // Appends dimension `d` and the ones after it of the elements from `offset` as nested lists.
-fn fmt_dim<T: Format>(out: &mut String, ptr: *const T, shape: []usize, strides: []usize, d: usize, offset: usize)
+fn fmt_dim<T: Format>(out: &mut String, data: []T, shape: []usize, strides: []usize, d: usize, offset: usize)
     requires d <= shape.len && shape.len == strides.len
     panics if true
     decreases shape.len - d
 {
     if d == shape.len {
-        let s = unsafe ptr[offset].fmt();
+        let s = data[offset].fmt();
         out.push_string(&s);
         return;
     }
@@ -1687,7 +1677,7 @@ fn fmt_dim<T: Format>(out: &mut String, ptr: *const T, shape: []usize, strides: 
         if i > 0 {
             out.push_str(", ");
         }
-        fmt_dim(out, ptr, shape, strides, d + 1, offset + i * strides[d]);
+        fmt_dim(out, data, shape, strides, d + 1, offset + i * strides[d]);
     }
     out.push_str("]");
 }
@@ -1703,7 +1693,7 @@ extend<'a, T: Format, const R: usize> MdSpan<'a, T, R> as Format {
         } else {
             self.shape.strides
         };
-        fmt_dim(&mut out, self.data.ptr, self.shape.extents, strides, 0, 0);
+        fmt_dim(&mut out, self.data, self.shape.extents, strides, 0, 0);
         return out;
     }
 }

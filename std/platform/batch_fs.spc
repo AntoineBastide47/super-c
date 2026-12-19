@@ -75,7 +75,7 @@ static mut G_BATCH: BatchRing = BatchRing {
 
 // Pack `paths[base..base+k]` as NUL-terminated C strings inside `arena`, recording each byte offset in `poffs`.
 @platform(linux)
-fn pack_cpaths(paths: &Vector<String>, base: usize, k: usize, arena: &mut Vector<u8>, poffs: *mut usize) {
+fn pack_cpaths(paths: &Vector<String>, base: usize, k: usize, arena: &mut Vector<u8>, poffs: []mut usize) {
     arena.clear();
     let mut tot: usize = 0;
     for i in 0..k {
@@ -83,7 +83,7 @@ fn pack_cpaths(paths: &Vector<String>, base: usize, k: usize, arena: &mut Vector
     }
     arena.reserve(tot);
     for i in 0..k {
-        unsafe poffs[i] = arena.len();
+        poffs[i] = arena.len();
         let s = paths.at(base + i).as_str();
         for j in 0..s.len() {
             arena.push(s.byte_at(j));
@@ -156,7 +156,7 @@ pub fn active() bool {
 
 // Submit all queued SQEs on `r` and reap exactly `expected` CQEs, storing `cqe.res` into `res[user_data]`.
 @platform(linux)
-unsafe fn flush_and_reap(r: *mut sc_uring::Uring, expected: usize, res: *mut i32, max_idx: usize) {
+fn flush_and_reap(r: &mut sc_uring::Uring, expected: usize, res: []mut i32) {
     let mut got: usize = 0;
     let mut cqe = unsafe Reflect::zeroed::<sc_uring::IoUringCqe>();
     let mut first = true;
@@ -168,8 +168,8 @@ unsafe fn flush_and_reap(r: *mut sc_uring::Uring, expected: usize, res: *mut i32
         }
         while unsafe sc_uring::sc_uring_peek_cqe(r, &mut cqe) {
             let idx = cqe.user_data as usize;
-            if idx < max_idx {
-                unsafe res[idx] = cqe.res;
+            if idx < res.len() {
+                res[idx] = cqe.res;
             }
             got = got + 1;
         }
@@ -180,10 +180,10 @@ unsafe fn flush_and_reap(r: *mut sc_uring::Uring, expected: usize, res: *mut i32
 }
 
 @platform(linux)
-unsafe fn close_batch(r: *mut sc_uring::Uring, fds: *const i32, count: usize) {
+fn close_batch(r: &mut sc_uring::Uring, fds: []i32, count: usize) {
     let mut submitted: usize = 0;
     for i in 0..count {
-        let fd = unsafe fds[i];
+        let fd = fds[i];
         if fd < 0 {
             continue;
         }
@@ -201,7 +201,7 @@ unsafe fn close_batch(r: *mut sc_uring::Uring, fds: *const i32, count: usize) {
     }
     if submitted > 0 {
         let mut dummy: [i32; BATCH_CHUNK] = [0; BATCH_CHUNK];
-        unsafe flush_and_reap(r, submitted, &mut dummy[0], BATCH_CHUNK);
+        flush_and_reap(r, submitted, dummy);
     }
 }
 
@@ -232,7 +232,7 @@ pub fn stat_exists(paths: &Vector<String>, out_ok: &mut Vector<bool>) bool {
         } else {
             BATCH_CHUNK
         };
-        pack_cpaths(paths, base, k, &mut arena, &mut poffs[0]);
+        pack_cpaths(paths, base, k, &mut arena, poffs);
         let abase = arena.as_ptr() as usize;
         for i in 0..k {
             res[i] = -1;
@@ -252,7 +252,7 @@ pub fn stat_exists(paths: &Vector<String>, out_ok: &mut Vector<bool>) bool {
                 (*sqe).user_data = i as u64;
             }
         }
-        unsafe flush_and_reap(r, k, &mut res[0], BATCH_CHUNK);
+        flush_and_reap(r, k, res);
         for i in 0..k {
             out_ok.set(base + i, res[i] == 0);
         }
@@ -300,7 +300,7 @@ pub fn read_files(paths: &Vector<String>, out_ok: &mut Vector<bool>, out_data: &
         } else {
             BATCH_CHUNK
         };
-        pack_cpaths(paths, base, k, &mut arena, &mut poffs[0]);
+        pack_cpaths(paths, base, k, &mut arena, poffs);
         let abase = arena.as_ptr() as usize;
         // Phase 1: OPENAT
         for i in 0..k {
@@ -316,7 +316,7 @@ pub fn read_files(paths: &Vector<String>, out_ok: &mut Vector<bool>, out_data: &
                 (*sqe).user_data = i as u64;
             }
         }
-        unsafe flush_and_reap(r, k, &mut fds[0], BATCH_CHUNK);
+        flush_and_reap(r, k, fds);
 
         // Phase 2: STATX on opened fds
         let mut n_stat: usize = 0;
@@ -341,7 +341,7 @@ pub fn read_files(paths: &Vector<String>, out_ok: &mut Vector<bool>, out_data: &
             n_stat = n_stat + 1;
         }
         if n_stat > 0 {
-            unsafe flush_and_reap(r, n_stat, &mut res[0], BATCH_CHUNK);
+            flush_and_reap(r, n_stat, res);
         }
 
         // Allocate buffers and mark empty regular files done immediately.
@@ -396,7 +396,7 @@ pub fn read_files(paths: &Vector<String>, out_ok: &mut Vector<bool>, out_data: &
             if submitted == 0 {
                 break;
             }
-            unsafe flush_and_reap(r, submitted, &mut res[0], BATCH_CHUNK);
+            flush_and_reap(r, submitted, res);
             active_reads = 0;
             for i in 0..k {
                 if fds[i] < 0 || sizes[i] == 0 || offs[i] >= sizes[i] {
@@ -423,7 +423,7 @@ pub fn read_files(paths: &Vector<String>, out_ok: &mut Vector<bool>, out_data: &
         }
 
         // Phase 4: CLOSE all opened fds in one enter
-        unsafe close_batch(r, &fds[0], k);
+        close_batch(r, fds, k);
         base = base + k;
     }
     unsafe sc_runtime::sc_rt_spin_unlock(&mut (*b).spin);
@@ -450,28 +450,28 @@ fn parent_slice_len(path: str) usize {
 // Batch-write `lens[i]` bytes from `ptrs[i]` into `open_paths[i]` (creating parent dirs on ENOENT).
 // Only indices with `mask[i] != 0` are written; sets `ok[i] = 1` on success, `-1` on error.
 @platform(linux)
-unsafe fn write_chunk(
-    r: *mut sc_uring::Uring,
+fn write_chunk(
+    r: &mut sc_uring::Uring,
     open_paths: &Vector<String>,
     base: usize,
     k: usize,
     ptrs: &Vector<usize>,
     lens: &Vector<usize>,
-    mask: *const i32,
-    ok: *mut i32,
+    mask: []i32,
+    ok: []mut i32,
 ) {
     let mut fds: [i32; BATCH_CHUNK] = [-1; BATCH_CHUNK];
     let mut offs: [usize; BATCH_CHUNK] = [0; BATCH_CHUNK];
     let mut res: [i32; BATCH_CHUNK] = [-1; BATCH_CHUNK];
     let mut poffs: [usize; BATCH_CHUNK] = [0; BATCH_CHUNK];
     let mut arena = Vector::<u8>::with_capacity(k * 64);
-    pack_cpaths(open_paths, base, k, &mut arena, &mut poffs[0]);
+    pack_cpaths(open_paths, base, k, &mut arena, poffs);
     let abase = arena.as_ptr() as usize;
     let mut n_open: usize = 0;
     for i in 0..k {
         fds[i] = -1;
         offs[i] = 0;
-        if unsafe mask[i] == 0 {
+        if mask[i] == 0 {
             continue;
         }
         let sqe = unsafe sc_uring::sc_uring_get_sqe(r);
@@ -489,12 +489,12 @@ unsafe fn write_chunk(
     if n_open == 0 {
         return;
     }
-    unsafe flush_and_reap(r, n_open, &mut fds[0], BATCH_CHUNK);
+    flush_and_reap(r, n_open, fds);
 
     // Retry any ENOENT after creating missing parent directories.
     let mut n_retry: usize = 0;
     for i in 0..k {
-        if unsafe mask[i] == 0 || fds[i] != ENOENT_NEG {
+        if mask[i] == 0 || fds[i] != ENOENT_NEG {
             continue;
         }
         let p = open_paths.at(base + i).as_str();
@@ -515,20 +515,20 @@ unsafe fn write_chunk(
         }
     }
     if n_retry > 0 {
-        unsafe flush_and_reap(r, n_retry, &mut fds[0], BATCH_CHUNK);
+        flush_and_reap(r, n_retry, fds);
     }
 
     let mut active_writes: usize = 0;
     for i in 0..k {
-        if unsafe mask[i] == 0 {
+        if mask[i] == 0 {
             continue;
         }
         if fds[i] < 0 {
-            unsafe ok[i] = -1;
+            ok[i] = -1;
             continue;
         }
         if lens[base + i] == 0 {
-            unsafe ok[i] = 1;
+            ok[i] = 1;
         } else {
             active_writes = active_writes + 1;
         }
@@ -538,7 +538,7 @@ unsafe fn write_chunk(
     while active_writes > 0 && rounds < 64 {
         let mut submitted: usize = 0;
         for i in 0..k {
-            if unsafe mask[i] == 0 || fds[i] < 0 || offs[i] >= lens[base + i] {
+            if mask[i] == 0 || fds[i] < 0 || offs[i] >= lens[base + i] {
                 continue;
             }
             let rem = lens[base + i] - offs[i];
@@ -563,28 +563,28 @@ unsafe fn write_chunk(
         if submitted == 0 {
             break;
         }
-        unsafe flush_and_reap(r, submitted, &mut res[0], BATCH_CHUNK);
+        flush_and_reap(r, submitted, res);
         active_writes = 0;
         for i in 0..k {
-            if unsafe mask[i] == 0 || fds[i] < 0 || offs[i] >= lens[base + i] {
+            if mask[i] == 0 || fds[i] < 0 || offs[i] >= lens[base + i] {
                 continue;
             }
             if res[i] > 0 {
                 offs[i] = offs[i] + res[i] as usize;
                 if offs[i] >= lens[base + i] {
-                    unsafe ok[i] = 1;
+                    ok[i] = 1;
                 } else {
                     active_writes = active_writes + 1;
                 }
             } else {
-                unsafe ok[i] = -1;
+                ok[i] = -1;
                 offs[i] = lens[base + i];
             }
         }
         rounds = rounds + 1;
     }
 
-    unsafe close_batch(r, &fds[0], k);
+    close_batch(r, fds, k);
 }
 
 /// Publish `paths[i]` with `lens[i]` bytes at `ptrs[i]` via batched `io_uring`, preserving the
@@ -620,7 +620,7 @@ pub fn publish_files(paths: &Vector<String>, ptrs: &Vector<usize>, lens: &Vector
         } else {
             BATCH_CHUNK
         };
-        pack_cpaths(paths, base, k, &mut arena, &mut poffs[0]);
+        pack_cpaths(paths, base, k, &mut arena, poffs);
         let abase = arena.as_ptr() as usize;
         // Phase 1: STATX existing targets to skip opening/reading missing or different-sized files.
         for i in 0..k {
@@ -639,7 +639,7 @@ pub fn publish_files(paths: &Vector<String>, ptrs: &Vector<usize>, lens: &Vector
                 (*sqe).user_data = i as u64;
             }
         }
-        unsafe flush_and_reap(r, k, &mut res[0], BATCH_CHUNK);
+        flush_and_reap(r, k, res);
 
         // Phase 2: for same-size regular files, batch OPENAT + READ + CLOSE and compare bytes.
         let mut n_cmp: usize = 0;
@@ -665,7 +665,7 @@ pub fn publish_files(paths: &Vector<String>, ptrs: &Vector<usize>, lens: &Vector
             }
         }
         if n_cmp > 0 {
-            unsafe flush_and_reap(r, n_cmp, &mut rfds[0], BATCH_CHUNK);
+            flush_and_reap(r, n_cmp, rfds);
             let mut offs: [usize; BATCH_CHUNK] = [0; BATCH_CHUNK];
             let mut active_r: usize = 0;
             for i in 0..k {
@@ -706,7 +706,7 @@ pub fn publish_files(paths: &Vector<String>, ptrs: &Vector<usize>, lens: &Vector
                 if sub == 0 {
                     break;
                 }
-                unsafe flush_and_reap(r, sub, &mut res[0], BATCH_CHUNK);
+                flush_and_reap(r, sub, res);
                 active_r = 0;
                 for i in 0..k {
                     if rfds[i] < 0 || offs[i] >= lens[base + i] {
@@ -723,7 +723,7 @@ pub fn publish_files(paths: &Vector<String>, ptrs: &Vector<usize>, lens: &Vector
                 }
                 rounds = rounds + 1;
             }
-            unsafe close_batch(r, &rfds[0], k);
+            close_batch(r, rfds, k);
             for i in 0..k {
                 if rfds[i] >= 0 && offs[i] == lens[base + i] {
                     let src = ptr::from_addr_mut::<void>(ptrs[base + i]) as *const void;
@@ -737,7 +737,7 @@ pub fn publish_files(paths: &Vector<String>, ptrs: &Vector<usize>, lens: &Vector
         }
 
         // Phase 3: write all changed/new files in one batch.
-        unsafe write_chunk(r, paths, base, k, ptrs, lens, &need_write[0], &mut w_ok[0]);
+        write_chunk(r, paths, base, k, ptrs, lens, need_write, w_ok);
         for i in 0..k {
             if need_write[i] != 0 {
                 out_rc.set(base + i, w_ok[i]);
@@ -789,7 +789,7 @@ pub fn write_files_atomic(
             mask[i] = 1;
             w_ok[i] = -1;
         }
-        unsafe write_chunk(r, tmp_paths, base, k, ptrs, lens, &mask[0], &mut w_ok[0]);
+        write_chunk(r, tmp_paths, base, k, ptrs, lens, mask, w_ok);
         for i in 0..k {
             if w_ok[i] == 1 {
                 if fs::rename(tmp_paths.at(base + i).as_str(), dst_paths.at(base + i).as_str()).is_ok() {

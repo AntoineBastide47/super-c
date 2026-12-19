@@ -76,7 +76,7 @@ extend<T, const N: usize> StaticVector<T, N> {
         if index >= self.len {
             panic("StaticVector::at: index out of bounds");
         }
-        return &unsafe self.data[index];
+        return &self.data[index];
     }
 
     /// Unchecked element access: the caller PROVES `index < len` (hot loops with an established
@@ -90,7 +90,7 @@ extend<T, const N: usize> StaticVector<T, N> {
         if index >= self.len {
             return None;
         }
-        return Some(&unsafe self.data[index]);
+        return Some(&self.data[index]);
     }
 
     /// Panics when `index >= len`. Frees the replaced element, then takes ownership of `value`.
@@ -114,13 +114,13 @@ extend<T, const N: usize> StaticVector<T, N> {
         if self.len == 0 {
             return None;
         }
-        return Some(&unsafe self.data[self.len - 1]);
+        return Some(&self.data[self.len - 1]);
     }
 
     /// Frees every live element (len becomes 0); the inline slots themselves have nothing to release.
     pub const fn clear(self: &mut StaticVector<T, N>) {
         for i in 0..self.len {
-            unsafe self.data[i].free();
+            self.data[i].free();
         }
         self.len = 0;
     }
@@ -129,7 +129,7 @@ extend<T, const N: usize> StaticVector<T, N> {
     pub const fn truncate(self: &mut StaticVector<T, N>, new_len: usize) {
         if new_len < self.len {
             for i in new_len..self.len {
-                unsafe self.data[i].free();
+                self.data[i].free();
             }
             self.len = new_len;
         }
@@ -223,7 +223,7 @@ extend<T, const N: usize> StaticVector<T, N> {
     pub const fn find<F: fn(&T) bool>(self: &StaticVector<T, N>, pred: F) Option<&T> {
         for i in 0..self.len {
             if pred(self.at(i)) {
-                return Some(&unsafe self.data[i]);
+                return Some(&self.data[i]);
             }
         }
         return None;
@@ -241,13 +241,13 @@ extend<T, const N: usize> StaticVector<T, N> {
         for i in 0..n
             invariant self.len == 0 && w <= i && i <= n && n <= N
         {
-            if pred(&unsafe self.data[i]) {
+            if pred(&self.data[i]) {
                 if w != i {
                     unsafe self.data[w] = unsafe self.data[i];
                 }
                 w = w + 1;
             } else {
-                unsafe self.data[i].free();
+                self.data[i].free();
             }
         }
         self.len = w;
@@ -267,7 +267,7 @@ extend<T, const N: usize> StaticVector<T, N> {
 extend<T: Free, const N: usize> StaticVector<T, N> as Free {
     pub fn free(self: &mut StaticVector<T, N>) {
         for i in 0..self.len {
-            unsafe self.data[i].free();
+            self.data[i].free();
         }
         self.len = 0;
     }
@@ -285,7 +285,7 @@ extend<T: Eq, const N: usize> StaticVector<T, N> {
     /// True if any element equals `x` (per `Eq`); O(n) linear scan.
     pub const fn contains(self: &StaticVector<T, N>, x: &T) bool {
         for i in 0..self.len {
-            if unsafe self.data[i] == *x {
+            if self.data[i] == *x {
                 return true;
             }
         }
@@ -295,7 +295,7 @@ extend<T: Eq, const N: usize> StaticVector<T, N> {
     /// Index of the first element equal to `x`, or `None`.
     pub const fn position(self: &StaticVector<T, N>, x: &T) Option<usize> {
         for i in 0..self.len {
-            if unsafe self.data[i] == *x {
+            if self.data[i] == *x {
                 return Some(i);
             }
         }
@@ -372,7 +372,7 @@ extend<T, const N: usize> StaticVector<T, N> as Index<T, []T> {
         if i >= self.len {
             panic_parts(type_info::<Self>().qualified_name, "[i]: index out of bounds");
         }
-        return &unsafe self.data[i];
+        return &self.data[i];
     }
     pub const fn index_range(self: &StaticVector<T, N>, r: Range<usize>) []T {
         if r.inclusive && r.end >= self.len {
@@ -398,7 +398,7 @@ extend<T, const N: usize> StaticVector<T, N> as IndexMut<T, []mut T> {
         if i >= self.len {
             panic_parts(type_info::<Self>().qualified_name, "[i]: index out of bounds");
         }
-        return &mut unsafe self.data[i];
+        return &mut self.data[i];
     }
     pub const fn index_range_mut(self: &mut StaticVector<T, N>, r: Range<usize>) []mut T {
         if r.inclusive && r.end >= self.len {
@@ -426,7 +426,7 @@ extend<T: Clone, const N: usize> StaticVector<T, N> as Clone {
         for i in 0..self.len
             invariant out.len == i && forall k in 0..i { clone_keeps(&self.data[k], &out.data[k]) }
         {
-            out.push((unsafe self.data[i]).clone());
+            out.push(self.data[i].clone());
         }
         return out;
     }

@@ -255,9 +255,9 @@ const fn two_over_pi_bits<const N: usize>(i0: u64) UInt<N> {
         let pos = i0 - 1 + 64 * j as u64;
         let q = (pos / 64) as usize;
         let s = pos % 64;
-        let mut w = unsafe t[q] << s;
+        let mut w = t[q] << s;
         if s != 0 {
-            w = w | unsafe t[q + 1] >> 64 - s;
+            w = w | t[q + 1] >> 64 - s;
         }
         acc = acc << 64 | UInt::<{N + 64}>::from_u64(w);
     }

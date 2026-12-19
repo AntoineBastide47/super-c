@@ -662,17 +662,13 @@ extend Run {
         } else {
             k = SLOWEST - 1;
         }
-        while k > 0 && unsafe self.slow_secs[k - 1] < secs {
-            unsafe {
-                self.slow_test[k] = self.slow_test[k - 1];
-                self.slow_secs[k] = self.slow_secs[k - 1];
-            }
+        while k > 0 && self.slow_secs[k - 1] < secs {
+            self.slow_test[k] = self.slow_test[k - 1];
+            self.slow_secs[k] = self.slow_secs[k - 1];
             k -= 1;
         }
-        unsafe {
-            self.slow_test[k] = ti;
-            self.slow_secs[k] = secs;
-        }
+        self.slow_test[k] = ti;
+        self.slow_secs[k] = secs;
     }
 
     fn report_slowest(self: &Run, t: &Table) {
@@ -682,14 +678,14 @@ extend Run {
         println("\nslowest tests:");
         for k in 0..self.slow_n {
             let mut s = String::new();
-            s.push_f64_prec(unsafe self.slow_secs[k], 2);
+            s.push_f64_prec(self.slow_secs[k], 2);
             let mut line = String::from_str("  ");
             for _ in s.len()..7 {
                 line.push_byte(b' ');
             }
             line.push_string(&s);
             line.push_str(" s  ");
-            line.push_str(t.name(unsafe self.slow_test[k]));
+            line.push_str(t.name(self.slow_test[k]));
             line.println();
         }
     }
@@ -1309,7 +1305,7 @@ fn tree(root: i32) Vector<i32> {
             if i >= DIAG_TREE || out.len() >= DIAG_TREE {
                 break;
             }
-            out.push(unsafe kids[i]);
+            out.push(kids[i]);
         }
         k += 1;
     }

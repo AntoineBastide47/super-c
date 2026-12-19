@@ -180,13 +180,13 @@ struct ChBuf {
 @platform(!wasm)
 fn ch_append(ch: &mut ChBuf, fd: i32, dir: i32) {
     if (dir & RD) != 0 && ch.n < CH_CAP {
-        unsafe ch.fds[ch.n] = fd;
-        unsafe ch.dirs[ch.n] = RD;
+        ch.fds[ch.n] = fd;
+        ch.dirs[ch.n] = RD;
         ch.n = ch.n + 1;
     }
     if (dir & WR) != 0 && ch.n < CH_CAP {
-        unsafe ch.fds[ch.n] = fd;
-        unsafe ch.dirs[ch.n] = WR;
+        ch.fds[ch.n] = fd;
+        ch.dirs[ch.n] = WR;
         ch.n = ch.n + 1;
     }
 }
@@ -195,12 +195,10 @@ fn ch_append(ch: &mut ChBuf, fd: i32, dir: i32) {
 fn ch_remove(ch: &mut ChBuf, fd: i32) {
     let mut w: usize = 0;
     for i in 0..ch.n {
-        if unsafe ch.fds[i] != fd {
+        if ch.fds[i] != fd {
             if w != i {
-                unsafe {
-                    ch.fds[w] = ch.fds[i];
-                    ch.dirs[w] = ch.dirs[i];
-                }
+                ch.fds[w] = ch.fds[i];
+                ch.dirs[w] = ch.dirs[i];
             }
             w = w + 1;
         }
@@ -683,10 +681,8 @@ fn flush_changelist(r: *mut Reactor, ch: &mut ChBuf, evs: &mut EvBuf, gens: &mut
     reg_leave(f);
     let rem = ch.n - batch_n;
     for i in 0..rem {
-        unsafe {
-            ch.fds[i] = ch.fds[batch_n + i];
-            ch.dirs[i] = ch.dirs[batch_n + i];
-        }
+        ch.fds[i] = ch.fds[batch_n + i];
+        ch.dirs[i] = ch.dirs[batch_n + i];
     }
     ch.n = rem;
     if n < 0 {
@@ -694,9 +690,9 @@ fn flush_changelist(r: *mut Reactor, ch: &mut ChBuf, evs: &mut EvBuf, gens: &mut
     }
     if n > 0 {
         for i in 0..n as usize {
-            let fd = unsafe evs.e[3 * i];
+            let fd = evs.e[3 * i];
             if fd >= 0 {
-                unsafe gens.g[i] = unsafe (*rec_for(r, fd)).gen;
+                gens.g[i] = unsafe (*rec_for(r, fd)).gen;
             }
         }
         process_events(r, evs, gens, n, b, ch);
@@ -791,9 +787,9 @@ fn process_events(r: *mut Reactor, evs: &mut EvBuf, gens: &GenBuf, n: i32, b: &m
     // the end of the batch (before `sleeping = 1`) instead of executing `n` SeqCst RMWs inside the loop.
     let mut ev_seq = unsafe (*r).poll.get().events;
     for i in 0..n as usize {
-        let fd = unsafe evs.e[3 * i];
-        let ready = unsafe evs.e[3 * i + 1];
-        let dropped = unsafe evs.e[3 * i + 2];
+        let fd = evs.e[3 * i];
+        let ready = evs.e[3 * i + 1];
+        let dropped = evs.e[3 * i + 2];
         if fd < 0 {
             continue;
         }
@@ -802,7 +798,7 @@ fn process_events(r: *mut Reactor, evs: &mut EvBuf, gens: &GenBuf, n: i32, b: &m
         let rec = rec_for(r, fd);
         ev_seq = ev_seq + 1;
         unsafe (*rec).evt = ev_seq;
-        let closed = unsafe (*rec).gen != unsafe gens.g[i];
+        let closed = unsafe (*rec).gen != gens.g[i];
         if (ready & sc_io::ERR) != 0 {
             // A batched changelist registration failed (`EBADF`, `EINVAL`, ...): settle the waiters of the
             // failed direction as not ready, matching `sc_io_set < 0`.
@@ -941,9 +937,9 @@ fn reactor_main(arg: *mut void) *mut void {
         // Snapshot each returned descriptor's generation before draining commands so `process_events`
         // detects a `CLOSE` that raced this batch (ensuring the record exists so `do_close` bumps it).
         for i in 0..n as usize {
-            let fd = unsafe evs.e[3 * i];
+            let fd = evs.e[3 * i];
             if fd >= 0 {
-                unsafe gens.g[i] = unsafe (*rec_for(r, fd)).gen;
+                gens.g[i] = unsafe (*rec_for(r, fd)).gen;
             }
         }
         // Commands before events: a worker registers its interest right after publishing its arm, so
@@ -1059,7 +1055,7 @@ extend DiagLine {
     fn put(self: &mut Self, s: str) {
         for i in 0..s.len() {
             if self.n < 160 {
-                unsafe self.b[self.n] = s[i];
+                self.b[self.n] = s[i];
                 self.n = self.n + 1;
             }
         }
@@ -1069,7 +1065,7 @@ extend DiagLine {
         let mut k: usize = 0;
         let mut x = v;
         loop {
-            unsafe d[k] = (x % 10) as u8 + b'0';
+            d[k] = (x % 10) as u8 + b'0';
             k = k + 1;
             x = x / 10;
             if x == 0 || k == 20 {
@@ -1078,7 +1074,7 @@ extend DiagLine {
         }
         while k > 0 && self.n < 160 {
             k = k - 1;
-            unsafe self.b[self.n] = unsafe d[k];
+            self.b[self.n] = d[k];
             self.n = self.n + 1;
         }
     }

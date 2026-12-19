@@ -1880,12 +1880,7 @@ extend<A: Allocator> String<A> {
         if len == 0 {
             return 0;
         }
-        let p = if self.is_large() {
-            self.repr.large.ptr
-        } else {
-            (&mut self.repr.small.data[0]) as *mut u8
-        };
-        let b = unsafe p[len - 1];
+        let b = self.bytes_slice()[len - 1];
         take_take(self.storage(), len as int, len as int - 1);
         take_at(self.storage(), len as int, len as int - 1);
         self.set_len(len - 1);
@@ -1893,18 +1888,18 @@ extend<A: Allocator> String<A> {
     }
 
     @inline
-    const fn decode_utf8_at(p: *const u8, start: usize, n: usize) u32
-        requires start as int + n as int <= usize::MAX as int
+    const fn decode_utf8_at(b: []u8, start: usize, n: usize) u32
+        requires n >= 1 && start as int + n as int <= b.len as int
     {
-        let b0 = (unsafe p[start]) as u32;
+        let b0 = b[start] as u32;
         if n == 2 {
-            return (b0 & 0x1F) << 6 | (unsafe p[start + 1]) as u32 & 0x3F;
+            return (b0 & 0x1F) << 6 | b[start + 1] as u32 & 0x3F;
         }
         if n == 3 {
-            return (b0 & 0x0F) << 12 | ((unsafe p[start + 1]) as u32 & 0x3F) << 6 | (unsafe p[start + 2]) as u32 & 0x3F;
+            return (b0 & 0x0F) << 12 | (b[start + 1] as u32 & 0x3F) << 6 | b[start + 2] as u32 & 0x3F;
         }
         if n == 4 {
-            return (b0 & 0x07) << 18 | ((unsafe p[start + 1]) as u32 & 0x3F) << 12 | ((unsafe p[start + 2]) as u32 & 0x3F) << 6 | (unsafe p[start + 3]) as u32 & 0x3F;
+            return (b0 & 0x07) << 18 | (b[start + 1] as u32 & 0x3F) << 12 | (b[start + 2] as u32 & 0x3F) << 6 | b[start + 3] as u32 & 0x3F;
         }
         return b0;
     }
@@ -1924,19 +1919,15 @@ extend<A: Allocator> String<A> {
         }
         ghost let v0 = self.view();
         ghost let s0 = self.storage();
-        let p = if self.is_large() {
-            self.repr.large.ptr
-        } else {
-            (&mut self.repr.small.data[0]) as *mut u8
-        };
+        let bs = self.bytes_slice();
         let mut start = len - 1;
-        while start > 0 && (unsafe p[start] & 0xC0) == 0x80
-            invariant start < len && len == self.len() && len <= self.capacity()
+        while start > 0 && (bs[start] & 0xC0) == 0x80
+            invariant start < len && len == bs.len && len == self.len() && len <= self.capacity()
         {
             // Skip 0b10xxxxxx continuation bytes.
             start = start - 1;
         }
-        let ch = String::<A>::decode_utf8_at(p, start, len - start);
+        let ch = String::<A>::decode_utf8_at(bs, start, len - start);
         take_take(s0, len as int, start as int);
         take_at(s0, len as int, start as int);
         self.set_len(start);
@@ -1963,12 +1954,7 @@ extend<A: Allocator> String<A> {
             panic("String::remove_byte: index out of bounds");
         }
         ghost let v0 = self.view();
-        let p = if self.is_large() {
-            self.repr.large.ptr
-        } else {
-            (&mut self.repr.small.data[0]) as *mut u8
-        };
-        let b = unsafe p[i];
+        let b = self.bytes_slice()[i];
         assert b == self.view()[i as int] by {};
         self.shift_left(i, len);
         take_cat(self.storage(), i as int, len as int - 1);
@@ -2139,13 +2125,12 @@ extend<A: Allocator> String<A> {
     pub const fn char_count(self: &String<A>) usize
         ensures |r| r <= self.len()
     {
-        let n = self.len();
-        let p = self.as_ptr();
+        let bs = self.bytes_slice();
         let mut count: usize = 0;
-        for i in 0..n
+        for i in 0..bs.len
             invariant count <= i
         {
-            if (unsafe p[i] & 0xC0) != 0x80 {
+            if (bs[i] & 0xC0) != 0x80 {
                 count = count + 1;
             }
         }
@@ -2232,15 +2217,14 @@ extend<A: Allocator> String<A> {
     pub const fn eq_ignore_ascii_case(self: &String<A>, other: &String<A>) bool
         ensures |r| r ==> self.len() == other.len()
     {
-        let n = self.len();
-        if n != other.len() {
+        let a = self.bytes_slice();
+        let b = other.bytes_slice();
+        if a.len != b.len {
             return false;
         }
-        let a = self.as_ptr();
-        let b = other.as_ptr();
-        for i in 0..n {
-            let mut x = unsafe a[i];
-            let mut y = unsafe b[i];
+        for i in 0..a.len {
+            let mut x = a[i];
+            let mut y = b[i];
             if x >= 65 && x <= 90 {
                 x = x + 32;
             } // fold A-Z to a-z
@@ -2307,28 +2291,27 @@ extend<A: Allocator> String<A> {
     pub const fn index_of_byte(self: &String<A>, b: u8) usize
         ensures |r| r <= self.len()
     {
-        let n = self.len();
-        let p = self.as_ptr();
-        for i in 0..n {
-            if unsafe p[i] == b {
+        let bs = self.bytes_slice();
+        for i in 0..bs.len {
+            if bs[i] == b {
                 return i;
             }
         }
-        return n;
+        return bs.len;
     }
 
     /// Last index of byte `b`, or `len` if absent.
     pub const fn last_index_of_byte(self: &String<A>, b: u8) usize
         ensures |r| r <= self.len()
     {
-        let n = self.len();
-        let p = self.as_ptr();
+        let bs = self.bytes_slice();
+        let n = bs.len;
         let mut i = n;
         while i > 0
             invariant i <= n
         {
             i = i - 1;
-            if unsafe p[i] == b {
+            if bs[i] == b {
                 return i;
             }
         }
@@ -2346,13 +2329,12 @@ extend<A: Allocator> String<A> {
     pub const fn count_byte(self: &String<A>, b: u8) usize
         ensures |r| r <= self.len()
     {
-        let len = self.len();
-        let p = self.as_ptr();
+        let bs = self.bytes_slice();
         let mut n: usize = 0;
-        for i in 0..len
+        for i in 0..bs.len
             invariant n <= i
         {
-            if unsafe p[i] == b {
+            if bs[i] == b {
                 n = n + 1;
             }
         }
@@ -2924,12 +2906,7 @@ extend<A: Allocator> String<A> as Index<u8, str> {
         if i >= self.len() {
             panic_parts(type_info::<Self>().qualified_name, "[i]: index out of bounds");
         }
-        let p = if self.is_large() {
-            self.repr.large.ptr as *const u8
-        } else {
-            (&self.repr.small.data[0]) as *const u8
-        };
-        return &unsafe p[i];
+        return &self.bytes_slice()[i];
     }
     pub fn index_range(self: &String<A>, r: Range<usize>) str {
         if r.inclusive && r.end >= self.len() {

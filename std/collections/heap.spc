@@ -408,7 +408,7 @@ extend<T: Ord + Clone, A: Allocator + Default> BinaryHeap<T, A> as From<[]T> {
     pub fn from(value: []T) BinaryHeap<T, A> {
         let mut v = Vector::<T, A>::with_capacity(value.len);
         for i in 0..value.len {
-            v.push((unsafe value.ptr[i]).clone());
+            v.push(value[i].clone());
         }
         return BinaryHeap::<T, A>::from_vector(v);
     }

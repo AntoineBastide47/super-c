@@ -44,9 +44,7 @@ pub fn is_comp_null<T: Float, const N: usize>(v: Vec<T, N>, epsilon: T) Vec<bool
     static_assert(N >= 2 && N <= 4, "is_comp_null of 2, 3 or 4 components");
     let mut r = Vec::<bool, N>::splat(false);
     for i in 0..N {
-        unsafe {
-            r.e[i] = abs(v.e[i]).less(epsilon);
-        }
+        r.e[i] = abs(v.e[i]).less(epsilon);
     }
     return r;
 }
@@ -62,7 +60,7 @@ pub fn are_orthonormal<T: Float, const N: usize>(v0: Vec<T, N>, v1: Vec<T, N>, e
 pub fn is_identity<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R>, epsilon: T) bool {
     for i in 0..C {
         for j in 0..R {
-            let x = unsafe m.c[i].e[j];
+            let x = m.c[i].e[j];
             let within = if i != j {
                 abs(x).less_equal(epsilon)
             } else if !T::is_float() && sizeof(T) <= 2 {
@@ -86,17 +84,17 @@ pub fn is_orthogonal<T: Float, const N: usize>(m: Mat<T, N, N>, epsilon: T) bool
 
 // The vec3 `are_collinear` crosses: x, y and z, with z = 0 for a vec2.
 fn xyz_of<T: Float, const N: usize>(v: Vec<T, N>) Vec<T, 3> {
-    let z = if N == 2 {
+    let z = if N <= 2 {
         T::zero()
     } else {
-        unsafe v.e[2]
+        v.at(2)
     };
     return Vec::<T, 3>::new(v.e[0], v.e[1], z);
 }
 
 fn columns_null<T: Float, const N: usize>(m: Mat<T, N, N>, epsilon: T) bool {
     for i in 0..N {
-        if !unsafe m.c[i].is_null(epsilon) {
+        if !m.c[i].is_null(epsilon) {
             return false;
         }
     }
@@ -105,7 +103,7 @@ fn columns_null<T: Float, const N: usize>(m: Mat<T, N, N>, epsilon: T) bool {
 
 fn lines_normalized<T: Float, const N: usize>(m: Mat<T, N, N>, epsilon: T) bool {
     for i in 0..N {
-        if !unsafe m.c[i].is_normalized(epsilon) {
+        if !m.c[i].is_normalized(epsilon) {
             return false;
         }
     }
@@ -122,12 +120,12 @@ fn lines_normalized<T: Float, const N: usize>(m: Mat<T, N, N>, epsilon: T) bool 
 @always_inline
 fn columns_orthonormal<T: Float, const N: usize>(m: Mat<T, N, N>, epsilon: T) bool {
     for i in 0..N {
-        let ci = unsafe m.c[i];
+        let ci = m.c[i];
         if !ci.is_normalized(epsilon) {
             return false;
         }
         for j in i + 1..N {
-            if !abs(ci.dot(unsafe m.c[j])).less_equal(epsilon) {
+            if !abs(ci.dot(m.c[j])).less_equal(epsilon) {
                 return false;
             }
         }

@@ -48,9 +48,7 @@ extend<T: Scalar, const N: usize> Vec<T, N> as GenAs<i32, Vec<i32, N>> {
         return Vec::<i32, N> { e: [v; N] };
     }
     pub const fn out_put(o: &mut Vec<i32, N>, i: usize, v: i32) {
-        unsafe {
-            o.e[i] = v;
-        }
+        o.e[i] = v;
     }
     pub const fn is_vec() bool {
         return true;
@@ -62,9 +60,7 @@ extend<T: Scalar, const N: usize> Vec<T, N> as GenAs<bool, Vec<bool, N>> {
         return Vec::<bool, N> { e: [v; N] };
     }
     pub const fn out_put(o: &mut Vec<bool, N>, i: usize, v: bool) {
-        unsafe {
-            o.e[i] = v;
-        }
+        o.e[i] = v;
     }
     pub const fn is_vec() bool {
         return true;

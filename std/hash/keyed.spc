@@ -277,7 +277,7 @@ extend<const C: u32, const D: u32> SipHasher<C, D> {
             invariant self.took_all(bytes.view(), i as int) == old(*self).took_all(bytes.view(), 0)
         {
             took_step(*self, bytes.view(), i as int);
-            self.take(unsafe bytes.ptr[i]);
+            self.take(bytes[i]);
             i += 1;
         }
         return i;
@@ -297,7 +297,7 @@ extend<const C: u32, const D: u32> SipHasher<C, D> {
             invariant self.took_all(bytes.view(), i as int) == old(*self).took_all(bytes.view(), i0 as int)
         {
             took_step(*self, bytes.view(), i as int);
-            self.tail = self.tail | (unsafe bytes.ptr[i]) as u64 << (8 * self.ntail) as u64;
+            self.tail = self.tail | bytes[i] as u64 << (8 * self.ntail) as u64;
             self.ntail += 1;
             i += 1;
         }
@@ -311,14 +311,14 @@ extend<const C: u32, const D: u32> SipHasher<C, D> {
         ensures self.took_all(bytes.view(), i as int + 8) == old(*self).took_all(bytes.view(), i as int)
     {
         let b: [u8; 8] = [
-            unsafe bytes.ptr[i],
-            unsafe bytes.ptr[i + 1],
-            unsafe bytes.ptr[i + 2],
-            unsafe bytes.ptr[i + 3],
-            unsafe bytes.ptr[i + 4],
-            unsafe bytes.ptr[i + 5],
-            unsafe bytes.ptr[i + 6],
-            unsafe bytes.ptr[i + 7],
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
         ];
         le_word_from_bytes(bytes.view(), i as int, b);
         took8(*self, bytes.view(), i as int);
@@ -428,8 +428,8 @@ extend KeyedHash {
         let mut lo: [u8; 8] = [0; 8];
         let mut hi: [u8; 8] = [0; 8];
         for i in 0..8usize {
-            unsafe lo[i] = unsafe buf[i];
-            unsafe hi[i] = unsafe buf[i + 8];
+            lo[i] = buf[i];
+            hi[i] = buf[i + 8];
         }
         let k = KeyedHash { k0: u64::from_le_bytes(lo), k1: u64::from_le_bytes(hi) };
         if unsafe atomic::cas_i32(&mut KEY_STATE, 0, 1, false, ACQ_REL, ACQUIRE) {

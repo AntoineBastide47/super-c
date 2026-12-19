@@ -128,7 +128,7 @@ fn put(s: *const char) {
 fn put_dec(v: u64) {
     let mut b = [0u8; 24];
     let n = dec_text(&mut b, v);
-    put_bytes(unsafe &b[24 - n], n);
+    put_bytes(&b[24 - n], n);
 }
 
 // `v` in lowercase hexadecimal after `0x` on stderr.
@@ -138,16 +138,16 @@ fn put_hex(v: u64) {
     let mut x = v;
     loop {
         i -= 1;
-        unsafe b[i] = hex_digit((x & 15) as u8);
+        b[i] = hex_digit((x & 15) as u8);
         x >>= 4;
         if x == 0 {
             break;
         }
     }
     i -= 2;
-    unsafe b[i] = b'0';
-    unsafe b[i + 1] = b'x';
-    put_bytes(unsafe &b[i], 18 - i);
+    b[i] = b'0';
+    b[i + 1] = b'x';
+    put_bytes(&b[i], 18 - i);
 }
 
 // The lowercase hexadecimal digit of `d` (below 16).
@@ -164,7 +164,7 @@ const fn dec_text(b: &mut [u8; 24], v: u64) usize {
     let mut x = v;
     loop {
         i -= 1;
-        unsafe b[i] = b'0' + (x % 10) as u8;
+        b[i] = b'0' + (x % 10) as u8;
         x /= 10;
         if x == 0 {
             break;
@@ -701,7 +701,7 @@ const fn stk_put(b: &mut [u8; 256], n: usize, s: *const char) usize {
     let mut k = n;
     let mut i: usize = 0;
     while (unsafe s[i]) as u8 != 0 && k < 255 {
-        unsafe b[k] = (unsafe s[i]) as u8;
+        b[k] = (unsafe s[i]) as u8;
         k += 1;
         i += 1;
     }
@@ -716,7 +716,7 @@ const fn stk_num(b: &mut [u8; 256], n: usize, v: u64) usize {
     let mut k = n;
     for i in 24 - w..24 {
         if k < 255 {
-            unsafe b[k] = unsafe d[i];
+            b[k] = d[i];
             k += 1;
         }
     }
@@ -1003,11 +1003,11 @@ fn ill_fault(sig: i32, si: *mut void, uc: *mut void) {
     let a = unsafe *((si as usize + SI_ADDR_AT) as *const usize);
     let mut s: i32 = 60;
     while s >= 0 {
-        unsafe b[n] = hex_digit((a >> s as usize & 15) as u8);
+        b[n] = hex_digit((a >> s as usize & 15) as u8);
         n += 1;
         s -= 4;
     }
-    unsafe b[n] = b'\n';
+    b[n] = b'\n';
     unsafe c_write(2, &b[0], n + 1);
     stk_chain(sig, unsafe &ILL_PREV, si, uc);
 }

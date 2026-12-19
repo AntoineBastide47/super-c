@@ -236,9 +236,7 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> {
             invariant forall ci in i..C { forall rj in 0..R { m.c[ci].e[rj] == T::zero() } }
         {
             if i < R {
-                unsafe {
-                    m.c[i].e[i] = s;
-                }
+                m.c[i].e[i] = s;
             }
         }
         return m;
@@ -272,9 +270,7 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> {
         for i in 0..cols {
             for j in 0..R {
                 if i < C2 && j < R2 {
-                    unsafe {
-                        r.c[i].e[j] = m.c[i].e[j];
-                    }
+                    r.c[i].e[j] = m.c[i].e[j];
                 }
             }
         }
@@ -284,9 +280,7 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> {
     pub fn cast<U: Scalar>(self: Mat<T, C, R>) Mat<U, C, R> {
         let mut r = Mat::<U, C, R>::zero();
         for i in 0..C {
-            unsafe {
-                r.c[i] = self.c[i].cast::<U>();
-            }
+            r.c[i] = self.c[i].cast::<U>();
         }
         return r;
     }
@@ -437,7 +431,7 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Index<Vec<T, R
         if i >= C {
             panic_parts(type_info::<Self>().qualified_name, "[i]: index out of bounds");
         }
-        return &unsafe self.c[i];
+        return &self.c[i];
     }
     pub fn index_range(self: &Mat<T, C, R>, r: Range<usize>) []Vec<T, R> {
         let (lo, hi) = col_range(r, C, "Mat<T, C, R>");
@@ -450,7 +444,7 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as IndexMut<Vec<T
         if i >= C {
             panic_parts(type_info::<Self>().qualified_name, "[i]: index out of bounds");
         }
-        return &mut unsafe self.c[i];
+        return &mut self.c[i];
     }
     pub fn index_range_mut(self: &mut Mat<T, C, R>, r: Range<usize>) []mut Vec<T, R> {
         let (lo, hi) = col_range(r, C, "Mat<T, C, R>");
@@ -516,9 +510,7 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Neg {
     pub fn neg(self: &Mat<T, C, R>) Mat<T, C, R> {
         let mut m = *self;
         for i in 0..C {
-            unsafe {
-                m.c[i] = -self.c[i];
-            }
+            m.c[i] = -self.c[i];
         }
         return m;
     }
@@ -529,9 +521,7 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Add {
     pub fn add(self: &Mat<T, C, R>, other: &Mat<T, C, R>) Mat<T, C, R> {
         let mut m = *self;
         for i in 0..C {
-            unsafe {
-                m.c[i] = self.c[i] + other.c[i];
-            }
+            m.c[i] = self.c[i] + other.c[i];
         }
         return m;
     }
@@ -542,9 +532,7 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Sub {
     pub fn sub(self: &Mat<T, C, R>, other: &Mat<T, C, R>) Mat<T, C, R> {
         let mut m = *self;
         for i in 0..C {
-            unsafe {
-                m.c[i] = self.c[i] - other.c[i];
-            }
+            m.c[i] = self.c[i] - other.c[i];
         }
         return m;
     }
@@ -555,9 +543,7 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Add<T> {
     pub fn add(self: &Mat<T, C, R>, s: &T) Mat<T, C, R> {
         let mut m = *self;
         for i in 0..C {
-            unsafe {
-                m.c[i] = self.c[i] + *s;
-            }
+            m.c[i] = self.c[i] + *s;
         }
         return m;
     }
@@ -568,9 +554,7 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Sub<T> {
     pub fn sub(self: &Mat<T, C, R>, s: &T) Mat<T, C, R> {
         let mut m = *self;
         for i in 0..C {
-            unsafe {
-                m.c[i] = self.c[i] - *s;
-            }
+            m.c[i] = self.c[i] - *s;
         }
         return m;
     }
@@ -581,9 +565,7 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Mul<T> {
     pub fn mul(self: &Mat<T, C, R>, s: &T) Mat<T, C, R> {
         let mut m = *self;
         for i in 0..C {
-            unsafe {
-                m.c[i] = self.c[i] * *s;
-            }
+            m.c[i] = self.c[i] * *s;
         }
         return m;
     }
@@ -594,9 +576,7 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Div<T> {
     pub fn div(self: &Mat<T, C, R>, s: &T) Mat<T, C, R> {
         let mut m = *self;
         for i in 0..C {
-            unsafe {
-                m.c[i] = self.c[i] / *s;
-            }
+            m.c[i] = self.c[i] / *s;
         }
         return m;
     }
@@ -607,9 +587,7 @@ extend<T: Scalar, const C: usize, const R: usize> T as Add<Mat<T, C, R>> {
     pub fn add(self: &T, m: &Mat<T, C, R>) Mat<T, C, R> {
         let mut r = *m;
         for i in 0..C {
-            unsafe {
-                r.c[i] = m.c[i] + *self;
-            }
+            r.c[i] = m.c[i] + *self;
         }
         return r;
     }
@@ -620,9 +598,7 @@ extend<T: Scalar, const C: usize, const R: usize> T as Sub<Mat<T, C, R>> {
     pub fn sub(self: &T, m: &Mat<T, C, R>) Mat<T, C, R> {
         let mut r = *m;
         for i in 0..C {
-            unsafe {
-                r.c[i] = *self - m.c[i];
-            }
+            r.c[i] = *self - m.c[i];
         }
         return r;
     }
@@ -633,9 +609,7 @@ extend<T: Scalar, const C: usize, const R: usize> T as Mul<Mat<T, C, R>> {
     pub fn mul(self: &T, m: &Mat<T, C, R>) Mat<T, C, R> {
         let mut r = *m;
         for i in 0..C {
-            unsafe {
-                r.c[i] = m.c[i] * *self;
-            }
+            r.c[i] = m.c[i] * *self;
         }
         return r;
     }
@@ -646,9 +620,7 @@ extend<T: Scalar, const C: usize, const R: usize> T as Div<Mat<T, C, R>> {
     pub fn div(self: &T, m: &Mat<T, C, R>) Mat<T, C, R> {
         let mut r = *m;
         for i in 0..C {
-            unsafe {
-                r.c[i] = *self / m.c[i];
-            }
+            r.c[i] = *self / m.c[i];
         }
         return r;
     }
@@ -664,13 +636,11 @@ extend<T: Scalar, const C: usize, const R: usize, const K: usize> Mat<T, C, R> a
         let mut m = Mat::<T, K, R>::zero();
         for k in 0..K {
             for r in 0..R {
-                unsafe {
-                    let mut s = self.c[0].e[r] * b.c[k].e[0];
-                    for i in 1..C {
-                        s = s + self.c[i].e[r] * b.c[k].e[i];
-                    }
-                    m.c[k].e[r] = s;
+                let mut s = self.c[0].e[r] * b.c[k].e[0];
+                for i in 1..C {
+                    s = s + self.c[i].e[r] * b.c[k].e[i];
                 }
+                m.c[k].e[r] = s;
             }
         }
         return m;
@@ -685,20 +655,20 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Mul<Vec<T, C>>
         let mut r = Vec::<T, R>::zero();
         if C == 4 && R == 4 {
             for j in 0..R {
-                unsafe {
-                    r.e[j] = self.c[0].e[j] * v.e[0] + self.c[1].e[j] * v.e[1] + (self.c[2].e[j] * v.e[2] + self.c[3].e[j] * v.e[3]);
-                }
+                r.e[j] = mc(self, 0, j) * v.at(0) + mc(self, 1, j) * v.at(1) + (mc(self, 2, j) * v.at(2) + mc(
+                    self,
+                    3,
+                    j,
+                ) * v.at(3));
             }
             return r;
         }
         for j in 0..R {
-            unsafe {
-                let mut s = self.c[0].e[j] * v.e[0];
-                for i in 1..C {
-                    s = s + self.c[i].e[j] * v.e[i];
-                }
-                r.e[j] = s;
+            let mut s = self.c[0].e[j] * v.e[0];
+            for i in 1..C {
+                s = s + self.c[i].e[j] * v.e[i];
             }
+            r.e[j] = s;
         }
         return r;
     }
@@ -712,20 +682,18 @@ extend<T: Scalar, const C: usize, const R: usize> Vec<T, R> as Mul<Mat<T, C, R>>
         let mut r = Vec::<T, C>::zero();
         if C == 4 && R == 4 {
             for k in 0..C {
-                unsafe {
-                    r.e[k] = m.c[k].e[0] * self.e[0] + m.c[k].e[1] * self.e[1] + (m.c[k].e[2] * self.e[2] + m.c[k].e[3] * self.e[3]);
-                }
+                r.e[k] = mc(m, k, 0) * self.at(0) + mc(m, k, 1) * self.at(1) + (mc(m, k, 2) * self.at(2) + mc(m, k, 3) * self.at(
+                    3,
+                ));
             }
             return r;
         }
         for k in 0..C {
-            unsafe {
-                let mut s = self.e[0] * m.c[k].e[0];
-                for i in 1..R {
-                    s = s + self.e[i] * m.c[k].e[i];
-                }
-                r.e[k] = s;
+            let mut s = self.e[0] * m.c[k].e[0];
+            for i in 1..R {
+                s = s + self.e[i] * m.c[k].e[i];
             }
+            r.e[k] = s;
         }
         return r;
     }
@@ -816,9 +784,7 @@ pub const fn transpose<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R
             invariant forall ci in 0..i { forall rj in 0..R { t.c[rj].e[ci] == m.c[ci].e[rj] } }
             invariant forall rj in 0..j { t.c[rj].e[i] == m.c[i].e[rj] }
         {
-            unsafe {
-                t.c[j].e[i] = m.c[i].e[j];
-            }
+            t.c[j].e[i] = m.c[i].e[j];
         }
     }
     return t;
@@ -828,9 +794,7 @@ pub const fn transpose<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R
 pub const fn matrix_comp_mult<T: Scalar, const C: usize, const R: usize>(x: Mat<T, C, R>, y: Mat<T, C, R>) Mat<T, C, R> {
     let mut m = x;
     for i in 0..C {
-        unsafe {
-            m.c[i] = x.c[i] * y.c[i];
-        }
+        m.c[i] = x.c[i] * y.c[i];
     }
     return m;
 }
@@ -839,11 +803,17 @@ pub const fn matrix_comp_mult<T: Scalar, const C: usize, const R: usize>(x: Mat<
 pub fn outer_product<T: Scalar, const R: usize, const C: usize>(c: Vec<T, R>, r: Vec<T, C>) Mat<T, C, R> {
     let mut m = Mat::<T, C, R>::zero();
     for i in 0..C {
-        unsafe {
-            m.c[i] = c * r.e[i];
-        }
+        m.c[i] = c * r.e[i];
     }
     return m;
+}
+
+const fn mc<T: Scalar, const C: usize, const R: usize>(m: &Mat<T, C, R>, col: usize, row: usize) T {
+    return m.c[col].e[row];
+}
+
+const fn mc_set<T: Scalar, const C: usize, const R: usize>(m: &mut Mat<T, C, R>, col: usize, row: usize, v: T) {
+    m.c[col].e[row] = v;
 }
 
 /// The determinant of a 2x2, 3x3 or 4x4 matrix (another size is a compile error), by cofactor
@@ -851,26 +821,26 @@ pub fn outer_product<T: Scalar, const R: usize, const C: usize>(c: Vec<T, R>, r:
 pub const fn determinant<T: Scalar, const N: usize>(m: Mat<T, N, N>) T {
     static_assert(N >= 2 && N <= 4, "determinant of a 2x2, 3x3 or 4x4 matrix");
     if N == 2 {
-        return unsafe m.c[0].e[0] * m.c[1].e[1] - m.c[1].e[0] * m.c[0].e[1];
+        return mc(&m, 0, 0) * mc(&m, 1, 1) - mc(&m, 1, 0) * mc(&m, 0, 1);
     }
     if N == 3 {
-        return unsafe {
-            m.c[0].e[0] * (m.c[1].e[1] * m.c[2].e[2] - m.c[2].e[1] * m.c[1].e[2]) - m.c[1].e[0] * (m.c[0].e[1] * m.c[2].e[2] - m.c[2].e[1] * m.c[0].e[2]) + m.c[2].e[0] * (m.c[0].e[1] * m.c[1].e[2] - m.c[1].e[1] * m.c[0].e[2])
-        };
+        return mc(&m, 0, 0) * (mc(&m, 1, 1) * mc(&m, 2, 2) - mc(&m, 2, 1) * mc(&m, 1, 2)) - mc(&m, 1, 0) * (mc(&m, 0, 1) * mc(
+            &m,
+            2,
+            2,
+        ) - mc(&m, 2, 1) * mc(&m, 0, 2)) + mc(&m, 2, 0) * (mc(&m, 0, 1) * mc(&m, 1, 2) - mc(&m, 1, 1) * mc(&m, 0, 2));
     }
-    unsafe {
-        let s00 = m.c[2].e[2] * m.c[3].e[3] - m.c[3].e[2] * m.c[2].e[3];
-        let s01 = m.c[2].e[1] * m.c[3].e[3] - m.c[3].e[1] * m.c[2].e[3];
-        let s02 = m.c[2].e[1] * m.c[3].e[2] - m.c[3].e[1] * m.c[2].e[2];
-        let s03 = m.c[2].e[0] * m.c[3].e[3] - m.c[3].e[0] * m.c[2].e[3];
-        let s04 = m.c[2].e[0] * m.c[3].e[2] - m.c[3].e[0] * m.c[2].e[2];
-        let s05 = m.c[2].e[0] * m.c[3].e[1] - m.c[3].e[0] * m.c[2].e[1];
-        let d0 = m.c[1].e[1] * s00 - m.c[1].e[2] * s01 + m.c[1].e[3] * s02;
-        let d1 = -(m.c[1].e[0] * s00 - m.c[1].e[2] * s03 + m.c[1].e[3] * s04);
-        let d2 = m.c[1].e[0] * s01 - m.c[1].e[1] * s03 + m.c[1].e[3] * s05;
-        let d3 = -(m.c[1].e[0] * s02 - m.c[1].e[1] * s04 + m.c[1].e[2] * s05);
-        return m.c[0].e[0] * d0 + m.c[0].e[1] * d1 + m.c[0].e[2] * d2 + m.c[0].e[3] * d3;
-    }
+    let s00 = mc(&m, 2, 2) * mc(&m, 3, 3) - mc(&m, 3, 2) * mc(&m, 2, 3);
+    let s01 = mc(&m, 2, 1) * mc(&m, 3, 3) - mc(&m, 3, 1) * mc(&m, 2, 3);
+    let s02 = mc(&m, 2, 1) * mc(&m, 3, 2) - mc(&m, 3, 1) * mc(&m, 2, 2);
+    let s03 = mc(&m, 2, 0) * mc(&m, 3, 3) - mc(&m, 3, 0) * mc(&m, 2, 3);
+    let s04 = mc(&m, 2, 0) * mc(&m, 3, 2) - mc(&m, 3, 0) * mc(&m, 2, 2);
+    let s05 = mc(&m, 2, 0) * mc(&m, 3, 1) - mc(&m, 3, 0) * mc(&m, 2, 1);
+    let d0 = mc(&m, 1, 1) * s00 - mc(&m, 1, 2) * s01 + mc(&m, 1, 3) * s02;
+    let d1 = -(mc(&m, 1, 0) * s00 - mc(&m, 1, 2) * s03 + mc(&m, 1, 3) * s04);
+    let d2 = mc(&m, 1, 0) * s01 - mc(&m, 1, 1) * s03 + mc(&m, 1, 3) * s05;
+    let d3 = -(mc(&m, 1, 0) * s02 - mc(&m, 1, 1) * s04 + mc(&m, 1, 2) * s05);
+    return mc(&m, 0, 0) * d0 + mc(&m, 0, 1) * d1 + mc(&m, 0, 2) * d2 + mc(&m, 0, 3) * d3;
 }
 
 /// A value `inverse` takes: a 2x2, 3x3 or 4x4 matrix of floats, or a quaternion.
@@ -907,82 +877,84 @@ fn mat_inverse<T: Float, const N: usize>(m: Mat<T, N, N>) Mat<T, N, N> {
     static_assert(N >= 2 && N <= 4, "inverse of a 2x2, 3x3 or 4x4 matrix");
     let mut r = m;
     if N == 2 {
-        unsafe {
-            let od = T::one() / (m.c[0].e[0] * m.c[1].e[1] - m.c[1].e[0] * m.c[0].e[1]);
-            r.c[0].e[0] = m.c[1].e[1] * od;
-            r.c[0].e[1] = -m.c[0].e[1] * od;
-            r.c[1].e[0] = -m.c[1].e[0] * od;
-            r.c[1].e[1] = m.c[0].e[0] * od;
-        }
+        let od = T::one() / (mc(&m, 0, 0) * mc(&m, 1, 1) - mc(&m, 1, 0) * mc(&m, 0, 1));
+        mc_set(&mut r, 0, 0, mc(&m, 1, 1) * od);
+        mc_set(&mut r, 0, 1, -mc(&m, 0, 1) * od);
+        mc_set(&mut r, 1, 0, -mc(&m, 1, 0) * od);
+        mc_set(&mut r, 1, 1, mc(&m, 0, 0) * od);
         return r;
     }
     if N == 3 {
-        unsafe {
-            let od = T::one() / (m.c[0].e[0] * (m.c[1].e[1] * m.c[2].e[2] - m.c[2].e[1] * m.c[1].e[2]) - m.c[1].e[0] * (m.c[0].e[1] * m.c[2].e[2] - m.c[2].e[1] * m.c[0].e[2]) + m.c[2].e[0] * (m.c[0].e[1] * m.c[1].e[2] - m.c[1].e[1] * m.c[0].e[2]));
-            r.c[0].e[0] = (m.c[1].e[1] * m.c[2].e[2] - m.c[2].e[1] * m.c[1].e[2]) * od;
-            r.c[1].e[0] = -(m.c[1].e[0] * m.c[2].e[2] - m.c[2].e[0] * m.c[1].e[2]) * od;
-            r.c[2].e[0] = (m.c[1].e[0] * m.c[2].e[1] - m.c[2].e[0] * m.c[1].e[1]) * od;
-            r.c[0].e[1] = -(m.c[0].e[1] * m.c[2].e[2] - m.c[2].e[1] * m.c[0].e[2]) * od;
-            r.c[1].e[1] = (m.c[0].e[0] * m.c[2].e[2] - m.c[2].e[0] * m.c[0].e[2]) * od;
-            r.c[2].e[1] = -(m.c[0].e[0] * m.c[2].e[1] - m.c[2].e[0] * m.c[0].e[1]) * od;
-            r.c[0].e[2] = (m.c[0].e[1] * m.c[1].e[2] - m.c[1].e[1] * m.c[0].e[2]) * od;
-            r.c[1].e[2] = -(m.c[0].e[0] * m.c[1].e[2] - m.c[1].e[0] * m.c[0].e[2]) * od;
-            r.c[2].e[2] = (m.c[0].e[0] * m.c[1].e[1] - m.c[1].e[0] * m.c[0].e[1]) * od;
-        }
+        let od = T::one() / (mc(&m, 0, 0) * (mc(&m, 1, 1) * mc(&m, 2, 2) - mc(&m, 2, 1) * mc(&m, 1, 2)) - mc(&m, 1, 0) * (mc(
+            &m,
+            0,
+            1,
+        ) * mc(&m, 2, 2) - mc(&m, 2, 1) * mc(&m, 0, 2)) + mc(&m, 2, 0) * (mc(&m, 0, 1) * mc(&m, 1, 2) - mc(&m, 1, 1) * mc(
+            &m,
+            0,
+            2,
+        )));
+        mc_set(&mut r, 0, 0, (mc(&m, 1, 1) * mc(&m, 2, 2) - mc(&m, 2, 1) * mc(&m, 1, 2)) * od);
+        mc_set(&mut r, 1, 0, -(mc(&m, 1, 0) * mc(&m, 2, 2) - mc(&m, 2, 0) * mc(&m, 1, 2)) * od);
+        mc_set(&mut r, 2, 0, (mc(&m, 1, 0) * mc(&m, 2, 1) - mc(&m, 2, 0) * mc(&m, 1, 1)) * od);
+        mc_set(&mut r, 0, 1, -(mc(&m, 0, 1) * mc(&m, 2, 2) - mc(&m, 2, 1) * mc(&m, 0, 2)) * od);
+        mc_set(&mut r, 1, 1, (mc(&m, 0, 0) * mc(&m, 2, 2) - mc(&m, 2, 0) * mc(&m, 0, 2)) * od);
+        mc_set(&mut r, 2, 1, -(mc(&m, 0, 0) * mc(&m, 2, 1) - mc(&m, 2, 0) * mc(&m, 0, 1)) * od);
+        mc_set(&mut r, 0, 2, (mc(&m, 0, 1) * mc(&m, 1, 2) - mc(&m, 1, 1) * mc(&m, 0, 2)) * od);
+        mc_set(&mut r, 1, 2, -(mc(&m, 0, 0) * mc(&m, 1, 2) - mc(&m, 1, 0) * mc(&m, 0, 2)) * od);
+        mc_set(&mut r, 2, 2, (mc(&m, 0, 0) * mc(&m, 1, 1) - mc(&m, 1, 0) * mc(&m, 0, 1)) * od);
         return r;
     }
-    unsafe {
-        let c00 = m.c[2].e[2] * m.c[3].e[3] - m.c[3].e[2] * m.c[2].e[3];
-        let c02 = m.c[1].e[2] * m.c[3].e[3] - m.c[3].e[2] * m.c[1].e[3];
-        let c03 = m.c[1].e[2] * m.c[2].e[3] - m.c[2].e[2] * m.c[1].e[3];
-        let c04 = m.c[2].e[1] * m.c[3].e[3] - m.c[3].e[1] * m.c[2].e[3];
-        let c06 = m.c[1].e[1] * m.c[3].e[3] - m.c[3].e[1] * m.c[1].e[3];
-        let c07 = m.c[1].e[1] * m.c[2].e[3] - m.c[2].e[1] * m.c[1].e[3];
-        let c08 = m.c[2].e[1] * m.c[3].e[2] - m.c[3].e[1] * m.c[2].e[2];
-        let c10 = m.c[1].e[1] * m.c[3].e[2] - m.c[3].e[1] * m.c[1].e[2];
-        let c11 = m.c[1].e[1] * m.c[2].e[2] - m.c[2].e[1] * m.c[1].e[2];
-        let c12 = m.c[2].e[0] * m.c[3].e[3] - m.c[3].e[0] * m.c[2].e[3];
-        let c14 = m.c[1].e[0] * m.c[3].e[3] - m.c[3].e[0] * m.c[1].e[3];
-        let c15 = m.c[1].e[0] * m.c[2].e[3] - m.c[2].e[0] * m.c[1].e[3];
-        let c16 = m.c[2].e[0] * m.c[3].e[2] - m.c[3].e[0] * m.c[2].e[2];
-        let c18 = m.c[1].e[0] * m.c[3].e[2] - m.c[3].e[0] * m.c[1].e[2];
-        let c19 = m.c[1].e[0] * m.c[2].e[2] - m.c[2].e[0] * m.c[1].e[2];
-        let c20 = m.c[2].e[0] * m.c[3].e[1] - m.c[3].e[0] * m.c[2].e[1];
-        let c22 = m.c[1].e[0] * m.c[3].e[1] - m.c[3].e[0] * m.c[1].e[1];
-        let c23 = m.c[1].e[0] * m.c[2].e[1] - m.c[2].e[0] * m.c[1].e[1];
-        let f0 = Vec::<T, 4> { e: [c00, c00, c02, c03] };
-        let f1 = Vec::<T, 4> { e: [c04, c04, c06, c07] };
-        let f2 = Vec::<T, 4> { e: [c08, c08, c10, c11] };
-        let f3 = Vec::<T, 4> { e: [c12, c12, c14, c15] };
-        let f4 = Vec::<T, 4> { e: [c16, c16, c18, c19] };
-        let f5 = Vec::<T, 4> { e: [c20, c20, c22, c23] };
-        let v0 = Vec::<T, 4> { e: [m.c[1].e[0], m.c[0].e[0], m.c[0].e[0], m.c[0].e[0]] };
-        let v1 = Vec::<T, 4> { e: [m.c[1].e[1], m.c[0].e[1], m.c[0].e[1], m.c[0].e[1]] };
-        let v2 = Vec::<T, 4> { e: [m.c[1].e[2], m.c[0].e[2], m.c[0].e[2], m.c[0].e[2]] };
-        let v3 = Vec::<T, 4> { e: [m.c[1].e[3], m.c[0].e[3], m.c[0].e[3], m.c[0].e[3]] };
-        let i0 = v1 * f0 - v2 * f1 + v3 * f2;
-        let i1 = v0 * f0 - v2 * f3 + v3 * f4;
-        let i2 = v0 * f1 - v1 * f3 + v3 * f5;
-        let i3 = v0 * f2 - v1 * f4 + v2 * f5;
-        let p = T::one();
-        let n = -T::one();
-        let sa = Vec::<T, 4> { e: [p, n, p, n] };
-        let sb = Vec::<T, 4> { e: [n, p, n, p] };
-        let c0 = i0 * sa;
-        let c1 = i1 * sb;
-        let c2 = i2 * sa;
-        let c3 = i3 * sb;
-        let row0 = Vec::<T, 4> { e: [c0.e[0], c1.e[0], c2.e[0], c3.e[0]] };
-        let d = m.c[0].e[0] * row0.e[0];
-        let e1 = m.c[0].e[1] * row0.e[1];
-        let e2 = m.c[0].e[2] * row0.e[2];
-        let e3 = m.c[0].e[3] * row0.e[3];
-        let od = T::one() / (d + e1 + (e2 + e3));
-        let cs = [c0, c1, c2, c3];
-        for k in 0..4 {
-            for j in 0..4 {
-                r.c[k].e[j] = cs[k].e[j] * od;
-            }
+    let c00 = mc(&m, 2, 2) * mc(&m, 3, 3) - mc(&m, 3, 2) * mc(&m, 2, 3);
+    let c02 = mc(&m, 1, 2) * mc(&m, 3, 3) - mc(&m, 3, 2) * mc(&m, 1, 3);
+    let c03 = mc(&m, 1, 2) * mc(&m, 2, 3) - mc(&m, 2, 2) * mc(&m, 1, 3);
+    let c04 = mc(&m, 2, 1) * mc(&m, 3, 3) - mc(&m, 3, 1) * mc(&m, 2, 3);
+    let c06 = mc(&m, 1, 1) * mc(&m, 3, 3) - mc(&m, 3, 1) * mc(&m, 1, 3);
+    let c07 = mc(&m, 1, 1) * mc(&m, 2, 3) - mc(&m, 2, 1) * mc(&m, 1, 3);
+    let c08 = mc(&m, 2, 1) * mc(&m, 3, 2) - mc(&m, 3, 1) * mc(&m, 2, 2);
+    let c10 = mc(&m, 1, 1) * mc(&m, 3, 2) - mc(&m, 3, 1) * mc(&m, 1, 2);
+    let c11 = mc(&m, 1, 1) * mc(&m, 2, 2) - mc(&m, 2, 1) * mc(&m, 1, 2);
+    let c12 = mc(&m, 2, 0) * mc(&m, 3, 3) - mc(&m, 3, 0) * mc(&m, 2, 3);
+    let c14 = mc(&m, 1, 0) * mc(&m, 3, 3) - mc(&m, 3, 0) * mc(&m, 1, 3);
+    let c15 = mc(&m, 1, 0) * mc(&m, 2, 3) - mc(&m, 2, 0) * mc(&m, 1, 3);
+    let c16 = mc(&m, 2, 0) * mc(&m, 3, 2) - mc(&m, 3, 0) * mc(&m, 2, 2);
+    let c18 = mc(&m, 1, 0) * mc(&m, 3, 2) - mc(&m, 3, 0) * mc(&m, 1, 2);
+    let c19 = mc(&m, 1, 0) * mc(&m, 2, 2) - mc(&m, 2, 0) * mc(&m, 1, 2);
+    let c20 = mc(&m, 2, 0) * mc(&m, 3, 1) - mc(&m, 3, 0) * mc(&m, 2, 1);
+    let c22 = mc(&m, 1, 0) * mc(&m, 3, 1) - mc(&m, 3, 0) * mc(&m, 1, 1);
+    let c23 = mc(&m, 1, 0) * mc(&m, 2, 1) - mc(&m, 2, 0) * mc(&m, 1, 1);
+    let f0 = Vec::<T, 4> { e: [c00, c00, c02, c03] };
+    let f1 = Vec::<T, 4> { e: [c04, c04, c06, c07] };
+    let f2 = Vec::<T, 4> { e: [c08, c08, c10, c11] };
+    let f3 = Vec::<T, 4> { e: [c12, c12, c14, c15] };
+    let f4 = Vec::<T, 4> { e: [c16, c16, c18, c19] };
+    let f5 = Vec::<T, 4> { e: [c20, c20, c22, c23] };
+    let v0 = Vec::<T, 4> { e: [mc(&m, 1, 0), mc(&m, 0, 0), mc(&m, 0, 0), mc(&m, 0, 0)] };
+    let v1 = Vec::<T, 4> { e: [mc(&m, 1, 1), mc(&m, 0, 1), mc(&m, 0, 1), mc(&m, 0, 1)] };
+    let v2 = Vec::<T, 4> { e: [mc(&m, 1, 2), mc(&m, 0, 2), mc(&m, 0, 2), mc(&m, 0, 2)] };
+    let v3 = Vec::<T, 4> { e: [mc(&m, 1, 3), mc(&m, 0, 3), mc(&m, 0, 3), mc(&m, 0, 3)] };
+    let i0 = v1 * f0 - v2 * f1 + v3 * f2;
+    let i1 = v0 * f0 - v2 * f3 + v3 * f4;
+    let i2 = v0 * f1 - v1 * f3 + v3 * f5;
+    let i3 = v0 * f2 - v1 * f4 + v2 * f5;
+    let p = T::one();
+    let n = -T::one();
+    let sa = Vec::<T, 4> { e: [p, n, p, n] };
+    let sb = Vec::<T, 4> { e: [n, p, n, p] };
+    let c0 = i0 * sa;
+    let c1 = i1 * sb;
+    let c2 = i2 * sa;
+    let c3 = i3 * sb;
+    let row0 = Vec::<T, 4> { e: [c0.e[0], c1.e[0], c2.e[0], c3.e[0]] };
+    let d = mc(&m, 0, 0) * row0.e[0];
+    let e1 = mc(&m, 0, 1) * row0.e[1];
+    let e2 = mc(&m, 0, 2) * row0.e[2];
+    let e3 = mc(&m, 0, 3) * row0.e[3];
+    let od = T::one() / (d + e1 + (e2 + e3));
+    let cs = [c0, c1, c2, c3];
+    for k in 0usize..4 {
+        for j in 0usize..4 {
+            mc_set(&mut r, k, j, cs[k].e[j] * od);
         }
     }
     return r;
@@ -1074,9 +1046,7 @@ pub fn row<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R>, index: us
     assert(index < R, "row: index out of bounds");
     let mut r = Vec::<T, C>::zero();
     for i in 0..C {
-        unsafe {
-            r.e[i] = m.c[i].e[index];
-        }
+        r.e[i] = m.c[i].e[index];
     }
     return r;
 }
@@ -1086,9 +1056,7 @@ pub fn set_row<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R>, index
     assert(index < R, "set_row: index out of bounds");
     let mut r = m;
     for i in 0..C {
-        unsafe {
-            r.c[i].e[index] = x.e[i];
-        }
+        r.c[i].e[index] = x.e[i];
     }
     return r;
 }
@@ -1147,77 +1115,85 @@ pub const fn inverse_transpose<T: Float, const N: usize>(m: Mat<T, N, N>) Mat<T,
     static_assert(N >= 2 && N <= 4, "inverse_transpose of a 2x2, 3x3 or 4x4 matrix");
     let mut r = m;
     if N == 2 {
-        unsafe {
-            let d = m.c[0].e[0] * m.c[1].e[1] - m.c[1].e[0] * m.c[0].e[1];
-            r.c[0].e[0] = m.c[1].e[1] / d;
-            r.c[0].e[1] = -m.c[0].e[1] / d;
-            r.c[1].e[0] = -m.c[1].e[0] / d;
-            r.c[1].e[1] = m.c[0].e[0] / d;
-        }
+        let d = mc(&m, 0, 0) * mc(&m, 1, 1) - mc(&m, 1, 0) * mc(&m, 0, 1);
+        mc_set(&mut r, 0, 0, mc(&m, 1, 1) / d);
+        mc_set(&mut r, 0, 1, -mc(&m, 0, 1) / d);
+        mc_set(&mut r, 1, 0, -mc(&m, 1, 0) / d);
+        mc_set(&mut r, 1, 1, mc(&m, 0, 0) / d);
         return r;
     }
     if N == 3 {
-        unsafe {
-            let d = m.c[0].e[0] * (m.c[1].e[1] * m.c[2].e[2] - m.c[1].e[2] * m.c[2].e[1]) - m.c[0].e[1] * (m.c[1].e[0] * m.c[2].e[2] - m.c[1].e[2] * m.c[2].e[0]) + m.c[0].e[2] * (m.c[1].e[0] * m.c[2].e[1] - m.c[1].e[1] * m.c[2].e[0]);
-            r.c[0].e[0] = m.c[1].e[1] * m.c[2].e[2] - m.c[2].e[1] * m.c[1].e[2];
-            r.c[0].e[1] = -(m.c[1].e[0] * m.c[2].e[2] - m.c[2].e[0] * m.c[1].e[2]);
-            r.c[0].e[2] = m.c[1].e[0] * m.c[2].e[1] - m.c[2].e[0] * m.c[1].e[1];
-            r.c[1].e[0] = -(m.c[0].e[1] * m.c[2].e[2] - m.c[2].e[1] * m.c[0].e[2]);
-            r.c[1].e[1] = m.c[0].e[0] * m.c[2].e[2] - m.c[2].e[0] * m.c[0].e[2];
-            r.c[1].e[2] = -(m.c[0].e[0] * m.c[2].e[1] - m.c[2].e[0] * m.c[0].e[1]);
-            r.c[2].e[0] = m.c[0].e[1] * m.c[1].e[2] - m.c[1].e[1] * m.c[0].e[2];
-            r.c[2].e[1] = -(m.c[0].e[0] * m.c[1].e[2] - m.c[1].e[0] * m.c[0].e[2]);
-            r.c[2].e[2] = m.c[0].e[0] * m.c[1].e[1] - m.c[1].e[0] * m.c[0].e[1];
-            for k in 0..3 {
-                for j in 0..3 {
-                    r.c[k].e[j] = r.c[k].e[j] / d;
-                }
+        let d = mc(&m, 0, 0) * (mc(&m, 1, 1) * mc(&m, 2, 2) - mc(&m, 1, 2) * mc(&m, 2, 1)) - mc(&m, 0, 1) * (mc(
+            &m,
+            1,
+            0,
+        ) * mc(&m, 2, 2) - mc(&m, 1, 2) * mc(&m, 2, 0)) + mc(&m, 0, 2) * (mc(&m, 1, 0) * mc(&m, 2, 1) - mc(&m, 1, 1) * mc(
+            &m,
+            2,
+            0,
+        ));
+        mc_set(&mut r, 0, 0, mc(&m, 1, 1) * mc(&m, 2, 2) - mc(&m, 2, 1) * mc(&m, 1, 2));
+        mc_set(&mut r, 0, 1, -(mc(&m, 1, 0) * mc(&m, 2, 2) - mc(&m, 2, 0) * mc(&m, 1, 2)));
+        mc_set(&mut r, 0, 2, mc(&m, 1, 0) * mc(&m, 2, 1) - mc(&m, 2, 0) * mc(&m, 1, 1));
+        mc_set(&mut r, 1, 0, -(mc(&m, 0, 1) * mc(&m, 2, 2) - mc(&m, 2, 1) * mc(&m, 0, 2)));
+        mc_set(&mut r, 1, 1, mc(&m, 0, 0) * mc(&m, 2, 2) - mc(&m, 2, 0) * mc(&m, 0, 2));
+        mc_set(&mut r, 1, 2, -(mc(&m, 0, 0) * mc(&m, 2, 1) - mc(&m, 2, 0) * mc(&m, 0, 1)));
+        mc_set(&mut r, 2, 0, mc(&m, 0, 1) * mc(&m, 1, 2) - mc(&m, 1, 1) * mc(&m, 0, 2));
+        mc_set(&mut r, 2, 1, -(mc(&m, 0, 0) * mc(&m, 1, 2) - mc(&m, 1, 0) * mc(&m, 0, 2)));
+        mc_set(&mut r, 2, 2, mc(&m, 0, 0) * mc(&m, 1, 1) - mc(&m, 1, 0) * mc(&m, 0, 1));
+        for k in 0usize..3 {
+            for j in 0usize..3 {
+                mc_set(&mut r, k, j, mc(&r, k, j) / d);
             }
         }
         return r;
     }
-    unsafe {
-        let s00 = m.c[2].e[2] * m.c[3].e[3] - m.c[3].e[2] * m.c[2].e[3];
-        let s01 = m.c[2].e[1] * m.c[3].e[3] - m.c[3].e[1] * m.c[2].e[3];
-        let s02 = m.c[2].e[1] * m.c[3].e[2] - m.c[3].e[1] * m.c[2].e[2];
-        let s03 = m.c[2].e[0] * m.c[3].e[3] - m.c[3].e[0] * m.c[2].e[3];
-        let s04 = m.c[2].e[0] * m.c[3].e[2] - m.c[3].e[0] * m.c[2].e[2];
-        let s05 = m.c[2].e[0] * m.c[3].e[1] - m.c[3].e[0] * m.c[2].e[1];
-        let s06 = m.c[1].e[2] * m.c[3].e[3] - m.c[3].e[2] * m.c[1].e[3];
-        let s07 = m.c[1].e[1] * m.c[3].e[3] - m.c[3].e[1] * m.c[1].e[3];
-        let s08 = m.c[1].e[1] * m.c[3].e[2] - m.c[3].e[1] * m.c[1].e[2];
-        let s09 = m.c[1].e[0] * m.c[3].e[3] - m.c[3].e[0] * m.c[1].e[3];
-        let s10 = m.c[1].e[0] * m.c[3].e[2] - m.c[3].e[0] * m.c[1].e[2];
-        let s11 = m.c[1].e[0] * m.c[3].e[1] - m.c[3].e[0] * m.c[1].e[1];
-        let s12 = m.c[1].e[2] * m.c[2].e[3] - m.c[2].e[2] * m.c[1].e[3];
-        let s13 = m.c[1].e[1] * m.c[2].e[3] - m.c[2].e[1] * m.c[1].e[3];
-        let s14 = m.c[1].e[1] * m.c[2].e[2] - m.c[2].e[1] * m.c[1].e[2];
-        let s15 = m.c[1].e[0] * m.c[2].e[3] - m.c[2].e[0] * m.c[1].e[3];
-        let s16 = m.c[1].e[0] * m.c[2].e[2] - m.c[2].e[0] * m.c[1].e[2];
-        let s17 = m.c[1].e[0] * m.c[2].e[1] - m.c[2].e[0] * m.c[1].e[1];
-        let a = m.c[0].e;
-        let b = m.c[1].e;
-        r.c[0].e[0] = b[1] * s00 - b[2] * s01 + b[3] * s02;
-        r.c[0].e[1] = -(b[0] * s00 - b[2] * s03 + b[3] * s04);
-        r.c[0].e[2] = b[0] * s01 - b[1] * s03 + b[3] * s05;
-        r.c[0].e[3] = -(b[0] * s02 - b[1] * s04 + b[2] * s05);
-        r.c[1].e[0] = -(a[1] * s00 - a[2] * s01 + a[3] * s02);
-        r.c[1].e[1] = a[0] * s00 - a[2] * s03 + a[3] * s04;
-        r.c[1].e[2] = -(a[0] * s01 - a[1] * s03 + a[3] * s05);
-        r.c[1].e[3] = a[0] * s02 - a[1] * s04 + a[2] * s05;
-        r.c[2].e[0] = a[1] * s06 - a[2] * s07 + a[3] * s08;
-        r.c[2].e[1] = -(a[0] * s06 - a[2] * s09 + a[3] * s10);
-        r.c[2].e[2] = a[0] * s07 - a[1] * s09 + a[3] * s11;
-        r.c[2].e[3] = -(a[0] * s08 - a[1] * s10 + a[2] * s11);
-        r.c[3].e[0] = -(a[1] * s12 - a[2] * s13 + a[3] * s14);
-        r.c[3].e[1] = a[0] * s12 - a[2] * s15 + a[3] * s16;
-        r.c[3].e[2] = -(a[0] * s13 - a[1] * s15 + a[3] * s17);
-        r.c[3].e[3] = a[0] * s14 - a[1] * s16 + a[2] * s17;
-        let d = a[0] * r.c[0].e[0] + a[1] * r.c[0].e[1] + a[2] * r.c[0].e[2] + a[3] * r.c[0].e[3];
-        for k in 0..4 {
-            for j in 0..4 {
-                r.c[k].e[j] = r.c[k].e[j] / d;
-            }
+    let s00 = mc(&m, 2, 2) * mc(&m, 3, 3) - mc(&m, 3, 2) * mc(&m, 2, 3);
+    let s01 = mc(&m, 2, 1) * mc(&m, 3, 3) - mc(&m, 3, 1) * mc(&m, 2, 3);
+    let s02 = mc(&m, 2, 1) * mc(&m, 3, 2) - mc(&m, 3, 1) * mc(&m, 2, 2);
+    let s03 = mc(&m, 2, 0) * mc(&m, 3, 3) - mc(&m, 3, 0) * mc(&m, 2, 3);
+    let s04 = mc(&m, 2, 0) * mc(&m, 3, 2) - mc(&m, 3, 0) * mc(&m, 2, 2);
+    let s05 = mc(&m, 2, 0) * mc(&m, 3, 1) - mc(&m, 3, 0) * mc(&m, 2, 1);
+    let s06 = mc(&m, 1, 2) * mc(&m, 3, 3) - mc(&m, 3, 2) * mc(&m, 1, 3);
+    let s07 = mc(&m, 1, 1) * mc(&m, 3, 3) - mc(&m, 3, 1) * mc(&m, 1, 3);
+    let s08 = mc(&m, 1, 1) * mc(&m, 3, 2) - mc(&m, 3, 1) * mc(&m, 1, 2);
+    let s09 = mc(&m, 1, 0) * mc(&m, 3, 3) - mc(&m, 3, 0) * mc(&m, 1, 3);
+    let s10 = mc(&m, 1, 0) * mc(&m, 3, 2) - mc(&m, 3, 0) * mc(&m, 1, 2);
+    let s11 = mc(&m, 1, 0) * mc(&m, 3, 1) - mc(&m, 3, 0) * mc(&m, 1, 1);
+    let s12 = mc(&m, 1, 2) * mc(&m, 2, 3) - mc(&m, 2, 2) * mc(&m, 1, 3);
+    let s13 = mc(&m, 1, 1) * mc(&m, 2, 3) - mc(&m, 2, 1) * mc(&m, 1, 3);
+    let s14 = mc(&m, 1, 1) * mc(&m, 2, 2) - mc(&m, 2, 1) * mc(&m, 1, 2);
+    let s15 = mc(&m, 1, 0) * mc(&m, 2, 3) - mc(&m, 2, 0) * mc(&m, 1, 3);
+    let s16 = mc(&m, 1, 0) * mc(&m, 2, 2) - mc(&m, 2, 0) * mc(&m, 1, 2);
+    let s17 = mc(&m, 1, 0) * mc(&m, 2, 1) - mc(&m, 2, 0) * mc(&m, 1, 1);
+    let a0 = mc(&m, 0, 0);
+    let a1 = mc(&m, 0, 1);
+    let a2 = mc(&m, 0, 2);
+    let a3 = mc(&m, 0, 3);
+    let b0 = mc(&m, 1, 0);
+    let b1 = mc(&m, 1, 1);
+    let b2 = mc(&m, 1, 2);
+    let b3 = mc(&m, 1, 3);
+    mc_set(&mut r, 0, 0, b1 * s00 - b2 * s01 + b3 * s02);
+    mc_set(&mut r, 0, 1, -(b0 * s00 - b2 * s03 + b3 * s04));
+    mc_set(&mut r, 0, 2, b0 * s01 - b1 * s03 + b3 * s05);
+    mc_set(&mut r, 0, 3, -(b0 * s02 - b1 * s04 + b2 * s05));
+    mc_set(&mut r, 1, 0, -(a1 * s00 - a2 * s01 + a3 * s02));
+    mc_set(&mut r, 1, 1, a0 * s00 - a2 * s03 + a3 * s04);
+    mc_set(&mut r, 1, 2, -(a0 * s01 - a1 * s03 + a3 * s05));
+    mc_set(&mut r, 1, 3, a0 * s02 - a1 * s04 + a2 * s05);
+    mc_set(&mut r, 2, 0, a1 * s06 - a2 * s07 + a3 * s08);
+    mc_set(&mut r, 2, 1, -(a0 * s06 - a2 * s09 + a3 * s10));
+    mc_set(&mut r, 2, 2, a0 * s07 - a1 * s09 + a3 * s11);
+    mc_set(&mut r, 2, 3, -(a0 * s08 - a1 * s10 + a2 * s11));
+    mc_set(&mut r, 3, 0, -(a1 * s12 - a2 * s13 + a3 * s14));
+    mc_set(&mut r, 3, 1, a0 * s12 - a2 * s15 + a3 * s16);
+    mc_set(&mut r, 3, 2, -(a0 * s13 - a1 * s15 + a3 * s17));
+    mc_set(&mut r, 3, 3, a0 * s14 - a1 * s16 + a2 * s17);
+    let d = a0 * mc(&r, 0, 0) + a1 * mc(&r, 0, 1) + a2 * mc(&r, 0, 2) + a3 * mc(&r, 0, 3);
+    for k in 0usize..4 {
+        for j in 0usize..4 {
+            mc_set(&mut r, k, j, mc(&r, k, j) / d);
         }
     }
     return r;
@@ -1273,9 +1249,7 @@ fn diagonal_of<T: Scalar, const C: usize, const R: usize, const N: usize>(v: Vec
     static_assert(N <= C && N <= R, "diagonal longer than the matrix");
     let mut r = Mat::<T, C, R>::identity();
     for i in 0..N {
-        unsafe {
-            r.c[i].e[i] = v.e[i];
-        }
+        r.c[i].e[i] = v.e[i];
     }
     return r;
 }

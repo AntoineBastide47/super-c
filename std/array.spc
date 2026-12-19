@@ -48,7 +48,7 @@ extend<T, const N: usize> Array<T, N> {
         if index >= N {
             panic("Array::at: index out of bounds");
         }
-        return &unsafe self.data[index];
+        return &self.data[index];
     }
 
     /// Unchecked element access: the caller PROVES `index < N` (hot loops with an established
@@ -62,7 +62,7 @@ extend<T, const N: usize> Array<T, N> {
         if index >= N {
             return None;
         }
-        return Some(&unsafe self.data[index]);
+        return Some(&self.data[index]);
     }
 
     /// Panics when `index >= N`. Frees the replaced element, then takes ownership of `value`.
@@ -70,7 +70,7 @@ extend<T, const N: usize> Array<T, N> {
         if index >= N {
             panic("Array::set: index out of bounds");
         }
-        unsafe self.data[index] = value;
+        self.data[index] = value;
     }
 
     /// The first element, None for an empty array.
@@ -83,7 +83,7 @@ extend<T, const N: usize> Array<T, N> {
         if N == 0 {
             return None;
         }
-        return Some(&unsafe self.data[N - 1]);
+        return Some(&self.data[N - 1]);
     }
 
     /// Raw pointer to the inline elements; invalidated when the Array is moved.
@@ -130,7 +130,7 @@ extend<T, const N: usize> Array<T, N> {
     pub const fn find<F: fn(&T) bool>(self: &Array<T, N>, pred: F) Option<&T> {
         for i in 0..N {
             if pred(self.at(i)) {
-                return Some(&unsafe self.data[i]);
+                return Some(&self.data[i]);
             }
         }
         return None;
@@ -174,7 +174,7 @@ extend<T: Clone, const N: usize> Array<T, N> {
 extend<T: Free, const N: usize> Array<T, N> as Free {
     pub fn free(self: &mut Array<T, N>) {
         for i in 0..N {
-            unsafe self.data[i].free();
+            self.data[i].free();
         }
     }
 }
@@ -191,7 +191,7 @@ extend<T: Eq, const N: usize> Array<T, N> {
     /// True if any element equals `x` (per `Eq`); O(n) linear scan.
     pub const fn contains(self: &Array<T, N>, x: &T) bool {
         for i in 0..N {
-            if unsafe self.data[i] == *x {
+            if self.data[i] == *x {
                 return true;
             }
         }
@@ -201,7 +201,7 @@ extend<T: Eq, const N: usize> Array<T, N> {
     /// Index of the first element equal to `x`, or `None`.
     pub const fn position(self: &Array<T, N>, x: &T) Option<usize> {
         for i in 0..N {
-            if unsafe self.data[i] == *x {
+            if self.data[i] == *x {
                 return Some(i);
             }
         }
@@ -263,7 +263,7 @@ extend<T, const N: usize> Array<T, N> as Index<T, []T> {
         if i >= N {
             panic_parts(type_info::<Self>().qualified_name, "[i]: index out of bounds");
         }
-        return &unsafe self.data[i];
+        return &self.data[i];
     }
     pub const fn index_range(self: &Array<T, N>, r: Range<usize>) []T {
         if r.inclusive && r.end >= N {
@@ -289,7 +289,7 @@ extend<T, const N: usize> Array<T, N> as IndexMut<T, []mut T> {
         if i >= N {
             panic_parts(type_info::<Self>().qualified_name, "[i]: index out of bounds");
         }
-        return &mut unsafe self.data[i];
+        return &mut self.data[i];
     }
     pub const fn index_range_mut(self: &mut Array<T, N>, r: Range<usize>) []mut T {
         if r.inclusive && r.end >= N {
@@ -318,7 +318,7 @@ extend<T: Clone, const N: usize> Array<T, N> as Clone {
         for i in 0..N
             invariant forall k in 0..i { clone_keeps(&self.data[k], &unsafe out.value.data[k]) }
         {
-            unsafe p[i] = (unsafe self.data[i]).clone();
+            unsafe p[i] = self.data[i].clone();
         }
         return unsafe out.value;
     }

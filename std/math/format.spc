@@ -28,7 +28,7 @@ fn push_components<T: Scalar, const N: usize>(s: &mut String, v: &Vec<T, N>) {
         if i > 0 {
             s.push_str(", ");
         }
-        T::push_value(s, unsafe v.e[i]);
+        T::push_value(s, v.e[i]);
     }
 }
 
@@ -92,7 +92,7 @@ extend<const N: usize> Vec<bool, N> as Format {
                 s.push_str(", ");
             }
             s.push_str(
-                if unsafe self.e[i] {
+                if self.e[i] {
                     "true"
                 } else {
                     "false"
@@ -120,7 +120,7 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Format {
                 s.push_str(", ");
             }
             s.push_str("(");
-            push_components(&mut s, unsafe &self.c[i]);
+            push_components(&mut s, &self.c[i]);
             s.push_str(")");
         }
         s.push_str(")");

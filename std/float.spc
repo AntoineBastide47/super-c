@@ -183,15 +183,15 @@ extend<const W: usize> UInt<W> {
         let bl0 = self.bit_length();
         let mut bl = bl0;
         let mut k: usize = 0;
-        for _ in 0..64 {
+        for lv in 0usize..64 {
             if bl <= 64 {
                 break;
             }
             let t = (bl - 1) / 4;
             k = k + t;
             bl = bl - 2 * t;
-            unsafe ks[levels] = k;
-            levels = levels + 1;
+            ks[lv] = k;
+            levels = lv + 1;
         }
         assert(bl <= 64, "isqrt_levels: the levels end below 64 bits");
         let head = self.shr(2 * k).limb(0);
@@ -204,7 +204,7 @@ extend<const W: usize> UInt<W> {
             let kn = if j == 1 {
                 0
             } else {
-                unsafe ks[j - 2]
+                ks[j - 2]
             };
             if bl0 - 2 * kn > 128 {
                 break;
@@ -213,7 +213,7 @@ extend<const W: usize> UInt<W> {
             let b = self.shr(2 * kn);
             let mut lo = UInt::<128>::from_u64(b.limb(0));
             lo.set_limb(1, b.limb(1));
-            x2.sqrt_step(&mut r2, &lo, unsafe ks[j] - kn);
+            x2.sqrt_step(&mut r2, &lo, ks[j] - kn);
         }
         let mut x = UInt::<W>::cast_unsigned(&x2);
         let mut rm = UInt::<W>::cast_unsigned(&r2);
@@ -222,10 +222,10 @@ extend<const W: usize> UInt<W> {
             let kn = if j == 0 {
                 0
             } else {
-                unsafe ks[j - 1]
+                ks[j - 1]
             };
             let b = self.shr(2 * kn);
-            x.sqrt_step(&mut rm, &b, unsafe ks[j] - kn);
+            x.sqrt_step(&mut rm, &b, ks[j] - kn);
         }
         *rem = rm;
         return x;

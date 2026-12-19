@@ -35,7 +35,7 @@ fn linear_to_srgb<T: Float, const N: usize>(color: Vec<T, N>, g: T) Vec<T, N> {
     let mut r = color;
     for i in 0..N {
         if N != 4 || i != 3 {
-            let mut c = unsafe color.e[i];
+            let mut c = color.e[i];
             if c.less(T::zero()) {
                 c = T::zero();
             }
@@ -47,9 +47,7 @@ fn linear_to_srgb<T: Float, const N: usize>(color: Vec<T, N>, g: T) Vec<T, N> {
             } else {
                 c.pow(g) * T::from_f64(1.055) - T::from_f64(0.055)
             };
-            unsafe {
-                r.e[i] = v;
-            }
+            r.e[i] = v;
         }
     }
     return r;
@@ -60,7 +58,7 @@ fn srgb_to_linear<T: Float, const N: usize>(color: Vec<T, N>, g: T) Vec<T, N> {
     let mut r = color;
     for i in 0..N {
         if N != 4 || i != 3 {
-            let c = unsafe color.e[i];
+            let c = color.e[i];
             let v = if c.less_equal(T::from_f64(0.04045)) {
                 c * T::from_decimal(
                     0.07739938080495356037151702786378,
@@ -72,9 +70,7 @@ fn srgb_to_linear<T: Float, const N: usize>(color: Vec<T, N>, g: T) Vec<T, N> {
                     "0.94786729857819905213270142180094786729857819905213270142180094786729857819905213",
                 )).pow(g)
             };
-            unsafe {
-                r.e[i] = v;
-            }
+            r.e[i] = v;
         }
     }
     return r;
@@ -173,16 +169,12 @@ pub fn saturation_color<T: Scalar, const N: usize>(s: T, color: Vec<T, N>) Vec<T
     static_assert(N == 3 || N == 4, "'saturation_color' takes an RGB or an RGBA color");
     let mut rgba = Vec::<T, 4>::zero();
     for i in 0..N {
-        unsafe {
-            rgba.e[i] = color.e[i];
-        }
+        rgba.e[i] = color.e[i];
     }
     let saturated = saturation(s) * rgba;
     let mut r = color;
     for i in 0..N {
-        unsafe {
-            r.e[i] = saturated.e[i];
-        }
+        r.e[i] = saturated.e[i];
     }
     return r;
 }

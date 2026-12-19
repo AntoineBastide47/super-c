@@ -70,14 +70,12 @@ pub fn mat3x4_cast<T: Float>(x: DualQuat<T>) Mat<T, 3, 4> {
 pub fn dualquat_cast<T: Float, const C: usize>(x: Mat<T, C, 4>) DualQuat<T> {
     static_assert(C == 2 || C == 3, "dualquat_cast of a 2x4 or 3x4 matrix");
     if C == 2 {
-        return unsafe {
-            DualQuat::<T>::new(
-                Quat::<T>::new(x.c[0].e[3], x.c[0].e[0], x.c[0].e[1], x.c[0].e[2]),
-                Quat::<T>::new(x.c[1].e[3], x.c[1].e[0], x.c[1].e[1], x.c[1].e[2]),
-            )
-        };
+        return DualQuat::<T>::new(
+            Quat::<T>::new(x.c[0].e[3], x.c[0].e[0], x.c[0].e[1], x.c[0].e[2]),
+            Quat::<T>::new(x.c[1].e[3], x.c[1].e[0], x.c[1].e[1], x.c[1].e[2]),
+        );
     }
-    return unsafe dualquat_of_affine(x.c[0], x.c[1], x.c[2]);
+    return dualquat_of_affine(x[0], x[1], x[2]);
 }
 
 // `dualquat_cast` of the 3x4 matrix with the columns `x0`, `x1`, `x2`.

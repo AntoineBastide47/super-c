@@ -168,9 +168,9 @@ pub const fn at_most<T: Lane, const N: usize>(v: Simd<T, N>, hi: Simd<T, N>) Sim
 
 /// `p(z)` for coefficients `c`, lowest power first (`eval_pairs`).
 pub const fn horner<T: SimdFloat, const N: usize, const K: usize>(z: Simd<T, N>, c: &[T; K]) Simd<T, N> {
-    let mut v: [Simd<T, N>; K] = [Simd::<T, N>::splat(unsafe c[0]); K];
+    let mut v: [Simd<T, N>; K] = [Simd::<T, N>::splat(c[0]); K];
     for i in 1..K {
-        unsafe v[i] = Simd::splat(unsafe c[i]);
+        v[i] = Simd::splat(c[i]);
     }
     return eval_pairs(z, &mut v, K);
 }
@@ -184,16 +184,16 @@ pub const fn eval_pairs<T: SimdFloat, const N: usize, const K: usize>(z: Simd<T,
     N
 > {
     for j in 0..n / 2 {
-        unsafe v[j] = unsafe v[2 * j + 1].fma(z, unsafe v[2 * j]);
+        v[j] = v[2 * j + 1].fma(z, v[2 * j]);
     }
     if n % 2 == 1 {
-        unsafe v[n / 2] = unsafe v[n - 1];
+        v[n / 2] = v[n - 1];
     }
     let m = (n + 1) / 2;
     let z2 = z * z;
-    let mut r = unsafe v[m - 1];
+    let mut r = v[m - 1];
     for j in 1..m {
-        r = r.fma(z2, unsafe v[m - 1 - j]);
+        r = r.fma(z2, v[m - 1 - j]);
     }
     return r;
 }
@@ -230,7 +230,7 @@ fn col<T: Lane, const N: usize>(t: []T, b: &[u32; N], k: usize) Simd<T, N> {
     let mut v: [T; N] = [T::c(0.0); N];
     for j in 0..N {
         // In the table: the index is a clamped argument's piece (`erfc_g`).
-        unsafe v[j] = *unsafe t.get_unsafe((unsafe b[j]) as usize + k);
+        v[j] = t[b[j] as usize + k];
     }
     return Simd::from_array(v);
 }
@@ -867,7 +867,7 @@ extend f64 as Lane {
         let mut prev = unsafe gather_unchecked(c64::TWO_OVER_PI, w, all, zero);
         for k in 0..7 {
             let next = unsafe gather_unchecked(c64::TWO_OVER_PI, w + (k as u64 + 1), all, zero);
-            unsafe lim[6 - k] = (prev << 32 | next) >> sh & 0xFFFFFFFF;
+            lim[6 - k] = (prev << 32 | next) >> sh & 0xFFFFFFFF;
             prev = next;
         }
         // mant * window in 32-bit columns (every product < 2^64, every column < 2^35).
@@ -876,15 +876,15 @@ extend f64 as Lane {
         let mut acc: [Simd<u64, N>; 9] = [zero; 9];
         for k in 0..7 {
             // Wrapping: every product and column is below 2^64 (no check to pay).
-            let p0 = m0.wrapping_mul(unsafe lim[k]);
-            let p1 = m1.wrapping_mul(unsafe lim[k]);
-            unsafe acc[k] = unsafe acc[k].wrapping_add(p0 & 0xFFFFFFFF);
-            unsafe acc[k + 1] = unsafe acc[k + 1].wrapping_add((p0 >> 32).wrapping_add(p1 & 0xFFFFFFFF));
-            unsafe acc[k + 2] = unsafe acc[k + 2].wrapping_add(p1 >> 32);
+            let p0 = m0.wrapping_mul(lim[k]);
+            let p1 = m1.wrapping_mul(lim[k]);
+            acc[k] = acc[k].wrapping_add(p0 & 0xFFFFFFFF);
+            acc[k + 1] = acc[k + 1].wrapping_add((p0 >> 32).wrapping_add(p1 & 0xFFFFFFFF));
+            acc[k + 2] = acc[k + 2].wrapping_add(p1 >> 32);
         }
         for c in 0..8 {
-            unsafe acc[c + 1] = unsafe acc[c + 1].wrapping_add(unsafe acc[c] >> 32);
-            unsafe acc[c] = unsafe acc[c] & 0xFFFFFFFF;
+            acc[c + 1] = acc[c + 1].wrapping_add(acc[c] >> 32);
+            acc[c] = acc[c] & 0xFFFFFFFF;
         }
         // Bits 223 and 222: the quadrant q0; bits 221 .. 63: the fraction in [0, 1), in three exact
         // 53-bit chunks of falling weight; rounded to the nearest quadrant and times pi/2.

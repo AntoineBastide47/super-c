@@ -548,8 +548,9 @@ extend<T, A: Allocator> Vector<T, A> {
     /// A borrow of the first element matching `pred`, or `None`. `pred` borrows (`&T`); it must not consume.
     pub const fn find<F: fn(&T) bool>(self: &Vector<T, A>, pred: F) Option<&T> {
         for i in 0..self.len {
-            if pred(self.at(i)) {
-                return Some(&unsafe self.ptr[i]);
+            let e = self.at(i);
+            if pred(e) {
+                return Some(e);
             }
         }
         return None;

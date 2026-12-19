@@ -58,8 +58,10 @@ unsafe extend<A: Allocator + Sync> BitVec<A> as Sync {}
 /// decreasing order from `next_back`. A clear word costs one test; a set bit costs one count-zeros.
 pub struct Ones<'a>
     invariant self.front <= self.back && self.back <= usize::MAX / 64 && (self.front == self.back ==> self.back_bits == 0)
+    invariant self.words.len == 0 ==> self.back == 0 && self.front_bits == 0 && self.back_bits == 0
+    invariant self.words.len > 0 ==> self.back < self.words.len
 {
-    words: *const u64,
+    words: []'a u64,
     front: usize, // the word `front_bits` comes from
     back: usize, // the word `back_bits` comes from; equal to `front` once the two ends meet
     front_bits: u64, // set bits of word `front` not yet returned
@@ -98,7 +100,7 @@ pub struct BitField<const LO: u32, const WIDTH: u32> {}
 const fn words_count(w: []u64) usize {
     let mut c: usize = 0;
     for i in 0..w.len {
-        c += (unsafe w.ptr[i]).count_ones();
+        c += w[i].count_ones();
     }
     return c;
 }
@@ -106,7 +108,7 @@ const fn words_count(w: []u64) usize {
 const fn words_any(w: []u64) bool {
     let mut acc: u64 = 0;
     for i in 0..w.len {
-        acc = acc | unsafe w.ptr[i];
+        acc = acc | w[i];
     }
     return acc != 0;
 }
@@ -118,9 +120,9 @@ const fn words_all(w: []u64, last: u64) bool {
     }
     let mut acc = u64::MAX;
     for i in 0..w.len - 1 {
-        acc = acc & unsafe w.ptr[i];
+        acc = acc & w[i];
     }
-    return acc == u64::MAX && unsafe w.ptr[w.len - 1] == last;
+    return acc == u64::MAX && w[w.len - 1] == last;
 }
 
 const fn words_eq(a: []u64, b: []u64) bool
@@ -131,7 +133,7 @@ const fn words_eq(a: []u64, b: []u64) bool
     for i in 0..a.len
         invariant acc == 0 == forall k in 0..i { a[k] == b[k] }
     {
-        let x = unsafe a.ptr[i] ^ unsafe b.ptr[i];
+        let x = a[i] ^ b[i];
         assert x == 0 == (a[i] == b[i]) by {};
         assert (acc | x) == 0 == (acc == 0 && x == 0) by {};
         acc = acc | x;
@@ -142,7 +144,7 @@ const fn words_eq(a: []u64, b: []u64) bool
 const fn words_is_subset(a: []u64, b: []u64) bool {
     let mut acc: u64 = 0;
     for i in 0..a.len {
-        acc = acc | unsafe a.ptr[i] & ~unsafe b.ptr[i];
+        acc = acc | a[i] & ~b[i];
     }
     return acc == 0;
 }
@@ -150,54 +152,44 @@ const fn words_is_subset(a: []u64, b: []u64) bool {
 const fn words_is_disjoint(a: []u64, b: []u64) bool {
     let mut acc: u64 = 0;
     for i in 0..a.len {
-        acc = acc | unsafe a.ptr[i] & unsafe b.ptr[i];
+        acc = acc | a[i] & b[i];
     }
     return acc == 0;
 }
 
 const fn words_or(d: []mut u64, s: []u64) {
     for i in 0..d.len {
-        unsafe {
-            d.ptr[i] = d.ptr[i] | s.ptr[i];
-        }
+        d[i] = d[i] | s[i];
     }
 }
 
 const fn words_and(d: []mut u64, s: []u64) {
     for i in 0..d.len {
-        unsafe {
-            d.ptr[i] = d.ptr[i] & s.ptr[i];
-        }
+        d[i] = d[i] & s[i];
     }
 }
 
 const fn words_and_not(d: []mut u64, s: []u64) {
     for i in 0..d.len {
-        unsafe {
-            d.ptr[i] = d.ptr[i] & ~s.ptr[i];
-        }
+        d[i] = d[i] & ~s[i];
     }
 }
 
 const fn words_xor(d: []mut u64, s: []u64) {
     for i in 0..d.len {
-        unsafe {
-            d.ptr[i] = d.ptr[i] ^ s.ptr[i];
-        }
+        d[i] = d[i] ^ s[i];
     }
 }
 
 const fn words_not(d: []mut u64) {
     for i in 0..d.len {
-        unsafe {
-            d.ptr[i] = ~d.ptr[i];
-        }
+        d[i] = ~d[i];
     }
 }
 
 const fn words_fill(d: []mut u64, v: u64) {
     for i in 0..d.len {
-        unsafe d.ptr[i] = v;
+        d[i] = v;
     }
 }
 
@@ -211,9 +203,7 @@ const fn words_trim(d: []mut u64, nbits: usize)
     panics if false
 {
     if d.len > 0 {
-        unsafe {
-            d.ptr[d.len - 1] = d.ptr[d.len - 1] & last_mask(nbits);
-        }
+        d[d.len - 1] = d[d.len - 1] & last_mask(nbits);
     }
 }
 
@@ -245,22 +235,16 @@ const fn words_shl(d: []mut u64, s: []u64, k: usize) {
     let bs = (k % 64) as u64;
     if bs == 0 {
         for i in ws..n {
-            unsafe {
-                d.ptr[i] = s.ptr[i - ws];
-            }
+            d[i] = s[i - ws];
         }
     } else {
-        unsafe {
-            d.ptr[ws] = s.ptr[0] << bs;
-        }
+        d[ws] = s[0] << bs;
         for i in ws + 1..n {
-            unsafe {
-                d.ptr[i] = s.ptr[i - ws] << bs | s.ptr[i - ws - 1] >> 64 - bs;
-            }
+            d[i] = s[i - ws] << bs | s[i - ws - 1] >> 64 - bs;
         }
     }
     for i in 0..ws {
-        unsafe d.ptr[i] = 0;
+        d[i] = 0;
     }
 }
 
@@ -276,22 +260,16 @@ const fn words_shr(d: []mut u64, s: []u64, k: usize) {
     let keep = n - ws;
     if bs == 0 {
         for i in 0..keep {
-            unsafe {
-                d.ptr[i] = s.ptr[i + ws];
-            }
+            d[i] = s[i + ws];
         }
     } else {
         for i in 0..keep - 1 {
-            unsafe {
-                d.ptr[i] = s.ptr[i + ws] >> bs | s.ptr[i + ws + 1] << 64 - bs;
-            }
+            d[i] = s[i + ws] >> bs | s[i + ws + 1] << 64 - bs;
         }
-        unsafe {
-            d.ptr[keep - 1] = s.ptr[n - 1] >> bs;
-        }
+        d[keep - 1] = s[n - 1] >> bs;
     }
     for i in keep..n {
-        unsafe d.ptr[i] = 0;
+        d[i] = 0;
     }
 }
 
@@ -299,7 +277,7 @@ const fn words_get(w: []u64, i: usize) bool
     requires i / 64 < w.len()
     ensures |r| r == ((w[i / 64] >> (i % 64) as u64 & 1) != 0)
 {
-    return (unsafe w.ptr[i / 64] >> (i % 64) as u64 & 1) != 0;
+    return (w[i / 64] >> (i % 64) as u64 & 1) != 0;
 }
 
 const fn words_set(d: []mut u64, i: usize, value: bool)
@@ -310,9 +288,7 @@ const fn words_set(d: []mut u64, i: usize, value: bool)
     )
 {
     let b = (i % 64) as u64;
-    unsafe {
-        d.ptr[i / 64] = d.ptr[i / 64] & ~(1u64 << b) | value as u64 << b;
-    }
+    d[i / 64] = d[i / 64] & ~(1u64 << b) | value as u64 << b;
 }
 
 // Whether bit `i` of word sequence `ws` is 1.
@@ -416,9 +392,7 @@ const fn words_toggle(d: []mut u64, i: usize)
     requires i / 64 < d.len()
     ensures d.view() == old(d.view()).update((i / 64) as int, old(d[i / 64]) ^ 1u64 << (i % 64) as u64)
 {
-    unsafe {
-        d.ptr[i / 64] = d.ptr[i / 64] ^ 1u64 << (i % 64) as u64;
-    }
+    d[i / 64] = d[i / 64] ^ 1u64 << (i % 64) as u64;
 }
 
 const fn words_next_one(w: []u64, from: usize) Option<usize> {
@@ -426,13 +400,13 @@ const fn words_next_one(w: []u64, from: usize) Option<usize> {
     if i >= w.len {
         return None;
     }
-    let mut bits = unsafe w.ptr[i] & u64::MAX << (from % 64) as u64;
+    let mut bits = w[i] & u64::MAX << (from % 64) as u64;
     while bits == 0 {
         i += 1;
         if i == w.len {
             return None;
         }
-        bits = unsafe w.ptr[i];
+        bits = w[i];
     }
     return Some(i * 64 + bits.trailing_zeros());
 }
@@ -441,7 +415,7 @@ const fn words_last_one(w: []u64) Option<usize> {
     let mut i = w.len;
     while i > 0 {
         i -= 1;
-        let bits = unsafe w.ptr[i];
+        let bits = w[i];
         if bits != 0 {
             return Some(i * 64 + 63 - bits.leading_zeros());
         }
@@ -468,9 +442,9 @@ const fn words_range(w: []u64, nbits: usize, r: Range<usize>) u64 {
     }
     let i = r.start / 64;
     let off = (r.start % 64) as u64;
-    let mut v = unsafe w.ptr[i] >> off;
+    let mut v = w[i] >> off;
     if off != 0 && i + 1 < w.len {
-        v = v | unsafe w.ptr[i + 1] << 64 - off;
+        v = v | w[i + 1] << 64 - off;
     }
     return v & u64::MAX >> (64 - width) as u64;
 }
@@ -528,7 +502,7 @@ fn words_hash_into<H: Hasher>(w: []u64, nbits: usize, h: &mut H)
         invariant *h == after_all(h0, words_chunks(w.view(), nbits, i as int))
     {
         after_push(h0, words_chunks(w.view(), nbits, i as int), le_u64(w.view()[i as int]));
-        h.write_u64(unsafe w.ptr[i]);
+        h.write_u64(w[i]);
     }
 }
 
@@ -554,12 +528,12 @@ fn words_fmt(w: []u64) String
 extend<const N: usize> BitSet<N> {
     /// Every bit clear.
     pub const fn new() BitSet<N> {
-        return unsafe zeroed::<BitSet<N>>();
+        return BitSet::<N> { words: [0; (N + 63) / 64] };
     }
 
     /// Every bit set.
-    pub fn full() BitSet<N> {
-        let mut s = unsafe zeroed::<BitSet<N>>();
+    pub const fn full() BitSet<N> {
+        let mut s = BitSet::<N>::new();
         s.set_all();
         return s;
     }
@@ -577,9 +551,10 @@ extend<const N: usize> BitSet<N> {
         if N < 64 && v >> N as u64 != 0 {
             return None;
         }
-        let mut s = unsafe zeroed::<BitSet<N>>();
+        let mut s = BitSet::<N>::new();
         if N > 0 {
-            unsafe s.words[0] = v;
+            let z: usize = 0;
+            s.words[z] = v;
         }
         return Some(s);
     }
@@ -592,7 +567,8 @@ extend<const N: usize> BitSet<N> {
         if N == 0 {
             return 0;
         }
-        return unsafe self.words[0];
+        let z: usize = 0;
+        return self.words[z];
     }
 
     /// Whether bit `i` of the set is 1: bit `i % 64` of word `i / 64`.
@@ -774,12 +750,12 @@ extend<const N: usize> BitSet<N> {
 
     /// The set that `to_string` renders as `text`: at most N digits '0' or '1', the last one bit 0; the
     /// bits past the text's length are clear (C++ `bitset(string)`).
-    pub fn parse(text: str) Result<BitSet<N>, ParseBitsError> {
+    pub const fn parse(text: str) Result<BitSet<N>, ParseBitsError> {
         let n = text.len();
         if n > N {
             return Err(TooLong);
         }
-        let mut s = unsafe zeroed::<BitSet<N>>();
+        let mut s = BitSet::<N>::new();
         for k in 0..n {
             let c = text.byte_at(k);
             if c != b'0' && c != b'1' {
@@ -1240,14 +1216,14 @@ extend Ones {
         ensures |r| r.front == 0 && (w.len == 0 ==> r.back == 0 && r.front_bits == 0 && r.back_bits == 0)
     {
         if w.len == 0 {
-            return Ones { words: w.ptr, front: 0, back: 0, front_bits: 0, back_bits: 0 };
+            return Ones { words: w, front: 0, back: 0, front_bits: 0, back_bits: 0 };
         }
         let back_bits = if w.len > 1 {
-            unsafe w.ptr[w.len - 1]
+            w[w.len - 1]
         } else {
             0u64
         };
-        return Ones { words: w.ptr, front: 0, back: w.len - 1, front_bits: unsafe w.ptr[0], back_bits: back_bits };
+        return Ones { words: w, front: 0, back: w.len - 1, front_bits: w[0], back_bits: back_bits };
     }
 }
 
@@ -1269,7 +1245,7 @@ extend Ones as Iterator<usize> {
                 self.front_bits = self.back_bits;
                 self.back_bits = 0;
             } else {
-                self.front_bits = unsafe self.words[self.front];
+                self.front_bits = self.words[self.front];
             }
         }
         let t = self.front_bits.trailing_zeros();
@@ -1315,7 +1291,7 @@ extend Ones as DoubleEndedIterator<usize> {
             if self.back == self.front {
                 self.back_bits = 0;
             } else {
-                self.back_bits = unsafe self.words[self.back];
+                self.back_bits = self.words[self.back];
             }
         }
         if self.front_bits == 0 {
@@ -1373,7 +1349,7 @@ extend<const N: usize> BitSet<N> as Shl {
     type Output = BitSet<N>;
     /// Bit i moves to i + k; bits that pass N - 1 are lost; k >= N gives the empty set.
     pub fn shl(self: &BitSet<N>, k: usize) BitSet<N> {
-        let mut r = unsafe zeroed::<BitSet<N>>();
+        let mut r = BitSet::<N>::new();
         words_shl(r.words, self.words, k);
         words_trim(r.words, N);
         return r;
@@ -1384,7 +1360,7 @@ extend<const N: usize> BitSet<N> as Shr {
     type Output = BitSet<N>;
     /// Bit i moves to i - k; bits below k are lost; k >= N gives the empty set.
     pub fn shr(self: &BitSet<N>, k: usize) BitSet<N> {
-        let mut r = unsafe zeroed::<BitSet<N>>();
+        let mut r = BitSet::<N>::new();
         words_shr(r.words, self.words, k);
         return r;
     }
@@ -1465,7 +1441,7 @@ extend<const N: usize> BitSet<N> as Len {
 // (panics outside 0..N or above 64 bits).
 extend<const N: usize> BitSet<N> as Index<bool, u64> {
     pub fn index(self: &BitSet<N>, i: usize) &bool {
-        return unsafe &BOOLS[self.get(i) as usize];
+        return &BOOLS[self.get(i) as usize];
     }
 
     pub fn index_range(self: &BitSet<N>, r: Range<usize>) u64 {
@@ -1575,7 +1551,7 @@ extend<A: Allocator> BitVec<A> as Len {
 
 extend<A: Allocator> BitVec<A> as Index<bool, u64> {
     pub fn index(self: &BitVec<A>, i: usize) &bool {
-        return unsafe &BOOLS[self.get(i) as usize];
+        return &BOOLS[self.get(i) as usize];
     }
 
     pub fn index_range(self: &BitVec<A>, r: Range<usize>) u64 {
@@ -1591,7 +1567,7 @@ extend<A: Allocator + Default> BitVec<A> as From<[]bool> {
         for i in 0..value.len
             invariant v.invariant() && v.len == i
         {
-            v.push(unsafe value.ptr[i]);
+            v.push(value[i]);
         }
         return v;
     }

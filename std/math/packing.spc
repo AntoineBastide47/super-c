@@ -46,9 +46,7 @@ pub fn unpack_unorm4x8(p: u32) Vec<f32, 4> {
     let s: f32 = 0.0039215686274509803921568627451;
     let mut r = Vec::<f32, 4>::zero();
     for i in 0..4 {
-        unsafe {
-            r.e[i] = (p >> (i * 8) as u32 & 0xFF) as f32 * s;
-        }
+        r.e[i] = (p >> (i * 8) as u32 & 0xFF) as f32 * s;
     }
     return r;
 }
@@ -57,7 +55,7 @@ pub fn unpack_unorm4x8(p: u32) Vec<f32, 4> {
 pub const fn pack_snorm4x8(v: Vec<f32, 4>) u32 {
     let mut r: u32 = 0;
     for i in 0..4 {
-        r = r | ((snorm(unsafe v.e[i], 127.0) as i8) as u8) as u32 << (i * 8) as u32;
+        r = r | ((snorm(v.e[i], 127.0) as i8) as u8) as u32 << (i * 8) as u32;
     }
     return r;
 }
@@ -67,9 +65,7 @@ pub fn unpack_snorm4x8(p: u32) Vec<f32, 4> {
     let s: f32 = 0.0078740157480315;
     let mut r = Vec::<f32, 4>::zero();
     for i in 0..4 {
-        unsafe {
-            r.e[i] = clamp_f((((p >> (i * 8) as u32) as u8) as i8) as f32 * s, -1.0, 1.0);
-        }
+        r.e[i] = clamp_f((((p >> (i * 8) as u32) as u8) as i8) as f32 * s, -1.0, 1.0);
     }
     return r;
 }
@@ -150,7 +146,7 @@ pub const fn unpack_unorm1x16(p: u16) f32 {
 pub const fn pack_unorm4x16(v: Vec<f32, 4>) u64 {
     let mut r: u64 = 0;
     for i in 0..4 {
-        r = r | (unorm(unsafe v.e[i], 65535.0) as u16) as u64 << (i * 16) as u64;
+        r = r | (unorm(v.e[i], 65535.0) as u16) as u64 << (i * 16) as u64;
     }
     return r;
 }
@@ -159,9 +155,7 @@ pub const fn pack_unorm4x16(v: Vec<f32, 4>) u64 {
 pub fn unpack_unorm4x16(p: u64) Vec<f32, 4> {
     let mut r = Vec::<f32, 4>::zero();
     for i in 0..4 {
-        unsafe {
-            r.e[i] = ((p >> (i * 16) as u64) as u16) as f32 * UNORM16_SCALE;
-        }
+        r.e[i] = ((p >> (i * 16) as u64) as u16) as f32 * UNORM16_SCALE;
     }
     return r;
 }
@@ -180,7 +174,7 @@ pub fn unpack_snorm1x16(p: u16) f32 {
 pub const fn pack_snorm4x16(v: Vec<f32, 4>) u64 {
     let mut r: u64 = 0;
     for i in 0..4 {
-        r = r | ((snorm(unsafe v.e[i], 32767.0) as i16) as u16) as u64 << (i * 16) as u64;
+        r = r | ((snorm(v.e[i], 32767.0) as i16) as u16) as u64 << (i * 16) as u64;
     }
     return r;
 }
@@ -189,9 +183,7 @@ pub const fn pack_snorm4x16(v: Vec<f32, 4>) u64 {
 pub fn unpack_snorm4x16(p: u64) Vec<f32, 4> {
     let mut r = Vec::<f32, 4>::zero();
     for i in 0..4 {
-        unsafe {
-            r.e[i] = unpack_snorm1x16((p >> (i * 16) as u64) as u16);
-        }
+        r.e[i] = unpack_snorm1x16((p >> (i * 16) as u64) as u16);
     }
     return r;
 }
@@ -210,7 +202,7 @@ pub const fn unpack_half1x16(v: u16) f32 {
 pub const fn pack_half4x16(v: Vec<f32, 4>) u64 {
     let mut r: u64 = 0;
     for i in 0..4 {
-        r = r | (to_float16(unsafe v.e[i]) as u16) as u64 << (i * 16) as u64;
+        r = r | (to_float16(v.e[i]) as u16) as u64 << (i * 16) as u64;
     }
     return r;
 }
@@ -219,9 +211,7 @@ pub const fn pack_half4x16(v: Vec<f32, 4>) u64 {
 pub fn unpack_half4x16(p: u64) Vec<f32, 4> {
     let mut r = Vec::<f32, 4>::zero();
     for i in 0..4 {
-        unsafe {
-            r.e[i] = to_float32(((p >> (i * 16) as u64) as u16) as i16);
-        }
+        r.e[i] = to_float32(((p >> (i * 16) as u64) as u16) as i16);
     }
     return r;
 }
@@ -362,9 +352,7 @@ pub fn unpack_rgbm<T: Float>(rgbm: Vec<T, 4>) Vec<T, 3> {
 pub fn pack_half<const N: usize>(v: Vec<f32, N>) Vec<u16, N> {
     let mut r = Vec::<u16, N>::zero();
     for i in 0..N {
-        unsafe {
-            r.e[i] = to_float16(v.e[i]) as u16;
-        }
+        r.e[i] = to_float16(v.e[i]) as u16;
     }
     return r;
 }
@@ -373,9 +361,7 @@ pub fn pack_half<const N: usize>(v: Vec<f32, N>) Vec<u16, N> {
 pub fn unpack_half<const N: usize>(v: Vec<u16, N>) Vec<f32, N> {
     let mut r = Vec::<f32, N>::zero();
     for i in 0..N {
-        unsafe {
-            r.e[i] = to_float32(v.e[i] as i16);
-        }
+        r.e[i] = to_float32(v.e[i] as i16);
     }
     return r;
 }
@@ -386,9 +372,7 @@ pub fn pack_unorm<U: Int, F: Float, const N: usize>(v: Vec<F, N>) Vec<U, N> {
     let m = U::max_value().cast::<F>();
     let mut r = Vec::<U, N>::zero();
     for i in 0..N {
-        unsafe {
-            r.e[i] = (clamp_f(v.e[i], F::zero(), F::one()) * m).round().cast::<U>();
-        }
+        r.e[i] = (clamp_f(v.e[i], F::zero(), F::one()) * m).round().cast::<U>();
     }
     return r;
 }
@@ -398,9 +382,7 @@ pub fn unpack_unorm<F: Float, U: Int, const N: usize>(v: Vec<U, N>) Vec<F, N> {
     let s = F::one() / U::max_value().cast::<F>();
     let mut r = Vec::<F, N>::zero();
     for i in 0..N {
-        unsafe {
-            r.e[i] = v.e[i].cast::<F>() * s;
-        }
+        r.e[i] = v.e[i].cast::<F>() * s;
     }
     return r;
 }
@@ -410,9 +392,7 @@ pub fn pack_snorm<I: Int, F: Float, const N: usize>(v: Vec<F, N>) Vec<I, N> {
     let m = I::max_value().cast::<F>();
     let mut r = Vec::<I, N>::zero();
     for i in 0..N {
-        unsafe {
-            r.e[i] = (clamp_f(v.e[i], -F::one(), F::one()) * m).round().cast::<I>();
-        }
+        r.e[i] = (clamp_f(v.e[i], -F::one(), F::one()) * m).round().cast::<I>();
     }
     return r;
 }
@@ -422,9 +402,7 @@ pub fn unpack_snorm<F: Float, I: Int, const N: usize>(v: Vec<I, N>) Vec<F, N> {
     let s = F::one() / I::max_value().cast::<F>();
     let mut r = Vec::<F, N>::zero();
     for i in 0..N {
-        unsafe {
-            r.e[i] = clamp_f(v.e[i].cast::<F>() * s, -F::one(), F::one());
-        }
+        r.e[i] = clamp_f(v.e[i].cast::<F>() * s, -F::one(), F::one());
     }
     return r;
 }
@@ -446,7 +424,7 @@ pub const fn unpack_unorm2x4(p: u8) Vec<f32, 2> {
 pub const fn pack_unorm4x4(v: Vec<f32, 4>) u16 {
     let mut r: u32 = 0;
     for i in 0..4 {
-        r = r | (unorm(unsafe v.e[i], 15.0) & 0xF) << (i * 4) as u32;
+        r = r | (unorm(v.e[i], 15.0) & 0xF) << (i * 4) as u32;
     }
     return r as u16;
 }
@@ -456,9 +434,7 @@ pub fn unpack_unorm4x4(p: u16) Vec<f32, 4> {
     let s: f32 = 1.0 / 15.0;
     let mut r = Vec::<f32, 4>::zero();
     for i in 0..4 {
-        unsafe {
-            r.e[i] = (p >> (i * 4) as u16 & 0xF) as f32 * s;
-        }
+        r.e[i] = (p >> (i * 4) as u16 & 0xF) as f32 * s;
     }
     return r;
 }
@@ -646,9 +622,9 @@ const fn unorm(x: f32, scale: f32) u32
     return if r.is_nan() || !(r > 0.0) {
         0
     } else if r >= top {
-        unsafe top.to_int_unchecked::<u32>()
+        top as u32
     } else {
-        unsafe r.to_int_unchecked::<u32>()
+        r as u32
     };
 }
 
@@ -661,11 +637,11 @@ const fn snorm(x: f32, scale: f32) i32
     return if r.is_nan() {
         0
     } else if r >= top {
-        unsafe top.to_int_unchecked::<i32>()
+        top as i32
     } else if r <= -top {
-        unsafe (-top).to_int_unchecked::<i32>()
+        (-top) as i32
     } else {
-        unsafe r.to_int_unchecked::<i32>()
+        r as i32
     };
 }
 

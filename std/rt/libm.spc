@@ -1200,10 +1200,10 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
     let mut j = jv - jx;
     let m = jx + jk;
     for i in 0..(m + 1) as usize {
-        unsafe f[i] = if j < 0 {
+        f[i] = if j < 0 {
             0.0
         } else {
-            (unsafe IPIO2[j as usize]) as f64
+            IPIO2[j as usize] as f64
         };
         j += 1;
     }
@@ -1211,9 +1211,9 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
     for i in 0..(jk + 1) as usize {
         let mut fw: f64 = 0.0;
         for jj in 0..(jx + 1) as usize {
-            fw += unsafe x[jj] * unsafe f[jx as usize + i - jj];
+            fw += x[jj] * f[jx as usize + i - jj];
         }
-        unsafe q[i] = fw;
+        q[i] = fw;
     }
     let mut jz = jk;
     let mut z: f64 = 0.0;
@@ -1224,11 +1224,11 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
         // Distill q[] into iq[] reversingly.
         let mut i: usize = 0;
         let mut jj = jz as usize;
-        z = unsafe q[jz as usize];
+        z = q[jz as usize];
         while jj > 0 {
             let fw = ((0x1p-24 * z) as i32) as f64;
-            unsafe iq[i] = (z - 0x1p24 * fw) as i32;
-            z = unsafe q[jj - 1] + fw;
+            iq[i] = (z - 0x1p24 * fw) as i32;
+            z = q[jj - 1] + fw;
             i += 1;
             jj -= 1;
         }
@@ -1241,12 +1241,12 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
         let top = (jz - 1) as usize;
         if q0 > 0 {
             // need iq[jz-1] to determine n
-            let i2 = unsafe iq[top] >> 24 - q0;
+            let i2 = iq[top] >> 24 - q0;
             n += i2;
-            unsafe iq[top] -= i2 << 24 - q0;
-            ih = unsafe iq[top] >> 23 - q0;
+            iq[top] -= i2 << 24 - q0;
+            ih = iq[top] >> 23 - q0;
         } else if q0 == 0 {
-            ih = unsafe iq[top] >> 23;
+            ih = iq[top] >> 23;
         } else if z >= 0.5 {
             ih = 2;
         }
@@ -1256,22 +1256,22 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
             let mut carry = 0;
             for k in 0..jz as usize {
                 // compute 1-q
-                let jw = unsafe iq[k];
+                let jw = iq[k];
                 if carry == 0 {
                     if jw != 0 {
                         carry = 1;
-                        unsafe iq[k] = 0x1000000 - jw;
+                        iq[k] = 0x1000000 - jw;
                     }
                 } else {
-                    unsafe iq[k] = 0xffffff - jw;
+                    iq[k] = 0xffffff - jw;
                 }
             }
             if q0 > 0 {
                 // rare case: chance is 1 in 12
                 if q0 == 1 {
-                    unsafe iq[top] &= 0x7fffff;
+                    iq[top] &= 0x7fffff;
                 } else if q0 == 2 {
-                    unsafe iq[top] &= 0x3fffff;
+                    iq[top] &= 0x3fffff;
                 }
             }
             if ih == 2 {
@@ -1286,23 +1286,23 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
             let mut jw = 0;
             let mut k = jz - 1;
             while k >= jk {
-                jw |= unsafe iq[k as usize];
+                jw |= iq[k as usize];
                 k -= 1;
             }
             if jw == 0 {
                 // need recomputation
                 let mut kk: i32 = 1;
-                while unsafe iq[(jk - kk) as usize] == 0 {
+                while iq[(jk - kk) as usize] == 0 {
                     kk += 1; // k = no. of terms needed
                 }
                 for ii in (jz + 1) as usize..(jz + kk + 1) as usize {
                     // add q[jz+1] to q[jz+k]
-                    unsafe f[jx as usize + ii] = (unsafe IPIO2[jv as usize + ii]) as f64;
+                    f[jx as usize + ii] = IPIO2[jv as usize + ii] as f64;
                     let mut fw: f64 = 0.0;
                     for jj2 in 0..(jx + 1) as usize {
-                        fw += unsafe x[jj2] * unsafe f[jx as usize + ii - jj2];
+                        fw += x[jj2] * f[jx as usize + ii - jj2];
                     }
-                    unsafe q[ii] = fw;
+                    q[ii] = fw;
                 }
                 jz += kk;
                 continue;
@@ -1314,7 +1314,7 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
     if z == 0.0 {
         jz -= 1;
         q0 -= 24;
-        while unsafe iq[jz as usize] == 0 {
+        while iq[jz as usize] == 0 {
             jz -= 1;
             q0 -= 24;
         }
@@ -1323,19 +1323,19 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
         z = scalbn(z, 0 - q0);
         if z >= 0x1p24 {
             let fw = ((0x1p-24 * z) as i32) as f64;
-            unsafe iq[jz as usize] = (z - 0x1p24 * fw) as i32;
+            iq[jz as usize] = (z - 0x1p24 * fw) as i32;
             jz += 1;
             q0 += 24;
-            unsafe iq[jz as usize] = fw as i32;
+            iq[jz as usize] = fw as i32;
         } else {
-            unsafe iq[jz as usize] = z as i32;
+            iq[jz as usize] = z as i32;
         }
     }
     // Convert integer "bit" chunk to floating-point value.
     let mut fw = scalbn(1.0, q0);
     let mut i = jz;
     while i >= 0 {
-        unsafe q[i as usize] = fw * (unsafe iq[i as usize]) as f64;
+        q[i as usize] = fw * iq[i as usize] as f64;
         fw *= 0x1p-24;
         i -= 1;
     }
@@ -1345,17 +1345,17 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
         let mut fw2: f64 = 0.0;
         let mut k: i32 = 0;
         while k <= jp && k <= jz - i {
-            fw2 += unsafe PIO2[k as usize] * unsafe q[(i + k) as usize];
+            fw2 += PIO2[k as usize] * q[(i + k) as usize];
             k += 1;
         }
-        unsafe fq[(jz - i) as usize] = fw2;
+        fq[(jz - i) as usize] = fw2;
         i -= 1;
     }
     // Compress fq[] into y[].
     let mut fw3: f64 = 0.0;
     i = jz;
     while i >= 0 {
-        fw3 += unsafe fq[i as usize];
+        fw3 += fq[i as usize];
         i -= 1;
     }
     y[0] = if ih == 0 {
@@ -1366,7 +1366,7 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
     if prec != 0 {
         fw3 = fq[0] - fw3;
         for ii in 1..(jz + 1) as usize {
-            fw3 += unsafe fq[ii];
+            fw3 += fq[ii];
         }
         y[1] = if ih == 0 {
             fw3
@@ -1503,13 +1503,13 @@ fn rem_pio2(x: f64, y: &mut [f64; 2]) i32 {
     let mut ty: [f64; 2] = [0.0; 2];
     let mut i: usize = 0;
     while i < 2 {
-        unsafe tx[i] = (z as i32) as f64;
-        z = (z - unsafe tx[i]) * 0x1p24;
+        tx[i] = (z as i32) as f64;
+        z = (z - tx[i]) * 0x1p24;
         i += 1;
     }
-    unsafe tx[i] = z;
+    tx[i] = z;
     // skip zero terms, first term is non-zero
-    while unsafe tx[i] == 0.0 {
+    while tx[i] == 0.0 {
         i -= 1;
     }
     let n = rem_pio2_large(&tx, &mut ty, (ix >> 20) as i32 - (0x3ff + 23), (i + 1) as i32, 1);
@@ -2344,9 +2344,9 @@ pub const fn exp(x: f64) f64 {
     // 2^(k/N) ~= scale * (1 + tail).
     let idx = (2 * (ki % 128)) as usize;
     let top = ki << 52 - 7;
-    let tail = dbl(unsafe EXP_TAB[idx]);
+    let tail = dbl(EXP_TAB[idx]);
     // This is only a valid scale when -1023*N < k < 1024*N.
-    let sbits = unsafe EXP_TAB[idx + 1].wrapping_add(top);
+    let sbits = EXP_TAB[idx + 1].wrapping_add(top);
     // exp(x) = 2^(k/N) * exp(r) ~= scale + scale * (tail + exp(r) - 1).
     // Evaluation is optimized assuming superscalar pipelined execution.
     let r2 = r * r;
@@ -2419,9 +2419,9 @@ pub const fn exp2(x: f64) f64 {
     // 2^(k/N) ~= scale * (1 + tail).
     let idx = (2 * (ki % 128)) as usize;
     let top = ki << 52 - 7;
-    let tail = dbl(unsafe EXP_TAB[idx]);
+    let tail = dbl(EXP_TAB[idx]);
     // This is only a valid scale when -1023*N < k < 1024*N.
-    let sbits = unsafe EXP_TAB[idx + 1].wrapping_add(top);
+    let sbits = EXP_TAB[idx + 1].wrapping_add(top);
     // exp2(x) = 2^(k/N) * 2^r ~= scale + scale * (tail + 2^r - 1).
     // Evaluation is optimized assuming superscalar pipelined execution.
     let r2 = r * r;
@@ -3029,13 +3029,13 @@ pub const fn log(x: f64) f64 {
     let i = ((tmp >> 52 - 7) % 128) as usize;
     let k = (tmp as i64 >> 52) as i32; // arithmetic shift
     let iz = ix.wrapping_sub(tmp & 0xfffu64 << 52);
-    let invc = unsafe LOG_TAB[2 * i];
-    let logc = unsafe LOG_TAB[2 * i + 1];
+    let invc = LOG_TAB[2 * i];
+    let logc = LOG_TAB[2 * i + 1];
     let z = dbl(iz);
     // log(x) = log1p(z/c-1) + log(c) + k*Ln2.
     // r ~= z/c - 1, |r| < 1/(2*N).
     // rounding error: 0x1p-55/N + 0x1p-66.
-    let r = (z - unsafe LOG_TAB2[2 * i] - unsafe LOG_TAB2[2 * i + 1]) * invc;
+    let r = (z - LOG_TAB2[2 * i] - LOG_TAB2[2 * i + 1]) * invc;
     let kd = k as f64;
     // hi + lo = r + log(c) + k*Ln2.
     let w = kd * LOG_LN2HI + logc;
@@ -3381,14 +3381,14 @@ pub const fn log2(x: f64) f64 {
     let i = ((tmp >> 52 - 6) % 64) as usize;
     let k = (tmp as i64 >> 52) as i32; // arithmetic shift
     let iz = ix.wrapping_sub(tmp & 0xfffu64 << 52);
-    let invc = unsafe LOG2_TAB[2 * i];
-    let logc = unsafe LOG2_TAB[2 * i + 1];
+    let invc = LOG2_TAB[2 * i];
+    let logc = LOG2_TAB[2 * i + 1];
     let z = dbl(iz);
     let kd = k as f64;
     // log2(x) = log2(z/c) + log2(c) + k.
     // r ~= z/c - 1, |r| < 1/(2*N).
     // rounding error: 0x1p-55/N + 0x1p-65.
-    let r = (z - unsafe LOG2_TAB2[2 * i] - unsafe LOG2_TAB2[2 * i + 1]) * invc;
+    let r = (z - LOG2_TAB2[2 * i] - LOG2_TAB2[2 * i + 1]) * invc;
     let rhi = dbl(bits(r) & ~0u64 << 32);
     let rlo = r - rhi;
     let t1 = rhi * LOG2_INVLN2HI;
@@ -3946,9 +3946,9 @@ const fn pow_log(ix: u64, tail: &mut f64) f64 {
     let z = dbl(iz);
     let kd = k as f64;
     // log(x) = k*Ln2 + log(c) + log1p(z/c-1).
-    let invc = unsafe POW_TAB[4 * i];
-    let logc = unsafe POW_TAB[4 * i + 2];
-    let logctail = unsafe POW_TAB[4 * i + 3];
+    let invc = POW_TAB[4 * i];
+    let logc = POW_TAB[4 * i + 2];
+    let logctail = POW_TAB[4 * i + 3];
     // Note: 1/c is j/N or j/N/2 where j is an integer in [N,2N) and |z/c - 1| < 1/N, so r = z/c - 1 is
     // exactly representible.
     // Split z such that rhi, rlo and rhi*rhi are exact and not subnormal.
@@ -4051,9 +4051,9 @@ fn pow_exp(x: f64, xtail: f64, sign_bias: u32) f64 {
     // 2^(k/N) ~= scale * (1 + tail).
     let idx = (2 * (ki % 128)) as usize;
     let top = ki.wrapping_add(sign_bias) << 52 - 7;
-    let tail = dbl(unsafe EXP_TAB[idx]);
+    let tail = dbl(EXP_TAB[idx]);
     // This is only a valid scale when -1023*N < k < 1024*N.
-    let sbits = unsafe EXP_TAB[idx + 1].wrapping_add(top);
+    let sbits = EXP_TAB[idx + 1].wrapping_add(top);
     // exp(x) = 2^(k/N) * exp(r) ~= scale + scale * (tail + exp(r) - 1).
     // Evaluation is optimized assuming superscalar pipelined execution.
     let r2 = r * r;
@@ -4261,7 +4261,7 @@ pub const fn expf(x: f32) f32 {
     kd -= EXP2F_SHIFT;
     let r = z - kd;
     // exp(x) = 2^(k/N) * 2^(r/N) ~= s * (C0*r^3 + C1*r^2 + C2*r + 1)
-    let mut t = unsafe EXP2F_TAB[(ki % 32) as usize];
+    let mut t = EXP2F_TAB[(ki % 32) as usize];
     t = t.wrapping_add(ki << 52 - 5);
     let s = dbl(t);
     z = EXP2F_POLY_SCALED[0] * r + EXP2F_POLY_SCALED[1];
@@ -4298,7 +4298,7 @@ pub const fn exp2f(x: f32) f32 {
     kd -= EXP2F_SHIFT_SCALED; // k/N for int k
     let r = xd - kd;
     // exp2(x) = 2^(k/N) * 2^r ~= s * (C0*r^3 + C1*r^2 + C2*r + 1)
-    let mut t = unsafe EXP2F_TAB[(ki % 32) as usize];
+    let mut t = EXP2F_TAB[(ki % 32) as usize];
     t = t.wrapping_add(ki << 52 - 5);
     let s = dbl(t);
     let z = EXP2F_POLY[0] * r + EXP2F_POLY[1];
@@ -4374,8 +4374,8 @@ pub const fn logf(x: f32) f32 {
     let i = ((tmp >> 23 - 4) % 16) as usize;
     let k = tmp as i32 >> 23; // arithmetic shift
     let iz = ix.wrapping_sub(tmp & 0x1ff << 23);
-    let invc = unsafe LOGF_TAB[2 * i];
-    let logc = unsafe LOGF_TAB[2 * i + 1];
+    let invc = LOGF_TAB[2 * i];
+    let logc = LOGF_TAB[2 * i + 1];
     let z = flt(iz) as f64;
     // log(x) = log1p(z/c-1) + log(c) + k*Ln2
     let r = z * invc - 1.0;
@@ -4453,8 +4453,8 @@ pub const fn log2f(x: f32) f32 {
     let top = tmp & 0xff800000;
     let iz = ix.wrapping_sub(top);
     let k = tmp as i32 >> 23; // arithmetic shift
-    let invc = unsafe LOG2F_TAB[2 * i];
-    let logc = unsafe LOG2F_TAB[2 * i + 1];
+    let invc = LOG2F_TAB[2 * i];
+    let logc = LOG2F_TAB[2 * i + 1];
     let z = flt(iz) as f64;
     // log2(x) = log1p(z/c-1)/ln2 + log2(c) + k
     let r = z * invc - 1.0;
@@ -4521,8 +4521,8 @@ const fn powf_log2(ix: u32) f64 {
     let top = tmp & 0xff800000;
     let iz = ix.wrapping_sub(top);
     let k = top as i32 >> 23; // arithmetic shift
-    let invc = unsafe POWF_TAB[2 * i];
-    let logc = unsafe POWF_TAB[2 * i + 1];
+    let invc = POWF_TAB[2 * i];
+    let logc = POWF_TAB[2 * i + 1];
     let z = flt(iz) as f64;
     // log2(x) = log1p(z/c-1)/ln2 + log2(c) + k
     let r = z * invc - 1.0;
@@ -4548,7 +4548,7 @@ const fn powf_exp2(xd: f64, sign_bias: u32) f32 {
     kd -= EXP2F_SHIFT_SCALED; // k/N
     let r = xd - kd;
     // exp2(x) = 2^(k/N) * 2^r ~= s * (C0*r^3 + C1*r^2 + C2*r + 1)
-    let mut t = unsafe EXP2F_TAB[(ki % 32) as usize];
+    let mut t = EXP2F_TAB[(ki % 32) as usize];
     let ski = ki.wrapping_add(sign_bias);
     t = t.wrapping_add(ski << 52 - 5);
     let s = dbl(t);
@@ -4932,7 +4932,7 @@ pub fn atan(x0: f64) f64 {
     if id < 0 {
         return x - x * (s1 + s2);
     }
-    z = unsafe ATANHI[id as usize] - (x * (s1 + s2) - unsafe ATANLO[id as usize] - x);
+    z = ATANHI[id as usize] - (x * (s1 + s2) - ATANLO[id as usize] - x);
     return if sign != 0 {
         -z
     } else {
@@ -5098,7 +5098,7 @@ pub fn atanf(x0: f32) f32 {
     if id < 0 {
         return x - x * (s1 + s2);
     }
-    z = unsafe ATANHIF[id as usize] - (x * (s1 + s2) - unsafe ATANLOF[id as usize] - x);
+    z = ATANHIF[id as usize] - (x * (s1 + s2) - ATANLOF[id as usize] - x);
     return if sign != 0 {
         -z
     } else {
@@ -7143,13 +7143,13 @@ const fn lanczos_s(x: f64) f64 {
         let mut i: usize = 13;
         while i > 0 {
             i -= 1;
-            num = num * x + unsafe SNUM[i];
-            den = den * x + unsafe SDEN[i];
+            num = num * x + SNUM[i];
+            den = den * x + SDEN[i];
         }
     } else {
         for i in 0..13 {
-            num = num / x + unsafe SNUM[i];
-            den = den / x + unsafe SDEN[i];
+            num = num / x + SNUM[i];
+            den = den / x + SDEN[i];
         }
     }
     return num / den;
@@ -7178,7 +7178,7 @@ pub fn tgamma(x0: f64) f64 {
             return 0.0 / 0.0;
         }
         if x <= 23.0 {
-            return unsafe FACT[x as usize - 1];
+            return FACT[x as usize - 1];
         }
     }
     // x >= 172: tgamma(x)=inf with overflow

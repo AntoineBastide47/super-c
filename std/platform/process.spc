@@ -656,8 +656,8 @@ extend StdHandles {
     // Keep `h` (owned, or `(h, false)` borrowed) for the child: its value.
     pub fn take(self: &mut StdHandles, h: (*mut void, bool)) *mut void {
         let (v, own) = h;
-        if own {
-            unsafe self.hs[self.n] = v;
+        if own && self.n < 3 {
+            self.hs[self.n] = v;
             self.n += 1;
         }
         return v;
@@ -667,8 +667,9 @@ extend StdHandles {
 @platform(windows)
 extend StdHandles as Free {
     pub fn free(self: &mut StdHandles) {
-        for i in 0..self.n {
-            unsafe CloseHandle(unsafe self.hs[i]);
+        let n = self.n.min(3);
+        for i in 0..n {
+            unsafe CloseHandle(self.hs[i]);
         }
     }
 }
@@ -862,8 +863,8 @@ fn wait_group(children: []mut Child, from: usize, ms: u32) Result<Option<(usize,
     let end = (from + 64).min(children.len());
     for i in from..end {
         if !children[i].reaped() {
-            unsafe hs[n] = children[i].raw_handle();
-            unsafe at[n] = i;
+            hs[n] = children[i].raw_handle();
+            at[n] = i;
             n += 1;
         }
     }
@@ -877,7 +878,7 @@ fn wait_group(children: []mut Child, from: usize, ms: u32) Result<Option<(usize,
     if w >= n as u32 {
         return fail::<Option<(usize, ExitStatus)>>(IoOp::Wait);
     }
-    let i = unsafe at[w as usize];
+    let i = at[w as usize];
     let s = children[i].exit_code()?;
     return Ok(Some((i, s)));
 }

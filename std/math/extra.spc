@@ -327,9 +327,7 @@ pub fn compute_covariance_matrix_with_center<T: Scalar, const N: usize>(v: []Vec
 const fn add_outer<T: Scalar, const N: usize>(m: &mut Mat<T, N, N>, v: Vec<T, N>) {
     for x in 0..N {
         for y in 0..N {
-            unsafe {
-                m.c[x].e[y] = m.c[x].e[y] + v.e[x] * v.e[y];
-            }
+            m.c[x].e[y] = m.c[x].e[y] + v.e[x] * v.e[y];
         }
     }
 }
@@ -346,145 +344,144 @@ pub fn find_eigenvalues_sym_real<T: Float, const N: usize>(covar: Mat<T, N, N>) 
     let eps = T::from_f64(0.0000001);
     let two = T::from_i64(2);
     let (zero, one) = (T::zero(), T::one());
-    unsafe {
-        // 1. Householder reduction; the indices count from 1.
-        for t in 0..N - 1 {
-            let i = N - t;
-            let l = i - 1;
-            let mut h = zero;
-            if l > 1 {
-                let mut scale = zero;
-                for k in 1..=l {
-                    scale = scale + abs_of(a.c[k - 1].e[i - 1]);
-                }
-                if equal_of(scale, zero, eps) {
-                    e[i - 1] = a.c[l - 1].e[i - 1];
-                } else {
-                    for k in 1..=l {
-                        a.c[k - 1].e[i - 1] = a.c[k - 1].e[i - 1] / scale;
-                        h = h + a.c[k - 1].e[i - 1] * a.c[k - 1].e[i - 1];
-                    }
-                    let mut f = a.c[l - 1].e[i - 1];
-                    let mut g = if f.greater_equal(zero) {
-                        -h.sqrt()
-                    } else {
-                        h.sqrt()
-                    };
-                    e[i - 1] = scale * g;
-                    h = h - f * g;
-                    a.c[l - 1].e[i - 1] = f - g;
-                    f = zero;
-                    for j in 1..=l {
-                        a.c[i - 1].e[j - 1] = a.c[j - 1].e[i - 1] / h;
-                        g = zero;
-                        for k in 1..=j {
-                            g = g + a.c[k - 1].e[j - 1] * a.c[k - 1].e[i - 1];
-                        }
-                        for k in j + 1..=l {
-                            g = g + a.c[j - 1].e[k - 1] * a.c[k - 1].e[i - 1];
-                        }
-                        e[j - 1] = g / h;
-                        f = f + e[j - 1] * a.c[j - 1].e[i - 1];
-                    }
-                    let hh = f / (h + h);
-                    for j in 1..=l {
-                        f = a.c[j - 1].e[i - 1];
-                        g = e[j - 1] - hh * f;
-                        e[j - 1] = g;
-                        for k in 1..=j {
-                            a.c[k - 1].e[j - 1] = a.c[k - 1].e[j - 1] - (f * e[k - 1] + g * a.c[k - 1].e[i - 1]);
-                        }
-                    }
-                }
-            } else {
+    // 1. Householder reduction; the indices count from 1.
+    for t in 0..N - 1 {
+        let i = N - t;
+        let l = i - 1;
+        let mut h = zero;
+        if l > 1 {
+            let mut scale = zero;
+            for k in 1..=l {
+                scale = scale + abs_of(a.c[k - 1].e[i - 1]);
+            }
+            if equal_of(scale, zero, eps) {
                 e[i - 1] = a.c[l - 1].e[i - 1];
-            }
-            d[i - 1] = h;
-        }
-        d[0] = zero;
-        e[0] = zero;
-        for i in 1..=N {
-            let l = i - 1;
-            if !equal_of(d[i - 1], zero, eps) {
+            } else {
+                for k in 1..=l {
+                    a.c[k - 1].e[i - 1] = a.c[k - 1].e[i - 1] / scale;
+                    h = h + a.c[k - 1].e[i - 1] * a.c[k - 1].e[i - 1];
+                }
+                let mut f = a.c[l - 1].e[i - 1];
+                let mut g = if f.greater_equal(zero) {
+                    -h.sqrt()
+                } else {
+                    h.sqrt()
+                };
+                e[i - 1] = scale * g;
+                h = h - f * g;
+                a.c[l - 1].e[i - 1] = f - g;
+                f = zero;
                 for j in 1..=l {
-                    let mut g = zero;
-                    for k in 1..=l {
-                        g = g + a.c[k - 1].e[i - 1] * a.c[j - 1].e[k - 1];
+                    a.c[i - 1].e[j - 1] = a.c[j - 1].e[i - 1] / h;
+                    g = zero;
+                    for k in 1..=j {
+                        g = g + a.c[k - 1].e[j - 1] * a.c[k - 1].e[i - 1];
                     }
-                    for k in 1..=l {
-                        a.c[j - 1].e[k - 1] = a.c[j - 1].e[k - 1] - g * a.c[i - 1].e[k - 1];
+                    for k in j + 1..=l {
+                        g = g + a.c[j - 1].e[k - 1] * a.c[k - 1].e[i - 1];
+                    }
+                    e[j - 1] = g / h;
+                    f = f + e[j - 1] * a.c[j - 1].e[i - 1];
+                }
+                let hh = f / (h + h);
+                for j in 1..=l {
+                    f = a.c[j - 1].e[i - 1];
+                    g = e[j - 1] - hh * f;
+                    e[j - 1] = g;
+                    for k in 1..=j {
+                        a.c[k - 1].e[j - 1] = a.c[k - 1].e[j - 1] - (f * e[k - 1] + g * a.c[k - 1].e[i - 1]);
                     }
                 }
             }
-            d[i - 1] = a.c[i - 1].e[i - 1];
-            a.c[i - 1].e[i - 1] = one;
+        } else {
+            e[i - 1] = a.c[l - 1].e[i - 1];
+        }
+        d[i - 1] = h;
+    }
+    d[0] = zero;
+    e[0] = zero;
+    for i in 1..=N {
+        let l = i - 1;
+        if !equal_of(d[i - 1], zero, eps) {
             for j in 1..=l {
-                a.c[j - 1].e[i - 1] = zero;
-                a.c[i - 1].e[j - 1] = zero;
+                let mut g = zero;
+                for k in 1..=l {
+                    g = g + a.c[k - 1].e[i - 1] * a.c[j - 1].e[k - 1];
+                }
+                for k in 1..=l {
+                    a.c[j - 1].e[k - 1] = a.c[j - 1].e[k - 1] - g * a.c[i - 1].e[k - 1];
+                }
             }
         }
-        // 2. Eigenvalues and eigenvectors by the QL algorithm.
-        for i in 2..=N {
-            e[i - 2] = e[i - 1];
-        }
-        e[N - 1] = zero;
-        for l in 1..=N {
-            // Iteration `iter` follows `iter` splits: the last one breaks or returns.
-            for iter in 0..=EIGEN_ITERATIONS_MAX {
-                let mut m = l;
-                while m <= N - 1 {
-                    let dd = abs_of(d[m - 1]) + abs_of(d[m]);
-                    if equal_of(abs_of(e[m - 1]) + dd, dd, eps) {
-                        break;
-                    }
-                    m += 1;
-                }
-                if m == l {
-                    break;
-                }
-                if iter == EIGEN_ITERATIONS_MAX {
-                    return (0, Vec::<T, N>::zero(), Mat::<T, N, N>::zero());
-                }
-                let mut g = (d[l] - d[l - 1]) / (two * e[l - 1]);
-                let mut r = pythag(g, one);
-                g = d[m - 1] - d[l - 1] + e[l - 1] / (g + transfer_sign(r, g));
-                let mut s = one;
-                let mut c = one;
-                let mut p = zero;
-                let mut i = m - 1;
-                while i >= l {
-                    let mut f = s * e[i - 1];
-                    let b = c * e[i - 1];
-                    r = pythag(f, g);
-                    e[i] = r;
-                    if equal_of(r, zero, eps) {
-                        d[i] = d[i] - p;
-                        e[m - 1] = zero;
-                        break;
-                    }
-                    s = f / r;
-                    c = g / r;
-                    g = d[i] - p;
-                    r = (d[i - 1] - g) * s + two * c * b;
-                    p = s * r;
-                    d[i] = g + p;
-                    g = c * r - b;
-                    for k in 1..=N {
-                        f = a.c[i].e[k - 1];
-                        a.c[i].e[k - 1] = s * a.c[i - 1].e[k - 1] + c * f;
-                        a.c[i - 1].e[k - 1] = c * a.c[i - 1].e[k - 1] - s * f;
-                    }
-                    i -= 1;
-                }
-                if equal_of(r, zero, eps) && i >= l {
-                    continue;
-                }
-                d[l - 1] = d[l - 1] - p;
-                e[l - 1] = g;
-                e[m - 1] = zero;
-            }
+        d[i - 1] = a.c[i - 1].e[i - 1];
+        a.c[i - 1].e[i - 1] = one;
+        for j in 1..=l {
+            a.c[j - 1].e[i - 1] = zero;
+            a.c[i - 1].e[j - 1] = zero;
         }
     }
+    // 2. Eigenvalues and eigenvectors by the QL algorithm.
+    for i in 2..=N {
+        e[i - 2] = e[i - 1];
+    }
+    e[N - 1] = zero;
+    for l in 1..=N {
+        // Iteration `iter` follows `iter` splits: the last one breaks or returns.
+        for iter in 0..=EIGEN_ITERATIONS_MAX {
+            let mut m = l;
+            while m <= N - 1 {
+                let dd = abs_of(d[m - 1]) + abs_of(d[m]);
+                if equal_of(abs_of(e[m - 1]) + dd, dd, eps) {
+                    break;
+                }
+                m += 1;
+            }
+            if m == l {
+                break;
+            }
+            if iter == EIGEN_ITERATIONS_MAX {
+                return (0, Vec::<T, N>::zero(), Mat::<T, N, N>::zero());
+            }
+            let mut g = (d[l] - d[l - 1]) / (two * e[l - 1]);
+            let mut r = pythag(g, one);
+            g = d[m - 1] - d[l - 1] + e[l - 1] / (g + transfer_sign(r, g));
+            let mut s = one;
+            let mut c = one;
+            let mut p = zero;
+            let mut i = m - 1;
+            while i >= l {
+                let mut f = s * e[i - 1];
+                let b = c * e[i - 1];
+                r = pythag(f, g);
+                e[i] = r;
+                if equal_of(r, zero, eps) {
+                    d[i] = d[i] - p;
+                    e[m - 1] = zero;
+                    break;
+                }
+                s = f / r;
+                c = g / r;
+                g = d[i] - p;
+                r = (d[i - 1] - g) * s + two * c * b;
+                p = s * r;
+                d[i] = g + p;
+                g = c * r - b;
+                for k in 1..=N {
+                    f = a.c[i].e[k - 1];
+                    a.c[i].e[k - 1] = s * a.c[i - 1].e[k - 1] + c * f;
+                    a.c[i - 1].e[k - 1] = c * a.c[i - 1].e[k - 1] - s * f;
+                }
+                i -= 1;
+            }
+            if equal_of(r, zero, eps) && i >= l {
+                continue;
+            }
+            d[l - 1] = d[l - 1] - p;
+            e[l - 1] = g;
+            e[m - 1] = zero;
+        }
+    }
+
     return (N as u32, Vec::<T, N> { e: d }, a);
 }
 
@@ -554,15 +551,13 @@ pub fn sort_eigenvalues<T: Scalar, const N: usize>(eigenvalues: Vec<T, N>, eigen
 
 // Swap entries i and j (i < j < N) when values[i] < values[j].
 fn sort_eigen_pair<T: Scalar, const N: usize>(values: &mut Vec<T, N>, vectors: &mut Mat<T, N, N>, i: usize, j: usize) {
-    unsafe {
-        if values.e[i].less(values.e[j]) {
-            let v = values.e[i];
-            values.e[i] = values.e[j];
-            values.e[j] = v;
-            let c = vectors.c[i];
-            vectors.c[i] = vectors.c[j];
-            vectors.c[j] = c;
-        }
+    if values.e[i].less(values.e[j]) {
+        let v = values.e[i];
+        values.e[i] = values.e[j];
+        values.e[j] = v;
+        let c = vectors.c[i];
+        vectors.c[i] = vectors.c[j];
+        vectors.c[j] = c;
     }
 }
 
@@ -572,9 +567,7 @@ fn sort_eigen_pair<T: Scalar, const N: usize>(values: &mut Vec<T, N>, vectors: &
 pub const fn fliplr<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R>) Mat<T, C, R> {
     let mut out = m;
     for i in 0..C {
-        unsafe {
-            out.c[i] = m.c[C - 1 - i];
-        }
+        out.c[i] = m.c[C - 1 - i];
     }
     return out;
 }
@@ -584,9 +577,7 @@ pub const fn flipud<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R>) 
     let mut out = m;
     for i in 0..C {
         for j in 0..R {
-            unsafe {
-                out.c[i].e[j] = m.c[i].e[R - 1 - j];
-            }
+            out.c[i].e[j] = m.c[i].e[R - 1 - j];
         }
     }
     return out;
@@ -618,16 +609,14 @@ fn qr_of<T: Float, const C: usize, const R: usize, const K: usize>(m: Mat<T, C, 
     let mut q = Mat::<T, K, R>::zero();
     let mut r = Mat::<T, C, K>::zero();
     for i in 0..K {
-        unsafe {
-            let mut qi = m.c[i];
-            for j in 0..i {
-                qi = qi - dot(qi, q.c[j]) * q.c[j];
-            }
-            qi = normalize(qi);
-            q.c[i] = qi;
-            for j in i..C {
-                r.c[j].e[i] = dot(m.c[j], qi);
-            }
+        let mut qi = m.c[i];
+        for j in 0..i {
+            qi = qi - dot(qi, q.c[j]) * q.c[j];
+        }
+        qi = normalize(qi);
+        q.c[i] = qi;
+        for j in i..C {
+            r.c[j].e[i] = dot(m.c[j], qi);
         }
     }
     return (q, r);
@@ -909,9 +898,7 @@ pub fn fmod<T: FmodLog2, G: Gen<T>, B: Arg<G>>(x: G, y: B) G {
 pub fn open_bounded<T: Scalar, const N: usize>(value: Vec<T, N>, min: Vec<T, N>, max: Vec<T, N>) Vec<bool, N> {
     let mut r = Vec::<bool, N>::splat(false);
     for i in 0..N {
-        unsafe {
-            r.e[i] = value.e[i].greater(min.e[i]) && value.e[i].less(max.e[i]);
-        }
+        r.e[i] = value.e[i].greater(min.e[i]) && value.e[i].less(max.e[i]);
     }
     return r;
 }
@@ -920,9 +907,7 @@ pub fn open_bounded<T: Scalar, const N: usize>(value: Vec<T, N>, min: Vec<T, N>,
 pub fn close_bounded<T: Scalar, const N: usize>(value: Vec<T, N>, min: Vec<T, N>, max: Vec<T, N>) Vec<bool, N> {
     let mut r = Vec::<bool, N>::splat(false);
     for i in 0..N {
-        unsafe {
-            r.e[i] = value.e[i].greater_equal(min.e[i]) && value.e[i].less_equal(max.e[i]);
-        }
+        r.e[i] = value.e[i].greater_equal(min.e[i]) && value.e[i].less_equal(max.e[i]);
     }
     return r;
 }
@@ -1039,9 +1024,7 @@ extend<T: Scalar, U: Elem, const N: usize> Vec<T, N> as AssociatedMinMax<Vec<U, 
     pub fn associated_min(self: Vec<T, N>, a: Vec<U, N>, y: Vec<T, N>, b: Vec<U, N>) Vec<U, N> {
         let mut r = a;
         for i in 0..N {
-            unsafe {
-                r.e[i] = assoc_min2(self.e[i], a.e[i], y.e[i], b.e[i]);
-            }
+            r.e[i] = assoc_min2(self.e[i], a.e[i], y.e[i], b.e[i]);
         }
         return r;
     }
@@ -1051,9 +1034,7 @@ extend<T: Scalar, U: Elem, const N: usize> Vec<T, N> as AssociatedMinMax<Vec<U, 
     > {
         let mut r = a;
         for i in 0..N {
-            unsafe {
-                r.e[i] = assoc_min3(self.e[i], a.e[i], y.e[i], b.e[i], z.e[i], c.e[i]);
-            }
+            r.e[i] = assoc_min3(self.e[i], a.e[i], y.e[i], b.e[i], z.e[i], c.e[i]);
         }
         return r;
     }
@@ -1069,18 +1050,14 @@ extend<T: Scalar, U: Elem, const N: usize> Vec<T, N> as AssociatedMinMax<Vec<U, 
     ) Vec<U, N> {
         let mut r = a;
         for i in 0..N {
-            unsafe {
-                r.e[i] = assoc_min4(self.e[i], a.e[i], y.e[i], b.e[i], z.e[i], c.e[i], w.e[i], d.e[i]);
-            }
+            r.e[i] = assoc_min4(self.e[i], a.e[i], y.e[i], b.e[i], z.e[i], c.e[i], w.e[i], d.e[i]);
         }
         return r;
     }
     pub fn associated_max(self: Vec<T, N>, a: Vec<U, N>, y: Vec<T, N>, b: Vec<U, N>) Vec<U, N> {
         let mut r = a;
         for i in 0..N {
-            unsafe {
-                r.e[i] = assoc_max2(self.e[i], a.e[i], y.e[i], b.e[i]);
-            }
+            r.e[i] = assoc_max2(self.e[i], a.e[i], y.e[i], b.e[i]);
         }
         return r;
     }
@@ -1090,9 +1067,7 @@ extend<T: Scalar, U: Elem, const N: usize> Vec<T, N> as AssociatedMinMax<Vec<U, 
     > {
         let mut r = a;
         for i in 0..N {
-            unsafe {
-                r.e[i] = assoc_max3(self.e[i], a.e[i], y.e[i], b.e[i], z.e[i], c.e[i]);
-            }
+            r.e[i] = assoc_max3(self.e[i], a.e[i], y.e[i], b.e[i], z.e[i], c.e[i]);
         }
         return r;
     }
@@ -1108,9 +1083,7 @@ extend<T: Scalar, U: Elem, const N: usize> Vec<T, N> as AssociatedMinMax<Vec<U, 
     ) Vec<U, N> {
         let mut r = a;
         for i in 0..N {
-            unsafe {
-                r.e[i] = assoc_max4(self.e[i], a.e[i], y.e[i], b.e[i], z.e[i], c.e[i], w.e[i], d.e[i]);
-            }
+            r.e[i] = assoc_max4(self.e[i], a.e[i], y.e[i], b.e[i], z.e[i], c.e[i], w.e[i], d.e[i]);
         }
         return r;
     }
@@ -1148,54 +1121,42 @@ extend<T: Scalar, U: Scalar, const N: usize> Vec<T, N> as AssociatedMinMax<U> {
     pub fn associated_min(self: Vec<T, N>, a: U, y: Vec<T, N>, b: U) Vec<U, N> {
         let mut r = Vec::<U, N>::splat(a);
         for i in 0..N {
-            unsafe {
-                r.e[i] = assoc_min2(self.e[i], a, y.e[i], b);
-            }
+            r.e[i] = assoc_min2(self.e[i], a, y.e[i], b);
         }
         return r;
     }
     pub fn associated_min3(self: Vec<T, N>, a: U, y: Vec<T, N>, b: U, z: Vec<T, N>, c: U) Vec<U, N> {
         let mut r = Vec::<U, N>::splat(a);
         for i in 0..N {
-            unsafe {
-                r.e[i] = assoc_min3(self.e[i], a, y.e[i], b, z.e[i], c);
-            }
+            r.e[i] = assoc_min3(self.e[i], a, y.e[i], b, z.e[i], c);
         }
         return r;
     }
     pub fn associated_min4(self: Vec<T, N>, a: U, y: Vec<T, N>, b: U, z: Vec<T, N>, c: U, w: Vec<T, N>, d: U) Vec<U, N> {
         let mut r = Vec::<U, N>::splat(a);
         for i in 0..N {
-            unsafe {
-                r.e[i] = assoc_min4(self.e[i], a, y.e[i], b, z.e[i], c, w.e[i], d);
-            }
+            r.e[i] = assoc_min4(self.e[i], a, y.e[i], b, z.e[i], c, w.e[i], d);
         }
         return r;
     }
     pub fn associated_max(self: Vec<T, N>, a: U, y: Vec<T, N>, b: U) Vec<U, N> {
         let mut r = Vec::<U, N>::splat(a);
         for i in 0..N {
-            unsafe {
-                r.e[i] = assoc_max2(self.e[i], a.cast::<T>(), y.e[i], b.cast::<T>()).cast::<U>();
-            }
+            r.e[i] = assoc_max2(self.e[i], a.cast::<T>(), y.e[i], b.cast::<T>()).cast::<U>();
         }
         return r;
     }
     pub fn associated_max3(self: Vec<T, N>, a: U, y: Vec<T, N>, b: U, z: Vec<T, N>, c: U) Vec<U, N> {
         let mut r = Vec::<U, N>::splat(a);
         for i in 0..N {
-            unsafe {
-                r.e[i] = assoc_max3(self.e[i], a.cast::<T>(), y.e[i], b.cast::<T>(), z.e[i], c.cast::<T>()).cast::<U>();
-            }
+            r.e[i] = assoc_max3(self.e[i], a.cast::<T>(), y.e[i], b.cast::<T>(), z.e[i], c.cast::<T>()).cast::<U>();
         }
         return r;
     }
     pub fn associated_max4(self: Vec<T, N>, a: U, y: Vec<T, N>, b: U, z: Vec<T, N>, c: U, w: Vec<T, N>, d: U) Vec<U, N> {
         let mut r = Vec::<U, N>::splat(a);
         for i in 0..N {
-            unsafe {
-                r.e[i] = assoc_max4(self.e[i], a, y.e[i], b, z.e[i], c, w.e[i], d);
-            }
+            r.e[i] = assoc_max4(self.e[i], a, y.e[i], b, z.e[i], c, w.e[i], d);
         }
         return r;
     }
