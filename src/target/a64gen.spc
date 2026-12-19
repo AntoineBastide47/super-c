@@ -12582,15 +12582,7 @@ extend Gen {
                 }
             }
             self.cr.rels.truncate(nrel);
-            let mut nnr: usize = 0;
-            for q in 0..self.noret_rels.len() {
-                let oq = self.noret_rels[q] as usize;
-                if oq < rel_remap.len() && rel_remap[oq] != NONE {
-                    self.noret_rels[nnr] = rel_remap[oq];
-                    nnr += 1;
-                }
-            }
-            self.noret_rels.truncate(nnr);
+            self.remap_rel_tables(&rel_remap);
         }
 
         self.p_out.truncate(0);
@@ -12797,15 +12789,7 @@ extend Gen {
                 }
             }
             self.cr.rels.truncate(wr);
-            let mut nw: usize = 0;
-            for q in 0..self.noret_rels.len() {
-                let oq = self.noret_rels[q] as usize;
-                if oq < rel_remap.len() && rel_remap[oq] != NONE {
-                    self.noret_rels[nw] = rel_remap[oq];
-                    nw += 1;
-                }
-            }
-            self.noret_rels.truncate(nw);
+            self.remap_rel_tables(&rel_remap);
         }
         if !changed {
             return;
@@ -13253,22 +13237,49 @@ extend Gen {
         return (best_ok, best_ra, best_plan);
     }
 
+    fn remap_rel_tables(self: &mut Self, rel_remap: &Vector<u32>) {
+        let mut nw: usize = 0;
+        for q in 0..self.noret_rels.len() {
+            let oq = self.noret_rels[q] as usize;
+            if oq < rel_remap.len() && rel_remap[oq] != NONE {
+                self.noret_rels[nw] = rel_remap[oq];
+                nw += 1;
+            }
+        }
+        self.noret_rels.truncate(nw);
+        let mut cw: usize = 0;
+        for q in 0..self.const_rels.len() {
+            let oq = (self.const_rels[q] >> 32) as usize;
+            if oq < rel_remap.len() && rel_remap[oq] != NONE {
+                self.const_rels[cw] = rel_remap[oq] as u64 << 32 | self.const_rels[q] & 0xFFFFFFFF;
+                self.const_argm[cw] = self.const_argm[q];
+                cw += 1;
+            }
+        }
+        self.const_rels.truncate(cw);
+        self.const_argm.truncate(cw);
+    }
+
     fn apply_code_remap(self: &mut Self, n: usize) {
         let new_n = self.p_out.len();
         self.p_remap[n] = new_n as u32;
 
         if self.mir_buf.drop_rel_at.len() != 0 {
             self.mir_buf.drop_rel_at.sort();
+            let mut rel_remap = Vector::<u32>::new();
+            fill(&mut rel_remap, self.cr.rels.len(), NONE);
             let mut wr: usize = 0;
             for q in 0..self.cr.rels.len() {
                 let ow = self.cr.rels[q].at;
                 if self.mir_buf.drop_rel_at.binary_search(&ow).is_ok() {
                     continue;
                 }
+                rel_remap[q] = wr as u32;
                 self.cr.rels[wr] = self.cr.rels[q];
                 wr += 1;
             }
             self.cr.rels.truncate(wr);
+            self.remap_rel_tables(&rel_remap);
             self.mir_buf.drop_rel_at.truncate(0);
         }
         if new_n != n {

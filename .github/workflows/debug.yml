@@ -7,8 +7,43 @@ concurrency:
   group: debug-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  x64-rel-probe:
-    name: x64-rel-probe (linux)
+  verify-x64-release:
+    name: verify-x64-release (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: linux }
+          - { os: windows-latest, target: windows }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/toolchain
+        with:
+          target: ${{ matrix.target }}
+
+      - uses: ./.github/actions/bootstrap
+        with:
+          target: ${{ matrix.target }}
+
+      - name: Build release compiler and run concurrency smoke test + postreg_test
+        run: |
+          set -eu
+          ext="${BINEXT:-}"
+          SC_LEAK_CHECK=fatal "./super-c-boot${ext}" build --bootstrap-tags -fno-prove --out-dir=build/s0 -o "super-c-s0${ext}"
+          SC_LEAK_CHECK=fatal "./super-c-s0${ext}" build --profile=test --out-dir=build/t1 -o "super-c-t1${ext}"
+          SC_LEAK_CHECK=fatal "./super-c-t1${ext}" build --profile=release --out-dir=build/rel -o "super-c${ext}"
+          test -x "./super-c${ext}"
+          "./super-c${ext}" build ci/parallel_smoke.spc -o "smoke${ext}"
+          SC_LEAK_CHECK=fatal "./smoke${ext}"
+          SC_LEAK_CHECK=fatal "./super-c${ext}" test --quiet --filter=postreg_test
+
+  verify-wasm-compile:
+    name: verify-wasm-compile
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -18,72 +53,16 @@ jobs:
 
       - uses: ./.github/actions/toolchain
         with:
-          target: linux
+          target: wasm
 
       - uses: ./.github/actions/bootstrap
         with:
           target: linux
 
-      - name: Install gdb
-        run: |
-          set -eu
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gdb
-
-      - name: Build compilers (s0 -> t1 -> relsym & bench)
+      - name: Build wasm compiler
         run: |
           set -eu
           SC_LEAK_CHECK=fatal ./super-c-boot build --bootstrap-tags -fno-prove --out-dir=build/s0 -o super-c-s0
-          SC_LEAK_CHECK=fatal ./super-c-s0 build --profile=test --out-dir=build/t1 -o super-c-t1
-          cat >> build.toml <<'TOML'
-
-          [profile.relsym]
-          opt-level = 3
-          debug = false
-          strip = false
-          TOML
-          SC_LEAK_CHECK=fatal ./super-c-t1 build --profile=relsym --out-dir=build/relsym -o super-c-relsym
-          SC_LEAK_CHECK=fatal ./super-c-t1 build --profile=bench --out-dir=build/bench -o super-c-bench
-          git checkout -- build.toml
-
-      - name: Test bench (debug=true, opt=3) vs relsym (debug=false, opt=3)
-        run: |
-          set +e
-          echo "=== TEST 1: super-c-bench build ci/parallel_smoke.spc ==="
-          ./super-c-bench build ci/parallel_smoke.spc -o smoke-bench
-          echo "bench_rc=$?"
-
-          echo "=== TEST 2: super-c-relsym build --jobs=1 ci/parallel_smoke.spc ==="
-          ./super-c-relsym build --jobs=1 ci/parallel_smoke.spc -o smoke-rel1
-          rc1=$?
-          echo "relsym_j1_rc=$rc1"
-
-          echo "=== TEST 3: super-c-relsym build ci/parallel_smoke.spc ==="
-          ./super-c-relsym build ci/parallel_smoke.spc -o smoke-rel
-          rcN=$?
-          echo "relsym_jN_rc=$rcN"
-
-          if [ "$rc1" -ne 0 ]; then
-            echo "=== GDB --jobs=1 ==="
-            gdb -batch \
-              -ex "set pagination off" \
-              -ex "run build --jobs=1 ci/parallel_smoke.spc -o smoke-gdb" \
-              -ex "bt 30" \
-              -ex "info registers" \
-              -ex "disassemble \$rip-64,\$rip+64" \
-              ./super-c-relsym
-          elif [ "$rcN" -ne 0 ]; then
-            echo "=== GDB default jobs ==="
-            gdb -batch \
-              -ex "set pagination off" \
-              -ex "run build ci/parallel_smoke.spc -o smoke-gdb" \
-              -ex "thread apply all bt 20" \
-              -ex "info registers" \
-              -ex "disassemble \$rip-64,\$rip+64" \
-              ./super-c-relsym
-          fi
-
-          if [ "$rc1" -ne 0 ] || [ "$rcN" -ne 0 ]; then
-            echo "error: x64 release probe reproduced crash (j1=$rc1 jN=$rcN)"
-            exit 1
-          fi
+          SC_LEAK_CHECK=fatal ./super-c-s0 build --profile=test --out-dir=build/t1 -o super-c
+          SC_LEAK_CHECK=fatal ./super-c build --target=wasm --profile=release -o super-c.wasm
+          test -f super-c.wasm

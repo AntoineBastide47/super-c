@@ -2121,10 +2121,10 @@ extend Sat {
             return NONE;
         }
         let mask = self.lit_mask;
-        let need = mask as usize + 1;
-        if unlikely(need > self.val.len() || need > self.whead.len() || mask == 0) {
+        if unlikely(mask == 0 || mask as usize >= self.val.len() || mask as usize >= self.whead.len()) {
             return NONE;
         }
+        let need = mask as usize + 1;
         let vp = self.val.index_range_mut(0..need);
         let wh = self.whead.index_range_mut(0..need);
         let co = self.cref_of.as_slice();
