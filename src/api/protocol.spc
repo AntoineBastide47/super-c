@@ -47,6 +47,8 @@ import api::source as *;
 import api::syntax as syn;
 import api::semantic as sem;
 import api::ir as ir;
+import api::lir as alir;
+import target::table as tgt;
 import lsp::json as json;
 import utils::diag_codes as dc;
 
@@ -59,10 +61,11 @@ pub const CAP_SYNTAX: u32 = 2;
 pub const CAP_NAVIGATION: u32 = 4;
 pub const CAP_REFACTORING: u32 = 8;
 pub const CAP_IR_VIEWS: u32 = 16;
+pub const CAP_LIR: u32 = 32;
 /// Every capability the server serves.
-pub const CAP_ALL: u32 = 31;
+pub const CAP_ALL: u32 = 63;
 
-const CAP_NAMES: [str<'static>; 5] = ["session", "syntax", "navigation", "refactoring", "ir_views"];
+const CAP_NAMES: [str<'static>; 6] = ["session", "syntax", "navigation", "refactoring", "ir_views", "lir"];
 
 /// The bit of capability `name`; 0 for a name this server does not serve.
 pub const fn cap_bit(name: str) u32 {
@@ -346,6 +349,9 @@ extend Server {
         }
         if method == "query" {
             return self.query(params, opts, out);
+        }
+        if method.starts_with("lir.") {
+            return self.handle_lir(method, params, out);
         }
         if (self.granted & CAP_SESSION) == 0 {
             return err::<Unit>(Code::UnsupportedCapability, "the 'session' capability is not granted");
@@ -735,6 +741,91 @@ extend Server {
         }
         let t = pg.finish();
         out.push_string(&t);
+        return Ok(Unit {});
+    }
+
+    fn handle_lir(self: &mut Self, method: str, params: &json::JSON, out: &mut String) Result<Unit, ApiError> {
+        if (self.granted & CAP_LIR) == 0 {
+            return err::<Unit>(Code::UnsupportedCapability, "the 'lir' capability is not granted");
+        }
+        let text = str_of(params, "text")?;
+        let mut prog = alir::Program::parse(text)?;
+        prog.verify()?;
+        if method == "lir.verify" {
+            out.push_byte(b'{');
+            key(out, "ok");
+            out.push_str("true,");
+            field_int(out, "schema_version", alir::SCHEMA_VERSION);
+            let fns = prog.functions();
+            key(out, "functions");
+            out.push_byte(b'[');
+            for k in 0..fns.len() {
+                if k != 0 {
+                    out.push_byte(b',');
+                }
+                json::dump_escaped(&fns[k], out);
+            }
+            out.push_str("]}");
+            return Ok(Unit {});
+        }
+        if method == "lir.check_axioms" {
+            prog.check_axioms()?;
+            let txt = prog.text();
+            out.push_byte(b'{');
+            field_int(out, "schema_version", alir::SCHEMA_VERSION);
+            field_str(out, "text", &txt);
+            close_obj(out);
+            return Ok(Unit {});
+        }
+        if method != "lir.optimize" && method != "lir.object" {
+            return err::<Unit>(Code::ProtocolFailed, format("unknown method '{}'", method).as_str());
+        }
+        if params.value_bool("check_axioms") {
+            prog.check_axioms()?;
+        }
+        let opt_level = int_or(params, "opt_level", 2)? as i32;
+        let os = switch params.value("os") {
+            Some(v) if v.is_string() => v.get_str(),
+            _ => tgt::os(tgt::host_os()).name,
+        };
+        let isa = switch params.value("isa") {
+            Some(v) if v.is_string() => v.get_str(),
+            _ => tgt::isa(tgt::host_isa()).name,
+        };
+        let mut opts = alir::OptOptions::for_target(os, isa, opt_level);
+        if let Some(v) = params.value("cpu") {
+            if v.is_string() {
+                opts.cpu = String::from_str(v.get_str());
+            }
+        }
+        if let Some(v) = params.value("features") {
+            if v.is_string() {
+                opts.features = String::from_str(v.get_str());
+            }
+        }
+        opts.pic = params.value_bool("pic");
+        opts.whole_program = params.value_bool("whole_program");
+        opts.fast_math = params.value_bool("fast_math");
+        let jobs = int_or(params, "jobs", 1)?;
+        if jobs > 0 {
+            opts.jobs = jobs as u32;
+        }
+        prog.optimize(&opts)?;
+        if method == "lir.optimize" {
+            let txt = prog.text();
+            out.push_byte(b'{');
+            field_int(out, "schema_version", alir::SCHEMA_VERSION);
+            field_str(out, "text", &txt);
+            close_obj(out);
+            return Ok(Unit {});
+        }
+        let obj = prog.object(os, isa)?;
+        let n = obj.len();
+        self.payload = obj;
+        out.push_byte(b'{');
+        field_int(out, "schema_version", alir::SCHEMA_VERSION);
+        field_int(out, "bytes", n as i64);
+        close_obj(out);
         return Ok(Unit {});
     }
 }

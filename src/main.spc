@@ -32,6 +32,7 @@ import lsp::server as lsp_srv;
 import bindgen::bindgen as bindgen;
 import api::protocol as pr;
 import api::server as tsrv;
+import api::lir as alir;
 import driver::taskctl as tctl;
 import driver::script as script;
 import ir::cpu_features as cf;
@@ -2520,6 +2521,122 @@ fn api_run(
     return 1;
 }
 
+// `super-c lir <file.lir>`: parse, verify, optionally check axioms, optimize, and emit LIR text or object.
+fn run_lir(
+    file: str,
+    out_path: str,
+    co: &CommonOpts,
+    jobs: u32,
+    emit_lir: bool,
+    verify_only: bool,
+    check_axioms: bool,
+    whole_program: bool,
+    pic: bool,
+) i32 {
+    let text = switch loader::read_file(file) {
+        Some(t) => t,
+        None => {
+            eprintln("error: cannot read '{}'", file);
+            return 1;
+        },
+    };
+    let mut prog = switch alir::Program::parse(&text) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln("error: {}", e.message.as_str());
+            return 1;
+        },
+    };
+    if let Err(e) = prog.verify() {
+        eprintln("error: {}", e.message.as_str());
+        return 1;
+    }
+    if verify_only {
+        return 0;
+    }
+    if check_axioms {
+        if let Err(e) = prog.check_axioms() {
+            eprintln("error: {}", e.message.as_str());
+            return 1;
+        }
+    }
+    let os_name = tgt::os(co.target).name;
+    let isa_name = tgt::isa(co.arch).name;
+    let opt_level = if co.opt == bman::OPT_NONE {
+        0
+    } else {
+        co.opt
+    };
+    let mut opts = alir::OptOptions::for_target(os_name, isa_name, opt_level);
+    opts.cpu = co.target_cpu.clone();
+    opts.features = co.target_features.clone();
+    opts.pic = pic;
+    opts.whole_program = whole_program;
+    opts.jobs = if jobs != 0 {
+        jobs
+    } else {
+        1u32
+    };
+    opts.cg_on = co.cg_on;
+    opts.cg_off = co.cg_off;
+    if let Err(e) = prog.optimize(&opts) {
+        eprintln("error: {}", e.message.as_str());
+        return 1;
+    }
+    if emit_lir {
+        let out = prog.text();
+        if out_path.len() == 0 {
+            print("{}", out.as_str());
+            return 0;
+        }
+        let mut f = switch fs::open(
+            out_path,
+            fs::OpenOptions { write: true, create: true, truncate: true, mode: 0o644 },
+        ) {
+            Ok(fh) => fh,
+            Err(e) => {
+                eprintln("error: cannot write '{}': {}", out_path, e);
+                return 1;
+            },
+        };
+        if let Err(e) = f.write_all(unsafe Slice::<u8> { ptr: out.as_ptr(), len: out.len() }) {
+            let _ = f.close();
+            eprintln("error: cannot write '{}': {}", out_path, e);
+            return 1;
+        }
+        let _ = f.close();
+        return 0;
+    }
+    let obj = switch prog.object(os_name, isa_name) {
+        Ok(bs) => bs,
+        Err(e) => {
+            eprintln("error: {}", e.message.as_str());
+            return 1;
+        },
+    };
+    let dst = if out_path.len() != 0 {
+        String::from_str(out_path)
+    } else if file.ends_with(".lir") {
+        format("{}.o", file.slice(0, file.len() - 4))
+    } else {
+        format("{}.o", file)
+    };
+    let mut f = switch fs::open(&dst, fs::OpenOptions { write: true, create: true, truncate: true, mode: 0o644 }) {
+        Ok(fh) => fh,
+        Err(e) => {
+            eprintln("error: cannot write '{}': {}", dst.as_str(), e);
+            return 1;
+        },
+    };
+    if let Err(e) = f.write_all(&obj) {
+        let _ = f.close();
+        eprintln("error: cannot write '{}': {}", dst.as_str(), e);
+        return 1;
+    }
+    let _ = f.close();
+    return 0;
+}
+
 // CLI mode: `super-c <subcommand> <flags|args...>`; the subcommand is always the first argument;
 // a non-keyword first argument means MODE_DEFAULT (the transpile form).
 // Declaration order is bman::subcommand_index order, shifted by one for MODE_DEFAULT.
@@ -2544,6 +2661,7 @@ enum Mode {
     MODE_AUDIT, // `super-c audit [--std] [--json] [<path>...]`: TCB audit report
     MODE_API, // `super-c api dump|diff ...`: public API snapshot and contract-aware semver diff
     MODE_HOTSPOT, // `super-c hotspot [<file>] [--static] [--profile-file=P] [--top=N] [--std] [--json] [-- <args>...]`
+    MODE_LIR, // `super-c lir <input.lir> [options]`: verify, optimize, check axioms, and compile LIR
 }
 
 const fn subcommand(arg: str) Mode {
@@ -2784,6 +2902,7 @@ COMMANDS:
     audit [<path>...]      list every trusted-code site (unsafe, extern, @trusted, asm, static mut)
     api dump|diff ...      dump public API snapshot or diff two snapshots/sources with semver rules
     hotspot [<file>]       static complexity (Big-O + full) linked with live runtime block profiling
+    lir <file.lir>         verify, optimize, check axioms, or compile a LIR file to an object/LIR
 
 OPTIONS:
     -h, --help             print this usage and exit
@@ -2949,6 +3068,11 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     let mut hotspot_top: usize = 25; // hotspot --top=N (0 = all)
     let mut hotspot_prof: str = ""; // hotspot --profile-file=PATH: read existing SC_BLOCK_PROFILE
     let mut hotspot_args = Vector::<String>::new(); // hotspot -- <args>... forwarded to binary
+    let mut lir_emit_lir = false; // lir --emit-lir: write LIR text instead of compiling to an object
+    let mut lir_verify_only = false; // lir --verify-only: parse and verify only
+    let mut lir_check_axioms = false; // lir --check-axioms: lower axioms to runtime traps
+    let mut lir_whole_program = false; // lir --whole-program: internalize, prune, and merge functions
+    let mut lir_pic = false; // lir --pic: emit position-independent code
     let mut bench_norun = false; // bench --no-run: build the bench binary only
     let mut bench_filter: str = ""; // bench --filter=S: build and run only benchmarks whose name contains S
     let mut extra = Vector::<usize>::new(); // argv indices of extra `fmt`/`lint` paths
@@ -3405,6 +3529,39 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 i = i + 1;
             }
         },
+        MODE_LIR => {
+            while i < argc {
+                let arg = argv[i];
+                if co.common_flag(arg) {} else if arg == "-o" {
+                    if i + 1 < argc {
+                        i = i + 1;
+                        out_bin = argv[i];
+                    } else {
+                        co.bad = true;
+                    }
+                } else if arg.starts_with("--jobs=") {
+                    let _ = bo.build_flag(&mut co, arg);
+                } else if arg == "--emit-lir" {
+                    lir_emit_lir = true;
+                } else if arg == "--verify-only" {
+                    lir_verify_only = true;
+                } else if arg == "--check-axioms" {
+                    lir_check_axioms = true;
+                } else if arg == "--whole-program" {
+                    lir_whole_program = true;
+                } else if arg == "--pic" {
+                    lir_pic = true;
+                } else if arg.starts_with("--") || file.len() != 0 {
+                    co.reject(arg);
+                } else {
+                    file = arg;
+                }
+                i = i + 1;
+            }
+            if file.len() == 0 {
+                co.bad = true;
+            }
+        },
     }
     if !topts.enabled && (topts.jobs != 0 || topts.no_fork || topts.filter != null || topts.shards != 0 || topts.durations != null || topts.record) {
         co.bad = true;
@@ -3670,6 +3827,19 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             hotspot_top,
             hotspot_prof,
             &hotspot_args,
+        );
+    }
+    if mode == Mode::MODE_LIR {
+        return run_lir(
+            file,
+            out_bin,
+            &co,
+            bo.jobs,
+            lir_emit_lir,
+            lir_verify_only,
+            lir_check_axioms,
+            lir_whole_program,
+            lir_pic,
         );
     }
     if emit_sub.len() != 0 {

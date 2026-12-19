@@ -364,7 +364,20 @@ extend<'a> Parser<'a> {
     }
 
     fn package(self: &mut Self) bool {
-        if !self.next_line() || !self.expect_word("lir", "expected 'lir'") || !self.expect_word("ptr", "expected 'ptr'") {
+        if !self.next_line() || !self.expect_word("lir", "expected 'lir'") {
+            return false;
+        }
+        self.skip_spaces();
+        if self.peek() == b'v' {
+            let mut ver: u32 = 0;
+            if !self.numbered(b'v', &mut ver) {
+                return self.fail("expected schema version 'v<N>'");
+            }
+            if ver != TEXT_VERSION {
+                return self.fail("unsupported LIR text schema version");
+            }
+        }
+        if !self.expect_word("ptr", "expected 'ptr'") {
             return false;
         }
         let mut pb: u32 = 0;
@@ -453,6 +466,9 @@ extend<'a> Parser<'a> {
             }
             return self.line_end_loc(&mut loc);
         }
+        if w == "summary" {
+            return self.end_body() && self.summary_line();
+        }
         if w == "data" {
             return self.end_body() && self.data_line();
         }
@@ -477,7 +493,61 @@ extend<'a> Parser<'a> {
             self.lays.truncate(0);
             return self.line_end_loc(&mut loc);
         }
-        return self.fail("expected 'file', 'sym', 'data' or 'fn'");
+        return self.fail("expected 'file', 'sym', 'summary', 'data' or 'fn'");
+    }
+
+    fn summary_line(self: &mut Self) bool {
+        let mut s: u32 = 0;
+        let mut fx: u32 = 0;
+        if !self.sym_ref(&mut s) || !self.expect_word("fx", "expected 'fx'") || !self.uint(&mut fx) || fx > FX_ALL as u32 {
+            return self.fail("expected 'summary @<name> fx <bits>'");
+        }
+        if self.pkg.syms[s as usize].kind != SK_FUNC || self.pkg.syms[s as usize].def != NONE {
+            return self.fail("a summary requires an undefined function symbol");
+        }
+        let mut wargs = ast::pick((fx as u8 & (FX_WRITE | FX_ARG)) == 0, 0u64, ~0u64);
+        let mut esc = ast::pick(fx == 0, 0u64, ~0u64);
+        if self.keyword("wargs") && !self.hex(&mut wargs) {
+            return false;
+        }
+        if self.keyword("esc") && !self.hex(&mut esc) {
+            return false;
+        }
+        let mut rf: u32 = 0;
+        let mut rrel: u32 = 0;
+        let mut rlo: i64 = 0;
+        let mut rhi: i64 = 0;
+        if self.keyword("ret") {
+            if !self.uint(&mut rf) || rf > RET_ALL as u32 || !self.uint(&mut rrel) || !self.int(&mut rlo) || !self.int(
+                &mut rhi,
+            ) {
+                return self.fail("expected 'ret <flags> <rel> <lo> <hi>'");
+            }
+        }
+        let mut rel0: u64 = 0;
+        let mut rel1: u64 = 0;
+        if self.keyword("rel0") && !self.hex(&mut rel0) {
+            return false;
+        }
+        if self.keyword("rel1") && !self.hex(&mut rel1) {
+            return false;
+        }
+        let _ = self.pkg.set_ext_summary(
+            s,
+            BodySum {
+                fx: fx as u8,
+                ret_flags: rf as u16,
+                ret_rel: rrel,
+                wargs: wargs,
+                esc: esc,
+                ret_lo: rlo,
+                ret_hi: rhi,
+                rel0: rel0,
+                rel1: rel1,
+            },
+        );
+        let mut loc = Loc { file: 0, line: 0, col: 0 };
+        return self.line_end_loc(&mut loc);
     }
 
     fn data_line(self: &mut Self) bool {
@@ -737,10 +807,12 @@ extend<'a> Parser<'a> {
                 let mut rel: u32 = 0;
                 let mut lo: i64 = 0;
                 let mut hi: i64 = 0;
-                if !self.uint(&mut fl) || fl > 255 || !self.uint(&mut rel) || !self.int(&mut lo) || !self.int(&mut hi) {
+                if !self.uint(&mut fl) || fl > RET_ALL as u32 || !self.uint(&mut rel) || !self.int(&mut lo) || !self.int(
+                    &mut hi,
+                ) {
                     return self.fail("expected 'retseed <flags> <rel> <lo> <hi>'");
                 }
-                self.body.seed_ret_flags = fl as u8;
+                self.body.seed_ret_flags = fl as u16;
                 self.body.seed_ret_rel = rel;
                 self.body.seed_ret_lo = lo;
                 self.body.seed_ret_hi = hi;

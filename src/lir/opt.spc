@@ -12370,12 +12370,18 @@ extend Opt {
                 self.note_signed_raw(pk, b, v2, true, SB_MIN_P);
             }
             if !sg || self.nonneg(pk, b, v1) {
+                if sg {
+                    self.enter(LOG_UB, NN_KEY | v2 as u64, 1);
+                }
                 self.enter(LOG_REL, rel_key(v1, v2), 1);
                 self.enter(LOG_UB, NZ_KEY | v2 as u64, 1);
                 self.note_le(v1, v2);
             }
         } else if op == REL_LE {
             if !sg || self.nonneg(pk, b, v1) {
+                if sg {
+                    self.enter(LOG_UB, NN_KEY | v2 as u64, 1);
+                }
                 self.enter(LOG_REL, rel_key(v2, v1), 0);
                 self.note_le(v1, v2);
             }
@@ -16122,7 +16128,15 @@ extend Opt {
     // Its steps are proved by the lemmas at the end of the file: `lb_nonzero`, `rf_urem`, `up_urem`, `od_succ`,
     // `od_diff_nonzero`, `od_succ_nonzero`, `od_chunk`, `od_less_k`, `od_row`, `od_offset`, `od_bounds`.
     fn order_decided(self: &Self, pk: &Package, b: &Body, c: Value) Option<u64> {
-        let (x, y, neg) = Opt::as_ult(b, c);
+        let (mut x, mut y, mut neg) = Opt::as_ult(b, c);
+        if x == VNONE {
+            let (sx, sy, sneg) = Opt::as_slt(b, c);
+            if sx != VNONE && self.nonneg(pk, b, sx) && self.nonneg(pk, b, sy) {
+                x = sx;
+                y = sy;
+                neg = sneg;
+            }
+        }
         if x == VNONE {
             // `v == 0` fails, `v != 0` holds, for a `v` of at least 1 (`lbound`: `y | 1`, a divisor).
             if (c & (VPARAM | VFLAG)) == 0 && c != VNONE && is_op(b, c, O_ICMP) && !is_vec(b.insts[c as usize].ty) {

@@ -50,6 +50,7 @@ import ir::cpu_features as cf;
 import emit::cemit as cbe;
 import lir::lower as lw;
 import lir::ir as lir_ir;
+import lir::config as lcfg;
 import lir::chash as ch;
 import lir::print as lprint;
 import lir::parse as lparse;
@@ -6438,20 +6439,7 @@ fn ct_object(p: &loader::Package, pk: &mut lir_ir::Package, out: &mut Vector<u8>
 // visible (`@export`/`@used`, named section, `extern`, `main`, `_start`, test runner hooks, or in a
 // module with module-level assembly) as `Sym.pkg_internal`.
 fn mark_pkg_internal(pk: &mut lir_ir::Package, sealed: &Vector<bool>) {
-    for s in 0..pk.syms.len() {
-        let y = pk.syms[s];
-        if y.kind != lir_ir::SK_FUNC || y.def == lir_ir::NONE || y.used || y.sect != lir_ir::NONE || y.ext {
-            continue;
-        }
-        if y.unit < sealed.len() as u32 && sealed[y.unit as usize] {
-            continue;
-        }
-        let nm = pk.spell(y.name);
-        if nm == "main" || nm == "_start" || nm.starts_with("__sc_test_") {
-            continue;
-        }
-        pk.syms.index_mut(s).pkg_internal = true;
-    }
+    lcfg::mark_pkg_internal(pk, sealed);
 }
 
 /// held record into the next per-TU cache image, the LIR check and dumps, then the render boundary.
@@ -13975,108 +13963,11 @@ fn trust_one(ctx: *mut void, m: usize) {
 // The inline budget of `opt-level` `opt` and code-generation flags `cg`. On 16-GP-register x86-64,
 // tighter caps (`X64_SPEED`/`X64_FAST`) prevent register-spill explosions and I-cache bloat in large callers.
 const fn inline_budget(p: &loader::Package, opt: i32, cg: u64) il::Budget {
-    if (cg & bman::CG_INLINE) == 0 {
-        return il::NONE_INLINES;
-    }
-    if (cg & bman::CG_INLINE_FUNCTIONS) == 0 {
-        return il::SHRINK;
-    }
-    if opt == bman::OPT_S || opt == bman::OPT_Z {
-        return il::SIZE;
-    }
-    if tgt::isa(p.arch).tight_regs {
-        return if opt == 3 {
-            il::X64_FAST
-        } else {
-            il::X64_SPEED
-        };
-    }
-    return if opt == 3 {
-        il::FAST
-    } else {
-        il::SPEED
-    };
+    return lcfg::inline_budget(p.arch, opt, cg);
 }
 
-// The loop transforms' budgets at `opt-level` `opt` with code-generation flags `cg`:
-// a fully unrolled loop's copies take up to LLVM's full unroll thresholds (300 instructions at 3, 150 at
-// 2), counted once the counter is a constant (`lir::loops::LoopOpt::residual`, as LLVM counts the copies
-// after simplification); a partially unrolled loop's copies of its body up to 64 instructions at 3, 32 at
-// 2 (4 copies of a body of up to 16 or 8, else 2), with the same flag; a loop versions on its bounds checks up to 200 (GCC's complete peeling limit),
-// at 3 for any number of checks, else for one (at 2: 1.3% of the compiler's build time and 1.15% of its
-// size for 22 more vectorized loops, against 1.9% and 1.8% for 26 with any number),
-// and unswitches up to GCC's and LLVM's 50; a header of up to 8 instructions rotates, but at "s" and "z" (the copy grows the
-// code: 1.6% on the compiler, for 1.1% of its build's processor time); a vectorized loop interleaves 4
-// vectors (LLVM's AArch64 maximum; 2 left a sum's accumulator latency exposed: 0.20 against 0.15 s), 1 at
-// "s"; a loop's final values take up to 512 instructions of copied iterations at every level (LLVM's
-// IndVarSimplify runs from 1).
 const fn loop_budgets(p: &loader::Package, opt: i32, cg: u64) lu::Budgets {
-    let tight = tgt::isa(p.arch).tight_regs;
-    return lu::Budgets {
-        peel: if (cg & bman::CG_UNROLL) == 0 {
-            0u32
-        } else if opt == 3 {
-            300u32
-        } else {
-            150u32
-        },
-        partial: if (cg & bman::CG_UNROLL) == 0 {
-            0u32
-        } else if opt == 3 {
-            64u32
-        } else {
-            32u32
-        },
-        version: if (cg & bman::CG_VERSION_LOOPS) != 0 {
-            200u32
-        } else {
-            0u32
-        },
-        version_checks: if opt == 3 {
-            if tight {
-                4u32
-            } else {
-                u32::MAX
-            }
-        } else {
-            1u32
-        },
-        unswitch: if (cg & bman::CG_UNSWITCH) != 0 {
-            if tight {
-                36u32
-            } else {
-                50u32
-            }
-        } else {
-            0u32
-        },
-        rotate: if opt == bman::OPT_S || opt == bman::OPT_Z {
-            0u32
-        } else {
-            8u32
-        },
-        // Apple's cores interleave 4 copies, a calling convention with few caller-saved vector registers
-        // its own count (`CallConv.vector_copies`), others the target's generic count.
-        vector: if (cg & bman::CG_VECTORIZE) == 0 {
-            0u32
-        } else if opt == bman::OPT_S {
-            1u32
-        } else if tgt::os(p.build_target).darwin {
-            4u32
-        } else if tgt::callconv_of(p.build_target, p.arch).vector_copies != 0 {
-            tgt::callconv_of(p.build_target, p.arch).vector_copies
-        } else {
-            tgt::isa(p.arch).vector_copies
-        },
-        interleave: if opt == bman::OPT_S {
-            1u32
-        } else if tight {
-            2u32
-        } else {
-            4u32
-        },
-        fin: 512,
-    };
+    return lcfg::loop_budgets(p.build_target, p.arch, opt, cg);
 }
 
 // The package part of a module's native key, which is its emission cache key (which covers the bodies

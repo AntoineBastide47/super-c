@@ -23,6 +23,7 @@ import target::assembler as asmr;
 import target::ctxswitch as ctxs;
 import lir::lower as lw;
 import lir::ir as lir_ir;
+import lir::config as lcfg;
 import lir::ct as lct;
 import codegen::obj as cob;
 import target::native as nat;
@@ -110,74 +111,10 @@ pub(package) const BK_C: u8 = 1;
 pub(package) const BK_LIR: u8 = 2;
 pub(package) const BK_CT: u8 = 4;
 
-// Whether feature set `fs` of `pk`'s instruction set holds CPU feature `name`.
-const fn feature(pk: &loader::Package, fs: cf::CpuFeatureSet, name: str) bool {
-    let k = cf::find(name, pk.arch);
-    return k >= 0 && cf::has(fs, k as usize);
-}
-
 /// What the processor features `fs` (closed) give `pk`'s native backend (`lir::ir::Cpu`): the build's set
 /// makes the package's facts, a function's wider set its bodies' own.
 pub(package) const fn cpu_facts(pk: &loader::Package, fs: cf::CpuFeatureSet) lir_ir::Cpu {
-    let isa = tgt::isa(pk.arch);
-    // binary16: every arm64 processor converts it (FCVT) and one with FEAT_FP16 computes with it; x86-64
-    // converts it with F16C.
-    let half = if feature(pk, fs, "fp16") {
-        lir_ir::HALF_ARITH
-    } else if isa.half_cvt || feature(pk, fs, "f16c") {
-        lir_ir::HALF_CVT
-    } else {
-        lir_ir::HALF_NONE
-    };
-    let avx512 = feature(pk, fs, "avx512f") && feature(pk, fs, "avx512bw") && feature(pk, fs, "avx512dq") && feature(
-        pk,
-        fs,
-        "avx512vl",
-    );
-    let vnni = feature(pk, fs, "avx512vnni") && feature(pk, fs, "avx512vl");
-    let dotprod = feature(pk, fs, "dotprod");
-    let ssse3 = feature(pk, fs, "ssse3");
-    return lir_ir::Cpu {
-        own: false,
-        // x86-64 with AVX2 (`x86-64-v3`) holds 32-byte vectors in its ymm registers; with AVX-512 F, BW, DQ
-        // and VL (`x86-64-v4`), 64-byte ones in its zmm registers.
-        vector: if avx512 {
-            64u32
-        } else if feature(pk, fs, "avx2") {
-            32u32
-        } else {
-            isa.vector_bytes
-        },
-        // AVX-512 CD with VL counts the leading zeros of 4- and 8-byte lanes (VPLZCNTD, VPLZCNTQ).
-        vec_bits: isa.vector_bits | pick(feature(pk, fs, "avx512cd") && feature(pk, fs, "avx512vl"), 0x0Cu32, 0u32),
-        // x86-64 permutes bytes with SSSE3's PSHUFB: per vector a copy, PSHUFB of a mask in memory and POR.
-        vec_perm3: if isa.vector_perm3 == 0 && feature(pk, fs, "ssse3") {
-            9
-        } else {
-            isa.vector_perm3
-        },
-        vec_mulw: isa.vector_mulw | pick(feature(pk, fs, "sse4.1"), 0x400u16, 0u16),
-        // FEAT_DotProd (arm64 SDOT/UDOT) and x86-64 SSSE3+/VNNI byte dot products.
-        vec_dot: isa.vector_dot | pick(dotprod || ssse3 || vnni, 0x101u16, 0u16),
-        vround: isa.vector_round || feature(pk, fs, "sse4.1"),
-        popcnt: isa.popcount || feature(pk, fs, "popcnt"),
-        sse41: feature(pk, fs, "sse4.1"),
-        vtbl: feature(pk, fs, "ssse3"),
-        addsub: feature(pk, fs, "sse3"),
-        lzcnt: feature(pk, fs, "lzcnt"),
-        lse: feature(pk, fs, "lse"),
-        rcpc: feature(pk, fs, "rcpc"),
-        half: half,
-        fma: isa.scalar_fma || feature(pk, fs, "fma"),
-        cssc: feature(pk, fs, "cssc"),
-        bmi1: feature(pk, fs, "bmi1"),
-        bmi2: feature(pk, fs, "bmi2"),
-        movbe: feature(pk, fs, "movbe"),
-        relaxed: feature(pk, fs, "relaxed-simd"),
-        vpred: feature(pk, fs, "sve") || avx512,
-        vnni: vnni,
-        dot_sum: dotprod || vnni,
-    };
+    return lcfg::cpu_facts_for(pk.arch, fs);
 }
 
 /// Whether the start-up of `pk`'s program stores in the byte `__sc_sve` whether the processor has SVE
@@ -188,7 +125,11 @@ pub(package) const fn sve_byte(pk: &loader::Package) bool {
         Some(r) => r.sve_hwcap,
         None => false,
     };
-    return hw && pk.native && pk.simd_dispatch.as_str() != "off" && !feature(pk, cf::close(pk.features), "sve");
+    return hw && pk.native && pk.simd_dispatch.as_str() != "off" && !lcfg::has_feature(
+        pk.arch,
+        cf::close(pk.features),
+        "sve",
+    );
 }
 
 /// The backends of each module of `pk`: LIR for every module of a native build (`native_on`) and for the
@@ -770,10 +711,7 @@ extend CEmit {
             } else {
                 l.pkg.vec_regs = mg.vec_reg_bytes as u32;
             }
-            l.pkg.pic = pk.pic;
-            l.pkg.no_plt = (pk.cg & bman::CG_NO_PLT) != 0;
-            l.pkg.omit_fp = (pk.cg & bman::CG_OMIT_FRAME_POINTER) != 0;
-            l.pkg.tail = (pk.cg & bman::CG_SIBLING_CALLS) != 0;
+            lcfg::configure_target(&mut l.pkg, pk.build_target, pk.arch, pk.features, pk.opt, pk.cg, pk.pic);
             l.strict = (pk.cg & bman::CG_STRICT_ALIASING) != 0;
             l.counts = (pk.cg & bman::CG_BLOCK_COUNTS) != 0;
             l.branch_hints = (pk.cg & bman::CG_BRANCH_HINTS) != 0;
@@ -791,96 +729,17 @@ extend CEmit {
                     },
                 }
             }
-            l.pkg.fmath = pick((pk.cg & bman::CG_ASSOC_MATH) != 0, lir_ir::FM_ASSOC, 0u8) | pick(
-                (pk.cg & bman::CG_RECIP_MATH) != 0,
-                lir_ir::FM_RECIP,
-                0u8,
-            ) | pick((pk.cg & bman::CG_FINITE_MATH) != 0, lir_ir::FM_FINITE, 0u8) | pick(
-                (pk.cg & bman::CG_NO_SIGNED_ZEROS) != 0,
-                lir_ir::FM_NSZ,
-                0u8,
-            ) | pick((pk.cg & bman::CG_FP_CONTRACT) != 0, lir_ir::FM_CONTRACT, 0u8);
-            l.pkg.cpu = cpu_facts(pk, pk.features);
             for k in 0..pk.simd_levels.len() {
                 l.pkg.copy_flags.push(cpu_facts(pk, pk.simd_levels[k]).flags() & lir_ir::CPU_SCALAR);
             }
             l.pkg.sve_byte = sve_byte(pk);
-            l.pkg.dit = (switch tgt::target_of(pk.build_target, pk.arch) {
-                Some(r) => r.dit,
-                None => tgt::DIT_NONE,
-            });
             // The widest registers a body may get: a function's own features, a run-time copy's level.
-            l.pkg.vec_max = l.pkg.cpu.vector.max(cpu_facts(pk, cf::close(cf::join(pk.features, pk.fn_union))).vector);
+            l.pkg.vec_max = l.pkg.vec_max.max(cpu_facts(pk, cf::close(cf::join(pk.features, pk.fn_union))).vector);
             for i in 0..pk.simd_levels.len() {
                 l.pkg.vec_max = l.pkg.vec_max.max(
                     cpu_facts(pk, cf::close(cf::join(pk.features, pk.simd_levels[i]))).vector,
                 );
             }
-            l.pkg.mul_high = tgt::isa(pk.arch).mul_high;
-            l.pkg.bswap = tgt::isa(pk.arch).bswap;
-            l.pkg.bitrev = tgt::isa(pk.arch).bitrev;
-            l.pkg.vucmp = tgt::isa(pk.arch).vector_ucmp;
-            l.pkg.ccmp = tgt::isa(pk.arch).ccmp;
-            l.pkg.postinc = tgt::isa(pk.arch).post_index;
-            l.pkg.store_pairs = tgt::isa(pk.arch).store_pair;
-            l.pkg.fill_inline = tgt::isa(pk.arch).fill_inline;
-            l.pkg.wide_ivs = tgt::isa(pk.arch).wide_counters;
-            l.pkg.arg_copy = if tgt::callconv_of(pk.build_target, pk.arch).arg_copy != 0 {
-                tgt::callconv_of(pk.build_target, pk.arch).arg_copy
-            } else {
-                tgt::isa(pk.arch).arg_copy
-            };
-            l.pkg.hfa_regs = tgt::callconv_of(pk.build_target, pk.arch).hfa_regs;
-            l.pkg.apairs = tgt::isa(pk.arch).access_pairs;
-            l.pkg.ret_regs = tgt::isa(pk.arch).ret_regs;
-            l.pkg.c_ret_regs = if tgt::callconv_of(pk.build_target, pk.arch).c_ret_regs != 0 {
-                tgt::callconv_of(pk.build_target, pk.arch).c_ret_regs
-            } else {
-                l.pkg.ret_regs
-            };
-            l.pkg.sum_trees = tgt::isa(pk.arch).sum_trees;
-            l.pkg.vec_reduce = tgt::isa(pk.arch).vector_reduce;
-            l.pkg.vops = tgt::isa(pk.arch).vector_ops;
-            l.pkg.vec_mulh = tgt::isa(pk.arch).vector_mulh;
-            l.pkg.vec_accs = tgt::isa(pk.arch).vector_accs;
-            l.pkg.vec_homes = tgt::isa(pk.arch).vector_homes;
-            l.pkg.vec_homes_call = tgt::isa(pk.arch).vector_homes_calls;
-            l.pkg.vec_temps = tgt::isa(pk.arch).vector_temps;
-            l.pkg.vec_sat = tgt::isa(pk.arch).vector_sat;
-            l.pkg.vec_absd = tgt::isa(pk.arch).vector_absd;
-            l.pkg.vec_sumw = tgt::isa(pk.arch).vector_sumw;
-            l.pkg.vec_ld3 = tgt::isa(pk.arch).vector_ld3;
-            l.pkg.vfloat = tgt::isa(pk.arch).vector_float;
-            l.pkg.vround_away = l.pkg.vfloat && tgt::isa(pk.arch).vector_round_away;
-            l.pkg.pairs = tgt::isa(pk.arch).pairs;
-            l.pkg.align_loops = pk.opt > 0 && pk.opt != bman::OPT_S && pk.opt != bman::OPT_Z;
-            l.pkg.fit_lines = l.pkg.align_loops && nat::obj_kind(pk.build_target) != nat::OBJ_MACHO;
-            l.pkg.sw_prefetch = (switch tgt::target_of(pk.build_target, pk.arch) {
-                Some(t) => t.sw_prefetch,
-                None => false,
-            });
-            l.pkg.mask_bits = tgt::isa(pk.arch).mask_bits;
-            l.pkg.cmp_bits = tgt::isa(pk.arch).cmp_bits;
-            l.pkg.lane_insert = tgt::isa(pk.arch).lane_insert;
-            l.pkg.lane_mem = tgt::isa(pk.arch).lane_mem;
-            l.pkg.vminnum = tgt::isa(pk.arch).vminnum;
-            l.pkg.isa = tgt::isa(pk.arch).name;
-            l.pkg.switch_tree = tgt::isa(pk.arch).switch_tree;
-            l.pkg.switch_tables = tgt::isa(pk.arch).switch_tables;
-            l.pkg.split = pick((pk.cg & bman::CG_FUNCTION_SECTIONS) != 0, cob::SPLIT_FUNCS, 0u8) | pick(
-                (pk.cg & bman::CG_DATA_SECTIONS) != 0,
-                cob::SPLIT_DATA,
-                0u8,
-            );
-            l.pkg.protect = if (pk.cg & bman::CG_PROTECT_ALL) != 0 {
-                lir_ir::PROTECT_ALL
-            } else if (pk.cg & bman::CG_PROTECT_STRONG) != 0 {
-                lir_ir::PROTECT_SLOTS
-            } else if (pk.cg & bman::CG_PROTECT) != 0 {
-                lir_ir::PROTECT_LARGE
-            } else {
-                lir_ir::PROTECT_NONE
-            };
             // Debug information as the profile asks, relative to this process's directory.
             l.pkg.debug = pk.debug_info;
             if l.pkg.debug {

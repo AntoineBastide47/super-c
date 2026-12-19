@@ -1736,11 +1736,15 @@ pub(package) const fn pure_libm(name0: str) bool {
 /// arguments address (and no other); a call may not come back (a panic, a trap, a loop, a recursion, a
 /// call that may not); a call may preempt/migrate the coroutine to another thread (touches shared `CL_OTHER`
 /// memory and TLS, never exclusive/frozen/local slots).
+/// Schema version of the LIR text format (`lir v1 ptr ...`).
+pub(package) const TEXT_VERSION: u32 = 1;
+
 pub(package) const FX_READ: u8 = 1;
 pub(package) const FX_WRITE: u8 = 2;
 pub(package) const FX_ARG: u8 = 4;
 pub(package) const FX_STALL: u8 = 8;
 pub(package) const FX_PREEMPT: u8 = 16;
+pub(package) const FX_ALL: u8 = FX_READ | FX_WRITE | FX_ARG | FX_STALL | FX_PREEMPT;
 
 /// Post-optimization summary return flags (`BodySum.ret_flags`): non-null pointer, 0/1 bool, signed range,
 /// up to two proved return-to-parameter/field relations in `rel0`/`rel1`,
@@ -1754,10 +1758,12 @@ pub(package) const RET_FLOAT_NONNAN: u16 = 32;
 pub(package) const RET_FLOAT_FINITE: u16 = 64;
 pub(package) const RET_FLOAT_NONNEG: u16 = 128;
 pub(package) const RET_FLOAT_NONEG0: u16 = 256;
+pub(package) const RET_ALL: u16 = RET_NONNULL | RET_BOOL | RET_RANGE | RET_REL | RET_REL2 | RET_FLOAT_NONNAN | RET_FLOAT_FINITE | RET_FLOAT_NONNEG | RET_FLOAT_NONEG0;
 
 /// Proved body flags (`Body.pflags`): panic-free and finite-terminating (`decreases` + all `OB_PANIC`
 /// discharged).
 pub(package) const PF_TOTAL: u8 = 1;
+pub(package) const PF_ALL: u8 = PF_TOTAL;
 
 /// Post-optimization summary of a body (`Run::job`), read by higher-level callers through `oc::Reads`.
 @derive(Copy)
@@ -3098,6 +3104,9 @@ pub(package) struct Package {
     pub(package) dyn_tabs: Vector<(u32, u64)>,
     /// The parameters' byte ranges `Sym.span` indexes.
     pub(package) spans: Vector<u64>,
+    /// Optional user-supplied axiom summaries for declared-only (`def == NONE`) function symbols,
+    /// keyed by symbol index: carries proved `fx`/`esc`/`wargs` and `BodySum` return facts into `lir::run`.
+    pub(package) ext_sums: Map<u32, BodySum>,
     // Per name id, its file, symbol and message ids plus 1 (0: none).
     file_of: Vector<u32>,
     sym_of: Vector<u32>,
@@ -3444,6 +3453,29 @@ extend Package {
         return true;
     }
 
+    /// Record a proved summary (`BodySum`) for declared-only function symbol `sym`.
+    pub(package) fn set_ext_summary(self: &mut Self, sym: u32, sum: BodySum) bool {
+        if sym as usize >= self.syms.len() || self.syms[sym as usize].kind != SK_FUNC || self.syms[sym as usize].def != NONE {
+            return false;
+        }
+        self.ext_sums.insert(sym, sum);
+        self.syms.index_mut(sym as usize).fx = sum.fx;
+        self.syms.index_mut(sym as usize).esc = sum.esc;
+        self.syms.index_mut(sym as usize).wargs = sum.wargs;
+        return true;
+    }
+
+    /// Declared-only function summary for symbol `sym`, if any.
+    pub(package) const fn ext_summary(self: &Self, sym: u32) Option<BodySum> {
+        if self.ext_sums.len() == 0 {
+            return None;
+        }
+        return switch self.ext_sums.get(&sym) {
+            Some(v) => Some(*v),
+            None => None,
+        };
+    }
+
     /// Define function symbol `sym` as a compact copy of `body`. The caller verifies the body first
     /// (`lir::verify::check`); false when `sym` is no undefined function symbol.
     pub(package) fn define(self: &mut Self, sym: u32, body: &Body) bool {
@@ -3589,6 +3621,13 @@ extend Package {
             if os.sig != NONE && self.syms[s as usize].sig == NONE {
                 self.decls.push(other.decls[os.sig as usize].compact());
                 self.syms.index_mut(s as usize).sig = self.decls.len() as u32 - 1;
+            }
+            if os.def == NONE && self.syms[s as usize].def == NONE {
+                if let Some(es) = other.ext_summary(i as u32) {
+                    if self.ext_summary(s).is_none() {
+                        let _ = self.set_ext_summary(s, es);
+                    }
+                }
             }
         }
         for i in 0..other.syms.len() {

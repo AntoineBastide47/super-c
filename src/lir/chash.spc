@@ -182,6 +182,16 @@ pub(package) const fn sym_hash(h: &mut Hash128, pk: &Package, s: u32) {
             h.w(pk.spans[y.span as usize + k]);
         }
     }
+    if let Some(es) = pk.ext_summary(s) {
+        h.w(1u64);
+        h.w(es.fx as u64 | es.ret_flags as u64 << 8 | es.ret_rel as u64 << 24);
+        h.w(es.wargs);
+        h.w(es.esc);
+        h.w(es.ret_lo as u64);
+        h.w(es.ret_hi as u64);
+        h.w(es.rel0);
+        h.w(es.rel1);
+    }
 }
 
 // Body `b` of `pk`, every table, with the symbols it names (into `refs` too: `sym_ref`, or only their

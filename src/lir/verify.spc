@@ -307,6 +307,38 @@ extend Verifier {
                 return self.fail_body(name, "a field relation names an invalid endpoint");
             }
         }
+        if (b.pflags & ~PF_ALL) != 0 {
+            return self.fail_body(name, "unknown proved body flag");
+        }
+        if (b.seed_ret_flags & ~RET_ALL) != 0 {
+            return self.fail_body(name, "unknown retseed flag");
+        }
+        let rscalar = if (ret & AGG) != 0 {
+            T_NONE
+        } else {
+            (ret & 0xFF) as u8
+        };
+        if (b.seed_ret_flags & RET_NONNULL) != 0 && rscalar != T_PTR {
+            return self.fail_body(name, "retseed nonnull requires a pointer return type");
+        }
+        if (b.seed_ret_flags & RET_BOOL) != 0 && rscalar != T_I8 {
+            return self.fail_body(name, "retseed bool requires an i8 return type");
+        }
+        if (b.seed_ret_flags & RET_RANGE) != 0 && (!is_int(rscalar) || b.seed_ret_lo > b.seed_ret_hi) {
+            return self.fail_body(name, "retseed range requires an ordered range on an integer return type");
+        }
+        if (b.seed_ret_flags & (RET_FLOAT_NONNAN | RET_FLOAT_FINITE | RET_FLOAT_NONNEG | RET_FLOAT_NONEG0)) != 0 && !is_float(
+            rscalar,
+        ) {
+            return self.fail_body(name, "retseed float flags require a float return type");
+        }
+        if b.seed_ret_rel != 0 {
+            let hc = b.seed_ret_rel >> 16;
+            let pi = b.seed_ret_rel & 0xFFFF;
+            if hc == 0 || hc - 1 > C_UGE as u32 || pi >= np || !is_int(rscalar) || rscalar == T_I128 || b.params[(entry.param_start + pi) as usize] != rscalar {
+                return self.fail_body(name, "retseed relation names an invalid condition or parameter");
+            }
+        }
         if (ret & AGG) != 0 && b.params[(entry.param_start + np) as usize] != T_PTR {
             return self.fail_body(name, "an aggregate result's entry parameter is not a pointer");
         }
@@ -769,6 +801,50 @@ extend Verifier {
     /// signature: its parameter types (the fixed ones of a variadic callee) and its result, an
     /// aggregate's layout compared by its size, alignment and leaves. False, with `err`, at the first
     /// call that does not.
+    /// Check every declared-only function summary (`Package.ext_sums`) for structural validity.
+    pub(package) fn check_ext_summaries(self: &mut Self, p: &Package) bool {
+        self.err.clear();
+        self.pkg = p;
+        if p.ext_sums.len() == 0 {
+            return true;
+        }
+        for s in 0..p.syms.len() {
+            let es = switch p.ext_summary(s as u32) {
+                Some(v) => v,
+                None => {
+                    continue;
+                },
+            };
+            let sy = p.syms[s];
+            let nm = p.spell(sy.name);
+            if sy.kind != SK_FUNC || sy.def != NONE {
+                return self.fail_body(nm, "external summary requires an undefined function symbol");
+            }
+            if (es.fx & ~FX_ALL) != 0 {
+                return self.fail_body(nm, "external summary has unknown effect flags");
+            }
+            if (es.ret_flags & ~RET_ALL) != 0 {
+                return self.fail_body(nm, "external summary has unknown return flags");
+            }
+            if (es.ret_flags & RET_RANGE) != 0 && es.ret_lo > es.ret_hi {
+                return self.fail_body(nm, "external summary return range is unordered");
+            }
+            if es.ret_rel != 0 {
+                let hc = es.ret_rel >> 16;
+                if hc == 0 || hc - 1 > C_UGE as u32 {
+                    return self.fail_body(nm, "external summary ret_rel has invalid condition");
+                }
+            }
+            if (es.ret_flags & RET_REL) != 0 && (es.rel0 & 0xFF) > REL_LE {
+                return self.fail_body(nm, "external summary rel0 has invalid operator");
+            }
+            if (es.ret_flags & RET_REL2) != 0 && (es.rel1 & 0xFF) > REL_LE {
+                return self.fail_body(nm, "external summary rel1 has invalid operator");
+            }
+        }
+        return true;
+    }
+
     pub(package) fn check_calls(self: &mut Self, p: &Package, name: str, b: &Body) bool {
         self.err.clear();
         self.pkg = p;
@@ -777,8 +853,57 @@ extend Verifier {
             if t.op != O_CALL {
                 continue;
             }
-            let sy = p.syms[b.syms[t.a as usize] as usize];
-            if sy.kind != SK_FUNC || sy.def == NONE {
+            let gs = b.syms[t.a as usize];
+            let sy = p.syms[gs as usize];
+            if sy.kind != SK_FUNC {
+                continue;
+            }
+            if sy.def == NONE {
+                if let Some(es) = p.ext_summary(gs) {
+                    let ks = t.b as usize;
+                    let np = b.pool[ks];
+                    let ret = b.pool[ks + 2];
+                    let rscalar = if (ret & AGG) != 0 {
+                        T_NONE
+                    } else {
+                        (ret & 0xFF) as u8
+                    };
+                    if (es.ret_flags & RET_NONNULL) != 0 && rscalar != T_PTR {
+                        return self.fail_at(
+                            name,
+                            b,
+                            i as u32,
+                            "external summary nonnull disagrees with call return type",
+                        );
+                    }
+                    if (es.ret_flags & RET_BOOL) != 0 && rscalar != T_I8 {
+                        return self.fail_at(name, b, i as u32, "external summary bool disagrees with call return type");
+                    }
+                    if (es.ret_flags & RET_RANGE) != 0 && !is_int(rscalar) {
+                        return self.fail_at(name, b, i as u32, "external summary range disagrees with call return type");
+                    }
+                    if (es.ret_flags & (RET_FLOAT_NONNAN | RET_FLOAT_FINITE | RET_FLOAT_NONNEG | RET_FLOAT_NONEG0)) != 0 && !is_float(
+                        rscalar,
+                    ) {
+                        return self.fail_at(
+                            name,
+                            b,
+                            i as u32,
+                            "external summary float flags disagree with call return type",
+                        );
+                    }
+                    if es.ret_rel != 0 {
+                        let pi = es.ret_rel & 0xFFFF;
+                        if pi >= np || !is_int(rscalar) || rscalar == T_I128 || carrier(b.pool[ks + 3 + pi as usize]) != rscalar {
+                            return self.fail_at(
+                                name,
+                                b,
+                                i as u32,
+                                "external summary ret_rel disagrees with call signature",
+                            );
+                        }
+                    }
+                }
                 continue;
             }
             let cb = &p.bodies[sy.def as usize];
@@ -1744,4 +1869,52 @@ const fn conv_ok_check(op: u8, from: u8, to: u8, ptr: u32) bool {
         return !ok || to < from;
     }
     return true;
+}
+
+/// Compute reverse postorder of reachable blocks of `b`: `order` lists blocks in RPO, and `pos[k]` is
+/// block `k`'s index in `order` (or `NONE` if unreachable).
+pub(package) fn rpo(b: &Body, pos: &mut Vector<u32>, order: &mut Vector<u32>) {
+    let nb = b.blocks.len();
+    pos.truncate(0);
+    pos.resize_default(nb);
+    for k in 0..nb {
+        pos[k] = NONE;
+    }
+    order.truncate(0);
+    if nb == 0 {
+        return;
+    }
+    let mut seen = Vector::<bool>::new();
+    seen.resize_default(nb);
+    let mut stack = Vector::<u64>::new();
+    let mut succ = Vector::<u32>::new();
+    seen[0] = true;
+    stack.push(0);
+    while stack.len() != 0 {
+        let top = stack.len() - 1;
+        let blk = (stack[top] >> 32) as u32;
+        let next = stack[top] as u32;
+        let tm = b.insts[(b.blocks[blk as usize].start + b.blocks[blk as usize].len - 1) as usize];
+        b.succ_edges(tm, &mut succ);
+        if next < succ.len() as u32 {
+            stack[top] = blk as u64 << 32 | (next + 1) as u64;
+            let s = b.edge_target(succ[next as usize]);
+            if !seen[s as usize] {
+                seen[s as usize] = true;
+                stack.push(s as u64 << 32);
+            }
+            continue;
+        }
+        order.push(blk);
+        stack.truncate(top);
+    }
+    let n = order.len();
+    for k in 0..n / 2 {
+        let x = order[k];
+        order[k] = order[n - 1 - k];
+        order[n - 1 - k] = x;
+    }
+    for k in 0..n {
+        pos[order[k] as usize] = k as u32;
+    }
 }

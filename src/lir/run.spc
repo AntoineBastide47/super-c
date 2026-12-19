@@ -115,7 +115,7 @@ pub(package) struct Run {
 // `Run::use_cache` hashes every setting of a package: a field added to it is added there. (The dyn
 // tables' facts, `Package::dyn_used`, `dyn_own` and `dyn_tabs`, the native IPRA tables,
 // `ipra_clob`, `ipra_owner`, `ipra_scc` and `ipra_avoid`, and `wasm_mv` are no setting: no pass reads them.)
-static_assert(sizeof(usize) != 8 || sizeof(Package) == 1184, "use_cache hashes every setting of a package");
+static_assert(sizeof(usize) != 8 || sizeof(Package) == 1224, "use_cache hashes every setting of a package");
 
 // The result of an earlier build's job (`Run::cached`): the form callers inline, the final form, the
 // inliner facts, the post-opt summary, the hash of what callers read of them and the entry's place.
@@ -157,8 +157,16 @@ extend Run {
         // External read-only C library calls (`def == NONE`) never write memory, preempt, or
         // capture non-returned pointer arguments (ISO C17 7.24.4, 7.24.6). Keep `FX_STALL` so
         // calls are never hoisted above pointer validity guards or removed as dead.
+        // User-supplied external summaries (`Package.ext_sums`) take precedence over defaults.
         for s in 0..pk.syms.len() {
             if pk.syms[s].kind == SK_FUNC && pk.syms[s].def == NONE {
+                if let Some(es) = pk.ext_summary(s as u32) {
+                    let y = pk.syms.index_mut(s);
+                    y.fx = es.fx;
+                    y.esc = es.esc;
+                    y.wargs = es.wargs;
+                    continue;
+                }
                 let raw = pk.spell(pk.syms[s].name);
                 let nm = if raw.starts_with("__sc_x_") {
                     raw.slice(7, raw.len())
@@ -189,7 +197,7 @@ extend Run {
         for s in 0..pk.syms.len() {
             let d = pk.syms[s].def;
             pk.syms.index_mut(s).span = NONE;
-            if pk.syms[s].kind == SK_FUNC && d == NONE && pk.isa.len() != 0 && intrin::pure(
+            if pk.syms[s].kind == SK_FUNC && d == NONE && pk.ext_summary(s as u32).is_none() && pk.isa.len() != 0 && intrin::pure(
                 pk.isa,
                 pk.spell(pk.syms[s].name),
             ) {
@@ -498,6 +506,21 @@ extend Run {
         h.w(p.copy_flags.len() as u64);
         for k in 0..p.copy_flags.len() {
             h.w(p.copy_flags[k]);
+        }
+        h.w(p.ext_sums.len() as u64);
+        if p.ext_sums.len() != 0 {
+            for s in 0..p.syms.len() {
+                if let Some(es) = p.ext_summary(s as u32) {
+                    h.w(s as u64 | es.fx as u64 << 32 | es.ret_flags as u64 << 40);
+                    h.w(es.esc);
+                    h.w(es.wargs);
+                    h.w(es.ret_rel);
+                    h.w(es.ret_lo as u64);
+                    h.w(es.ret_hi as u64);
+                    h.w(es.rel0);
+                    h.w(es.rel1);
+                }
+            }
         }
         h.s(p.isa);
         h.s(&p.comp_dir);
@@ -1462,6 +1485,13 @@ extend Run {
         for ls in 0..n {
             let s = b.syms[ls];
             let sy = p.syms[s as usize];
+            if sy.kind == SK_FUNC && sy.def == NONE {
+                if let Some(es) = p.ext_summary(s) {
+                    o.has_csum.push(true);
+                    o.csums.push(es);
+                    continue;
+                }
+            }
             if sy.kind == SK_FUNC && sy.def != NONE {
                 rd.call(s);
                 if self.level[sy.def as usize] < lj {

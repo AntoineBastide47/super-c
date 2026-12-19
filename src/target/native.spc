@@ -3,6 +3,7 @@
 // (arm64, AAPCS64, ELF), Windows x86-64 (x86-64, Microsoft x64, COFF) and wasm32-wasip1 (the basic C
 // ABI, a relocatable wasm object).
 import lir::ir as *;
+import lir::opt as lopt;
 import codegen::obj as ob;
 import codegen::dwarf as dw;
 import target::x64 as x;
@@ -130,8 +131,24 @@ const fn ctx_op(p: &Package, s: u32) u16 {
     return NONE16;
 }
 
+// Whether any defined body of `p` still holds an `O_ASSUME` marker (e.g. unoptimized external LIR).
+const fn has_assumes(p: &Package) bool {
+    for k in 0..p.bodies.len() {
+        let b = &p.bodies[k];
+        for i in 0..b.insts.len() {
+            if b.insts[i].op == O_ASSUME {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /// Whether package `p` needs `prepare` before `object` for `(os, isa)`.
 pub(package) fn needs_prepare(p: &Package, os: i32, isa: i32) bool {
+    if has_assumes(p) {
+        return true;
+    }
     if wasm32(os, isa) {
         return vsc::needs_lower(p, wgen::keeps_vop);
     }
@@ -148,10 +165,14 @@ pub(package) fn needs_prepare(p: &Package, os: i32, isa: i32) bool {
     return false;
 }
 
-/// Package `p` made ready for `object` for `(os, isa)`: target-independent scalar lowering of unkept
-/// vector operations, and C-ABI entries of the functions of Super-C's own convention whose address it takes
-/// (`w64::thunks`). False, with the reason in `err`, when it cannot be.
+/// Package `p` made ready for `object` for `(os, isa)`: strip any remaining `O_ASSUME` markers,
+/// target-independent scalar lowering of unkept vector operations, and C-ABI entries of the functions
+/// of Super-C's own convention whose address it takes (`w64::thunks`). False, with the reason in `err`,
+/// when it cannot be.
 pub(package) fn prepare(p: &mut Package, os: i32, isa: i32, err: &mut String) bool {
+    for k in 0..p.bodies.len() {
+        let _ = lopt::strip_assumes(&mut p.bodies[k]);
+    }
     if wasm32(os, isa) {
         vsc::lower_package(p, true, false, wgen::keeps_vop);
         wgen::compute_pkg_mv(p, &mut p.wasm_mv);

@@ -98,6 +98,7 @@ super-c audit [--std] [--json]            # TCB inventory (unsafe, extern, @trus
 super-c api dump [path] [-o out.json]     # contract-aware public API snapshot (types, fields, sealed, contracts)
 super-c api diff old.json new.json [--json] [--fail-on-breaking] # semver diff (BREAKING/MINOR/PATCH; exit 1 on breaking)
 super-c hotspot [<file>] [--static] [--profile-file=P] [--top=N] [--std] [--suggest] [--json] [-- <args>...] # static Big-O + full complexity, live -fblock-counts profiling, and rewrite suggestions
+super-c lir <file.lir> [-o out] [-O0..-O3|-Os|-Oz] [--target=T --arch=A --target-cpu=C --target-feature=F] [--verify-only] [--check-axioms] [--emit-lir] [--whole-program] [--pic] [--jobs=N]
 super-c tool-server --stdio|--socket=PATH [--grant=CAPS] [--root=DIR] [--max-frame=N] [--max-workspaces=N]
 super-c new <dir> | super-c init
 super-c command <name>                    # runs [command.<name>] from build.toml (built-ins reserved)
@@ -107,8 +108,8 @@ super-c update [--check]                  # download latest host release and rep
 ```
 
 - `hotspot` (`src/driver/hotspot.spc`) runs Core IR CFG/dominator/natural-loop analysis (constant, log, linear, `1 << n` exponential, and `(sub - 1) & mask` submask loops), Tarjan SCC recursion (`O(K^n)`, `O(n!)`, `O(n^n)`, divide-and-conquer, branching, tail/linear/mutual) and purity classification, and bottom-up symbolic complexity propagation (both Big-O and full symbolic polynomial expressions through `O(n^n)` and `O(n!)`), links live `-fblock-counts` / `SC_BLOCK_PROFILE` runtime block counts (or `--profile-file=P`, or `--static` without executing), and emits order-lowering and coefficient-lowering rewrite suggestions (`matrix-exponentiation`, `bitmask-dp`, `memoize-recursion`, `prune-backtracking`, `submask-iteration`, `sos-dp`, `meet-in-the-middle`, `hoist-invariant-loop`, `prefix-sum`, `hoist-invariant-call`, `index-linear-lookup`, `preallocate-loop`, `dedup-map-lookup`, `hoist-invariant-expr`, and `discharge-bounds-check`) with before/after Big-O and full complexity deltas (`--suggest` prints suggestions only).
-
-- `tool-server` (`src/api/server.spc`, `src/api/protocol.spc`) serves the framed JSON version-1 compiler API (workspaces, edits, commit, diagnostics, syntax, navigation, rename, IR views, cancel) over `--stdio` or an owner-only `0600` Unix socket (`--socket=PATH`), bounded by `--grant=CAPS`, `--root=DIR`, `--max-frame=N`, and `--max-workspaces=N` (1..1024).
+- `lir` (`src/main.spc`, `src/api/lir.spc`) parses and verifies LIR text (`lir [v1] ptr ...`), optionally lowers supplied axioms to runtime `O_PANIC` traps (`--check-axioms`), optimizes, and emits LIR text (`--emit-lir`) or a native object (`-o`).
+- `tool-server` (`src/api/server.spc`, `src/api/protocol.spc`) serves the framed JSON version-1 compiler API (workspaces, edits, commit, diagnostics, syntax, navigation, rename, IR views, cancel, plus `"lir"` capability methods `lir.verify`, `lir.check_axioms`, `lir.optimize`, and `lir.object`) over `--stdio` or an owner-only `0600` Unix socket (`--socket=PATH`), bounded by `--grant=CAPS`, `--root=DIR`, `--max-frame=N`, and `--max-workspaces=N` (1..1024).
 
 - `update` resolves the host archive from `TARGETS.release_asset` (`src/target/table.spc`), stages beside the running binary, and replaces via `fs::rename` (preserving `std/` and `ffi/` in source checkouts).
 - `update --check` queries `HEAD /releases/latest` and refreshes `<cache_base>/update-check` (24h TTL). Interactive release binaries (`src/build_system/version.spc`, stamped by `.github/workflows/_release-package.yml`) read that cache on exit and spawn a detached background refresh when expired; local builds, source checkouts, CI, non-TTY stderr, WASI, and `SC_NO_UPDATE_CHECK` stay silent.

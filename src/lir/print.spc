@@ -64,6 +64,30 @@ pub(package) fn print_package(p: &Package, out: &mut String) {
         }
         out.push_byte(b'\n');
     }
+    if p.ext_sums.len() != 0 {
+        for i in 0..p.syms.len() {
+            if let Some(es) = p.ext_summary(i as u32) {
+                out.push_str("summary ");
+                push_name(p.spell(p.syms[i].name), out);
+                out.format_into(" fx {} wargs 0x", es.fx);
+                out.push_hex(es.wargs, false);
+                out.push_str(" esc 0x");
+                out.push_hex(es.esc, false);
+                if es.ret_flags != 0 || es.ret_rel != 0 {
+                    out.format_into(" ret {} {} {} {}", es.ret_flags, es.ret_rel, es.ret_lo, es.ret_hi);
+                }
+                if es.rel0 != 0 {
+                    out.push_str(" rel0 0x");
+                    out.push_hex(es.rel0, false);
+                }
+                if es.rel1 != 0 {
+                    out.push_str(" rel1 0x");
+                    out.push_hex(es.rel1, false);
+                }
+                out.push_byte(b'\n');
+            }
+        }
+    }
     let mut pr = Printer::new();
     for i in 0..p.syms.len() {
         let s = p.syms[i];
