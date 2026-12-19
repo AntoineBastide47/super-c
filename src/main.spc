@@ -6,6 +6,7 @@ import ast::parser as par;
 import fmt::builder as fbld;
 import driver_shim as shim;
 import std::platform::fs;
+import std::platform::env;
 import std::platform::path;
 import std::platform::process;
 import std::parallel::runtime as prt;
@@ -14,6 +15,7 @@ import resolver::resolver as resolver;
 import target::table as tgt;
 import typechecker::typechecker as tc;
 import ir::interp as iri;
+import ir::lower as irl;
 import utils::errors as diag;
 import driver::util as *;
 import driver::extc as *;
@@ -21,6 +23,7 @@ import driver::test as *;
 import driver::emit as *;
 import driver::audit as audit;
 import driver::api_diff as apidiff;
+import driver::hotspot as hotspot;
 import build_system::manifest as bman;
 import build_system::build as bsys;
 import build_system::update as bupd;
@@ -2066,6 +2069,313 @@ fn audit_run(
     return 0;
 }
 
+fn hotspot_tmp_dir() String {
+    if let Some(t) = stdlib::get_env("TMPDIR") {
+        if t.len() != 0 {
+            return t;
+        }
+    }
+    return String::from_str("/tmp");
+}
+
+fn hotspot_run(
+    file: str,
+    co: &CommonOpts,
+    bo: &BuildOpts,
+    cpu_set: cf::CpuFeatureSet,
+    std_dir: str,
+    jobs: u32,
+    static_only: bool,
+    include_std: bool,
+    json: bool,
+    suggest_only: bool,
+    top: usize,
+    profile_file: str,
+    run_args: &Vector<String>,
+) i32 {
+    let is_manifest = file.len() == 0;
+    let mut root_file = String::from_str(file);
+    let mut alt_dir = String::new();
+    let mut lf = cpu_set;
+    let mut lerr = String::new();
+    let mut man_opt = Option::<bman::Manifest>::None;
+    let mut ce_steps = co.ce_steps;
+    let mut ce_mem = co.ce_mem;
+    let simd_w = co.simd_width;
+    let simd_disp = co.simd_dispatch.clone();
+
+    if is_manifest {
+        chdir_to_manifest();
+        if !has_manifest(".") {
+            eprintln("hotspot: no build.toml found and no source file given");
+            return 1;
+        }
+        let mo = bman::load("build.toml", co.bootstrap_tags);
+        if mo.is_none() {
+            return 1;
+        }
+        let mut man = mo.unwrap();
+        man.arch = co.arch;
+        man.target = co.target;
+        if co.target_cpu.len() != 0 {
+            man.target_cpu = co.target_cpu.clone();
+        }
+        if !bsys::check_features(&man, &co.target_features) {
+            return 1;
+        }
+        lf = bsys::features_for(&man, bo.profile, &co.target_features);
+        if ce_steps == 0 {
+            ce_steps = man.ce_steps;
+        }
+        if ce_mem == 0 {
+            ce_mem = man.ce_mem;
+        }
+        if bo.bin_sel.len() != 0 && bo.bin_sel != man.bin.as_str() {
+            let mut found = false;
+            for bi in 0..man.bins.len() {
+                if man.bins.at(bi).name.as_str() == bo.bin_sel {
+                    root_file = man.bins.at(bi).root.clone();
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                eprintln("hotspot: no binary target named '{}'", bo.bin_sel);
+                return 1;
+            }
+        } else if man.root.len() != 0 {
+            root_file = man.root.clone();
+        } else if man.lib_root.len() != 0 {
+            root_file = man.lib_root.clone();
+        } else {
+            eprintln("hotspot: build.toml has no root or lib target");
+            return 1;
+        }
+        alt_dir = String::from_str(loader::dirname_of(&root_file));
+        man_opt = Some(man);
+    } else {
+        if !cf::apply(&co.target_features, co.target, co.arch, true, &mut lf, &mut lerr) {
+            eprintln("error: {}", lerr.as_str());
+            return 1;
+        }
+        if bo.bin_sel.len() != 0 {
+            eprintln("hotspot: --bin requires build.toml; '{}' analyzes alone", file);
+            return 1;
+        }
+    }
+
+    // Phase 1: Frontend + Core IR lowering for static complexity & call-graph analysis.
+    let closed_feats = cf::close(lf);
+    loader::set_load_target(co.arch, closed_feats);
+    loader::set_load_jobs(jobs);
+    let root_dir = loader::dirname_of(&root_file);
+    let mut p = loader::package_new(root_dir, &alt_dir, std_dir);
+    p.arch = co.arch;
+    p.features = closed_feats;
+    p.simd_width = pick(simd_w != 0, simd_w, 256);
+    p.simd_dispatch = simd_disp.clone();
+    if is_manifest {
+        let mref = man_opt.as_ref().unwrap();
+        let pname = if bo.profile.len() != 0 {
+            bo.profile
+        } else {
+            mref.default_profile.as_str()
+        };
+        bsys::apply_profile(mref, pname, &mut p);
+        p.profile = String::from_str(pname);
+        p.profiles = bsys::profile_names(mref);
+    } else {
+        let mut bi = bman::builtins_only();
+        bi.override_profiles(co.opt, co.cg_on, co.cg_off);
+        bsys::apply_profile(&bi, bo.profile, &mut p);
+        if bo.profile.len() == 0 {
+            bsys::apply_flags(co.opt, co.cg_on, co.cg_off, &mut p);
+        }
+        p.profile = String::from_str(bo.profile);
+        p.profiles = bsys::profile_names(&bi);
+    }
+    p.bootstrap = co.bootstrap_tags;
+    let mut cirv = iri::interp_master((&mut p) as *mut loader::Package, ce_steps, ce_mem);
+    let cdir = ocache::prelude_dir();
+    if prelude_stage(&mut p, &mut cirv, std_dir, &root_file, co.target, jobs, &cdir) {
+        if is_manifest {
+            let mref = man_opt.as_ref().unwrap();
+            p.std_internals = mref.std_internals;
+            p.prove_steps = mref.prove_steps;
+            p.lib_build = mref.lib_name.len() != 0 && root_file.as_str() == mref.lib_root.as_str();
+            p.lib_exports_c = p.lib_build && mref.lib_exports_c;
+        }
+        p.load_user(&root_file, std_dir, co.target);
+    }
+    loader::set_load_jobs(1);
+    if !p.ok {
+        if jobs != 1 {
+            prt::shutdown();
+        }
+        return 1;
+    }
+    p.jobs = jobs;
+    p.cir = &mut cirv;
+    let mut keep = irl::Keep::new();
+    if !analyze_package(&mut p, co.target, &mut keep) {
+        return 1;
+    }
+
+    // Phase 2: Runtime block-count profiling (unless `--static` or `--profile-file=PATH`).
+    let mut prof_text = String::new();
+    let mut has_rt = false;
+    let mut prof_source: str<'static> = "none";
+    let mut child_rc: i32 = 0;
+
+    if !static_only {
+        if profile_file.len() != 0 {
+            if let Some(txt) = hotspot::read_profile_file(profile_file) {
+                prof_text = txt;
+                has_rt = true;
+                prof_source = "file";
+            } else {
+                eprintln("hotspot: cannot read profile file '{}'", profile_file);
+                return 1;
+            }
+        } else {
+            let pid = process::pid().unwrap_or(0);
+            let tdir = hotspot_tmp_dir();
+            let tmp_bin = format("{}/sc_hotspot_{}.bin", tdir.as_str(), pid);
+            let tmp_prof = format("{}/sc_hotspot_{}.prof", tdir.as_str(), pid);
+            let tmp_log = format("{}/sc_hotspot_{}.log", tdir.as_str(), pid);
+            defer {
+                let _ = fs::unlink(&tmp_bin);
+                let _ = fs::unlink(&tmp_prof);
+                let _ = fs::unlink(&tmp_log);
+            }
+            let _ = fs::unlink(&tmp_prof);
+            let cg_on_prof = co.cg_on | bman::CG_BLOCK_COUNTS;
+
+            let build_rc = if is_manifest {
+                let mut man = man_opt.unwrap();
+                man.override_profiles(co.opt, cg_on_prof, co.cg_off);
+                if bo.out_dir.len() != 0 {
+                    man.out_dir = String::from_str(bo.out_dir);
+                }
+                let cx = bsys::BuildCtx {
+                    jobs: jobs,
+                    std_dir: std_dir,
+                    ce_steps: ce_steps,
+                    ce_mem: ce_mem,
+                    target: co.target,
+                    bootstrap_tags: co.bootstrap_tags,
+                    lint: false,
+                    transpiler: "",
+                    target_features: co.target_features.as_str(),
+                    simd_width: co.simd_width,
+                    simd_dispatch: co.simd_dispatch.as_str(),
+                    sysroot: bo.sysroot,
+                    opt_report: "",
+                    layout_report: "",
+                };
+                bsys::manifest_build(&man, bo.profile, &tmp_bin, bo.bin_sel, &cx)
+            } else {
+                let topts0 = TestOpts {
+                    enabled: false,
+                    jobs: 0,
+                    no_fork: false,
+                    quiet: false,
+                    filter: null,
+                    shard: 0,
+                    shards: 0,
+                    timeout: -1,
+                    durations: null,
+                    record: false,
+                    record_to: null,
+                    no_run: false,
+                    no_build: false,
+                };
+                let so = script::ScriptOpts {
+                    path: file,
+                    std_dir: std_dir,
+                    ce_steps: co.ce_steps,
+                    ce_mem: co.ce_mem,
+                    topts: &topts0,
+                    out_bin: tmp_bin.as_str(),
+                    target: co.target,
+                    arch: co.arch,
+                    features: closed_feats,
+                    simd_width: co.simd_width,
+                    simd_dispatch: co.simd_dispatch.as_str(),
+                    bootstrap_tags: co.bootstrap_tags,
+                    lint: false,
+                    jobs: jobs,
+                    out_dir: bo.out_dir,
+                    sysroot: bo.sysroot,
+                    profile: bo.profile,
+                    opt: co.opt,
+                    cg_on: cg_on_prof,
+                    cg_off: co.cg_off,
+                    lir_out: null,
+                    opt_report: "",
+                    layout_report: "",
+                    no_trusted_code: &co.no_trusted_code,
+                    forbid_capabilities: &co.forbid_capabilities,
+                };
+                script::run_script(&so)
+            };
+            if build_rc != 0 {
+                eprintln("hotspot: instrumented build failed (exit {})", build_rc);
+                return build_rc;
+            }
+
+            // Execute instrumented binary with SC_BLOCK_PROFILE pointing at `tmp_prof`.
+            let prev_prof = stdlib::get_env("SC_BLOCK_PROFILE");
+            let _ = unsafe env::set("SC_BLOCK_PROFILE", &tmp_prof);
+            defer {
+                switch prev_prof {
+                    Some(v) => {
+                        let _ = unsafe env::set("SC_BLOCK_PROFILE", &v);
+                    },
+                    None => {
+                        let _ = unsafe env::unset("SC_BLOCK_PROFILE");
+                    },
+                }
+            }
+            let mut argv_run = Vector::<String>::with_capacity(1 + run_args.len());
+            argv_run.push(tmp_bin.clone());
+            for ai in 0..run_args.len() {
+                argv_run.push(run_args.at(ai).clone());
+            }
+            let log_path = if json {
+                tmp_log.as_str()
+            } else {
+                ""
+            };
+            child_rc = exec_args(&argv_run, log_path);
+            if child_rc != 0 {
+                eprintln("hotspot: profiled binary exited with code {}", child_rc);
+            }
+            if let Some(txt) = hotspot::read_profile_file(&tmp_prof) {
+                prof_text = txt;
+                has_rt = true;
+                prof_source = "live";
+            } else {
+                eprintln("hotspot: warning: profiled binary produced no block profile; showing static analysis only");
+            }
+        }
+    }
+
+    // Phase 3: Link static complexity + runtime block counts and render report.
+    let rep = hotspot::analyze(&p, &keep, &prof_text, has_rt);
+    let hopts = hotspot::HotspotOpts {
+        static_only: static_only,
+        include_std: include_std,
+        json: json,
+        suggest_only: suggest_only,
+        top: top,
+        profile_source: prof_source,
+        child_exit_code: child_rc,
+    };
+    hotspot::print_report(&rep, &hopts);
+    return 0;
+}
+
 fn api_load_snapshot(target_path: str, co: &CommonOpts, cpu_set: cf::CpuFeatureSet, std_dir: &String) Option<
     apidiff::ApiSnapshot
 > {
@@ -2233,6 +2543,7 @@ enum Mode {
     MODE_UPDATE, // `super-c update`: download the latest release for this host and replace the binary
     MODE_AUDIT, // `super-c audit [--std] [--json] [<path>...]`: TCB audit report
     MODE_API, // `super-c api dump|diff ...`: public API snapshot and contract-aware semver diff
+    MODE_HOTSPOT, // `super-c hotspot [<file>] [--static] [--profile-file=P] [--top=N] [--std] [--json] [-- <args>...]`
 }
 
 const fn subcommand(arg: str) Mode {
@@ -2472,6 +2783,7 @@ COMMANDS:
     update [--check]       download the latest release for this platform and replace this binary
     audit [<path>...]      list every trusted-code site (unsafe, extern, @trusted, asm, static mut)
     api dump|diff ...      dump public API snapshot or diff two snapshots/sources with semver rules
+    hotspot [<file>]       static complexity (Big-O + full) linked with live runtime block profiling
 
 OPTIONS:
     -h, --help             print this usage and exit
@@ -2630,6 +2942,13 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     let mut api_out: str = "";
     let mut api_json = false;
     let mut api_fail_breaking = false;
+    let mut hotspot_static = false; // hotspot --static: static analysis only (no instrumented run)
+    let mut hotspot_std = false; // hotspot --std: include std/ffi functions in report
+    let mut hotspot_json = false; // hotspot --json: structured JSON output
+    let mut hotspot_suggest = false; // hotspot --suggest: print only complexity-lowering rewrite suggestions
+    let mut hotspot_top: usize = 25; // hotspot --top=N (0 = all)
+    let mut hotspot_prof: str = ""; // hotspot --profile-file=PATH: read existing SC_BLOCK_PROFILE
+    let mut hotspot_args = Vector::<String>::new(); // hotspot -- <args>... forwarded to binary
     let mut bench_norun = false; // bench --no-run: build the bench binary only
     let mut bench_filter: str = ""; // bench --filter=S: build and run only benchmarks whose name contains S
     let mut extra = Vector::<usize>::new(); // argv indices of extra `fmt`/`lint` paths
@@ -3043,6 +3362,49 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 co.bad = true;
             }
         },
+        MODE_HOTSPOT => {
+            while i < argc {
+                let arg = argv[i];
+                if arg == "--" {
+                    i = i + 1;
+                    while i < argc {
+                        hotspot_args.push(String::from_str(argv[i]));
+                        i = i + 1;
+                    }
+                    break;
+                }
+                if co.common_flag(arg) || bo.build_flag(&mut co, arg) {} else if arg == "--static" {
+                    hotspot_static = true;
+                } else if arg == "--std" {
+                    hotspot_std = true;
+                } else if arg == "--json" {
+                    hotspot_json = true;
+                } else if arg == "--suggest" {
+                    hotspot_suggest = true;
+                } else if arg.starts_with("--top=") {
+                    switch arg.slice(6, arg.len()).parse_u64() {
+                        Some(v) => {
+                            hotspot_top = v as usize;
+                        },
+                        None => {
+                            co.bad = true;
+                        },
+                    }
+                } else if arg.starts_with("--profile-file=") {
+                    hotspot_prof = arg.slice(15, arg.len());
+                    if hotspot_prof.len() == 0 {
+                        co.bad = true;
+                    }
+                } else if arg.starts_with("--") {
+                    co.reject(arg);
+                } else if file.len() == 0 {
+                    file = arg;
+                } else {
+                    co.reject(arg);
+                }
+                i = i + 1;
+            }
+        },
     }
     if !topts.enabled && (topts.jobs != 0 || topts.no_fork || topts.filter != null || topts.shards != 0 || topts.durations != null || topts.record) {
         co.bad = true;
@@ -3292,6 +3654,23 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     }
     if mode == Mode::MODE_API {
         return api_run(api_sub, api_arg1, api_arg2, api_out, api_json, api_fail_breaking, &co, cpu_set, &std_dir);
+    }
+    if mode == Mode::MODE_HOTSPOT {
+        return hotspot_run(
+            file,
+            &co,
+            &bo,
+            cpu_set,
+            &std_dir,
+            jobs,
+            hotspot_static,
+            hotspot_std,
+            hotspot_json,
+            hotspot_suggest,
+            hotspot_top,
+            hotspot_prof,
+            &hotspot_args,
+        );
     }
     if emit_sub.len() != 0 {
         // The transpile form works from the project directory, as the engine that runs it does.

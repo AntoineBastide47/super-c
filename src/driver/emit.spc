@@ -21365,6 +21365,62 @@ pub(package) fn lint_package(
     return 0;
 }
 
+/// Frontend + Core IR lowering for static analysis commands (`super-c hotspot`): runs platform
+/// filtering, resolution, typechecking, desugaring, and borrowck, leaving all lowered Core IR
+/// bodies in `keep` for callers to inspect. Returns true on success.
+pub(package) fn analyze_package(p: &mut loader::Package, target: i32, keep: &mut irl::Keep) bool {
+    defer {
+        if p.jobs != 1 {
+            prt::shutdown();
+        }
+    }
+    p.platform_filter(target);
+    p.tok_scratch = Vector::<tok::Token>::new();
+    p.index_append();
+    let n = p.modules.len();
+    resolve_stage(p, false);
+    if !p.ok {
+        return false;
+    }
+    {
+        let mut want = Vector::<bool>::with_capacity(n);
+        for _i in 0..n {
+            want.push(false);
+        }
+        p.ok = typecheck_stage(p, &want, null, null) && p.ok;
+    }
+    if p.ok {
+        gs::materialize_caller_locations(p);
+    }
+    if p.ok && p.has_generative_structs() {
+        p.ok = gs::desugar_package(p, null) && p.ok;
+    }
+    if p.ok {
+        check_package_wide(p, n);
+    }
+    if !p.ok {
+        return false;
+    }
+    {
+        let cirp1 = p.cir as *mut iri::Interp;
+        if cirp1 != null {
+            unsafe (*cirp1).all_typed = true;
+        }
+    }
+    p.init_full_std();
+    p.ok = borrowck_all(p, keep, false, false) && p.ok;
+    Global::trim();
+    if !p.ok {
+        return false;
+    }
+    layout_pass(p);
+    let cirk = p.cir as *mut iri::Interp;
+    if cirk != null {
+        unsafe (*cirk).keep_view_clear();
+    }
+    return p.ok;
+}
+
 /// Per-file completion callback for the streaming build: the engine starts compiling a finished TU
 /// while later ones are still being emitted. `kind` 0 = header (or a unit compiled only through a
 /// pack), 1 = C source, 2 = the shared `__sc_fwd.h` of a tree whose units compile through its
