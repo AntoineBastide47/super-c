@@ -35,6 +35,9 @@
 import prove::terms as *;
 import prove::blast as *;
 import std::simd;
+import atomic;
+import stdio;
+import stdlib;
 
 // The rows a leaf may name (`RowRef.kind`).
 pub(package) const RW_IN: u8 = 0; // `i`: the branch's row
@@ -582,6 +585,8 @@ pub(package) struct Lrat {
     ok: bool,
     derived_empty: bool,
     step_holds: bool,
+    dump_pf: Vector<u32>,
+    dump_nh_pos: usize,
 }
 
 extend Lrat {
@@ -602,6 +607,8 @@ extend Lrat {
             ok: false,
             derived_empty: false,
             step_holds: false,
+            dump_pf: Vector::<u32>::new(),
+            dump_nh_pos: 0,
         };
     }
 
@@ -716,6 +723,15 @@ extend Lrat {
             }
         }
         self.step_holds = holds;
+        if unlikely(dump_enabled()) {
+            self.dump_pf.push(id);
+            self.dump_pf.push(nlits as u32);
+            for j in 0..nlits {
+                self.dump_pf.push(lits[j]);
+            }
+            self.dump_nh_pos = self.dump_pf.len();
+            self.dump_pf.push(0);
+        }
         return true;
     }
 
@@ -724,6 +740,10 @@ extend Lrat {
     pub(package) fn step_hint(self: &mut Self, h: u32, id: u32) {
         if !self.ok || self.step_holds {
             return;
+        }
+        if unlikely(dump_enabled()) {
+            self.dump_pf.push(h);
+            self.dump_pf[self.dump_nh_pos] += 1;
         }
         if unlikely(h == 0 || h >= id) {
             self.ok = false;
@@ -795,6 +815,9 @@ extend Lrat {
         if nlits == 0 {
             self.derived_empty = true;
             self.spans.push(0);
+            if unlikely(dump_enabled()) {
+                dump_lrat(unsafe &*self.cnf, &self.dump_pf, self.dump_pf.len());
+            }
             return true;
         }
         let start = self.cl_lits.len();
@@ -816,6 +839,9 @@ extend Lrat {
         }
         self.spans.clear_copy();
         self.cl_lits.clear_copy();
+        if unlikely(dump_enabled()) {
+            self.dump_pf.clear_copy();
+        }
         let _ = self.bump_core_stamp(self.orig_n as usize, 0);
         self.core_valid = true;
         self.ok = true;
@@ -1068,6 +1094,9 @@ extend Lrat {
                     }
                 }
                 self.core_valid = true;
+                if unlikely(dump_enabled()) {
+                    dump_lrat(cnf, pf, p);
+                }
                 return true;
             }
             self.spans.push(ls as u64 << 32 | (ls + n) as u64);
@@ -1134,6 +1163,9 @@ extend Lrat {
                             }
                         }
                         if only_want {
+                            if unlikely(dump_enabled()) {
+                                dump_lrat_inc(cnf, pf, p + 3, want_unit);
+                            }
                             return true;
                         }
                     }
@@ -1228,6 +1260,9 @@ extend Lrat {
                 return false;
             }
             if n == 0 || want_unit != NONE && n == 1 && pf[ls] == want_unit {
+                if unlikely(dump_enabled()) {
+                    dump_lrat_inc(cnf, pf, p, want_unit);
+                }
                 return true;
             }
             self.spans.push(1u64 << 63 | n as u64 << 32 | ls as u64);
@@ -2291,6 +2326,14 @@ extend Kernel {
 
     // Whether proof `pf` refutes the branch `st`: every fact and every tree it uses is valid.
     pub(package) fn check(self: &mut Self, tm: &Terms, st: &Stated, pf: &Proof) bool {
+        let ok = self.check_inner(tm, st, pf);
+        if unlikely(ok && dump_enabled()) {
+            dump_theory(tm, st, pf);
+        }
+        return ok;
+    }
+
+    fn check_inner(self: &mut Self, tm: &Terms, st: &Stated, pf: &Proof) bool {
         self.used.clear_copy();
         self.ncut = 0;
         self.cut_ok.clear_copy();
@@ -2960,6 +3003,359 @@ fn tighten(v: &mut Vector<LinTerm>, k: &mut Num) bool {
     // ceil(k / g) = -floor(-k / g)
     *k = Num::zero() - (Num::zero() - *k).div_euclid(&g);
     return true;
+}
+
+// ---- External certificate dump (`SC_PROVE_DUMP`) -----------------------------------------------
+
+// 0 = unchecked, 1 = disabled, 2 = enabled.
+static mut G_DUMP_STATE: i32 = 0;
+static mut G_DUMP_LOCK: i32 = 0;
+
+@always_inline
+fn dump_enabled() bool {
+    let s = unsafe atomic::load_i32(&G_DUMP_STATE, 0);
+    if likely(s == 1) {
+        return false;
+    }
+    if s == 2 {
+        return true;
+    }
+    let on = stdlib::getenv("SC_PROVE_DUMP") != null;
+    unsafe atomic::store_i32(&mut G_DUMP_STATE, pick(on, 2i32, 1i32), 0);
+    return on;
+}
+
+fn dump_write(buf: &String) {
+    let path = switch stdlib::get_env("SC_PROVE_DUMP") {
+        Some(p) => p,
+        None => {
+            return;
+        },
+    };
+    if path.len() == 0 {
+        return;
+    }
+    while !unsafe atomic::cas_i32(&mut G_DUMP_LOCK, 0, 1, false, 1, 0) {}
+    let f = stdio::fopen(&path, "ab");
+    if f != null {
+        let _ = unsafe stdio::fwrite(buf.as_ptr(), 1, buf.len(), f);
+        let _ = unsafe stdio::fclose(f);
+    }
+    unsafe atomic::store_i32(&mut G_DUMP_LOCK, 0, 2);
+}
+
+fn push_u32(out: &mut String, v: u32) {
+    out.push_str(format("{}", v).as_str());
+}
+
+fn push_num(out: &mut String, v: &Num) {
+    let s = v.to_string();
+    out.push_str(&s);
+}
+
+fn dump_cnf_clauses(out: &mut String, cnf: &Cnf) {
+    let m = cnf.ends_len;
+    let cnf_ep = cnf.ends_slice();
+    let cnf_lp = cnf.lits_slice();
+    let mut s: usize = 0;
+    for ci in 0..m {
+        let e = cnf_ep[ci] as usize;
+        out.push_str("C ");
+        push_u32(out, (e - s) as u32);
+        for j in s..e {
+            out.push_byte(b' ');
+            push_u32(out, cnf_lp[j]);
+        }
+        out.push_byte(b'\n');
+        s = e;
+    }
+}
+
+fn dump_lrat(cnf: &Cnf, pf: []u32, pf_len: usize) {
+    let mut out = String::new();
+    out.push_str(format("LRAT {} {}\n", cnf.nv, cnf.ends_len).as_str());
+    dump_cnf_clauses(&mut out, cnf);
+    let mut p: usize = 0;
+    while p + 2 <= pf_len {
+        let id = pf[p];
+        let n = pf[p + 1] as usize;
+        let ls = p + 2;
+        if ls + n + 1 > pf_len {
+            break;
+        }
+        let nh = pf[ls + n] as usize;
+        let hs = ls + n + 1;
+        if hs + nh > pf_len {
+            break;
+        }
+        out.push_str("S ");
+        push_u32(&mut out, id);
+        out.push_byte(b' ');
+        push_u32(&mut out, n as u32);
+        for j in ls..ls + n {
+            out.push_byte(b' ');
+            push_u32(&mut out, pf[j]);
+        }
+        out.push_str(" | ");
+        push_u32(&mut out, nh as u32);
+        for j in hs..hs + nh {
+            out.push_byte(b' ');
+            push_u32(&mut out, pf[j]);
+        }
+        out.push_byte(b'\n');
+        p = hs + nh;
+    }
+    out.push_str("END\n");
+    dump_write(&out);
+}
+
+fn dump_lrat_inc(cnf: &Cnf, pf: []u32, pf_len: usize, want_unit: u32) {
+    let mut out = String::new();
+    out.push_str(format("LRAT_INC {} {} {}\n", cnf.nv, cnf.ends_len, want_unit).as_str());
+    dump_cnf_clauses(&mut out, cnf);
+    let mut p: usize = 0;
+    while p + 2 <= pf_len {
+        let id = pf[p];
+        let n_raw = pf[p + 1];
+        if n_raw == LRAT_ORIG_TAG {
+            if p + 3 > pf_len {
+                break;
+            }
+            let ci = pf[p + 2];
+            out.push_str(format("O {} {}\n", id, ci).as_str());
+            p += 3;
+            continue;
+        }
+        let n = n_raw as usize;
+        let ls = p + 2;
+        if ls + n + 1 > pf_len {
+            break;
+        }
+        let nh = pf[ls + n] as usize;
+        let hs = ls + n + 1;
+        if hs + nh > pf_len {
+            break;
+        }
+        out.push_str("S ");
+        push_u32(&mut out, id);
+        out.push_byte(b' ');
+        push_u32(&mut out, n as u32);
+        for j in ls..ls + n {
+            out.push_byte(b' ');
+            push_u32(&mut out, pf[j]);
+        }
+        out.push_str(" | ");
+        push_u32(&mut out, nh as u32);
+        for j in hs..hs + nh {
+            out.push_byte(b' ');
+            push_u32(&mut out, pf[j]);
+        }
+        out.push_byte(b'\n');
+        p = hs + nh;
+    }
+    out.push_str("END\n");
+    dump_write(&out);
+}
+
+fn dump_mark_term(tid: u32, nt: usize, mark: &mut Vector<u8>, work: &mut Vector<u32>) {
+    if tid as usize < nt && mark[tid as usize] == 0 {
+        mark[tid as usize] = 1;
+        work.push(tid);
+    }
+}
+
+fn dump_mark_row_ref(r: RowRef, nt: usize, mark: &mut Vector<u8>, work: &mut Vector<u32>) {
+    if r.kind == RW_LO || r.kind == RW_HI {
+        dump_mark_term(r.i, nt, mark, work);
+    } else if r.kind == RW_FIX_LE || r.kind == RW_FIX_GE {
+        dump_mark_term(r.i >> 1, nt, mark, work);
+    }
+}
+
+fn dump_theory(tm: &Terms, st: &Stated, pf: &Proof) {
+    let nt = tm.ts.len();
+    let mut mark = Vector::<u8>::new();
+    mark.resize_default(nt);
+    let mut work = Vector::<u32>::new();
+    for i in 0..st.rows.len() {
+        let r = st.rows[i];
+        for j in r.start..r.start + r.len {
+            dump_mark_term(st.pool[j as usize].atom, nt, &mut mark, &mut work);
+        }
+    }
+    for i in 0..st.eqs.len() {
+        let q = st.eqs[i];
+        dump_mark_term((q >> 32) as u32, nt, &mut mark, &mut work);
+        dump_mark_term(q as u32, nt, &mut mark, &mut work);
+    }
+    for i in 0..st.neqs.len() {
+        let q = st.neqs[i];
+        dump_mark_term((q >> 32) as u32, nt, &mut mark, &mut work);
+        dump_mark_term(q as u32, nt, &mut mark, &mut work);
+    }
+    for i in 0..st.lits.len() {
+        dump_mark_term((st.lits[i] >> 1) as u32, nt, &mut mark, &mut work);
+    }
+    for i in 0..pf.facts.len() {
+        let f = pf.facts[i];
+        dump_mark_term(f.a, nt, &mut mark, &mut work);
+        dump_mark_term(f.b, nt, &mut mark, &mut work);
+        if f.kind == F_SEL || f.kind == F_SEQ {
+            dump_mark_term(f.q, nt, &mut mark, &mut work);
+        }
+    }
+    for i in 0..pf.nodes.len() {
+        let nd = pf.nodes[i];
+        if nd.kind == N_SPLIT {
+            dump_mark_term(nd.atom, nt, &mut mark, &mut work);
+        }
+    }
+    for i in 0..pf.mults.len() {
+        dump_mark_row_ref(pf.mults[i].r, nt, &mut mark, &mut work);
+    }
+    for i in 0..pf.trees.len() {
+        let t = pf.trees[i];
+        if t.ha != NONE {
+            dump_mark_term(t.ha, nt, &mut mark, &mut work);
+            dump_mark_term(t.hb, nt, &mut mark, &mut work);
+        }
+    }
+    for i in 0..pf.prods.len() {
+        let pr = pf.prods[i];
+        dump_mark_row_ref(pr.a, nt, &mut mark, &mut work);
+        dump_mark_row_ref(pr.b, nt, &mut mark, &mut work);
+    }
+    for i in 0..pf.monos.len() {
+        dump_mark_term(pf.monos[i], nt, &mut mark, &mut work);
+    }
+    let mut ops = Vector::<u32>::new();
+    let mut wi: usize = 0;
+    while wi < work.len() {
+        let tid = work[wi];
+        wi += 1;
+        ops.clear_copy();
+        tm.operands(tid, &mut ops);
+        for j in 0..ops.len() {
+            dump_mark_term(ops[j], nt, &mut mark, &mut work);
+        }
+    }
+    let mut out = String::new();
+    out.push_str(format("THEORY {} {}\n", nt, work.len()).as_str());
+    for i in 0..nt {
+        if mark[i] == 0 {
+            continue;
+        }
+        let x = tm.at(i as u32);
+        let xv = tm.num(&x);
+        out.push_str(format("T {} {} {} {} {} {} ", i, x.op, x.w, x.sg as u32, x.a, x.b).as_str());
+        push_num(&mut out, &xv);
+        switch tm.low(i as u32) {
+            Some(lo) => {
+                out.push_str(" 1 ");
+                push_num(&mut out, &lo);
+            },
+            None => out.push_str(" 0 0"),
+        }
+        switch tm.high(i as u32) {
+            Some(hi) => {
+                out.push_str(" 1 ");
+                push_num(&mut out, &hi);
+            },
+            None => out.push_str(" 0 0"),
+        }
+        ops.clear_copy();
+        tm.operands(i as u32, &mut ops);
+        out.push_str(format(" {}", ops.len()).as_str());
+        for j in 0..ops.len() {
+            out.push_byte(b' ');
+            push_u32(&mut out, ops[j]);
+        }
+        out.push_byte(b'\n');
+    }
+    out.push_str(format("ROWS {}\n", st.rows.len()).as_str());
+    for i in 0..st.rows.len() {
+        let r = st.rows[i];
+        out.push_str("R ");
+        push_num(&mut out, &r.k);
+        out.push_str(format(" {}", r.len).as_str());
+        for j in r.start..r.start + r.len {
+            let e = st.pool[j as usize];
+            out.push_byte(b' ');
+            push_num(&mut out, &e.c);
+            out.push_byte(b':');
+            push_u32(&mut out, e.atom);
+        }
+        out.push_byte(b'\n');
+    }
+    out.push_str(format("EQS {}\n", st.eqs.len()).as_str());
+    for i in 0..st.eqs.len() {
+        let q = st.eqs[i];
+        out.push_str(format("E {} {}\n", (q >> 32) as u32, q as u32).as_str());
+    }
+    out.push_str(format("NEQS {}\n", st.neqs.len()).as_str());
+    for i in 0..st.neqs.len() {
+        let q = st.neqs[i];
+        out.push_str(format("N {} {}\n", (q >> 32) as u32, q as u32).as_str());
+    }
+    out.push_str(format("LITS {}\n", st.lits.len()).as_str());
+    for i in 0..st.lits.len() {
+        let l = st.lits[i];
+        out.push_str(format("L {} {}\n", (l >> 1) as u32, (l & 1) as u32).as_str());
+    }
+    out.push_str(format("FACTS {}\n", pf.facts.len()).as_str());
+    for i in 0..pf.facts.len() {
+        let f = pf.facts[i];
+        out.push_str(format("F {} {} {} {} {}\n", f.kind, f.a, f.b, f.p, f.q).as_str());
+    }
+    out.push_str(format("CARGS {}\n", pf.cargs.len()).as_str());
+    if pf.cargs.len() != 0 {
+        out.push_str("CA");
+        for i in 0..pf.cargs.len() {
+            out.push_byte(b' ');
+            push_u32(&mut out, pf.cargs[i]);
+        }
+        out.push_byte(b'\n');
+    }
+    out.push_str(format("NODES {}\n", pf.nodes.len()).as_str());
+    for i in 0..pf.nodes.len() {
+        let nd = pf.nodes[i];
+        out.push_str(format("ND {} {} ", nd.kind, nd.atom).as_str());
+        push_num(&mut out, &nd.v);
+        out.push_str(format(" {} {} {} {}\n", nd.left, nd.right, nd.ms, nd.mn).as_str());
+    }
+    out.push_str(format("MULTS {}\n", pf.mults.len()).as_str());
+    for i in 0..pf.mults.len() {
+        let m = pf.mults[i];
+        out.push_str("M ");
+        push_num(&mut out, &m.m);
+        out.push_str(format(" {} {}\n", m.r.kind, m.r.i).as_str());
+    }
+    out.push_str(format("TREES {}\n", pf.trees.len()).as_str());
+    for i in 0..pf.trees.len() {
+        let t = pf.trees[i];
+        out.push_str(format("TR {} {} {} {}\n", t.root, t.ha, t.hb, t.upto).as_str());
+    }
+    out.push_str(format("CUTS {}\n", pf.cuts.len()).as_str());
+    for i in 0..pf.cuts.len() {
+        let c = pf.cuts[i];
+        out.push_str(format("CU {} {} {}\n", c.ms, c.mn, c.upto).as_str());
+    }
+    out.push_str(format("PRODS {}\n", pf.prods.len()).as_str());
+    for i in 0..pf.prods.len() {
+        let pr = pf.prods[i];
+        out.push_str(format("PR {} {} {} {} {} {}\n", pr.a.kind, pr.a.i, pr.b.kind, pr.b.i, pr.ms, pr.mn).as_str());
+    }
+    out.push_str(format("MONOS {}\n", pf.monos.len()).as_str());
+    if pf.monos.len() != 0 {
+        out.push_str("MO");
+        for i in 0..pf.monos.len() {
+            out.push_byte(b' ');
+            push_u32(&mut out, pf.monos[i]);
+        }
+        out.push_byte(b'\n');
+    }
+    out.push_str(format("END {} {} {}\n", pf.end, pf.p, pf.q).as_str());
+    dump_write(&out);
 }
 
 // ---- TCB soundness proofs ----------------------------------------------------------------------

@@ -72,6 +72,24 @@ fn farkas(which: u32) bool {
         row1(&mut st, 1, x, -1);
         row1(&mut st, -1, x, 1);
     }
+    if which == 6 {
+        // Satisfiable `x <= 1` and `x <= 2`: a negative multiplier `-1` would cancel `x` and yield `1 <= 0`.
+        st.rows.clear();
+        st.pool.clear();
+        row1(&mut st, 1, x, -1);
+        row1(&mut st, 1, x, -2);
+        pf.clear();
+        let n6 = leaf2(&mut pf, mult(1, 0, RW_IN), mult(-1, 1, RW_IN));
+        end_tree(&mut pf, n6, 0);
+        return accepts(&tm, &st, &pf);
+    }
+    if which == 7 {
+        // Satisfiable `2*x <= 0` and `-x <= 0` (`x = 0`): even CG tightening must keep `x + 0 <= 0`, not `x + 1 <= 0`.
+        st.rows.clear();
+        st.pool.clear();
+        row1(&mut st, 2, x, 0);
+        row1(&mut st, -1, x, 0);
+    }
     end_tree(&mut pf, n, 0);
     return accepts(&tm, &st, &pf);
 }
@@ -84,6 +102,8 @@ fn farkas_leaves() {
     assert(!farkas(3), "a negative multiplier");
     assert(!farkas(4), "a zero multiplier");
     assert(!farkas(5), "a sum of rows that is 0 <= 0");
+    assert(!farkas(6), "a negative multiplier that cancels an atom to yield 1 <= 0");
+    assert(!farkas(7), "even CG tightening must not over-round 2*x <= 0 past x = 0");
 }
 
 // The rows of `farkas`, refuted below a split of `x` at 1: each leaf takes its own side's bound.

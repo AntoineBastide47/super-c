@@ -9,6 +9,7 @@ import lir::inline as il;
 import lir::loops as lu;
 import lir::verify as lv;
 import lir::switches as sws;
+import lir::tv as tv;
 import lir::wide as wd;
 import lir::ocache as oc;
 import lir::chash as ch;
@@ -96,6 +97,12 @@ pub(package) struct Run {
     reused: atm::Atomic<u32>,
     // `SC_OPT_CACHE_VERIFY=1`: a job whose entry serves runs the passes too and checks it (`check`).
     verify: bool,
+    // `SC_LIR_TV=1`: validate eligible acyclic bodies before/after optimization via `lir::tv`.
+    tv: bool,
+    tv_stats: bool,
+    tv_proved: UnsafeCell<u32>,
+    tv_skipped: UnsafeCell<u32>,
+    tv_timeout: UnsafeCell<u32>,
     // The keys hash the line rows' values (`ch::body_hash`): with debug information, which reads them, or
     // with a constant-time body, whose check reports them (`lir::ct`).
     lines: bool,
@@ -423,6 +430,11 @@ extend Run {
             oc: oc::Cache::off(),
             reused: atm::Atomic::<u32>::new(0),
             verify: stdlib::env_is("SC_OPT_CACHE_VERIFY", "1"),
+            tv: tv::enabled(),
+            tv_stats: stdlib::env_is("SC_LIR_TV_STATS", "1"),
+            tv_proved: UnsafeCell::<u32>::new(0),
+            tv_skipped: UnsafeCell::<u32>::new(0),
+            tv_timeout: UnsafeCell::<u32>::new(0),
             lines: keep_lines,
             keep_meta: keep_meta,
             pgo_hot: pgo_hot,
@@ -555,17 +567,19 @@ extend Run {
         } else {
             0u128
         };
-        // Under `SC_OPT_CACHE_VERIFY=1` the job runs the passes anyway and checks the entry's result.
+        // Under `SC_OPT_CACHE_VERIFY=1` or `SC_LIR_TV=1` the job runs the passes anyway.
         let mut expect = Option::<Cached>::None;
         if r.oc.on {
             if let Some(c) = r.cached(p, j, key) {
-                if !r.verify {
+                if !r.verify && !r.tv {
                     r.install(j, c);
                     prt::preempt_mask_exit();
                     r.done(j);
                     return;
                 }
-                expect = Some(c);
+                if r.verify {
+                    expect = Some(c);
+                }
             }
         }
         // The other jobs' results, read only through `rd`, which notes each one (`lir::ocache`).
@@ -623,6 +637,12 @@ extend Run {
                 r.await_lower_syms(p, j, b);
             }
             r.load_sums(p, j, b, &rd, &mut sc.o);
+        }
+        let mut tv_before = Option::<Body>::None;
+        if r.tv && tv::eligible(b) {
+            let mut snap_b = Body::empty();
+            b.copy_into(&mut snap_b);
+            tv_before = Some(snap_b);
         }
         // The switches as compares and branches, before the first walk, which simplifies them (a test that
         // returns a value on either side returns a select).
@@ -945,6 +965,34 @@ extend Run {
             sc.o.forget();
         }
         sc.o.estimate(p, b);
+        if let Some(tb) = &tv_before {
+            let tv_res = tv::validate(tb, b);
+            if tv_res.status == tv::TV_PROVED {
+                let _ = unsafe atomic::add_u32(r.tv_proved.get(), 1, 0);
+            } else if tv_res.status == tv::TV_SKIP {
+                let _ = unsafe atomic::add_u32(r.tv_skipped.get(), 1, 0);
+            } else if tv_res.status == tv::TV_TIMEOUT {
+                let _ = unsafe atomic::add_u32(r.tv_timeout.get(), 1, 0);
+            } else {
+                let bname = if r.bsym[j as usize] != NONE {
+                    p.spell(p.syms[r.bsym[j as usize] as usize].name)
+                } else {
+                    "<anon>"
+                };
+                eprint(
+                    "lir-tv mismatch in {} (kind={} before={} after={}",
+                    bname,
+                    tv_res.kind,
+                    tv_res.before_ret,
+                    tv_res.after_ret,
+                );
+                for ai in 0..tv_res.arg_lo.len() {
+                    eprint(" arg{}={}", ai, tv_res.arg_lo[ai]);
+                }
+                eprint(")\n");
+                panic("lir translation validation failed");
+            }
+        }
         if r.print.len() != 0 {
             r.print_body(p, j, b);
         }
@@ -1567,6 +1615,12 @@ extend Run {
         }
         for k in 0..self.held as usize {
             self.wargs[k] = sums[k].wargs;
+        }
+        if self.tv && self.tv_stats {
+            let pv = unsafe atomic::load_u32(self.tv_proved.get(), 0);
+            let sk = unsafe atomic::load_u32(self.tv_skipped.get(), 0);
+            let to = unsafe atomic::load_u32(self.tv_timeout.get(), 0);
+            eprint("lir-tv: proved={} skipped={} timeout={}\n", pv, sk, to);
         }
         if self.oc.on {
             for k in self.held as usize..pk.bodies.len() {

@@ -99,7 +99,9 @@ by emission. Per function (`bc_fn`):
   `calc` step fast-paths (`conv_eq`, bounded `Z[vars]` polynomial normalizer, sound BV shift/OR
   identities), and `@prove_exhaustive` via CTFE. Proved bounds checks become `CHECK_PROVER` twins;
   prelude proof metadata carries through `PreludeCarry`, and module and per-item (`DefId`) proof
-  results cache across builds. Then `skip_kept_contracts` empties non-checked contract chains.
+  results cache across builds. Independent certificate rechecking (`SC_PROVE_DUMP`), the TCB
+  soundness ledger, and the fault-seeding mutant audit live under `formal/prover/` (`run_recheck.py`,
+  `SOUNDNESS_LEDGER.md`, `fault_seed.py`). Then `skip_kept_contracts` empties non-checked contract chains.
 - `check_always_panics`: hard error on user modules (parallel per module).
 - Builds test plan on `--test`.
 

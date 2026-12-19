@@ -27,6 +27,7 @@ Inspect individual `.spc` files for pass-level details and constants.
 | `wide.spc` | Legalization splitting of vectors wider than `Cpu.vector` into register-wide parts (`split_wide`) |
 | `switches.spc` | Switch lowering: linear tables and sub-byte bitmaps (`<= 4`-bit entries) before `switch_lookup`, wider bitmaps (`<= 64`-bit) as fallback, jump-table (including sparse small-span `<= 256` compact tables) and decision-tree helpers |
 | `ct.spc` | Constant-time taint verifier (`Check::violations`, error 558) and secret-mark stripping (`Check::strip`) |
+| `tv.spc` | Opt-in (`SC_LIR_TV=1`) Alive2-style LIR pass translation validator (`tv::validate`, wired in `run.spc`) encoding bounded acyclic pure scalar-integer bodies into `prove::terms` + `prove::blast` + kernel-checked `prove::sat` |
 | `chash.spc` | 128-bit content hashing (`sym_ref`, `sym_hash`, `body_hash`, `data_hash`) for native keys and optimizer cache |
 | `hold.spc` | Per-TU cached held records (facts, `BodySum` summaries, `rare_callee`/`pm_calls`, inlinable optimized bodies via inline payload or `HELD_OC_BODY` reference into `.opt_cache/pack`, free data; `defs`/`add_defs` preserving `used`/`ext`/`pkg_internal`/`cold`/section at `-O0`) so replayed units match cold builds |
 | `ocache.spc` | Cross-build optimizer result cache (`.opt_cache/pack`, `index`, `VER = 11`: shared string pool, presence-bitmask `Body`/`Ent` wire format, string-pool GC compaction, read-only `View` for `hold.spc`), dependency tracking via `Reads` (including post-opt `BodySum`), verified by `SC_OPT_CACHE_VERIFY=1` |
