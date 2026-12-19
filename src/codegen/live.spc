@@ -8814,21 +8814,26 @@ extend Live {
         let vs = (a & sets.vs).count_ones() as u32;
         let vu = (a & sets.vu).count_ones() as u32;
         let va_fp = (a & xa_fp).count_ones() as u32;
-        // The joint cap less the upper registers' is the other registers' own: the upper ones hold only
-        // homes, so a home there leaves an instruction none of the registers it takes.
+        // The joint cap less the upper registers' is the allocatable pool's own: `sets.vu` (AVX-512 upper)
+        // and `sets.first` (`vfix & ~valloc`, Microsoft x64's xmm14..xmm15) hold only homes, so they never
+        // take an operand/temporary register from `valloc`.
+        let v_alloc = (a & (sets.vc | sets.vs) & ~sets.first).count_ones() as u32;
         let vjc = if self.vjcap.len() == np {
             self.vjcap[q as usize]
         } else {
             caps.vj - caps.vu
         };
-        if vc + vs < vjc {
+        if vc < caps.vc && (sets.vc & sets.first) != 0 {
+            m |= sets.vc & sets.first;
+        }
+        if v_alloc < vjc {
             if vs < caps.vs {
                 m |= sets.vs;
             }
             if vc < caps.vc {
                 m |= sets.vc;
             }
-            if vc + vs + va_fp < vjc {
+            if v_alloc + va_fp < vjc {
                 m |= xa_fp;
             }
         }

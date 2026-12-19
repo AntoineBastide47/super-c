@@ -104,9 +104,9 @@ pub(package) struct Run {
 }
 
 // `Run::use_cache` hashes every setting of a package: a field added to it is added there. (The dyn
-// tables' facts, `Package::dyn_used`, `dyn_own` and `dyn_tabs`, and the native IPRA tables,
-// `ipra_clob`, `ipra_owner`, `ipra_scc` and `ipra_avoid`, are no setting: no pass reads them.)
-static_assert(sizeof(usize) != 8 || sizeof(Package) == 1160, "use_cache hashes every setting of a package");
+// tables' facts, `Package::dyn_used`, `dyn_own` and `dyn_tabs`, the native IPRA tables,
+// `ipra_clob`, `ipra_owner`, `ipra_scc` and `ipra_avoid`, and `wasm_mv` are no setting: no pass reads them.)
+static_assert(sizeof(usize) != 8 || sizeof(Package) == 1184, "use_cache hashes every setting of a package");
 
 // The result of an earlier build's job (`Run::cached`): the form callers inline, the final form, the
 // inliner facts, the post-opt summary, the hash of what callers read of them and the entry's place.

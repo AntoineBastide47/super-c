@@ -207,21 +207,29 @@ const fn fits64(x: &Num) bool {
     return x.in_i64();
 }
 
-@inline
-fn num_from_i128(v: i128) Num {
-    if v >= i64::MIN && v <= i64::MAX {
-        return wide(v as i64);
-    }
-    let u = v as u128;
+@noinline
+@cold
+fn num_from_i128_big(lo: u64, hi: u64) Num {
     let mut r = BigInt::zero();
-    r.set_limb(0, u as u64);
-    r.set_limb(1, (u >> 64) as u64);
-    if v < 0 {
+    r.set_limb(0, lo);
+    r.set_limb(1, hi);
+    if hi >> 63 != 0 {
         for i in 2..9usize {
             r.set_limb(i, u64::MAX);
         }
     }
     return Num::from_big(r);
+}
+
+@always_inline
+fn num_from_i128(v: i128) Num {
+    let u = v as u128;
+    let lo = u as u64;
+    let hi = (u >> 64) as u64;
+    if hi == (lo as i64 >> 63) as u64 {
+        return wide(lo as i64);
+    }
+    return num_from_i128_big(lo, hi);
 }
 
 // `n / d` reduced, `d > 0`, for `i64` operands; None where a step leaves `i64`.
@@ -589,11 +597,11 @@ fn big_mul_checked(a: &BigInt, b: &BigInt) Option<BigInt> {
             if b0_raw == 0 {
                 return Some(BigInt::zero());
             }
-            let p = a0_raw as u128 * b0_raw;
+            let (p0, p1) = mul64_wide(a0_raw, b0_raw);
             let mut out = BigInt::zero();
             let pr = ((&mut out) as *mut BigInt) as *mut u64;
-            unsafe pr[0] = p as u64;
-            unsafe pr[1] = (p >> 64) as u64;
+            unsafe pr[0] = p0;
+            unsafe pr[1] = p1;
             return Some(out);
         }
     } else if b_hi == 0 && b_ext == 0 {
@@ -608,12 +616,33 @@ fn big_mul_checked(a: &BigInt, b: &BigInt) Option<BigInt> {
         let as0 = (a0_raw as i64 >> 63) as u64;
         let bs0 = (b0_raw as i64 >> 63) as u64;
         if as0 == a_ext && bs0 == b_ext {
-            let p = (a0_raw as i64) as i128 * b0_raw as i64;
+            let ma = if a_ext != 0 {
+                0u64.wrapping_sub(a0_raw)
+            } else {
+                a0_raw
+            };
+            let mb = if b_ext != 0 {
+                0u64.wrapping_sub(b0_raw)
+            } else {
+                b0_raw
+            };
+            let (u0, u1) = mul64_wide(ma, mb);
+            let neg = a_ext != b_ext && (u0 | u1) != 0;
+            let r0 = if neg {
+                0u64.wrapping_sub(u0)
+            } else {
+                u0
+            };
+            let r1 = if neg {
+                0u64.wrapping_sub(u1).wrapping_sub((u0 != 0) as u64)
+            } else {
+                u1
+            };
             let mut out = BigInt::zero();
             let pr = ((&mut out) as *mut BigInt) as *mut u64;
-            unsafe pr[0] = p as u64;
-            unsafe pr[1] = (p >> 64) as u64;
-            if p < 0 {
+            unsafe pr[0] = r0;
+            unsafe pr[1] = r1;
+            if neg {
                 unsafe pr[2] = u64::MAX;
                 unsafe pr[3] = u64::MAX;
                 unsafe pr[4] = u64::MAX;
@@ -651,16 +680,21 @@ fn big_mul_checked(a: &BigInt, b: &BigInt) Option<BigInt> {
         } else {
             b1_raw
         };
-        let p00 = ma0 as u128 * mb0;
-        let p01 = ma0 as u128 * mb1;
-        let p10 = ma1 as u128 * mb0;
-        let p11 = ma1 as u128 * mb1;
-        let r0 = p00 as u64;
-        let s1 = (p00 >> 64) + p01 as u64 + p10 as u64;
-        let r1 = s1 as u64;
-        let s2 = (s1 >> 64) + (p01 >> 64) + (p10 >> 64) + p11 as u64;
-        let r2 = s2 as u64;
-        let r3 = ((s2 >> 64) + (p11 >> 64)) as u64;
+        let (r0, p00h) = mul64_wide(ma0, mb0);
+        let (p01l, p01h) = mul64_wide(ma0, mb1);
+        let (p10l, p10h) = mul64_wide(ma1, mb0);
+        let (p11l, p11h) = mul64_wide(ma1, mb1);
+        let s1a = p00h.wrapping_add(p01l);
+        let c1a = (s1a < p00h) as u64;
+        let r1 = s1a.wrapping_add(p10l);
+        let c1 = c1a.wrapping_add((r1 < s1a) as u64);
+        let s2a = p01h.wrapping_add(p10h);
+        let c2a = (s2a < p01h) as u64;
+        let s2b = s2a.wrapping_add(p11l);
+        let c2b = (s2b < s2a) as u64;
+        let r2 = s2b.wrapping_add(c1);
+        let c2 = c2a.wrapping_add(c2b).wrapping_add((r2 < s2b) as u64);
+        let r3 = p11h.wrapping_add(c2);
         let mut out = BigInt::zero();
         let pr = ((&mut out) as *mut BigInt) as *mut u64;
         if a_ext != b_ext {
@@ -691,6 +725,14 @@ fn big_mul_checked(a: &BigInt, b: &BigInt) Option<BigInt> {
         }
         return Some(out);
     }
+    return big_mul_checked_wide(a, b, a_ext, b_ext);
+}
+
+@noinline
+@cold
+fn big_mul_checked_wide(a: &BigInt, b: &BigInt, a_ext: u64, b_ext: u64) Option<BigInt> {
+    let pa = (a as *const BigInt) as *const u64;
+    let pb = (b as *const BigInt) as *const u64;
     let aneg = a_ext != 0;
     let bneg = b_ext != 0;
     let neg = aneg != bneg;
@@ -747,17 +789,22 @@ fn big_mul_checked(a: &BigInt, b: &BigInt) Option<BigInt> {
     let mut out = BigInt::zero();
     let pr = ((&mut out) as *mut BigInt) as *mut u64;
     if na <= 2 && nb <= 2 {
-        // <= 128-bit x <= 128-bit -> <= 256-bit: 4 `u128` products, cannot overflow 576 bits.
-        let p00 = ma[0] as u128 * mb[0];
-        let p01 = ma[0] as u128 * mb[1];
-        let p10 = ma[1] as u128 * mb[0];
-        let p11 = ma[1] as u128 * mb[1];
-        let r0 = p00 as u64;
-        let s1 = (p00 >> 64) + p01 as u64 + p10 as u64;
-        let r1 = s1 as u64;
-        let s2 = (s1 >> 64) + (p01 >> 64) + (p10 >> 64) + p11 as u64;
-        let r2 = s2 as u64;
-        let r3 = ((s2 >> 64) + (p11 >> 64)) as u64;
+        // <= 128-bit x <= 128-bit -> <= 256-bit: 4 widening products, cannot overflow 576 bits.
+        let (r0, p00h) = mul64_wide(ma[0], mb[0]);
+        let (p01l, p01h) = mul64_wide(ma[0], mb[1]);
+        let (p10l, p10h) = mul64_wide(ma[1], mb[0]);
+        let (p11l, p11h) = mul64_wide(ma[1], mb[1]);
+        let s1a = p00h.wrapping_add(p01l);
+        let c1a = (s1a < p00h) as u64;
+        let r1 = s1a.wrapping_add(p10l);
+        let c1 = c1a.wrapping_add((r1 < s1a) as u64);
+        let s2a = p01h.wrapping_add(p10h);
+        let c2a = (s2a < p01h) as u64;
+        let s2b = s2a.wrapping_add(p11l);
+        let c2b = (s2b < s2a) as u64;
+        let r2 = s2b.wrapping_add(c1);
+        let c2 = c2a.wrapping_add(c2b).wrapping_add((r2 < s2b) as u64);
+        let r3 = p11h.wrapping_add(c2);
         if neg {
             let mut borrow: u64 = 0;
             let n0 = 0u64.wrapping_sub(r0);
@@ -795,7 +842,7 @@ fn big_mul_checked(a: &BigInt, b: &BigInt) Option<BigInt> {
         if ai == 0 {
             continue;
         }
-        let mut carry: u128 = 0;
+        let mut carry: u64 = 0;
         for j in 0..nb {
             let k = i + j;
             let bj = mb[j];
@@ -805,29 +852,25 @@ fn big_mul_checked(a: &BigInt, b: &BigInt) Option<BigInt> {
                 }
                 continue;
             }
-            let sum = r[k] as u128 + ai as u128 * bj + carry;
-            r[k] = sum as u64;
-            carry = sum >> 64;
+            let (plo, phi) = mul64_wide(ai, bj);
+            let s1 = r[k].wrapping_add(plo);
+            let c1 = (s1 < r[k]) as u64;
+            let s2 = s1.wrapping_add(carry);
+            let c2 = (s2 < s1) as u64;
+            r[k] = s2;
+            carry = phi.wrapping_add(c1).wrapping_add(c2);
         }
         if carry != 0 {
-            let k = i + nb;
-            if k >= 9 {
-                return None;
-            }
-            let sum = r[k] as u128 + carry;
-            r[k] = sum as u64;
-            if sum >> 64 != 0 {
-                let mut k2 = k + 1;
-                let mut c2 = sum >> 64;
-                while c2 != 0 {
-                    if k2 >= 9 {
-                        return None;
-                    }
-                    let s2 = r[k2] as u128 + c2;
-                    r[k2] = s2 as u64;
-                    c2 = s2 >> 64;
-                    k2 += 1;
+            let mut k2 = i + nb;
+            let mut c2 = carry;
+            while c2 != 0 {
+                if k2 >= 9 {
+                    return None;
                 }
+                let s2 = r[k2].wrapping_add(c2);
+                c2 = (s2 < r[k2]) as u64;
+                r[k2] = s2;
+                k2 += 1;
             }
         }
     }
@@ -943,8 +986,11 @@ fn q_make_big(n0: BigInt, d0: BigInt, ovf: &mut LpOvf) Q {
 }
 
 @always_inline
-const fn i128_max() i128 {
-    return ((1u128 << 127) - 1) as i128;
+fn mul64_wide(a: u64, b: u64) (u64, u64) {
+    let au = a as u128;
+    let bu = b as u128;
+    let p = au.wrapping_mul(&bu);
+    return (p as u64, (p >> 64) as u64);
 }
 
 @always_inline
@@ -952,75 +998,78 @@ const fn i128_min() i128 {
     return (1u128 << 127) as i128;
 }
 
-@inline
+@always_inline
 const fn i128_add_ok(a: i128, b: i128) Option<i128> {
-    if a >= 0 {
-        if b > i128_max() - a {
-            return None;
-        }
-    } else if b < i128_min() - a {
+    let au = a as u128;
+    let bu = b as u128;
+    let alo = au as u64;
+    let ahi = (au >> 64) as u64;
+    let blo = bu as u64;
+    let bhi = (bu >> 64) as u64;
+    let lo = alo.wrapping_add(blo);
+    let cy = (lo < alo) as u64;
+    let hi = ahi.wrapping_add(bhi).wrapping_add(cy);
+    if (~(ahi ^ bhi) & (ahi ^ hi)) >> 63 != 0 {
         return None;
     }
-    return Some(a + b);
+    return Some((lo as u128 | hi as u128 << 64) as i128);
 }
 
 @inline
-const fn i128_mul_ok(a: i128, b: i128) Option<i128> {
-    if a == 0 || b == 0 {
+fn i128_mul_ok(a: i128, b: i128) Option<i128> {
+    let au = a as u128;
+    let bu = b as u128;
+    let alo = au as u64;
+    let ahi = (au >> 64) as u64;
+    let blo = bu as u64;
+    let bhi = (bu >> 64) as u64;
+    if (alo | ahi) == 0 || (blo | bhi) == 0 {
         return Some(0);
     }
-    if a == i128_min() || b == i128_min() {
-        if a == 1 {
-            return Some(b);
-        }
-        if b == 1 {
-            return Some(a);
-        }
-        return None;
-    }
-    let neg = a < 0 != b < 0;
-    let ua = if a < 0 {
-        0i128 - a
+    let aneg = ahi >> 63 != 0;
+    let bneg = bhi >> 63 != 0;
+    let neg = aneg != bneg;
+    let (alo_a, ahi_a) = if aneg {
+        (0u64.wrapping_sub(alo), 0u64.wrapping_sub(ahi).wrapping_sub((alo != 0) as u64))
     } else {
-        a
-    } as u128;
-    let ub = if b < 0 {
-        0i128 - b
-    } else {
-        b
-    } as u128;
-    let ahi = (ua >> 64) as u64;
-    let bhi = (ub >> 64) as u64;
-    if ahi != 0 && bhi != 0 {
-        return None;
-    }
-    let prod: u128 = if ahi == 0 && bhi == 0 {
-        let p = ua * ub;
-        if p >> 127 != 0 {
-            return None;
-        }
-        p
-    } else {
-        let (hi_limb, lo_limb, s_limb) = if ahi != 0 {
-            (ahi as u128, (ua as u64) as u128, (ub as u64) as u128)
-        } else {
-            (bhi as u128, (ub as u64) as u128, (ua as u64) as u128)
-        };
-        let lo = lo_limb * s_limb;
-        let top = hi_limb * s_limb + (lo >> 64);
-        if top >= 1u128 << 63 {
-            return None;
-        }
-        top << 64 | lo & u64::MAX
+        (alo, ahi)
     };
-    let p = prod as i128;
-    return Some(
-        if neg {
-            0i128 - p
+    let (blo_a, bhi_a) = if bneg {
+        (0u64.wrapping_sub(blo), 0u64.wrapping_sub(bhi).wrapping_sub((blo != 0) as u64))
+    } else {
+        (blo, bhi)
+    };
+    if ahi_a != 0 && bhi_a != 0 {
+        return None;
+    }
+    let (plo, phi) = if ahi_a == 0 && bhi_a == 0 {
+        mul64_wide(alo_a, blo_a)
+    } else {
+        let (hi_l, lo_l, s_l) = if ahi_a != 0 {
+            (ahi_a, alo_a, blo_a)
         } else {
-            p
-        },
-    );
+            (bhi_a, blo_a, alo_a)
+        };
+        let (lo_0, lo_1) = mul64_wide(lo_l, s_l);
+        let (hi_w, hi_ov) = mul64_wide(hi_l, s_l);
+        if hi_ov != 0 {
+            return None;
+        }
+        let top = hi_w.wrapping_add(lo_1);
+        if top < hi_w {
+            return None;
+        }
+        (lo_0, top)
+    };
+    if phi >> 63 != 0 && !(neg && phi == 0x8000000000000000u64 && plo == 0) {
+        return None;
+    }
+    let (rlo, rhi) = if neg {
+        (0u64.wrapping_sub(plo), 0u64.wrapping_sub(phi).wrapping_sub((plo != 0) as u64))
+    } else {
+        (plo, phi)
+    };
+    return Some((rlo as u128 | rhi as u128 << 64) as i128);
 }
 
 fn q_make(n: Num, d: Num, ovf: &mut LpOvf) Q {

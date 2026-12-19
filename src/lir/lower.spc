@@ -10295,7 +10295,16 @@ extend Lower {
             return true;
         }
         if n == 3 && name == "sc_mul64" {
-            // The full product: the low half returned, the high half stored.
+            // The full product: the low half returned, the high half stored. On targets with native
+            // `O_MULHU` (arm64, x86-64), emit `T_I64` directly so `twin_product` fuses into one `mulq`
+            // without introducing `T_I128` values or forcing `split_pairs`.
+            if self.pkg.mul_high {
+                let lo = self.arith(O_MUL, a[0], a[1]);
+                let hi = self.arith(O_MULHU, a[0], a[1]);
+                self.store(hi, a[2], 0, false);
+                *out = lo;
+                return true;
+            }
             let p = self.arith(O_MUL, self.wide(a[0]), self.wide(a[1]));
             self.store(self.high(p), a[2], 0, false);
             *out = self.inst(O_TRUNC, T_I64, 0, p, VNONE, VNONE);
@@ -10324,6 +10333,37 @@ extend Lower {
             return true;
         }
         if n == 8 && name == "sc_i128_mul" {
+            // On targets with native `O_MULHU` (arm64, x86-64), emit the 256-bit product directly on
+            // `T_I64` limbs: GVN immediately folds zero high limbs (`u64 * u64 -> u128` becomes one
+            // `O_MUL` + `O_MULHU`) and dead high stores vanish without introducing `T_I128`.
+            if self.pkg.mul_high {
+                let p0_lo = self.arith(O_MUL, a[0], a[2]);
+                let p0_hi = self.arith(O_MULHU, a[0], a[2]);
+                let p1_lo = self.arith(O_MUL, a[0], a[3]);
+                let p1_hi = self.arith(O_MULHU, a[0], a[3]);
+                let p2_lo = self.arith(O_MUL, a[1], a[2]);
+                let p2_hi = self.arith(O_MULHU, a[1], a[2]);
+                let p3_lo = self.arith(O_MUL, a[1], a[3]);
+                let p3_hi = self.arith(O_MULHU, a[1], a[3]);
+                let s1a = self.inst(O_ADDO, T_I64, 0, p0_hi, p1_lo, VNONE);
+                let c1a = self.inst(O_ZEXT, T_I64, 0, VFLAG | s1a, VNONE, VNONE);
+                let r1 = self.inst(O_ADDO, T_I64, 0, s1a, p2_lo, VNONE);
+                let c1b = self.inst(O_ZEXT, T_I64, 0, VFLAG | r1, VNONE, VNONE);
+                let c1 = self.arith(O_ADD, c1a, c1b);
+                let s2a = self.inst(O_ADDO, T_I64, 0, p1_hi, p2_hi, VNONE);
+                let c2a = self.inst(O_ZEXT, T_I64, 0, VFLAG | s2a, VNONE, VNONE);
+                let s2b = self.inst(O_ADDO, T_I64, 0, s2a, p3_lo, VNONE);
+                let c2b = self.inst(O_ZEXT, T_I64, 0, VFLAG | s2b, VNONE, VNONE);
+                let r2 = self.inst(O_ADDO, T_I64, 0, s2b, c1, VNONE);
+                let c2c = self.inst(O_ZEXT, T_I64, 0, VFLAG | r2, VNONE, VNONE);
+                let c2 = self.arith(O_ADD, self.arith(O_ADD, c2a, c2b), c2c);
+                let r3 = self.arith(O_ADD, p3_hi, c2);
+                self.store(p0_lo, a[4], 0, false);
+                self.store(r1, a[5], 0, false);
+                self.store(r2, a[6], 0, false);
+                self.store(r3, a[7], 0, false);
+                return true;
+            }
             // The 256-bit product from four 64 x 64 partials (`super_rt.h`'s order): m1 cannot overflow; m2
             // can, and its carry lands 128 bits up.
             let p0 = self.arith(O_MUL, self.wide(a[0]), self.wide(a[2]));

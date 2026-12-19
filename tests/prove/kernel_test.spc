@@ -574,3 +574,27 @@ fn eq_le_trans_and_lit_rules() {
     assert(!lit_fact(1), "F_LIT rejects wrong boolean polarity");
     assert(!lit_fact(2), "F_LIT rejects out-of-range literal index");
 }
+
+@test
+fn num_to_i128_opt_inline_and_big_boundaries() {
+    let _tm = Terms::new();
+    let i128_min = (1u128 << 127) as i128;
+    let i128_max = ((1u128 << 127) - 1) as i128;
+    let inline_cases: []i64 = [0, 1, -1, 42, -42, (1i64 << 62) - 1, -(1i64 << 62)];
+    for i in 0..inline_cases.len() {
+        let v = inline_cases[i];
+        assert_eq(Num::from_i64(v).to_i128_opt(), Some(v));
+    }
+    assert_eq(Num::from_i64(i64::MAX).to_i128_opt(), Some(i64::MAX));
+    assert_eq(Num::from_i64(i64::MIN).to_i128_opt(), Some(i64::MIN));
+    let n_max = Num::from_u128_limbs(u64::MAX, 0x7FFFFFFFFFFFFFFFu64);
+    assert_eq(n_max.to_i128_opt(), Some(i128_max));
+    let n_min_pos = Num::from_u128_limbs(0, 0x8000000000000000u64).to_big();
+    let n_min = Num::from_big(BigInt::zero().checked_sub(&n_min_pos).unwrap());
+    assert_eq(n_min.to_i128_opt(), Some(i128_min));
+    let one_big = BigInt::one();
+    let above = n_max.to_big().checked_add(&one_big).unwrap();
+    let below = n_min.to_big().checked_sub(&one_big).unwrap();
+    assert_eq(Num::from_big(above).to_i128_opt(), None);
+    assert_eq(Num::from_big(below).to_i128_opt(), None);
+}

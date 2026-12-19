@@ -29707,3 +29707,62 @@ b5:
     assert(t.contains("v11 = icmp.ne v10, v4"), t.as_str());
     let _ = b;
 }
+
+@test
+fn mul_high_constant_and_identity_folds() {
+    let lir = M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iconst.i64 1
+  v3 = mulhu.i64 v0, v1
+  v4 = mulhu.i64 v1, v0
+  v5 = mulhu.i64 v0, v2
+  v6 = mulhs.i64 v0, v1
+  v7 = iconst.i64 18446744073709551615
+  v8 = mulhu.i64 v7, v7
+  v9 = iconst.i64 -2
+  v10 = iconst.i64 3
+  v11 = mulhs.i64 v9, v10
+  v12 = add.i64 v3, v4
+  v13 = add.i64 v12, v5
+  v14 = add.i64 v13, v6
+  v15 = add.i64 v14, v8
+  v16 = add.i64 v15, v11
+  ret v16
+)";
+    let (before, after) = optimized(lir);
+    let txt = text_of(&after, "f");
+    assert(!txt.contains("mulhu"), "mulhu with 0, 1, or constants must fold away");
+    assert(!txt.contains("mulhs"), "mulhs with 0 or constants must fold away");
+    // u64::MAX * u64::MAX high = u64::MAX - 1 (0xFFFFFFFFFFFFFFFE); (-2i64) * 3i64 high = -1 (0xFFFFFFFFFFFFFFFF)
+    // sum = 0xFFFFFFFFFFFFFFFD.
+    let xs: []u64 = [0, 1, 42, 0x8000000000000000, 0xFFFFFFFFFFFFFFFF];
+    for i in 0..xs.len() {
+        let args: []u64 = [xs[i]];
+        same_result(&before, &after, "f", args, 0xFFFFFFFFFFFFFFFDu64);
+    }
+}
+
+@test
+fn u128_widening_mul_boundaries() {
+    let u128_max = ~0u128;
+    let cases: [](u128, u128, u128, u128) = [
+        (0u128, 0u128, 0u128, 0u128),
+        (1u128, u128_max, u128_max, 0u128),
+        (u64::MAX as u128, u64::MAX as u128, u64::MAX as u128 - 1 << 64 | 1u128, 0u128),
+        (1u128 << 64, 1u128 << 64, 0u128, 1u128),
+        (u128_max, 2u128, u128_max - 1, 1u128),
+        (u128_max, u128_max, 1u128, u128_max - 1),
+    ];
+    for i in 0..cases.len() {
+        let (a, b, want_lo, want_hi) = cases[i];
+        let mut hi: u128 = 0;
+        let lo = a.widening_mul(&b, &mut hi);
+        assert_eq(lo, want_lo);
+        assert_eq(hi, want_hi);
+        assert_eq(a.wrapping_mul(&b), want_lo);
+    }
+}

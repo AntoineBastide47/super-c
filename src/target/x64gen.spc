@@ -218,7 +218,10 @@ const fn jmp_reg(r: u8, win: bool) [u8; 5] {
 // The least integer registers the plan leaves an instruction (`Gen::needs`).
 const NEED_MIN: u32 = 2;
 const VALLOC_WIN: u64 = 0x3FCF0000; // xmm0..xmm3, xmm6..xmm13
-// The caller-saved xmm homes of a body that calls nothing that returns (`plan_homes`).
+// Microsoft x64's caller-saved xmm homes: xmm2..xmm3 in general (never a call return register,
+// never vacated by SSE4.1 blendvps, and preserved by `preserve_most` via PM_V_WIN), plus xmm0..xmm1
+// in a body that calls nothing that returns (`plan_homes`).
+const VSCR_WIN: u64 = 0xC0000; // xmm2..xmm3
 const VSCR_WIN_BARE: u64 = 0xF0000; // xmm0..xmm3
 const VSAVE_WIN: u64 = 0xFFC00000; // xmm6..xmm15
 // xmm16..xmm31 (AVX-512): caller-saved under both ABIs. Only EVEX encodes them, so they hold homes alone
@@ -1047,7 +1050,7 @@ extend Gen {
             xfix: ast::pick(win, XFIX_WIN, XFIX_SYSV),
             valloc: ast::pick(win, VALLOC_WIN, VALLOC_SYSV),
             xscr: ast::pick(win, XSCR_WIN, XSCR_SYSV),
-            vscr: ast::pick(win, 0, VSCR_SYSV),
+            vscr: ast::pick(win, VSCR_WIN, VSCR_SYSV),
             vfix: ast::pick(win, 0xFF000000, 0),
             vs0: ast::pick(win, V0 + 4, V0 + 14),
             vs1: ast::pick(win, V0 + 5, V0 + 15),
@@ -1097,7 +1100,7 @@ extend Gen {
         self.xfix = ast::pick(win, XFIX_WIN, XFIX_SYSV);
         self.valloc = ast::pick(win, VALLOC_WIN, VALLOC_SYSV);
         self.xscr = ast::pick(win, XSCR_WIN, XSCR_SYSV);
-        self.vscr = ast::pick(win, 0, VSCR_SYSV);
+        self.vscr = ast::pick(win, VSCR_WIN, VSCR_SYSV);
         self.vfix = ast::pick(win, 0xFF000000, 0);
         self.vs0 = ast::pick(win, V0 + 4, V0 + 14);
         self.vs1 = ast::pick(win, V0 + 5, V0 + 15);
@@ -2291,14 +2294,15 @@ extend Gen {
                 iclob |= self.intrin_clob(t, self.cr.intrinsic(t.a));
             }
         }
-        // An xmm home: Microsoft x64's callee-saved xmm6..xmm15 (`vfix`), plus caller-saved xmm0..xmm3 in a
+        // An xmm home: Microsoft x64's callee-saved xmm6..xmm15 (`vfix`) plus caller-saved xmm2..xmm3
+        // (`VSCR_WIN`, never a return register and preserved by `preserve_most`), or xmm0..xmm3 in a
         // body that calls nothing that returns (`bare`, since a call's result arrives in xmm0 where
-        // `restore_scratch` skips reloading); System V's caller-saved ones, xmm4..xmm7 too in a body where no
-        // call that returns writes the vector homes (`quiet`). None that an intrinsic writes.
+        // `restore_scratch` skips reloading); System V's caller-saved ones, xmm4..xmm7 too in a body
+        // where no call that returns writes the vector homes (`quiet`). None that an intrinsic writes.
         self.vscr = if self.win && bare {
             VSCR_WIN_BARE
         } else if self.win {
-            0
+            VSCR_WIN
         } else if quiet {
             VSCR_SYSV_BARE
         } else {
@@ -2320,10 +2324,8 @@ extend Gen {
         self.cr.want.truncate(0);
         let vw = lv::WANT_V | if !self.win {
             lv::WANT_SCRATCH
-        } else if bare {
-            lv::WANT_SCRATCH | lv::WANT_CALLEE
         } else {
-            lv::WANT_CALLEE
+            lv::WANT_SCRATCH | lv::WANT_CALLEE
         };
         for x in 0..n {
             let t = self.cr.xty(x as u32);
@@ -3031,7 +3033,11 @@ extend Gen {
     // Whether call `t` (preserve-most or IPRA) clobbers no scratch home register (or Windows ymm home).
     fn preserves_homes(self: &mut Self, t: Inst) bool {
         let clob = self.call_clob(t);
-        let homes = ast::pick(self.win, XSCR_WIN | ast::pick(self.ymm, VSAVE_WIN, 0u64), XSCR_SYSV | VSCR_SYSV);
+        let homes = ast::pick(
+            self.win,
+            XSCR_WIN | VSCR_WIN | ast::pick(self.ymm, VSAVE_WIN, 0u64),
+            XSCR_SYSV | VSCR_SYSV,
+        );
         return clob != ~0u64 && (clob & homes) == 0;
     }
 

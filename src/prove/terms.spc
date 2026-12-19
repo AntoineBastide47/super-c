@@ -738,11 +738,9 @@ extend Num {
         return (unsafe &*big_ptr(self.pool_idx())).to_i64();
     }
 
-    @inline
-    pub(package) fn to_i128_opt(self: &Self) Option<i128> {
-        if (self.raw & 1) == 0 {
-            return Some(self.raw as i64 >> 1);
-        }
+    @noinline
+    @cold
+    fn to_i128_big(self: &Self) Option<i128> {
         let b = unsafe &*big_ptr(self.pool_idx());
         let l0 = b.limb(0);
         let l1 = b.limb(1);
@@ -753,6 +751,14 @@ extend Num {
             return None;
         }
         return Some((l0 as u128 | l1 as u128 << 64) as i128);
+    }
+
+    @always_inline
+    pub(package) fn to_i128_opt(self: &Self) Option<i128> {
+        if (self.raw & 1) == 0 {
+            return Some(self.raw as i64 >> 1);
+        }
+        return self.to_i128_big();
     }
 
     @inline

@@ -154,6 +154,7 @@ pub(package) fn needs_prepare(p: &Package, os: i32, isa: i32) bool {
 pub(package) fn prepare(p: &mut Package, os: i32, isa: i32, err: &mut String) bool {
     if wasm32(os, isa) {
         vsc::lower_package(p, true, false, wgen::keeps_vop);
+        wgen::compute_pkg_mv(p, &mut p.wasm_mv);
         return true;
     }
     if apple_arm64(os, isa) || linux_arm64(os, isa) {
@@ -232,6 +233,7 @@ pub(package) struct ObjScratch {
     obj: ob::Obj,
     a64: Option<Box<gen::Gen>>,
     x64: Option<Box<xgen::Gen>>,
+    wasm: Option<Box<wgen::Gen>>,
     macho: mo::MachoScratch,
     elf: elf::ElfScratch,
     coff: coff::CoffScratch,
@@ -243,6 +245,7 @@ extend ObjScratch {
             obj: ob::Obj::new(),
             a64: None,
             x64: None,
+            wasm: None,
             macho: mo::MachoScratch::new(),
             elf: elf::ElfScratch::new(),
             coff: coff::CoffScratch::new(),
@@ -298,7 +301,7 @@ pub(package) fn object_with_scratch(
         return false;
     }
     if wasm32(os, isa) {
-        return wasm_object(p, funcs, datas, text, out, err);
+        return wasm_object(p, funcs, datas, text, out, err, sc);
     }
     let win = windows_x64(os, isa);
     let x64 = win || linux_x64(os, isa);
@@ -614,7 +617,15 @@ extend Backend {
 }
 
 // `object` for wasm32: the code generator fills a wasm object, local copies included.
-fn wasm_object(p: &Package, funcs: []u32, datas: []u32, text: str, out: &mut Vector<u8>, err: &mut String) bool {
+fn wasm_object(
+    p: &Package,
+    funcs: []u32,
+    datas: []u32,
+    text: str,
+    out: &mut Vector<u8>,
+    err: &mut String,
+    sc: &mut ObjScratch,
+) bool {
     let mut o = wobj::WObj::new();
     if p.debug {
         o.debug = true;
@@ -623,7 +634,12 @@ fn wasm_object(p: &Package, funcs: []u32, datas: []u32, text: str, out: &mut Vec
             o.files.push(String::from_str(p.spell(p.files[k])));
         }
     }
-    let mut g = wgen::Gen::new(p, &mut o);
+    if sc.wasm.is_none() {
+        sc.wasm = Some(Box::new(wgen::Gen::new(p, &mut o)));
+    } else {
+        sc.wasm.as_mut().unwrap().rebind(p, &mut o);
+    }
+    let g = sc.wasm.as_mut().unwrap();
     for i in 0..funcs.len() {
         if !g.func(funcs[i], false) {
             err.format_into("{}: {}", p.spell(p.syms[funcs[i] as usize].name), g.err.as_str());

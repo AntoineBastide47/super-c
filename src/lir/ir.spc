@@ -3050,6 +3050,8 @@ pub(package) struct Package {
     pub(package) ipra_scc: Vector<u32>,
     /// Top-down call-register graph soft avoidance mask per package symbol (`codegen::reggraph`).
     pub(package) ipra_avoid: Vector<u64>,
+    /// Per package symbol, whether wasm32 promotes its `sret` to direct multi-value returns (`P_MULTI`).
+    pub(package) wasm_mv: Vector<bool>,
     /// How the native backend computes a minimumNumber of float vectors in registers
     /// (`target::table::Isa`): 0 lane by lane, VMIN_EXACT by SIMD_MIN and SIMD_MAX, VMIN_QUIET by VOP_NUM
     /// ones of a number and an operand quieted by a VOP_NUM SIMD_MAX of itself, VMIN_NUM by VOP_NUM ones of

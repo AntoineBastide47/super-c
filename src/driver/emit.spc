@@ -13079,6 +13079,9 @@ fn nat_piece_key(
                 if s as usize < pk.ipra_avoid.len() && pk.ipra_avoid[s as usize] != 0 {
                     h.w(pk.ipra_avoid[s as usize]);
                 }
+                if wasm && s as usize < pk.wasm_mv.len() && pk.wasm_mv[s as usize] {
+                    h.w(1);
+                }
             } else {
                 ch::data_hash(&mut h, pk, y.def, &mut refs);
             }
@@ -13106,6 +13109,9 @@ fn nat_piece_key(
                     nat_sig_hash(&mut h, d, d.sig);
                 } else {
                     return 0;
+                }
+                if r as usize < pk.wasm_mv.len() && pk.wasm_mv[r as usize] {
+                    h.w(1);
                 }
             } else if pk.ipra_clob.len() != 0 && pk.ipra_scc.len() != 0 {
                 let nmods = pk.ipra_scc[pk.ipra_scc.len() - 1] as usize;

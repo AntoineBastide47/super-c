@@ -19,6 +19,8 @@ import target::a64mir as a64mir;
 import target::x64gen as x64gen;
 import target::wasmgen as wasmgen;
 import target::wasmobj as wo;
+import target::native as nat;
+import target::table as tgt;
 
 fn parse_pkg(text: str) Package {
     let mut err = String::new();
@@ -1546,8 +1548,8 @@ fn linux_a64_reg_bool_before_stops_at_call_for_x18() {
 @test
 fn win64_non_bare_does_not_home_xmm0_and_valloc_cap_holds() {
     // 1. Non-bare Win64 shrink-wrapped body with an f32 live across a call returning f32 in xmm0:
-    //    must never home any value in xmm0..xmm3 (16..19) because `restore_scratch` skips reloading
-    //    a call's return register.
+    //    must never home any value in xmm0..xmm1 (16..17) because `xmm0` is the float/i128 return reg
+    //    and `xmm1` is not preserved by Win64 `preserve_most`, while `xmm2..xmm3` (`VSCR_WIN`) are safe.
     let call_src = M"(lir ptr 8
 sym @ext_f fn global ext
 sym @win_call_f32 fn global
@@ -1570,14 +1572,15 @@ b2:
     let sy1 = p1.find_symbol("win_call_f32");
     assert(g1.func(sy1, false), "win_call_f32 compile failed");
     for p in 0..g1.cr.lv.bmask.len() {
-        assert((g1.cr.lv.bmask[p] & 0xF0000u64) == 0, "non-bare Win64 must not home values in xmm0..xmm3");
+        assert((g1.cr.lv.bmask[p] & 0x30000u64) == 0, "non-bare Win64 must not home values in xmm0..xmm1");
     }
     for s in 0..g1.cr.lv.seg_r.len() {
         let r = g1.cr.lv.seg_r[s];
-        assert(r < 16 || r > 19, "non-bare Win64 segment must not use xmm0..xmm3");
+        assert(r < 16 || r > 17, "non-bare Win64 segment must not use xmm0..xmm1");
     }
 
-    // 2. Bare Win64 body with 12 live f64 values: `vjcap` must stay within `valloc` (12 regs minus `bvn`).
+    // 2. Bare Win64 body with 12 live f64 values: `vjcap` must stay within `valloc` (12 regs minus `bvn`),
+    //    while `sets.first` (`xmm14..xmm15`) may also be homed without consuming `valloc` capacity.
     let bare_src = M"(lir ptr 8
 sym @win_bare_pressure fn global
 fn @win_bare_pressure
@@ -1620,7 +1623,92 @@ b2:
     let mut g2 = x64gen::Gen::new(&p2, &mut o2, true);
     let sy2 = p2.find_symbol("win_bare_pressure");
     assert(g2.func(sy2, false), "win_bare_pressure compile failed");
+    let mut max_homes: u32 = 0;
     for p in 0..g2.cr.lv.vjcap.len() {
         assert(g2.cr.lv.vjcap[p] <= 9, "Win64 vjcap must count only valloc registers (12 - bvn <= 9)");
+        let n_valloc = (g2.cr.lv.bmask[p] & 0x3FFF0000u64).count_ones() as u32;
+        assert(n_valloc <= g2.cr.lv.vjcap[p], "Win64 valloc homes must not exceed vjcap");
+        let n_all = (g2.cr.lv.bmask[p] & 0xFFFF0000u64).count_ones() as u32;
+        if n_all > max_homes {
+            max_homes = n_all;
+        }
     }
+    assert(max_homes >= 10, "Win64 bare body should use sets.first (xmm14..xmm15) in addition to valloc");
+}
+
+@test
+fn wasm32_obj_scratch_and_pkg_mv_reuse_is_byte_identical() {
+    let src = M"(lir ptr 4
+sym @pair_fn fn local
+sym @caller_fn fn global
+sym @other_fn fn global
+fn @pair_fn
+  layout l0 size 16 align 8 [0 i64, 8 i64]
+  sig (i64, i64) -> l0
+b0(v0: i64, v1: i64, v2: ptr):
+  v3 = add.i64 v0, v1
+  v4 = sub.i64 v0, v1
+  store v3, v2 align 3
+  v5 = iconst.i32 8
+  v6 = ptradd v2, v5 * 1
+  store v4, v6 align 3
+  ret
+fn @caller_fn
+  layout l0 size 16 align 8 [0 i64, 8 i64]
+  sig (i64, i64) -> i64
+  slot s0 size 16 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  call @pair_fn(v0, v1, v2) : (i64, i64) -> l0
+  v3 = load.i64 v2 align 3
+  v4 = iconst.i32 8
+  v5 = ptradd v2, v4 * 1
+  v6 = load.i64 v5 align 3
+  v7 = add.i64 v3, v6
+  ret v7
+fn @other_fn
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 7
+  v2 = mul.i64 v0, v1
+  ret v2
+)";
+    let mut p = parse_pkg(src);
+    let os = tgt::axis_index("wasm", false);
+    let isa = tgt::axis_index("wasm32", true);
+    let mut err = String::new();
+    assert(nat::prepare(&mut p, os, isa, &mut err), err.as_str());
+    let sp = p.find_symbol("pair_fn");
+    let sc_sym = p.find_symbol("caller_fn");
+    let so = p.find_symbol("other_fn");
+    assert(p.wasm_mv.len() == p.syms.len(), "native::prepare must populate Package.wasm_mv");
+    assert(p.wasm_mv[sp as usize], "local multi-value candidate must be marked in Package.wasm_mv");
+
+    let f1: []u32 = [sp, sc_sym];
+    let f2: []u32 = [so];
+    let ds: []u32 = [];
+    let mut fresh1 = Vector::<u8>::new();
+    let mut fresh2 = Vector::<u8>::new();
+    assert(nat::object(&p, os, isa, f1, ds, "", &mut fresh1, &mut err), err.as_str());
+    assert(nat::object(&p, os, isa, f2, ds, "", &mut fresh2, &mut err), err.as_str());
+
+    let mut scratch = nat::ObjScratch::new();
+    let mut pool1 = Vector::<u8>::new();
+    let mut pool2 = Vector::<u8>::new();
+    let mut pool1_again = Vector::<u8>::new();
+    assert(
+        nat::object_with_scratch(&p, os, isa, f1, ds, "", &mut pool1, &mut err, &mut scratch, null, 0, NONE, 0),
+        err.as_str(),
+    );
+    assert(
+        nat::object_with_scratch(&p, os, isa, f2, ds, "", &mut pool2, &mut err, &mut scratch, null, 0, NONE, 0),
+        err.as_str(),
+    );
+    assert(
+        nat::object_with_scratch(&p, os, isa, f1, ds, "", &mut pool1_again, &mut err, &mut scratch, null, 0, NONE, 0),
+        err.as_str(),
+    );
+    assert(pool1.as_slice() == fresh1.as_slice(), "pooled wasm object 1 must match fresh object byte-for-byte");
+    assert(pool2.as_slice() == fresh2.as_slice(), "pooled wasm object 2 must match fresh object byte-for-byte");
+    assert(pool1_again.as_slice() == fresh1.as_slice(), "rebound wasm object 1 must match fresh object byte-for-byte");
 }

@@ -165,7 +165,8 @@ pub(package) struct Gen {
     mk_at: Vector<u32>, // per block, its merge children's start in `mk` (ascending reverse postorder)
     mk: Vector<u32>,
     osym: Vector<u32>, // per package symbol, its object symbol in this generator's object (NONE until used)
-    pkg_mv: Vector<bool>, // per package symbol, whether its `sret` promotes to direct wasm values (`P_MULTI`)
+    osym_used: Vector<u32>, // package symbols populated in `osym` for O(touched) `rebind` clear
+    pkg_mv: Vector<bool>, // fallback per-symbol `P_MULTI` flags when `pkg.wasm_mv` was not precomputed
     itpl: Vector<str<'static>>, // per symbol of the body at hand, its intrinsic's instructions (`intrin::of_symbols`)
     sp_sym: u32,
     table_sym: u32,
@@ -212,6 +213,63 @@ const fn narrow_mask(t: u8) u32 {
     return ast::pick(t == T_I16, 0xFFFF, 0);
 }
 
+/// Compute per-symbol eligibility for direct wasm multi-value returns (`P_MULTI`) once per package.
+pub(package) fn compute_pkg_mv(pkg: &Package, out: &mut Vector<bool>) {
+    out.truncate(0);
+    out.resize_default(pkg.syms.len());
+    let mut dsg = wa::WSig::new();
+    let mut csg = wa::WSig::new();
+    let mut any_mv = false;
+    for s in 0..pkg.syms.len() {
+        let y = pkg.syms[s];
+        if y.kind == SK_FUNC && y.def != NONE && !y.ext && !y.used && y.sect == NONE && (y.linkage == SL_LOCAL || y.unit == NONE && (y.pkg_internal || y.internal)) {
+            let cb = &pkg.bodies[y.def as usize];
+            if !cb.naked && !cb.tail_call && cb.sig != NONE {
+                wa::classify_mv(cb, cb.sig, pkg.vec_regs, true, &mut dsg);
+                if dsg.ret.kind == wa::P_MULTI && !dsg.unknown {
+                    out[s] = true;
+                    any_mv = true;
+                }
+            }
+        }
+    }
+    if any_mv {
+        for r in 0..pkg.relocs.len() {
+            out[pkg.relocs[r].sym as usize] = false;
+        }
+        for c in 0..pkg.held.emit_refs.len() {
+            out[pkg.held.emit_refs[c] as usize] = false;
+        }
+        for bi in 0..pkg.bodies.len() {
+            let cb = &pkg.bodies[bi];
+            for j in 0..cb.insts.len() {
+                let t = cb.insts[j];
+                if t.op == O_SYMADDR {
+                    out[cb.syms[t.a as usize] as usize] = false;
+                } else if t.op == O_CALL {
+                    let ps = cb.syms[t.a as usize] as usize;
+                    if out[ps] {
+                        if cb.tail_call {
+                            out[ps] = false;
+                        } else {
+                            wa::classify_mv(cb, t.b, pkg.vec_regs, true, &mut csg);
+                            let db = &pkg.bodies[pkg.syms[ps].def as usize];
+                            wa::classify_mv(db, db.sig, pkg.vec_regs, true, &mut dsg);
+                            let mut ok = !csg.unknown && csg.ret.kind == wa::P_MULTI && csg.ret.leaf == dsg.ret.leaf && csg.mret_n == dsg.mret_n;
+                            for k in 0..csg.mret_n as usize {
+                                ok = ok && csg.mret_ty[k] == dsg.mret_ty[k] && csg.mret_off[k] == dsg.mret_off[k];
+                            }
+                            if !ok {
+                                out[ps] = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 extend Gen {
     pub(package) fn new(pkg: &Package, o: &mut wo::WObj) Gen {
         let mut free = Vector::<Vector<u32>>::new();
@@ -222,58 +280,9 @@ extend Gen {
             scratch.push(Vector::<u32>::new());
             nscr.push(0);
         }
-        let mut pkg_mv = Vector::<bool>::with_capacity(pkg.syms.len());
-        pkg_mv.resize_default(pkg.syms.len());
-        let mut dsg = wa::WSig::new();
-        let mut csg = wa::WSig::new();
-        let mut any_mv = false;
-        for s in 0..pkg.syms.len() {
-            let y = pkg.syms[s];
-            if y.kind == SK_FUNC && y.def != NONE && !y.ext && !y.used && y.sect == NONE && (y.linkage == SL_LOCAL || y.unit == NONE && (y.pkg_internal || y.internal)) {
-                let cb = &pkg.bodies[y.def as usize];
-                if !cb.naked && !cb.tail_call && cb.sig != NONE {
-                    wa::classify_mv(cb, cb.sig, pkg.vec_regs, true, &mut dsg);
-                    if dsg.ret.kind == wa::P_MULTI && !dsg.unknown {
-                        pkg_mv[s] = true;
-                        any_mv = true;
-                    }
-                }
-            }
-        }
-        if any_mv {
-            for r in 0..pkg.relocs.len() {
-                pkg_mv[pkg.relocs[r].sym as usize] = false;
-            }
-            for c in 0..pkg.held.emit_refs.len() {
-                pkg_mv[pkg.held.emit_refs[c] as usize] = false;
-            }
-            for bi in 0..pkg.bodies.len() {
-                let cb = &pkg.bodies[bi];
-                for j in 0..cb.insts.len() {
-                    let t = cb.insts[j];
-                    if t.op == O_SYMADDR {
-                        pkg_mv[cb.syms[t.a as usize] as usize] = false;
-                    } else if t.op == O_CALL {
-                        let ps = cb.syms[t.a as usize] as usize;
-                        if pkg_mv[ps] {
-                            if cb.tail_call {
-                                pkg_mv[ps] = false;
-                            } else {
-                                wa::classify_mv(cb, t.b, pkg.vec_regs, true, &mut csg);
-                                let db = &pkg.bodies[pkg.syms[ps].def as usize];
-                                wa::classify_mv(db, db.sig, pkg.vec_regs, true, &mut dsg);
-                                let mut ok = !csg.unknown && csg.ret.kind == wa::P_MULTI && csg.ret.leaf == dsg.ret.leaf && csg.mret_n == dsg.mret_n;
-                                for k in 0..csg.mret_n as usize {
-                                    ok = ok && csg.mret_ty[k] == dsg.mret_ty[k] && csg.mret_off[k] == dsg.mret_off[k];
-                                }
-                                if !ok {
-                                    pkg_mv[ps] = false;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        let mut pkg_mv = Vector::<bool>::new();
+        if pkg.wasm_mv.len() != pkg.syms.len() {
+            compute_pkg_mv(pkg, &mut pkg_mv);
         }
         return Gen {
             pkg: pkg,
@@ -312,6 +321,45 @@ extend Gen {
             cg_verify: cgv::enabled(),
             vscratch: cgv::Scratch::new(),
         };
+    }
+
+    /// Rebind this pooled generator to a new package and object while keeping allocated buffers.
+    pub(package) fn rebind(self: &mut Self, pkg: &Package, o: &mut wo::WObj) {
+        self.err.clear();
+        self.pkg = pkg;
+        self.o = o;
+        self.vregs = pkg.vec_regs;
+        self.simd = pkg.cpu.vector >= 16;
+        self.bp = null;
+        self.local = false;
+        self.sp_sym = NONE;
+        self.table_sym = NONE;
+        self.msg_sym.clear();
+        self.msg_key.clear();
+        self.cstr_n = 0;
+        if self.osym.len() == pkg.syms.len() {
+            for i in 0..self.osym_used.len() {
+                self.osym[self.osym_used[i] as usize] = NONE;
+            }
+            self.osym_used.truncate(0);
+        } else {
+            self.osym.truncate(0);
+            self.osym_used.truncate(0);
+        }
+        if pkg.wasm_mv.len() == pkg.syms.len() {
+            self.pkg_mv.truncate(0);
+        } else {
+            compute_pkg_mv(pkg, &mut self.pkg_mv);
+        }
+    }
+
+    @always_inline
+    const fn is_mv(self: &Self, ps: usize) bool {
+        let pm = &self.p().wasm_mv;
+        if pm.len() == self.p().syms.len() {
+            return pm[ps];
+        }
+        return self.pkg_mv[ps];
     }
 
     const fn b(self: &Self) &'static Body {
@@ -359,6 +407,7 @@ extend Gen {
             fill(&mut self.osym, self.p().syms.len(), NONE);
         }
         if self.osym[ps as usize] == NONE {
+            self.osym_used.push(ps);
             self.osym[ps as usize] = self.pkg_osym_new(ps);
         }
         return self.osym[ps as usize];
@@ -512,7 +561,7 @@ extend Gen {
             let err = self.sh.verify_shape(b, &self.lv);
             assert(err.len() == 0, err);
         }
-        wa::classify_mv(b, b.sig, self.vregs, self.pkg_mv[s as usize], &mut self.me);
+        wa::classify_mv(b, b.sig, self.vregs, self.is_mv(s as usize), &mut self.me);
         if self.me.unknown {
             return self.refuse("the signature passes an aggregate whose C class is unknown");
         }
@@ -6014,7 +6063,7 @@ extend Gen {
             ""
         };
         // An intrinsic takes its vectors as v128 values.
-        let mv = t.op == O_CALL && tpl.len() == 0 && self.pkg_mv[b.syms[t.a as usize] as usize];
+        let mv = t.op == O_CALL && tpl.len() == 0 && self.is_mv(b.syms[t.a as usize] as usize);
         wa::classify_mv(b, sig, ast::pick(tpl.len() != 0, 16u32, self.vregs), mv, &mut self.cs);
         if self.cs.ret.kind == wa::P_MULTI && self.cs.mret_n > 1 {
             self.obj().multivalue = true;
