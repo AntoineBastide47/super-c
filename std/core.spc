@@ -11267,6 +11267,59 @@ extend AttrInfo {
     }
 }
 
+const fn attrs_has<A>(attrs: Slice<'static, AttrInfo>) bool {
+    let want = __reflect_type_id::<A>();
+    for i in 0..attrs.len {
+        if attrs.get(i).type_id == want {
+            return true;
+        }
+    }
+    return false;
+}
+
+const fn attrs_first<A: Copy>(attrs: Slice<'static, AttrInfo>) Option<A> {
+    let want = __reflect_type_id::<A>();
+    for i in 0..attrs.len {
+        let a = attrs.get(i);
+        if a.type_id == want {
+            if sizeof(A) == 0 {
+                return Some(unsafe Reflect::zeroed::<A>());
+            }
+            return Some(unsafe *(a.data as *const A));
+        }
+    }
+    return None;
+}
+
+const fn attrs_count<A>(attrs: Slice<'static, AttrInfo>) usize {
+    let want = __reflect_type_id::<A>();
+    let mut n: usize = 0;
+    for i in 0..attrs.len {
+        if attrs.get(i).type_id == want {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+const fn attrs_at<A: Copy>(attrs: Slice<'static, AttrInfo>, index: usize) Option<A> {
+    let want = __reflect_type_id::<A>();
+    let mut seen: usize = 0;
+    for i in 0..attrs.len {
+        let a = attrs.get(i);
+        if a.type_id == want {
+            if seen == index {
+                if sizeof(A) == 0 {
+                    return Some(unsafe Reflect::zeroed::<A>());
+                }
+                return Some(unsafe *(a.data as *const A));
+            }
+            seen += 1;
+        }
+    }
+    return None;
+}
+
 /// One field of a reflected struct or union. `offset` is the byte offset in the C layout the
 /// compiled program uses; for a union every field reports offset 0. `kind` is the tag of
 /// the field's own type (one level: reflect that type itself to go deeper). `meta` holds the
@@ -11282,6 +11335,8 @@ pub struct FieldInfo {
     pub kind: TypeTag,
     /// The field declaration's `@reflect` entries, in written order.
     pub meta: Slice<'static, MetaInfo>,
+    /// The field declaration's typed custom attributes, in written order.
+    pub attrs: Slice<'static, AttrInfo>,
 }
 
 extend FieldInfo {
@@ -11300,6 +11355,26 @@ extend FieldInfo {
     pub const fn has_meta(self: &FieldInfo, name: str) bool {
         return self.meta(name).is_some();
     }
+
+    /// True when a custom attribute of type `A` is attached.
+    pub const fn has_attr<A>(self: &FieldInfo) bool {
+        return attrs_has::<A>(self.attrs);
+    }
+
+    /// The first custom attribute of type `A`, or None.
+    pub const fn attr<A: Copy>(self: &FieldInfo) Option<A> {
+        return attrs_first::<A>(self.attrs);
+    }
+
+    /// The number of custom attributes of type `A` attached.
+    pub const fn attr_count<A>(self: &FieldInfo) usize {
+        return attrs_count::<A>(self.attrs);
+    }
+
+    /// The `index`-th custom attribute of type `A`, or None.
+    pub const fn attr_at<A: Copy>(self: &FieldInfo, index: usize) Option<A> {
+        return attrs_at::<A>(self.attrs, index);
+    }
 }
 
 /// One variant of a reflected enum. `tag` is the value the variant has at runtime: the declared
@@ -11314,6 +11389,8 @@ pub struct VariantInfo {
     pub payload: usize,
     /// The variant declaration's `@reflect` entries, in written order.
     pub meta: Slice<'static, MetaInfo>,
+    /// The variant declaration's typed custom attributes, in written order.
+    pub attrs: Slice<'static, AttrInfo>,
 }
 
 extend VariantInfo {
@@ -11331,6 +11408,26 @@ extend VariantInfo {
     /// True when a `@reflect` entry named `name` is attached.
     pub const fn has_meta(self: &VariantInfo, name: str) bool {
         return self.meta(name).is_some();
+    }
+
+    /// True when a custom attribute of type `A` is attached.
+    pub const fn has_attr<A>(self: &VariantInfo) bool {
+        return attrs_has::<A>(self.attrs);
+    }
+
+    /// The first custom attribute of type `A`, or None.
+    pub const fn attr<A: Copy>(self: &VariantInfo) Option<A> {
+        return attrs_first::<A>(self.attrs);
+    }
+
+    /// The number of custom attributes of type `A` attached.
+    pub const fn attr_count<A>(self: &VariantInfo) usize {
+        return attrs_count::<A>(self.attrs);
+    }
+
+    /// The `index`-th custom attribute of type `A`, or None.
+    pub const fn attr_at<A: Copy>(self: &VariantInfo, index: usize) Option<A> {
+        return attrs_at::<A>(self.attrs, index);
     }
 }
 
@@ -11354,6 +11451,8 @@ pub struct MethodInfo {
     pub ret: TypeTag,
     /// The method declaration's `@reflect` entries, in written order.
     pub meta: Slice<'static, MetaInfo>,
+    /// The method declaration's typed custom attributes, in written order.
+    pub attrs: Slice<'static, AttrInfo>,
 }
 
 extend MethodInfo {
@@ -11371,6 +11470,26 @@ extend MethodInfo {
     /// True when a `@reflect` entry named `name` is attached.
     pub const fn has_meta(self: &MethodInfo, name: str) bool {
         return self.meta(name).is_some();
+    }
+
+    /// True when a custom attribute of type `A` is attached.
+    pub const fn has_attr<A>(self: &MethodInfo) bool {
+        return attrs_has::<A>(self.attrs);
+    }
+
+    /// The first custom attribute of type `A`, or None.
+    pub const fn attr<A: Copy>(self: &MethodInfo) Option<A> {
+        return attrs_first::<A>(self.attrs);
+    }
+
+    /// The number of custom attributes of type `A` attached.
+    pub const fn attr_count<A>(self: &MethodInfo) usize {
+        return attrs_count::<A>(self.attrs);
+    }
+
+    /// The `index`-th custom attribute of type `A`, or None.
+    pub const fn attr_at<A: Copy>(self: &MethodInfo, index: usize) Option<A> {
+        return attrs_at::<A>(self.attrs, index);
     }
 }
 
@@ -11414,6 +11533,8 @@ pub struct TypeInfo {
     pub meta: Slice<'static, MetaInfo>,
     /// The methods the type declares, then those of the generic conformances that apply to it.
     pub methods: Slice<'static, MethodInfo>,
+    /// The type declaration's typed custom attributes, in written order.
+    pub attrs: Slice<'static, AttrInfo>,
 }
 
 extend TypeInfo {
@@ -11478,6 +11599,26 @@ extend TypeInfo {
             }
         }
         return None;
+    }
+
+    /// True when a custom attribute of type `A` is attached to the type declaration.
+    pub const fn has_attr<A>(self: &TypeInfo) bool {
+        return attrs_has::<A>(self.attrs);
+    }
+
+    /// The first custom attribute of type `A` on the type declaration, or None.
+    pub const fn attr<A: Copy>(self: &TypeInfo) Option<A> {
+        return attrs_first::<A>(self.attrs);
+    }
+
+    /// The number of custom attributes of type `A` on the type declaration.
+    pub const fn attr_count<A>(self: &TypeInfo) usize {
+        return attrs_count::<A>(self.attrs);
+    }
+
+    /// The `index`-th custom attribute of type `A` on the type declaration, or None.
+    pub const fn attr_at<A: Copy>(self: &TypeInfo, index: usize) Option<A> {
+        return attrs_at::<A>(self.attrs, index);
     }
 }
 

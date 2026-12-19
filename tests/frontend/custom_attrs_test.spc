@@ -97,6 +97,9 @@ const FN_HAS_TAG: bool = Reflect::fn_has_attr::<Tag>(handle_user);
 const FN_TAG_N: usize = Reflect::fn_attrs::<Tag>(handle_user).len;
 const TID_USER: u64 = Reflect::type_id::<User>();
 const TID_TABLE: u64 = Reflect::type_id::<Table>();
+const TI_NAME_CTFE: str<'static> = Reflect::type_info::<User>().attr::<Table>().unwrap().name;
+const TI_PK_CTFE: bool = Reflect::type_info::<User>().field("id").unwrap().has_attr::<PrimaryKey>();
+const TI_TAG1_CTFE: str<'static> = Reflect::type_info::<User>().field("id").unwrap().attr_at::<Tag>(1).unwrap().key;
 
 fn check_has_table<T>() bool {
     if Reflect::has_attr::<T, Table>() {
@@ -111,6 +114,9 @@ fn main() i32 {
     }
     if !FN_HAS_TAG || FN_TAG_N != 2 || TID_USER == TID_TABLE || TID_USER == 0 {
         return 2;
+    }
+    if TI_NAME_CTFE != "users" || !TI_PK_CTFE || TI_TAG1_CTFE != "indexed" {
+        return 3;
     }
     if !check_has_table::<User>() || check_has_table::<ApiError>() {
         return 4;
@@ -160,6 +166,23 @@ fn main() i32 {
     }
     if code != 404 {
         return 10;
+    }
+    let ti = Reflect::type_info::<User>();
+    if !ti.has_attr::<Table>() || ti.attr::<Table>().unwrap().name != "users" {
+        return 11;
+    }
+    let fid = ti.field("id").unwrap();
+    if !fid.has_attr::<PrimaryKey>() || fid.attr_count::<Tag>() != 2
+        || fid.attr_at::<Tag>(1).unwrap().key != "indexed" {
+        return 12;
+    }
+    let mg = ti.method("greet").unwrap();
+    if !mg.has_attr::<Tag>() || mg.attr::<Tag>().unwrap().priority != 7 {
+        return 13;
+    }
+    let ev = Reflect::type_info::<ApiError>().variant("Internal").unwrap();
+    if !ev.has_attr::<HttpStatus>() || ev.attr::<HttpStatus>().unwrap().code != 500 {
+        return 14;
     }
     let only = InputFieldsOnly { age: 99 };
     if only.age != 99 || Reflect::type_info::<InputFieldsOnly>().fields.len != 1 {

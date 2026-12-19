@@ -83,8 +83,9 @@ to `false`). Apply it as `@Attr`, `@Attr(field = expr, flag)`, `@mod::Attr(...)`
 - Items dropped by `@platform`, `@arch`, or `@when` also drop their custom attributes before
   reflection and discovery.
 - Query attributes through `Reflect::has_attr` / `attr` / `attrs`, `Reflect::fn_has_attr` /
-  `fn_attr` / `fn_attrs`, `inline for` binders (`f.has_attr` / `attr` / `attrs`), or package-wide
-  discovery (`Reflect::annotated` / `annotated_fns`; see `compile-time.md`).
+  `fn_attr` / `fn_attrs`, `AttrInfo` methods on `TypeInfo` / `FieldInfo` / `VariantInfo` /
+  `MethodInfo`, `inline for` binders (`f.has_attr` / `attr` / `attrs`), or package-wide discovery
+  (`Reflect::annotated` / `annotated_fns`; see `compile-time.md`).
 
 ### Branch Hints
 

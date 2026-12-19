@@ -14,8 +14,10 @@ Compile-time reflection lives under `Reflect::` (`Reflect::type_info::<T>()`, `R
 `Reflect::annotated::<A>()`, `Reflect::annotated_fns::<A, F>()`, `Reflect::fields(&v)`,
 `Reflect::fields_of::<T>()`, `Reflect::variants(&e)`, `Reflect::payloads(v)`,
 `unsafe Reflect::zeroed::<T>()`); bare names are rejected outside `std/`, `ffi/`, and
-`std_internals` packages. `std/core.spc` also defines `AttrInfo`, `ItemKind`, `AnnotatedItem<A>`,
-and `AnnotatedFn<A, F>`.
+`std_internals` packages. `TypeInfo`, `FieldInfo`, `VariantInfo`, and `MethodInfo` expose custom
+attributes via `.attrs: Slice<'static, AttrInfo>` and `.has_attr::<A>()` / `.attr::<A>()` /
+`.attr_count::<A>()` / `.attr_at::<A>(i)` (`std/core.spc`), alongside `AttrInfo`, `ItemKind`,
+`AnnotatedItem<A>`, and `AnnotatedFn<A, F>`.
 A failed evaluation there is an error, and a local constant's initializer cannot read a
 variable. A constant context can call any function. Outside one, a `const fn` call whose
 arguments are constant (literals, constants, `sizeof`, operators, aggregates and `const fn`
