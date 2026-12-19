@@ -2135,20 +2135,15 @@ fn pre_rare_callees(
         return;
     }
     let mut bad = Vector::<bool>::new();
-    let mut pinned = Vector::<bool>::new();
     fill(&mut bad, ns, false);
-    fill(&mut pinned, ns, false);
     for d in 0..pk.data.len() {
         let dt = pk.data[d];
         for r in dt.relocs..dt.relocs + dt.nrelocs {
             bad[pk.relocs[r as usize].sym as usize] = true;
         }
     }
-    for c in 0..pk.held.emit_refs.len() {
-        bad[pk.held.emit_refs[c] as usize] = true;
-    }
-    for c in 0..pk.held.pm_calls.len() {
-        pinned[pk.held.pm_calls[c] as usize] = true;
+    for c in 0..pk.held.calls.len() {
+        bad[pk.held.calls[c] as usize] = true;
     }
     for k in 0..nb {
         let s = bsym[k];
@@ -2159,7 +2154,7 @@ fn pre_rare_callees(
     let mut disp = Vector::<u64>::new();
     for s in 0..ns {
         let y = pk.syms[s];
-        if y.kind != SK_FUNC || y.def == NONE || y.def >= held {
+        if y.kind != SK_FUNC || y.def == NONE || y.def >= held || y.own && y.linkage != SL_LOCAL {
             bad[s] = true;
             continue;
         }
@@ -2179,9 +2174,6 @@ fn pre_rare_callees(
         if disp.len() != 0 {
             bad[s] = true;
             continue;
-        }
-        if pinned[s] {
-            pre_rare[y.def as usize] = true;
         }
     }
     // Single pass for address-taken / variadic call disqualifiers + per-block panic flag.
@@ -2206,6 +2198,7 @@ fn pre_rare_callees(
                 continue;
             }
             let b = &bodies[bi];
+            let caller_own = bsym[bi] != NONE && pk.syms[bsym[bi] as usize].own;
             let caller_cold = pre_rare[bi];
             let nbl = b.blocks.len();
             if round == 0 || !caller_cold {
@@ -2228,11 +2221,15 @@ fn pre_rare_callees(
                         bad[b.syms[t.a as usize] as usize] = true;
                     } else if t.op == O_CALL {
                         let cs = b.syms[t.a as usize] as usize;
-                        seen_call[cs] = true;
-                        if (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 {
+                        if caller_own && !(pk.syms[cs].own && pk.syms[cs].linkage == SL_LOCAL) {
                             bad[cs] = true;
-                        } else if !is_cold {
-                            warm_call[cs] = true;
+                        } else {
+                            seen_call[cs] = true;
+                            if (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 {
+                                bad[cs] = true;
+                            } else if !is_cold {
+                                warm_call[cs] = true;
+                            }
                         }
                     }
                 }
@@ -2499,23 +2496,13 @@ fn prop_top_down(pk: &Package, bodies: &mut Vector<Body>, held: u32, bsym: &Vect
             elig[pk.relocs[r as usize].sym as usize] = false;
         }
     }
-    for k in nb..n {
-        let b = &bodies[k];
-        for x in 0..b.syms.len() {
-            elig[b.syms[x] as usize] = false;
-        }
-    }
-    for q in 0..pk.held.emit_refs.len() {
-        elig[pk.held.emit_refs[q] as usize] = false;
-    }
-    for q in 0..pk.held.pm_calls.len() {
-        elig[pk.held.pm_calls[q] as usize] = false;
-    }
     for q in 0..pk.held.calls.len() {
         elig[pk.held.calls[q] as usize] = false;
     }
-    // Disqualify address-taken or mismatched-arity callees once up front.
+    // Disqualify address-taken, `own`-called, or mismatched-arity callees once up front so clean
+    // and TUC-replayed builds see the exact same pre-inlining `own` references (`bodies` vs `held.calls`).
     for bi in 0..nb {
+        let caller_own = bsym[bi] != NONE && pk.syms[bsym[bi] as usize].own;
         let b = &bodies[bi];
         for i in 0..b.insts.len() {
             let t = b.insts[i];
@@ -2525,7 +2512,7 @@ fn prop_top_down(pk: &Package, bodies: &mut Vector<Body>, held: u32, bsym: &Vect
                 let cs = b.syms[t.a as usize] as usize;
                 if elig[cs] {
                     let want_aux = sig_nps[cs] + agg_rets[cs] as u32;
-                    if (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 || b.pool[t.b as usize] != sig_nps[cs] || t.aux as u32 != want_aux {
+                    if caller_own || (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 || b.pool[t.b as usize] != sig_nps[cs] || t.aux as u32 != want_aux {
                         elig[cs] = false;
                     }
                 }
@@ -2557,12 +2544,14 @@ fn prop_top_down(pk: &Package, bodies: &mut Vector<Body>, held: u32, bsym: &Vect
     fill(&mut slo, total_p, 0i64);
     fill(&mut shi, total_p, 0i64);
     fill(&mut nn, total_p, false);
-    let _ = bsym;
     for _ in 0..2u32 {
         for s in 0..ns {
             ncalls[s] = 0;
         }
         for bi in 0..nb {
+            if bsym[bi] != NONE && pk.syms[bsym[bi] as usize].own {
+                continue;
+            }
             let b = &bodies[bi];
             for i in 0..b.insts.len() {
                 let t = b.insts[i];

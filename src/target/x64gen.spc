@@ -11125,7 +11125,14 @@ extend Gen {
                     } else {
                         0x48u8
                     };
-                    if r.kind == x::R_PC32 && r.at == op.at + 3 && b0 == want_rex && b1 == 0x8D && b2 == ((op.reg & 7) << 3 | 5) {
+                    let mut is_cjt_rel = false;
+                    for ci in 0..self.cjt.len() {
+                        if self.cjt[ci].5 == hit_rel {
+                            is_cjt_rel = true;
+                            break;
+                        }
+                    }
+                    if !is_cjt_rel && r.kind == x::R_PC32 && r.at == op.at + 3 && b0 == want_rex && b1 == 0x8D && b2 == ((op.reg & 7) << 3 | 5) {
                         rfl = pr::RF_MAT;
                         self.post.mat_key[i] = pr::mat_sym_key(r.sym, r.addend);
                         self.post.mat_cost[i] = 2;
@@ -11319,14 +11326,43 @@ extend Gen {
                 }
             }
             if any_drop_rel {
+                let mut rel_remap = Vector::<u32>::new();
+                fill(&mut rel_remap, nrels, NONE);
                 let mut wr: usize = 0;
                 for q in 0..nrels {
                     if !drop_rel[q] {
+                        rel_remap[q] = wr as u32;
                         self.cr.rels[wr] = self.cr.rels[q];
                         wr += 1;
                     }
                 }
                 self.cr.rels.truncate(wr);
+                for ci in 0..self.cjt.len() {
+                    let oq = self.cjt[ci].5 as usize;
+                    if oq < rel_remap.len() && rel_remap[oq] != NONE {
+                        self.cjt.index_mut(ci).5 = rel_remap[oq];
+                    }
+                }
+                let mut nw: usize = 0;
+                for q in 0..self.noret_rels.len() {
+                    let oq = self.noret_rels[q] as usize;
+                    if oq < rel_remap.len() && rel_remap[oq] != NONE {
+                        self.noret_rels[nw] = rel_remap[oq];
+                        nw += 1;
+                    }
+                }
+                self.noret_rels.truncate(nw);
+                let mut cw: usize = 0;
+                for q in 0..self.const_rels.len() {
+                    let oq = (self.const_rels[q] >> 32) as usize;
+                    if oq < rel_remap.len() && rel_remap[oq] != NONE {
+                        self.const_rels[cw] = rel_remap[oq] as u64 << 32 | self.const_rels[q] & 0xFFFFFFFF;
+                        self.const_argm[cw] = self.const_argm[q];
+                        cw += 1;
+                    }
+                }
+                self.const_rels.truncate(cw);
+                self.const_argm.truncate(cw);
             }
         }
         if !self.pm && !has_unk && !unapplied {
@@ -11501,6 +11537,21 @@ extend Gen {
         }
         if self.stop != NONE && self.stop <= body_n {
             is_target[self.stop as usize] = true;
+        }
+        // Keep short 2-byte `jcc_back` loops (`0x70+cc rel8`, not in `self.c.jumps`) intact so their
+        // 8-bit displacements and targets never shift during tail compaction.
+        for i in 0..raw_nops {
+            let op = self.c.ops[i];
+            if (op.fl & x::XOP_JBACK) != 0 && op.end - op.at == 2 {
+                let to = op.disp as u32;
+                if to <= body_n {
+                    is_target[to as usize] = true;
+                    let hi = op.end.min(body_n);
+                    for b in to as usize..hi as usize {
+                        pinned[b] = true;
+                    }
+                }
+            }
         }
         // Split any `XOP_UNK` span that straddles a branch target so block boundaries stay exact
         // even when `postreg_run` took its O(1) no-spill/no-copy fast path.
@@ -12676,17 +12727,27 @@ extend Gen {
             self.cut(nc as usize - 5);
         }
         let mut rotated_to = Vector::<u32>::new();
-        self.postcfg_merge_tails();
-        if self.postcfg_reorder() {
-            while self.cr.epi.len() != 0 && self.cr.epi[self.cr.epi.len() - 1] + 4 == self.c.len() {
-                let _ = self.cr.epi.pop();
-                let _ = self.c.jumps.pop();
-                let nc = self.c.len();
-                self.cut(nc as usize - 5);
+        if !ends {
+            self.postcfg_merge_tails();
+            if self.postcfg_reorder() {
+                while self.cr.epi.len() != 0 && self.cr.epi[self.cr.epi.len() - 1] + 4 == self.c.len() {
+                    let _ = self.cr.epi.pop();
+                    let _ = self.c.jumps.pop();
+                    let nc = self.c.len();
+                    self.cut(nc as usize - 5);
+                    let new_n = nc - 5;
+                    for k in 0..self.cr.blk_at.len() {
+                        if self.cr.blk_at[k] != NONE && self.cr.blk_at[k] > new_n {
+                            self.cr.blk_at[k] = new_n;
+                        }
+                    }
+                }
             }
+            self.rotate_latches(&mut rotated_to);
+            self.postcfg_cleanup_branches();
+        } else {
+            self.rotate_latches(&mut rotated_to);
         }
-        self.rotate_latches(&mut rotated_to);
-        self.postcfg_cleanup_branches();
         // Microsoft x64 unwinds an rsp the prologue moves by constants only, or one a frame register gives
         // back: an over-aligned frame keeps the allocated frame's bottom in a callee-saved register the body
         // leaves alone (the unwind information's frame register), then aligns rsp.

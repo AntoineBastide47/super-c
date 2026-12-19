@@ -294,7 +294,7 @@ fn scan_chunk(raw: *mut void, cid: usize) {
     let mut uses = Vector::<Value>::new();
     for s in lo..hi {
         let y = pk.syms[s];
-        if y.kind != SK_FUNC || y.def == NONE {
+        if y.kind != SK_FUNC || y.def == NONE || pk.ipra_owner[s] == NONE {
             continue;
         }
         let b = &pk.bodies[y.def as usize];
@@ -369,7 +369,7 @@ pub(package) fn compute(
     let mut ord = Vector::<u64>::new();
     for s in 0..ns {
         let y = pk.syms[s];
-        if y.kind != SK_FUNC || y.def == NONE {
+        if y.kind != SK_FUNC || y.def == NONE || pk.ipra_owner[s] == NONE {
             continue;
         }
         let ow = pk.ipra_owner[s];
@@ -400,10 +400,15 @@ pub(package) fn compute(
         if eff_gp == 0 && eff_fp == 0 {
             continue;
         }
+        let s_own = pk.syms[s].own;
+        let s_unit = pk.syms[s].unit;
         for q in 0..es.len() {
             let e = es[q];
             let cs = e.callee as usize;
             if cs >= ns || cs == s || !pk.syms[cs].pkg_internal || pk.syms[cs].def == NONE {
+                continue;
+            }
+            if s_own && (!pk.syms[cs].own || pk.syms[cs].unit != s_unit) {
                 continue;
             }
             let ow = pk.ipra_owner[cs];

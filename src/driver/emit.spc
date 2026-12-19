@@ -13732,7 +13732,7 @@ fn nat_ipra_write(path: str, prev: &Map<String, u64>, pk: &lir_ir::Package) {
     }
     for s in 0..pk.syms.len() {
         let y = pk.syms[s];
-        if y.kind != lir_ir::SK_FUNC || y.def == lir_ir::NONE {
+        if y.kind != lir_ir::SK_FUNC || y.def == lir_ir::NONE || pk.ipra_owner[s] == lir_ir::NONE {
             continue;
         }
         let m = pk.ipra_clob[s];

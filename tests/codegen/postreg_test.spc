@@ -17,6 +17,7 @@ import codegen::obj as ob;
 import target::a64 as a64;
 import target::a64gen as a64gen;
 import target::a64mir as a64mir;
+import target::x64 as x64;
 import target::x64gen as x64gen;
 import target::wasmgen as wasmgen;
 import target::wasmobj as wo;
@@ -2143,4 +2144,140 @@ fn postreg_const_and_symaddr_cse_cfg_a64_and_x64() {
     );
     assert(sout.len() < scode.len(), "duplicate adrp+add should shrink");
     assert_eq(sbuf.drop_rel_at.len(), 2usize);
+}
+
+@test
+fn x64_postreg_drop_rel_preserves_cjt_rel_idx() {
+    // Regression: when x86-64 `postreg_opt` CSEs a duplicate `lea r64, [rip + sym]` before a
+    // compact jump table (`cjt`) and compacts `cr.rels`, `cjt`'s stored `rel_idx` must be remapped.
+    // Otherwise upgrading the table (`range > 255` -> 2-byte rodata offsets) overwrites a later
+    // `call` relocation's symbol with `__sc_tab.*`, jumping into `.rodata` at runtime.
+    let mut src = String::from(
+        "lir ptr 8\nsym @gdata data local\nsym @callee fn global\nsym @dispatch fn global\nfn @dispatch\n  sig (i64, i64) -> i64\nb0(v0: i64, v1: i64):\n  v2 = symaddr @gdata\n  v3 = symaddr @gdata\n  v4 = ptrtoint.i64 v2\n  v5 = ptrtoint.i64 v3\n  v6 = add.i64 v4, v5\n  v7 = add.i64 v6, v1\n  switch v0 [0 -> b1, 1 -> b2, 2 -> b3, 3 -> b4, 4 -> b5, 5 -> b6, 6 -> b7, 7 -> b8, 8 -> b9, 9 -> b10, 10 -> b11, 11 -> b12, 12 -> b13, 13 -> b14, 14 -> b15, 15 -> b16] else b17\n",
+    );
+    let mut vn: i64 = 8;
+    for k in 1..17i64 {
+        // Each arm calls `@callee` twice with distinct constants so total switch span > 255 bytes
+        // and `R_PLT32` call relocations sit after `cjt`'s `R_PC32` relocation.
+        let arm = format(
+            "b{}:\n  v{} = iconst.i64 {}\n  v{} = add.i64 v7, v{}\n  v{} = call.i64 @callee(v{}) : (i64) -> i64\n  v{} = iconst.i64 {}\n  v{} = xor.i64 v{}, v{}\n  v{} = call.i64 @callee(v{}) : (i64) -> i64\n  ret v{}\n",
+            k,
+            vn,
+            k * 1000003 + 17,
+            vn + 1,
+            vn,
+            vn + 2,
+            vn + 1,
+            vn + 3,
+            k * 2000003 + 31,
+            vn + 4,
+            vn + 2,
+            vn + 3,
+            vn + 5,
+            vn + 4,
+            vn + 5,
+        );
+        src.push_str(&arm);
+        vn += 6;
+    }
+    src.push_str("b17:\n  ret v7\n");
+
+    for w in 0..2 {
+        let win = w == 1;
+        let mut p = parse_pkg(&src);
+        p.tail = true;
+        let sym = p.find_symbol("dispatch");
+        let mut obj = ob::Obj::new();
+        let mut g = x64gen::Gen::new(&p, &mut obj, win);
+        assert(g.func(sym, false), "x64 dispatch with cjt + symaddr CSE compile failed");
+
+        let mut gdata_rels: usize = 0;
+        let mut tab_rels: usize = 0;
+        let mut tab_upgraded = false;
+        let mut callee_rels: usize = 0;
+        for q in 0..obj.rels.len() {
+            let r = obj.rels[q];
+            let nm = obj.name_of(r.sym);
+            if nm == "gdata" {
+                gdata_rels += 1;
+            } else if nm.starts_with("__sc_tab.") {
+                tab_rels += 1;
+                // Must stay a data-address relocation (`R_PC32`), never a `call` (`R_PLT32`).
+                assert_eq(r.kind, x64::R_PC32);
+                if obj.syms[r.sym as usize].size >= 32 {
+                    tab_upgraded = true;
+                }
+            } else if nm == "callee" {
+                callee_rels += 1;
+            }
+        }
+        assert_eq(gdata_rels, 1usize);
+        assert_eq(tab_rels, 1usize);
+        assert(tab_upgraded, "expected >255B switch to upgrade __sc_tab to 2-byte entries");
+        assert_eq(callee_rels, 32usize);
+    }
+}
+
+// `rgraph::compute` must not propagate caller pressure from `own` bodies to non-`own` (`*__inst.o`)
+// callees or across `own` units so clean builds and TUC-replayed builds produce identical `ipra_avoid`.
+@test
+fn rgraph_own_caller_does_not_leak_avoid_mask_to_non_own_callee() {
+    let src = M"(lir ptr 8
+sym @inst_leaf fn global noinline
+sym @own_same_unit_leaf fn global noinline
+sym @own_hot fn global
+fn @inst_leaf
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 3
+  v2 = add.i64 v0, v1
+  ret v2
+fn @own_same_unit_leaf
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 5
+  v2 = add.i64 v0, v1
+  ret v2
+fn @own_hot
+  sig (i64, i64, i64, i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+  jmp b1(v0)
+b1(v6: i64):
+  v7 = call.i64 @inst_leaf(v6) : (i64) -> i64
+  v8 = call.i64 @own_same_unit_leaf(v7) : (i64) -> i64
+  v9 = add.i64 v8, v1
+  v10 = add.i64 v9, v2
+  v11 = add.i64 v10, v3
+  v12 = add.i64 v11, v4
+  v13 = add.i64 v12, v5
+  v14 = icmp.ult v13, v5
+  br v14, b1(v13), b2
+b2:
+  ret v13
+)";
+    let mut p = parse_pkg(src);
+    let ns = p.syms.len();
+    let s_inst = p.find_symbol("inst_leaf") as usize;
+    let s_same = p.find_symbol("own_same_unit_leaf") as usize;
+    let s_hot = p.find_symbol("own_hot") as usize;
+    p.syms.index_mut(s_inst).pkg_internal = true;
+    p.syms.index_mut(s_inst).unit = 0;
+    p.syms.index_mut(s_inst).own = false;
+    p.syms.index_mut(s_same).pkg_internal = true;
+    p.syms.index_mut(s_same).unit = 0;
+    p.syms.index_mut(s_same).own = true;
+    p.syms.index_mut(s_hot).unit = 0;
+    p.syms.index_mut(s_hot).own = true;
+    fill(&mut p.ipra_owner, ns, 0u32);
+    p.ipra_scc.push(0);
+    p.ipra_scc.push(0);
+    p.ipra_scc.push(1);
+    let mut share_piece = Vector::<bool>::new();
+    share_piece.push(false);
+    let gp_pool: u64 = 0xFE00u64;
+    let fp_pool: u64 = 0x3FFF000000000000u64;
+
+    rgraph::compute(&mut p, gp_pool, fp_pool, 1, &share_piece, 1);
+    assert_eq(p.ipra_avoid[s_inst], 0u64);
+    assert(p.ipra_avoid[s_same] != 0u64, "same-unit own callee keeps top-down avoid_mask");
 }

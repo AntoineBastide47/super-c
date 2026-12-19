@@ -30093,3 +30093,368 @@ b4:
     same_result(&before, &after, "drive", a0, 11);
     same_result(&before, &after, "drive", a1, 0);
 }
+
+// Top-down argument fact propagation must agree between a clean build and a TUC-replayed build
+// where `own` unit 0 is replayed via `lhold`: direct calls from `own` disqualify their non-`own`
+// callee in both builds, while a non-`own` leaf reached only through an inlined non-`own` wrapper
+// stays eligible in both builds even though it appears in `held.emit_refs`.
+@test
+fn top_down_arg_prop_matches_tuc_replay() {
+    let lir_clean = M"(lir ptr 8
+sym @direct_callee fn global noinline
+sym @indirect_leaf fn global noinline
+sym @mid_wrap fn global
+sym @own_caller fn global noinline
+fn @direct_callee
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 100
+  v3 = icmp.uge v0, v2
+  br v3, b1, b2
+b1:
+  v4 = iconst.i64 777
+  ret v4
+b2:
+  v5 = iconst.ptr 0
+  v6 = icmp.eq v1, v5
+  br v6, b3, b4
+b3:
+  v7 = iconst.i64 999
+  ret v7
+b4:
+  v8 = load.i64 v1 align 3
+  v9 = add.i64 v0, v8
+  ret v9
+fn @indirect_leaf
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 100
+  v3 = icmp.uge v0, v2
+  br v3, b1, b2
+b1:
+  v4 = iconst.i64 777
+  ret v4
+b2:
+  v5 = iconst.ptr 0
+  v6 = icmp.eq v1, v5
+  br v6, b3, b4
+b3:
+  v7 = iconst.i64 999
+  ret v7
+b4:
+  v8 = load.i64 v1 align 3
+  v9 = add.i64 v0, v8
+  ret v9
+fn @mid_wrap
+  sig (i64) -> i64
+  slot s0 size 8 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  store v0, v1 align 3
+  v2 = iconst.i64 5
+  v3 = iconst.i64 20
+  v4 = iconst.i64 0
+  v5 = icmp.eq v0, v4
+  br v5, b1, b2
+b1:
+  v6 = call.i64 @indirect_leaf(v2, v1) : (i64, ptr) -> i64
+  ret v6
+b2:
+  v7 = call.i64 @indirect_leaf(v3, v1) : (i64, ptr) -> i64
+  ret v7
+fn @own_caller
+  sig (i64) -> i64
+  slot s0 size 8 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  store v0, v1 align 3
+  v2 = iconst.i64 10
+  v3 = call.i64 @direct_callee(v2, v1) : (i64, ptr) -> i64
+  v4 = call.i64 @mid_wrap(v0) : (i64) -> i64
+  v5 = add.i64 v3, v4
+  ret v5
+)";
+    let mut err = String::new();
+    let mut clean = lparse::parse(lir_clean, &mut err).unwrap();
+    clean.syms.index_mut(clean.find_symbol("direct_callee") as usize).pkg_internal = true;
+    clean.syms.index_mut(clean.find_symbol("indirect_leaf") as usize).pkg_internal = true;
+    clean.syms.index_mut(clean.find_symbol("mid_wrap") as usize).pkg_internal = true;
+    let s_own = clean.find_symbol("own_caller") as usize;
+    clean.syms.index_mut(s_own).unit = 0;
+    clean.syms.index_mut(s_own).own = true;
+    let sealed = Vector::<bool>::new();
+    let cf = lopt::Config { inline: il::SPEED, loops: lu::Budgets { version_checks: u32::MAX }, jobs: 1 };
+    let mut r0 = lrun::Run::new(&mut clean, &sealed, cf);
+    for k in 0..r0.order.len() {
+        r0.job(r0.order[k]);
+    }
+    r0.finish(&mut clean);
+    verified(&clean);
+    let mut want = Vector::<bool>::new();
+    want.push(true);
+    let us = lhold::units(&clean, &want);
+    let mut held0 = lhold::record(&mut clean, &mut r0, &us, 0);
+    let mut w = Writer::new();
+    held0.write(&clean, &mut w);
+    held0.restore(&mut clean);
+    let clean_direct = text_of(&clean, "direct_callee");
+    let clean_leaf = text_of(&clean, "indirect_leaf");
+    // Direct callee of `own` stays unspecialized (matches TUC); indirect non-`own` leaf folds both checks.
+    assert(clean_direct.contains("777") && clean_direct.contains("999"), clean_direct.as_str());
+    assert(!clean_leaf.contains("777") && !clean_leaf.contains("999"), clean_leaf.as_str());
+
+    let lir_inc = M"(lir ptr 8
+sym @direct_callee fn global noinline
+sym @indirect_leaf fn global noinline
+sym @mid_wrap fn global
+sym @own_caller fn global noinline
+fn @direct_callee
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 100
+  v3 = icmp.uge v0, v2
+  br v3, b1, b2
+b1:
+  v4 = iconst.i64 777
+  ret v4
+b2:
+  v5 = iconst.ptr 0
+  v6 = icmp.eq v1, v5
+  br v6, b3, b4
+b3:
+  v7 = iconst.i64 999
+  ret v7
+b4:
+  v8 = load.i64 v1 align 3
+  v9 = add.i64 v0, v8
+  ret v9
+fn @indirect_leaf
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 100
+  v3 = icmp.uge v0, v2
+  br v3, b1, b2
+b1:
+  v4 = iconst.i64 777
+  ret v4
+b2:
+  v5 = iconst.ptr 0
+  v6 = icmp.eq v1, v5
+  br v6, b3, b4
+b3:
+  v7 = iconst.i64 999
+  ret v7
+b4:
+  v8 = load.i64 v1 align 3
+  v9 = add.i64 v0, v8
+  ret v9
+fn @mid_wrap
+  sig (i64) -> i64
+  slot s0 size 8 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  store v0, v1 align 3
+  v2 = iconst.i64 5
+  v3 = iconst.i64 20
+  v4 = iconst.i64 0
+  v5 = icmp.eq v0, v4
+  br v5, b1, b2
+b1:
+  v6 = call.i64 @indirect_leaf(v2, v1) : (i64, ptr) -> i64
+  ret v6
+b2:
+  v7 = call.i64 @indirect_leaf(v3, v1) : (i64, ptr) -> i64
+  ret v7
+)";
+    let mut inc = lparse::parse(lir_inc, &mut err).unwrap();
+    inc.syms.index_mut(inc.find_symbol("direct_callee") as usize).pkg_internal = true;
+    inc.syms.index_mut(inc.find_symbol("indirect_leaf") as usize).pkg_internal = true;
+    inc.syms.index_mut(inc.find_symbol("mid_wrap") as usize).pkg_internal = true;
+    let rec = lhold::read(&w.buf, 8, null).unwrap();
+    lhold::add(&mut inc, 0, &rec);
+    let mut r1 = lrun::Run::new(&mut inc, &sealed, cf);
+    for k in 0..r1.order.len() {
+        r1.job(r1.order[k]);
+    }
+    r1.finish(&mut inc);
+    assert_eq(text_of(&inc, "direct_callee").as_str(), clean_direct.as_str());
+    assert_eq(text_of(&inc, "indirect_leaf").as_str(), clean_leaf.as_str());
+}
+
+// Top-down `pre_rare_callees` must agree between a clean build and a TUC-replayed build: a non-`own`
+// callee called from a cold block of an `own` caller cannot be marked `pre_rare` (the `own` caller
+// is absent on TUC replay), while a non-`own` callee called only from cold non-`own` blocks stays
+// `pre_rare` in both builds.
+@test
+fn top_down_pre_rare_matches_tuc_replay() {
+    let lir_clean = M"(lir ptr 8
+sym @from_own fn global noinline
+sym @from_non_own fn global noinline
+sym @own_cold fn global noinline
+sym @non_own_cold fn global noinline
+fn @from_own
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = iconst.i64 0
+  jmp b1(v1, v1)
+b1(v2: i64, v3: i64):
+  v4 = iconst.i64 8
+  v5 = icmp.ult v2, v4
+  br v5, b2, b3
+b2:
+  v6 = ptradd v0, v2 * 8
+  v7 = load.i64 v6 align 8
+  v8 = add.i64 v3, v7
+  v9 = iconst.i64 1
+  v10 = add.i64 v2, v9
+  jmp b1(v10, v8)
+b3:
+  ret v3
+fn @from_non_own
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = iconst.i64 0
+  jmp b1(v1, v1)
+b1(v2: i64, v3: i64):
+  v4 = iconst.i64 8
+  v5 = icmp.ult v2, v4
+  br v5, b2, b3
+b2:
+  v6 = ptradd v0, v2 * 8
+  v7 = load.i64 v6 align 8
+  v8 = add.i64 v3, v7
+  v9 = iconst.i64 1
+  v10 = add.i64 v2, v9
+  jmp b1(v10, v8)
+b3:
+  ret v3
+fn @own_cold
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 0
+  v3 = icmp.eq v0, v2
+  br v3, b1, b2
+b1: cold
+  v4 = call.i64 @from_own(v1) : (ptr) -> i64
+  ret v4
+b2:
+  ret v2
+fn @non_own_cold
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 0
+  v3 = icmp.eq v0, v2
+  br v3, b1, b2
+b1: cold
+  v4 = call.i64 @from_non_own(v1) : (ptr) -> i64
+  ret v4
+b2:
+  ret v2
+)";
+    let mut err = String::new();
+    let mut clean = lparse::parse(lir_clean, &mut err).unwrap();
+    clean.syms.index_mut(clean.find_symbol("from_own") as usize).pkg_internal = true;
+    clean.syms.index_mut(clean.find_symbol("from_non_own") as usize).pkg_internal = true;
+    let s_own = clean.find_symbol("own_cold") as usize;
+    clean.syms.index_mut(s_own).unit = 0;
+    clean.syms.index_mut(s_own).own = true;
+    let sealed = Vector::<bool>::new();
+    let cf = lopt::Config {
+        inline: il::SPEED,
+        loops: lu::Budgets {
+            peel: 64,
+            partial: 0,
+            version: 0,
+            version_checks: 0,
+            unswitch: 0,
+            rotate: 0,
+            vector: 0,
+            interleave: 0,
+            fin: 0,
+        },
+        jobs: 1,
+    };
+    let mut r0 = lrun::Run::new(&mut clean, &sealed, cf);
+    for k in 0..r0.order.len() {
+        r0.job(r0.order[k]);
+    }
+    r0.finish(&mut clean);
+    verified(&clean);
+    let mut want = Vector::<bool>::new();
+    want.push(true);
+    let us = lhold::units(&clean, &want);
+    let mut held0 = lhold::record(&mut clean, &mut r0, &us, 0);
+    let mut w = Writer::new();
+    held0.write(&clean, &mut w);
+    held0.restore(&mut clean);
+    let clean_from_own = text_of(&clean, "from_own");
+    let clean_from_non_own = text_of(&clean, "from_non_own");
+    assert(!clean_from_own.contains("icmp.ult"), clean_from_own.as_str());
+    assert(clean_from_non_own.contains("icmp.ult"), clean_from_non_own.as_str());
+
+    let lir_inc = M"(lir ptr 8
+sym @from_own fn global noinline
+sym @from_non_own fn global noinline
+sym @own_cold fn global noinline
+sym @non_own_cold fn global noinline
+fn @from_own
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = iconst.i64 0
+  jmp b1(v1, v1)
+b1(v2: i64, v3: i64):
+  v4 = iconst.i64 8
+  v5 = icmp.ult v2, v4
+  br v5, b2, b3
+b2:
+  v6 = ptradd v0, v2 * 8
+  v7 = load.i64 v6 align 8
+  v8 = add.i64 v3, v7
+  v9 = iconst.i64 1
+  v10 = add.i64 v2, v9
+  jmp b1(v10, v8)
+b3:
+  ret v3
+fn @from_non_own
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = iconst.i64 0
+  jmp b1(v1, v1)
+b1(v2: i64, v3: i64):
+  v4 = iconst.i64 8
+  v5 = icmp.ult v2, v4
+  br v5, b2, b3
+b2:
+  v6 = ptradd v0, v2 * 8
+  v7 = load.i64 v6 align 8
+  v8 = add.i64 v3, v7
+  v9 = iconst.i64 1
+  v10 = add.i64 v2, v9
+  jmp b1(v10, v8)
+b3:
+  ret v3
+fn @non_own_cold
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 0
+  v3 = icmp.eq v0, v2
+  br v3, b1, b2
+b1: cold
+  v4 = call.i64 @from_non_own(v1) : (ptr) -> i64
+  ret v4
+b2:
+  ret v2
+)";
+    let mut inc = lparse::parse(lir_inc, &mut err).unwrap();
+    inc.syms.index_mut(inc.find_symbol("from_own") as usize).pkg_internal = true;
+    inc.syms.index_mut(inc.find_symbol("from_non_own") as usize).pkg_internal = true;
+    let rec = lhold::read(&w.buf, 8, null).unwrap();
+    lhold::add(&mut inc, 0, &rec);
+    let mut r1 = lrun::Run::new(&mut inc, &sealed, cf);
+    for k in 0..r1.order.len() {
+        r1.job(r1.order[k]);
+    }
+    r1.finish(&mut inc);
+    assert_eq(text_of(&inc, "from_own").as_str(), clean_from_own.as_str());
+    assert_eq(text_of(&inc, "from_non_own").as_str(), clean_from_non_own.as_str());
+}

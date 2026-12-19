@@ -217,12 +217,13 @@ const fn narrow_mask(t: u8) u32 {
 pub(package) fn compute_pkg_mv(pkg: &Package, out: &mut Vector<bool>) {
     out.truncate(0);
     out.resize_default(pkg.syms.len());
+    let nb = pkg.held_bodies();
     let mut dsg = wa::WSig::new();
     let mut csg = wa::WSig::new();
     let mut any_mv = false;
     for s in 0..pkg.syms.len() {
         let y = pkg.syms[s];
-        if y.kind == SK_FUNC && y.def != NONE && !y.ext && !y.used && y.sect == NONE && (y.linkage == SL_LOCAL || y.unit == NONE && (y.pkg_internal || y.internal)) {
+        if y.kind == SK_FUNC && y.def != NONE && y.def as usize < nb && !y.ext && !y.used && y.sect == NONE && (y.linkage == SL_LOCAL || y.unit == NONE && (y.pkg_internal || y.internal)) {
             let cb = &pkg.bodies[y.def as usize];
             if !cb.naked && !cb.tail_call && cb.sig != NONE {
                 wa::classify_mv(cb, cb.sig, pkg.vec_regs, true, &mut dsg);
@@ -234,22 +235,30 @@ pub(package) fn compute_pkg_mv(pkg: &Package, out: &mut Vector<bool>) {
         }
     }
     if any_mv {
+        let owner = pkg.body_owners();
         for r in 0..pkg.relocs.len() {
             out[pkg.relocs[r].sym as usize] = false;
         }
         for c in 0..pkg.held.emit_refs.len() {
             out[pkg.held.emit_refs[c] as usize] = false;
         }
-        for bi in 0..pkg.bodies.len() {
+        for c in 0..pkg.held.pm_calls.len() {
+            out[pkg.held.pm_calls[c] as usize] = false;
+        }
+        for bi in 0..nb {
+            let caller_own = owner[bi] != NONE && pkg.syms[owner[bi] as usize].own;
             let cb = &pkg.bodies[bi];
+            let mut has_asm = false;
             for j in 0..cb.insts.len() {
                 let t = cb.insts[j];
-                if t.op == O_SYMADDR {
+                if t.op == O_ASM {
+                    has_asm = true;
+                } else if t.op == O_SYMADDR {
                     out[cb.syms[t.a as usize] as usize] = false;
                 } else if t.op == O_CALL {
                     let ps = cb.syms[t.a as usize] as usize;
                     if out[ps] {
-                        if cb.tail_call {
+                        if cb.tail_call || caller_own && pkg.syms[ps].linkage != SL_LOCAL {
                             out[ps] = false;
                         } else {
                             wa::classify_mv(cb, t.b, pkg.vec_regs, true, &mut csg);
@@ -264,6 +273,11 @@ pub(package) fn compute_pkg_mv(pkg: &Package, out: &mut Vector<bool>) {
                             }
                         }
                     }
+                }
+            }
+            if has_asm {
+                for x in 0..cb.syms.len() {
+                    out[cb.syms[x] as usize] = false;
                 }
             }
         }
