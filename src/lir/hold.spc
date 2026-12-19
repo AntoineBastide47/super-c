@@ -759,8 +759,8 @@ pub(package) fn add(pk: &mut Package, unit: u32, rec: &Rec) {
 /// Per unit `u` that `want` marks, into `outs[u]`, the record a build without the LIR optimizer keeps of
 /// the unit (`add_defs`): the symbols it defines with the facts the other units' code reads of them
 /// (`chash::sym_ref`, `Package::defines`): its count, then per symbol its kind, linkage, flags (bit 0
-/// `Sym.used`, bit 1 `Sym.ext`, bit 3 `Sym.pkg_internal`, bit 4 `Sym.cold`), spelling and section spelling
-/// (length all ones for its kind's).
+/// `Sym.used`, bit 1 `Sym.ext`, bit 3 `Sym.pkg_internal`, bit 4 `Sym.cold`, bit 5 `Sym.no_retain`),
+/// spelling and section spelling (length all ones for its kind's).
 pub(package) fn defs(pk: &Package, want: &Vector<bool>, outs: &mut Vector<String>) {
     outs.truncate(0);
     outs.resize_default(want.len());
@@ -842,7 +842,7 @@ fn def_walk<F: fn(u8, u8, u8, str, str)>(img: str, f: F) bool {
         }
         let kind = img.byte_at(at);
         let linkage = img.byte_at(at + 1);
-        let fl = img.byte_at(at + 2) & 27;
+        let fl = img.byte_at(at + 2) & 59;
         at += 3;
         let nl = def_r32(img, &mut at);
         if nl == NONE || at + nl as usize > img.len() {

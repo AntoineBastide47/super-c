@@ -124,8 +124,6 @@ extend Run {
     pub(package) fn new(pk: &mut Package, sealed: &Vector<bool>, cf: Config) Run {
         direct_calls(pk);
         specialize(pk);
-        let mut no_fin = Vector::<Option<Box<Body>>>::new();
-        dead_args(pk, &mut no_fin, pk.held_bodies());
         // The jobs hold the bodies for the whole phase: in a table of about their count (the merges reserve
         // it, `lir_reserve`), not one that grew by doubling.
         let mut bodies = replace(&mut pk.bodies, Vector::<Body>::new());
@@ -1551,7 +1549,40 @@ extend Run {
         // The calls through a method a constant table holds (`fold_ptr`): the jobs, which ran at once, did
         // not read another body's signature.
         direct_calls(pk);
-        dead_args(pk, finals, self.held as usize);
+        // Post-inlining DAE in a bounded fixpoint loop so pass-through non-`own` dead-arg chains
+        // collapse while clean and TUC-replayed builds see identical post-inlining `own` references.
+        let mut dae_touched = Vector::<u32>::new();
+        let mut dae_pass = Vector::<u32>::new();
+        for _ in 0..4 {
+            dae_pass.truncate(0);
+            dead_args(pk, finals, self.held as usize, &mut dae_pass);
+            if dae_pass.len() == 0 {
+                break;
+            }
+            dae_touched.extend_copy(&dae_pass);
+        }
+        if dae_touched.len() != 0 {
+            let mut seen_m = Vector::<bool>::new();
+            let mut seen_f = Vector::<bool>::new();
+            seen_m.resize_default(pk.bodies.len());
+            seen_f.resize_default(finals.len());
+            for q in 0..dae_touched.len() {
+                let tag = dae_touched[q];
+                let k = (tag & 0x7FFFFFFFu32) as usize;
+                if k < pk.bodies.len() && !seen_m[k] {
+                    seen_m[k] = true;
+                    let mut body = replace(pk.bodies.index_mut(k), Body::empty());
+                    sc.o.renumber(pk, &mut body);
+                    *pk.bodies.index_mut(k) = body;
+                }
+                if (tag & 0x80000000u32) != 0 && k < finals.len() && !seen_f[k] {
+                    seen_f[k] = true;
+                    if let Some(fb) = finals.index_mut(k) {
+                        sc.o.renumber(pk, fb.deref_mut());
+                    }
+                }
+            }
+        }
         // Sync updated `Sym.wargs` back to `self.wargs` after post-opt DAE parameter compaction.
         for s in 0..pk.syms.len() {
             let y = pk.syms[s];

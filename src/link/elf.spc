@@ -1698,10 +1698,11 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     }
     role(l, O_DYNAMIC, ".dynamic", SHT_DYNAMIC, SHF_ALLOC | SHF_WRITE, 440);
     role(l, O_GOT, ".got", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 450);
-    // `_start` leads the code.
+    // `_start` leads the code. On arm64 executables, align `.text` to a cache line so 56-byte
+    // `_start` never straddles a 64-byte line or 4096-byte page boundary (`keep_code` pads inputs).
     let text = l.o[O_TEXT] as usize;
     l.osecs.index_mut(text).size = ast::pick(l.shared, 0u64, start_size(l.a64));
-    l.osecs.index_mut(text).align = 16;
+    l.osecs.index_mut(text).align = ast::pick(l.a64 && !l.shared, lu::KEEP_LINE, 16u64);
     let mut has_eh = false;
     // The last input's output section and its name: the next input of that name joins it.
     let mut prev = String::new();

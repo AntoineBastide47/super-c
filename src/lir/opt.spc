@@ -2037,7 +2037,7 @@ extend Opt {
     }
 
     // The rebuild of a body a transform outside the walk changed, which reads the block map alone (`fresh`).
-    fn renumber(self: &mut Self, pk: &Package, b: &mut Body) {
+    pub(package) fn renumber(self: &mut Self, pk: &Package, b: &mut Body) {
         self.forget();
         self.tables(pk, b, K_GRAPH);
         self.fresh(b);
@@ -41821,9 +41821,16 @@ const fn dae_scan_body(
 }
 
 /// Dead-Argument Elimination (DAE): drop parameters with zero uses from non-`own` `pkg_internal`,
-/// `internal`, or `SL_LOCAL` functions whose address is never taken and whose direct callers are all
-/// non-`own`, rewriting both the callee and all direct call sites identically with or without TUC.
-pub(package) fn dead_args(pk: &mut Package, finals: &mut Vector<Option<Box<Body>>>, held: usize) {
+/// `internal`, or `SL_LOCAL` functions whose address is never taken and whose post-inlining callers
+/// are all non-`own`, rewriting both the callee and all direct call sites identically with or
+/// without TUC. Must run post-inlining (`Run::finish`) so clean builds and TUC-replayed builds see
+/// the exact same post-inlining `own` references (`pk.bodies`/`finals` vs `pk.held`).
+pub(package) fn dead_args(
+    pk: &mut Package,
+    finals: &mut Vector<Option<Box<Body>>>,
+    held: usize,
+    touched: &mut Vector<u32>,
+) {
     let ns = pk.syms.len();
     if ns == 0 || held == 0 {
         return;
@@ -41877,8 +41884,19 @@ pub(package) fn dead_args(pk: &mut Package, finals: &mut Vector<Option<Box<Body>
     }
     for k in held..pk.bodies.len() {
         let b = &pk.bodies[k];
-        for x in 0..b.syms.len() {
-            inelig[b.syms[x] as usize] = true;
+        let mut has_asm = false;
+        for i in 0..b.insts.len() {
+            let t = b.insts[i];
+            if t.op == O_CALL || t.op == O_SYMADDR {
+                inelig[b.syms[t.a as usize] as usize] = true;
+            } else if t.op == O_ASM {
+                has_asm = true;
+            }
+        }
+        if has_asm {
+            for x in 0..b.syms.len() {
+                inelig[b.syms[x] as usize] = true;
+            }
         }
     }
     for q in 0..pk.held.emit_refs.len() {
@@ -41927,6 +41945,7 @@ pub(package) fn dead_args(pk: &mut Package, finals: &mut Vector<Option<Box<Body>
     }
     // Rewrite direct call sites first (before callee signatures change).
     for k in 0..held {
+        let mut hit_main = false;
         let b = pk.bodies.index_mut(k);
         for i in 0..b.insts.len() {
             let t = b.insts[i];
@@ -41934,9 +41953,11 @@ pub(package) fn dead_args(pk: &mut Package, finals: &mut Vector<Option<Box<Body>
                 let m = drops[b.syms[t.a as usize] as usize];
                 if m != 0 {
                     retarget_dae(b, i as u32, m);
+                    hit_main = true;
                 }
             }
         }
+        let mut hit_fin = false;
         if k < finals.len() {
             if let Some(fb) = finals.index_mut(k) {
                 let f = fb.deref_mut();
@@ -41946,10 +41967,14 @@ pub(package) fn dead_args(pk: &mut Package, finals: &mut Vector<Option<Box<Body>
                         let m = drops[f.syms[t.a as usize] as usize];
                         if m != 0 {
                             retarget_dae(f, i as u32, m);
+                            hit_fin = true;
                         }
                     }
                 }
             }
+        }
+        if hit_main || hit_fin {
+            touched.push(k as u32 | ast::pick(hit_fin, 0x80000000u32, 0u32));
         }
     }
     // Rewrite each callee body and update its `Sym` parameter bitmasks/spans.

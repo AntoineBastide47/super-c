@@ -10991,14 +10991,14 @@ b0(v0: ptr):
 @test
 fn atomic_rmw_in_large_frame_preserves_address_register() {
     let lir = M"(lir ptr 8
-sym @clobber fn extern
+sym @clobber fn global
 sym @set_bit fn global
 fn @set_bit
   sig (ptr, i64) -> i64
-  slot s0 36864 align 8
+  slot s0 size 36864 align 3
 b0(v0: ptr, v1: i64):
   v2 = slotaddr s0
-  v3 = call @clobber(v2, v1) -> i64
+  v3 = call.i64 @clobber(v2, v1) : (ptr, i64) -> i64
   v4 = armw.or.i64 v1, v0+8 release
   v5 = add.i64 v4, v3
   ret v5

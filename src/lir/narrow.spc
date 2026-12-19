@@ -16,7 +16,7 @@ import lir::verify as lv;
 import ast::ast as ast;
 
 // Fixed-point iteration caps: fast O(N) bounded convergence.
-const FIXPOINT_ITERS: u32 = 6;
+const FIXPOINT_ITERS: u32 = 8;
 const WIDEN_AFTER: u32 = 3;
 // Maximum branch-condition conjunction depth inspected for `O_ASSUME` / `O_BR` refinement.
 const COND_DEPTH: u32 = 4;
@@ -508,33 +508,43 @@ const fn refine_cmp(ty: u8, cc: u16, rx: Range, ry: Range) Range {
     if cc == C_SLT {
         if ry.s_ok && ry.shi > i64::MIN {
             let hi = ry.shi - 1;
-            if !out.s_ok || hi < out.shi {
+            if out.s_ok {
+                if hi < out.shi {
+                    out.shi = hi;
+                }
+            } else if out.u_ok && hi >= 0 {
                 out.s_ok = true;
+                out.slo = out.ulo.min(i64::MAX as u64) as i64;
                 out.shi = hi;
             }
         }
         return r_tighten(ty, out);
     }
     if cc == C_SLE {
-        if ry.s_ok && (!out.s_ok || ry.shi < out.shi) {
-            out.s_ok = true;
-            out.shi = ry.shi;
+        if ry.s_ok {
+            if out.s_ok {
+                if ry.shi < out.shi {
+                    out.shi = ry.shi;
+                }
+            } else if out.u_ok && ry.shi >= 0 {
+                out.s_ok = true;
+                out.slo = out.ulo.min(i64::MAX as u64) as i64;
+                out.shi = ry.shi;
+            }
         }
         return r_tighten(ty, out);
     }
     if cc == C_SGT {
         if ry.s_ok && ry.slo < i64::MAX {
             let lo = ry.slo + 1;
-            if !out.s_ok || lo > out.slo {
-                out.s_ok = true;
+            if out.s_ok && lo > out.slo {
                 out.slo = lo;
             }
         }
         return r_tighten(ty, out);
     }
     if cc == C_SGE {
-        if ry.s_ok && (!out.s_ok || ry.slo > out.slo) {
-            out.s_ok = true;
+        if ry.s_ok && out.s_ok && ry.slo > out.slo {
             out.slo = ry.slo;
         }
         return r_tighten(ty, out);
@@ -789,6 +799,7 @@ pub(package) struct Narrow {
     // Rebuild value maps (new value at `want_ty[x]`).
     val_n: Vector<Value>,
     // Temporary buffers.
+    hdr_old: Vector<Range>,
     edge_args: Vector<Value>,
     types_tmp: Vector<u8>,
     edges_tmp: Vector<u32>,
@@ -829,6 +840,7 @@ extend Narrow {
             slot_of: Vector::<u32>::new(),
             slots: Vector::<SlotInfo>::new(),
             val_n: Vector::<Value>::new(),
+            hdr_old: Vector::<Range>::new(),
             edge_args: Vector::<Value>::new(),
             types_tmp: Vector::<u8>::new(),
             edges_tmp: Vector::<u32>::new(),
@@ -855,8 +867,11 @@ extend Narrow {
     // Read the refined range of `v` valid at instruction `at_inst` inside block `k`
     // (use `NONE` when querying at block terminator / outgoing edges).
     const fn range_at(self: &Self, b: &Body, k: u32, at_inst: u32, v: Value, idom: []u32) Range {
-        if v == VNONE || (v & VFLAG) != 0 {
+        if v == VNONE {
             return r_bottom();
+        }
+        if (v & VFLAG) != 0 {
+            return Range { known: true, u_ok: true, s_ok: true, ulo: 0, uhi: 1, slo: 0, shi: 1 };
         }
         let ty = b.type_of(v);
         if !is_narrow_int(ty) {
@@ -1667,13 +1682,17 @@ extend Narrow {
                 if let Some(bg) = back_guarded_hi {
                     let mut comb = r_join(ty, init, bg);
                     if step_val > 0 && init.u_ok && bg.u_ok && bg.uhi <= um {
-                        comb.u_ok = true;
-                        comb.ulo = init.ulo;
-                        comb.uhi = init.uhi.max(bg.uhi);
-                        comb = r_tighten(ty, comb);
+                        let k = step_val as u64;
+                        let no_wrap = k <= um && init.uhi <= um - k && bg.uhi <= um - k;
+                        if no_wrap {
+                            comb.u_ok = true;
+                            comb.ulo = init.ulo;
+                            comb.uhi = init.uhi.max(bg.uhi);
+                            comb = r_tighten(ty, comb);
+                        }
                         self.ranges[self.vix(p)] = r_meet(ty, self.ranges[self.vix(p)], comb);
-                        if all_strict && comb.uhi >= init.ulo {
-                            let d = (comb.uhi - init.ulo) / step_val as u64;
+                        if no_wrap && all_strict && comb.uhi >= init.ulo {
+                            let d = (comb.uhi - init.ulo) / k;
                             if d < MAX_TRIP_BOUND {
                                 let trips = d + 1;
                                 if self.trip_max[h as usize] == 0 || trips < self.trip_max[h as usize] {
@@ -1682,10 +1701,13 @@ extend Narrow {
                             }
                         }
                     } else if step_val > 0 && init.s_ok && bg.s_ok && bg.shi <= smx {
-                        comb.s_ok = true;
-                        comb.slo = init.slo;
-                        comb.shi = init.shi.max(bg.shi);
-                        comb = r_tighten(ty, comb);
+                        let no_wrap = step_val <= smx && init.shi <= smx - step_val && bg.shi <= smx - step_val;
+                        if no_wrap {
+                            comb.s_ok = true;
+                            comb.slo = init.slo;
+                            comb.shi = init.shi.max(bg.shi);
+                            comb = r_tighten(ty, comb);
+                        }
                         self.ranges[self.vix(p)] = r_meet(ty, self.ranges[self.vix(p)], comb);
                     }
                 }
@@ -1825,7 +1847,7 @@ extend Narrow {
         }
     }
 
-    // Forward whole-body interval analysis.
+    // Forward whole-body interval analysis. Returns `true` when the fixed point converged.
     fn analyze(
         self: &mut Self,
         b: &Body,
@@ -1837,7 +1859,7 @@ extend Narrow {
         idom: []u32,
         has_csum: []bool,
         csums: []BodySum,
-    ) {
+    ) bool {
         let ni = b.insts.len();
         let npar = b.params.len();
         let nb = b.blocks.len();
@@ -1896,6 +1918,7 @@ extend Narrow {
         }
 
         // Fixed-point RPO sweeps.
+        let mut converged = false;
         for iter in 0..FIXPOINT_ITERS {
             let mut changed = false;
             fill(&mut self.ref_start, nb, 0u32);
@@ -1957,6 +1980,13 @@ extend Narrow {
                 // Join incoming edge arguments for non-entry block parameters.
                 if k != 0 && bk.param_len != 0 {
                     let is_hdr = inner[k as usize] == k;
+                    let bound_hdr = is_hdr && iter >= 1;
+                    if bound_hdr {
+                        self.hdr_old.truncate(0);
+                        for q in 0..bk.param_len as u32 {
+                            self.hdr_old.push(self.ranges[ni + (bk.param_start + q) as usize]);
+                        }
+                    }
                     for q in 0..bk.param_len as u32 {
                         let p = bk.param_start + q;
                         let ty = b.params[p as usize];
@@ -1994,12 +2024,19 @@ extend Narrow {
                         };
                         if nxt != old {
                             self.ranges[ni + p as usize] = nxt;
-                            changed = true;
+                            if !bound_hdr {
+                                changed = true;
+                            }
                         }
                     }
                     // Apply loop-header IV & counted accumulator bounds on headers (once every block ran).
-                    if is_hdr && iter >= 1 {
+                    if bound_hdr {
                         self.bound_loop_header(b, k, pred_at, preds, inner, lparent, idom);
+                        for q in 0..bk.param_len as u32 {
+                            if self.ranges[ni + (bk.param_start + q) as usize] != self.hdr_old[q as usize] {
+                                changed = true;
+                            }
+                        }
                     }
                 }
 
@@ -2023,9 +2060,11 @@ extend Narrow {
                 self.ref_end[k as usize] = self.refs.len() as u32;
             }
             if !changed {
+                converged = true;
                 break;
             }
         }
+        return converged;
     }
 
     // Mark `O_SECRET`-tainted SSA values (stopped at `O_PUBLIC`) so constant-time values are never narrowed.
@@ -3125,6 +3164,11 @@ extend Narrow {
         if type_bytes(cur_ty, 8) > type_bytes(tw, 8) {
             return rb::un(b, out, i, O_TRUNC, tw, nv);
         }
+        if self.want_ty[x] != T_NONE && type_bytes(tw, 8) > type_bytes(b.type_of(v), 8) && self.want_mode[x] != fallback_mode {
+            let v_orig = self.read_orig(b, out, i, v);
+            let ext2 = ast::pick(fallback_mode == MODE_U, O_ZEXT, O_SEXT);
+            return rb::un(b, out, i, ext2, tw, v_orig);
+        }
         let m = ast::pick(self.want_ty[x] != T_NONE, self.want_mode[x], fallback_mode);
         let ext = ast::pick(m == MODE_U, O_ZEXT, O_SEXT);
         return rb::un(b, out, i, ext, tw, nv);
@@ -3502,7 +3546,9 @@ extend Narrow {
         if !has_int {
             return false;
         }
-        self.analyze(b, order, pred_at, preds, inner, lparent, idom, has_csum, csums);
+        if !self.analyze(b, order, pred_at, preds, inner, lparent, idom, has_csum, csums) {
+            return false;
+        }
         self.mark_secrets(b, order);
         if allow_vec_narrow {
             self.mark_vec_loops(b, order, inner, lparent);

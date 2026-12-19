@@ -404,6 +404,9 @@ sym @wrap_add fn global
 sym @secret_val fn global
 sym @escaped_slot fn global
 sym @unprofitable_scalar_add fn global
+sym @vflag_carry_join fn global
+sym @signed_narrow_zext fn global
+sym @i128_one_sided_slt fn global
 fn @exceeds_u16
   sig (i32, i32) -> i32
   range p0 u 0 65536
@@ -453,6 +456,46 @@ fn @unprofitable_scalar_add
 b0(v0: i32, v1: i32):
   v2 = add.i32 v0, v1
   ret v2
+fn @vflag_carry_join
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp.eq v1, v2
+  br v3, b2(v2), b1
+b1:
+  v4, v5 = addo.u.i64 v0, v1
+  v6 = zext.i64 v5
+  v7 = add.i64 v4, v6
+  jmp b2(v7)
+b2(v8: i64):
+  v9 = iconst.i64 1
+  v10 = or.i64 v1, v9
+  v11 = udiv.i64 v8, v10
+  ret v11
+fn @signed_narrow_zext
+  sig (i16) -> i64
+  range p0 s -10 10
+b0(v0: i16):
+  v1 = iconst.i16 1
+  v2 = add.i16 v0, v1
+  v3 = zext.i64 v2
+  v4 = iconst.i64 3
+  v5 = udiv.i64 v3, v4
+  ret v5
+fn @i128_one_sided_slt
+  sig (i128, i128) -> i128
+b0(v0: i128, v1: i128):
+  v2 = iconst.i64 10
+  v3 = sext.i128 v2
+  v4 = icmp.slt v0, v3
+  br v4, b1, b2
+b1:
+  v5 = iconst.i64 3
+  v6 = sext.i128 v5
+  v7 = sdiv.i128 v0, v6
+  ret v7
+b2:
+  ret v1
 )";
     let (before, after) = opt_plain(src);
     let p_ex = print_fn(&after, "exceeds_u16");
@@ -461,6 +504,8 @@ b0(v0: i32, v1: i32):
     let p_sc = print_fn(&after, "secret_val");
     let p_es = print_fn(&after, "escaped_slot");
     let p_un = print_fn(&after, "unprofitable_scalar_add");
+    let p_vf = print_fn(&after, "vflag_carry_join");
+    let p_i128 = print_fn(&after, "i128_one_sided_slt");
 
     assert(p_ex.as_str().find("udiv.i32") >= 0, p_ex.as_str());
     assert(p_sm.as_str().find("sdiv.i32") >= 0, p_sm.as_str());
@@ -468,6 +513,8 @@ b0(v0: i32, v1: i32):
     assert(p_sc.as_str().find("add.i32") >= 0, p_sc.as_str());
     assert(p_es.as_str().find("slot s0 size 32") >= 0, p_es.as_str());
     assert(p_un.as_str().find("trunc.") < 0, p_un.as_str());
+    assert(p_vf.as_str().find("udiv.i64") >= 0, p_vf.as_str());
+    assert(p_i128.as_str().find("sdiv.i128") >= 0, p_i128.as_str());
 
     // Constant-time checker must still report zero violations on `secret_val`.
     let mut chk = lct::Check::new();
@@ -480,6 +527,9 @@ b0(v0: i32, v1: i32):
     same_eval(&before, &after, "exceeds_u16", [65536, 2], 32768);
     same_eval(&before, &after, "smin_div_neg1", [((-32768i32) as u32) as u64, ((-1i32) as u32) as u64], 32768);
     same_eval(&before, &after, "wrap_add", [40000, 40000], 2);
+    same_eval(&before, &after, "vflag_carry_join", [5000000000000000000u64, 100u64], 49504950495049505u64);
+    same_eval(&before, &after, "vflag_carry_join", [18446744073709551615u64, 11u64], 1u64);
+    same_eval(&before, &after, "signed_narrow_zext", [((-2i16) as u16) as u64], 21845u64);
 }
 
 // Single batched end-to-end Super-C program verified debug vs release and inspected via `SC_LIR_PRINT`,

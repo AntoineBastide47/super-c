@@ -24795,6 +24795,76 @@ b0(v0: i64, v1: i64, v2: i64):
     same_result(&before, &after, "drive", args, 17);
 }
 
+// Regression: when an `own` body inlines a non-`own` wrapper that calls a non-`own` `noinline` leaf
+// with a dead parameter, DAE must NOT strip the leaf's parameter (a clean build and a TUC-replayed
+// build where the `own` unit emits the post-inlining call into `held.emit_refs` must agree on the
+// leaf's signature). Meanwhile, a purely non-`own` transitive dead-arg chain still collapses.
+@test
+fn dead_argument_elimination_matches_tuc_after_inlining_into_own() {
+    let lir = M"(lir ptr 8
+sym @leaf fn global noinline
+sym @wrap fn global
+sym @own_caller fn global noinline
+sym @deep fn global noinline
+sym @mid fn global noinline
+sym @drive_chain fn global
+fn @leaf
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = add.i64 v0, v2
+  ret v3
+fn @wrap
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = call.i64 @leaf(v0, v1, v2) : (i64, i64, i64) -> i64
+  ret v3
+fn @own_caller
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = call.i64 @wrap(v0, v1, v2) : (i64, i64, i64) -> i64
+  ret v3
+fn @deep
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = add.i64 v0, v2
+  ret v3
+fn @mid
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = call.i64 @deep(v0, v1, v2) : (i64, i64, i64) -> i64
+  ret v3
+fn @drive_chain
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = call.i64 @mid(v0, v1, v2) : (i64, i64, i64) -> i64
+  ret v3
+)";
+    let mut err = String::new();
+    let before = lparse::parse(lir, &mut err).unwrap();
+    let mut clean = lparse::parse(lir, &mut err).unwrap();
+    clean.syms.index_mut(clean.find_symbol("leaf") as usize).pkg_internal = true;
+    clean.syms.index_mut(clean.find_symbol("wrap") as usize).pkg_internal = true;
+    clean.syms.index_mut(clean.find_symbol("own_caller") as usize).own = true;
+    clean.syms.index_mut(clean.find_symbol("deep") as usize).pkg_internal = true;
+    clean.syms.index_mut(clean.find_symbol("mid") as usize).pkg_internal = true;
+    let none = Vector::<bool>::new();
+    let bu = lu::Budgets { version_checks: u32::MAX };
+    lrun::optimize(&mut clean, &none, lopt::Config { inline: il::SPEED, loops: bu });
+    verified(&clean);
+    assert(text_of(&clean, "leaf").contains("sig (i64, i64, i64) -> i64"), text_of(&clean, "leaf").as_str());
+    assert(
+        text_of(&clean, "own_caller").contains("call.i64 @leaf(") && text_of(&clean, "own_caller").contains(
+            ": (i64, i64, i64) -> i64",
+        ),
+        text_of(&clean, "own_caller").as_str(),
+    );
+    assert(text_of(&clean, "deep").contains("sig (i64, i64) -> i64"), text_of(&clean, "deep").as_str());
+    assert(text_of(&clean, "mid").contains("sig (i64, i64) -> i64"), text_of(&clean, "mid").as_str());
+    let args: []u64 = [10, 99, 7];
+    same_result(&before, &clean, "own_caller", args, 17);
+    same_result(&before, &clean, "drive_chain", args, 17);
+}
+
 // Relaxed `IL_SOLE` inlines a sole-caller `pkg_internal` helper called in a warm non-entry block of a
 // large caller (`!c_small`, e.g. after a guard branch in `b0`, matching `sort_pdq` -> `sort_partition_by`).
 @test
@@ -27134,6 +27204,7 @@ fn defs_and_absorb_preserve_cold_abi() {
     def_pk.syms.index_mut(cs as usize).unit = 0;
     def_pk.syms.index_mut(cs as usize).cold = true;
     def_pk.syms.index_mut(cs as usize).pkg_internal = true;
+    def_pk.syms.index_mut(cs as usize).no_retain = true;
     assert(place::preserve_most(&def_pk, cs, 0), "clean defining unit uses preserve_most");
     assert(!place::sc_wide_ret(&def_pk, cs, 0), "clean defining unit uses sret for 24B return");
 
@@ -27148,6 +27219,7 @@ fn defs_and_absorb_preserve_cold_abi() {
     lhold::add_defs(&mut inc_pk, 0, recs.at(0).as_str());
     assert(inc_pk.syms[is as usize].cold, "add_defs restores Sym.cold");
     assert(inc_pk.syms[is as usize].pkg_internal, "add_defs restores Sym.pkg_internal");
+    assert(inc_pk.syms[is as usize].no_retain, "add_defs restores Sym.no_retain");
     assert(place::preserve_most(&inc_pk, is, 0), "incremental caller matches preserve_most");
     assert(!place::sc_wide_ret(&inc_pk, is, 0), "incremental caller matches sret ABI");
 
