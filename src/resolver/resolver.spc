@@ -1329,6 +1329,10 @@ extend Resolver {
 
     fn resolve_function(self: &mut Self, id: NodeId) {
         let fd = self.ast.ext(id).function;
+        if fd.name != NODE_NONE && self.ast.at_const(fd.name).kind == NodeKind::NODE_FIELD_NAME {
+            let b = self.ast.at_const(fd.name).as_data.single.value;
+            self.resolve_ref(b, b, Namespace::NS_VALUE, "value");
+        }
         let g = fd.is_ghost() as u32;
         self.ghost += g;
         self.scope_enter();
@@ -1461,6 +1465,7 @@ extend Resolver {
             let mid = self.child(members, i);
             let mk = self.ast.at_const(mid).kind;
             if mk == NodeKind::NODE_FIELD {
+                self.resolve_custom_attrs(mid);
                 let fld = self.ast.at_const(mid).as_data.field;
                 if self.ast.at_const(fld.name).kind == NodeKind::NODE_FIELD_NAME {
                     let b = self.ast.at_const(fld.name).as_data.single.value;
@@ -1475,6 +1480,7 @@ extend Resolver {
                 self.resolve_field_if_members(mid);
             } else {
                 // NODE_VARIANT.
+                self.resolve_custom_attrs(mid);
                 let vr = self.ast.at_const(mid).as_variant();
                 self.declare(vr.name, mid, Namespace::NS_VALUE);
                 // Explicit discriminant (NODE_NONE when absent).
@@ -1483,6 +1489,7 @@ extend Resolver {
                     let pid = self.child(vr.payload, j);
                     let pk = self.ast.at_const(pid).kind;
                     if pk == NodeKind::NODE_FIELD {
+                        self.resolve_custom_attrs(pid);
                         let pt = self.ast.at_const(pid).as_data.field.ty;
                         self.resolve_type(pt);
                     } else {
@@ -1511,6 +1518,21 @@ extend Resolver {
         self.self_aliases_start = old;
     }
 
+    fn resolve_associated_if(self: &mut Self, id: NodeId) {
+        let ifs = self.ast.at_const(id).as_data.if_stmt;
+        self.resolve_expr(ifs.condition);
+        if ifs.then_branch != NODE_NONE {
+            self.resolve_associated_items(self.ast.at_const(ifs.then_branch).as_data.block.statements);
+        }
+        if ifs.else_branch != NODE_NONE {
+            if self.ast.at_const(ifs.else_branch).kind == NodeKind::NODE_FIELD_IF {
+                self.resolve_associated_if(ifs.else_branch);
+            } else {
+                self.resolve_associated_items(self.ast.at_const(ifs.else_branch).as_data.block.statements);
+            }
+        }
+    }
+
     fn resolve_associated_items(self: &mut Self, items: NodeList) {
         for i in 0..items.len {
             let iid = self.child(items, i);
@@ -1527,7 +1549,30 @@ extend Resolver {
                     self.resolve_type(cd.ty);
                     self.resolve_expr(cd.value);
                 },
+                NODE_FIELD_FOR => {
+                    let fd = self.ast.ext_for(iid);
+                    self.resolve_expr(fd.iterable);
+                    self.scope_enter();
+                    self.declare(fd.binding, iid, Namespace::NS_VALUE);
+                    if fd.body != NODE_NONE {
+                        self.resolve_associated_items(self.ast.at_const(fd.body).as_data.block.statements);
+                    }
+                    self.scope_exit();
+                },
+                NODE_FIELD_IF => {
+                    self.resolve_associated_if(iid);
+                },
                 _ => {},
+            }
+        }
+    }
+
+    fn resolve_custom_attrs(self: &mut Self, owner: NodeId) {
+        let n = self.ast.custom_attrs.len();
+        for i in 0..n {
+            if self.ast.custom_attrs.at(i).owner == owner {
+                let ex = self.ast.custom_attrs.at(i).expr;
+                self.resolve_expr(ex);
             }
         }
     }
@@ -1535,6 +1580,9 @@ extend Resolver {
     // The constant-expression arguments of `owner`'s attributes, in the caller's scope; with
     // `params`, the ones resolved among a function's parameters (`attr_in_params`), in its scope.
     fn resolve_attr_exprs(self: &mut Self, owner: NodeId, params: bool) {
+        if !params {
+            self.resolve_custom_attrs(owner);
+        }
         let ks: Slice<'static, AttrKind> = ATTR_EXPR_KINDS;
         for i in 0..ks.len() {
             if let Some(at) = self.ast.attr_expr_at(owner, i) {
@@ -2111,6 +2159,15 @@ extend Resolver {
 
     fn resolve_member(self: &mut Self, id: NodeId) {
         let mb = self.ast.at_const(id).as_member();
+        if mb.member != NODE_NONE && self.ast.at_const(mb.member).kind == NodeKind::NODE_FIELD_NAME {
+            self.resolve_expr(mb.object);
+            let b = self.ast.at_const(mb.member).as_data.single.value;
+            self.resolve_ref(b, b, Namespace::NS_VALUE, "value");
+            for i in 0..mb.targs.len {
+                self.resolve_generic_arg(self.child(mb.targs, i));
+            }
+            return;
+        }
         let ms = self.name_span(mb.member);
         if mb.path && self.variant_name(self.source.slice(ms.start as usize, ms.end as usize)) && self.name_resolves(
             ms,

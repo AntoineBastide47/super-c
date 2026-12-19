@@ -37,6 +37,9 @@ pub(package) struct ApiStruct {
     pub(package) has_non_pub_fields: bool, // true if any private/module/package/pub(read) field prevents external literal construction
     pub(package) fields: Vector<ApiField>,
     pub(package) invariants: Vector<String>,
+    pub(package) is_attribute: bool,
+    pub(package) attr_targets: u32,
+    pub(package) attr_repeatable: bool,
 }
 
 pub(package) struct ApiVariant {
@@ -289,6 +292,13 @@ pub(package) fn extract_package(p: &loader::Package) ApiSnapshot {
                                 );
                             }
                         }
+                        let attr_m = a.attr_of(id, ast::AttrKind::ATTR_ATTRIBUTE);
+                        let is_attr = attr_m != null;
+                        let attr_arg = if attr_m != null {
+                            unsafe (*attr_m).arg
+                        } else {
+                            0u32
+                        };
                         snap.structs.push(
                             ApiStruct {
                                 key: qual_name(mp, &nm),
@@ -297,6 +307,9 @@ pub(package) fn extract_package(p: &loader::Package) ApiSnapshot {
                                 has_non_pub_fields: non_pub,
                                 fields: fields,
                                 invariants: extract_contracts(a, src, id, ast::CT_INVARIANT),
+                                is_attribute: is_attr,
+                                attr_targets: attr_arg & ast::ATTR_TGT_ALL,
+                                attr_repeatable: (attr_arg & ast::ATTR_FLAG_REPEATABLE) != 0,
                             },
                         );
                     }
@@ -559,6 +572,18 @@ pub(package) fn snapshot_to_json(snap: &ApiSnapshot) String {
         }
         out.push_str("],\"invariants\":");
         push_str_vec(&mut out, &s.invariants);
+        if s.is_attribute {
+            out.push_str(",\"is_attribute\":true,\"attr_targets\":");
+            out.push_u64(s.attr_targets);
+            out.push_str(",\"attr_repeatable\":");
+            out.push_str(
+                if s.attr_repeatable {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
+        }
         out.push_byte(b'}');
     }
     out.push_str("],\"enums\":[");
@@ -932,6 +957,28 @@ pub(package) fn snapshot_from_json(text: str) Option<ApiSnapshot> {
             let _ = jp.eat(b',');
             let _ = jp.expect_key("invariants");
             let invs = jp.parse_str_vec();
+            let mut is_attr = false;
+            let mut attr_targets: u32 = 0;
+            let mut attr_rep = false;
+            if jp.peek() == b',' {
+                jp.pos += 1;
+                let _ = jp.expect_key("is_attribute");
+                is_attr = jp.parse_bool();
+                if jp.peek() == b',' {
+                    jp.pos += 1;
+                    let _ = jp.expect_key("attr_targets");
+                    jp.skip_ws();
+                    while jp.pos < jp.s.len() && jp.s[jp.pos] >= b'0' && jp.s[jp.pos] <= b'9' {
+                        attr_targets = attr_targets * 10 + (jp.s[jp.pos] - b'0') as u32;
+                        jp.pos += 1;
+                    }
+                }
+                if jp.peek() == b',' {
+                    jp.pos += 1;
+                    let _ = jp.expect_key("attr_repeatable");
+                    attr_rep = jp.parse_bool();
+                }
+            }
             let _ = jp.eat(b'}');
             snap.structs.push(
                 ApiStruct {
@@ -941,6 +988,9 @@ pub(package) fn snapshot_from_json(text: str) Option<ApiSnapshot> {
                     has_non_pub_fields: non_pub,
                     fields: fields,
                     invariants: invs,
+                    is_attribute: is_attr,
+                    attr_targets: attr_targets,
+                    attr_repeatable: attr_rep,
                 },
             );
             if jp.peek() == b',' {
@@ -1223,6 +1273,34 @@ pub(package) fn diff_snapshots(old: &ApiSnapshot, new: &ApiSnapshot) ApiDiffRepo
                 &os.key,
                 String::from_str("struct gained a non-pub or pub(read) field (breaks external literal construction)"),
             );
+        }
+        if os.is_attribute && !ns.is_attribute {
+            add_change(&mut rep, BUMP_MAJOR, "attribute", &os.key, String::from_str("@attribute marker removed"));
+        } else if !os.is_attribute && ns.is_attribute {
+            add_change(&mut rep, BUMP_MINOR, "attribute", &os.key, String::from_str("@attribute marker added"));
+        } else if os.is_attribute && ns.is_attribute {
+            if (os.attr_targets & ~ns.attr_targets) != 0 {
+                add_change(&mut rep, BUMP_MAJOR, "attribute", &os.key, String::from_str("@attribute targets narrowed"));
+            } else if (ns.attr_targets & ~os.attr_targets) != 0 {
+                add_change(&mut rep, BUMP_MINOR, "attribute", &os.key, String::from_str("@attribute targets widened"));
+            }
+            if os.attr_repeatable && !ns.attr_repeatable {
+                add_change(
+                    &mut rep,
+                    BUMP_MAJOR,
+                    "attribute",
+                    &os.key,
+                    String::from_str("@attribute repeatable narrowed from true to false"),
+                );
+            } else if !os.attr_repeatable && ns.attr_repeatable {
+                add_change(
+                    &mut rep,
+                    BUMP_MINOR,
+                    "attribute",
+                    &os.key,
+                    String::from_str("@attribute repeatable widened from false to true"),
+                );
+            }
         }
         for fi in 0..os.fields.len() {
             let ofl = os.fields.at(fi);

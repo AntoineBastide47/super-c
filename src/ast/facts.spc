@@ -237,7 +237,7 @@ pub(package) struct FactsWatermark {
     pub(package) n: [usize; WM_N],
 }
 
-const WM_N: usize = 24;
+const WM_N: usize = 25;
 // The first WM_BODY entries are module tables; the next four are body-arena tables, checked only
 // while the arena is live (the driver releases it after the instance graph; see
 // `Package::release_bodies`).
@@ -245,7 +245,7 @@ const WM_BODY: usize = 4;
 // The entries of the tables the batch driver frees at their last reader (`Ast::Released`).
 const WM_MONO: usize = 11;
 const WM_METHOD_REFS: usize = 12;
-const WM_CALL_INFO: usize = 19;
+const WM_CALL_INFO: usize = 20;
 const WM_NAMES: [str<'static>; WM_N] = [
     "nodes",
     "children",
@@ -265,6 +265,7 @@ const WM_NAMES: [str<'static>; WM_N] = [
     "wide_lits",
     "attrs",
     "metas",
+    "custom_attrs",
     "lifetime_decls",
     "call_info",
     "op_method",
@@ -298,6 +299,7 @@ pub(package) const fn watermark(a: &Ast) FactsWatermark {
             a.wide_lits.len(),
             a.attrs.len(),
             a.metas.len(),
+            a.custom_attrs.len(),
             a.lifetime_decls.len(),
             a.call_info.len(),
             a.op_method.len(),

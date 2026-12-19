@@ -8,10 +8,14 @@ array lengths, const generic arguments, `static_assert`, enum discriminants, `Re
 `Vector<i32>`; read alone it folds to a string constant and builds no descriptor). `panic_parts(head,
 tail)` panics with `head` then `tail` without allocating, so a message can name a type
 (`panic_parts(Reflect::type_info::<Self>().qualified_name, "[i]: index out of bounds")`).
-Compile-time reflection lives under `Reflect::` (`Reflect::type_info::<T>()`, `Reflect::fields(&v)`,
+Compile-time reflection lives under `Reflect::` (`Reflect::type_info::<T>()`, `Reflect::type_id::<T>()`,
+`Reflect::has_attr::<T, A>()`, `Reflect::attr::<T, A>()`, `Reflect::attrs::<T, A>()`,
+`Reflect::fn_has_attr::<A>(f)`, `Reflect::fn_attr::<A>(f)`, `Reflect::fn_attrs::<A>(f)`,
+`Reflect::annotated::<A>()`, `Reflect::annotated_fns::<A, F>()`, `Reflect::fields(&v)`,
 `Reflect::fields_of::<T>()`, `Reflect::variants(&e)`, `Reflect::payloads(v)`,
 `unsafe Reflect::zeroed::<T>()`); bare names are rejected outside `std/`, `ffi/`, and
-`std_internals` packages.
+`std_internals` packages. `std/core.spc` also defines `AttrInfo`, `ItemKind`, `AnnotatedItem<A>`,
+and `AnnotatedFn<A, F>`.
 A failed evaluation there is an error, and a local constant's initializer cannot read a
 variable. A constant context can call any function. Outside one, a `const fn` call whose
 arguments are constant (literals, constants, `sizeof`, operators, aggregates and `const fn`
@@ -61,15 +65,32 @@ static_assert(sizeof(Header) == 8, "Header must stay 8 bytes");
 - **Generative structs and struct-literal `inline for`:** a non-extern `struct` body (not a
   `union` or `extern "C"` struct) may contain `inline for f in Reflect::fields_of::<T>() { ... }`
   mixed with fixed fields and `if` / `else if` / `else` guards over compile-time field metadata
-  (`f.has_meta`, `f.meta_bool`, `f.meta_int`, `f.meta_str`, `f.index`, `f.size`, `f.name`,
-  `f.is_pub`, `sizeof`, `alignof`). Inside the loop, `f.name` supplies the generated field
-  identifier and `f.type` supplies the source field's type (e.g., `pub f.name: Option<f.type>,`).
-  Struct literals (for generative or plain structs) support `inline for f in Reflect::fields_of::<T>()`
-  and `inline for f in Reflect::fields(&v)` with `f.name: expr` and `if` / `else` guards. `T` must
-  resolve to a non-union struct or tuple; generated field visibility is the stricter of the
-  template field and source field visibilities; duplicate generated field names and
-  self-recursive or infinite-size cycles are errors. `extend`, `@derive`, lifetimes, const
-  generics, and generic functions work over generative structs.
+  (`f.has_meta`, `f.meta_bool`, `f.meta_int`, `f.meta_str`, `f.has_attr::<A>()`, `f.index`,
+  `f.size`, `f.name`, `f.is_pub`, `sizeof`, `alignof`). Inside the loop, `f.name` supplies the
+  generated field identifier and `f.type` supplies the source field's type (e.g.,
+  `pub f.name: Option<f.type>,`). Struct literals (for generative or plain structs) support
+  `inline for f in Reflect::fields_of::<T>()` and `inline for f in Reflect::fields(&v)` with
+  `f.name: expr` and `if` / `else` guards. `T` must resolve to a non-union struct or tuple;
+  generated field visibility is the stricter of the template field and source field visibilities;
+  duplicate generated field names and self-recursive or infinite-size cycles are errors. `extend`,
+  `@derive`, lifetimes, const generics, and generic functions work over generative structs.
+- **Generative `extend` blocks:** inherent (`extend S<T>`) and interface-conformance
+  (`extend S<T> as I`, including `&dyn I` coercions) blocks on plain or generative structs may
+  contain `inline for f in Reflect::fields_of::<T>() { ... }` and `if` / `else if` / `else` guards
+  (including `f.has_attr::<A>()`). Methods use `fn f.name(...)` for the generated method name,
+  `f.type` for the field type, `expr.(f.name)` for field projection, and `f.attr::<A>()` /
+  `f.attrs::<A>()` to read custom attributes on the source field. Duplicate generated method names
+  and missing interface methods are errors.
+- **Cross-module attribute discovery:** `Reflect::annotated::<A>()` returns
+  `Slice<'static, AnnotatedItem<A>>` (`attr`, `module`, `name`, `kind: ItemKind`,
+  `type_info: Option<TypeInfo>` — `Some` for concrete non-generic structs/enums/unions, `None`
+  otherwise) for all top-level items carrying `@A` across loaded modules in canonical
+  `(module.path, source_offset, attr_index)` order. `Reflect::annotated_fns::<A, F>()` returns
+  `Slice<'static, AnnotatedFn<A, F>>` (`attr`, `module`, `name`, `func: F`) for top-level
+  non-generic, non-variadic functions carrying `@A`, validating every matching function's signature
+  against `F` package-wide. Discovered items are treated as liveness roots (emitted even when
+  unreferenced directly) and exempt from unused-item lints; CTFE evaluation defers until every
+  module finishes typechecking.
 
 ## Build Constants and Platform Gating
 

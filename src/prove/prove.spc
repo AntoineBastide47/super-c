@@ -30759,6 +30759,14 @@ extend Prover {
         if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_TYPE_INFO && rv.b as TypeId != TYPE_NONE {
             return self.type_info_term(cm, rv.b as TypeId, cm, rv.target);
         }
+        if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_TYPE_ID && rv.b as TypeId != TYPE_NONE {
+            let (rm, rt) = self.resolve(cm, rv.b as TypeId);
+            let ry = *self.ast_of(rm).type_at(rt);
+            if ry.kind != TypeKind::TYPE_GENERIC {
+                let tid = rnd::canon_type_id(self.pkg(), rm, rt);
+                return self.tm.int(wide(tid as i64), 64, false);
+            }
+        }
         if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_ALIGNOF {
             return self.align_term(cm, rv.b as TypeId);
         }

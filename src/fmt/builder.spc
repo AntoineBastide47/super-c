@@ -236,8 +236,55 @@ extend Builder {
                     }
                     is_seg = true;
                 } else if c == b'@' {
-                    en = i;
-                    while en < to as usize && s.byte_at(en) != b'\n' {
+                    en = i + 1;
+                    let mut depth: i32 = 0;
+                    let mut in_str = false;
+                    let mut in_chr = false;
+                    while en < to as usize {
+                        let ch = s.byte_at(en);
+                        if in_str {
+                            if ch == b'\\' && en + 1 < to as usize {
+                                en = en + 2;
+                                continue;
+                            }
+                            if ch == b'"' {
+                                in_str = false;
+                            }
+                            en = en + 1;
+                            continue;
+                        }
+                        if in_chr {
+                            if ch == b'\\' && en + 1 < to as usize {
+                                en = en + 2;
+                                continue;
+                            }
+                            if ch == b'\'' {
+                                in_chr = false;
+                            }
+                            en = en + 1;
+                            continue;
+                        }
+                        if ch == b'"' {
+                            in_str = true;
+                        } else if ch == b'\'' {
+                            in_chr = true;
+                        } else if ch == b'/' && en + 1 < to as usize && s.byte_at(en + 1) == b'/' {
+                            while en < to as usize && s.byte_at(en) != b'\n' {
+                                en = en + 1;
+                            }
+                            if depth <= 0 {
+                                break;
+                            }
+                            continue;
+                        } else if ch == b'(' || ch == b'[' || ch == b'{' {
+                            depth = depth + 1;
+                        } else if ch == b')' || ch == b']' || ch == b'}' {
+                            if depth > 0 {
+                                depth = depth - 1;
+                            }
+                        } else if ch == b'\n' && depth <= 0 {
+                            break;
+                        }
                         en = en + 1;
                     }
                     // Strip trailing spaces, tabs and carriage returns of the attr line.
@@ -1220,7 +1267,13 @@ extend Builder {
                 } else {
                     self.st.push(self.p.txt("."));
                 }
-                self.st.push(self.node_text(n.as_data.member.member));
+                if self.nd(n.as_data.member.member).kind == NodeKind::NODE_FIELD_NAME {
+                    self.st.push(self.p.txt("("));
+                    self.st.push(self.node_text(self.nd(n.as_data.member.member).as_data.single.value));
+                    self.st.push(self.p.txt(".name)"));
+                } else {
+                    self.st.push(self.node_text(n.as_data.member.member));
+                }
                 if n.as_data.member.targs.len != 0 {
                     self.b_turbofish(n.as_data.member.targs);
                 }
@@ -1416,10 +1469,10 @@ extend Builder {
                 self.st.push(self.b_expr(n.as_data.field_initializer.value));
             },
             NODE_FIELD_FOR => {
-                self.st.push(self.b_field_for(id, true));
+                self.st.push(self.b_field_for(id, 1));
             },
             NODE_FIELD_IF => {
-                self.st.push(self.b_field_if(id, true));
+                self.st.push(self.b_field_if(id, 1));
             },
             NODE_IF => {
                 // If-expression (`let x = if c { a; } else { self; };`).
@@ -2231,7 +2284,12 @@ extend Builder {
                     self.st.push(self.p.txt("spec "));
                 }
                 self.st.push(self.p.txt(pick(f.is_lemma(), "lemma ", "fn ")));
-                self.st.push(self.node_text(f.name));
+                if self.nd(f.name).kind == NodeKind::NODE_FIELD_NAME {
+                    self.st.push(self.node_text(self.nd(f.name).as_data.single.value));
+                    self.st.push(self.p.txt(".name"));
+                } else {
+                    self.st.push(self.node_text(f.name));
+                }
                 self.b_generics_lt(self.ast.lifetimes_of(id), f.generics);
                 let ps = self.st.len();
                 self.b_each(f.params, 3);
@@ -2465,6 +2523,12 @@ extend Builder {
                 }
                 self.st.push(self.p.txt(";"));
             },
+            NODE_FIELD_FOR => {
+                self.st.push(self.b_field_for(id, 2));
+            },
+            NODE_FIELD_IF => {
+                self.st.push(self.b_field_if(id, 2));
+            },
             _ => {
                 self.st.push(self.node_text(id));
             },
@@ -2472,7 +2536,7 @@ extend Builder {
         return self.cat(v);
     }
 
-    fn b_field_block(self: &mut Self, blk: NodeId, is_init: bool) d::DocId {
+    fn b_field_block(self: &mut Self, blk: NodeId, mode: u8) d::DocId {
         let v = self.st.len();
         let outer = self.nd(blk).span;
         let stmts = self.nd(blk).as_data.block.statements;
@@ -2494,11 +2558,13 @@ extend Builder {
                 self.emit_gap_vertical(prev_end, sp.start);
             }
             let sk = self.nd(sid).kind;
-            if is_init {
+            if mode == 1 {
                 self.st.push(self.b_expr(sid));
                 if sk == NodeKind::NODE_FIELD_INITIALIZER {
                     self.st.push(self.p.txt(","));
                 }
+            } else if mode == 2 {
+                self.st.push(self.b_item(sid));
             } else {
                 self.st.push(self.b_field(sid));
                 if sk == NodeKind::NODE_FIELD {
@@ -2517,7 +2583,7 @@ extend Builder {
         return self.cat(v);
     }
 
-    fn b_field_for(self: &mut Self, id: NodeId, is_init: bool) d::DocId {
+    fn b_field_for(self: &mut Self, id: NodeId, mode: u8) d::DocId {
         let fd = self.ext_for(id);
         let v = self.st.len();
         self.st.push(self.p.txt("inline for "));
@@ -2525,23 +2591,23 @@ extend Builder {
         self.st.push(self.p.txt(" in "));
         self.st.push(self.b_expr(fd.iterable));
         self.st.push(self.p.txt(" "));
-        self.st.push(self.b_field_block(fd.body, is_init));
+        self.st.push(self.b_field_block(fd.body, mode));
         return self.cat(v);
     }
 
-    fn b_field_if(self: &mut Self, id: NodeId, is_init: bool) d::DocId {
+    fn b_field_if(self: &mut Self, id: NodeId, mode: u8) d::DocId {
         let ifs = self.nd(id).as_data.if_stmt;
         let v = self.st.len();
         self.st.push(self.p.txt("if "));
         self.st.push(self.b_expr(ifs.condition));
         self.st.push(self.p.txt(" "));
-        self.st.push(self.b_field_block(ifs.then_branch, is_init));
+        self.st.push(self.b_field_block(ifs.then_branch, mode));
         if ifs.else_branch != NODE_NONE {
             self.st.push(self.p.txt(" else "));
             if self.nd(ifs.else_branch).kind == NodeKind::NODE_FIELD_IF {
-                self.st.push(self.b_field_if(ifs.else_branch, is_init));
+                self.st.push(self.b_field_if(ifs.else_branch, mode));
             } else {
-                self.st.push(self.b_field_block(ifs.else_branch, is_init));
+                self.st.push(self.b_field_block(ifs.else_branch, mode));
             }
         }
         return self.cat(v);
@@ -2550,10 +2616,10 @@ extend Builder {
     fn b_field(self: &mut Self, id: NodeId) d::DocId {
         let nk = self.nd(id).kind;
         if nk == NodeKind::NODE_FIELD_FOR {
-            return self.b_field_for(id, false);
+            return self.b_field_for(id, 0);
         }
         if nk == NodeKind::NODE_FIELD_IF {
-            return self.b_field_if(id, false);
+            return self.b_field_if(id, 0);
         }
         let f = self.nd(id).as_data.field;
         let v = self.st.len();

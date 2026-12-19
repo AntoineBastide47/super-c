@@ -65,6 +65,30 @@ pub(package) struct GenFieldRef {
     pub(package) field_idx: u32,
 }
 
+/// One method call/reference resolved against a generative `extend` block during typecheck:
+/// `node` is the member-name identifier (`u.id`) and `call_node` is the enclosing `NODE_CALL`
+/// (if any); rewritten to the synthesized concrete `NODE_FUNCTION` by `gen_struct::desugar_package`.
+@derive(Copy, Persist)
+pub(package) struct GenMethodRef {
+    pub(package) node: NodeId,
+    pub(package) call_node: NodeId,
+    pub(package) inst_ty: TypeId,
+    pub(package) ext_mod: ModuleId,
+    pub(package) ext_node: NodeId,
+    pub(package) tmpl_fn: NodeId,
+}
+
+/// One `Reflect::annotated::<A>()` or `Reflect::annotated_fns::<A, F>()` discovery query recorded
+/// during typechecking: drives post-typecheck signature checks, unused-item lint roots, and TU/proof
+/// cache invalidation.
+@derive(Copy, Persist)
+pub(package) struct AnnQuery {
+    pub(package) node: NodeId,
+    pub(package) attr_ty: TypeId,
+    pub(package) fn_ty: TypeId,
+    pub(package) is_fns: bool,
+}
+
 /// One `s.field` column slice projection on `SoA` / `SoASlice` / `SoASliceMut` outside `std::collections::soa`.
 @derive(Copy, Persist)
 pub(package) struct SoaColProj {
@@ -188,6 +212,54 @@ pub(package) enum AttrKind {
     // `@refines(target)` on a function with a body: proves the body refines `target`'s contracts (or
     // matches `target`'s return value when `target` is a spec function with a body).
     ATTR_REFINES,
+    // `@attribute(...)` on a non-union, non-extern struct: marks it as a typed custom attribute schema.
+    // `arg` holds target bitmask (`ATTR_TGT_*`) and flags (`ATTR_FLAG_REPEATABLE`).
+    ATTR_ATTRIBUTE,
+}
+
+/// Target bitmask and flags for `@attribute(targets = [...], repeatable = ...)` stored in `Attr.arg`.
+pub(package) const ATTR_TGT_STRUCT: u32 = 1;
+pub(package) const ATTR_TGT_ENUM: u32 = 2;
+pub(package) const ATTR_TGT_UNION: u32 = 4;
+pub(package) const ATTR_TGT_FIELD: u32 = 8;
+pub(package) const ATTR_TGT_VARIANT: u32 = 16;
+pub(package) const ATTR_TGT_FN: u32 = 32;
+pub(package) const ATTR_TGT_METHOD: u32 = 64;
+pub(package) const ATTR_TGT_EXTEND: u32 = 128;
+pub(package) const ATTR_TGT_INTERFACE: u32 = 256;
+pub(package) const ATTR_TGT_CONST: u32 = 512;
+pub(package) const ATTR_TGT_STATIC: u32 = 1024;
+pub(package) const ATTR_TGT_ALL: u32 = 2047;
+pub(package) const ATTR_FLAG_REPEATABLE: u32 = 32768;
+
+/// Target bit index (0..10) stored in `CustomAttr.owner_kind`, matching `1 << owner_kind == ATTR_TGT_*`.
+pub(package) const ATTR_OK_STRUCT: u8 = 0;
+pub(package) const ATTR_OK_ENUM: u8 = 1;
+pub(package) const ATTR_OK_UNION: u8 = 2;
+pub(package) const ATTR_OK_FIELD: u8 = 3;
+pub(package) const ATTR_OK_VARIANT: u8 = 4;
+pub(package) const ATTR_OK_FN: u8 = 5;
+pub(package) const ATTR_OK_METHOD: u8 = 6;
+pub(package) const ATTR_OK_EXTEND: u8 = 7;
+pub(package) const ATTR_OK_INTERFACE: u8 = 8;
+pub(package) const ATTR_OK_CONST: u8 = 9;
+pub(package) const ATTR_OK_STATIC: u8 = 10;
+
+pub(package) const fn attr_target_name(ok: u8) str<'static> {
+    return switch ok {
+        0 => "struct",
+        1 => "enum",
+        2 => "union",
+        3 => "field",
+        4 => "variant",
+        5 => "function",
+        6 => "method",
+        7 => "extend block",
+        8 => "interface",
+        9 => "const",
+        10 => "static",
+        _ => "declaration",
+    };
 }
 
 /// `@unsafe` claims (`Attr.arg` bits): `safe` makes an extern function callable without `unsafe`;
@@ -563,6 +635,18 @@ pub(package) struct MetaAttr {
     pub(package) ival: i64,
     pub(package) key: tok::Span,
     pub(package) vspan: tok::Span,
+}
+
+/// One typed custom attribute (`@Validate(required, max_length = 255)`) attached to a declaration.
+/// `expr` is a `NODE_STRUCT_INITIALIZER` in the module arena that constructs the attribute struct.
+pub(package) struct CustomAttr {
+    pub(package) owner: NodeId,
+    pub(package) expr: NodeId,
+    pub(package) span: tok::Span,
+    pub(package) path_span: tok::Span,
+    pub(package) arg_span: tok::Span,
+    pub(package) owner_kind: u8,
+    pub(package) owner_ty: TypeId,
 }
 
 pub(package) enum TypeQualifier {
@@ -961,6 +1045,8 @@ pub(package) struct ExtendData {
     pub(package) target_type: NodeId,
     pub(package) items: NodeList,
     pub(package) is_unsafe: bool,
+    /// True when the `extend` body contains at least one `NODE_FIELD_FOR` (`inline for` method generator).
+    pub(package) is_generative: bool,
 }
 pub(package) struct TypeAliasData {
     pub(package) name: NodeId,
@@ -4309,6 +4395,7 @@ pub(package) struct Ast {
     attr_ix: Map<u64, u32>, // owner << 8 | kind -> its first `attrs` index
     attr_vals: Vector<AttrVal>, // one per constant-expression attribute, by ascending `attr`
     pub(package) metas: Vector<MetaAttr>,
+    pub(package) custom_attrs: Vector<CustomAttr>,
     pub(package) lifetime_decls: Vector<LifetimeDecl>,
     pub(package) lifetime_at: Map<u32, u32>, // owner -> its first `lifetime_decls` index
     pub(package) member_of: Map<NodeId, NodeId>, // extend or interface member -> its top-level container
@@ -4377,6 +4464,11 @@ pub(package) struct Ast {
     /// generative struct instance during typecheck; rewritten to real synthesized `NODE_FIELD` DefIds
     /// by `gen_struct::desugar_package` before borrowck.
     pub(package) gen_field_refs: Vector<GenFieldRef>,
+    /// Method references resolved against a generative `extend` block during typecheck; rewritten to
+    /// synthesized concrete `NODE_FUNCTION` DefIds by `gen_struct::desugar_package` before borrowck.
+    pub(package) gen_method_refs: Vector<GenMethodRef>,
+    /// `Reflect::annotated::<A>()` / `Reflect::annotated_fns::<A, F>()` discovery queries in this module.
+    pub(package) annotated_queries: Vector<AnnQuery>,
     /// `s.field` column slice projections recorded during typecheck and lowered by `gen_struct::desugar_package`.
     pub(package) soa_col_projs: Vector<SoaColProj>,
     /// `s[i]` virtual element index uses recorded during typecheck and lowered by `gen_struct::desugar_package`.
@@ -4499,6 +4591,7 @@ extend Ast as Free {
         self.deref_at.free();
         self.attrs.free();
         self.metas.free();
+        self.custom_attrs.free();
         self.lifetime_decls.free();
         self.lifetime_at.free();
         self.attr_ix.free();
@@ -5822,6 +5915,19 @@ extend Ast {
             let g = self.gen_field_refs.index_mut(i);
             g.inst_ty = pub_map1(map, g.inst_ty);
         }
+        for i in 0..self.gen_method_refs.len() {
+            let g = self.gen_method_refs.index_mut(i);
+            g.inst_ty = pub_map1(map, g.inst_ty);
+        }
+        for i in 0..self.custom_attrs.len() {
+            let ca = self.custom_attrs.index_mut(i);
+            ca.owner_ty = pub_map1(map, ca.owner_ty);
+        }
+        for i in 0..self.annotated_queries.len() {
+            let q = self.annotated_queries.index_mut(i);
+            q.attr_ty = pub_map1(map, q.attr_ty);
+            q.fn_ty = pub_map1(map, q.fn_ty);
+        }
         for i in 0..self.soa_col_projs.len() {
             let s = self.soa_col_projs.index_mut(i);
             s.elem_ty = pub_map1(map, s.elem_ty);
@@ -6166,6 +6272,10 @@ extend Ast {
 
     pub(package) fn add_meta(self: &mut Self, m: MetaAttr) {
         self.metas.push(m);
+    }
+
+    pub(package) fn add_custom_attr(self: &mut Self, c: CustomAttr) {
+        self.custom_attrs.push(c);
     }
 
     pub(package) const fn type_concrete(self: &Self, t: TypeId) bool {
@@ -7019,6 +7129,58 @@ extend Ast {
             } else {
                 self.member_of.insert(m, container);
             }
+            let mk = self.at_const(m).kind;
+            if mk == NodeKind::NODE_FIELD_FOR {
+                let body = self.ext_for(m).body;
+                if body != NODE_NONE {
+                    let stmts = self.at_const(body).as_data.block.statements;
+                    self.set_members(container, stmts);
+                }
+            } else if mk == NodeKind::NODE_FIELD_IF {
+                let ifs = self.at_const(m).as_data.if_stmt;
+                if ifs.then_branch != NODE_NONE {
+                    let stmts = self.at_const(ifs.then_branch).as_data.block.statements;
+                    self.set_members(container, stmts);
+                }
+                if ifs.else_branch != NODE_NONE {
+                    if self.at_const(ifs.else_branch).kind == NodeKind::NODE_FIELD_IF {
+                        let tmp = self.at_const(ifs.else_branch).as_data.if_stmt;
+                        if tmp.then_branch != NODE_NONE {
+                            let stmts = self.at_const(tmp.then_branch).as_data.block.statements;
+                            self.set_members(container, stmts);
+                        }
+                        if tmp.else_branch != NODE_NONE {
+                            let one = NodeList { start: 0, len: 0 };
+                            let _ = one;
+                            self.set_member_if(container, ifs.else_branch);
+                        }
+                    } else {
+                        let stmts = self.at_const(ifs.else_branch).as_data.block.statements;
+                        self.set_members(container, stmts);
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_member_if(self: &mut Self, container: NodeId, id: NodeId) {
+        if container == NODE_NONE {
+            let _ = self.member_of.remove(&id);
+        } else {
+            self.member_of.insert(id, container);
+        }
+        let ifs = self.at_const(id).as_data.if_stmt;
+        if ifs.then_branch != NODE_NONE {
+            let stmts = self.at_const(ifs.then_branch).as_data.block.statements;
+            self.set_members(container, stmts);
+        }
+        if ifs.else_branch != NODE_NONE {
+            if self.at_const(ifs.else_branch).kind == NodeKind::NODE_FIELD_IF {
+                self.set_member_if(container, ifs.else_branch);
+            } else {
+                let stmts = self.at_const(ifs.else_branch).as_data.block.statements;
+                self.set_members(container, stmts);
+            }
         }
     }
 
@@ -7222,7 +7384,7 @@ extend Ast {
     /// Approximate owned bytes (vector CAPACITIES, not lengths): the LSP retention budget's
     /// accounting unit. The map tables are omitted -- small next to the arenas.
     pub(package) const fn retained_bytes(self: &Self) usize {
-        return self.nodes.retained() + self.ext.retained() + self.children.retained() + self.b.retained() + self.scratch.capacity() * 4 + self.resolutions.retained() + self.pool.retained() + self.used.capacity() * 4 + self.used_inst.capacity() * 4 + self.used_bits.capacity() * 8 + self.types.retained() + self.mono.capacity() * sizeof(MonoUse) + self.mono_at.capacity() * 4 + self.dyn_uses.capacity() * sizeof(DynUse) + self.dyn_at.capacity() * 4 + self.deref_uses.capacity() * sizeof(DerefUse) + self.deref_at.capacity() * 4 + self.attrs.capacity() * sizeof(Attr) + self.attr_vals.capacity() * sizeof(AttrVal) + self.metas.capacity() * sizeof(MetaAttr) + self.coerces.capacity() * sizeof(CoerceUse) + self.bound_calls.capacity() * sizeof(BoundCall) + self.method_refs.capacity() * sizeof(MethodRef) + self.wide_lits.capacity() * sizeof(WideLit) + self.proj_obs.capacity() * sizeof(ProjOb) + self.dmd_uses.capacity() * sizeof(ProjOb) + self.frame_uses.capacity() * sizeof(FrameUse) + self.ob_guards.capacity() * sizeof(GuardEnt) + self.lifetime_decls.capacity() * sizeof(LifetimeDecl) + self.where_bounds.capacity() * sizeof(WhereBound) + self.seeds.capacity() * sizeof(Seed) + self.closure_facts.capacity() * sizeof(ClosureFact) + self.cap_facts.capacity() * sizeof(CapFact) + self.closure_lts.capacity() * 8 + self.free_touched.capacity() * 8 + (self.ghost_refs.capacity() + self.ghost_types.capacity()) * 8;
+        return self.nodes.retained() + self.ext.retained() + self.children.retained() + self.b.retained() + self.scratch.capacity() * 4 + self.resolutions.retained() + self.pool.retained() + self.used.capacity() * 4 + self.used_inst.capacity() * 4 + self.used_bits.capacity() * 8 + self.types.retained() + self.mono.capacity() * sizeof(MonoUse) + self.mono_at.capacity() * 4 + self.dyn_uses.capacity() * sizeof(DynUse) + self.dyn_at.capacity() * 4 + self.deref_uses.capacity() * sizeof(DerefUse) + self.deref_at.capacity() * 4 + self.attrs.capacity() * sizeof(Attr) + self.attr_vals.capacity() * sizeof(AttrVal) + self.metas.capacity() * sizeof(MetaAttr) + self.custom_attrs.capacity() * sizeof(CustomAttr) + self.coerces.capacity() * sizeof(CoerceUse) + self.bound_calls.capacity() * sizeof(BoundCall) + self.method_refs.capacity() * sizeof(MethodRef) + self.wide_lits.capacity() * sizeof(WideLit) + self.proj_obs.capacity() * sizeof(ProjOb) + self.dmd_uses.capacity() * sizeof(ProjOb) + self.frame_uses.capacity() * sizeof(FrameUse) + self.ob_guards.capacity() * sizeof(GuardEnt) + self.lifetime_decls.capacity() * sizeof(LifetimeDecl) + self.where_bounds.capacity() * sizeof(WhereBound) + self.seeds.capacity() * sizeof(Seed) + self.closure_facts.capacity() * sizeof(ClosureFact) + self.cap_facts.capacity() * sizeof(CapFact) + self.closure_lts.capacity() * 8 + self.free_touched.capacity() * 8 + (self.ghost_refs.capacity() + self.ghost_types.capacity()) * 8;
     }
 
     /// Add this module's syntax accounting to `out` (SC_SYNTAX_STATS): the body arena holds the
@@ -7724,6 +7886,7 @@ extend DerefUse as PlainPersist {}
 extend Attr as PlainPersist {}
 extend AttrVal as PlainPersist {}
 extend MetaAttr as PlainPersist {}
+extend CustomAttr as PlainPersist {}
 extend LifetimeDecl as PlainPersist {}
 extend Contract as PlainPersist {}
 extend WhereBound as PlainPersist {}

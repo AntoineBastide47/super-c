@@ -479,6 +479,24 @@ pub(package) struct GenStructInfo {
     pub(package) fields: Vector<GenFieldInfo>,
 }
 
+// One expanded concrete method of a generative `extend` block for a concrete receiver type.
+pub(package) struct GenMethodInfo {
+    pub(package) name: String,
+    pub(package) ext_mod: ModuleId,
+    pub(package) ext_node: NodeId,
+    pub(package) tmpl_fn: NodeId,
+    pub(package) vis: u8,
+    pub(package) has_self: bool,
+    pub(package) self_kind: u8, // 0=none, 1=Self, 2=&Self, 3=&mut Self, 4=*const Self, 5=*mut Self
+    pub(package) param_tys: Vector<TypeId>,
+    pub(package) ret_ty: TypeId,
+}
+
+pub(package) struct GenExtInfo {
+    pub(package) ok: bool,
+    pub(package) methods: Vector<GenMethodInfo>,
+}
+
 // Compile-time value for generative struct `if` guards (`NODE_FIELD_IF`).
 pub(package) struct GenVal {
     pub(package) kind: u8, // 0 = err, 1 = bool, 2 = int, 3 = str
@@ -666,6 +684,8 @@ pub(package) struct TypeChecker<'a> {
     pub(package) ph_global: loader::LookupHit,
     pub(package) ph_option: loader::LookupHit,
     pub(package) ph_result: loader::LookupHit,
+    pub(package) ph_annotated_item: loader::LookupHit,
+    pub(package) ph_annotated_fn: loader::LookupHit,
     pub(package) ph_uint: loader::LookupHit, // the prelude's UInt/Int: what admits a wide integer literal
     pub(package) ph_int: loader::LookupHit,
     /// `TupleN` at index N (2..=TUPLE_MAX).
@@ -826,6 +846,11 @@ pub(package) struct TypeChecker<'a> {
     has_gen_syntax: bool,
     pub(package) gen_cache: Map<TypeId, u32>,
     pub(package) gen_infos: Vector<GenStructInfo>,
+    pub(package) gen_ext_cache: Map<TypeId, u32>,
+    pub(package) gen_ext_infos: Vector<GenExtInfo>,
+    gen_method_hit_info: i32,
+    gen_method_hit_idx: i32,
+    gen_method_hit_node: NodeId,
     gen_busy: Vector<TypeId>,
     gen_cycle: bool,
     pub(package) gen_binders: Vector<GenBinder>,
@@ -1696,10 +1721,15 @@ extend<'a> TypeChecker<'a> {
             ph_tuple: ph_tuples(pkg),
             ph_option: ph_lookup(pkg, "Option"),
             ph_result: ph_lookup(pkg, "Result"),
+            ph_annotated_item: ph_lookup(pkg, "AnnotatedItem"),
+            ph_annotated_fn: ph_lookup(pkg, "AnnotatedFn"),
             ph_uint: ph_lookup(pkg, "UInt"),
             ph_int: ph_lookup(pkg, "Int"),
             has_gen_syntax: pkg.has_gen_syntax,
             gen_origin_mod: 0xFFFF,
+            gen_method_hit_info: -1,
+            gen_method_hit_idx: -1,
+            gen_method_hit_node: NODE_NONE,
         };
         t.icx.sv.ast = ast;
         for i in 0..pkg.modules.len() {
@@ -12486,11 +12516,19 @@ extend<'a> TypeChecker<'a> {
             // The extension scope: the current module, then its import closure, then the prelude
             // modules, whose items every module sees (`a * x` for `a: T` reaches `T as Mul<Simd<T, N>>`
             // without an import of std::simd).
-            self.ext_index_module(self.cur_module(), true);
-            let closure = self.pkg().import_closure(self.cur_module());
-            for i in 0..closure.len() {
-                if self.ext_indexed[closure[i] as usize] == 0 {
-                    self.ext_index_module(closure[i], true);
+            if self.cur_module() as usize < self.pkg_count() {
+                self.ext_index_module(self.cur_module(), true);
+                let closure = self.pkg().import_closure(self.cur_module());
+                for i in 0..closure.len() {
+                    if self.ext_indexed[closure[i] as usize] == 0 {
+                        self.ext_index_module(closure[i], true);
+                    }
+                }
+            } else {
+                for m in 0..self.pkg_count() {
+                    if self.ext_indexed[m] == 0 && self.pkg().modules.at(m).has_ast {
+                        self.ext_index_module(m as ModuleId, true);
+                    }
                 }
             }
             for m in 0..self.pkg_count() {
@@ -15696,6 +15734,24 @@ extend<'a> TypeChecker<'a> {
             5
         } else if s == "fields_of" {
             6
+        } else if !is_bare && s == "type_id" {
+            7
+        } else if !is_bare && s == "has_attr" {
+            8
+        } else if !is_bare && s == "attr" {
+            9
+        } else if !is_bare && s == "attrs" {
+            10
+        } else if !is_bare && s == "fn_has_attr" {
+            11
+        } else if !is_bare && s == "fn_attr" {
+            12
+        } else if !is_bare && s == "fn_attrs" {
+            13
+        } else if !is_bare && s == "annotated" {
+            14
+        } else if !is_bare && s == "annotated_fns" {
+            15
         } else {
             0
         };
@@ -15963,6 +16019,180 @@ extend<'a> TypeChecker<'a> {
         return true;
     }
 
+    fn tc_gen_has_custom_attr(self: &mut Self, dm: ModuleId, node: NodeId, want_ty: TypeId) bool {
+        if node == NODE_NONE || untyped(want_ty) {
+            return false;
+        }
+        let nca = self.mod_ast_ref(dm).custom_attrs.len();
+        for i in 0..nca {
+            let ca = *self.mod_ast_ref(dm).custom_attrs.at(i);
+            if ca.owner != node {
+                continue;
+            }
+            let ty_node = self.mod_ast_ref(dm).at_const(ca.expr).as_data.struct_initializer.ty;
+            self.st_nocache += 1;
+            let cty = self.lower_foreign_type(dm, ty_node);
+            self.st_nocache -= 1;
+            if !untyped(cty) && same_concrete_type(self.pkg(), self.cur_module(), cty, self.cur_module(), want_ty) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Validate that concrete type `at` names a struct marked with `@attribute`.
+    fn tc_check_attr_type_arg(self: &mut Self, at: TypeId, sp: tok::Span) bool {
+        if untyped(at) {
+            return false;
+        }
+        let y = *self.type_at(at);
+        if y.kind == TypeKind::TYPE_GENERIC {
+            return true;
+        }
+        let mut am: ModuleId = 0;
+        let mut ad = NODE_NONE;
+        if !self.aggregate_decl(at, &mut am, &mut ad) || self.mod_ast_ref(am).at_const(ad).kind != NodeKind::NODE_STRUCT || self.tc_attr(
+            am,
+            ad,
+            AttrKind::ATTR_ATTRIBUTE,
+        ) == null {
+            let ts = self.type_str(at);
+            self.errors.emit_span(
+                dc::MISPLACED_ATTRIBUTE,
+                sp,
+                format("'{}' is not a custom attribute; mark its struct with '@attribute'", ts.as_str()),
+            );
+            return false;
+        }
+        return true;
+    }
+
+    fn tc_option_type(self: &mut Self, elem: TypeId) TypeId {
+        if self.ph_option.node == NODE_NONE {
+            return TYPE_ERROR;
+        }
+        let a1 = [elem];
+        let om = self.ph_option.mid;
+        let on = self.ph_option.node;
+        return self.ast_mut().intern_instance(om, on, a1[0..1]);
+    }
+
+    // Check every typed custom attribute attached to `owner` in the current module.
+    fn tc_custom_attrs(self: &mut Self, owner: NodeId) {
+        let nca = self.ast_ref().custom_attrs.len();
+        if nca == 0 {
+            return;
+        }
+        let mut seen_tys = Vector::<TypeId>::new();
+        for i in 0..nca {
+            let ca = *self.ast_ref().custom_attrs.at(i);
+            if ca.owner != owner {
+                continue;
+            }
+            let ctx0 = self.ct_ctx;
+            self.ct_ctx = "custom attribute argument";
+            let aty = self.check_expr(ca.expr);
+            self.ct_ctx = ctx0;
+            if untyped(aty) {
+                continue;
+            }
+            let mut am: ModuleId = 0;
+            let mut ad = NODE_NONE;
+            let has_schema = self.aggregate_decl(aty, &mut am, &mut ad) && self.mod_ast_ref(am).at_const(ad).kind == NodeKind::NODE_STRUCT && self.tc_attr(
+                am,
+                ad,
+                AttrKind::ATTR_ATTRIBUTE,
+            ) != null;
+            if !has_schema {
+                let ts = self.type_str(aty);
+                self.errors.emit_span(
+                    dc::MISPLACED_ATTRIBUTE,
+                    ca.path_span,
+                    format("'{}' is not a custom attribute; mark its struct with '@attribute'", ts.as_str()),
+                );
+                continue;
+            }
+            let ts = self.type_str(aty);
+            if self.tc_ty_no_const(aty, 0) || !self.tc_copy_marker(aty, 0) {
+                self.errors.emit_span(
+                    dc::MISPLACED_ATTRIBUTE,
+                    ca.span,
+                    format("custom attribute '@{}' must be 'Copy' and compile-time constructible", ts.as_str()),
+                );
+                continue;
+            }
+            let schema_arg = unsafe (*self.tc_attr(am, ad, AttrKind::ATTR_ATTRIBUTE)).arg;
+            if (schema_arg & 1u32 << ca.owner_kind as u32) == 0 {
+                self.errors.emit_span(
+                    dc::MISPLACED_ATTRIBUTE,
+                    ca.span,
+                    format("attribute '@{}' cannot be applied to a {}", ts.as_str(), attr_target_name(ca.owner_kind)),
+                );
+            }
+            if (schema_arg & ATTR_FLAG_REPEATABLE) == 0 {
+                let mut dup = false;
+                for k in 0..seen_tys.len() {
+                    if same_concrete_type(self.pkg(), self.cur_module(), seen_tys[k], self.cur_module(), aty) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if dup {
+                    self.errors.emit_span(
+                        dc::DUPLICATE_ATTRIBUTE,
+                        ca.span,
+                        format(
+                            "duplicate attribute '@{}'; add 'repeatable = true' to its '@attribute' declaration to allow repeats",
+                            ts.as_str(),
+                        ),
+                    );
+                }
+            }
+            seen_tys.push(aty);
+            // Intern concrete struct/enum/union owner type for `Reflect::annotated::<A>().type_info`.
+            let okind = self.ast_ref().at_const(owner).kind;
+            if okind == NodeKind::NODE_STRUCT || okind == NodeKind::NODE_ENUM {
+                let agg = self.ast_ref().ext_agg(owner);
+                if agg.generics.len == 0 && !agg.is_generative {
+                    let cm9 = self.cur_module();
+                    let tk = pick(okind == NodeKind::NODE_STRUCT, TypeKind::TYPE_STRUCT, TypeKind::TYPE_ENUM);
+                    let oty = self.ast_mut().intern_type(Ty { kind: tk, module: cm9, as_data: TyAs { decl: owner } });
+                    self.ast_mut().custom_attrs.index_mut(i).owner_ty = oty;
+                }
+            }
+            // Verify compile-time evaluability when the attribute type is concrete.
+            if self.cir() != null && self.ast_ref().type_concrete(aty) {
+                self.eng_hold(true);
+                let m = self.cur_module();
+                self.ev_err = false;
+                let sr = self.ev_static(m, ca.expr);
+                if !sr.ok && !self.ev_err {
+                    if self.cir_mut().trap_get().len() != 0 {
+                        self.errors.emit_span(
+                            dc::ATTRIBUTE_ARGUMENT_CANNOT_EVALUATED_COMPILE_TIME,
+                            ca.span,
+                            format(
+                                "custom attribute '@{}' cannot be evaluated at compile time: {}",
+                                ts.as_str(),
+                                self.cir_mut().trap_detail(),
+                            ),
+                        );
+                    } else {
+                        self.errors.emit_span(
+                            dc::ATTRIBUTE_ARGUMENT_CANNOT_EVALUATED_COMPILE_TIME,
+                            ca.span,
+                            format(
+                                "custom attribute '@{}' arguments must be compile-time constant expressions",
+                                ts.as_str(),
+                            ),
+                        );
+                    }
+                }
+                self.eng_hold(false);
+            }
+        }
+    }
+
     const fn tc_gen_meta_lookup(self: &Self, dm: ModuleId, node: NodeId, key: str, out_ma: &mut MetaAttr) bool {
         if node == NODE_NONE {
             return false;
@@ -16149,7 +16379,7 @@ extend<'a> TypeChecker<'a> {
             NODE_CALL => {
                 let cd = nd.as_data.call;
                 let cn = *self.mod_ast_ref(om).at_const(cd.callee);
-                if cn.kind != NodeKind::NODE_MEMBER || cn.as_member().path || cd.args.len != 1 {
+                if cn.kind != NodeKind::NODE_MEMBER || cn.as_member().path {
                     return err;
                 }
                 let bi = self.tc_gen_binder_idx(om, cn.as_data.member.object);
@@ -16158,14 +16388,25 @@ extend<'a> TypeChecker<'a> {
                 }
                 let msp = self.mod_ast_ref(om).at_const(cn.as_data.member.member).as_data.name.text;
                 let mname = src.slice(msp.start as usize, msp.end as usize);
+                let bm = self.gen_binders.at(bi as usize).owner_mod;
+                let bn = self.gen_binders.at(bi as usize).src_node;
+                if mname == "has_attr" && cd.args.len == 0 && cn.as_data.member.targs.len == 1 {
+                    let ta0 = self.mod_ast_ref(om).list(cn.as_data.member.targs)[0];
+                    self.st_nocache += 1;
+                    let raw = self.lower_foreign_type(om, ta0);
+                    self.st_nocache -= 1;
+                    let want_ty = self.subst_type(raw, gp, ga, gn);
+                    return GenVal::bv(self.tc_gen_has_custom_attr(bm, bn, want_ty));
+                }
+                if cd.args.len != 1 {
+                    return err;
+                }
                 let a0 = self.mod_ast_ref(om).list(cd.args)[0];
                 let a0n = *self.mod_ast_ref(om).at_const(a0);
                 if a0n.kind != NodeKind::NODE_LITERAL || a0n.span.end < a0n.span.start + 2 {
                     return err;
                 }
                 let key = src.slice((a0n.span.start + 1) as usize, (a0n.span.end - 1) as usize);
-                let bm = self.gen_binders.at(bi as usize).owner_mod;
-                let bn = self.gen_binders.at(bi as usize).src_node;
                 let mut ma = MetaAttr {
                     owner: NODE_NONE,
                     vkind: 0,
@@ -16472,6 +16713,521 @@ extend<'a> TypeChecker<'a> {
         self.gen_infos.push(GenStructInfo { ok: ok, fields: fields });
         self.gen_cache.insert(base, idx);
         return idx as i32;
+    }
+
+    // Substitute `raw_self` -> `self_ty` throughout a lowered type so `Self` inside a generic
+    // generative `extend<T> Box<T>` resolves to the concrete instance `Box<Config>`.
+    fn tc_subst_self_ty(self: &mut Self, ty: TypeId, raw_self: TypeId, self_ty: TypeId, depth: i32) TypeId {
+        if ty == TYPE_NONE || ty == TYPE_ERROR || raw_self == self_ty || depth > 16 {
+            return ty;
+        }
+        if ty == raw_self {
+            return self_ty;
+        }
+        let y = *self.type_at(ty);
+        if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER {
+            let e = self.tc_subst_self_ty(y.as_data.elem, raw_self, self_ty, depth + 1);
+            if e == y.as_data.elem {
+                return ty;
+            }
+            let conc = self.ast_ref().type_concrete(e);
+            return self.ast_mut().intern_type(
+                Ty { kind: y.kind, qualifier: y.qualifier, concrete: conc, module: 0, as_data: TyAs { elem: e } },
+            );
+        }
+        if y.kind == TypeKind::TYPE_ARRAY {
+            let e = self.tc_subst_self_ty(y.as_data.arr.elem, raw_self, self_ty, depth + 1);
+            if e == y.as_data.arr.elem {
+                return ty;
+            }
+            let conc = self.ast_ref().type_concrete(e);
+            return self.ast_mut().intern_type(
+                Ty {
+                    kind: y.kind,
+                    qualifier: y.qualifier,
+                    concrete: conc,
+                    module: 0,
+                    as_data: TyAs { arr: TyArr { elem: e, len: y.as_data.arr.len } },
+                },
+            );
+        }
+        if y.kind == TypeKind::TYPE_INSTANCE {
+            let it = *self.ast_ref().instance(y.as_data.inst);
+            let mut args = [TYPE_NONE; 8];
+            let mut chg = false;
+            for k in 0..it.n {
+                let a1 = self.tc_subst_self_ty(it.args[k as usize], raw_self, self_ty, depth + 1);
+                if a1 != it.args[k as usize] {
+                    chg = true;
+                }
+                args[k as usize] = a1;
+            }
+            if !chg {
+                return ty;
+            }
+            return self.ast_mut().intern_instance(it.module, it.decl, args[0..it.n as usize]);
+        }
+        return ty;
+    }
+
+    fn tc_gen_ext_lower_ty(
+        self: &mut Self,
+        om: ModuleId,
+        ty_node: NodeId,
+        raw_self: TypeId,
+        self_ty: TypeId,
+        gp: *const DefId,
+        ga: *const TypeId,
+        gn: i32,
+    ) TypeId {
+        if ty_node == NODE_NONE {
+            return TYPE_NONE;
+        }
+        self.st_nocache += 1;
+        let raw = self.lower_foreign_type(om, ty_node);
+        self.st_nocache -= 1;
+        let sub = self.subst_type(raw, gp, ga, gn);
+        return self.tc_subst_self_ty(sub, raw_self, self_ty, 0);
+    }
+
+    fn tc_gen_ext_expand_if(
+        self: &mut Self,
+        om: ModuleId,
+        ext_node: NodeId,
+        raw_self: TypeId,
+        self_ty: TypeId,
+        id: NodeId,
+        gp: *const DefId,
+        ga: *const TypeId,
+        gn: i32,
+        at: tok::Span,
+        emit: bool,
+        out: &mut Vector<GenMethodInfo>,
+        ok: &mut bool,
+    ) {
+        let ifs = self.mod_ast_ref(om).at_const(id).as_data.if_stmt;
+        if self.tc_gen_eval_bool(om, ifs.condition, gp, ga, gn, at, emit, ok) {
+            if ifs.then_branch != NODE_NONE {
+                let stmts = self.mod_ast_ref(om).at_const(ifs.then_branch).as_data.block.statements;
+                self.tc_gen_ext_expand_list(om, ext_node, raw_self, self_ty, stmts, gp, ga, gn, true, at, emit, out, ok);
+            }
+        } else if ifs.else_branch != NODE_NONE {
+            if self.mod_ast_ref(om).at_const(ifs.else_branch).kind == NodeKind::NODE_FIELD_IF {
+                self.tc_gen_ext_expand_if(
+                    om,
+                    ext_node,
+                    raw_self,
+                    self_ty,
+                    ifs.else_branch,
+                    gp,
+                    ga,
+                    gn,
+                    at,
+                    emit,
+                    out,
+                    ok,
+                );
+            } else {
+                let stmts = self.mod_ast_ref(om).at_const(ifs.else_branch).as_data.block.statements;
+                self.tc_gen_ext_expand_list(om, ext_node, raw_self, self_ty, stmts, gp, ga, gn, true, at, emit, out, ok);
+            }
+        }
+    }
+
+    fn tc_gen_ext_expand_list(
+        self: &mut Self,
+        om: ModuleId,
+        ext_node: NodeId,
+        raw_self: TypeId,
+        self_ty: TypeId,
+        list: NodeList,
+        gp: *const DefId,
+        ga: *const TypeId,
+        gn: i32,
+        in_for: bool,
+        at: tok::Span,
+        emit: bool,
+        out: &mut Vector<GenMethodInfo>,
+        ok: &mut bool,
+    ) {
+        for i in 0..list.len {
+            let mid = self.mod_ast_ref(om).list(list)[i as usize];
+            let mn = *self.mod_ast_ref(om).at_const(mid);
+            if mn.kind == NodeKind::NODE_FUNCTION {
+                if !in_for {
+                    continue;
+                }
+                let fd = self.mod_ast_ref(om).ext(mid).function;
+                let mut mname = String::new();
+                if fd.name != NODE_NONE && self.mod_ast_ref(om).at_const(fd.name).kind == NodeKind::NODE_FIELD_NAME {
+                    let b = self.mod_ast_ref(om).at_const(fd.name).as_data.single.value;
+                    let bi = self.tc_gen_binder_idx(om, b);
+                    if bi < 0 {
+                        if emit {
+                            self.errors.emit_span(
+                                dc::FIELD_BINDER_ONLY_USED_THROUGH_NAME,
+                                at,
+                                format("'.name' is only valid inside an 'inline for'"),
+                            );
+                        }
+                        *ok = false;
+                        continue;
+                    }
+                    mname = self.gen_binders.at(bi as usize).name.clone();
+                } else if fd.name != NODE_NONE {
+                    let nsp = self.mod_ast_ref(om).at_const(fd.name).as_data.name.text;
+                    mname = String::from(self.mod_src(om).slice(nsp.start as usize, nsp.end as usize));
+                }
+                let mut dup = false;
+                for k in 0..out.len() {
+                    if out.at(k).ext_mod == om && out.at(k).ext_node == ext_node && out.at(k).name.as_str() == mname.as_str() {
+                        dup = true;
+                        break;
+                    }
+                }
+                if dup {
+                    if emit {
+                        self.errors.emit_span(
+                            dc::DUPLICATE_DEFINITION,
+                            at,
+                            format("duplicate method '{}' in generative 'extend' expansion", mname.as_str()),
+                        );
+                    }
+                    *ok = false;
+                    continue;
+                }
+                let mut ptys = Vector::<TypeId>::with_capacity(fd.params.len as usize);
+                let mut has_self = false;
+                let mut self_kind: u8 = 0;
+                for pi in 0..fd.params.len {
+                    let pid = self.mod_ast_ref(om).list(fd.params)[pi as usize];
+                    let pr = self.mod_ast_ref(om).at_const(pid).as_parameter();
+                    let pty = self.tc_gen_ext_lower_ty(om, pr.ty, raw_self, self_ty, gp, ga, gn);
+                    if pi == 0 && pr.name != NODE_NONE && span_is(
+                        self.mod_src(om),
+                        self.mod_ast_ref(om).at_const(pr.name).as_data.name.text,
+                        "self",
+                    ) {
+                        has_self = true;
+                        let py = if pty != TYPE_NONE {
+                            *self.type_at(pty)
+                        } else {
+                            Ty {}
+                        };
+                        if py.kind == TypeKind::TYPE_REFERENCE {
+                            self_kind = pick(py.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8, 3, 2);
+                        } else if py.kind == TypeKind::TYPE_POINTER {
+                            self_kind = pick(py.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8, 5, 4);
+                        } else {
+                            self_kind = 1;
+                        }
+                    }
+                    ptys.push(pty);
+                }
+                let ret_ty = if fd.returns.len == 0 {
+                    Ast::builtin(BuiltinType::BT_VOID)
+                } else if fd.returns.len == 1 {
+                    let r0 = self.mod_ast_ref(om).list(fd.returns)[0];
+                    let rtn = if self.mod_ast_ref(om).at_const(r0).kind == NodeKind::NODE_PARAMETER {
+                        self.mod_ast_ref(om).at_const(r0).as_data.parameter.ty
+                    } else {
+                        r0
+                    };
+                    self.tc_gen_ext_lower_ty(om, rtn, raw_self, self_ty, gp, ga, gn)
+                } else {
+                    let mut rts = Vector::<TypeId>::with_capacity(fd.returns.len as usize);
+                    for ri in 0..fd.returns.len {
+                        let r0 = self.mod_ast_ref(om).list(fd.returns)[ri as usize];
+                        let rtn = if self.mod_ast_ref(om).at_const(r0).kind == NodeKind::NODE_PARAMETER {
+                            self.mod_ast_ref(om).at_const(r0).as_data.parameter.ty
+                        } else {
+                            r0
+                        };
+                        rts.push(self.tc_gen_ext_lower_ty(om, rtn, raw_self, self_ty, gp, ga, gn));
+                    }
+                    self.prelude_tuple_type(&rts)
+                };
+                out.push(
+                    GenMethodInfo {
+                        name: mname,
+                        ext_mod: om,
+                        ext_node: ext_node,
+                        tmpl_fn: mid,
+                        vis: fd.vis,
+                        has_self: has_self,
+                        self_kind: self_kind,
+                        param_tys: ptys,
+                        ret_ty: ret_ty,
+                    },
+                );
+            } else if mn.kind == NodeKind::NODE_FIELD_FOR {
+                let fd = self.mod_ast_ref(om).ext_for(mid);
+                let targ = self.tc_gen_fields_of_targ(om, fd.iterable, emit, at);
+                if targ == NODE_NONE {
+                    *ok = false;
+                    continue;
+                }
+                self.st_nocache += 1;
+                let raw_src = self.lower_foreign_type(om, targ);
+                self.st_nocache -= 1;
+                let src_ty = self.tc_subst_self_ty(self.subst_type(raw_src, gp, ga, gn), raw_self, self_ty, 0);
+                let mut sfields = Vector::<GenBinder>::new();
+                if !self.tc_gen_src_fields(src_ty, at, emit, &mut sfields) {
+                    *ok = false;
+                    continue;
+                }
+                for j in 0..sfields.len() {
+                    let sf = sfields.at(j);
+                    self.gen_binders.push(
+                        GenBinder {
+                            module: om,
+                            for_node: mid,
+                            name: sf.name.clone(),
+                            ty: sf.ty,
+                            vis: sf.vis,
+                            owner_mod: sf.owner_mod,
+                            src_node: sf.src_node,
+                            index: sf.index,
+                        },
+                    );
+                    if fd.body != NODE_NONE {
+                        let stmts = self.mod_ast_ref(om).at_const(fd.body).as_data.block.statements;
+                        self.tc_gen_ext_expand_list(
+                            om,
+                            ext_node,
+                            raw_self,
+                            self_ty,
+                            stmts,
+                            gp,
+                            ga,
+                            gn,
+                            true,
+                            at,
+                            emit,
+                            out,
+                            ok,
+                        );
+                    }
+                    let _ = self.gen_binders.pop();
+                }
+            } else if mn.kind == NodeKind::NODE_FIELD_IF {
+                self.tc_gen_ext_expand_if(om, ext_node, raw_self, self_ty, mid, gp, ga, gn, at, emit, out, ok);
+            }
+        }
+    }
+
+    // Expand every generative `extend` block applicable to concrete receiver type `ty`.
+    // Returns index into `self.gen_ext_infos`, or -1 when none apply.
+    pub(package) fn tc_gen_ext_expand(self: &mut Self, ty: TypeId, at: tok::Span, emit: bool) i32 {
+        if !self.has_gen_syntax || ty == TYPE_NONE || ty == TYPE_ERROR {
+            return -1;
+        }
+        let base = self.strip(ty);
+        let y = *self.type_at(base);
+        if y.kind == TypeKind::TYPE_INSTANCE && !y.concrete {
+            return -1;
+        }
+        switch self.gen_ext_cache.get(&base) {
+            Some(idx) => {
+                return (*idx) as i32;
+            },
+            None => {},
+        }
+        let mut om: ModuleId = 0;
+        let mut od = NODE_NONE;
+        let mut _gp = Defs8 {};
+        let mut _ga = Tys8 {};
+        let mut _gn: i32 = 0;
+        if !self.aggregate_of(base, &mut om, &mut od, &mut _gp, &mut _ga, &mut _gn) {
+            return -1;
+        }
+        let mut gen_exts = Vector::<DefId>::new();
+        let mut c = self.ext_begin(om, od);
+        for _ in 0..self.ext_bound() {
+            let e = self.ext_next(&mut c);
+            if e.node == NODE_NONE {
+                break;
+            }
+            if self.mod_ast_ref(e.module).ext_extend(e.node).is_generative {
+                gen_exts.push(e);
+            }
+        }
+        if gen_exts.len() == 0 {
+            return -1;
+        }
+        let raw_self = self.named_type_of(om, od);
+        let mut methods = Vector::<GenMethodInfo>::new();
+        let mut ok = true;
+        let saved_self = self.current_self;
+        let saved_ext = self.current_extend;
+        for ei in 0..gen_exts.len() {
+            let e = *gen_exts.at(ei);
+            let gens = self.mod_ast_ref(e.module).ext(e.node).extend_def.generics;
+            let mut egp = Defs8 {};
+            let mut ega = Tys8 {};
+            let mut egn: i32 = 0;
+            if gens.len != 0 {
+                let en = self.tc_ext_bind(e.module, e.node, base, &mut ega);
+                if en < 0 {
+                    continue;
+                }
+                egn = pick(en < 8, en, 8);
+                for k in 0..egn {
+                    egp[k as usize] = DefId {
+                        module: e.module,
+                        node: self.mod_ast_ref(e.module).list(gens)[k as usize],
+                    };
+                }
+            } else if _gn != 0 {
+                let mut ea = Tys8 {};
+                if self.tc_ext_args(e.module, e.node, &_ga, _gn, &mut ea) < 0 {
+                    continue;
+                }
+            }
+            self.current_self = od;
+            self.current_extend = e.node;
+            let items = self.mod_ast_ref(e.module).ext(e.node).extend_def.items;
+            self.tc_gen_ext_expand_list(
+                e.module,
+                e.node,
+                raw_self,
+                base,
+                items,
+                &egp[0],
+                &ega[0],
+                egn,
+                false,
+                at,
+                emit,
+                &mut methods,
+                &mut ok,
+            );
+        }
+        self.current_self = saved_self;
+        self.current_extend = saved_ext;
+        let idx = self.gen_ext_infos.len() as u32;
+        self.gen_ext_infos.push(GenExtInfo { ok: ok, methods: methods });
+        self.gen_ext_cache.insert(base, idx);
+        return idx as i32;
+    }
+
+    // Look up a generative `extend` method named `name` on concrete receiver `base`.
+    // When found, sets `gen_method_hit_*`, records `GenMethodRef`, and returns a sentinel function type.
+    fn tc_gen_ext_lookup(self: &mut Self, base: TypeId, mname: NodeId, name: tok::Span, is_dot: bool) TypeId {
+        if !self.has_gen_syntax {
+            return TYPE_NONE;
+        }
+        let gi = self.tc_gen_ext_expand(base, name, true);
+        if gi < 0 {
+            return TYPE_NONE;
+        }
+        let ms = self.source.slice(name.start as usize, name.end as usize);
+        let nm = self.gen_ext_infos[gi as usize].methods.len();
+        let mut hit: i32 = -1;
+        for k in 0..nm {
+            let gm = self.gen_ext_infos[gi as usize].methods.at(k);
+            if gm.name.as_str() == ms && self.member_seen(gm.ext_mod, gm.ext_node, gm.vis) {
+                if !is_dot || gm.has_self {
+                    hit = k as i32;
+                    break;
+                }
+            }
+        }
+        if hit < 0 {
+            return TYPE_NONE;
+        }
+        let gm = self.gen_ext_infos[gi as usize].methods.at(hit as usize);
+        let ext_mod = gm.ext_mod;
+        let ext_node = gm.ext_node;
+        let tmpl_fn = gm.tmpl_fn;
+        let stripped = self.strip(base);
+        self.ast_mut().set_resolution_def(mname, DefId { module: ext_mod, node: tmpl_fn });
+        self.ast_mut().gen_method_refs.push(
+            GenMethodRef {
+                node: mname,
+                call_node: NODE_NONE,
+                inst_ty: stripped,
+                ext_mod: ext_mod,
+                ext_node: ext_node,
+                tmpl_fn: tmpl_fn,
+            },
+        );
+        self.gen_method_hit_info = gi;
+        self.gen_method_hit_idx = hit;
+        self.gen_method_hit_node = mname;
+        return self.decl_type_in(ext_mod, tmpl_fn);
+    }
+
+    // Typecheck a call to a method expanded from a generative `extend` block.
+    fn tc_check_gen_method_call(
+        self: &mut Self,
+        id: NodeId,
+        callee_id: NodeId,
+        cmem: NodeId,
+        gi: i32,
+        hit_idx: i32,
+        args: NodeList,
+    ) TypeId {
+        let sp = self.ast_ref().at_const(id).span;
+        let ext_mod = self.gen_ext_infos[gi as usize].methods.at(hit_idx as usize).ext_mod;
+        let tmpl_fn = self.gen_ext_infos[gi as usize].methods.at(hit_idx as usize).tmpl_fn;
+        let has_self = self.gen_ext_infos[gi as usize].methods.at(hit_idx as usize).has_self;
+        let self_kind = self.gen_ext_infos[gi as usize].methods.at(hit_idx as usize).self_kind;
+        let ret_ty = self.gen_ext_infos[gi as usize].methods.at(hit_idx as usize).ret_ty;
+        let nparams = self.gen_ext_infos[gi as usize].methods.at(hit_idx as usize).param_tys.len();
+        let mut ptys = Vector::<TypeId>::with_capacity(nparams);
+        for k in 0..nparams {
+            ptys.push(self.gen_ext_infos[gi as usize].methods.at(hit_idx as usize).param_tys[k]);
+        }
+        if self.mod_ast_ref(ext_mod).ext(tmpl_fn).function.is_unsafe() && self.tc_needs_unsafe() {
+            self.err_unsafe(sp, "calling an unsafe function");
+        }
+        let cn_path = self.ast_ref().at_const(callee_id).kind == NodeKind::NODE_MEMBER && self.ast_ref().at_const(
+            callee_id,
+        ).as_member().path;
+        let skip: u32 = if !cn_path && has_self {
+            1
+        } else {
+            0
+        };
+        if skip == 1 && self_kind == 3 {
+            let obj = self.ast_ref().at_const(callee_id).as_data.member.object;
+            if !self.receiver_mutable(obj) {
+                self.errors.emit_span(
+                    dc::CANNOT_CALL_MUT_SELF_METHOD_IMMUTABLE,
+                    self.ast_ref().at_const(obj).span,
+                    format("cannot call a '&mut self' method on an immutable binding (bind it with 'mut')"),
+                );
+            }
+        }
+        let expected = nparams as u32 - skip;
+        if args.len != expected {
+            self.errors.emit_span(
+                dc::EXPECTED_ARGUMENT_FOUND,
+                sp,
+                format("expected {} argument{}, found {}", expected, plural(expected), args.len),
+            );
+            return ret_ty;
+        }
+        for k in 0..expected {
+            let pt = ptys[(k + skip) as usize];
+            let aid = self.ast_ref().list(args)[k as usize];
+            let _ = self.check_expr_w(aid, pt);
+            if !self.compatible(pt, aid) {
+                self.err_mismatch(aid, pt);
+            }
+        }
+        self.ast_mut().set_call_info(id, ext_mod as u64 << 40 | tmpl_fn as u64 << 8 | skip as u64);
+        let nrefs = self.ast_ref().gen_method_refs.len();
+        let mut ri = nrefs;
+        while ri > 0 {
+            ri -= 1;
+            if self.ast_ref().gen_method_refs.at(ri).node == cmem {
+                self.ast_mut().gen_method_refs.index_mut(ri).call_node = id;
+                break;
+            }
+        }
+        return ret_ty;
     }
 
     // Validate a generative struct declaration's template members during `check_item`.
@@ -19965,6 +20721,22 @@ extend<'a> TypeChecker<'a> {
                 if self.find_method_cstr(tmod, tdecl, nm).node != NODE_NONE {
                     continue;
                 }
+                if self.has_gen_syntax {
+                    let gi = self.tc_gen_ext_expand(src, sp, false);
+                    if gi >= 0 {
+                        let mut gfound = false;
+                        let ngm = self.gen_ext_infos[gi as usize].methods.len();
+                        for gk in 0..ngm {
+                            if self.gen_ext_infos[gi as usize].methods.at(gk).name.as_str() == nm {
+                                gfound = true;
+                                break;
+                            }
+                        }
+                        if gfound {
+                            continue;
+                        }
+                    }
+                }
                 let mut emod: ModuleId = 0;
                 if self.mod_ast_ref(iface.module).ext(mid).function.body != NODE_NONE && self.find_extend_as(
                     tmod,
@@ -23282,7 +24054,10 @@ extend<'a> TypeChecker<'a> {
             i = i - 1;
             let id = self.ast_ref().list(items)[i as usize];
             let n = self.ast_ref().at_const(id);
-            if n.kind != NodeKind::NODE_EXTEND || self.ast_ref().ext(id).extend_def.interface_type == NODE_NONE {
+            if n.kind != NodeKind::NODE_EXTEND || self.ast_ref().ext(id).extend_def.interface_type == NODE_NONE || self.pkg().is_gen_tmpl_ext(
+                self.cur_module(),
+                id,
+            ) {
                 continue;
             }
             let key = ConfKey {
@@ -23306,7 +24081,11 @@ extend<'a> TypeChecker<'a> {
     const fn tc_item_name(self: &Self, m: ModuleId, it: NodeId) tok::Span {
         let n = self.mod_ast_ref(m).at_const(it);
         if n.kind == NodeKind::NODE_FUNCTION {
-            return self.mod_ast_ref(m).at_const(self.mod_ast_ref(m).ext_name(it)).as_data.name.text;
+            let fnm = self.mod_ast_ref(m).ext_name(it);
+            if fnm == NODE_NONE || self.mod_ast_ref(m).at_const(fnm).kind != NodeKind::NODE_IDENTIFIER {
+                return tok::Span::empty();
+            }
+            return self.mod_ast_ref(m).at_const(fnm).as_data.name.text;
         }
         if n.kind == NodeKind::NODE_CONST {
             return self.mod_ast_ref(m).at_const(n.as_data.const_def.name).as_data.name.text;
@@ -23354,6 +24133,9 @@ extend<'a> TypeChecker<'a> {
     fn check_dup_items(self: &mut Self, id: NodeId) {
         let m = self.cur_module();
         let ed = self.ast_ref().ext_extend(id);
+        if ed.is_generative {
+            return;
+        }
         let tg = self.tc_peel_target(self.ast_ref().resolution_def(ed.target_type));
         if tg.node == NODE_NONE {
             return;
@@ -23366,7 +24148,10 @@ extend<'a> TypeChecker<'a> {
             if e.node == NODE_NONE || e.module == m && e.node == id {
                 break;
             }
-            if e.module == m && self.tc_dup_defs(e, DefId { module: m, node: id }) {
+            if e.module == m && !self.pkg().is_gen_tmpl_ext(e.module, e.node) && self.tc_dup_defs(
+                e,
+                DefId { module: m, node: id },
+            ) {
                 prior.push(e.node);
             }
         }
@@ -23701,6 +24486,9 @@ extend<'a> TypeChecker<'a> {
             }
         }
         if !self.tc_check_blanket_overlap(id, iface, &suba, nsub) {
+            return;
+        }
+        if self.ast_ref().ext_extend(id).is_generative {
             return;
         }
         self.check_interface_requirements(id, iface, suba[0], &subp[0], &suba[0], nsub, 0);
@@ -27905,6 +28693,66 @@ extend TypeChecker {
                 }
             }
         }
+        // Binder custom attribute reads: `f.has_attr::<A>()`, `f.attr::<A>()`, `f.attrs::<A>()`.
+        if pck == NodeKind::NODE_MEMBER && !self.ast_ref().at_const(callee_id).as_member().path && self.ast_ref().at_const(
+            callee_id,
+        ).as_data.member.targs.len == 1 {
+            let mobj = self.ast_ref().at_const(callee_id).as_data.member.object;
+            if self.ast_ref().at_const(mobj).kind == NodeKind::NODE_IDENTIFIER {
+                let blid = self.ast_ref().resolution(mobj);
+                if blid != NODE_NONE && self.ast_ref().at_const(blid).kind == NodeKind::NODE_INLINE_FOR && self.ast_ref().type_of(
+                    blid,
+                ) != TYPE_NONE && self.type_at(self.ast_ref().type_of(blid)).kind == TypeKind::TYPE_FIELD_PROJECTION {
+                    let mnm = self.name_span(cmem);
+                    let is_ha = span_is(self.source, mnm, "has_attr");
+                    let is_at = span_is(self.source, mnm, "attr");
+                    let is_ats = span_is(self.source, mnm, "attrs");
+                    if is_ha || is_at || is_ats {
+                        switch self.proj_cbase.get(&blid) {
+                            Some(cb) => {
+                                if self.icx.closure_depth > *cb {
+                                    let csp3 = self.ast_ref().at_const(id).span;
+                                    self.errors.emit_span(
+                                        dc::CLOSURE_CANNOT_CAPTURE_FIELD_BINDER_TYPE,
+                                        csp3,
+                                        format("a closure cannot capture the field binder (its type differs per field)"),
+                                    );
+                                    return TYPE_NONE;
+                                }
+                            },
+                            None => {},
+                        }
+                        let sp4 = self.ast_ref().at_const(id).span;
+                        if self.ast_ref().at_const(id).as_data.call.args.len != 0 {
+                            self.errors.emit_span(
+                                dc::TAKES_EXACTLY_ONE_TYPE_ARGUMENT,
+                                sp4,
+                                format("a binder custom attribute query takes one type argument and no value arguments"),
+                            );
+                            return TYPE_NONE;
+                        }
+                        let mt0 = self.ast_ref().list(self.ast_ref().at_const(callee_id).as_data.member.targs)[0];
+                        let at = self.resolve_type(mt0);
+                        if !self.tc_check_attr_type_arg(at, self.ast_ref().at_const(mt0).span) {
+                            return TYPE_NONE;
+                        }
+                        {
+                            let a1 = [at];
+                            self.ast_mut().set_type_args(id, a1[0..1]);
+                        }
+                        let rt_out = if is_ha {
+                            Ast::builtin(BuiltinType::BT_BOOL)
+                        } else if is_at {
+                            self.tc_option_type(at)
+                        } else {
+                            self.prelude_slice_type(at, false)
+                        };
+                        self.ast_mut().set_type(id, rt_out);
+                        return rt_out;
+                    }
+                }
+            }
+        }
         // `x.free()` intrinsic no-op check.
         if intr_ok && !self.ast_ref().at_const(callee_id).as_member().path && self.ast_ref().at_const(id).as_data.call.args.len == 0 {
             let mem = cmem;
@@ -27954,7 +28802,7 @@ extend TypeChecker {
             if rkind != 0 && !rbare {
                 let sp2 = self.ast_ref().at_const(id).span;
                 let args2 = self.ast_ref().at_const(id).as_data.call.args;
-                if rkind >= 3 {
+                if rkind >= 3 && rkind <= 6 {
                     self.errors.emit_span(
                         dc::FIELDS_V_VARIANTS_E_ONLY_VALID,
                         sp2,
@@ -27969,6 +28817,198 @@ extend TypeChecker {
                         },
                     );
                     return TYPE_NONE;
+                }
+                if rkind == 7 {
+                    if !r_has_targs || r_targs.len != 1 || args2.len != 0 {
+                        self.errors.emit_span(
+                            dc::TAKES_EXACTLY_ONE_TYPE_ARGUMENT,
+                            sp2,
+                            format("Reflect::type_id takes exactly one type argument and no values"),
+                        );
+                        return TYPE_NONE;
+                    }
+                    let tt = self.resolve_type(self.ast_ref().list(r_targs)[0]);
+                    if untyped(tt) {
+                        return TYPE_NONE;
+                    }
+                    {
+                        let a1 = [tt];
+                        self.ast_mut().set_type_args(id, a1[0..1]);
+                    }
+                    let rt_id = Ast::builtin(BuiltinType::BT_U64);
+                    self.ast_mut().set_type(id, rt_id);
+                    return rt_id;
+                }
+                if rkind >= 8 && rkind <= 10 {
+                    if !r_has_targs || r_targs.len != 2 || args2.len != 0 {
+                        let rn = pick(rkind == 8, "has_attr", pick(rkind == 9, "attr", "attrs"));
+                        self.errors.emit_span(
+                            dc::TAKES_EXACTLY_ONE_TYPE_ARGUMENT,
+                            sp2,
+                            format("Reflect::{} takes two type arguments '<Target, Attr>' and no values", rn),
+                        );
+                        return TYPE_NONE;
+                    }
+                    let tt = self.resolve_type(self.ast_ref().list(r_targs)[0]);
+                    let at_node = self.ast_ref().list(r_targs)[1];
+                    let at = self.resolve_type(at_node);
+                    if untyped(tt) || !self.tc_check_attr_type_arg(at, self.ast_ref().at_const(at_node).span) {
+                        return TYPE_NONE;
+                    }
+                    {
+                        let a2 = [tt, at];
+                        self.ast_mut().set_type_args(id, a2[0..2]);
+                    }
+                    let rt_out = if rkind == 8 {
+                        Ast::builtin(BuiltinType::BT_BOOL)
+                    } else if rkind == 9 {
+                        self.tc_option_type(at)
+                    } else {
+                        self.prelude_slice_type(at, false)
+                    };
+                    self.ast_mut().set_type(id, rt_out);
+                    return rt_out;
+                }
+                if rkind >= 11 && rkind <= 13 {
+                    if !r_has_targs || r_targs.len != 1 || args2.len != 1 {
+                        let rn = pick(rkind == 11, "fn_has_attr", pick(rkind == 12, "fn_attr", "fn_attrs"));
+                        self.errors.emit_span(
+                            dc::TAKES_EXACTLY_ONE_TYPE_ARGUMENT,
+                            sp2,
+                            format("Reflect::{} takes one type argument '<Attr>' and one function argument", rn),
+                        );
+                        return TYPE_NONE;
+                    }
+                    let at_node = self.ast_ref().list(r_targs)[0];
+                    let at = self.resolve_type(at_node);
+                    if !self.tc_check_attr_type_arg(at, self.ast_ref().at_const(at_node).span) {
+                        return TYPE_NONE;
+                    }
+                    let fn_arg = self.ast_ref().list(args2)[0];
+                    let _ = self.check_expr(fn_arg);
+                    let fdef = self.ast_ref().resolution_def(fn_arg);
+                    let mut fn_ok = fdef.node != NODE_NONE && self.mod_ast_ref(fdef.module).at_const(fdef.node).kind == NodeKind::NODE_FUNCTION;
+                    if !fn_ok && self.ast_ref().at_const(fn_arg).kind == NodeKind::NODE_MEMBER && self.ast_ref().at_const(
+                        fn_arg,
+                    ).as_member().path {
+                        let md = self.ast_ref().resolution_def(self.ast_ref().at_const(fn_arg).as_data.member.member);
+                        fn_ok = md.node != NODE_NONE && self.mod_ast_ref(md.module).at_const(md.node).kind == NodeKind::NODE_FUNCTION;
+                    }
+                    if !fn_ok {
+                        self.errors.emit_span(
+                            dc::SYNTAX_ERROR,
+                            self.ast_ref().at_const(fn_arg).span,
+                            format("Reflect::fn_* argument must name a function declaration"),
+                        );
+                        return TYPE_NONE;
+                    }
+                    {
+                        let a1 = [at];
+                        self.ast_mut().set_type_args(id, a1[0..1]);
+                    }
+                    let rt_out = if rkind == 11 {
+                        Ast::builtin(BuiltinType::BT_BOOL)
+                    } else if rkind == 12 {
+                        self.tc_option_type(at)
+                    } else {
+                        self.prelude_slice_type(at, false)
+                    };
+                    self.ast_mut().set_type(id, rt_out);
+                    return rt_out;
+                }
+                if rkind == 14 {
+                    if !r_has_targs || r_targs.len != 1 || args2.len != 0 {
+                        self.errors.emit_span(
+                            dc::TAKES_EXACTLY_ONE_TYPE_ARGUMENT,
+                            sp2,
+                            format("Reflect::annotated takes one type argument '<Attr>' and no values"),
+                        );
+                        return TYPE_NONE;
+                    }
+                    let at_node = self.ast_ref().list(r_targs)[0];
+                    let at = self.resolve_type(at_node);
+                    if !self.tc_check_attr_type_arg(at, self.ast_ref().at_const(at_node).span) {
+                        return TYPE_NONE;
+                    }
+                    if self.ph_annotated_item.node == NODE_NONE {
+                        self.errors.emit_span(
+                            dc::TYPE_INFO_REQUIRES_STD_PRELUDE,
+                            sp2,
+                            format("Reflect::annotated requires the std prelude"),
+                        );
+                        return TYPE_NONE;
+                    }
+                    {
+                        let a1 = [at];
+                        self.ast_mut().set_type_args(id, a1[0..1]);
+                    }
+                    self.ast_mut().annotated_queries.push(
+                        AnnQuery { node: id, attr_ty: at, fn_ty: TYPE_NONE, is_fns: false },
+                    );
+                    let aim = self.ph_annotated_item.mid;
+                    let ain = self.ph_annotated_item.node;
+                    let item_ty = {
+                        let a1 = [at];
+                        self.ast_mut().intern_instance(aim, ain, a1[0..1])
+                    };
+                    let rt_out = self.prelude_slice_type(item_ty, false);
+                    self.ast_mut().set_type(id, rt_out);
+                    return rt_out;
+                }
+                if rkind == 15 {
+                    if !r_has_targs || r_targs.len != 2 || args2.len != 0 {
+                        self.errors.emit_span(
+                            dc::TAKES_EXACTLY_ONE_TYPE_ARGUMENT,
+                            sp2,
+                            format("Reflect::annotated_fns takes two type arguments '<Attr, Fn>' and no values"),
+                        );
+                        return TYPE_NONE;
+                    }
+                    let at_node = self.ast_ref().list(r_targs)[0];
+                    let ft_node = self.ast_ref().list(r_targs)[1];
+                    let at = self.resolve_type(at_node);
+                    let ft = self.resolve_type(ft_node);
+                    if !self.tc_check_attr_type_arg(at, self.ast_ref().at_const(at_node).span) {
+                        return TYPE_NONE;
+                    }
+                    if untyped(ft) {
+                        return TYPE_NONE;
+                    }
+                    let fty = *self.type_at(ft);
+                    if fty.kind != TypeKind::TYPE_GENERIC && (fty.kind != TypeKind::TYPE_FUNCTION || !fty.fn_sig()) {
+                        let fts = self.type_str(ft);
+                        self.errors.emit_span(
+                            dc::SYNTAX_ERROR,
+                            self.ast_ref().at_const(ft_node).span,
+                            format(
+                                "Reflect::annotated_fns second type argument must be a function pointer type, got '{}'",
+                                fts.as_str(),
+                            ),
+                        );
+                        return TYPE_NONE;
+                    }
+                    if self.ph_annotated_fn.node == NODE_NONE {
+                        self.errors.emit_span(
+                            dc::TYPE_INFO_REQUIRES_STD_PRELUDE,
+                            sp2,
+                            format("Reflect::annotated_fns requires the std prelude"),
+                        );
+                        return TYPE_NONE;
+                    }
+                    {
+                        let a2 = [at, ft];
+                        self.ast_mut().set_type_args(id, a2[0..2]);
+                    }
+                    self.ast_mut().annotated_queries.push(AnnQuery { node: id, attr_ty: at, fn_ty: ft, is_fns: true });
+                    let afm = self.ph_annotated_fn.mid;
+                    let afn = self.ph_annotated_fn.node;
+                    let fn_item_ty = {
+                        let a2 = [at, ft];
+                        self.ast_mut().intern_instance(afm, afn, a2[0..2])
+                    };
+                    let rt_out = self.prelude_slice_type(fn_item_ty, false);
+                    self.ast_mut().set_type(id, rt_out);
+                    return rt_out;
                 }
                 if !r_has_targs || r_targs.len != 1 || args2.len != 0 {
                     let rn = if rkind == 1 {
@@ -28109,6 +29149,21 @@ extend TypeChecker {
             self.icx.args_pre = 0;
             self.icx.call_args = NodeList { start: 0, len: 0 };
             self.icx.call_targs = NodeList { start: 0, len: 0 };
+        }
+        if pck == NodeKind::NODE_MEMBER && self.gen_method_hit_node != NODE_NONE && self.gen_method_hit_node == cmem {
+            let gi_hit = self.gen_method_hit_info;
+            let idx_hit = self.gen_method_hit_idx;
+            self.gen_method_hit_node = NODE_NONE;
+            self.gen_method_hit_info = -1;
+            self.gen_method_hit_idx = -1;
+            return self.tc_check_gen_method_call(
+                id,
+                callee_id,
+                cmem,
+                gi_hit,
+                idx_hit,
+                self.ast_ref().at_const(id).as_data.call.args,
+            );
         }
         if pck == NodeKind::NODE_MEMBER {
             let md = self.ast_ref().resolution_def(cmem);
@@ -31448,6 +32503,12 @@ extend TypeChecker {
                 let mut dconf_g = TYPE_NONE;
                 if prefer_method {
                     mhit_g = self.tc_call_method(base, bmod, bdecl, name, want, &mut dconf_g);
+                    if mhit_g.node == NODE_NONE {
+                        let gm_ty = self.tc_gen_ext_lookup(base, mname, name, true);
+                        if gm_ty != TYPE_NONE {
+                            return gm_ty;
+                        }
+                    }
                 }
                 if mhit_g.node == NODE_NONE {
                     let gi = self.tc_gen_expand(base, name, true);
@@ -31559,6 +32620,10 @@ extend TypeChecker {
             if fhit == NODE_NONE && prefer_method {
                 mhit = self.tc_call_method(base, bmod, bdecl, name, want, &mut dconf);
                 if mhit.node == NODE_NONE {
+                    let gm_ty = self.tc_gen_ext_lookup(base, mname, name, true);
+                    if gm_ty != TYPE_NONE {
+                        return gm_ty;
+                    }
                     fhit = self.find_member(bmod, bdecl, name);
                 }
             } else if fhit == NODE_NONE {
@@ -32290,6 +33355,12 @@ extend TypeChecker {
                 ) {
                     method = DefId { module: 0, node: NODE_NONE };
                 }
+            }
+        }
+        if method.node == NODE_NONE && precv != TYPE_NONE {
+            let gm_ty = self.tc_gen_ext_lookup(precv, mem, mname, false);
+            if gm_ty != TYPE_NONE {
+                return gm_ty;
             }
         }
         if method.node != NODE_NONE {
@@ -36513,6 +37584,7 @@ extend TypeChecker {
     // function's parameters excepted), then the attribute's own rules apply (`tc_attr_value`); the
     // value is recorded for the readers after the check (`Ast::attr_value`).
     fn tc_attr_exprs(self: &mut Self, owner: NodeId) {
+        self.tc_custom_attrs(owner);
         let ks: Slice<'static, AttrKind> = ATTR_EXPR_KINDS;
         for i in 0..ks.len() {
             let arg = if let Some(at) = self.ast_ref().attr_expr_at(owner, i) {
@@ -40197,6 +41269,7 @@ extend TypeChecker {
                         let mid = self.ast_ref().list(members)[i as usize];
                         let mn = *self.ast_ref().at_const(mid);
                         if mn.kind == NodeKind::NODE_FIELD {
+                            self.tc_custom_attrs(mid);
                             // The field's own record: every reader takes it from the slot.
                             let ft = self.decl_type(mid);
                             self.tc_no_reg(mn.as_data.field.ty, ft);
@@ -40216,6 +41289,7 @@ extend TypeChecker {
                                 self.tc_header_field(id, mid, ft);
                             }
                         } else {
+                            self.tc_custom_attrs(mid);
                             if mn.as_data.variant.value != NODE_NONE {
                                 let ct0 = self.ct_n;
                                 let cx0 = self.ct_ctx;
@@ -40237,6 +41311,7 @@ extend TypeChecker {
                             for j in 0..payload.len {
                                 let plid = self.ast_ref().list(payload)[j as usize];
                                 if self.ast_ref().at_const(plid).kind == NodeKind::NODE_FIELD {
+                                    self.tc_custom_attrs(plid);
                                     let pt = self.decl_type(plid);
                                     self.tc_no_reg(self.ast_ref().at_const(plid).as_data.field.ty, pt);
                                 } else {
@@ -40294,6 +41369,26 @@ extend TypeChecker {
                 if self.lint && agg.generics.len == 0 && agg.is_union {
                     self.tc_lint_missing_free(id);
                 }
+                if nk == NodeKind::NODE_STRUCT && self.tc_attr(self.cur_module(), id, AttrKind::ATTR_ATTRIBUTE) != null {
+                    if self.tc_attr(self.cur_module(), id, AttrKind::ATTR_NO_CONST) != null {
+                        self.errors.emit_span(
+                            dc::MISPLACED_ATTRIBUTE,
+                            self.ast_ref().at_const(id).span,
+                            format("an '@attribute' struct cannot be '@no_const'"),
+                        );
+                    } else if agg.generics.len == 0 {
+                        let sty = self.named_type_of(self.cur_module(), id);
+                        if !self.tc_copy_marker(sty, 0) {
+                            self.errors.emit_span(
+                                dc::MISPLACED_ATTRIBUTE,
+                                self.ast_ref().at_const(id).span,
+                                format(
+                                    "an '@attribute' struct must be 'Copy' (cannot hold owning types; use 'str<\\'static>' or 'Slice<\\'static, T>')",
+                                ),
+                            );
+                        }
+                    }
+                }
             },
             NODE_INTERFACE => {
                 self.tc_record_supers(id);
@@ -40316,15 +41411,28 @@ extend TypeChecker {
                 let saved = self.current_self;
                 let saved_impl = self.current_extend;
                 let saved_ge = self.in_gen_extend;
+                let ext_gen = self.ast_ref().ext_extend(id).is_generative;
                 self.current_self = self.ast_ref().resolution(tgt);
                 self.current_extend = id;
-                self.in_gen_extend = td.node != NODE_NONE && self.tc_is_gen_struct(td.module, td.node);
+                self.in_gen_extend = td.node != NODE_NONE && self.tc_is_gen_struct(td.module, td.node) || ext_gen;
                 self.tc_check_ext_target(id);
                 self.tc_check_receivers(id);
                 if self.ast_ref().ext(id).extend_def.interface_type != NODE_NONE {
                     self.check_extend_conformance(id);
                 } else {
                     self.check_dup_items(id);
+                }
+                if ext_gen {
+                    self.tc_gen_validate_list(self.ast_ref().ext(id).extend_def.items, false);
+                    if self.ast_ref().ext(id).extend_def.generics.len == 0 && td.node != NODE_NONE && !self.tc_is_gen_struct(
+                        td.module,
+                        td.node,
+                    ) {
+                        let tgt_ty = self.resolve_type(tgt);
+                        if !untyped(tgt_ty) {
+                            let _ = self.tc_gen_ext_expand(tgt_ty, self.ast_ref().at_const(id).span, true);
+                        }
+                    }
                 }
                 self.check_associated(self.ast_ref().ext(id).extend_def.items);
                 self.current_self = saved;
@@ -41357,4 +42465,171 @@ const fn ghost_call_start(v: &Vector<u64>, id: NodeId) usize {
         }
     }
     return lo;
+}
+
+/// Package-wide signature validation for `Reflect::annotated_fns::<A, F>()`.
+/// Every top-level function carrying `@A` must be non-generic, non-variadic, and match `F`.
+pub(package) fn check_annotated_fns(p: &mut loader::Package, first_err: *mut String) bool {
+    let nm = p.modules.len();
+    let mut ok = true;
+    for qm in 0..nm {
+        if !p.modules[qm].has_ast {
+            continue;
+        }
+        let nq = p.modules[qm].ast.get_ref().annotated_queries.len();
+        if nq == 0 {
+            continue;
+        }
+        for qi in 0..nq {
+            let q = *p.modules[qm].ast.get_ref().annotated_queries.at(qi);
+            if !q.is_fns || q.attr_ty == TYPE_NONE || q.fn_ty == TYPE_NONE {
+                continue;
+            }
+            let qa = p.modules[qm].ast.get_ref();
+            if !qa.type_concrete(q.attr_ty) || !qa.type_concrete(q.fn_ty) {
+                continue;
+            }
+            let fty = *qa.type_at(q.fn_ty);
+            if fty.kind != TypeKind::TYPE_FUNCTION || !fty.fn_sig() {
+                continue;
+            }
+            let exp_np = qa.sig_len(&fty, false);
+            let mut exp_nr = qa.sig_len(&fty, true);
+            if exp_nr == 1 {
+                let er0 = qa.sig_at(&fty, true, 0);
+                if er0 != TYPE_NONE && qa.type_at(er0).builtin() == BuiltinType::BT_VOID {
+                    exp_nr = 0;
+                }
+            }
+            for dm in 0..nm {
+                if !p.modules[dm].has_ast {
+                    continue;
+                }
+                let da = p.modules[dm].ast.get_ref();
+                let nca = da.custom_attrs.len();
+                for ci in 0..nca {
+                    let ca = *da.custom_attrs.at(ci);
+                    if da.container_of(ca.owner) != NODE_NONE || p.is_gen_synth(dm as ModuleId, ca.owner) {
+                        continue;
+                    }
+                    if da.at_const(ca.owner).kind != NodeKind::NODE_FUNCTION {
+                        continue;
+                    }
+                    let cty = da.type_of(ca.expr);
+                    if cty == TYPE_NONE || !da.type_concrete(cty) {
+                        continue;
+                    }
+                    if !same_concrete_type(p, dm as ModuleId, cty, qm as ModuleId, q.attr_ty) {
+                        continue;
+                    }
+                    let fnode = ca.owner;
+                    let fd = da.ext(fnode).function;
+                    let fsp = da.at_const(fnode).span;
+                    let fn_nsp = da.at_const(da.ext_name(fnode)).as_data.name.text;
+                    let fn_nm = p.modules[dm].source.as_str().slice(fn_nsp.start as usize, fn_nsp.end as usize);
+                    let qsrc = p.modules[qm].source.as_str();
+                    let at_s = type_str_of(p, qa, qsrc, q.attr_ty);
+                    let exp_s = type_str_of(p, qa, qsrc, q.fn_ty);
+                    if fd.generics.len != 0 {
+                        let mut errs = diag::Errors::new();
+                        errs.emit_span(
+                            dc::SYNTAX_ERROR,
+                            fsp,
+                            format(
+                                "generic function '{}' annotated with '@{}' cannot be discovered by 'Reflect::annotated_fns'",
+                                fn_nm,
+                                at_s.as_str(),
+                            ),
+                        );
+                        errs.finalize(&p.modules[dm].source, &p.modules[dm].file);
+                        if first_err != null {
+                            if unsafe (*first_err).len() == 0 && errs.rendered_errors.len() != 0 {
+                                unsafe {
+                                    *first_err = errs.rendered_errors.at(0).clone();
+                                }
+                            }
+                        } else {
+                            errs.log();
+                        }
+                        ok = false;
+                        continue;
+                    }
+                    let mut ps = NodeList { start: 0, len: 0 };
+                    let mut rs = NodeList { start: 0, len: 0 };
+                    let _ = da.sig_lists(fnode, &mut ps, &mut rs);
+                    let mut act_nr = rs.len;
+                    if act_nr == 1 {
+                        let rid0 = da.list(rs)[0];
+                        let rn0 = da.at_const(rid0);
+                        let rty0 = pick(
+                            rn0.kind == NodeKind::NODE_PARAMETER && rn0.as_data.parameter.ty != NODE_NONE,
+                            da.type_of(rn0.as_data.parameter.ty),
+                            da.type_of(rid0),
+                        );
+                        if rty0 != TYPE_NONE && da.type_at(rty0).builtin() == BuiltinType::BT_VOID {
+                            act_nr = 0;
+                        }
+                    }
+                    let mut match_ok = !fd.is_variadic() && ps.len == exp_np && act_nr == exp_nr;
+                    if match_ok {
+                        for pi in 0..exp_np {
+                            let pid = da.list(ps)[pi as usize];
+                            let pn = da.at_const(pid);
+                            let pty = pick(
+                                pn.kind == NodeKind::NODE_PARAMETER && pn.as_data.parameter.ty != NODE_NONE,
+                                da.type_of(pn.as_data.parameter.ty),
+                                da.type_of(pid),
+                            );
+                            let ety = qa.sig_at(&fty, false, pi);
+                            if !same_concrete_type(p, dm as ModuleId, pty, qm as ModuleId, ety) {
+                                match_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if match_ok {
+                        for ri in 0..exp_nr {
+                            let rid = da.list(rs)[ri as usize];
+                            let rn = da.at_const(rid);
+                            let rty = pick(
+                                rn.kind == NodeKind::NODE_PARAMETER && rn.as_data.parameter.ty != NODE_NONE,
+                                da.type_of(rn.as_data.parameter.ty),
+                                da.type_of(rid),
+                            );
+                            let ety = qa.sig_at(&fty, true, ri);
+                            if !same_concrete_type(p, dm as ModuleId, rty, qm as ModuleId, ety) {
+                                match_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !match_ok {
+                        let mut errs = diag::Errors::new();
+                        errs.emit_span(
+                            dc::SYNTAX_ERROR,
+                            fsp,
+                            format(
+                                "function '{}' annotated with '@{}' does not match expected signature '{}'",
+                                fn_nm,
+                                at_s.as_str(),
+                                exp_s.as_str(),
+                            ),
+                        );
+                        errs.finalize(&p.modules[dm].source, &p.modules[dm].file);
+                        if first_err != null {
+                            if unsafe (*first_err).len() == 0 && errs.rendered_errors.len() != 0 {
+                                unsafe {
+                                    *first_err = errs.rendered_errors.at(0).clone();
+                                }
+                            }
+                        } else {
+                            errs.log();
+                        }
+                        ok = false;
+                    }
+                }
+            }
+        }
+    }
+    return ok;
 }

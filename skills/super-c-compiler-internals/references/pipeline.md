@@ -25,10 +25,13 @@ typecheck, per item       -- type inference, obligations, instance recording; it
   |                          in order
 gen_struct::desugar       -- post-typecheck fixpoint AST desugar (`src/typechecker/gen_struct.spc`;
   |                          no-op unless `Package::has_generative_structs()`): synthesizes plain
-  |                          concrete structs and unrolled `extend` methods, lowers first-class
+  |                          concrete structs and unrolled generative `extend` methods (on both
+  |                          generative and plain structs), lowers first-class
   |                          `std::collections::soa` syntax (`Package::soa_kind`), remaps concrete
   |                          uses, and records `Package.gen_ty_map` / `Package.gen_fn_map` before freeze
-discharge_obligations     -- cross-module reflection-bound obligations, once all modules typed
+check_package_wide        -- cross-module reflection-bound obligations (`discharge_obligations`),
+  |                          CPU feature call checks, SIMD table build, and `tc::check_annotated_fns`
+  |                          signature validation for `Reflect::annotated_fns`, once all modules typed
   |
 borrowck_all              -- lowers every body to Core IR (kept in irl::Keep, viewed by the
   |                          evaluator from here), replays the event tape, runs the loan
@@ -112,6 +115,13 @@ Order facts that surprise people:
 - Core IR lowering happens **inside borrowck** (and again on demand during emission for
   instances); `core_ir_pass`, `layout_pass`, `cemit_pass` in the driver are env-gated
   verification reruns, not production stages.
+- Core IR custom-attribute intrinsics (`IN_TYPE_ID`, `IN_CUSTOM_ATTR`, `IN_CUSTOM_ATTRS`,
+  `IN_ANNOTATED`, `IN_ANNOTATED_FNS` in `src/ir/core.spc`) lower to static constant exports via
+  `Interp::eval_custom_attr_export` (`src/ir/interp.spc`) and `CEmit::ca_need` (`src/emit/cemit.spc`,
+  journaled as `RK_CA`). `InstGraph` (`src/graph/instances.spc`) seeds `IN_ANNOTATED` /
+  `IN_ANNOTATED_FNS` targets as liveness roots in both `walk_body` and `WalkCache`,
+  `lint_unused_items` exempts discovered items, and `tuc::ann_pkg_digest` (`src/driver/tuc.spc`)
+  invalidates TU and proof caches of querying modules when package-wide annotated items change.
 - Drop elaboration is a **per-body step of the borrow pass** (`bc_elaborate`, right after
   the body's analyses): the keep holds elaborated bodies, the inliner splices elaborated
   callees, and emission elaborates only the bodies it lowers itself (per-instance

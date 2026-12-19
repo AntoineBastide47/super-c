@@ -4119,6 +4119,51 @@ extend Package {
             }
         }
         m.ast.get_mut().at(root).as_data.program.items.len = w;
+        if m.ast.get_ref().custom_attrs.len() != 0 {
+            // Also include members/fields/variants of dropped containers so gated-out items leave no stray custom attrs.
+            let n_drop0 = dropped.len();
+            for di in 0..n_drop0 {
+                let did = dropped[di];
+                let dk = m.ast.get_ref().at_const(did).kind;
+                if dk == NodeKind::NODE_STRUCT || dk == NodeKind::NODE_ENUM {
+                    let ms = m.ast.get_ref().ext(did).aggregate.members;
+                    for mi2 in 0..ms.len {
+                        let mid2 = m.ast.get_ref().list(ms)[mi2 as usize];
+                        dropped.push(mid2);
+                        if m.ast.get_ref().at_const(mid2).kind == NodeKind::NODE_VARIANT {
+                            let pl = m.ast.get_ref().at_const(mid2).as_variant().payload;
+                            for pi2 in 0..pl.len {
+                                let pid2 = m.ast.get_ref().list(pl)[pi2 as usize];
+                                if m.ast.get_ref().at_const(pid2).kind == NodeKind::NODE_FIELD {
+                                    dropped.push(pid2);
+                                }
+                            }
+                        }
+                    }
+                } else if dk == NodeKind::NODE_EXTEND {
+                    let its = m.ast.get_ref().ext(did).extend_def.items;
+                    for mi2 in 0..its.len {
+                        dropped.push(m.ast.get_ref().list(its)[mi2 as usize]);
+                    }
+                }
+            }
+            if dropped.len() != n_drop0 {
+                dropped.sort();
+            }
+            let mut cw: usize = 0;
+            let nca = m.ast.get_ref().custom_attrs.len();
+            for k in 0..nca {
+                let ca = *m.ast.get_ref().custom_attrs.at(k);
+                let keep_ca = dropped.binary_search(&ca.owner).is_err();
+                if keep_ca {
+                    if cw != k {
+                        m.ast.get_mut().custom_attrs.set(cw, ca);
+                    }
+                    cw += 1;
+                }
+            }
+            m.ast.get_mut().custom_attrs.truncate(cw);
+        }
         m.ast.get_mut().settle_dead();
     }
 
@@ -9140,6 +9185,9 @@ extend Package {
         let a = self.modules[m as usize].ast.get_ref();
         if a.at_const(ext_node).kind != NodeKind::NODE_EXTEND {
             return false;
+        }
+        if a.ext_extend(ext_node).is_generative {
+            return true;
         }
         let tgt = a.ext(ext_node).extend_def.target_type;
         let td = a.resolution_def(tgt);

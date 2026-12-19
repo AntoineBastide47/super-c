@@ -777,6 +777,9 @@ struct TiCx {
     pub(package) mkty: TypeId,
     pub(package) mty: TypeId,
     pub(package) mesz: u64,
+    pub(package) aety: TypeId,
+    pub(package) aty: TypeId,
+    pub(package) aesz: u64,
 }
 
 /// A scalar of a folded value (`eval_leaves`): an integer, a `bool`, a float's f64 bits, or a
@@ -7941,6 +7944,61 @@ extend Interp {
                 self.lvl = l0;
                 return v;
             }
+            if rv.c == ir::IN_TYPE_ID {
+                let mut tm2: ModuleId = 0;
+                let mut tt2 = TYPE_NONE;
+                if !self.rty(b.module, rv.b, &mut tm2, &mut tt2) {
+                    return self.bail();
+                }
+                let h = rnd::canon_type_id(self.p(), tm2, tt2);
+                return iv_int(0, Ast::builtin(BuiltinType::BT_U64), h as i64);
+            }
+            if rv.c == ir::IN_CUSTOM_ATTR || rv.c == ir::IN_CUSTOM_ATTRS || rv.c == ir::IN_ANNOTATED || rv.c == ir::IN_ANNOTATED_FNS {
+                if rv.c == ir::IN_ANNOTATED || rv.c == ir::IN_ANNOTATED_FNS {
+                    // Whole-package discovery waits until every module has finished typechecking.
+                    if self.cur_item != loader::ITEM_NONE {
+                        return self.bail();
+                    }
+                    let nm2 = self.p().modules.len();
+                    for mi2 in 0..nm2 {
+                        if !self.p().modules[mi2].has_ast {
+                            continue;
+                        }
+                        let da2 = self.p().module_ast_const(mi2 as ModuleId);
+                        for ci2 in 0..da2.custom_attrs.len() {
+                            let ca2 = *da2.custom_attrs.at(ci2);
+                            if da2.container_of(ca2.owner) == NODE_NONE && da2.type_of(ca2.expr) == TYPE_NONE {
+                                return self.bail();
+                            }
+                        }
+                    }
+                }
+                let mut am2: ModuleId = 0;
+                let mut at2 = TYPE_NONE;
+                if !self.rty(b.module, rv.b, &mut am2, &mut at2) {
+                    return self.bail();
+                }
+                if rv.target == TYPE_NONE {
+                    return self.bail();
+                }
+                let mode: u8 = if rv.c == ir::IN_CUSTOM_ATTR {
+                    0
+                } else if rv.c == ir::IN_CUSTOM_ATTRS {
+                    1
+                } else if rv.c == ir::IN_ANNOTATED {
+                    2
+                } else {
+                    3
+                };
+                let l0 = self.lvl;
+                self.lvl = 0;
+                let v = self.custom_attr_val(b.module, rv.target, rv.item, am2, at2, mode);
+                self.lvl = l0;
+                if v.kind != IV_OBJ {
+                    return self.bail();
+                }
+                return v;
+            }
             if rv.c == ir::IN_TYPE_INFO {
                 // rv.b = T; the result type names the TypeInfo decl
                 let mut tm2: ModuleId = 0;
@@ -10513,7 +10571,7 @@ extend Interp {
             let items = a.at_const(a.root).as_data.program.items;
             for i in 0..items.len {
                 let iid = a.list(items)[i as usize];
-                if a.at_const(iid).kind != NodeKind::NODE_EXTEND {
+                if a.at_const(iid).kind != NodeKind::NODE_EXTEND || self.p().is_gen_tmpl_ext(mm, iid) {
                     continue;
                 }
                 let ed = a.ext_extend(iid);
@@ -10662,7 +10720,7 @@ extend Interp {
             let items = a.at_const(a.root).as_data.program.items;
             for i in 0..items.len {
                 let iid = a.list(items)[i as usize];
-                if a.at_const(iid).kind != NodeKind::NODE_EXTEND {
+                if a.at_const(iid).kind != NodeKind::NODE_EXTEND || self.p().is_gen_tmpl_ext(mm, iid) {
                     continue;
                 }
                 if !self.extend_matches_recv(mm, a, a.ext(iid).extend_def.target_type, rdm, rdn, rb) {
@@ -13117,6 +13175,366 @@ extend Interp {
         return r;
     }
 
+    /// Evaluate a custom-attribute query (`mode`: 0 = `Option<A>`, 1 = `Slice<'static, A>`,
+    /// 2 = `Slice<'static, AnnotatedItem<A>>`, 3 = `Slice<'static, AnnotatedFn<A, F>>`),
+    /// captured as static data for C/LIR emission.
+    pub(package) fn eval_custom_attr_export(
+        self: &mut Self,
+        m: ModuleId,
+        rty: TypeId,
+        target: DefId,
+        am: ModuleId,
+        at: TypeId,
+        mode: u8,
+    ) StaticRes {
+        let bad = StaticRes { ok: false, root: 0 };
+        if self.ev_depth != 0 || self.in_run != 0 || self.nframes != 0 {
+            return bad;
+        }
+        self.eval_reset(m);
+        self.ev_depth += 1;
+        let v = self.custom_attr_val(m, rty, target, am, at, mode);
+        self.ev_depth -= 1;
+        if self.failed || v.kind != IV_OBJ {
+            self.failed = false;
+            return bad;
+        }
+        let r = self.capture(v, false);
+        self.failed = false;
+        return r;
+    }
+
+    // Collect every top-level item across loaded modules carrying `@A`, sorted deterministically by
+    // `(module.path, source_offset, attr_index)`.
+    fn collect_annotated_entries(self: &Self, am: ModuleId, at: TypeId, fns_only: bool) Vector<AnnEntry> {
+        let mut out = Vector::<AnnEntry>::new();
+        let nm = self.p().modules.len();
+        for mi in 0..nm {
+            if !self.p().modules[mi].has_ast {
+                continue;
+            }
+            let dm = mi as ModuleId;
+            let da = self.p().module_ast_const(dm);
+            for ci in 0..da.custom_attrs.len() {
+                let ca = *da.custom_attrs.at(ci);
+                if da.container_of(ca.owner) != NODE_NONE || self.p().is_gen_synth(dm, ca.owner) {
+                    continue;
+                }
+                let ok = da.at_const(ca.owner).kind;
+                let mut ik: i64 = -1;
+                if ok == NodeKind::NODE_STRUCT {
+                    ik = pick(da.ext_agg(ca.owner).is_union, 2i64, 0i64);
+                } else if ok == NodeKind::NODE_ENUM {
+                    ik = 1;
+                } else if ok == NodeKind::NODE_INTERFACE {
+                    ik = 3;
+                } else if ok == NodeKind::NODE_FUNCTION {
+                    ik = 4;
+                } else if ok == NodeKind::NODE_CONST {
+                    ik = pick(ca.owner_kind == ATTR_OK_STATIC, 6i64, 5i64);
+                } else {
+                    continue;
+                }
+                if fns_only {
+                    if ik != 4 {
+                        continue;
+                    }
+                    let fd = da.ext(ca.owner).function;
+                    if fd.generics.len != 0 || fd.body == NODE_NONE && !fd.is_extern() {
+                        continue;
+                    }
+                }
+                let ety = da.type_of(ca.expr);
+                if ety == TYPE_NONE || !rnd::same_concrete_type(self.p(), dm, ety, am, at) {
+                    continue;
+                }
+                out.push(
+                    AnnEntry {
+                        module: dm,
+                        owner: ca.owner,
+                        expr: ca.expr,
+                        owner_ty: ca.owner_ty,
+                        span_start: da.at_const(ca.owner).span.start,
+                        ca_idx: ci as u32,
+                        item_kind: ik,
+                    },
+                );
+            }
+        }
+        sort_ann_entries(self.p(), &mut out);
+        return out;
+    }
+
+    // Build `Option<A>` (`mode == 0`), `Slice<'static, A>` (`mode == 1`),
+    // `Slice<'static, AnnotatedItem<A>>` (`mode == 2`), or `Slice<'static, AnnotatedFn<A, F>>` (`mode == 3`).
+    fn custom_attr_val(self: &mut Self, m: ModuleId, rty: TypeId, target: DefId, am: ModuleId, at: TypeId, mode: u8) IVal {
+        if mode == 2 || mode == 3 {
+            let mut rm: ModuleId = 0;
+            let mut rt = TYPE_NONE;
+            if !self.rty(m, rty, &mut rm, &mut rt) {
+                return none();
+            }
+            let rma = self.p().module_ast_const(rm);
+            let ry = *rma.type_at(rt);
+            if ry.kind != TypeKind::TYPE_INSTANCE {
+                return none();
+            }
+            let rit = *rma.instance(ry.as_data.inst);
+            if rit.n < 1 {
+                return none();
+            }
+            let elem_ty = rit.args[0];
+            let ey = *rma.type_at(elem_ty);
+            if ey.kind != TypeKind::TYPE_INSTANCE {
+                return none();
+            }
+            let eit = *rma.instance(ey.as_data.inst);
+            let dm_decl = eit.module;
+            let dn_decl = eit.decl;
+            let decl_a = self.p().module_ast_const(dm_decl);
+            let mut str_ty = TYPE_NONE;
+            let mut kind_ty = TYPE_NONE;
+            let mut opt_ti_ty = TYPE_NONE;
+            let dms = decl_a.ext(dn_decl).aggregate.members;
+            for i in 0..dms.len {
+                let fid = decl_a.list(dms)[i as usize];
+                if decl_a.at_const(fid).kind != NodeKind::NODE_FIELD {
+                    continue;
+                }
+                let fnm = decl_a.at_const(decl_a.at_const(fid).as_data.field.name).as_data.name.text;
+                let fty = self.tof(dm_decl, decl_a, decl_a.at_const(fid).as_data.field.ty);
+                if self.span_is(dm_decl, fnm, "module") {
+                    str_ty = fty;
+                } else if self.span_is(dm_decl, fnm, "kind") {
+                    kind_ty = fty;
+                } else if self.span_is(dm_decl, fnm, "type_info") {
+                    opt_ti_ty = fty;
+                }
+            }
+            if str_ty == TYPE_NONE {
+                return none();
+            }
+            let ys = *decl_a.type_at(str_ty);
+            if ys.kind != TypeKind::TYPE_STRUCT {
+                return none();
+            }
+            let strm = ys.module;
+            let strn = ys.as_data.decl;
+            let i_attr = self.ti_findf(dm_decl, dn_decl, "attr");
+            let i_mod = self.ti_findf(dm_decl, dn_decl, "module");
+            let i_name = self.ti_findf(dm_decl, dn_decl, "name");
+            if i_attr < 0 || i_mod < 0 || i_name < 0 {
+                return none();
+            }
+            let mut i_kind: i32 = -1;
+            let mut i_ti: i32 = -1;
+            let mut i_func: i32 = -1;
+            let mut opt_m: ModuleId = 0;
+            let mut opt_n = NODE_NONE;
+            let mut ti_ty = TYPE_NONE;
+            let mut tim: ModuleId = 0;
+            let mut tin = NODE_NONE;
+            let mut fm_arg: ModuleId = 0;
+            let mut ft_arg = TYPE_NONE;
+            if mode == 2 {
+                i_kind = self.ti_findf(dm_decl, dn_decl, "kind");
+                i_ti = self.ti_findf(dm_decl, dn_decl, "type_info");
+                if i_kind < 0 || i_ti < 0 || kind_ty == TYPE_NONE || opt_ti_ty == TYPE_NONE {
+                    return none();
+                }
+                let yo = *decl_a.type_at(opt_ti_ty);
+                if yo.kind != TypeKind::TYPE_INSTANCE {
+                    return none();
+                }
+                let oit = *decl_a.instance(yo.as_data.inst);
+                opt_m = oit.module;
+                opt_n = oit.decl;
+                ti_ty = oit.args[0];
+                let yti = *decl_a.type_at(ti_ty);
+                if yti.kind != TypeKind::TYPE_STRUCT {
+                    return none();
+                }
+                tim = yti.module;
+                tin = yti.as_data.decl;
+            } else {
+                i_func = self.ti_findf(dm_decl, dn_decl, "func");
+                if i_func < 0 || eit.n < 2 {
+                    return none();
+                }
+                if !self.rty(rm, eit.args[1], &mut fm_arg, &mut ft_arg) {
+                    return none();
+                }
+            }
+            let entries = self.collect_annotated_entries(am, at, mode == 3);
+            let mut vals = Vector::<IVal>::new();
+            let nf = self.field_count(dm_decl, dn_decl);
+            for ei in 0..entries.len() {
+                let e = *entries.at(ei);
+                let aval = self.run_root(e.module, e.expr);
+                if self.failed || aval.kind == IV_NONE {
+                    return none();
+                }
+                let mod_v = self.ti_str(strm, strn, dm_decl, str_ty, &self.p().modules[e.module as usize].path);
+                if mod_v.kind != IV_OBJ {
+                    return none();
+                }
+                let inm = ann_item_name(self.p(), e.module, e.owner);
+                let nm_v = self.ti_str(strm, strn, dm_decl, str_ty, inm);
+                if nm_v.kind != IV_OBJ {
+                    return none();
+                }
+                let o = self.obj_decl(nf, dm_decl, dn_decl);
+                if o == 0 {
+                    return none();
+                }
+                if mode == 2 {
+                    self.obj_mut(o).nargs = 1;
+                    self.obj_mut(o).am[0] = am;
+                    self.obj_mut(o).at[0] = at;
+                    let mut ti_opt = none();
+                    if e.owner_ty != TYPE_NONE {
+                        let tiv = self.type_info_decl(dm_decl, tim, tin, ti_ty, e.module, e.owner_ty);
+                        if tiv.kind != IV_OBJ {
+                            return none();
+                        }
+                        let oo = self.obj_decl(2, opt_m, opt_n);
+                        if oo == 0 {
+                            return none();
+                        }
+                        self.obj_mut(oo).is_enum = 1;
+                        self.obj_mut(oo).nargs = 1;
+                        self.obj_mut(oo).am[0] = dm_decl;
+                        self.obj_mut(oo).at[0] = ti_ty;
+                        self.obj_mut(oo).slots.set(0, iv_int(0, TYPE_NONE, 0));
+                        self.obj_mut(oo).slots.set(1, tiv);
+                        ti_opt = IVal { kind: IV_OBJ, tm: dm_decl, ty: opt_ti_ty, i: oo, f: 0.0 };
+                    } else {
+                        let oo = self.obj_decl(1, opt_m, opt_n);
+                        if oo == 0 {
+                            return none();
+                        }
+                        self.obj_mut(oo).is_enum = 1;
+                        self.obj_mut(oo).nargs = 1;
+                        self.obj_mut(oo).am[0] = dm_decl;
+                        self.obj_mut(oo).at[0] = ti_ty;
+                        self.obj_mut(oo).slots.set(0, iv_int(0, TYPE_NONE, 1));
+                        ti_opt = IVal { kind: IV_OBJ, tm: dm_decl, ty: opt_ti_ty, i: oo, f: 0.0 };
+                    }
+                    self.obj_mut(o).slots.set(i_attr as usize, aval);
+                    self.obj_mut(o).slots.set(i_mod as usize, mod_v);
+                    self.obj_mut(o).slots.set(i_name as usize, nm_v);
+                    self.obj_mut(o).slots.set(i_kind as usize, iv_int(dm_decl, kind_ty, e.item_kind));
+                    self.obj_mut(o).slots.set(i_ti as usize, ti_opt);
+                } else {
+                    self.obj_mut(o).nargs = 2;
+                    self.obj_mut(o).am[0] = am;
+                    self.obj_mut(o).at[0] = at;
+                    self.obj_mut(o).am[1] = fm_arg;
+                    self.obj_mut(o).at[1] = ft_arg;
+                    let fv = IVal {
+                        kind: IV_FN,
+                        tm: e.module,
+                        ty: TYPE_NONE,
+                        i: e.module as i64 << 32 | e.owner as i64,
+                        f: 0.0,
+                    };
+                    self.obj_mut(o).slots.set(i_attr as usize, aval);
+                    self.obj_mut(o).slots.set(i_mod as usize, mod_v);
+                    self.obj_mut(o).slots.set(i_name as usize, nm_v);
+                    self.obj_mut(o).slots.set(i_func as usize, fv);
+                }
+                vals.push(IVal { kind: IV_OBJ, tm: rm, ty: elem_ty, i: o, f: 0.0 });
+            }
+            let elay = self.lsvc.layout(rm, elem_ty);
+            if !elay.ok {
+                return none();
+            }
+            let n = vals.len() as u32;
+            let blk = self.ti_block(rm, elem_ty, elay.size, &vals);
+            if blk == 0 && n != 0 {
+                return none();
+            }
+            return self.slice_view(m, rty, blk, 0, n);
+        }
+        let is_slice = mode != 0;
+        let mut exprs = Vector::<NodeId>::new();
+        if target.node != NODE_NONE && target.module as usize < self.p().modules.len() && self.p().modules[target.module as usize].has_ast {
+            let da = self.p().module_ast_const(target.module);
+            for i in 0..da.custom_attrs.len() {
+                let ca = *da.custom_attrs.at(i);
+                if ca.owner != target.node {
+                    continue;
+                }
+                let ety = da.type_of(ca.expr);
+                if ety != TYPE_NONE && rnd::same_concrete_type(self.p(), target.module, ety, am, at) {
+                    exprs.push(ca.expr);
+                    if !is_slice {
+                        break;
+                    }
+                }
+            }
+        }
+        if !is_slice {
+            let mut rm: ModuleId = 0;
+            let mut rt = TYPE_NONE;
+            if !self.rty(m, rty, &mut rm, &mut rt) {
+                return none();
+            }
+            let y = *self.p().module_ast_const(rm).type_at(rt);
+            if y.kind != TypeKind::TYPE_INSTANCE {
+                return none();
+            }
+            let it = *self.p().module_ast_const(rm).instance(y.as_data.inst);
+            let om = it.module;
+            let on = it.decl;
+            if exprs.len() == 0 {
+                let o = self.obj_decl(1, om, on);
+                if o == 0 {
+                    return none();
+                }
+                self.obj_mut(o).is_enum = 1;
+                self.obj_mut(o).nargs = 1;
+                self.obj_mut(o).am[0] = am;
+                self.obj_mut(o).at[0] = at;
+                self.obj_mut(o).slots.set(0, iv_int(0, TYPE_NONE, 1));
+                return IVal { kind: IV_OBJ, tm: m, ty: rty, i: o, f: 0.0 };
+            }
+            let val = self.run_root(target.module, exprs[0]);
+            if self.failed || val.kind == IV_NONE {
+                return none();
+            }
+            let o = self.obj_decl(2, om, on);
+            if o == 0 {
+                return none();
+            }
+            self.obj_mut(o).is_enum = 1;
+            self.obj_mut(o).nargs = 1;
+            self.obj_mut(o).am[0] = am;
+            self.obj_mut(o).at[0] = at;
+            self.obj_mut(o).slots.set(0, iv_int(0, TYPE_NONE, 0));
+            self.obj_mut(o).slots.set(1, val);
+            return IVal { kind: IV_OBJ, tm: m, ty: rty, i: o, f: 0.0 };
+        }
+        let mut vals = Vector::<IVal>::new();
+        for i in 0..exprs.len() {
+            let val = self.run_root(target.module, exprs[i]);
+            if self.failed || val.kind == IV_NONE {
+                return none();
+            }
+            vals.push(val);
+        }
+        let alay = self.lsvc.layout(am, at);
+        if !alay.ok {
+            return none();
+        }
+        let n = vals.len() as u32;
+        let blk = self.ti_block(am, at, alay.size, &vals);
+        if blk == 0 && n != 0 {
+            return none();
+        }
+        return self.slice_view(m, rty, blk, 0, n);
+    }
+
     pub(package) fn eval_static(self: &mut Self, m: ModuleId, id: NodeId) StaticRes {
         self.eng_enter();
         let r = self.eval_static_g(m, id);
@@ -13479,6 +13897,98 @@ extend Interp {
         return true;
     }
 
+    // The custom attribute entries attached to decl `own` in module `dm`, as an AttrInfo slice value.
+    fn ti_attr_slice(self: &mut Self, cx: &TiCx, dm: ModuleId, own: NodeId) IVal {
+        let ya = *self.p().module_ast_const(cx.tim).type_at(cx.aety);
+        let aem = ya.module;
+        let aen = ya.as_data.decl;
+        let i_tid = self.ti_findf(aem, aen, "type_id");
+        let i_tnm = self.ti_findf(aem, aen, "type_name");
+        let i_dat = self.ti_findf(aem, aen, "data");
+        if i_tid < 0 || i_tnm < 0 || i_dat < 0 {
+            return none();
+        }
+        let mut exprs = Vector::<NodeId>::new();
+        let mut etys = Vector::<TypeId>::new();
+        if own != NODE_NONE && dm as usize < self.p().modules.len() && self.p().modules[dm as usize].has_ast {
+            let da = self.p().module_ast_const(dm);
+            for i in 0..da.custom_attrs.len() {
+                let ca = *da.custom_attrs.at(i);
+                if ca.owner != own {
+                    continue;
+                }
+                let ety = da.type_of(ca.expr);
+                if ety == TYPE_NONE || ety == TYPE_ERROR {
+                    continue;
+                }
+                exprs.push(ca.expr);
+                etys.push(ety);
+            }
+        }
+        let mut objs = Vector::<IVal>::new();
+        for i in 0..exprs.len() {
+            let ety = etys[i];
+            let aval = self.run_root(dm, exprs[i]);
+            if self.failed || aval.kind == IV_NONE {
+                return none();
+            }
+            let alay = self.lsvc.layout(dm, ety);
+            if !alay.ok {
+                return none();
+            }
+            let mut dat_ptr = iv_ptr(0, TYPE_NONE, 0, 0);
+            if alay.size > 0 {
+                let mut single = Vector::<IVal>::new();
+                single.push(aval);
+                let ablk = self.ti_block(dm, ety, alay.size, &single);
+                if ablk == 0 {
+                    return none();
+                }
+                dat_ptr = iv_ptr(0, TYPE_NONE, ablk, 0);
+            }
+            let tid = rnd::canon_type_id(self.p(), dm, ety);
+            let mut qn = String::new();
+            rnd::render_qualified_name(self.p(), self.p().module_ast_const(dm), ety, &mut qn);
+            let tnv = self.ti_str(cx.strm, cx.strn, cx.tim, cx.sty, &qn);
+            if tnv.kind != IV_OBJ {
+                return none();
+            }
+            let o = self.obj_decl(self.field_count(aem, aen), aem, aen);
+            if o == 0 {
+                return none();
+            }
+            self.obj_mut(o).slots.set(i_tid as usize, iv_int(0, Ast::builtin(BuiltinType::BT_U64), tid as i64));
+            self.obj_mut(o).slots.set(i_tnm as usize, tnv);
+            self.obj_mut(o).slots.set(i_dat as usize, dat_ptr);
+            objs.push(IVal { kind: IV_OBJ, tm: cx.tim, ty: cx.aety, i: o, f: 0.0 });
+        }
+        let n2 = objs.len() as u32;
+        let blk = self.ti_block(cx.tim, cx.aety, cx.aesz, &objs);
+        if blk == 0 && n2 != 0 {
+            return none();
+        }
+        return self.slice_view(cx.tim, cx.aty, blk, 0, n2);
+    }
+
+    // Attach decl `own`'s custom attrs slice to a FieldInfo/VariantInfo/MethodInfo object; false = failed.
+    fn ti_attach_attrs(self: &mut Self, cx: &TiCx, member: IVal, dm: ModuleId, own: NodeId) bool {
+        let o = member.i as u32;
+        let op = self.obj_ptr(o);
+        if op == null {
+            return false;
+        }
+        let i_a = self.ti_findf(unsafe (*op).dm, unsafe (*op).dn, "attrs");
+        if i_a < 0 {
+            return true;
+        }
+        let sl = self.ti_attr_slice(cx, dm, own);
+        if sl.kind != IV_OBJ {
+            return false;
+        }
+        self.obj_mut(o).slots.set(i_a as usize, sl);
+        return true;
+    }
+
     // The declaration of struct, enum or instance type `t` of module `m`; NONE for any other type.
     const fn nominal(self: &Self, m: ModuleId, t: TypeId) DefId {
         let a = self.p().module_ast_const(m);
@@ -13505,6 +14015,7 @@ extend Interp {
         let mut vrty = TYPE_NONE; // Slice<VariantInfo>
         let mut mty = TYPE_NONE; // Slice<MetaInfo>
         let mut mmty = TYPE_NONE; // Slice<MethodInfo>
+        let mut aty = TYPE_NONE; // Slice<AttrInfo>
         let tims = da.ext(tin).aggregate.members;
         for i in 0..tims.len {
             let fid = da.list(tims)[i as usize];
@@ -13525,6 +14036,8 @@ extend Interp {
                 mty = fty;
             } else if self.span_is(tim, fnm, "methods") {
                 mmty = fty;
+            } else if self.span_is(tim, fnm, "attrs") {
+                aty = fty;
             }
         }
         if sty == TYPE_NONE || kty == TYPE_NONE || flty == TYPE_NONE || vrty == TYPE_NONE {
@@ -13585,6 +14098,25 @@ extend Interp {
                 mety = TYPE_NONE;
             }
         }
+        // AttrInfo's type and element size, schema-driven like meta.
+        let mut aety = TYPE_NONE;
+        let mut aesz: u64 = 0;
+        if aty != TYPE_NONE {
+            let ya0 = *da.type_at(aty);
+            if ya0.kind == TypeKind::TYPE_INSTANCE {
+                let ait = *da.instance(ya0.as_data.inst);
+                aety = ait.args[0];
+                if da.type_at(aety).kind == TypeKind::TYPE_STRUCT {
+                    let alay = self.lsvc.layout_of(tim, aety, null, 0);
+                    if alay.ok {
+                        aesz = alay.size;
+                    }
+                }
+            }
+            if aety == TYPE_NONE || aesz == 0 {
+                aety = TYPE_NONE;
+            }
+        }
         let cx = TiCx {
             tim: tim,
             strm: strm,
@@ -13597,6 +14129,9 @@ extend Interp {
             mkty: mkty,
             mty: mty,
             mesz: mesz,
+            aety: aety,
+            aty: aty,
+            aesz: aesz,
         };
         // MethodInfo's type and element size, schema-driven like meta.
         let mut mhty = TYPE_NONE;
@@ -13880,11 +14415,22 @@ extend Interp {
             }
             self.obj_mut(to).slots.set(i_meth as usize, hsl);
         }
+        if aety != TYPE_NONE {
+            let tas = self.ti_attr_slice(&cx, yd.module, yd.node);
+            let i_attrs = self.ti_findf(tim, tin, "attrs");
+            if tas.kind != IV_OBJ || i_attrs < 0 {
+                return none();
+            }
+            self.obj_mut(to).slots.set(i_attrs as usize, tas);
+        }
         return IVal { kind: IV_OBJ, tm: m, ty: rty, i: to, f: 0.0 };
     }
 
     fn ti_push_entry(self: &mut Self, cx: &TiCx, mety: TypeId, v: IVal, m: ModuleId, id: NodeId, out: &mut Vector<IVal>) bool {
         if v.kind != IV_OBJ || mety != TYPE_NONE && !self.ti_attach_meta(cx, v, m, id) {
+            return false;
+        }
+        if cx.aety != TYPE_NONE && !self.ti_attach_attrs(cx, v, m, id) {
             return false;
         }
         out.push(v);
@@ -17811,5 +18357,71 @@ extend CallMemo {
         } else if self.rows.len() != 0 {
             self.clear();
         }
+    }
+}
+
+@derive(Copy)
+struct AnnEntry {
+    module: ModuleId,
+    owner: NodeId,
+    expr: NodeId,
+    owner_ty: TypeId,
+    span_start: u32,
+    ca_idx: u32,
+    item_kind: i64,
+}
+
+fn ann_item_name(p: &loader::Package, dm: ModuleId, owner: NodeId) str {
+    let da = p.module_ast_const(dm);
+    let n = da.at_const(owner);
+    let nid = switch n.kind {
+        NodeKind::NODE_STRUCT | NodeKind::NODE_ENUM | NodeKind::NODE_INTERFACE | NodeKind::NODE_FUNCTION => da.ext_name(
+            owner,
+        ),
+        NodeKind::NODE_CONST => n.as_data.const_def.name,
+        _ => NODE_NONE,
+    };
+    if nid == NODE_NONE {
+        return "";
+    }
+    let sp = da.at_const(nid).as_data.name.text;
+    return p.modules[dm as usize].source.as_str().slice(sp.start as usize, sp.end as usize);
+}
+
+const fn ann_entry_lt(p: &loader::Package, a: &AnnEntry, b: &AnnEntry) bool {
+    let pa = p.modules[a.module as usize].path.as_str();
+    let pb = p.modules[b.module as usize].path.as_str();
+    if pa != pb {
+        return pa < pb;
+    }
+    if a.module != b.module {
+        let fa = p.modules[a.module as usize].file.as_str();
+        let fb = p.modules[b.module as usize].file.as_str();
+        if fa != fb {
+            return fa < fb;
+        }
+        return a.module < b.module;
+    }
+    if a.span_start != b.span_start {
+        return a.span_start < b.span_start;
+    }
+    return a.ca_idx < b.ca_idx;
+}
+
+const fn sort_ann_entries(p: &loader::Package, v: &mut Vector<AnnEntry>) {
+    let n = v.len();
+    let mut gap = n / 2;
+    while gap > 0 {
+        for i in gap..n {
+            let tmp = *v.at(i);
+            let mut j = i;
+            while j >= gap && ann_entry_lt(p, &tmp, v.at(j - gap)) {
+                let prev = *v.at(j - gap);
+                v.set(j, prev);
+                j -= gap;
+            }
+            v.set(j, tmp);
+        }
+        gap /= 2;
     }
 }

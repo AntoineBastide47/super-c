@@ -2901,6 +2901,9 @@ extend Server {
         let have_ast = m >= 0 && self.roots.at(r as usize).pkg.modules.at(m as usize).has_ast;
         if at_attr {
             items = feat::complete_attributes();
+            if have_ast {
+                feat::complete_custom_attributes(&self.roots.at(r as usize).pkg, m as usize, &mut items);
+            }
         } else if prev == b'\'' {
             if have_ast {
                 items = feat::complete_labels(&self.roots.at(r as usize).pkg, m as usize, off);
@@ -2915,6 +2918,8 @@ extend Server {
                 items = feat::complete_platform_args();
             } else if actx.as_str() == "arch" {
                 items = feat::complete_arch_args();
+            } else if actx.as_str() == "attribute" {
+                items = feat::complete_attribute_schema_args();
             } else if actx.as_str() == "derive" {
                 if have_ast {
                     items = feat::complete_interfaces(&self.roots.at(r as usize).pkg, m as usize);

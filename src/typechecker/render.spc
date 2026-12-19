@@ -776,3 +776,177 @@ fn render_ty_base(pkg: &loader::Package, a: &Ast, cur_src: str, elide: bool, tid
         _ => out.push_str("?"),
     }
 }
+
+const fn fnv_byte(h: u64, b: u8) u64 {
+    return (h ^ b as u64).wrapping_mul(1099511628211u64);
+}
+
+const fn fnv_str(h0: u64, s: str) u64 {
+    let mut h = h0;
+    for i in 0..s.len() {
+        h = fnv_byte(h, s.byte_at(i));
+    }
+    return fnv_byte(h, 0xff);
+}
+
+const fn fnv_u64(h0: u64, v: u64) u64 {
+    let mut h = h0;
+    let mut x = v;
+    for _ in 0..8 {
+        h = fnv_byte(h, (x & 0xff) as u8);
+        x = x >> 8;
+    }
+    return h;
+}
+
+fn canon_type_hash(pkg: &loader::Package, m: ModuleId, tid: TypeId, h0: u64, depth: u32) u64 {
+    if tid == TYPE_NONE || depth > 32 {
+        return fnv_byte(h0, 0);
+    }
+    let a = pkg.module_ast_const(m);
+    let ty = *a.type_at(tid);
+    let mut h = fnv_byte(h0, ty.kind as u8);
+    h = fnv_byte(h, ty.qualifier);
+    switch ty.kind {
+        TypeKind::TYPE_BUILTIN => {
+            return fnv_u64(h, ty.builtin() as u64);
+        },
+        TypeKind::TYPE_STRUCT | TypeKind::TYPE_ENUM | TypeKind::TYPE_OPAQUE => {
+            let dm = ty.module;
+            let dn = ty.as_data.decl;
+            h = fnv_str(h, &pkg.modules[dm as usize].path);
+            let da = pkg.module_ast_const(dm);
+            let nsp = da.at_const(da.ext_name(dn)).as_data.name.text;
+            let dsrc = pkg.modules[dm as usize].source.as_str();
+            return fnv_str(h, dsrc.slice(nsp.start as usize, nsp.end as usize));
+        },
+        TypeKind::TYPE_INSTANCE => {
+            let it = *a.instance(ty.as_data.inst);
+            h = fnv_str(h, &pkg.modules[it.module as usize].path);
+            let da = pkg.module_ast_const(it.module);
+            let nsp = da.at_const(da.ext_name(it.decl)).as_data.name.text;
+            let dsrc = pkg.modules[it.module as usize].source.as_str();
+            h = fnv_str(h, dsrc.slice(nsp.start as usize, nsp.end as usize));
+            h = fnv_u64(h, it.n);
+            for i in 0..it.n {
+                h = canon_type_hash(pkg, m, it.args[i as usize], h, depth + 1);
+            }
+            return h;
+        },
+        TypeKind::TYPE_POINTER | TypeKind::TYPE_REFERENCE | TypeKind::TYPE_SLICE => {
+            return canon_type_hash(pkg, m, ty.as_data.elem, h, depth + 1);
+        },
+        TypeKind::TYPE_ARRAY => {
+            h = fnv_u64(h, ty.as_data.arr.len);
+            return canon_type_hash(pkg, m, ty.as_data.arr.elem, h, depth + 1);
+        },
+        TypeKind::TYPE_CONST => {
+            let v = ty.cval();
+            h = fnv_u64(h, v as u64);
+            return fnv_u64(h, (v >> 64) as u64);
+        },
+        TypeKind::TYPE_DYN => {
+            let dm = ty.module;
+            let dn = ty.as_data.decl;
+            h = fnv_str(h, &pkg.modules[dm as usize].path);
+            if dn != NODE_NONE {
+                let da = pkg.module_ast_const(dm);
+                let nsp = da.at_const(da.ext_name(dn)).as_data.name.text;
+                let dsrc = pkg.modules[dm as usize].source.as_str();
+                h = fnv_str(h, dsrc.slice(nsp.start as usize, nsp.end as usize));
+            }
+            return h;
+        },
+        _ => {
+            let mut s = String::new();
+            render_qualified_name(pkg, a, tid, &mut s);
+            return fnv_str(h, &s);
+        },
+    }
+}
+
+/// Deterministic canonical type identity hash (`Reflect::type_id::<T>()`): module-path-qualified
+/// so identically named structs in different modules never collide, and independent of `ModuleId`/`TypeId`.
+pub(package) fn canon_type_id(pkg: &loader::Package, m: ModuleId, tid: TypeId) u64 {
+    return canon_type_hash(pkg, m, tid, 14695981039346656037u64, 0);
+}
+
+/// Structural equality of two concrete types across modules.
+pub(package) fn same_concrete_type(pkg: &loader::Package, m1: ModuleId, t1: TypeId, m2: ModuleId, t2: TypeId) bool {
+    return same_concrete_type_i(pkg, m1, t1, m2, t2, 0);
+}
+
+fn same_concrete_type_i(pkg: &loader::Package, m1: ModuleId, t1: TypeId, m2: ModuleId, t2: TypeId, depth: u32) bool {
+    if t1 == TYPE_NONE || t2 == TYPE_NONE || depth > 32 {
+        return false;
+    }
+    if m1 == m2 && t1 == t2 {
+        return true;
+    }
+    let a1 = pkg.module_ast_const(m1);
+    let a2 = pkg.module_ast_const(m2);
+    let y1 = *a1.type_at(t1);
+    let y2 = *a2.type_at(t2);
+    if y1.kind != y2.kind || y1.qualifier != y2.qualifier {
+        return false;
+    }
+    switch y1.kind {
+        TypeKind::TYPE_BUILTIN => {
+            return y1.builtin() == y2.builtin();
+        },
+        TypeKind::TYPE_STRUCT | TypeKind::TYPE_ENUM | TypeKind::TYPE_OPAQUE => {
+            return y1.module == y2.module && y1.as_data.decl == y2.as_data.decl;
+        },
+        TypeKind::TYPE_INSTANCE => {
+            let i1 = *a1.instance(y1.as_data.inst);
+            let i2 = *a2.instance(y2.as_data.inst);
+            if i1.module != i2.module || i1.decl != i2.decl || i1.n != i2.n {
+                return false;
+            }
+            for k in 0..i1.n {
+                if !same_concrete_type_i(pkg, m1, i1.args[k as usize], m2, i2.args[k as usize], depth + 1) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        TypeKind::TYPE_POINTER | TypeKind::TYPE_REFERENCE | TypeKind::TYPE_SLICE => {
+            return same_concrete_type_i(pkg, m1, y1.as_data.elem, m2, y2.as_data.elem, depth + 1);
+        },
+        TypeKind::TYPE_ARRAY => {
+            return y1.as_data.arr.len == y2.as_data.arr.len && same_concrete_type_i(
+                pkg,
+                m1,
+                y1.as_data.arr.elem,
+                m2,
+                y2.as_data.arr.elem,
+                depth + 1,
+            );
+        },
+        TypeKind::TYPE_CONST => {
+            return y1.cval() == y2.cval();
+        },
+        _ => {
+            return canon_type_id(pkg, m1, t1) == canon_type_id(pkg, m2, t2);
+        },
+    }
+}
+
+/// Whether declaration `(dm, dnode)` carries at least one custom attribute of concrete type `(am, aty)`.
+pub(package) fn decl_has_custom_attr(pkg: &loader::Package, dm: ModuleId, dnode: NodeId, am: ModuleId, aty: TypeId) bool {
+    if dnode == NODE_NONE || aty == TYPE_NONE {
+        return false;
+    }
+    let da = pkg.module_ast_const(dm);
+    for i in 0..da.custom_attrs.len() {
+        let ca = *da.custom_attrs.at(i);
+        if ca.owner != dnode {
+            continue;
+        }
+        let cty = da.type_of(ca.expr);
+        if cty != TYPE_NONE && same_concrete_type(pkg, dm, cty, am, aty) {
+            return true;
+        }
+    }
+    return false;
+}

@@ -68,6 +68,10 @@ pub(package) struct Parser<'a> {
     // `@reflect(key = value, ..)` entries pending on the next declaration; flushed with the owner
     // by add_attrs_to (struct/enum/field/variant/function only -- anything else is an error).
     pub(package) pending_metas: Vector<MetaAttr>,
+    // Typed custom attributes (`@Validate(...)`) pending on the next declaration; flushed by add_attrs_to.
+    pub(package) pending_custom_attrs: Vector<CustomAttr>,
+    // Parsing items inside an `extend` block (methods get `ATTR_OK_METHOD` instead of `ATTR_OK_FN`).
+    pub(package) in_extend: bool,
     /// Bodies parsed while set stay in the module arena: interface members and the members of a
     /// generic `extend` (see `Ast.b`).
     pub(package) pin_scope: bool,
@@ -135,6 +139,7 @@ extend Parser {
             parens: Map::<NodeId, u64>::new(),
             expand_derive: true,
             pending_metas: Vector::<MetaAttr>::new(),
+            pending_custom_attrs: Vector::<CustomAttr>::new(),
         };
     }
 
@@ -1635,7 +1640,19 @@ extend Parser {
         if !lemma {
             self.expect(TokenType::Fn, "'fn'");
         }
-        let name = self.callable_name();
+        let mut name = self.callable_name();
+        if self.in_extend && self.check(TokenType::Dot) && self.current + 1 < self.tokens.len() && self.text_is(
+            self.tokens[self.current + 1],
+            "name",
+        ) {
+            self.advance(); // '.'
+            let nend = self.advance().end(); // 'name'
+            name = self.mk(
+                NodeKind::NODE_FIELD_NAME,
+                Span::new(self.node_span(name).start, nend),
+                NodeAs { single: SingleData { value: name } },
+            );
+        }
         let mut lifetimes = NodeList { start: 0, len: 0 };
         let generics = self.parse_generics_split(&mut lifetimes);
         let mut is_variadic = false;
@@ -1884,12 +1901,12 @@ extend Parser {
         while !self.check(TokenType::RightBrace) && !self.at_end() {
             if self.check(TokenType::InlineFor) {
                 *is_gen = true;
-                self.ast.push(self.parse_field_for(false, is_gen));
+                self.ast.push(self.parse_field_for(0, is_gen));
                 let _ = self.match(TokenType::Comma);
                 continue;
             }
             if in_for && self.check(TokenType::If) {
-                self.ast.push(self.parse_field_if(false, is_gen));
+                self.ast.push(self.parse_field_if(0, is_gen));
                 let _ = self.match(TokenType::Comma);
                 continue;
             }
@@ -1909,9 +1926,9 @@ extend Parser {
         return self.ast.commit(mark);
     }
 
-    // Parse `inline for <ident> in <iterable> { <items> }` in a struct body (`is_init == false`)
-    // or a struct initializer (`is_init == true`).
-    fn parse_field_for(self: &mut Self, is_init: bool, is_gen: &mut bool) NodeId {
+    // Parse `inline for <ident> in <iterable> { <items> }` in a struct body (`mode == 0`),
+    // a struct initializer (`mode == 1`), or an `extend` block (`mode == 2`).
+    fn parse_field_for(self: &mut Self, mode: u8, is_gen: &mut bool) NodeId {
         self.ast.has_gen_syntax = true;
         let start = self.raw_peek().start();
         self.advance(); // InlineFor
@@ -1921,12 +1938,19 @@ extend Parser {
         let iterable = self.parse_range_mode(RangeContext::RANGE_FOR, ExpressionGrammar::EXPR_CONDITION);
         let bstart = self.raw_peek().start();
         self.expect(TokenType::LeftBrace, "'{'");
+        let outer_pin = self.pin_scope;
+        if mode == 2 {
+            self.pin_scope = true;
+        }
         let mut dummy_base = NODE_NONE;
-        let items = if is_init {
+        let items = if mode == 1 {
             self.parse_init_field_items(true, &mut dummy_base)
+        } else if mode == 2 {
+            self.parse_extend_items(true, is_gen)
         } else {
             self.parse_struct_field_items(true, is_gen)
         };
+        self.pin_scope = outer_pin;
         self.expect(TokenType::RightBrace, "'}'");
         let body = self.fin(NodeKind::NODE_BLOCK, bstart, NodeAs { block: BlockData { statements: items } });
         return self.mk_ext(
@@ -1937,15 +1961,17 @@ extend Parser {
     }
 
     // Parse `if <cond> { <items> } [else if ... | else { <items> }]` inside a `NODE_FIELD_FOR`.
-    fn parse_field_if(self: &mut Self, is_init: bool, is_gen: &mut bool) NodeId {
+    fn parse_field_if(self: &mut Self, mode: u8, is_gen: &mut bool) NodeId {
         let start = self.raw_peek().start();
         self.advance(); // If
         let cond = self.parse_condition_expression();
         let tstart = self.raw_peek().start();
         self.expect(TokenType::LeftBrace, "'{'");
         let mut dummy_base = NODE_NONE;
-        let titems = if is_init {
+        let titems = if mode == 1 {
             self.parse_init_field_items(true, &mut dummy_base)
+        } else if mode == 2 {
+            self.parse_extend_items(true, is_gen)
         } else {
             self.parse_struct_field_items(true, is_gen)
         };
@@ -1954,13 +1980,15 @@ extend Parser {
         let mut else_br = NODE_NONE;
         if self.match(TokenType::Else) {
             if self.check(TokenType::If) {
-                else_br = self.parse_field_if(is_init, is_gen);
+                else_br = self.parse_field_if(mode, is_gen);
             } else {
                 let estart = self.raw_peek().start();
                 self.expect(TokenType::LeftBrace, "'{'");
                 let mut dummy_base2 = NODE_NONE;
-                let eitems = if is_init {
+                let eitems = if mode == 1 {
                     self.parse_init_field_items(true, &mut dummy_base2)
+                } else if mode == 2 {
+                    self.parse_extend_items(true, is_gen)
                 } else {
                     self.parse_struct_field_items(true, is_gen)
                 };
@@ -2071,6 +2099,7 @@ extend Parser {
         self.reject_derive_here();
         let start = self.raw_peek().start();
         let saved_metas = replace(&mut self.pending_metas, Vector::<MetaAttr>::new());
+        let saved_customs = replace(&mut self.pending_custom_attrs, Vector::<CustomAttr>::new());
         let name = self.identifier();
         let mut payload = NodeList { start: 0, len: 0 };
         let mut struct_payload = false;
@@ -2101,6 +2130,7 @@ extend Parser {
             );
         }
         self.pending_metas = saved_metas;
+        self.pending_custom_attrs = saved_customs;
         self.add_attrs_to(&mut vattrs, vid);
         return vid;
     }
@@ -2400,22 +2430,18 @@ extend Parser {
         return __decl;
     }
 
-    pub(package) fn parse_extend(self: &mut Self) NodeId {
-        let start = self.raw_peek().start();
-        self.advance();
-        let mut lifetimes = NodeList { start: 0, len: 0 };
-        let generics = self.parse_generics_split(&mut lifetimes);
-        let target = self.parse_type();
-        let interface_type = if self.match(TokenType::As) {
-            self.parse_type()
-        } else {
-            NODE_NONE
-        };
-        self.expect(TokenType::LeftBrace, "'{'");
+    fn parse_extend_items(self: &mut Self, in_for: bool, is_gen: &mut bool) NodeList {
         let mark = self.ast.mark();
-        let outer_pin = self.pin_scope;
-        self.pin_scope = generics.len != 0;
         while !self.check(TokenType::RightBrace) && !self.at_end() {
+            if self.check(TokenType::InlineFor) {
+                *is_gen = true;
+                self.ast.push(self.parse_field_for(2, is_gen));
+                continue;
+            }
+            if in_for && self.check(TokenType::If) {
+                self.ast.push(self.parse_field_if(2, is_gen));
+                continue;
+            }
             let mut attrs = self.parse_attributes(16);
             self.reject_derive_here();
             let vis = self.parse_vis();
@@ -2450,6 +2476,7 @@ extend Parser {
                         self.add_attrs_to(&mut attrs, cn);
                     } else {
                         self.ast.at(cn).as_data.const_def.vis = vis;
+                        self.add_attrs_to(&mut attrs, cn);
                     }
                     self.ast.push(cn);
                 }
@@ -2464,8 +2491,29 @@ extend Parser {
                 self.advance();
             }
         }
+        return self.ast.commit(mark);
+    }
+
+    pub(package) fn parse_extend(self: &mut Self) NodeId {
+        let start = self.raw_peek().start();
+        self.advance();
+        let mut lifetimes = NodeList { start: 0, len: 0 };
+        let generics = self.parse_generics_split(&mut lifetimes);
+        let target = self.parse_type();
+        let interface_type = if self.match(TokenType::As) {
+            self.parse_type()
+        } else {
+            NODE_NONE
+        };
+        self.expect(TokenType::LeftBrace, "'{'");
+        let outer_pin = self.pin_scope;
+        let outer_ext = self.in_extend;
+        self.pin_scope = generics.len != 0;
+        self.in_extend = true;
+        let mut is_gen = false;
+        let items = self.parse_extend_items(false, &mut is_gen);
         self.pin_scope = outer_pin;
-        let items = self.ast.commit(mark);
+        self.in_extend = outer_ext;
         self.expect(TokenType::RightBrace, "'}'");
         // parse_unsafe_fn sets is_unsafe when an `unsafe` preceded this.
         let __decl = self.fin_ext(
@@ -2477,6 +2525,7 @@ extend Parser {
                     interface_type: interface_type,
                     target_type: target,
                     items: items,
+                    is_generative: is_gen,
                 },
             },
         );
@@ -2716,6 +2765,7 @@ extend Parser {
         // inside its braces (fields and variants run parse_attributes too, whose stray guards would
         // eat them).
         let saved_metas = replace(&mut self.pending_metas, Vector::<MetaAttr>::new());
+        let saved_customs = replace(&mut self.pending_custom_attrs, Vector::<CustomAttr>::new());
         let saved_derives = replace(&mut self.derive_ifaces, Vector::<NodeId>::new());
         let saved_dstart = self.derive_start;
         let saved_dend = self.derive_end;
@@ -2804,6 +2854,7 @@ extend Parser {
             }
         }
         self.pending_metas = saved_metas;
+        self.pending_custom_attrs = saved_customs;
         self.derive_ifaces = saved_derives;
         self.derive_start = saved_dstart;
         self.derive_end = saved_dend;
@@ -3150,12 +3201,12 @@ extend Parser {
                 break;
             }
             if self.check(TokenType::InlineFor) {
-                self.ast.push(self.parse_field_for(true, &mut dummy_gen));
+                self.ast.push(self.parse_field_for(1, &mut dummy_gen));
                 let _ = self.match(TokenType::Comma);
                 continue;
             }
             if in_for && self.check(TokenType::If) {
-                self.ast.push(self.parse_field_if(true, &mut dummy_gen));
+                self.ast.push(self.parse_field_if(1, &mut dummy_gen));
                 let _ = self.match(TokenType::Comma);
                 continue;
             }
@@ -3968,6 +4019,18 @@ extend Parser {
                     self.error_here("nested tuple access needs parentheses: write '(t.0).1'");
                     self.advance();
                     NODE_NONE
+                } else if !pointer && self.check(TokenType::LeftParen) && self.current + 4 < self.tokens.len() && Parser::is_identifier_token(
+                    self.tokens[self.current + 1].kind(),
+                ) && self.tokens[self.current + 2].kind() == TokenType::Dot && self.text_is(
+                    self.tokens[self.current + 3],
+                    "name",
+                ) && self.tokens[self.current + 4].kind() == TokenType::RightParen {
+                    let lp = self.advance().start(); // '('
+                    let b = self.identifier();
+                    self.advance(); // '.'
+                    self.advance(); // 'name'
+                    let rp = self.advance().end(); // ')'
+                    self.mk(NodeKind::NODE_FIELD_NAME, Span::new(lp, rp), NodeAs { single: SingleData { value: b } })
                 } else {
                     self.callable_name()
                 };
@@ -5822,6 +5885,11 @@ extend Parser {
             self.parse_when_attr(&syntax, out);
             return true;
         }
+        if syntax.parts == 1 && self.text_is(ns, "attribute") {
+            *out = Attr { kind: AttrKind::ATTR_ATTRIBUTE as u8, arg: ATTR_TGT_ALL, str_span: Span::empty() };
+            self.parse_attribute_schema(&syntax, out);
+            return true;
+        }
         if self.text_is(ns, "fmt") {
             if syntax.parts == 2 && self.text_is(syntax.name, "skip") {
                 *out = Attr { kind: AttrKind::ATTR_FMT_SKIP as u8, str_span: Span::empty() };
@@ -5973,12 +6041,313 @@ extend Parser {
         return true;
     }
 
+    // Parse `@attribute` options: `targets = [Struct, Field, ...]` (or single target) and `repeatable [= bool]`.
+    fn parse_attribute_schema(self: &mut Self, syntax: &AttrSyntax, out: &mut Attr) {
+        if !syntax.has_args {
+            return;
+        }
+        let count = Parser::attr_arg_count(syntax);
+        let mut mask: u32 = 0;
+        let mut has_targets = false;
+        let mut repeatable = false;
+        let mut i: usize = 0;
+        while i < count {
+            let k = self.attr_arg(syntax, i);
+            if k.kind() != TokenType::Identifier {
+                self.errors.emit_span(
+                    dc::SYNTAX_ERROR,
+                    k.span(),
+                    format("expected '@attribute' option 'targets' or 'repeatable'"),
+                );
+                return;
+            }
+            if self.text_is(k, "repeatable") {
+                i += 1;
+                if i < count && self.attr_arg(syntax, i).kind() == TokenType::Equal {
+                    i += 1;
+                    if i >= count {
+                        self.errors.emit_span(
+                            dc::SYNTAX_ERROR,
+                            k.span(),
+                            format("expected 'true' or 'false' after 'repeatable ='"),
+                        );
+                        return;
+                    }
+                    let v = self.attr_arg(syntax, i);
+                    if v.kind() == TokenType::True {
+                        repeatable = true;
+                    } else if v.kind() == TokenType::False {
+                        repeatable = false;
+                    } else {
+                        self.errors.emit_span(
+                            dc::SYNTAX_ERROR,
+                            v.span(),
+                            format("'repeatable' expects 'true' or 'false'"),
+                        );
+                        return;
+                    }
+                    i += 1;
+                } else {
+                    repeatable = true;
+                }
+            } else if self.text_is(k, "targets") {
+                has_targets = true;
+                i += 1;
+                if i >= count || self.attr_arg(syntax, i).kind() != TokenType::Equal {
+                    self.errors.emit_span(dc::SYNTAX_ERROR, k.span(), format("expected '=' after 'targets'"));
+                    return;
+                }
+                i += 1;
+                if i >= count {
+                    self.errors.emit_span(
+                        dc::SYNTAX_ERROR,
+                        k.span(),
+                        format("expected target list '[...]' after 'targets ='"),
+                    );
+                    return;
+                }
+                if self.attr_arg(syntax, i).kind() == TokenType::LeftBracket {
+                    i += 1;
+                    let mut n_t: u32 = 0;
+                    while i < count && self.attr_arg(syntax, i).kind() != TokenType::RightBracket {
+                        let t = self.attr_arg(syntax, i);
+                        let bit = self.attr_target_bit(t);
+                        if bit == 0 {
+                            self.errors.emit_span(
+                                dc::SYNTAX_ERROR,
+                                t.span(),
+                                format(
+                                    "unknown '@attribute' target '{}'; expected Struct, Enum, Union, Field, Variant, Fn, Method, Extend, Interface, Const, Static, or All",
+                                    diag::span_str(self.source, t.start(), t.end()),
+                                ),
+                            );
+                            return;
+                        }
+                        mask |= bit;
+                        n_t += 1;
+                        i += 1;
+                        if i < count && self.attr_arg(syntax, i).kind() == TokenType::Comma {
+                            i += 1;
+                        } else if i < count && self.attr_arg(syntax, i).kind() != TokenType::RightBracket {
+                            self.errors.emit_span(
+                                dc::SYNTAX_ERROR,
+                                self.attr_arg(syntax, i).span(),
+                                format("expected ',' or ']' in '@attribute(targets = [...])'"),
+                            );
+                            return;
+                        }
+                    }
+                    if i >= count || self.attr_arg(syntax, i).kind() != TokenType::RightBracket {
+                        self.errors.emit_span(
+                            dc::SYNTAX_ERROR,
+                            k.span(),
+                            format("expected ']' to close '@attribute' target list"),
+                        );
+                        return;
+                    }
+                    if n_t == 0 {
+                        self.errors.emit_span(
+                            dc::SYNTAX_ERROR,
+                            k.span(),
+                            format("'targets' requires at least one target"),
+                        );
+                        return;
+                    }
+                    i += 1;
+                } else {
+                    let t = self.attr_arg(syntax, i);
+                    let bit = self.attr_target_bit(t);
+                    if bit == 0 {
+                        self.errors.emit_span(
+                            dc::SYNTAX_ERROR,
+                            t.span(),
+                            format(
+                                "unknown '@attribute' target '{}'; expected Struct, Enum, Union, Field, Variant, Fn, Method, Extend, Interface, Const, Static, or All",
+                                diag::span_str(self.source, t.start(), t.end()),
+                            ),
+                        );
+                        return;
+                    }
+                    mask |= bit;
+                    i += 1;
+                }
+            } else {
+                self.errors.emit_span(
+                    dc::SYNTAX_ERROR,
+                    k.span(),
+                    format(
+                        "unknown '@attribute' option '{}'; expected 'targets' or 'repeatable'",
+                        diag::span_str(self.source, k.start(), k.end()),
+                    ),
+                );
+                return;
+            }
+            if i < count {
+                if self.attr_arg(syntax, i).kind() != TokenType::Comma {
+                    self.errors.emit_span(
+                        dc::SYNTAX_ERROR,
+                        self.attr_arg(syntax, i).span(),
+                        format("expected ',' between '@attribute' options"),
+                    );
+                    return;
+                }
+                i += 1;
+            }
+        }
+        if !has_targets {
+            mask = ATTR_TGT_ALL;
+        }
+        if repeatable {
+            mask |= ATTR_FLAG_REPEATABLE;
+        }
+        out.arg = mask;
+    }
+
+    const fn attr_target_bit(self: &Self, t: Token) u32 {
+        if t.kind() != TokenType::Identifier {
+            return 0;
+        }
+        if self.text_is(t, "Struct") {
+            return ATTR_TGT_STRUCT;
+        }
+        if self.text_is(t, "Enum") {
+            return ATTR_TGT_ENUM;
+        }
+        if self.text_is(t, "Union") {
+            return ATTR_TGT_UNION;
+        }
+        if self.text_is(t, "Field") {
+            return ATTR_TGT_FIELD;
+        }
+        if self.text_is(t, "Variant") {
+            return ATTR_TGT_VARIANT;
+        }
+        if self.text_is(t, "Fn") {
+            return ATTR_TGT_FN;
+        }
+        if self.text_is(t, "Method") {
+            return ATTR_TGT_METHOD;
+        }
+        if self.text_is(t, "Extend") {
+            return ATTR_TGT_EXTEND;
+        }
+        if self.text_is(t, "Interface") {
+            return ATTR_TGT_INTERFACE;
+        }
+        if self.text_is(t, "Const") {
+            return ATTR_TGT_CONST;
+        }
+        if self.text_is(t, "Static") {
+            return ATTR_TGT_STATIC;
+        }
+        if self.text_is(t, "All") {
+            return ATTR_TGT_ALL;
+        }
+        return 0;
+    }
+
+    // Whether the current `@` begins a typed custom attribute (`@Validate(...)` or `@pkg::Attr(...)`):
+    // any `::`-qualified path or any PascalCase identifier not followed by `.`.
+    const fn is_custom_attr_start(self: &Self) bool {
+        if self.current + 1 >= self.tokens.len() {
+            return false;
+        }
+        let t1 = self.tokens[self.current + 1];
+        if t1.kind() != TokenType::Identifier {
+            return false;
+        }
+        if self.current + 2 < self.tokens.len() {
+            let k2 = self.tokens[self.current + 2].kind();
+            if k2 == TokenType::PathSeparator {
+                return true;
+            }
+            if k2 == TokenType::Dot {
+                return false;
+            }
+        }
+        if t1.start() >= t1.end() {
+            return false;
+        }
+        let b0 = self.source.byte_at(t1.start() as usize);
+        return b0 >= b'A' && b0 <= b'Z';
+    }
+
+    // Parse `@Path`, `@Path(...)`, `@Path::<T>(...)`, or `@mod::Path<T>(...)` into a module-arena
+    // `NODE_STRUCT_INITIALIZER` and queue it on `pending_custom_attrs`.
+    fn parse_custom_attribute(self: &mut Self) {
+        let outer_sink = self.ast.sink_body;
+        self.ast.sink_body = false;
+        let at_tok = self.advance(); // '@'
+        let start = at_tok.start();
+        let path_start = self.raw_peek().start();
+        let mark = self.ast.mark();
+        self.ast.push(self.identifier());
+        while self.check(TokenType::PathSeparator) {
+            if self.current + 1 < self.tokens.len() && self.tokens[self.current + 1].kind() == TokenType::LessThan {
+                self.advance(); // consume '::' before '<' for turbofish `@Input::<Post>`
+                break;
+            }
+            self.advance();
+            self.ast.push(self.identifier());
+        }
+        let tp = self.type_path_tail(mark, path_start);
+        let path_end = self.previous_end();
+        let mut arg_span = Span::empty();
+        let fmark = self.ast.mark();
+        if self.match(TokenType::LeftParen) {
+            let a_start = self.tokens[self.current - 1].end();
+            while !self.check(TokenType::RightParen) && !self.at_end() {
+                let fstart = self.raw_peek().start();
+                let fname = self.identifier();
+                let val = if self.match(TokenType::Equal) {
+                    self.parse_expression()
+                } else {
+                    let fsp = self.node_span(fname);
+                    self.mk(NodeKind::NODE_LITERAL, fsp, NodeAs { literal: LiteralData { token_type: True, raw: fsp } })
+                };
+                let fi = self.mk(
+                    NodeKind::NODE_FIELD_INITIALIZER,
+                    Span::new(fstart, self.node_span(val).end),
+                    NodeAs { field_initializer: FieldInitializerData { name: fname, value: val } },
+                );
+                self.ast.push(fi);
+                if !self.match(TokenType::Comma) {
+                    break;
+                }
+            }
+            let a_end = self.raw_peek().start();
+            arg_span = Span::new(a_start, a_end);
+            self.expect(TokenType::RightParen, "')'");
+        }
+        let fields = self.ast.commit(fmark);
+        let end = self.previous_end();
+        let expr = self.mk(
+            NodeKind::NODE_STRUCT_INITIALIZER,
+            Span::new(start, end),
+            NodeAs { struct_initializer: StructInitializerData { ty: tp, fields: fields, base: NODE_NONE } },
+        );
+        self.ast.sink_body = outer_sink;
+        self.pending_custom_attrs.push(
+            CustomAttr {
+                owner: NODE_NONE,
+                expr: expr,
+                span: Span::new(start, end),
+                path_span: Span::new(path_start, path_end),
+                arg_span: arg_span,
+                owner_kind: 0,
+            },
+        );
+    }
+
     // `expected` only sizes the first allocation; every parsed attribute is kept.
     pub(package) fn parse_attributes(self: &mut Self, expected: usize) Vector<Attr> {
-        // A stray pending `@reflect` (its position never reached add_attrs_to) is an error, not a
-        // silent transfer to whatever declaration comes next.
+        // A stray pending `@reflect` or custom attribute (its position never reached add_attrs_to)
+        // is an error, not a silent transfer to whatever declaration comes next.
         if self.pending_metas.len() > 0 {
             self.flush_metas_to(NODE_NONE);
+        }
+        if self.pending_custom_attrs.len() > 0 {
+            self.flush_custom_attrs_to(NODE_NONE);
         }
         self.intrinsic_next = false;
         let mut attrs = Vector::<Attr>::new();
@@ -5991,6 +6360,10 @@ extend Parser {
         // Unknown attributes (accepted under --bootstrap-tags) have no kind: their names, compared as text.
         let mut unknown = Vector::<Span>::new();
         while self.check(TokenType::At) {
+            if self.is_custom_attr_start() {
+                self.parse_custom_attribute();
+                continue;
+            }
             let at = self.raw_peek().start();
             let syntax = self.parse_attribute_syntax();
             let mut attr = Attr { kind: ATTR_SEEN_NONE, str_span: Span::empty() };
@@ -6169,6 +6542,30 @@ extend Parser {
                 );
                 continue;
             }
+            if attr.kind == AttrKind::ATTR_ATTRIBUTE as u8 {
+                let is_plain_struct = has_owner && !self.in_extern && okind == NodeKind::NODE_STRUCT && !self.ast.ext_agg(
+                    owner,
+                ).is_union;
+                if !is_plain_struct {
+                    self.errors.emit_span(
+                        dc::MISPLACED_ATTRIBUTE,
+                        err_sp,
+                        format("'@attribute' may only be applied to a non-union, non-extern struct declaration"),
+                    );
+                    continue;
+                }
+                let nsp = self.ast.at_const(self.ast.ext(owner).aggregate.name).as_data.name.text;
+                if nsp.start >= nsp.end || self.source.byte_at(nsp.start as usize) < b'A' || self.source.byte_at(
+                    nsp.start as usize,
+                ) > b'Z' {
+                    self.errors.emit_span(
+                        dc::SYNTAX_ERROR,
+                        nsp,
+                        format("an '@attribute' struct name must start with an uppercase letter"),
+                    );
+                    continue;
+                }
+            }
             attr.owner = owner;
             self.ast.add_attr(attr);
         }
@@ -6187,6 +6584,7 @@ extend Parser {
             }
         }
         self.flush_metas_to(owner);
+        self.flush_custom_attrs_to(owner);
     }
 
     // The features a function's `@target_feature` or `@simd_impl` list names as `cpu::Feature`
@@ -6269,6 +6667,58 @@ extend Parser {
             self.ast.add_meta(ma);
         }
         self.pending_metas.clear();
+    }
+
+    // Attach pending typed custom attributes to their declaration -- or reject unsupported positions.
+    fn flush_custom_attrs_to(self: &mut Self, owner: NodeId) {
+        if self.pending_custom_attrs.len() == 0 {
+            return;
+        }
+        let mut ok = false;
+        let mut okind: u8 = 0;
+        if owner != NODE_NONE && !self.in_extern {
+            let k = self.ast.at_const(owner).kind;
+            if k == NodeKind::NODE_STRUCT {
+                ok = true;
+                okind = pick(self.ast.ext_agg(owner).is_union, ATTR_OK_UNION, ATTR_OK_STRUCT);
+            } else if k == NodeKind::NODE_ENUM {
+                ok = true;
+                okind = ATTR_OK_ENUM;
+            } else if k == NodeKind::NODE_FIELD {
+                ok = true;
+                okind = ATTR_OK_FIELD;
+            } else if k == NodeKind::NODE_VARIANT {
+                ok = true;
+                okind = ATTR_OK_VARIANT;
+            } else if k == NodeKind::NODE_FUNCTION {
+                ok = true;
+                okind = pick(self.in_extend, ATTR_OK_METHOD, ATTR_OK_FN);
+            } else if k == NodeKind::NODE_EXTEND {
+                ok = true;
+                okind = ATTR_OK_EXTEND;
+            } else if k == NodeKind::NODE_INTERFACE {
+                ok = true;
+                okind = ATTR_OK_INTERFACE;
+            } else if k == NodeKind::NODE_CONST {
+                ok = true;
+                okind = pick(self.ast.at_const(owner).as_const_def().is_static_mut, ATTR_OK_STATIC, ATTR_OK_CONST);
+            }
+        }
+        for i in 0..self.pending_custom_attrs.len() {
+            let mut ca = *self.pending_custom_attrs.at(i);
+            if !ok {
+                self.errors.emit_span(
+                    dc::MISPLACED_ATTRIBUTE,
+                    ca.span,
+                    format("custom attributes cannot be applied to this declaration"),
+                );
+                break;
+            }
+            ca.owner = owner;
+            ca.owner_kind = okind;
+            self.ast.add_custom_attr(ca);
+        }
+        self.pending_custom_attrs.clear();
     }
 
     // The generated benchmark runner calls a `@bench` function by its module path, which a method has not.
@@ -6421,6 +6871,8 @@ extend Parser {
             self.bind_buf.clear();
             self.derive_ifaces.clear();
             self.pending_metas.clear();
+            self.pending_custom_attrs.clear();
+            self.in_extend = false;
             self.pin_scope = false;
             self.in_extern = false;
             self.spec = 0;
@@ -6587,7 +7039,7 @@ const NAMED_ATTRS: [(str<'static>, AttrKind); 20] = [
 ];
 
 // The attributes that are not C-facing, as `known_attributes` gives them.
-const ATTR_NAMES: [str<'static>; 34] = [
+const ATTR_NAMES: [str<'static>; 35] = [
     "emit_macro",
     "bench",
     "test",
@@ -6597,6 +7049,7 @@ const ATTR_NAMES: [str<'static>; 34] = [
     "no_const",
     "derive",
     "reflect",
+    "attribute",
     "platform",
     "arch",
     "fmt.skip",

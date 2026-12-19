@@ -960,7 +960,29 @@ pub(package) fn owner_of(p: &loader::Package, m: ModuleId, node: NodeId) loader:
     if k >= p.idx().mod_items[m as usize + 1] as usize {
         return loader::ITEM_NONE;
     }
-    return p.sched.by_node[k];
+    let it = p.sched.by_node[k];
+    let meta = *p.idx().items.at(it as usize);
+    if meta.owner != loader::ITEM_NONE && !Ast::in_body(node) {
+        let a = p.modules.at(m as usize).ast.get_ref();
+        if !a.past_decls(node) {
+            let onode = p.idx().items.at(meta.owner as usize).node;
+            if a.at_const(onode).kind == NodeKind::NODE_EXTEND {
+                let ed = a.ext_extend(onode);
+                let mut he = ed.target_type;
+                if ed.interface_type != NODE_NONE {
+                    he = he.max(ed.interface_type);
+                }
+                for g in 0..ed.generics.len {
+                    let gn = a.list(ed.generics)[g as usize];
+                    he = he.max(gn);
+                }
+                if node <= he {
+                    return meta.owner;
+                }
+            }
+        }
+    }
+    return it;
 }
 
 // The position in node order (`ItemSched.by_node`) of `owner_of`'s item, the module's end past every
@@ -1407,6 +1429,13 @@ fn sig_hash(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, i: usize, a
         };
         h = mix(mix(h, at.kind), v);
         k += 1;
+    }
+    for ci in 0..a.custom_attrs.len() {
+        let ca = a.custom_attrs.at(ci);
+        if ca.owner == it.node {
+            h = mix(h, 0x4341545452u64);
+            h = node_hash(p, sps, c, m, ca.expr, h, 0);
+        }
     }
     if !a.valid(it.node) {
         return h;

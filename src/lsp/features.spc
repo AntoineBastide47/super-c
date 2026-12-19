@@ -638,7 +638,7 @@ const KEYWORD_DOCS: [AttrDoc; 50] = [
     },
 ];
 
-const ATTR_DOCS: [AttrDoc; 46] = [
+const ATTR_DOCS: [AttrDoc; 47] = [
     AttrDoc {
         name: "emit_macro",
         sig: "@emit_macro",
@@ -675,6 +675,11 @@ const ATTR_DOCS: [AttrDoc; 46] = [
         name: "reflect",
         sig: "@reflect(key, key = value, ..)",
         doc: "Adds metadata to the type's reflection descriptor. A key without a value is `true`.",
+    },
+    AttrDoc {
+        name: "attribute",
+        sig: "@attribute(targets = [Struct, Field, ..], repeatable = false)",
+        doc: "Marks a `Copy`, non-union, non-extern PascalCase struct as a typed custom attribute schema that can be attached with `@Attr(...)` and read via `Reflect::*` or `TypeInfo`.",
     },
     AttrDoc {
         name: "platform",
@@ -827,11 +832,56 @@ struct ReflectDoc {
     pub(package) doc: str<'static>,
 }
 
-const REFLECT_INTRINSICS: [ReflectDoc; 6] = [
+const REFLECT_INTRINSICS: [ReflectDoc; 15] = [
     ReflectDoc {
         name: "type_info",
         sig: "Reflect::type_info::<T>() TypeInfo",
-        doc: "A non-owning descriptor of `T`: name, qualified name (`Vector<i32>`), kind, size, alignment, fields, variants, `@reflect` entries and methods. It folds at compile time; a run-time use reads static data. An opaque FFI type has none.",
+        doc: "A non-owning descriptor of `T`: name, qualified name (`Vector<i32>`), kind, size, alignment, fields, variants, `@reflect` entries, custom attributes and methods. It folds at compile time; a run-time use reads static data. An opaque FFI type has none.",
+    },
+    ReflectDoc {
+        name: "type_id",
+        sig: "Reflect::type_id::<T>() u64",
+        doc: "Deterministic canonical type identity hash of `T`, qualified by module path and type arguments. Matches `AttrInfo.type_id`.",
+    },
+    ReflectDoc {
+        name: "has_attr",
+        sig: "Reflect::has_attr::<T, A>() bool",
+        doc: "Compile-time boolean: whether type `T` carries at least one custom attribute of schema type `A`. Branches over it fold during lowering.",
+    },
+    ReflectDoc {
+        name: "attr",
+        sig: "Reflect::attr::<T, A>() Option<A>",
+        doc: "The first custom attribute of schema type `A` attached to type `T`, or `None`.",
+    },
+    ReflectDoc {
+        name: "attrs",
+        sig: "Reflect::attrs::<T, A>() Slice<'static, A>",
+        doc: "All custom attributes of schema type `A` attached to type `T`, in written order.",
+    },
+    ReflectDoc {
+        name: "fn_has_attr",
+        sig: "Reflect::fn_has_attr::<A>(func) bool",
+        doc: "Compile-time boolean: whether function declaration `func` carries at least one custom attribute of schema type `A`.",
+    },
+    ReflectDoc {
+        name: "fn_attr",
+        sig: "Reflect::fn_attr::<A>(func) Option<A>",
+        doc: "The first custom attribute of schema type `A` attached to function declaration `func`, or `None`.",
+    },
+    ReflectDoc {
+        name: "fn_attrs",
+        sig: "Reflect::fn_attrs::<A>(func) Slice<'static, A>",
+        doc: "All custom attributes of schema type `A` attached to function declaration `func`, in written order.",
+    },
+    ReflectDoc {
+        name: "annotated",
+        sig: "Reflect::annotated::<A>() Slice<'static, AnnotatedItem<A>>",
+        doc: "All top-level items across all loaded modules carrying custom attribute `A`, in deterministic canonical `(module, source_offset)` order.",
+    },
+    ReflectDoc {
+        name: "annotated_fns",
+        sig: "Reflect::annotated_fns::<A, F>() Slice<'static, AnnotatedFn<A, F>>",
+        doc: "All top-level functions across all loaded modules carrying custom attribute `A`, validated against function pointer type `F` and ordered canonically by `(module, source_offset)`.",
     },
     ReflectDoc {
         name: "zeroed",
@@ -860,7 +910,7 @@ const REFLECT_INTRINSICS: [ReflectDoc; 6] = [
     },
 ];
 
-const FIELD_BINDER_DOCS: [ReflectDoc; 13] = [
+const FIELD_BINDER_DOCS: [ReflectDoc; 16] = [
     ReflectDoc {
         name: "name",
         sig: "f.name: str<'static>",
@@ -906,9 +956,24 @@ const FIELD_BINDER_DOCS: [ReflectDoc; 13] = [
         sig: "f.meta_str(\"key\") str",
         doc: "The `Str` value of the `@reflect` entry `key` (\"\" when missing): a per-copy constant.",
     },
+    ReflectDoc {
+        name: "has_attr",
+        sig: "f.has_attr::<A>() bool",
+        doc: "Whether the field carries a custom attribute of schema type `A`: a per-copy constant, so an `if` over it folds.",
+    },
+    ReflectDoc {
+        name: "attr",
+        sig: "f.attr::<A>() Option<A>",
+        doc: "The first custom attribute of schema type `A` attached to the field, or `None`.",
+    },
+    ReflectDoc {
+        name: "attrs",
+        sig: "f.attrs::<A>() Slice<'static, A>",
+        doc: "All custom attributes of schema type `A` attached to the field, in written order.",
+    },
 ];
 
-const VARIANT_BINDER_DOCS: [ReflectDoc; 11] = [
+const VARIANT_BINDER_DOCS: [ReflectDoc; 14] = [
     ReflectDoc { name: "name", sig: "v.name: str<'static>", doc: "The variant's name: a per-copy constant." },
     ReflectDoc {
         name: "index",
@@ -947,6 +1012,21 @@ const VARIANT_BINDER_DOCS: [ReflectDoc; 11] = [
         name: "meta_str",
         sig: "v.meta_str(\"key\") str",
         doc: "The `Str` value of the `@reflect` entry `key` (\"\" when missing): a per-copy constant.",
+    },
+    ReflectDoc {
+        name: "has_attr",
+        sig: "v.has_attr::<A>() bool",
+        doc: "Whether the variant carries a custom attribute of schema type `A`: a per-copy constant.",
+    },
+    ReflectDoc {
+        name: "attr",
+        sig: "v.attr::<A>() Option<A>",
+        doc: "The first custom attribute of schema type `A` attached to the variant, or `None`.",
+    },
+    ReflectDoc {
+        name: "attrs",
+        sig: "v.attrs::<A>() Slice<'static, A>",
+        doc: "All custom attributes of schema type `A` attached to the variant, in written order.",
     },
 ];
 
@@ -2018,6 +2098,47 @@ fn comp_gen_fields(p: &loader::Package, req_mod: usize, a: &Ast, ty: TypeId, out
     }
 }
 
+fn comp_gen_ext_methods(p: &loader::Package, req_mod: usize, a: &Ast, ty: TypeId, out: &mut Vector<CompItem>) {
+    if !p.has_gen_syntax || ty == TYPE_NONE {
+        return;
+    }
+    let mut scratch = Ast::new(0);
+    scratch.module = 0xFFFF;
+    scratch.gt = a.gt;
+    let nty = a.pool.len();
+    for i in 0..nty {
+        let _ = scratch.pool.insert_ty(*a.pool.at(i));
+    }
+    let ni = a.pool.ninst();
+    for i in 0..ni {
+        let _ = scratch.pool.insert_inst(a.pool.instance(i));
+    }
+    let ncl = a.pool.nclin();
+    for i in 0..ncl {
+        scratch.pool.clins.push(*a.pool.const_lin_at(i));
+    }
+    scratch.pool.simd = a.pool.simd;
+    scratch.pool.mask = a.pool.mask;
+    let p_ptr = ptr::cast_mut(p);
+    let mut checker = tc::TypeChecker::new(&mut scratch, "", p_ptr);
+    let gi = checker.tc_gen_ext_expand(ty, tok::Span::empty(), false);
+    if gi < 0 {
+        return;
+    }
+    let src = p.modules.at(req_mod).source.as_str();
+    let nm = checker.gen_ext_infos[gi as usize].methods.len();
+    for i in 0..nm {
+        let gm = checker.gen_ext_infos[gi as usize].methods.at(i);
+        if !gm.has_self || !seen(p, req_mod, gm.ext_mod as usize, gm.vis) {
+            continue;
+        }
+        let mut rbuf = String::new();
+        rnd::render_type_str(p, &scratch, src, gm.ret_ty, &mut rbuf);
+        let detail = format("fn {}(...) {}", gm.name.as_str(), rbuf.as_str());
+        comp_push(out, &gm.name, 2, detail);
+    }
+}
+
 fn comp_soa_fields(p: &loader::Package, req_mod: usize, a: &Ast, elem_ty: TypeId, out: &mut Vector<CompItem>) {
     if elem_ty == TYPE_NONE {
         return;
@@ -2286,6 +2407,7 @@ pub(package) fn complete_member(p: &loader::Package, mi: usize, off: u32) Vector
             if y.kind == TypeKind::TYPE_STRUCT && mod_ast(p, y.module as usize).ext_agg(y.as_data.decl).is_generative {
                 comp_gen_fields(p, mi, a, t, &mut out);
             }
+            comp_gen_ext_methods(p, mi, a, t, &mut out);
             comp_aggregate(p, y.module as usize, y.as_data.decl, mi, &mut out);
         } else if y.kind == TypeKind::TYPE_INSTANCE {
             let it = *a.instance(y.as_data.inst);
@@ -2295,6 +2417,7 @@ pub(package) fn complete_member(p: &loader::Package, mi: usize, off: u32) Vector
             ).ext_agg(it.decl).is_generative {
                 comp_gen_fields(p, mi, a, t, &mut out);
             }
+            comp_gen_ext_methods(p, mi, a, t, &mut out);
             let sk = p.soa_kind(it.module, it.decl);
             if (sk == loader::SOA_DYN || sk == loader::SOA_SLICE || sk == loader::SOA_SLICE_MUT) && it.n >= 1 {
                 comp_soa_fields(p, mi, a, it.args[0], &mut out);
@@ -2527,6 +2650,82 @@ pub(package) fn complete_attributes() Vector<CompItem> {
     par::known_attributes(&mut names);
     for i in 0..names.len() {
         comp_push(&mut out, names.at(i).as_str(), 14, String::from_str("attribute"));
+    }
+    return out;
+}
+
+/// Custom `@attribute` structs visible from module `mi` (appended after `@` completion).
+pub(package) fn complete_custom_attributes(p: &loader::Package, mi: usize, out: &mut Vector<CompItem>) {
+    if !p.modules.at(mi).has_ast {
+        return;
+    }
+    let a = mod_ast(p, mi);
+    let items = a.at_const(a.root).as_data.program.items;
+    for i in 0..items.len {
+        let iid = a.list(items)[i as usize];
+        if a.at_const(iid).kind == NodeKind::NODE_STRUCT && a.attr_of(iid, AttrKind::ATTR_ATTRIBUTE) != null {
+            comp_push(out, name_str(p, mi, a.ext_name(iid)), 23, String::from_str("custom attribute"));
+        }
+    }
+    let mut visible = Vector::<bool>::new();
+    visible.resize_default(p.modules.len());
+    for mm in 0..p.modules.len() {
+        if p.modules.at(mm).prelude {
+            visible[mm] = true;
+        }
+    }
+    for i in 0..items.len {
+        let iid = a.list(items)[i as usize];
+        if a.at_const(iid).kind != NodeKind::NODE_IMPORT {
+            continue;
+        }
+        let path = loader::join_parts(a, &p.modules.at(mi).source, a.at_const(iid).as_data.import_decl.path, "::");
+        let target = p.find_in(mi as ModuleId, &path);
+        if target >= 0 {
+            visible[target as usize] = true;
+        }
+    }
+    for mm in 0..p.modules.len() {
+        if mm == mi || !p.modules.at(mm).has_ast || !visible[mm] {
+            continue;
+        }
+        let am = mod_ast(p, mm);
+        let its = am.at_const(am.root).as_data.program.items;
+        for i in 0..its.len {
+            let iid = am.list(its)[i as usize];
+            if am.at_const(iid).kind == NodeKind::NODE_STRUCT && am.attr_of(iid, AttrKind::ATTR_ATTRIBUTE) != null && seen(
+                p,
+                mi,
+                mm,
+                item_vis(am, iid),
+            ) {
+                comp_push(out, name_str(p, mm, am.ext_name(iid)), 23, String::from_str("custom attribute"));
+            }
+        }
+    }
+}
+
+/// Arguments valid inside `@attribute(...)`.
+pub(package) fn complete_attribute_schema_args() Vector<CompItem> {
+    let mut out = Vector::<CompItem>::new();
+    comp_push(&mut out, "targets", 5, String::from_str("targets = [...]"));
+    comp_push(&mut out, "repeatable", 5, String::from_str("repeatable = true|false"));
+    let tgts: [str<'static>; 12] = [
+        "Struct",
+        "Enum",
+        "Union",
+        "Field",
+        "Variant",
+        "Fn",
+        "Method",
+        "Extend",
+        "Interface",
+        "Const",
+        "Static",
+        "All",
+    ];
+    for i in 0..12 {
+        comp_push(&mut out, tgts[i], 20, String::from_str("attribute target"));
     }
     return out;
 }

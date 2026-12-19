@@ -378,6 +378,9 @@ pub(package) struct CEmit {
     /// through the CTFE static graph and defines once (`__sc_ti__<mangle>`).
     pub(package) ti_reqs: Vector<StatRef>,
     pub(package) ti_seen: Set<u64>,
+    /// Custom attribute query (`Reflect::attr` / `attrs` / binder) export requests (`__sc_ca__...`).
+    pub(package) ca_reqs: Vector<CustomAttrReq>,
+    pub(package) ca_seen: Set<u64>,
     /// Extern fns and statics whose `extern "C" "<header>"` block ships real declarations: the include
     /// supplies them, so a call-site proto would conflict. Keyed (module << 32 | node), driver-filled.
     pub(package) ext_backed: Set<u64>,
@@ -569,6 +572,8 @@ pub(package) struct CEmit {
     pub(package) sh_sent_e2: Vector<u32>,
     pub(package) sh_ti_k: Vector<u64>,
     pub(package) sh_ti_v: Vector<u32>,
+    pub(package) sh_ca_k: Vector<u64>,
+    pub(package) sh_ca_v: Vector<u32>,
     pub(package) sh_aux_k: Vector<u64>,
     pub(package) sh_aux_e: Vector<u32>,
     /// Owner module of every `aux` entry (0xFFFF = shared helper, forward header), parallel to
@@ -609,6 +614,17 @@ pub(package) struct StatRef {
     /// A generic extend constant's instance: each target parameter (`pm`, `pnode`) bound to its
     /// concrete argument (`am`, `at`). Empty for any other item.
     pub(package) args: Vector<mbe::MSub>,
+}
+
+/// One demanded custom-attribute static export (`mode`: 0 = `Option<A>`, 1 = `Slice<'static, A>`,
+/// 2 = `Slice<'static, AnnotatedItem<A>>`, 3 = `Slice<'static, AnnotatedFn<A, F>>`).
+pub(package) struct CustomAttrReq {
+    pub(package) em: ModuleId,
+    pub(package) def: DefId,
+    pub(package) attr_ty: TypeId,
+    pub(package) res_ty: TypeId,
+    pub(package) mode: u8,
+    pub(package) sym: String,
 }
 
 /// One demanded per-instance emission: the generic declaration, its C symbol, and the full
@@ -13596,6 +13612,27 @@ extend CEmit {
             );
             return;
         }
+        if ev.kind == mbe::RK_CA {
+            if ev.xs.len() == 0 {
+                return;
+            }
+            let h = fnv(&ev.s1);
+            if self.ca_seen.contains(&h) {
+                return;
+            }
+            self.ca_seen.insert(h);
+            self.ca_reqs.push(
+                CustomAttrReq {
+                    em: ev.a as ModuleId,
+                    def: DefId { module: ev.b as ModuleId, node: ev.c },
+                    attr_ty: ev.xs[0],
+                    res_ty: ev.d,
+                    mode: ev.h as u8,
+                    sym: ev.s1.clone(),
+                },
+            );
+            return;
+        }
         if ev.kind == mbe::RK_BLK {
             let _ = self.blk_wrapper(DefId { module: ev.a as ModuleId, node: ev.b });
             return;
@@ -13697,6 +13734,89 @@ extend CEmit {
             if self.sh_on {
                 self.sh_ti_k.push(h);
                 self.sh_ti_v.push(self.ti_reqs.len() as u32);
+            }
+        }
+        dst.push_string(&sym);
+        self.sput(sym);
+        return true;
+    }
+
+    /// Append the symbol of a custom-attribute query static (`Option<A>` or `Slice<'static, A>`)
+    /// for `(target, attr_ty)` and queue its definition once.
+    pub(package) fn ca_need(
+        self: &mut Self,
+        em: ModuleId,
+        target: DefId,
+        attr_ty: TypeId,
+        res_ty: TypeId,
+        mode: u8,
+        dst: &mut String,
+    ) bool {
+        let mut gt_at = attr_ty;
+        if !self.mg.ground(em, attr_ty, em, &mut gt_at) {
+            gt_at = attr_ty;
+        }
+        let mut gt_rt = res_ty;
+        if !self.mg.ground(em, res_ty, em, &mut gt_rt) {
+            gt_rt = res_ty;
+        }
+        let mut sym = self.sget();
+        if mode == 0 {
+            sym.push_str("__sc_ca__");
+        } else if mode == 1 {
+            sym.push_str("__sc_cas__");
+        } else if mode == 2 {
+            sym.push_str("__sc_ann__");
+        } else {
+            sym.push_str("__sc_annf__");
+        }
+        if mode == 0 || mode == 1 {
+            if target.node != NODE_NONE {
+                self.mg.modpfx(target.module, &mut sym);
+                sym.push_u64(target.node);
+            } else {
+                sym.push_str("none");
+            }
+            sym.push_str("__");
+        }
+        if !self.mg.type_m(em, gt_at, &mut sym) {
+            self.sput(sym);
+            return false;
+        }
+        if mode == 3 {
+            sym.push_str("__");
+            if !self.mg.type_m(em, gt_rt, &mut sym) {
+                self.sput(sym);
+                return false;
+            }
+        }
+        let own = if target.node != NODE_NONE {
+            target.module
+        } else {
+            em
+        };
+        self.mg.mark_used(own);
+        let h = fnv(&sym);
+        let fresh = !self.ca_seen.contains(&h);
+        if self.mg.rec_on && self.mg.rec_dup_once(h ^ 24) {
+            let mut ev = mbe::RecEv::blank(mbe::RK_CA);
+            ev.a = em;
+            ev.b = target.module;
+            ev.c = target.node;
+            ev.d = gt_rt;
+            ev.h = mode;
+            ev.xs.push(gt_at);
+            ev.s1.push_string(&sym);
+            self.mg.rec.push(ev);
+        }
+        if fresh {
+            self.ca_seen.insert(h);
+            self.ca_reqs.push(
+                CustomAttrReq { em: em, def: target, attr_ty: gt_at, res_ty: gt_rt, mode: mode, sym: sym.clone() },
+            );
+            if self.sh_on {
+                self.sh_ca_k.push(h);
+                self.sh_ca_v.push(self.ca_reqs.len() as u32);
             }
         }
         dst.push_string(&sym);
@@ -18467,6 +18587,35 @@ extend CEmit {
                 let mut rt = rv.b;
                 self.rty(b, rv.b, &mut rm, &mut rt);
                 return self.ti_need(rm, rt, dst) || self.fail("type-info");
+            }
+            if k == ir::IN_TYPE_ID as u32 {
+                if rv.b == TYPE_NONE {
+                    return self.fail("type-id");
+                }
+                let mut rm = b.module;
+                let mut rt = rv.b;
+                if !self.mg.ground(b.module, rv.b, b.module, &mut rt) {
+                    self.rty(b, rv.b, &mut rm, &mut rt);
+                }
+                let tid = rnd::canon_type_id(self.p(), rm, rt);
+                dst.push_u64(tid);
+                dst.push_str("ULL");
+                return true;
+            }
+            if k == ir::IN_CUSTOM_ATTR as u32 || k == ir::IN_CUSTOM_ATTRS as u32 || k == ir::IN_ANNOTATED as u32 || k == ir::IN_ANNOTATED_FNS as u32 {
+                if rv.b == TYPE_NONE || rv.target == TYPE_NONE {
+                    return self.fail("custom-attr");
+                }
+                let mode: u8 = if k == ir::IN_CUSTOM_ATTR as u32 {
+                    0
+                } else if k == ir::IN_CUSTOM_ATTRS as u32 {
+                    1
+                } else if k == ir::IN_ANNOTATED as u32 {
+                    2
+                } else {
+                    3
+                };
+                return self.ca_need(b.module, rv.item, rv.b, rv.target, mode, dst) || self.fail("custom-attr");
             }
             if k == ir::IN_DANGLING as u32 {
                 if rv.b == TYPE_NONE {

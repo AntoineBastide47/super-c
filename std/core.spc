@@ -11203,6 +11203,70 @@ pub struct MetaInfo {
     pub s: str<'static>,
 }
 
+/// One typed custom attribute entry attached to a type, field, variant, or method declaration.
+/// Non-owning view into static data: `type_id` matches `Reflect::type_id::<A>()`, `type_name` is
+/// the attribute's qualified type name, and `data` points to the static attribute value (null for
+/// zero-sized marker attributes).
+pub struct AttrInfo {
+    /// Canonical type hash matching `Reflect::type_id::<A>()`.
+    pub type_id: u64,
+    /// Qualified type name of the attribute struct.
+    pub type_name: str<'static>,
+    /// Pointer to static constant storage of the attribute value (null when `sizeof(A) == 0`).
+    pub data: *const void,
+}
+
+/// Kind of top-level declaration returned by `Reflect::annotated::<A>()`.
+pub enum ItemKind {
+    Struct,
+    Enum,
+    Union,
+    Interface,
+    Fn,
+    Const,
+    Static,
+}
+
+/// One top-level item carrying `@A` returned by `Reflect::annotated::<A>()`, in deterministic
+/// canonical `(module, source_offset)` order.
+pub struct AnnotatedItem<A> {
+    pub attr: A,
+    pub module: str<'static>,
+    pub name: str<'static>,
+    pub kind: ItemKind,
+    pub type_info: Option<TypeInfo>,
+}
+
+/// One top-level function carrying `@A` returned by `Reflect::annotated_fns::<A, F>()`, in
+/// deterministic canonical `(module, source_offset)` order.
+pub struct AnnotatedFn<A, F> {
+    pub attr: A,
+    pub module: str<'static>,
+    pub name: str<'static>,
+    pub func: F,
+}
+
+@intrinsic("reflect.type_id")
+const fn __reflect_type_id<T>() u64;
+
+extend AttrInfo {
+    /// True when this entry has attribute type `A`.
+    pub const fn is<A>(self: &AttrInfo) bool {
+        return self.type_id == __reflect_type_id::<A>();
+    }
+
+    /// Read this entry as type `A`, or None when its type does not match `A`.
+    pub const fn get<A: Copy>(self: &AttrInfo) Option<A> {
+        if self.type_id != __reflect_type_id::<A>() {
+            return None;
+        }
+        if sizeof(A) == 0 {
+            return Some(unsafe Reflect::zeroed::<A>());
+        }
+        return Some(unsafe *(self.data as *const A));
+    }
+}
+
 /// One field of a reflected struct or union. `offset` is the byte offset in the C layout the
 /// compiled program uses; for a union every field reports offset 0. `kind` is the tag of
 /// the field's own type (one level: reflect that type itself to go deeper). `meta` holds the

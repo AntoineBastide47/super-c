@@ -1522,6 +1522,28 @@ pub(package) fn tuc_setup(
     for m in 0..n {
         t.keys.set(m, fnv_mix(fnv_mix(t.keys[m], salt[m]), fd[m]));
     }
+    // Modules calling `Reflect::annotated` / `Reflect::annotated_fns` depend on the package-wide
+    // set of top-level custom-attributed items across all modules.
+    let mut has_ann_q = false;
+    for m in 0..n {
+        if p.modules[m].has_ast && p.modules[m].ast.get_ref().annotated_queries.len() != 0 {
+            has_ann_q = true;
+            break;
+        }
+    }
+    if has_ann_q {
+        let mut ad = ann_pkg_digest(p);
+        for dm in 0..n {
+            if p.modules[dm].has_ast && p.modules[dm].ast.get_ref().custom_attrs.len() != 0 {
+                ad = fnv_mix(ad, t.sh.tok[dm]);
+            }
+        }
+        for m in 0..n {
+            if p.modules[m].has_ast && p.modules[m].ast.get_ref().annotated_queries.len() != 0 {
+                t.keys.set(m, fnv_mix(t.keys[m], ad));
+            }
+        }
+    }
     t.on = true;
     // The next image starts now: each module's text hashes (`Shapes.raw`, `tok`), then the sections in
     // module order as the seed loop runs.
@@ -1997,7 +2019,7 @@ fn ev_tr(
 ) {
     *b_out = ev.b;
     *d_out = ev.d;
-    if ev.kind == mbe::RK_GLUE || ev.kind == mbe::RK_STAT {
+    if ev.kind == mbe::RK_GLUE || ev.kind == mbe::RK_STAT || ev.kind == mbe::RK_CA {
         *d_out = tt_ref(p, r, ev.a as ModuleId, ev.d);
     } else if ev.kind == mbe::RK_DYNREQ || ev.kind == mbe::RK_TI || ev.kind == mbe::RK_MDYN {
         *b_out = tt_ref(p, r, ev.a as ModuleId, ev.b);
@@ -2005,7 +2027,7 @@ fn ev_tr(
         *b_out = tt_ref(p, r, ev.a as ModuleId, ev.b);
         *d_out = tt_ref(p, r, ev.c as ModuleId, ev.d);
     }
-    if ev.kind == mbe::RK_AGG {
+    if ev.kind == mbe::RK_AGG || ev.kind == mbe::RK_CA {
         for i in 0..ev.xs.len() {
             xs_out.push(tt_ref(p, r, ev.a as ModuleId, ev.xs[i]));
         }
@@ -2032,7 +2054,10 @@ const fn tt_ref_ok(tab: &Vector<TtEnt>, r: u32) bool {
 
 // Every table ref `ev_patch` rewrites is in range.
 const fn ev_refs_ok(tab: &Vector<TtEnt>, ev: &mbe::RecEv) bool {
-    if (ev.kind == mbe::RK_GLUE || ev.kind == mbe::RK_STAT || ev.kind == mbe::RK_DYNTAB) && !tt_ref_ok(tab, ev.d) {
+    if (ev.kind == mbe::RK_GLUE || ev.kind == mbe::RK_STAT || ev.kind == mbe::RK_DYNTAB || ev.kind == mbe::RK_CA) && !tt_ref_ok(
+        tab,
+        ev.d,
+    ) {
         return false;
     }
     if (ev.kind == mbe::RK_DYNREQ || ev.kind == mbe::RK_TI || ev.kind == mbe::RK_MDYN || ev.kind == mbe::RK_DYNTAB) && !tt_ref_ok(
@@ -2041,7 +2066,7 @@ const fn ev_refs_ok(tab: &Vector<TtEnt>, ev: &mbe::RecEv) bool {
     ) {
         return false;
     }
-    if ev.kind == mbe::RK_AGG {
+    if ev.kind == mbe::RK_AGG || ev.kind == mbe::RK_CA {
         for i in 0..ev.xs.len() {
             if !tt_ref_ok(tab, ev.xs[i]) {
                 return false;
@@ -2071,7 +2096,7 @@ pub(package) fn ev_patch(
         return false;
     }
     // The nodes the declaration table names (`dref`).
-    if ev.kind == mbe::RK_DEMAND || ev.kind == mbe::RK_STAT || ev.kind == mbe::RK_AGG {
+    if ev.kind == mbe::RK_DEMAND || ev.kind == mbe::RK_STAT || ev.kind == mbe::RK_AGG || ev.kind == mbe::RK_CA {
         ev.c = dnode(dn, ev.c);
     } else if ev.kind == mbe::RK_BLK || ev.kind == mbe::RK_FNREF {
         ev.b = dnode(dn, ev.b);
@@ -2080,7 +2105,7 @@ pub(package) fn ev_patch(
         let pn = dnode(dn, ev.subs.at(i).pnode);
         ev.subs.index_mut(i).pnode = pn;
     }
-    if ev.kind == mbe::RK_GLUE || ev.kind == mbe::RK_STAT {
+    if ev.kind == mbe::RK_GLUE || ev.kind == mbe::RK_STAT || ev.kind == mbe::RK_CA {
         ev.d = tt_id(p, tab, cache, ev.d, ev.a as ModuleId);
     } else if ev.kind == mbe::RK_DYNREQ || ev.kind == mbe::RK_TI || ev.kind == mbe::RK_MDYN {
         ev.b = tt_id(p, tab, cache, ev.b, ev.a as ModuleId);
@@ -2088,7 +2113,7 @@ pub(package) fn ev_patch(
         ev.b = tt_id(p, tab, cache, ev.b, ev.a as ModuleId);
         ev.d = tt_id(p, tab, cache, ev.d, ev.c as ModuleId);
     }
-    if ev.kind == mbe::RK_AGG {
+    if ev.kind == mbe::RK_AGG || ev.kind == mbe::RK_CA {
         for i in 0..ev.xs.len() {
             ev.xs.set(i, tt_id(p, tab, cache, ev.xs[i], ev.a as ModuleId));
         }
@@ -2118,7 +2143,7 @@ fn ser_ev_tr(
     xs.truncate(0);
     sat.truncate(0);
     ev_tr(p, r, ev, &mut b, &mut d, xs, sat);
-    if ev.kind == mbe::RK_DEMAND || ev.kind == mbe::RK_STAT || ev.kind == mbe::RK_AGG {
+    if ev.kind == mbe::RK_DEMAND || ev.kind == mbe::RK_STAT || ev.kind == mbe::RK_AGG || ev.kind == mbe::RK_CA {
         c = dref(p, r, ev.b, ev.c);
     } else if ev.kind == mbe::RK_BLK || ev.kind == mbe::RK_FNREF {
         b = dref(p, r, ev.a, ev.b);
@@ -2618,6 +2643,15 @@ extend<'a> CanonHasher<'a> {
                 self.mix(at.arg);
             }
         }
+        for i in 0..a.custom_attrs.len() {
+            let ca = *a.custom_attrs.at(i);
+            if ca.owner != owner {
+                continue;
+            }
+            self.mix(0x43415454525F3031u64);
+            self.mix(ca.owner_kind);
+            self.hash_node(ca.expr, 0);
+        }
     }
 
     fn mix_lifetimes(self: &mut Self, owner: NodeId) {
@@ -3114,10 +3148,12 @@ extend<'a> CanonHasher<'a> {
                     if a.at_const(mid).kind == NodeKind::NODE_FUNCTION {
                         self.hash_fn(mid, true);
                     } else {
+                        self.mix_attrs(mid);
                         self.mix_tokens_of(a.at_const(mid).span);
                     }
                 }
             } else {
+                self.mix_attrs(iid);
                 self.mix_tokens_of(a.at_const(iid).span);
             }
         }
@@ -3184,10 +3220,12 @@ extend<'a> CanonHasher<'a> {
                             self.hash_fn(mid, true);
                         }
                     } else {
+                        self.mix_attrs(mid);
                         self.mix_tokens_of(a.at_const(mid).span);
                     }
                 }
             } else {
+                self.mix_attrs(iid);
                 self.mix_tokens_of(a.at_const(iid).span);
             }
         }
@@ -3230,6 +3268,58 @@ pub(package) fn canon_module_hash(p: &loader::Package, m: ModuleId) u64 {
     return canon_ast_module_hash(a, src);
 }
 
+/// Deterministic digest of all top-level custom-attributed items across the package, used to
+/// invalidate TU and proof caches of modules that call `Reflect::annotated` / `Reflect::annotated_fns`.
+pub(package) fn ann_pkg_digest(p: &loader::Package) u64 {
+    let nm = p.modules.len();
+    let mut order = Vector::<usize>::new();
+    for mi in 0..nm {
+        if p.modules[mi].has_ast && p.modules[mi].ast.get_ref().custom_attrs.len() != 0 {
+            order.push(mi);
+        }
+    }
+    let no = order.len();
+    let mut gap = no / 2;
+    while gap > 0 {
+        for i in gap..no {
+            let tmp = order[i];
+            let mut j = i;
+            while j >= gap && p.modules[tmp].path.as_str() < p.modules[order[j - gap]].path.as_str() {
+                order.set(j, order[j - gap]);
+                j -= gap;
+            }
+            order.set(j, tmp);
+        }
+        gap /= 2;
+    }
+    let mut h: u64 = 14695981039346656037u64;
+    for oi in 0..no {
+        let mi = order[oi];
+        let a = p.module_ast_const(mi as ModuleId);
+        let src = p.modules[mi].source.as_str();
+        let mpath = p.modules[mi].path.as_str();
+        let mut ch = CanonHasher::new(a, src);
+        for ci in 0..a.custom_attrs.len() {
+            let ca = *a.custom_attrs.at(ci);
+            if a.container_of(ca.owner) != NODE_NONE || p.is_gen_synth(mi as ModuleId, ca.owner) {
+                continue;
+            }
+            h = fnv_mix(h, fnv(mpath));
+            h = fnv_mix(h, ca.owner_kind);
+            ch.h = 14695981039346656037u64;
+            ch.hash_node(ca.expr, 0);
+            let ok = a.at_const(ca.owner).kind;
+            if ok == NodeKind::NODE_FUNCTION {
+                ch.hash_fn(ca.owner, false);
+            } else {
+                ch.hash_node(ca.owner, 0);
+            }
+            h = fnv_mix(h, ch.h);
+        }
+    }
+    return h;
+}
+
 /// Comment- and whitespace-invariant hash of all non-function declarations and struct invariants in
 /// module `m` of package `p` (skips regular function bodies, which `prove_cached` hashes in parallel
 /// via canonical Core IR).
@@ -3241,5 +3331,8 @@ pub(package) fn canon_nonfn_module_hash(p: &loader::Package, m: ModuleId) u64 {
     let src = p.modules[m as usize].source.as_str();
     let mut ch = CanonHasher::new(a, src);
     ch.hash_nonfn_module_ast();
+    if a.annotated_queries.len() != 0 {
+        ch.h = fnv_mix(ch.h, ann_pkg_digest(p));
+    }
     return ch.h;
 }

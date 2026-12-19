@@ -25,6 +25,7 @@ import hir::lower as hirl;
 import target::table as tgt;
 import typechecker::typechecker as tc;
 import typechecker::gen_struct as gs;
+import typechecker::render as rnd;
 import borrowck::borrowck as bck;
 import borrowck::flow_ir as bfi;
 import sc_runtime;
@@ -1240,6 +1241,9 @@ fn check_package_wide(p: &mut loader::Package, n: usize) {
     discharge_obligations(p, n, dup_par, &dup_idx);
     check_feature_calls(p, n);
     let _ = build_simd_table(p, n);
+    if !tc::check_annotated_fns(p, null) {
+        p.ok = false;
+    }
 }
 
 /// The backend table (`Package::simd_table`) from every checked `@simd_impl` entry, ordered by key
@@ -3383,6 +3387,7 @@ struct CapMark {
     pub(package) blk: u32,
     pub(package) sent: u32,
     pub(package) ti: u32,
+    pub(package) ca: u32,
     pub(package) aux: u32,
     pub(package) dem: u32,
     pub(package) agg: u32,
@@ -3453,6 +3458,7 @@ extend SeedShard {
             blk: sc.sh_blk_k.len() as u32,
             sent: sc.sh_sent_k.len() as u32,
             ti: sc.sh_ti_k.len() as u32,
+            ca: sc.sh_ca_k.len() as u32,
             aux: sc.sh_aux_k.len() as u32,
             dem: sc.demand.len() as u32,
             agg: sc.mg.sh_agg_k.len() as u32,
@@ -4527,6 +4533,10 @@ const fn empty_stat_ref() cbe::StatRef {
     return cbe::StatRef { def: DefId { module: 0, node: NODE_NONE }, ty: TYPE_NONE };
 }
 
+const fn empty_ca_req() cbe::CustomAttrReq {
+    return cbe::CustomAttrReq { def: DefId { module: 0, node: NODE_NONE }, attr_ty: TYPE_NONE, res_ty: TYPE_NONE };
+}
+
 fn merge_str_seg(
     seen: &mut Set<u64>,
     dst: &mut String,
@@ -4667,6 +4677,19 @@ fn cemit_seed_merge_range(cem: &mut cbe::CEmit, o: &mut SeedShard, a: &CapMark, 
             for j in pv..v {
                 let sr = replace(sc.ti_reqs.index_mut(j as usize), empty_stat_ref());
                 cem.ti_reqs.push(sr);
+            }
+        }
+        pv = v;
+    }
+    pv = cap_pe(&sc.sh_ca_v, a.ca);
+    for i in a.ca as usize..b.ca as usize {
+        let k = sc.sh_ca_k[i];
+        let v = sc.sh_ca_v[i];
+        if !cem.ca_seen.contains(&k) {
+            cem.ca_seen.insert(k);
+            for j in pv..v {
+                let cr = replace(sc.ca_reqs.index_mut(j as usize), empty_ca_req());
+                cem.ca_reqs.push(cr);
             }
         }
         pv = v;
@@ -6148,6 +6171,35 @@ pub(package) fn cemit_package(
     let mut reg_names = Vector::<String>::new();
     let mut reg_decls = Vector::<String>::new();
     if p.cir != null {
+        for ri in 0..cem.ca_reqs.len() {
+            let em9 = cem.ca_reqs.at(ri).em;
+            let def9 = cem.ca_reqs.at(ri).def;
+            let at9 = cem.ca_reqs.at(ri).attr_ty;
+            let rt9 = cem.ca_reqs.at(ri).res_ty;
+            let mode9 = cem.ca_reqs.at(ri).mode;
+            let sym9 = cem.ca_reqs.at(ri).sym.clone();
+            sdefs.close(sd_own9);
+            tdecl.close(sd_own9);
+            sd_own9 = if def9.node != NODE_NONE {
+                def9.module
+            } else {
+                em9
+            };
+            cem.mg.mark_ctx = mbe::CTX_INST | sd_own9 as i64;
+            let sr = cdit.eval_custom_attr_export(em9, rt9, def9, em9, at9, mode9);
+            if sr.ok {
+                let root9 = sr.root;
+                st_group_types(&mut em, &cdit, root9);
+                let mut rootd = String::new();
+                if st_define(p, &mut cem, &cdit, &sym9, root9, "const ", &mut sdefs.txt, &mut rootd) {
+                    lir_group(&mut cem, &cdit, &sym9, root9, true, false, 0);
+                    lir_own(&mut cem, &sym9, sd_own9);
+                    tdecl.txt.push_str("extern const ");
+                    tdecl.txt.push_string(&rootd);
+                    tdecl.txt.push_str(";\n");
+                }
+            }
+        }
         let tih = p.prelude_lookup("TypeInfo", true);
         let mut ti_ok: u64 = 0;
         let mut ti_skip: u64 = 0;
@@ -16191,6 +16243,23 @@ pub(package) fn lint_unused_items(p: &mut loader::Package, only_mod: i32, sink: 
     }
     // Code the platform filter removed may hold the only use of an item: an item its text names is used.
     let removed = bc_removed_names(p);
+    // Attribute types queried by `Reflect::annotated` / `Reflect::annotated_fns`: any top-level item
+    // carrying a queried attribute is discovered at compile time and therefore a root.
+    let mut ann_qmods = Vector::<ModuleId>::new();
+    let mut ann_qtys = Vector::<TypeId>::new();
+    for qm in 0..nm {
+        if !p.modules[qm].has_ast {
+            continue;
+        }
+        let qa = p.module_ast_const(qm as ModuleId);
+        for qi in 0..qa.annotated_queries.len() {
+            let q = *qa.annotated_queries.at(qi);
+            if q.attr_ty != TYPE_NONE && qa.type_concrete(q.attr_ty) {
+                ann_qmods.push(qm as ModuleId);
+                ann_qtys.push(q.attr_ty);
+            }
+        }
+    }
     let mut ents = Vector::<Vector<LintEnt>>::new();
     for m in 0..nm {
         let mut e = Vector::<LintEnt>::new();
@@ -16205,6 +16274,22 @@ pub(package) fn lint_unused_items(p: &mut loader::Package, only_mod: i32, sink: 
                         let nsp = a.at_const(nid).as_data.name.text;
                         if removed.binary_search(&fnv(src.slice(nsp.start as usize, nsp.end as usize))).is_ok() {
                             e.index_mut(k).root = true;
+                        }
+                    }
+                }
+            }
+            if ann_qtys.len() != 0 {
+                let a = p.module_ast_const(m as ModuleId);
+                if a.custom_attrs.len() != 0 {
+                    for k in 0..e.len() {
+                        if e[k].root {
+                            continue;
+                        }
+                        for qi in 0..ann_qtys.len() {
+                            if rnd::decl_has_custom_attr(p, m as ModuleId, e[k].node, ann_qmods[qi], ann_qtys[qi]) {
+                                e.index_mut(k).root = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -21064,6 +21149,9 @@ pub(package) fn check_package(p: &mut loader::Package, target: i32) bool {
     }
     if p.ok && p.has_generative_structs() {
         p.ok = gs::desugar_package(p, null) && p.ok;
+    }
+    if p.ok && !tc::check_annotated_fns(p, null) {
+        p.ok = false;
     }
     return p.ok;
 }

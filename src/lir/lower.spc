@@ -6967,6 +6967,31 @@ extend Lower {
             }
             return self.load(ti.mty, a, 0, false);
         }
+        if k == irc::IN_TYPE_ID {
+            let mut rm = b.module;
+            let mut rt = TYPE_NONE;
+            if !c.mg.ground(b.module, rv.b, b.module, &mut rt) {
+                let _ = Lower::resolved(c, b.module, rv.b, &mut rm, &mut rt);
+            }
+            let tid = rnd::canon_type_id(Lower::p(c), rm, rt);
+            return self.iconst(ti.mty, tid);
+        }
+        if k == irc::IN_CUSTOM_ATTR || k == irc::IN_CUSTOM_ATTRS || k == irc::IN_ANNOTATED || k == irc::IN_ANNOTATED_FNS {
+            let mode: u8 = if k == irc::IN_CUSTOM_ATTR {
+                0
+            } else if k == irc::IN_CUSTOM_ATTRS {
+                1
+            } else if k == irc::IN_ANNOTATED {
+                2
+            } else {
+                3
+            };
+            let a = self.custom_attr(c, b.module, rv.item, rv.b, rv.target, mode);
+            if a == VNONE {
+                return VNONE;
+            }
+            return self.load(ti.mty, a, 0, false);
+        }
         if k == irc::IN_DANGLING {
             return self.sentinel(c, b.module, rv.b);
         }
@@ -7520,6 +7545,23 @@ extend Lower {
             let mut rt = TYPE_NONE;
             let _ = Lower::resolved(c, b.module, rv.b, &mut rm, &mut rt);
             let a = self.type_info(c, rm, rt);
+            if a == VNONE {
+                return false;
+            }
+            self.memcpy(dst, a, ti.size);
+            return true;
+        }
+        if rv.kind == irc::RV_INTRINSIC && (rv.c == irc::IN_CUSTOM_ATTR || rv.c == irc::IN_CUSTOM_ATTRS || rv.c == irc::IN_ANNOTATED || rv.c == irc::IN_ANNOTATED_FNS) {
+            let mode: u8 = if rv.c == irc::IN_CUSTOM_ATTR {
+                0
+            } else if rv.c == irc::IN_CUSTOM_ATTRS {
+                1
+            } else if rv.c == irc::IN_ANNOTATED {
+                2
+            } else {
+                3
+            };
+            let a = self.custom_attr(c, b.module, rv.item, rv.b, rv.target, mode);
             if a == VNONE {
                 return false;
             }
@@ -11775,6 +11817,22 @@ extend Lower {
         let mut s = String::new();
         if !c.ti_need(rm, rt, &mut s) {
             return self.fail_v("type-info");
+        }
+        return self.symaddr(&s, SK_DATA);
+    }
+
+    fn custom_attr(
+        self: &mut Self,
+        c: &mut cbe::CEmit,
+        em: ModuleId,
+        target: DefId,
+        attr_ty: TypeId,
+        res_ty: TypeId,
+        mode: u8,
+    ) Value {
+        let mut s = String::new();
+        if !c.ca_need(em, target, attr_ty, res_ty, mode, &mut s) {
+            return self.fail_v("custom-attr");
         }
         return self.symaddr(&s, SK_DATA);
     }

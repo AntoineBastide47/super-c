@@ -626,6 +626,7 @@ pub(package) const RK_TNEED: u8 = 20; // xs = type-need keys of this module's ro
 pub(package) const RK_WRAP: u8 = 21; // h = wrapper name hash, s1 = element C name, s2 = wrapper definition
 pub(package) const RK_PACK: u8 = 22; // h = result pack name hash, s1 = its C name, s2 = its definition
 pub(package) const RK_FNREF: u8 = 23; // a/b = a concrete function the module's text spells (`fn_ref`)
+pub(package) const RK_CA: u8 = 24; // a = em, b/c = def, d = res_ty, xs[0] = attr_ty, h = mode (0..3), s1 = sym
 // The slot count of `Mangler.esc_seen` (`>> 52` of a 64-bit hash picks one).
 const ESC_SLOTS: usize = 4096;
 // The end of an `ext_next` chain.
@@ -2740,7 +2741,10 @@ extend Mangler {
         let mut n: i32 = 0;
         for i in 0..items.len {
             let iid = a.list(items)[i as usize];
-            if a.at_const(iid).kind != NodeKind::NODE_EXTEND || a.ext(iid).extend_def.target_type == NODE_NONE {
+            if a.at_const(iid).kind != NodeKind::NODE_EXTEND || a.ext(iid).extend_def.target_type == NODE_NONE || self.p().is_gen_tmpl_ext(
+                m,
+                iid,
+            ) {
                 continue;
             }
             let tg = self.ext_target(m, iid);

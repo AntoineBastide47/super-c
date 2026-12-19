@@ -25,6 +25,7 @@ import std::mem::ptr;
 import ir::layout as lay;
 import ir::interp as iri;
 import pattern::pattern as pat;
+import typechecker::render as rnd;
 
 /// One binding in scope: the declaring node (LET name / parameter / pattern name) -> its local.
 @derive(Copy)
@@ -2484,6 +2485,9 @@ extend Lowerer {
             kc = self.binder_cond(d.condition);
         }
         if kc < 0 {
+            kc = self.custom_attr_cond(d.condition);
+        }
+        if kc < 0 {
             kc = self.zst_cond(d.condition);
         }
         if kc < 0 {
@@ -3463,6 +3467,373 @@ extend Lowerer {
             Ast::builtin(BuiltinType::BT_BOOL)
         };
         return self.kop(ir::CK_INT, cty, v, sp);
+    }
+
+    fn ty_has_generic(self: &Self, t: TypeId) bool {
+        if t == TYPE_NONE || t == TYPE_ERROR {
+            return false;
+        }
+        let y = *self.f.ty(t);
+        if y.kind == TypeKind::TYPE_GENERIC || y.kind == TypeKind::TYPE_FIELD_PROJECTION {
+            return true;
+        }
+        if y.kind == TypeKind::TYPE_INSTANCE {
+            let it = *self.f.instance(y.as_data.inst);
+            for i in 0..it.n {
+                if self.ty_has_generic(it.args[i as usize]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE {
+            return self.ty_has_generic(y.as_data.elem);
+        }
+        if y.kind == TypeKind::TYPE_ARRAY {
+            return self.ty_has_generic(y.as_data.arr.elem);
+        }
+        return false;
+    }
+
+    const fn decl_of_type(self: &Self, t: TypeId) DefId {
+        if t == TYPE_NONE || t == TYPE_ERROR {
+            return DefId { module: 0, node: NODE_NONE };
+        }
+        let y = *self.f.ty(t);
+        if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM || y.kind == TypeKind::TYPE_OPAQUE {
+            return DefId { module: y.module, node: y.as_data.decl };
+        }
+        if y.kind == TypeKind::TYPE_INSTANCE {
+            let it = *self.f.instance(y.as_data.inst);
+            return DefId { module: it.module, node: it.decl };
+        }
+        return DefId { module: 0, node: NODE_NONE };
+    }
+
+    const fn is_reflect_intrinsic_callee(self: &Self, callee: NodeId, name: str) bool {
+        let mut c = callee;
+        if self.f.node(c).kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
+            c = self.f.node(c).as_data.specialization.expression;
+        }
+        if self.f.node(c).kind != NodeKind::NODE_MEMBER || !self.f.node(c).as_member().path {
+            return false;
+        }
+        if self.f.res(c).node != NODE_NONE {
+            return false;
+        }
+        let ob = self.f.node(c).as_data.member.object;
+        let mem = self.f.node(c).as_data.member.member;
+        if self.f.node(mem).kind != NodeKind::NODE_IDENTIFIER {
+            return false;
+        }
+        let od = self.f.res(ob);
+        if od.node == NODE_NONE || !self.p().modules[od.module as usize].prelude {
+            return false;
+        }
+        let oa = self.p().module_ast_const(od.module);
+        if oa.at_const(od.node).kind != NodeKind::NODE_STRUCT {
+            return false;
+        }
+        let onm = oa.at_const(oa.ext_name(od.node)).as_data.name.text;
+        let osrc = self.p().modules[od.module as usize].source.as_str();
+        if osrc.slice(onm.start as usize, onm.end as usize) != "Reflect" {
+            return false;
+        }
+        let s = self.f.node(mem).as_data.name.text;
+        return (s.end - s.start) as usize == name.len() && self.src.slice(s.start as usize, s.end as usize) == name;
+    }
+
+    // Recognize `f.has_attr/attr/attrs::<A>()`, `Reflect::has_attr/attr/attrs::<T, A>()`,
+    // and `Reflect::fn_has_attr/fn_attr/fn_attrs::<A>(fn)`.
+    // out_kind: 0 = has_attr, 1 = attr, 2 = attrs.
+    fn custom_attr_call_info(
+        self: &mut Self,
+        id: NodeId,
+        out_kind: &mut i32,
+        out_def: &mut DefId,
+        out_at: &mut TypeId,
+        out_gen: &mut bool,
+    ) bool {
+        *out_kind = -1;
+        *out_def = DefId { module: 0, node: NODE_NONE };
+        *out_at = TYPE_NONE;
+        *out_gen = false;
+        if self.f.node(id).kind != NodeKind::NODE_CALL {
+            return false;
+        }
+        let d = self.f.node(id).as_data.call;
+        let ck = self.f.node(d.callee).kind;
+        // 1) Binder method: `f.has_attr::<A>()` / `f.attr::<A>()` / `f.attrs::<A>()`
+        if ck == NodeKind::NODE_MEMBER && !self.f.node(d.callee).as_member().path && d.args.len == 0 {
+            let cn = *self.f.node(d.callee);
+            if cn.as_data.member.targs.len == 1 && cn.as_data.member.object != NODE_NONE {
+                let mobj = cn.as_data.member.object;
+                if self.f.node(mobj).kind == NodeKind::NODE_IDENTIFIER {
+                    let blid = self.f.a().resolution(mobj);
+                    if blid != NODE_NONE && self.f.node(blid).kind == NodeKind::NODE_INLINE_FOR {
+                        let fi = self.proj_frame_of(blid);
+                        if fi >= 0 {
+                            let nsp = self.f.node(cn.as_data.member.member).as_data.name.text;
+                            let name = self.src.slice(nsp.start as usize, nsp.end as usize);
+                            let k = if name == "has_attr" {
+                                0
+                            } else if name == "attr" {
+                                1
+                            } else if name == "attrs" {
+                                2
+                            } else {
+                                -1
+                            };
+                            if k >= 0 {
+                                let mut raw_at = TYPE_NONE;
+                                switch self.f.type_args_opt(id) {
+                                    Some(mu) => {
+                                        if mu.n >= 1 {
+                                            raw_at = mu.args[0];
+                                        }
+                                    },
+                                    None => {},
+                                }
+                                let at = self.env_subst_ty(self.proj_subst_ty(raw_at));
+                                let fr = *self.proj_frames.at(fi as usize);
+                                let mut dm: ModuleId = 0;
+                                let fnode = self.frame_node(fr, &mut dm);
+                                *out_kind = k;
+                                *out_def = DefId { module: dm, node: fnode };
+                                *out_at = at;
+                                *out_gen = at == TYPE_NONE || self.ty_has_generic(at);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 2) `Reflect::has_attr/attr/attrs::<T, A>()`
+        let tk = if d.args.len == 0 && self.is_reflect_intrinsic_callee(d.callee, "has_attr") {
+            0
+        } else if d.args.len == 0 && self.is_reflect_intrinsic_callee(d.callee, "attr") {
+            1
+        } else if d.args.len == 0 && self.is_reflect_intrinsic_callee(d.callee, "attrs") {
+            2
+        } else {
+            -1
+        };
+        if tk >= 0 {
+            let mut raw_t = TYPE_NONE;
+            let mut raw_at = TYPE_NONE;
+            switch self.f.type_args_opt(id) {
+                Some(mu) => {
+                    if mu.n >= 2 {
+                        raw_t = mu.args[0];
+                        raw_at = mu.args[1];
+                    }
+                },
+                None => {},
+            }
+            let tt = self.env_subst_ty(self.proj_subst_ty(raw_t));
+            let at = self.env_subst_ty(self.proj_subst_ty(raw_at));
+            let gen = tt == TYPE_NONE || at == TYPE_NONE || self.ty_has_generic(tt) || self.ty_has_generic(at);
+            *out_kind = tk;
+            *out_def = if gen {
+                DefId { module: 0, node: NODE_NONE }
+            } else {
+                self.decl_of_type(tt)
+            };
+            *out_at = at;
+            *out_gen = gen;
+            return true;
+        }
+        // 3) `Reflect::fn_has_attr/fn_attr/fn_attrs::<A>(func)`
+        let fk = if d.args.len == 1 && self.is_reflect_intrinsic_callee(d.callee, "fn_has_attr") {
+            0
+        } else if d.args.len == 1 && self.is_reflect_intrinsic_callee(d.callee, "fn_attr") {
+            1
+        } else if d.args.len == 1 && self.is_reflect_intrinsic_callee(d.callee, "fn_attrs") {
+            2
+        } else {
+            -1
+        };
+        if fk >= 0 {
+            let mut raw_at = TYPE_NONE;
+            switch self.f.type_args_opt(id) {
+                Some(mu) => {
+                    if mu.n >= 1 {
+                        raw_at = mu.args[0];
+                    }
+                },
+                None => {},
+            }
+            let at = self.env_subst_ty(self.proj_subst_ty(raw_at));
+            let mut fn_arg = self.f.list(d.args)[0];
+            if self.f.node(fn_arg).kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
+                fn_arg = self.f.node(fn_arg).as_data.specialization.expression;
+            }
+            let mut fdef = self.f.res(fn_arg);
+            if (fdef.node == NODE_NONE || self.decl_kind(fdef) != NodeKind::NODE_FUNCTION) && self.f.node(fn_arg).kind == NodeKind::NODE_MEMBER && self.f.node(
+                fn_arg,
+            ).as_member().path {
+                fdef = self.f.res(self.f.node(fn_arg).as_data.member.member);
+            }
+            *out_kind = fk;
+            *out_def = fdef;
+            *out_at = at;
+            *out_gen = at == TYPE_NONE || self.ty_has_generic(at);
+            return true;
+        }
+        // 4) `Reflect::annotated::<A>()` (kind 3) / `Reflect::annotated_fns::<A, F>()` (kind 4)
+        let ak = if d.args.len == 0 && self.is_reflect_intrinsic_callee(d.callee, "annotated") {
+            3
+        } else if d.args.len == 0 && self.is_reflect_intrinsic_callee(d.callee, "annotated_fns") {
+            4
+        } else {
+            -1
+        };
+        if ak >= 0 {
+            let mut raw_at = TYPE_NONE;
+            switch self.f.type_args_opt(id) {
+                Some(mu) => {
+                    if mu.n >= 1 {
+                        raw_at = mu.args[0];
+                    }
+                },
+                None => {},
+            }
+            let at = self.env_subst_ty(self.proj_subst_ty(raw_at));
+            *out_kind = ak;
+            *out_def = DefId { module: 0, node: NODE_NONE };
+            *out_at = at;
+            *out_gen = at == TYPE_NONE || self.ty_has_generic(at);
+            return true;
+        }
+        return false;
+    }
+
+    // -1 unknown, else 0/1: compile-time custom-attribute predicate (`has_attr` / `!` / `&&` / `||`).
+    fn custom_attr_cond(self: &mut Self, cond: NodeId) i32 {
+        let k = self.f.node(cond).kind;
+        if k == NodeKind::NODE_CALL {
+            let mut ck = -1;
+            let mut def = DefId { module: 0, node: NODE_NONE };
+            let mut at = TYPE_NONE;
+            let mut gen = false;
+            if self.custom_attr_call_info(cond, &mut ck, &mut def, &mut at, &mut gen) && ck == 0 {
+                if gen {
+                    self.body.has_reflect = true;
+                    return -1;
+                }
+                let has = def.node != NODE_NONE && rnd::decl_has_custom_attr(
+                    self.p(),
+                    def.module,
+                    def.node,
+                    self.module,
+                    at,
+                );
+                return ast::pick(has, 1, 0);
+            }
+            return -1;
+        }
+        if k == NodeKind::NODE_UNARY && self.f.node(cond).as_unary().op == tt::TokenType::Bang {
+            let inner = self.custom_attr_cond(self.f.node(cond).as_data.unary.operand);
+            if inner >= 0 {
+                return 1 - inner;
+            }
+            return -1;
+        }
+        if k == NodeKind::NODE_BINARY {
+            let b = self.f.node(cond).as_binary();
+            if b.op == tt::TokenType::AmpersandAmpersand {
+                let l = self.custom_attr_cond(b.left);
+                if l == 0 {
+                    return 0;
+                }
+                let r = self.custom_attr_cond(b.right);
+                if l == 1 && r >= 0 {
+                    return r;
+                }
+                return -1;
+            }
+            if b.op == tt::TokenType::PipePipe {
+                let l = self.custom_attr_cond(b.left);
+                if l == 1 {
+                    return 1;
+                }
+                let r = self.custom_attr_cond(b.right);
+                if l == 0 && r >= 0 {
+                    return r;
+                }
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    fn lower_custom_attr_call(self: &mut Self, id: NodeId, ty: TypeId, sp: tok::Span, dest: ir::PlaceId) ir::OperandId {
+        let mut ck = -1;
+        let mut def = DefId { module: 0, node: NODE_NONE };
+        let mut at = TYPE_NONE;
+        let mut gen = false;
+        if !self.custom_attr_call_info(id, &mut ck, &mut def, &mut at, &mut gen) {
+            return ir::IR_NONE;
+        }
+        if gen {
+            self.body.has_reflect = true;
+            if ck == 0 {
+                let cty = if ty != TYPE_NONE {
+                    ty
+                } else {
+                    Ast::builtin(BuiltinType::BT_BOOL)
+                };
+                return self.kop(ir::CK_INT, cty, 0, sp);
+            }
+            let ik = if ck == 1 {
+                ir::IN_CUSTOM_ATTR
+            } else if ck == 2 {
+                ir::IN_CUSTOM_ATTRS
+            } else if ck == 3 {
+                ir::IN_ANNOTATED
+            } else {
+                ir::IN_ANNOTATED_FNS
+            };
+            let rv = ir::rv(ir::RV_INTRINSIC, 0, at, ik, ty);
+            return self.rv_out(dest, rv, sp);
+        }
+        if ck == 0 {
+            let has = def.node != NODE_NONE && rnd::decl_has_custom_attr(
+                self.p(),
+                def.module,
+                def.node,
+                self.module,
+                at,
+            );
+            let cty = if ty != TYPE_NONE {
+                ty
+            } else {
+                Ast::builtin(BuiltinType::BT_BOOL)
+            };
+            return self.kop(
+                ir::CK_INT,
+                cty,
+                if has {
+                    1
+                } else {
+                    0
+                },
+                sp,
+            );
+        }
+        let ik = if ck == 1 {
+            ir::IN_CUSTOM_ATTR
+        } else if ck == 2 {
+            ir::IN_CUSTOM_ATTRS
+        } else if ck == 3 {
+            ir::IN_ANNOTATED
+        } else {
+            ir::IN_ANNOTATED_FNS
+        };
+        let mut rv = ir::rv(ir::RV_INTRINSIC, 0, at, ik, ty);
+        rv.item = def;
+        return self.rv_out(dest, rv, sp);
     }
 
     // -1 unknown, else 0/1: binder-const conditions decided for the copy being lowered --
@@ -6269,6 +6640,12 @@ extend Lowerer {
                 return op9;
             }
         }
+        {
+            let op_ca = self.lower_custom_attr_call(id, ty, sp, dest);
+            if op_ca != ir::IR_NONE {
+                return op_ca;
+            }
+        }
         // `Some(x)`: a payload variant CONSTRUCTOR call is aggregate construction, not a call.
         // `Wrap(a, b)` for a tuple struct is likewise positional aggregate construction, not a call.
         {
@@ -6336,6 +6713,18 @@ extend Lowerer {
                 None => {},
             }
             return self.intrinsic_value(ir::IN_TYPE_INFO, bt9, ty, sp, dest);
+        }
+        if target.node == NODE_NONE && self.is_reflect_intrinsic_callee(d.callee, "type_id") {
+            let mut bt9 = TYPE_NONE;
+            switch self.f.type_args_opt(id) {
+                Some(mu) => {
+                    if mu.n != 0 {
+                        bt9 = self.proj_subst_ty(mu.args[0]);
+                    }
+                },
+                None => {},
+            }
+            return self.intrinsic_value(ir::IN_TYPE_ID, bt9, ty, sp, dest);
         }
         // `dyn_cast::<T>(v)`: ordinary IR -- a vtable type-id test branching into Some/None
         // construction, so every downstream pass (drops, borrows, backend) sees plain code.
@@ -6601,6 +6990,12 @@ extend Lowerer {
             }
         }
         if target.node != NODE_NONE && self.is_intrinsic_fn(target) {
+            if self.intrinsic_code(target) == (ir::SI_HINT << 8 | ir::IN_TYPE_ID as u32) && self.body.targ_pool.len() > ts as usize {
+                let tt = self.body.targ_pool[ts as usize];
+                self.body.targ_pool.truncate(ts as usize);
+                self.avput(argv);
+                return self.copy_op(self.rv_temp(ir::rv(ir::RV_INTRINSIC, ir::IR_NONE, tt, ir::IN_TYPE_ID, ty), sp));
+            }
             self.body.targ_pool.truncate(ts as usize);
             let r = self.lower_intrinsic(target, &mut argv, ty, sp);
             self.avput(argv);
@@ -8062,7 +8457,10 @@ extend Lowerer {
         let sp = self.f.node(id).span;
         let pl = self.out_place(dest, self.nty(id), sp);
         let d = self.f.node(id).as_data.if_stmt;
-        let kc = self.bc_cond(d.condition);
+        let mut kc = self.bc_cond(d.condition);
+        if kc < 0 {
+            kc = self.custom_attr_cond(d.condition);
+        }
         if kc >= 0 {
             self.lower_arm(pick(kc == 1, d.then_branch, d.else_branch), pl, self.ext_depth_for(id));
         } else if !self.lower_if_arms(id, pl) {

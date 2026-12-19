@@ -33,6 +33,7 @@
 | `@test` / `@test_init` / `@test_free` | Test harness; `@test(should_panic, timeout = N)` takes either argument or both |
 | `@bench(log_results = false)` | Marks a benchmark run by `super-c bench`; `log_results = false` suppresses the runner's printed line |
 | `@reflect(key, key = value, ..)` | Attaches compile-time metadata to a type's or field's reflection descriptor (`key` alone defaults to `true`) |
+| `@attribute(targets = [...], repeatable = bool)` | Marks a `Copy`, non-union, non-extern, PascalCase struct as a typed custom attribute schema (Typed Custom Attributes below) |
 | `@caller_location` | On a trailing `Caller` parameter (`std/error.spc`): omitted calls receive the call site's `Caller { file, line, col }`; nested `@caller_location` callers forward their own parameter |
 | `@blocking` | Run extern on blocking pool |
 | `@tail_recurse` | Every call of the function to itself must become a jump (see Functions); a function with a body only |
@@ -43,7 +44,7 @@
 | `@refines(target)` | Bind a non-ghost function with a body to a canonical contracted `fn` or `spec fn` with a body of matching signature and generics so the prover checks it against the target's contract or `spec fn` result (contracts-and-specs.md, Contracts; error 582 on invalid target) |
 | `@constant_time` | The build checks the function's generated code, also when nothing calls it: no branch, memory address or variable-time operation depends on a `Secret`, and a secret leaves it only inside a `Secret`; only such a function reads a secret (basics.md, Constant-Time Code); a function with a body, not a spec function or a lemma |
 | `@no_const` | Struct, union or enum whose values never exist at compile time; a function that is never a `const fn` (an error on one; `lint --const` skips it) |
-| `@intrinsic("<name>")` | `std` only: a function without a body whose call is the operation the name gives: a vector operation `simd.<name>` (references/simd.md), `float.to_int_unchecked` (references/operations.md), the branch hints `hint.likely` and `hint.unlikely` (Branch Hints below), `secret.declassify` (a value unchanged that the constant-time check counts as public), `frame.return_address` (the running function's return address, null on wasm; the leak tracker's allocation sites), or `mem.volatile_load` / `mem.volatile_store` (one access the C compiler keeps, orders and never merges: `std::mem::volatile` wraps them as `read_volatile`, `write_volatile` and `zeroize`) |
+| `@intrinsic("<name>")` | `std` only: a function without a body whose call is the operation the name gives: a vector operation `simd.<name>` (references/simd.md), `float.to_int_unchecked` (references/operations.md), the branch hints `hint.likely` and `hint.unlikely` (Branch Hints below), `secret.declassify` (a value unchanged that the constant-time check counts as public), `frame.return_address` (the running function's return address, null on wasm; the leak tracker's allocation sites), `reflect.type_id` (canonical `u64` type identity hash backing `Reflect::type_id::<T>()`), or `mem.volatile_load` / `mem.volatile_store` (one access the C compiler keeps, orders and never merges: `std::mem::volatile` wraps them as `read_volatile`, `write_volatile` and `zeroize`) |
 | `@unsafe(safe, const)` | Unverified claims on an extern function, any order, at least one: `safe` = callable without `unsafe`, `const` = its body models it at compile time (see `super-c-ffi`) |
 | `@unsafe(link_section = "s")` | Place a function with a body or a `static mut` in object-file section `s`; a `static mut` in a section is defined also when no code names it (Unsafe Placement below) |
 | `@unsafe(naked)` | The function's `asm` statements are its whole machine code: no prologue or epilogue (Unsafe Placement below) |
@@ -61,10 +62,29 @@ inside it. A lone integer literal keeps the literal form and emits the same C.
 runtime handles (`Atomic`, `Arc`, locks, channels, threads, sockets, the scheduler); value
 helpers (`Duration`, `IoError`) stay untagged.
 
-An attribute appears at most once on one declaration (item, method, field, variant, extern
-item), whatever its arguments: a second `@align`, `@platform`, `@derive`, `@reflect`,
-`@link`, or any other is the parse error `duplicate attribute '@NAME'`. Put several values in
-one occurrence (`@derive(Format, Hash)`, `@reflect(a, b = 1)`, `@platform(linux | macos)`).
+A built-in attribute appears at most once on one declaration (item, method, field, variant,
+extern item), whatever its arguments: a second `@align`, `@platform`, `@derive`, `@reflect`,
+`@link`, or any other built-in is the parse error `duplicate attribute '@NAME'`. Put several
+values in one occurrence (`@derive(Format, Hash)`, `@reflect(a, b = 1)`, `@platform(linux | macos)`).
+A typed custom attribute repeats only when its `@attribute` schema sets `repeatable = true`.
+
+### Typed Custom Attributes
+
+Mark a `Copy`, non-union, non-extern, PascalCase struct with `@attribute` (optional
+`targets = [Struct, Enum, Union, Field, Variant, Fn, Method, Extend, Interface, Const, Static]`
+and `repeatable = true|false`; omitted `targets` allows all targets, omitted `repeatable` defaults
+to `false`). Apply it as `@Attr`, `@Attr(field = expr, flag)`, `@mod::Attr(...)`, or
+`@Attr::<T>(...)`:
+
+- Bare identifiers inside `@Attr(...)` are shorthand for `flag = true`; omitted fields are
+  zero-filled when zero is valid for their type.
+- Arguments are typechecked and evaluated at compile time as constant expressions (`@no_const`
+  attribute types are rejected).
+- Items dropped by `@platform`, `@arch`, or `@when` also drop their custom attributes before
+  reflection and discovery.
+- Query attributes through `Reflect::has_attr` / `attr` / `attrs`, `Reflect::fn_has_attr` /
+  `fn_attr` / `fn_attrs`, `inline for` binders (`f.has_attr` / `attr` / `attrs`), or package-wide
+  discovery (`Reflect::annotated` / `annotated_fns`; see `compile-time.md`).
 
 ### Branch Hints
 

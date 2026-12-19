@@ -2070,15 +2070,6 @@ fn audit_run(
     return 0;
 }
 
-fn hotspot_tmp_dir() String {
-    if let Some(t) = stdlib::get_env("TMPDIR") {
-        if t.len() != 0 {
-            return t;
-        }
-    }
-    return String::from_str("/tmp");
-}
-
 fn hotspot_run(
     file: str,
     co: &CommonOpts,
@@ -2240,8 +2231,9 @@ fn hotspot_run(
             }
         } else {
             let pid = process::pid().unwrap_or(0);
-            let tdir = hotspot_tmp_dir();
-            let tmp_bin = format("{}/sc_hotspot_{}.bin", tdir.as_str(), pid);
+            let tdir = fs::temp_dir().unwrap_or(String::from_str("/tmp"));
+            let tmp_base = format("{}/sc_hotspot_{}.bin", tdir.as_str(), pid);
+            let tmp_bin = bsys::exe_name(&tmp_base, co.target);
             let tmp_prof = format("{}/sc_hotspot_{}.prof", tdir.as_str(), pid);
             let tmp_log = format("{}/sc_hotspot_{}.log", tdir.as_str(), pid);
             defer {

@@ -363,6 +363,48 @@ extend InstGraph {
         self.edge(U_FN | d.module as u64 << 32 | d.node as u64);
     }
 
+    // Mark every top-level item discovered by `Reflect::annotated::<A>()` or
+    // `Reflect::annotated_fns::<A, F>()` as reachable from the querying unit.
+    fn note_annotated_roots(self: &mut Self, a: &Ast, attr_ty: TypeId, fns_only: bool, frame: &Vector<Subst>) {
+        if attr_ty == TYPE_NONE || !self.concrete_subst(a, attr_ty, frame, 0) {
+            return;
+        }
+        let akey = self.subst_intern(a, attr_ty, frame, 0);
+        if akey == TYPE_NONE {
+            return;
+        }
+        let empty = Vector::<Subst>::new();
+        let nm = self.p().modules.len();
+        for mi in 0..nm {
+            if !self.p().modules[mi].has_ast {
+                continue;
+            }
+            let dm = mi as ModuleId;
+            let da = self.p().module_ast_const(dm);
+            let nca = da.custom_attrs.len();
+            for ci in 0..nca {
+                let ca = *da.custom_attrs.at(ci);
+                if da.container_of(ca.owner) != NODE_NONE || self.p().is_gen_synth(dm, ca.owner) {
+                    continue;
+                }
+                let ety = da.type_of(ca.expr);
+                if ety == TYPE_NONE || self.subst_intern(da, ety, &empty, 0) != akey {
+                    continue;
+                }
+                if fns_only {
+                    if da.at_const(ca.owner).kind == NodeKind::NODE_FUNCTION {
+                        let fd = da.ext(ca.owner).function;
+                        if fd.generics.len == 0 && (fd.body != NODE_NONE || fd.is_extern()) {
+                            self.edge_fn(DefId { module: dm, node: ca.owner });
+                        }
+                    }
+                } else if ca.owner_ty != TYPE_NONE {
+                    self.note_type(da, ca.owner_ty, &empty, 0);
+                }
+            }
+        }
+    }
+
     // An empty frame, reusing a returned one's allocation.
     fn take_frame(self: &mut Self) Vector<Subst> {
         return self.spool.pop().unwrap_or(Vector::<Subst>::new());
@@ -1783,7 +1825,11 @@ extend InstGraph {
             self.note_type(a, b.local(i as u32).ty, frame, 0);
         }
         for i in 0..b.rvalues_len() {
-            self.note_type(a, b.rvalue_ref(i as u32).target, frame, 0);
+            let rv = *b.rvalue_ref(i as u32);
+            self.note_type(a, rv.target, frame, 0);
+            if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ANNOTATED || rv.c == ir::IN_ANNOTATED_FNS) {
+                self.note_annotated_roots(a, rv.b, rv.c == ir::IN_ANNOTATED_FNS, frame);
+            }
         }
         if self.fault_hit {
             let sp = self.fault_span(b, a, frame);
@@ -3336,7 +3382,7 @@ extend InstGraph {
             for i in 0..b.rvalues_len() {
                 let rv = b.rvalue_ref(i as u32);
                 self.list_type(rv.target, stamp);
-                if rv.kind == ir::RV_DYN {
+                if rv.kind == ir::RV_DYN || rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ANNOTATED || rv.c == ir::IN_ANNOTATED_FNS) {
                     self.wt_dyns.push(i as u32);
                 } else if rv.kind == ir::RV_BINARY && binop_dispatches(a, b, rv) {
                     self.wt_bins.push(i as u32);
@@ -3448,7 +3494,11 @@ extend InstGraph {
         }
         for i in w.dyns..w.casts {
             let rv = b.rvalue_ref(self.wpool[i as usize]);
-            self.note_dyn(a, rv, b, frame);
+            if rv.kind == ir::RV_INTRINSIC {
+                self.note_annotated_roots(a, rv.b, rv.c == ir::IN_ANNOTATED_FNS, frame);
+            } else {
+                self.note_dyn(a, rv, b, frame);
+            }
         }
         self.cur_org = org0;
     }

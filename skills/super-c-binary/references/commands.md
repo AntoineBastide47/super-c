@@ -79,11 +79,12 @@ Stdio JSON-RPC server (`src/lsp/server.spc`, VS Code extension in `editors/vscod
 `super-c lsp --capabilities` prints the advertised capability JSON and exits; `super-c lsp --version`
 prints the server version and exits.
 - Capabilities: diagnostics, hover (all reserved keywords plus `inline for`/`parallel for`/
-  `pub(module)`/`pub(package)`, `Reflect::` docs, struct/field layout with alignment shown on
-  types/fields and omitted on locals/params), goto def/type/impl, references, highlight, rename,
-  formatting, quick fixes, completion (including `Reflect::` and header probes), signature help
-  (including `<` type args), document/workspace symbols, folding, selection ranges, inlay hints,
-  semantic tokens.
+  `pub(module)`/`pub(package)`, `@attribute`, `Reflect::` docs including `annotated`/`annotated_fns`,
+  struct/field layout with alignment shown on types/fields and omitted on locals/params), goto
+  def/type/impl, references, highlight, rename, formatting, quick fixes, completion (including
+  `@attribute` schema args, `@Attr` custom attributes, generative `extend` methods, `Reflect::`,
+  and header probes), signature help (including `<` type args), document/workspace symbols,
+  folding, selection ranges, inlay hints, semantic tokens.
 - Keeps bodies only for open docs, CTFE demands, and pending borrowck (closed bodies re-parse on
   demand). Coalesces waiting `didChange` messages, runs full analysis + always-panics + deferred
   asserts + lints with nearest `build.toml` settings, then incremental `borrowck_round` (with
@@ -95,7 +96,7 @@ prints the server version and exits.
 
 ```sh
 super-c audit [--std] [--json]            # TCB inventory (unsafe, extern, @trusted, @unsafe, asm, volatile) per package
-super-c api dump [path] [-o out.json]     # contract-aware public API snapshot (types, fields, sealed, contracts)
+super-c api dump [path] [-o out.json]     # contract-aware public API snapshot (types, fields, @attribute schemas, sealed, contracts)
 super-c api diff old.json new.json [--json] [--fail-on-breaking] # semver diff (BREAKING/MINOR/PATCH; exit 1 on breaking)
 super-c hotspot [<file>] [--static] [--profile-file=P] [--top=N] [--std] [--suggest] [--json] [-- <args>...] # static Big-O + full complexity, live -fblock-counts profiling, and rewrite suggestions
 super-c lir <file.lir> [-o out] [-O0..-O3|-Os|-Oz] [--target=T --arch=A --target-cpu=C --target-feature=F] [--verify-only] [--check-axioms] [--emit-lir] [--whole-program] [--pic] [--jobs=N]
@@ -107,6 +108,7 @@ super-c vendor <source>                   # copies into vendor/<name> (--dir=, -
 super-c update [--check]                  # download latest host release and replace binary (+ std and ffi in installs)
 ```
 
+- `api dump` / `api diff` (`src/driver/api_diff.spc`) also track `@attribute` schemas: removing `@attribute`, narrowing `targets`, or changing `repeatable` from `true` to `false` is breaking (`MAJOR`); widening `targets` or changing `repeatable` from `false` to `true` is `MINOR`.
 - `hotspot` (`src/driver/hotspot.spc`) runs Core IR CFG/dominator/natural-loop analysis (constant, log, linear, `1 << n` exponential, and `(sub - 1) & mask` submask loops), Tarjan SCC recursion (`O(K^n)`, `O(n!)`, `O(n^n)`, divide-and-conquer, branching, tail/linear/mutual) and purity classification, and bottom-up symbolic complexity propagation (both Big-O and full symbolic polynomial expressions through `O(n^n)` and `O(n!)`), links live `-fblock-counts` / `SC_BLOCK_PROFILE` runtime block counts (or `--profile-file=P`, or `--static` without executing), and emits order-lowering and coefficient-lowering rewrite suggestions (`matrix-exponentiation`, `bitmask-dp`, `memoize-recursion`, `prune-backtracking`, `submask-iteration`, `sos-dp`, `meet-in-the-middle`, `hoist-invariant-loop`, `prefix-sum`, `hoist-invariant-call`, `index-linear-lookup`, `preallocate-loop`, `dedup-map-lookup`, `hoist-invariant-expr`, and `discharge-bounds-check`) with before/after Big-O and full complexity deltas (`--suggest` prints suggestions only).
 - `lir` (`src/main.spc`, `src/api/lir.spc`) parses and verifies LIR text (`lir [v1] ptr ...`), optionally lowers supplied axioms to runtime `O_PANIC` traps (`--check-axioms`), optimizes, and emits LIR text (`--emit-lir`) or a native object (`-o`).
 - `tool-server` (`src/api/server.spc`, `src/api/protocol.spc`) serves the framed JSON version-1 compiler API (workspaces, edits, commit, diagnostics, syntax, navigation, rename, IR views, cancel, plus `"lir"` capability methods `lir.verify`, `lir.check_axioms`, `lir.optimize`, and `lir.object`) over `--stdio` or an owner-only `0600` Unix socket (`--socket=PATH`), bounded by `--grant=CAPS`, `--root=DIR`, `--max-frame=N`, and `--max-workspaces=N` (1..1024).

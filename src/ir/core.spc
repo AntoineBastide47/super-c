@@ -680,6 +680,9 @@ pub(package) const fn simd_intrinsic(name: str) u32 {
     if name == "secret.declassify" {
         return SI_HINT << 8 | IN_DECLASSIFY as u32;
     }
+    if name == "reflect.type_id" {
+        return SI_HINT << 8 | IN_TYPE_ID as u32;
+    }
     if !name.starts_with("simd.") {
         return 0;
     }
@@ -941,11 +944,25 @@ pub(package) const IN_SFENCE: u8 = 35;
 /// IN_SIMD_LOAD_NT(p) / IN_SIMD_STORE_NT(p, v): non-temporal SIMD load/store via element pointer `p`.
 pub(package) const IN_SIMD_LOAD_NT: u8 = 36;
 pub(package) const IN_SIMD_STORE_NT: u8 = 37;
+/// IN_TYPE_ID: `Reflect::type_id::<T>()`: deterministic canonical u64 hash of type `T` (`b`).
+pub(package) const IN_TYPE_ID: u8 = 38;
+/// IN_CUSTOM_ATTR: `Reflect::attr::<T, A>()` / `f.attr::<A>()` / `Reflect::fn_attr::<A>(fn)`:
+/// returns `Option<A>` (`target`) for decl `item` and attribute type `b`.
+pub(package) const IN_CUSTOM_ATTR: u8 = 39;
+/// IN_CUSTOM_ATTRS: `Reflect::attrs::<T, A>()` / `f.attrs::<A>()` / `Reflect::fn_attrs::<A>(fn)`:
+/// returns `Slice<'static, A>` (`target`) for decl `item` and attribute type `b`.
+pub(package) const IN_CUSTOM_ATTRS: u8 = 40;
+/// IN_ANNOTATED: `Reflect::annotated::<A>()`: returns `Slice<'static, AnnotatedItem<A>>` (`target`)
+/// across all loaded modules for attribute type `b`.
+pub(package) const IN_ANNOTATED: u8 = 41;
+/// IN_ANNOTATED_FNS: `Reflect::annotated_fns::<A, F>()`: returns `Slice<'static, AnnotatedFn<A, F>>`
+/// (`target`) across all loaded modules for attribute type `b`.
+pub(package) const IN_ANNOTATED_FNS: u8 = 42;
 
 /// True for the intrinsics whose `b` is a type, not an operand count: the measuring, describing and
-/// naming intrinsics and `dangling`.
+/// naming intrinsics, `dangling`, and custom-attribute queries.
 pub(package) const fn type_payload(c: u8) bool {
-    return c == IN_SIZEOF || c == IN_ALIGNOF || c == IN_TYPE_INFO || c == IN_DANGLING || c == IN_TYPE_NAME;
+    return c == IN_SIZEOF || c == IN_ALIGNOF || c == IN_TYPE_INFO || c == IN_DANGLING || c == IN_TYPE_NAME || c == IN_TYPE_ID || c == IN_CUSTOM_ATTR || c == IN_CUSTOM_ATTRS || c == IN_ANNOTATED || c == IN_ANNOTATED_FNS;
 }
 
 /// The `item.module` of a check the prover proved (`prove::check_kept`), made its PROVEN twin before
