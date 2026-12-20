@@ -7213,6 +7213,12 @@ extend Gen {
         if off < -64 * size || off > 63 * size {
             return false;
         }
+        // In release builds with `a64mir` active, defer non-stepped `[sp, #off]` load pairing to
+        // `pass4_pair_segment` so `pass3_postreg` and `pass3_segment` can forward/eliminate/promote
+        // individual stack-slot loads (e.g. aggregate call results) first.
+        if base == a::SP && load && off >= 0 && step == NONE && size <= 8 && self.cr.p().tail && (self.cr.opf & lv::OP_ASM) == 0 && (t.aux & MEM_NONTEMPORAL) == 0 && (u.aux & MEM_NONTEMPORAL) == 0 {
+            return false;
+        }
         let m = mkind(ty, load);
         let (ra, rb) = if load {
             let first = self.def(i);
@@ -10718,7 +10724,7 @@ extend Gen {
                 self.mir_buf.spill_hi = 0;
             }
             let (wlo, whi, wbad) = gc::postreg_slot_window(
-                &self.cr,
+                self,
                 self.out_size,
                 self.cr.canary,
                 self.dit,

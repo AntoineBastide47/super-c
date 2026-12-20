@@ -10666,7 +10666,7 @@ extend Gen {
         let orig_lo = self.cr.spill_base as i32;
         let orig_hi = (self.cr.spill_base + self.cr.spill_top) as i32;
         let (win_lo, win_hi, pre_bad) = gc::postreg_slot_window(
-            &self.cr,
+            self,
             self.out_size,
             self.cr.canary,
             self.save_off,

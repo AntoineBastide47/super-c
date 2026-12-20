@@ -401,8 +401,9 @@ const fn meet_slot(
 }
 
 @always_inline
-const fn set_slot_reg(s_reg: &mut [u8; 64], active_s: &mut u64, s: usize, r: u8) {
+const fn set_slot_reg(s_reg: &mut [u8; 64], s_alt: &mut [u8; 64], active_s: &mut u64, s: usize, r: u8) {
     s_reg[s] = r;
+    s_alt[s] = NO_REG;
     if r < 64 {
         *active_s |= 1u64 << s as u64;
     } else {
@@ -411,7 +412,7 @@ const fn set_slot_reg(s_reg: &mut [u8; 64], active_s: &mut u64, s: usize, r: u8)
 }
 
 @always_inline
-const fn kill_slots(s_reg: &mut [u8; 64], active_s: &mut u64, kill: u64, kill16: u64) {
+const fn kill_slots(s_reg: &mut [u8; 64], s_alt: &mut [u8; 64], active_s: &mut u64, kill: u64, kill16: u64) {
     let mut m = *active_s;
     while m != 0 {
         let k = m.trailing_zeros();
@@ -419,11 +420,108 @@ const fn kill_slots(s_reg: &mut [u8; 64], active_s: &mut u64, kill: u64, kill16:
         let rk = s_reg[k];
         let is_w = k + 1 < 64 && s_reg[k + 1] == SP_WIDE_HI;
         let km = ast::pick(is_w, kill16, kill);
+        let alt = s_alt[k];
+        if alt < 64 && (km >> alt as u64 & 1) != 0 {
+            s_alt[k] = NO_REG;
+        }
         if (km >> rk as u64 & 1) != 0 {
-            s_reg[k] = SP_BOT;
-            *active_s &= ~(1u64 << k as u64);
-            if is_w {
-                s_reg[k + 1] = SP_BOT;
+            if s_alt[k] < 64 {
+                s_reg[k] = s_alt[k];
+                s_alt[k] = NO_REG;
+            } else {
+                s_reg[k] = SP_BOT;
+                *active_s &= ~(1u64 << k as u64);
+                if is_w {
+                    s_reg[k + 1] = SP_BOT;
+                }
+            }
+        }
+    }
+}
+
+// Track compatible pure reg-to-reg copies (`mov dst, src`) as alternate slot holders so spill
+// forwarding survives when the original holder is overwritten, then apply `kill_slots`.
+@always_inline
+const fn step_non_spill_slots(
+    s_reg: &mut [u8; 64],
+    s_alt: &mut [u8; 64],
+    s_w: &[u8; 64],
+    active_s: &mut u64,
+    op: RegOp,
+    kill: u64,
+    kill16: u64,
+) {
+    let mut matched: u64 = 0;
+    if (op.fl & (RF_COPY | RF_PURE)) == (RF_COPY | RF_PURE) && (op.fl & RF_PIN) == 0 && op.reg < 64 && op.src < 64 && op.reg != op.src && (op.clob >> op.reg as u64 & 1) == 0 {
+        let op_fp = (op.fl & RF_FP) != 0;
+        let full = (op.fl & RF_FULL_COPY) != 0;
+        let mut m = *active_s;
+        while m != 0 {
+            let k = m.trailing_zeros();
+            m &= m - 1;
+            if s_reg[k] == op.src || s_alt[k] == op.src {
+                let sw = s_w[k] & 0x7F;
+                let sfp = (s_w[k] & 0x80) != 0;
+                let is_w = k + 1 < 64 && s_reg[k + 1] == SP_WIDE_HI;
+                let ok = op_fp == sfp && if is_w {
+                    full && op.width == 16
+                } else {
+                    op.width == sw || full && op.width >= sw
+                };
+                if ok {
+                    matched |= 1u64 << k as u64;
+                }
+            }
+        }
+    }
+    if kill16 != 0 && *active_s != 0 {
+        kill_slots(s_reg, s_alt, active_s, kill, kill16);
+    }
+    let mut mm = matched;
+    while mm != 0 {
+        let k = mm.trailing_zeros();
+        mm &= mm - 1;
+        if s_reg[k] < 64 && s_reg[k] != op.reg {
+            s_alt[k] = op.reg;
+        }
+    }
+}
+
+// Compute incoming edge counts and sole predecessor per block for single-predecessor fallthroughs.
+fn compute_pred_info(buf: &mut PostBuf) {
+    let nb = buf.blocks.len();
+    buf.eq_pred_cnt.truncate(0);
+    buf.eq_sole_pred.truncate(0);
+    buf.eq_bad_in.truncate(0);
+    buf.eq_pred_cnt.resize_default(nb);
+    buf.eq_sole_pred.resize_default(nb);
+    buf.eq_bad_in.resize_default(nb);
+    buf.eq_bad_in.set(0, true);
+    for b in 0..nb {
+        let bk = buf.blocks[b];
+        if bk.ind_entry {
+            buf.eq_bad_in.set(b, true);
+        }
+        if bk.term == TERM_FALL || bk.term == TERM_COND {
+            if b + 1 < nb {
+                buf.eq_pred_cnt.set(b + 1, buf.eq_pred_cnt[b + 1] + 1);
+                buf.eq_sole_pred.set(b + 1, b as u32);
+            }
+        }
+        if bk.term == TERM_JMP || bk.term == TERM_COND {
+            if bk.succ0 != NONE && bk.succ0 as usize < nb {
+                let s = bk.succ0 as usize;
+                buf.eq_pred_cnt.set(s, buf.eq_pred_cnt[s] + 1);
+                buf.eq_sole_pred.set(s, b as u32);
+            }
+        } else if bk.term == TERM_IND && bk.succ0 != NONE {
+            for j in bk.succ0..bk.succ1 {
+                let t = buf.ind_succs[j as usize];
+                if t != NONE && t as usize < nb {
+                    let s = t as usize;
+                    buf.eq_pred_cnt.set(s, buf.eq_pred_cnt[s] + 1);
+                    buf.eq_sole_pred.set(s, b as u32);
+                }
             }
         }
     }
@@ -475,6 +573,7 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
             }
         }
         let mut s_reg: [u8; 64] = [SP_BOT; 64];
+        let mut s_alt: [u8; 64] = [NO_REG; 64];
         let mut s_w: [u8; 64] = [0; 64];
         let mut s_fr: [u8; 64] = [0; 64];
         let mut sp_conv = false;
@@ -493,6 +592,7 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                     um &= um - 1;
                     let v = buf.sp_reg[base + s];
                     s_reg[s] = v;
+                    s_alt[s] = NO_REG;
                     if v < 64 {
                         active_s |= 1u64 << s as u64;
                     }
@@ -510,6 +610,7 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                             let s = cm.trailing_zeros();
                             cm &= cm - 1;
                             s_reg[s] = SP_BOT;
+                            s_alt[s] = NO_REG;
                         }
                         active_s = 0;
                         continue;
@@ -524,97 +625,115 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                         if is_pair && s + 1 < 64 {
                             if (op.fl & RF_SPILL_ST) != 0 {
                                 if kill != 0 && active_s != 0 {
-                                    kill_slots(&mut s_reg, &mut active_s, kill, kill);
+                                    kill_slots(&mut s_reg, &mut s_alt, &mut active_s, kill, kill);
                                 }
                                 if s > 0 && s_reg[s] == SP_WIDE_HI {
-                                    set_slot_reg(&mut s_reg, &mut active_s, s - 1, SP_BOT);
+                                    set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s - 1, SP_BOT);
                                 }
                                 if s + 2 < 64 && s_reg[s + 2] == SP_WIDE_HI {
                                     s_reg[s + 2] = SP_BOT;
                                 }
                                 let r1_ok = op.reg < 64 || op.reg == ZERO_REG;
                                 let r2_ok = op.src < 64 || op.src == ZERO_REG;
-                                set_slot_reg(&mut s_reg, &mut active_s, s, ast::pick(r1_ok, op.reg, SP_BOT));
+                                set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, ast::pick(r1_ok, op.reg, SP_BOT));
                                 s_w[s] = op_w;
                                 s_fr[s] = 0;
-                                set_slot_reg(&mut s_reg, &mut active_s, s + 1, ast::pick(r2_ok, op.src, SP_BOT));
+                                set_slot_reg(
+                                    &mut s_reg,
+                                    &mut s_alt,
+                                    &mut active_s,
+                                    s + 1,
+                                    ast::pick(r2_ok, op.src, SP_BOT),
+                                );
                                 s_w[s + 1] = op_w;
                                 s_fr[s + 1] = 0;
                             } else {
                                 if kill != 0 && active_s != 0 {
-                                    kill_slots(&mut s_reg, &mut active_s, kill, kill);
+                                    kill_slots(&mut s_reg, &mut s_alt, &mut active_s, kill, kill);
                                 }
                                 if op.reg < 64 && s_reg[s] >= SP_TOP {
-                                    set_slot_reg(&mut s_reg, &mut active_s, s, op.reg);
+                                    set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, op.reg);
                                     s_w[s] = op_w;
                                     s_fr[s] = 1;
+                                } else if op.reg < 64 && s_reg[s] < 64 && s_reg[s] != op.reg && s_w[s] == op_w {
+                                    s_alt[s] = op.reg;
                                 }
                                 if op.src < 64 && s_reg[s + 1] >= SP_TOP {
-                                    set_slot_reg(&mut s_reg, &mut active_s, s + 1, op.src);
+                                    set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s + 1, op.src);
                                     s_w[s + 1] = op_w;
                                     s_fr[s + 1] = 1;
+                                } else if op.src < 64 && s_reg[s + 1] < 64 && s_reg[s + 1] != op.src && s_w[s + 1] == op_w {
+                                    s_alt[s + 1] = op.src;
                                 }
                             }
                             continue;
                         } else if is_wide16 {
                             if (op.fl & RF_SPILL_ST) != 0 {
                                 if kill != 0 && active_s != 0 {
-                                    kill_slots(&mut s_reg, &mut active_s, kill, kill);
+                                    kill_slots(&mut s_reg, &mut s_alt, &mut active_s, kill, kill);
                                 }
                                 if s > 0 && s_reg[s] == SP_WIDE_HI {
-                                    set_slot_reg(&mut s_reg, &mut active_s, s - 1, SP_BOT);
+                                    set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s - 1, SP_BOT);
                                 }
                                 if s + 2 < 64 && s_reg[s + 2] == SP_WIDE_HI {
                                     s_reg[s + 2] = SP_BOT;
                                 }
                                 if op.reg < 64 {
-                                    set_slot_reg(&mut s_reg, &mut active_s, s, op.reg);
+                                    set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, op.reg);
                                     s_w[s] = op_w;
                                     s_fr[s] = 0;
-                                    set_slot_reg(&mut s_reg, &mut active_s, s + 1, SP_WIDE_HI);
+                                    set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s + 1, SP_WIDE_HI);
                                     s_w[s + 1] = op_w;
                                     s_fr[s + 1] = 0;
                                 } else {
-                                    set_slot_reg(&mut s_reg, &mut active_s, s, SP_BOT);
-                                    set_slot_reg(&mut s_reg, &mut active_s, s + 1, SP_BOT);
+                                    set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, SP_BOT);
+                                    set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s + 1, SP_BOT);
                                 }
                             } else {
                                 if kill != 0 && active_s != 0 {
-                                    kill_slots(&mut s_reg, &mut active_s, kill, kill);
+                                    kill_slots(&mut s_reg, &mut s_alt, &mut active_s, kill, kill);
                                 }
-                                if op.reg < 64 && (op.fl & RF_FWD_OK) != 0 && (s_reg[s] >= SP_TOP || s_reg[s + 1] != SP_WIDE_HI) {
-                                    set_slot_reg(&mut s_reg, &mut active_s, s, op.reg);
-                                    s_w[s] = op_w;
-                                    s_fr[s] = 1;
-                                    set_slot_reg(&mut s_reg, &mut active_s, s + 1, SP_WIDE_HI);
-                                    s_w[s + 1] = op_w;
-                                    s_fr[s + 1] = 1;
+                                if op.reg < 64 && (op.fl & RF_FWD_OK) != 0 {
+                                    if s_reg[s] >= SP_TOP || s_reg[s + 1] != SP_WIDE_HI {
+                                        set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, op.reg);
+                                        s_w[s] = op_w;
+                                        s_fr[s] = 1;
+                                        set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s + 1, SP_WIDE_HI);
+                                        s_w[s + 1] = op_w;
+                                        s_fr[s + 1] = 1;
+                                    } else if s_reg[s] < 64 && s_reg[s] != op.reg && s_w[s] == op_w {
+                                        s_alt[s] = op.reg;
+                                    }
                                 }
                             }
                             continue;
                         } else if is_single && s < 64 {
                             if (op.fl & RF_SPILL_ST) != 0 {
                                 if kill != 0 && active_s != 0 {
-                                    kill_slots(&mut s_reg, &mut active_s, kill, kill);
+                                    kill_slots(&mut s_reg, &mut s_alt, &mut active_s, kill, kill);
                                 }
                                 if s > 0 && s_reg[s] == SP_WIDE_HI {
-                                    set_slot_reg(&mut s_reg, &mut active_s, s - 1, SP_BOT);
+                                    set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s - 1, SP_BOT);
                                 }
                                 if s + 1 < 64 && s_reg[s + 1] == SP_WIDE_HI {
                                     s_reg[s + 1] = SP_BOT;
                                 }
                                 let r_ok = op.reg < 64 || op.reg == ZERO_REG;
-                                set_slot_reg(&mut s_reg, &mut active_s, s, ast::pick(r_ok, op.reg, SP_BOT));
+                                set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, ast::pick(r_ok, op.reg, SP_BOT));
                                 s_w[s] = op_w;
                                 s_fr[s] = 0;
                             } else {
                                 if kill != 0 && active_s != 0 {
-                                    kill_slots(&mut s_reg, &mut active_s, kill, kill);
+                                    kill_slots(&mut s_reg, &mut s_alt, &mut active_s, kill, kill);
                                 }
-                                if op.reg < 64 && (op.fl & RF_FWD_OK) != 0 && s_reg[s] >= SP_TOP {
-                                    set_slot_reg(&mut s_reg, &mut active_s, s, op.reg);
-                                    s_w[s] = op_w;
-                                    s_fr[s] = 1;
+                                if op.reg < 64 && (op.fl & RF_FWD_OK) != 0 {
+                                    if s_reg[s] >= SP_TOP {
+                                        set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, op.reg);
+                                        s_w[s] = op_w;
+                                        s_fr[s] = 1;
+                                    } else if s_reg[s] < 64 && s_reg[s] != op.reg && s_w[s] == op_w {
+                                        s_alt[s] = op.reg;
+                                    }
                                 }
                             }
                             continue;
@@ -625,16 +744,14 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                         while m != 0 {
                             let s = m.trailing_zeros();
                             m &= m - 1;
-                            set_slot_reg(&mut s_reg, &mut active_s, s, SP_BOT);
+                            set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, SP_BOT);
                             if s + 1 < 64 && s_reg[s + 1] == SP_WIDE_HI {
                                 s_reg[s + 1] = SP_BOT;
                             }
                         }
                     }
                     let kill16 = ast::pick((op.fl & RF_CALL) != 0, kill | cfg.fp16_call_clob, kill);
-                    if kill16 != 0 && active_s != 0 {
-                        kill_slots(&mut s_reg, &mut active_s, kill, kill16);
-                    }
+                    step_non_spill_slots(&mut s_reg, &mut s_alt, &s_w, &mut active_s, op, kill, kill16);
                 }
                 // Propagate out-state to CFG successors.
                 if bk.term == TERM_FALL || bk.term == TERM_COND {
@@ -725,34 +842,44 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
         use_cfg = sp_conv;
     }
 
-    // Apply forwarding and redundant-store deletions using converged entry state (or local empty state).
+    // Apply forwarding and redundant-store deletions using converged entry state (or single-predecessor
+    // fallthroughs when CFG mode is inactive / to preserve secondary copy holders `s_alt`).
+    compute_pred_info(buf);
     let mut s_reg: [u8; 64] = [SP_BOT; 64];
+    let mut s_alt: [u8; 64] = [NO_REG; 64];
     let mut s_w: [u8; 64] = [0; 64];
     let mut s_fr: [u8; 64] = [0; 64];
+    let mut active_s: u64 = 0;
+    let mut prev_fall = false;
     for b in 0..nb {
         let bk = buf.blocks[b];
-        let mut active_s: u64 = 0;
-        if use_cfg && buf.blk_reach[b] {
-            let base = b * 64;
-            let mut um = used_slots;
-            while um != 0 {
-                let s = um.trailing_zeros();
-                um &= um - 1;
-                let v = buf.sp_reg[base + s];
-                let r = ast::pick(v < 64 || v == ZERO_REG || v == SP_WIDE_HI, v, SP_BOT);
-                s_reg[s] = r;
-                if r < 64 {
-                    active_s |= 1u64 << s as u64;
+        let keep_fall = prev_fall && b > 0 && (!use_cfg || buf.blk_reach[b]) && !buf.eq_bad_in[b] && buf.eq_pred_cnt[b] == 1 && buf.eq_sole_pred[b] == (b - 1) as u32;
+        if !keep_fall {
+            active_s = 0;
+            if use_cfg && buf.blk_reach[b] {
+                let base = b * 64;
+                let mut um = used_slots;
+                while um != 0 {
+                    let s = um.trailing_zeros();
+                    um &= um - 1;
+                    let v = buf.sp_reg[base + s];
+                    let r = ast::pick(v < 64 || v == ZERO_REG || v == SP_WIDE_HI, v, SP_BOT);
+                    s_reg[s] = r;
+                    s_alt[s] = NO_REG;
+                    if r < 64 {
+                        active_s |= 1u64 << s as u64;
+                    }
+                    s_w[s] = buf.sp_w[base + s];
+                    s_fr[s] = buf.sp_from[base + s];
                 }
-                s_w[s] = buf.sp_w[base + s];
-                s_fr[s] = buf.sp_from[base + s];
-            }
-        } else {
-            let mut um = used_slots;
-            while um != 0 {
-                let s = um.trailing_zeros();
-                um &= um - 1;
-                s_reg[s] = SP_BOT;
+            } else {
+                let mut um = used_slots;
+                while um != 0 {
+                    let s = um.trailing_zeros();
+                    um &= um - 1;
+                    s_reg[s] = SP_BOT;
+                    s_alt[s] = NO_REG;
+                }
             }
         }
         for i in bk.lo as usize..bk.hi as usize {
@@ -766,6 +893,7 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                     let s = cm.trailing_zeros();
                     cm &= cm - 1;
                     s_reg[s] = SP_BOT;
+                    s_alt[s] = NO_REG;
                 }
                 active_s = 0;
                 continue;
@@ -780,7 +908,9 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                     if (op.fl & RF_SPILL_ST) != 0 {
                         let r1_ok = op.reg < 64 || op.reg == ZERO_REG;
                         let r2_ok = op.src < 64 || op.src == ZERO_REG;
-                        if r1_ok && r2_ok && s_reg[s] == op.reg && s_w[s] == op_w && s_reg[s + 1] == op.src && s_w[s + 1] == op_w {
+                        let m1 = s_reg[s] == op.reg || op.reg < 64 && s_alt[s] == op.reg;
+                        let m2 = s_reg[s + 1] == op.src || op.src < 64 && s_alt[s + 1] == op.src;
+                        if r1_ok && r2_ok && m1 && s_w[s] == op_w && m2 && s_w[s + 1] == op_w {
                             buf.act.set(i, ACT_DEL);
                             buf.ops.index_mut(i).fl |= RF_DEAD;
                             buf.dead_store += 1;
@@ -788,20 +918,22 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                             continue;
                         }
                         if s > 0 && s_reg[s] == SP_WIDE_HI {
-                            set_slot_reg(&mut s_reg, &mut active_s, s - 1, SP_BOT);
+                            set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s - 1, SP_BOT);
                         }
                         if s + 2 < 64 && s_reg[s + 2] == SP_WIDE_HI {
                             s_reg[s + 2] = SP_BOT;
                         }
-                        set_slot_reg(&mut s_reg, &mut active_s, s, ast::pick(r1_ok, op.reg, SP_BOT));
+                        set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, ast::pick(r1_ok, op.reg, SP_BOT));
                         s_w[s] = op_w;
                         s_fr[s] = 0;
-                        set_slot_reg(&mut s_reg, &mut active_s, s + 1, ast::pick(r2_ok, op.src, SP_BOT));
+                        set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s + 1, ast::pick(r2_ok, op.src, SP_BOT));
                         s_w[s + 1] = op_w;
                         s_fr[s + 1] = 0;
                         continue;
                     } else {
-                        if op.reg < 64 && op.src < 64 && s_reg[s] == op.reg && s_w[s] == op_w && s_reg[s + 1] == op.src && s_w[s + 1] == op_w {
+                        let m1 = s_reg[s] == op.reg || op.reg < 64 && s_alt[s] == op.reg;
+                        let m2 = s_reg[s + 1] == op.src || op.src < 64 && s_alt[s + 1] == op.src;
+                        if op.reg < 64 && op.src < 64 && m1 && s_w[s] == op_w && m2 && s_w[s + 1] == op_w {
                             buf.act.set(i, ACT_DEL);
                             buf.ops.index_mut(i).fl |= RF_DEAD;
                             buf.st_ld_fwd += 1;
@@ -810,23 +942,27 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                         }
                         let kill = op.wr | op.clob;
                         if kill != 0 && active_s != 0 {
-                            kill_slots(&mut s_reg, &mut active_s, kill, kill);
+                            kill_slots(&mut s_reg, &mut s_alt, &mut active_s, kill, kill);
                         }
                         if op.reg < 64 && s_reg[s] >= SP_TOP {
-                            set_slot_reg(&mut s_reg, &mut active_s, s, op.reg);
+                            set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, op.reg);
                             s_w[s] = op_w;
                             s_fr[s] = 1;
+                        } else if op.reg < 64 && s_reg[s] < 64 && s_reg[s] != op.reg && s_w[s] == op_w {
+                            s_alt[s] = op.reg;
                         }
                         if op.src < 64 && s_reg[s + 1] >= SP_TOP {
-                            set_slot_reg(&mut s_reg, &mut active_s, s + 1, op.src);
+                            set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s + 1, op.src);
                             s_w[s + 1] = op_w;
                             s_fr[s + 1] = 1;
+                        } else if op.src < 64 && s_reg[s + 1] < 64 && s_reg[s + 1] != op.src && s_w[s + 1] == op_w {
+                            s_alt[s + 1] = op.src;
                         }
                         continue;
                     }
                 } else if is_wide16 {
                     if (op.fl & RF_SPILL_ST) != 0 {
-                        if op.reg < 64 && s_reg[s] == op.reg && s_w[s] == op_w && s_reg[s + 1] == SP_WIDE_HI && s_w[s + 1] == op_w {
+                        if op.reg < 64 && (s_reg[s] == op.reg || s_alt[s] == op.reg) && s_w[s] == op_w && s_reg[s + 1] == SP_WIDE_HI && s_w[s + 1] == op_w {
                             buf.act.set(i, ACT_DEL);
                             buf.ops.index_mut(i).fl |= RF_DEAD;
                             buf.dead_store += 1;
@@ -834,25 +970,29 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                             continue;
                         }
                         if s > 0 && s_reg[s] == SP_WIDE_HI {
-                            set_slot_reg(&mut s_reg, &mut active_s, s - 1, SP_BOT);
+                            set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s - 1, SP_BOT);
                         }
                         if s + 2 < 64 && s_reg[s + 2] == SP_WIDE_HI {
                             s_reg[s + 2] = SP_BOT;
                         }
                         if op.reg < 64 {
-                            set_slot_reg(&mut s_reg, &mut active_s, s, op.reg);
+                            set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, op.reg);
                             s_w[s] = op_w;
                             s_fr[s] = 0;
-                            set_slot_reg(&mut s_reg, &mut active_s, s + 1, SP_WIDE_HI);
+                            set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s + 1, SP_WIDE_HI);
                             s_w[s + 1] = op_w;
                             s_fr[s + 1] = 0;
                         } else {
-                            set_slot_reg(&mut s_reg, &mut active_s, s, SP_BOT);
-                            set_slot_reg(&mut s_reg, &mut active_s, s + 1, SP_BOT);
+                            set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, SP_BOT);
+                            set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s + 1, SP_BOT);
                         }
                         continue;
                     } else {
-                        let cur = s_reg[s];
+                        let cur = if op.reg < 64 && s_alt[s] == op.reg {
+                            op.reg
+                        } else {
+                            s_reg[s]
+                        };
                         if cur < 64 && s_w[s] == op_w && s_reg[s + 1] == SP_WIDE_HI && s_w[s + 1] == op_w && (op.fl & RF_FWD_OK) != 0 && op.reg < 64 {
                             if cur == op.reg {
                                 buf.act.set(i, ACT_DEL);
@@ -872,15 +1012,17 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                             buf.ops.set(i, nop);
                             let kill = nop.wr | nop.clob;
                             if kill != 0 && active_s != 0 {
-                                kill_slots(&mut s_reg, &mut active_s, kill, kill);
+                                kill_slots(&mut s_reg, &mut s_alt, &mut active_s, kill, kill);
                             }
                             if s_reg[s] >= SP_TOP || s_reg[s + 1] != SP_WIDE_HI {
-                                set_slot_reg(&mut s_reg, &mut active_s, s, op.reg);
+                                set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, op.reg);
                                 s_w[s] = op_w;
                                 s_fr[s] = 1;
-                                set_slot_reg(&mut s_reg, &mut active_s, s + 1, SP_WIDE_HI);
+                                set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s + 1, SP_WIDE_HI);
                                 s_w[s + 1] = op_w;
                                 s_fr[s + 1] = 1;
+                            } else if s_reg[s] < 64 && s_reg[s] != op.reg {
+                                s_alt[s] = op.reg;
                             }
                             buf.st_ld_fwd += 1;
                             changed = true;
@@ -888,22 +1030,26 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                         }
                         let kill = op.wr | op.clob;
                         if kill != 0 && active_s != 0 {
-                            kill_slots(&mut s_reg, &mut active_s, kill, kill);
+                            kill_slots(&mut s_reg, &mut s_alt, &mut active_s, kill, kill);
                         }
-                        if op.reg < 64 && (op.fl & RF_FWD_OK) != 0 && (s_reg[s] >= SP_TOP || s_reg[s + 1] != SP_WIDE_HI) {
-                            set_slot_reg(&mut s_reg, &mut active_s, s, op.reg);
-                            s_w[s] = op_w;
-                            s_fr[s] = 1;
-                            set_slot_reg(&mut s_reg, &mut active_s, s + 1, SP_WIDE_HI);
-                            s_w[s + 1] = op_w;
-                            s_fr[s + 1] = 1;
+                        if op.reg < 64 && (op.fl & RF_FWD_OK) != 0 {
+                            if s_reg[s] >= SP_TOP || s_reg[s + 1] != SP_WIDE_HI {
+                                set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, op.reg);
+                                s_w[s] = op_w;
+                                s_fr[s] = 1;
+                                set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s + 1, SP_WIDE_HI);
+                                s_w[s + 1] = op_w;
+                                s_fr[s + 1] = 1;
+                            } else if s_reg[s] < 64 && s_reg[s] != op.reg && s_w[s] == op_w {
+                                s_alt[s] = op.reg;
+                            }
                         }
                         continue;
                     }
                 } else if is_single && s < 64 {
                     if (op.fl & RF_SPILL_ST) != 0 {
                         let r_ok = op.reg < 64 || op.reg == ZERO_REG;
-                        if r_ok && s_reg[s] == op.reg && s_w[s] == op_w {
+                        if r_ok && (s_reg[s] == op.reg || op.reg < 64 && s_alt[s] == op.reg) && s_w[s] == op_w {
                             buf.act.set(i, ACT_DEL);
                             buf.ops.index_mut(i).fl |= RF_DEAD;
                             buf.dead_store += 1;
@@ -911,17 +1057,21 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                             continue;
                         }
                         if s > 0 && s_reg[s] == SP_WIDE_HI {
-                            set_slot_reg(&mut s_reg, &mut active_s, s - 1, SP_BOT);
+                            set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s - 1, SP_BOT);
                         }
                         if s + 1 < 64 && s_reg[s + 1] == SP_WIDE_HI {
                             s_reg[s + 1] = SP_BOT;
                         }
-                        set_slot_reg(&mut s_reg, &mut active_s, s, ast::pick(r_ok, op.reg, SP_BOT));
+                        set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, ast::pick(r_ok, op.reg, SP_BOT));
                         s_w[s] = op_w;
                         s_fr[s] = 0;
                         continue;
                     } else {
-                        let cur = s_reg[s];
+                        let cur = if op.reg < 64 && s_alt[s] == op.reg {
+                            op.reg
+                        } else {
+                            s_reg[s]
+                        };
                         if (cur < 64 || cur == ZERO_REG) && s_w[s] == op_w && (op.fl & RF_FWD_OK) != 0 && op.reg < 64 {
                             if cur == op.reg && s_fr[s] != 0 {
                                 buf.act.set(i, ACT_DEL);
@@ -946,12 +1096,14 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                             buf.ops.set(i, nop);
                             let kill = nop.wr | nop.clob;
                             if kill != 0 && active_s != 0 {
-                                kill_slots(&mut s_reg, &mut active_s, kill, kill);
+                                kill_slots(&mut s_reg, &mut s_alt, &mut active_s, kill, kill);
                             }
                             if s_reg[s] >= SP_TOP {
-                                set_slot_reg(&mut s_reg, &mut active_s, s, op.reg);
+                                set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, op.reg);
                                 s_w[s] = op_w;
                                 s_fr[s] = 1;
+                            } else if s_reg[s] < 64 && s_reg[s] != op.reg {
+                                s_alt[s] = op.reg;
                             }
                             buf.st_ld_fwd += 1;
                             changed = true;
@@ -959,12 +1111,16 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                         }
                         let kill = op.wr | op.clob;
                         if kill != 0 && active_s != 0 {
-                            kill_slots(&mut s_reg, &mut active_s, kill, kill);
+                            kill_slots(&mut s_reg, &mut s_alt, &mut active_s, kill, kill);
                         }
-                        if op.reg < 64 && (op.fl & RF_FWD_OK) != 0 && s_reg[s] >= SP_TOP {
-                            set_slot_reg(&mut s_reg, &mut active_s, s, op.reg);
-                            s_w[s] = op_w;
-                            s_fr[s] = 1;
+                        if op.reg < 64 && (op.fl & RF_FWD_OK) != 0 {
+                            if s_reg[s] >= SP_TOP {
+                                set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, op.reg);
+                                s_w[s] = op_w;
+                                s_fr[s] = 1;
+                            } else if s_reg[s] < 64 && s_reg[s] != op.reg && s_w[s] == op_w {
+                                s_alt[s] = op.reg;
+                            }
                         }
                         continue;
                     }
@@ -975,7 +1131,7 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                 while m != 0 {
                     let s = m.trailing_zeros();
                     m &= m - 1;
-                    set_slot_reg(&mut s_reg, &mut active_s, s, SP_BOT);
+                    set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, SP_BOT);
                     if s + 1 < 64 && s_reg[s + 1] == SP_WIDE_HI {
                         s_reg[s + 1] = SP_BOT;
                     }
@@ -983,10 +1139,9 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
             }
             let kill = op.wr | op.clob;
             let kill16 = ast::pick((op.fl & RF_CALL) != 0, kill | cfg.fp16_call_clob, kill);
-            if kill16 != 0 && active_s != 0 {
-                kill_slots(&mut s_reg, &mut active_s, kill, kill16);
-            }
+            step_non_spill_slots(&mut s_reg, &mut s_alt, &s_w, &mut active_s, op, kill, kill16);
         }
+        prev_fall = bk.term == TERM_FALL || bk.term == TERM_COND;
     }
     return changed;
 }
@@ -1155,7 +1310,7 @@ fn backward_spills(buf: &mut PostBuf, cfg: Cfg) (bool, bool) {
 
 // Promote spill slots into physical registers proven completely dead across the slot's live range,
 // processing the hottest slots (most blocks/loop weight and memory accesses) first.
-fn promote_spills(buf: &mut PostBuf, cfg: Cfg, used_regs: &mut u64) bool {
+fn promote_spills(buf: &mut PostBuf, cfg: Cfg, used_regs: &mut u64, allow_new_csr: bool) bool {
     let nb = buf.blocks.len();
     if nb == 0 || cfg.gp_promo_pool == 0 && cfg.fp_promo_pool == 0 {
         return false;
@@ -1241,6 +1396,7 @@ fn promote_spills(buf: &mut PostBuf, cfg: Cfg, used_regs: &mut u64) bool {
     }
 
     let mut changed = false;
+    let mut saved_csr = cfg.saved_csr;
     let mut rem = cand_slots;
     while rem != 0 {
         // Pick the hottest remaining candidate slot (blocks/loop weight, then total accesses).
@@ -1330,33 +1486,44 @@ fn promote_spills(buf: &mut PostBuf, cfg: Cfg, used_regs: &mut u64) bool {
             continue;
         }
         let avail = pool & ~conflict;
-        // Zero-prologue-cost preference: never allocate an unsaved CSR, and prefer caller-saved
-        // registers ahead of already-saved CSRs so unused CSRs remain trimmable by prologue shrinking.
-        let free_regs = avail & (cfg.caller_saved | cfg.saved_csr);
-        if free_regs == 0 {
-            continue;
-        }
-        let p1 = free_regs & cfg.caller_saved & *used_regs & ~cfg.avoid_mask;
-        let p2 = free_regs & cfg.caller_saved & ~cfg.avoid_mask;
-        let p3 = free_regs & cfg.saved_csr & *used_regs;
-        let p4 = free_regs & cfg.saved_csr;
-        let p5 = free_regs & cfg.caller_saved;
-        let chosen_mask = if p1 != 0 {
-            p1
-        } else if p2 != 0 {
-            p2
-        } else if p3 != 0 {
-            p3
-        } else if p4 != 0 {
-            p4
-        } else if p5 != 0 {
-            p5
+        // Prioritize free caller-saved regs (zero prologue cost), then already-saved CSRs, and only
+        // allocate a brand-new unused CSR (when caller permits) for hot spills.
+        let free_regs = avail & (cfg.caller_saved | saved_csr);
+        let chosen_mask = if free_regs != 0 {
+            let p1 = free_regs & cfg.caller_saved & *used_regs & ~cfg.avoid_mask;
+            let p2 = free_regs & cfg.caller_saved & ~cfg.avoid_mask;
+            let p3 = free_regs & saved_csr & *used_regs;
+            let p4 = free_regs & saved_csr;
+            let p5 = free_regs & cfg.caller_saved;
+            if p1 != 0 {
+                p1
+            } else if p2 != 0 {
+                p2
+            } else if p3 != 0 {
+                p3
+            } else if p4 != 0 {
+                p4
+            } else if p5 != 0 {
+                p5
+            } else {
+                free_regs
+            }
+        } else if allow_new_csr && (slot_blks[s] >= 2 || slot_st[s] + slot_ld[s] >= 3) {
+            let new_csr = avail & ~(cfg.caller_saved | saved_csr);
+            if new_csr == 0 {
+                continue;
+            }
+            let p1 = new_csr & ~cfg.avoid_mask;
+            ast::pick(p1 != 0, p1, new_csr)
         } else {
-            free_regs
+            continue;
         };
         let rk = chosen_mask.trailing_zeros() as u8;
         let rk_bit = 1u64 << rk as u64;
         *used_regs |= rk_bit;
+        if (rk_bit & cfg.caller_saved) == 0 {
+            saved_csr |= rk_bit;
+        }
         // Rewrite every access to slot `s` and mark `rk` live across `s`'s live blocks.
         for b in 0..nb {
             if (buf.sp_in[b] & bit_s) != 0 {
@@ -2154,9 +2321,15 @@ fn cse_mats(buf: &mut PostBuf, cfg: Cfg) bool {
     return changed;
 }
 
-/// Run the shared post-RA CFG register & spill-slot solver on `buf`.
+/// Run the shared post-RA CFG register & spill-slot solver on `buf` (zero-prologue-cost CSR mode).
 /// Populates `buf.act`/`buf.act_reg`, `buf.l_in`/`buf.l_out`, `buf.used_regs`, and `buf.live_slots`.
 pub(package) fn solve(buf: &mut PostBuf, cfg: Cfg) bool {
+    return solve_with_new_csr(buf, cfg, false);
+}
+
+/// Run the shared post-RA CFG register & spill-slot solver on `buf`, optionally allowing `promote_spills`
+/// to allocate a brand-new unused CSR for hot spills (`allow_new_csr`, caller must update its prologue CSR mask).
+pub(package) fn solve_with_new_csr(buf: &mut PostBuf, cfg: Cfg, allow_new_csr: bool) bool {
     let n = buf.ops.len();
     let nb = buf.blocks.len();
     buf.act.truncate(0);
@@ -2211,7 +2384,7 @@ pub(package) fn solve(buf: &mut PostBuf, cfg: Cfg) bool {
             if changed {
                 compute_reg_liveness(buf, cfg.all_regs, cfg.ret_live);
             }
-            if promote_spills(buf, cfg, &mut used) {
+            if promote_spills(buf, cfg, &mut used, allow_new_csr) {
                 changed = true;
             }
         }

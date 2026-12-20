@@ -279,63 +279,76 @@ const fn make_inst(
     };
 }
 
-// Decode a non-writeback single-register `ldr`/`str` (`uimm` or `unscaled`) into `(ok, m, load, rt, rn, off)`.
-pub(package) const fn decode_single_ldst(w: u32) (bool, u32, bool, u32, u32, i32) {
+// Packed decode for non-writeback single-register `ldr`/`str` (`uimm` or `unscaled`).
+// Bits: 0=ok, 1..4=m, 5=load, 6..10=rt, 11..15=rn, 32..63=off(i32).
+@noinline
+const fn decode_single_ldst_packed(w: u32) u64 {
     let uimm = (w & 0x3B000000) == 0x39000000;
-    let unsc = (w & 0x3B200C00) == 0x38000000;
-    if !uimm && !unsc {
-        return (false, 0, false, 0, 0, 0);
-    }
     let fp = (w & 0x04000000) != 0;
     let sz = w >> 30 & 3;
     let opc = w >> 22 & 3;
     let rt = w & 31;
     let rn = w >> 5 & 31;
     let mut m: u32 = 0;
-    let mut load = false;
+    let mut load: u32 = 0;
     if fp {
         if sz == 0 && (opc & 2) != 0 {
             m = a::M_VQ;
-            load = (opc & 1) != 0;
+            load = opc & 1;
         } else if (opc & 2) == 0 {
             m = a::M_VB + sz;
-            load = (opc & 1) != 0;
+            load = opc & 1;
         } else {
-            return (false, 0, false, 0, 0, 0);
+            return 0;
         }
     } else {
         if opc == 0 {
             m = sz;
-            load = false;
         } else if opc == 1 {
             m = sz;
-            load = true;
+            load = 1;
         } else if opc == 2 {
             if sz == 3 {
-                return (false, 0, false, 0, 0, 0); // prfm
+                return 0; // prfm
             }
             m = a::M_SB + sz;
-            load = true;
+            load = 1;
         } else {
-            return (false, 0, false, 0, 0, 0); // ldrsb/ldrsh into w
+            return 0; // ldrsb/ldrsh into w
         }
     }
     let off = if uimm {
-        ((w >> 10 & 0xFFF) << a::msize(m)) as i32
+        ((w >> 10 & 0xFFF) << (a::msize(m) & 7)) as i32
     } else {
         sext(w >> 12 & 0x1FF, 9)
     };
-    return (true, m, load, rt, rn, off);
+    return 1u64 | m as u64 << 1 | load as u64 << 5 | rt as u64 << 6 | rn as u64 << 11 | (off as u32) as u64 << 32;
 }
 
-// Decode a signed-offset (`mode == 2`) `ldp`/`stp` into `(ok, m, load, rt1, rt2, rn, off)`.
-const fn decode_pair_ldst(w: u32) (bool, u32, bool, u32, u32, u32, i32) {
-    if (w & 0x3B800000) != 0x29000000 {
-        return (false, 0, false, 0, 0, 0, 0);
+// Decode a non-writeback single-register `ldr`/`str` (`uimm` or `unscaled`) into `(ok, m, load, rt, rn, off)`.
+@always_inline
+pub(package) const fn decode_single_ldst(w: u32) (bool, u32, bool, u32, u32, i32) {
+    if (w & 0x3B000000) != 0x39000000 && (w & 0x3B200C00) != 0x38000000 {
+        return (false, 0, false, 0, 0, 0);
     }
+    let pk = decode_single_ldst_packed(w);
+    return (
+        (pk & 1) != 0,
+        (pk >> 1 & 15) as u32,
+        (pk >> 5 & 1) != 0,
+        (pk >> 6 & 31) as u32,
+        (pk >> 11 & 31) as u32,
+        ((pk >> 32) as u32) as i32
+    );
+}
+
+// Packed decode for signed-offset (`mode == 2`) `ldp`/`stp`.
+// Bits: 0=ok, 1..4=m, 5=load, 6..10=rt1, 11..15=rt2, 16..20=rn, 32..63=off(i32).
+@noinline
+const fn decode_pair_ldst_packed(w: u32) u64 {
     let fp = (w & 0x04000000) != 0;
     let opc = w >> 30 & 3;
-    let load = (w & 0x00400000) != 0;
+    let load: u32 = w >> 22 & 1;
     let mut m: u32 = 0;
     if fp {
         if opc == 0 {
@@ -345,7 +358,7 @@ const fn decode_pair_ldst(w: u32) (bool, u32, bool, u32, u32, u32, i32) {
         } else if opc == 2 {
             m = a::M_VQ;
         } else {
-            return (false, 0, false, 0, 0, 0, 0);
+            return 0;
         }
     } else {
         if opc == 0 {
@@ -353,15 +366,33 @@ const fn decode_pair_ldst(w: u32) (bool, u32, bool, u32, u32, u32, i32) {
         } else if opc == 2 {
             m = a::M_X;
         } else {
-            return (false, 0, false, 0, 0, 0, 0);
+            return 0;
         }
     }
     let rt1 = w & 31;
     let rn = w >> 5 & 31;
     let rt2 = w >> 10 & 31;
     let imm7 = sext(w >> 15 & 0x7F, 7);
-    let off = imm7 << a::msize(m) as i32;
-    return (true, m, load, rt1, rt2, rn, off);
+    let off = (imm7 as u32 << (a::msize(m) & 7)) as i32;
+    return 1u64 | m as u64 << 1 | load as u64 << 5 | rt1 as u64 << 6 | rt2 as u64 << 11 | rn as u64 << 16 | (off as u32) as u64 << 32;
+}
+
+// Decode a signed-offset (`mode == 2`) `ldp`/`stp` into `(ok, m, load, rt1, rt2, rn, off)`.
+@always_inline
+const fn decode_pair_ldst(w: u32) (bool, u32, bool, u32, u32, u32, i32) {
+    if (w & 0x3B800000) != 0x29000000 {
+        return (false, 0, false, 0, 0, 0, 0);
+    }
+    let pk = decode_pair_ldst_packed(w);
+    return (
+        (pk & 1) != 0,
+        (pk >> 1 & 15) as u32,
+        (pk >> 5 & 1) != 0,
+        (pk >> 6 & 31) as u32,
+        (pk >> 11 & 31) as u32,
+        (pk >> 16 & 31) as u32,
+        ((pk >> 32) as u32) as i32
+    );
 }
 
 // Rewrite the byte offset of a single (`ldr`/`str`/`ldur`/`stur`) or signed-offset pair (`ldp`/`stp`)
@@ -1549,12 +1580,19 @@ const fn span_disjoint(rn1: u32, off1: i32, sz1: i32, w2: u32) bool {
 
 // ---- Pass 1: Local Redundant Move, Copy Propagation, Zero-Reg Prop, Zero-Ext & Dead-Write Elim ----
 
-const fn kill_copy_reg(copy_of: &mut [u8; 32], r: u32) {
+const fn kill_copy_reg(copy_of: &mut [u8; 32], copy_roots: &mut u32, r: u32) {
     if r >= 31 {
         return;
     }
+    copy_of[r as usize] = NO_REG;
+    let bit = 1u32 << r;
+    if (*copy_roots & bit) == 0 {
+        return;
+    }
+    *copy_roots &= ~bit;
     // If `r` is the root of an equivalence class, promote its first member to be the new root.
     let mut new_root: u8 = NO_REG;
+    let mut has_child = false;
     for k in 0..31usize {
         if copy_of[k] == r as u8 {
             if new_root == NO_REG {
@@ -1562,10 +1600,13 @@ const fn kill_copy_reg(copy_of: &mut [u8; 32], r: u32) {
                 copy_of[k] = NO_REG;
             } else {
                 copy_of[k] = new_root;
+                has_child = true;
             }
         }
     }
-    copy_of[r as usize] = NO_REG;
+    if has_child {
+        *copy_roots |= 1u32 << new_root as u32;
+    }
 }
 
 const fn root_of(copy_of: &[u8; 32], r: u32) u32 {
@@ -1576,16 +1617,21 @@ const fn root_of(copy_of: &[u8; 32], r: u32) u32 {
     return ast::pick(c != NO_REG, c, r);
 }
 
-const fn kill_copy32_reg(copy32: &mut [u8; 32], r: u32) {
+const fn kill_copy32_reg(copy32: &mut [u8; 32], copy32_srcs: &mut u32, r: u32) {
     if r >= 31 {
         return;
     }
+    copy32[r as usize] = NO_REG;
+    let bit = 1u32 << r;
+    if (*copy32_srcs & bit) == 0 {
+        return;
+    }
+    *copy32_srcs &= ~bit;
     for k in 0..31usize {
         if copy32[k] == r as u8 {
             copy32[k] = NO_REG;
         }
     }
-    copy32[r as usize] = NO_REG;
 }
 
 // Compute the known upper-zero bit width (1, 8, 16, 32, or 0 for 64/unknown) written into `rd` by `mi`.
@@ -2388,6 +2434,8 @@ fn pass1_segment(
     let mut changed = false;
     let mut copy_of: [u8; 32] = [NO_REG; 32];
     let mut copy32: [u8; 32] = [NO_REG; 32];
+    let mut copy_roots: u32 = 0;
+    let mut copy32_srcs: u32 = 0;
     let mut vcopy_of: [u8; 32] = [NO_REG; 32];
     let mut vcopy_w: [u8; 32] = [0; 32];
     let mut zbits: [u8; 32] = *zbits_io;
@@ -2726,16 +2774,24 @@ fn pass1_segment(
                 let src_kv = ast::pick(src_k, k_val[src_r as usize], 0u64);
                 let src_sp = sf && src_r < 31 && (sp_mask & 1u32 << src_r) != 0;
                 let src_spo = ast::pick(src_sp, sp_off[src_r as usize], 0i32);
-                kill_copy_reg(&mut copy_of, rd);
-                kill_copy32_reg(&mut copy32, rd);
+                copy_of[rd as usize] = NO_REG;
+                if (copy_roots & 1u32 << rd) != 0 {
+                    kill_copy_reg(&mut copy_of, &mut copy_roots, rd);
+                }
+                copy32[rd as usize] = NO_REG;
+                if (copy32_srcs & 1u32 << rd) != 0 {
+                    kill_copy32_reg(&mut copy32, &mut copy32_srcs, rd);
+                }
                 if src_r < 31 && src_r != rd {
                     if sf || src_z != 0 && src_z <= 32 {
                         let rt = root_of(&copy_of, src_r);
                         if rt != rd {
                             copy_of[rd as usize] = rt as u8;
+                            copy_roots |= 1u32 << rt;
                         }
                     } else {
                         copy32[rd as usize] = src_r as u8;
+                        copy32_srcs |= 1u32 << src_r;
                     }
                 }
                 zbits[rd as usize] = ast::pick(sf, src_z, ast::pick(src_z != 0 && src_z < 32, src_z, 32u8));
@@ -2777,8 +2833,14 @@ fn pass1_segment(
                 while m != 0 {
                     let r = m.trailing_zeros() as u32;
                     m &= m - 1;
-                    kill_copy_reg(&mut copy_of, r);
-                    kill_copy32_reg(&mut copy32, r);
+                    copy_of[r as usize] = NO_REG;
+                    if (copy_roots & 1u32 << r) != 0 {
+                        kill_copy_reg(&mut copy_of, &mut copy_roots, r);
+                    }
+                    copy32[r as usize] = NO_REG;
+                    if (copy32_srcs & 1u32 << r) != 0 {
+                        kill_copy32_reg(&mut copy32, &mut copy32_srcs, r);
+                    }
                     zbits[r as usize] = ast::pick((mi.fl & MF_WB) != 0 && r == mi.rn as u32, 0u8, nz);
                     if wz && r == mi.dst as u32 {
                         zero_mask |= 1u32 << r;
@@ -8185,6 +8247,8 @@ fn pass0_fallthrough_copy_prop(buf: &mut MirBuf, flags: []u8) bool {
     let mut changed = false;
     let mut copy_of: [u8; 32] = [NO_REG; 32];
     let mut copy32: [u8; 32] = [NO_REG; 32];
+    let mut copy_roots: u32 = 0;
+    let mut copy32_srcs: u32 = 0;
     let mut zbits: [u8; 32] = [0; 32];
     let mut zero_mask: u32 = 0;
     let mut k_mask: u32 = 0;
@@ -8195,6 +8259,8 @@ fn pass0_fallthrough_copy_prop(buf: &mut MirBuf, flags: []u8) bool {
         if (flags[i] & 1) != 0 {
             copy_of = [NO_REG; 32];
             copy32 = [NO_REG; 32];
+            copy_roots = 0;
+            copy32_srcs = 0;
             zero_mask = 0;
             k_mask = 0;
             sp_mask = 0;
@@ -8237,14 +8303,22 @@ fn pass0_fallthrough_copy_prop(buf: &mut MirBuf, flags: []u8) bool {
                 while cm != 0 {
                     let r = cm.trailing_zeros() as u32;
                     cm &= cm - 1;
-                    kill_copy_reg(&mut copy_of, r);
-                    kill_copy32_reg(&mut copy32, r);
+                    copy_of[r as usize] = NO_REG;
+                    if (copy_roots & 1u32 << r) != 0 {
+                        kill_copy_reg(&mut copy_of, &mut copy_roots, r);
+                    }
+                    copy32[r as usize] = NO_REG;
+                    if (copy32_srcs & 1u32 << r) != 0 {
+                        kill_copy32_reg(&mut copy32, &mut copy32_srcs, r);
+                    }
                 }
                 zbits_step(mi, &mut zbits);
                 continue;
             }
             copy_of = [NO_REG; 32];
             copy32 = [NO_REG; 32];
+            copy_roots = 0;
+            copy32_srcs = 0;
             zero_mask = 0;
             k_mask = 0;
             sp_mask = 0;
@@ -8319,16 +8393,24 @@ fn pass0_fallthrough_copy_prop(buf: &mut MirBuf, flags: []u8) bool {
                 let src_kv = ast::pick(src_k, k_val[src_r as usize], 0u64);
                 let src_sp = sf && src_r < 31 && (sp_mask & 1u32 << src_r) != 0;
                 let src_spo = ast::pick(src_sp, sp_off[src_r as usize], 0i32);
-                kill_copy_reg(&mut copy_of, rd);
-                kill_copy32_reg(&mut copy32, rd);
+                copy_of[rd as usize] = NO_REG;
+                if (copy_roots & 1u32 << rd) != 0 {
+                    kill_copy_reg(&mut copy_of, &mut copy_roots, rd);
+                }
+                copy32[rd as usize] = NO_REG;
+                if (copy32_srcs & 1u32 << rd) != 0 {
+                    kill_copy32_reg(&mut copy32, &mut copy32_srcs, rd);
+                }
                 if src_r < 31 && src_r != rd {
                     if sf || src_z != 0 && src_z <= 32 {
                         let rt = root_of(&copy_of, src_r);
                         if rt != rd {
                             copy_of[rd as usize] = rt as u8;
+                            copy_roots |= 1u32 << rt;
                         }
                     } else {
                         copy32[rd as usize] = src_r as u8;
+                        copy32_srcs |= 1u32 << src_r;
                     }
                 }
                 zbits[rd as usize] = ast::pick(sf, src_z, ast::pick(src_z != 0 && src_z < 32, src_z, 32u8));
@@ -8370,8 +8452,14 @@ fn pass0_fallthrough_copy_prop(buf: &mut MirBuf, flags: []u8) bool {
                 while m != 0 {
                     let r = m.trailing_zeros() as u32;
                     m &= m - 1;
-                    kill_copy_reg(&mut copy_of, r);
-                    kill_copy32_reg(&mut copy32, r);
+                    copy_of[r as usize] = NO_REG;
+                    if (copy_roots & 1u32 << r) != 0 {
+                        kill_copy_reg(&mut copy_of, &mut copy_roots, r);
+                    }
+                    copy32[r as usize] = NO_REG;
+                    if (copy32_srcs & 1u32 << r) != 0 {
+                        kill_copy32_reg(&mut copy32, &mut copy32_srcs, r);
+                    }
                     zbits[r as usize] = ast::pick((mi.fl & MF_WB) != 0 && r == mi.rn as u32, 0u8, nz);
                     if wz && r == mi.dst as u32 {
                         zero_mask |= 1u32 << r;

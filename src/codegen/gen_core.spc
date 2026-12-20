@@ -3348,30 +3348,37 @@ pub(package) fn load_result_at<G: RegGen + NativeGen>(g: &mut G, i: u32, ty: u8,
 /// Compute a 512-byte-capped stack window `[win_lo..win_hi)` and `pre_bad` slot mask covering
 /// compiler spills `[spill_base..spill_base+spill_top)` plus provably non-escaped LIR local slots
 /// (`O_SLOT`s only accessed via direct `O_LOAD`/`O_STORE`/constant `O_PTRADD`).
-pub(package) fn postreg_slot_window(cr: &place::Core, out_size: u32, excl0: i64, excl1: i64, excl2: i64) (i32, i32, u64) {
-    let b = cr.b();
+pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: u32, excl0: i64, excl1: i64, excl2: i64) (
+    i32,
+    i32,
+    u64
+) {
+    let b = g.cr_ref().b();
     let ns = b.slots.len();
     let ni = b.insts.len();
-    let base_lo = cr.spill_base as i32 + 7 & ~7i32;
-    let base_hi = if cr.spill_top != 0 {
-        (cr.spill_base + cr.spill_top + 7) as i32 & ~7i32
+    let base_lo = g.cr_ref().spill_base as i32 + 7 & ~7i32;
+    let base_hi = if g.cr_ref().spill_top != 0 {
+        (g.cr_ref().spill_base + g.cr_ref().spill_top + 7) as i32 & ~7i32
     } else {
         base_lo
     };
     let mut escaped = Vector::<bool>::new();
     fill(&mut escaped, ns, false);
-    for s in 0..ns {
-        let sz = b.slots[s].size;
-        let off = if s < cr.slot_off.len() {
-            cr.slot_off[s]
-        } else {
-            0u32
-        };
-        if sz == 0 || sz > 512 || off < out_size || (off & 7) != 0 || s < cr.salias.len() && cr.salias[s] != NONE || s < cr.rslot.len() && cr.rslot[s] || cr.lv.relays_slot(
-            b,
-            s as u32,
-        ) {
-            escaped[s] = true;
+    {
+        let cr = g.cr_ref();
+        for s in 0..ns {
+            let sz = b.slots[s].size;
+            let off = if s < cr.slot_off.len() {
+                cr.slot_off[s]
+            } else {
+                0u32
+            };
+            if sz == 0 || sz > 512 || off < out_size || (off & 7) != 0 || s < cr.salias.len() && cr.salias[s] != NONE || s < cr.rslot.len() && cr.rslot[s] || cr.lv.relays_slot(
+                b,
+                s as u32,
+            ) {
+                escaped[s] = true;
+            }
         }
     }
     if ns != 0 {
@@ -3428,6 +3435,28 @@ pub(package) fn postreg_slot_window(cr: &place::Core, out_size: u32, excl0: i64,
                 }
                 continue;
             }
+            if (op == O_CALL || op == O_CALLIND) && (b.pool[t.b as usize + 2] & AGG) != 0 {
+                let np = b.pool[t.b as usize];
+                let rv = b.pool[(t.c + np) as usize];
+                let direct_rv = (rv & (VPARAM | VFLAG)) == 0 && b.insts[rv as usize].op == O_SLOTADDR && (b.insts[rv as usize].a as usize >= g.cr_ref().salias.len() || g.cr_ref().salias[b.insts[rv as usize].a as usize] == NONE);
+                if direct_rv {
+                    g.call_layout(t);
+                    if g.cr_ref().lay.ret.kind == ab::L_REG {
+                        // Callee returns in registers and the caller emits direct `[sp, #off]` stores:
+                        // `rv` never escapes to the callee. Still mark any slot passed in call args or callee ptr.
+                        if op == O_CALLIND && (t.a & (VPARAM | VFLAG)) == 0 && t.a as usize < ni && slot_of[t.a as usize] != NONE {
+                            escaped[slot_of[t.a as usize] as usize] = true;
+                        }
+                        for k in 0..np {
+                            let v = b.pool[(t.c + k) as usize];
+                            if (v & (VPARAM | VFLAG)) == 0 && v as usize < ni && slot_of[v as usize] != NONE {
+                                escaped[slot_of[v as usize] as usize] = true;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
             lv::each_use(b, t, &mut us);
             for q in 0..us.len() {
                 let v = us[q];
@@ -3437,6 +3466,7 @@ pub(package) fn postreg_slot_window(cr: &place::Core, out_size: u32, excl0: i64,
             }
         }
     }
+    let cr = g.cr_ref();
     let mut min_loc: i32 = 0x7FFFFFFF;
     let mut max_loc: i32 = 0;
     for s in 0..ns {

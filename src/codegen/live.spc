@@ -255,7 +255,7 @@ const LD3_REACH: u32 = 64;
 /// when it has at most WARM_SIZE instructions (a try that fails compiles the body again) and the frame's
 /// edges run seldom enough (`Live::frame_half`).
 pub(package) const WARM_CALLS: u32 = 4;
-pub(package) const WARM_SIZE: u32 = 2048;
+pub(package) const WARM_SIZE: u32 = 4096;
 
 /// `cs_kind`: a `select`'s side as the other side plus 1, negated, inverted; none of these.
 pub(package) const CS_NONE: u8 = 0;
@@ -1196,7 +1196,7 @@ extend Live {
     // that only `s` reads, a load or an operation whose operands are `fixed` or, `depth` above 1, such values
     // one level less deep. A vector of at most 16 bytes moves under `FOLD_VSINK`.
     fn sinkable(self: &Self, b: &Body, v: Value, lo: u32, s: u32, depth: u32) bool {
-        if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || v < lo || v >= s || self.count[v as usize] != 1 || self.pfold[v as usize] {
+        if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || v < lo || v >= s || self.count[v as usize] != 1 || self.pfold[v as usize] || self.carry.len() != 0 && self.carry[v as usize] != CARRY_NONE {
             return false;
         }
         let t = b.insts[v as usize];
@@ -6153,6 +6153,9 @@ extend Live {
         self.scan_ops([O_ADD, O_ADDO, O_SUB, O_SUBO]);
         for q in 0..self.scan.len() {
             let i = self.scan[q];
+            if self.pfold[i as usize] {
+                continue;
+            }
             let t = b.insts[i as usize];
             let sub = t.op == O_SUB || t.op == O_SUBO;
             // A link of a chain: its carry joins its folded sum's, or only the next link takes it (`flag_link`).
@@ -9323,17 +9326,27 @@ extend Live {
             }
         } else if x < ni {
             // Each operand it may write over: the instruction's own reads bound the walk.
+            // On two-address targets (`two`), prefer `dst == lhs` (`t.a`) over commutative `rhs` (`t.b`)
+            // and propagate arrival / `rhint` registers from unplaced operands that die here.
+            let ta = self.seen(b.insts[x as usize].a);
+            let df = self.freq[self.order[dp as usize] as usize];
             for u in self.ua[x as usize]..self.ua[x as usize] + self.un[x as usize] {
-                let ax = self.vix(b, self.uv[u as usize]);
-                if ax >= n {
+                let uv = self.uv[u as usize];
+                let ax = self.vix(b, uv);
+                if ax >= n || !self.over(b, ax, x) {
                     continue;
                 }
+                let w = ast::pick(self.two, df + (uv == ta) as u64, 1u64);
                 let s = self.held(ax, dp);
-                if s != NONE && self.over(b, ax, x) {
-                    self.hint(
-                        self.seg_r[s as usize],
-                        ast::pick(self.two, self.freq[self.order[dp as usize] as usize], 1u64),
-                    );
+                if s != NONE {
+                    self.hint(self.seg_r[s as usize], w);
+                } else if self.two && self.vseg[ax as usize] == NONE {
+                    let m = self.arrival(b, ax);
+                    if m != 0 && (m & m - 1) == 0 {
+                        self.hint(m.trailing_zeros() as u8, w);
+                    } else if self.rhint.len() == n as usize && self.rhint[ax as usize] != REG_NONE {
+                        self.hint(self.rhint[ax as usize], df);
+                    }
                 }
             }
         }
@@ -9381,10 +9394,13 @@ extend Live {
                         }
                     }
                 }
-            } else if self.lout[q as usize] != st {
+            } else if self.lout[q as usize] != st && self.over(b, x, l) {
                 let s = self.held(l, q);
-                if s != NONE && self.over(b, x, l) {
-                    self.hint(self.seg_r[s as usize], ast::pick(self.two, self.freq[k as usize], 1u64));
+                let is_lhs = self.seen(b.insts[l as usize].a) == v;
+                if s != NONE {
+                    self.hint(self.seg_r[s as usize], ast::pick(self.two, self.freq[k as usize] + is_lhs as u64, 1u64));
+                } else if self.two && self.vseg[l as usize] == NONE && self.rhint.len() == n as usize && self.rhint[l as usize] != REG_NONE {
+                    self.hint(self.rhint[l as usize], self.freq[k as usize]);
                 }
             }
         }
