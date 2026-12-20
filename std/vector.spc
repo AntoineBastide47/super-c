@@ -237,6 +237,7 @@ extend<T, A: Allocator> Vector<T, A> {
     }
 
     /// Removes and returns the last element, moving ownership to the caller (`None` when empty).
+    @inline
     pub const fn pop(self: &mut Vector<T, A>) Option<T>
         ensures |r| old(self.view()).len() == 0 ==> r == Option::<T>::None
         ensures |r| old(self.view()).len() > 0 ==> r == Some(old(self.view())[old(self.view()).len() - 1])

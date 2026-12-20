@@ -2168,6 +2168,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     }
 
     // Double the table (from 8).
+    @cold
     @noinline
     const fn grow(self: &mut Map<K, V, A, S>)
         panics if !slots_fit::<K, V>(self.grown())

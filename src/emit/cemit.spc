@@ -16498,7 +16498,13 @@ extend CEmit {
             }
             let mut rm = sb.am;
             let mut rt = sb.at;
-            if !self.mg.resolve(sb.am, sb.at, &mut rm, &mut rt) || self.user_type(rm, rt, 0) {
+            if !self.mg.resolve(sb.am, sb.at, &mut rm, &mut rt) {
+                return true;
+            }
+            if self.user_type(rm, rt, 0) && (self.param_has_method_bound(sb.pm, sb.pnode) || self.is_destructible(
+                rm,
+                rt,
+            )) {
                 return true;
             }
         }
@@ -19543,6 +19549,44 @@ extend CEmit {
             }
             if self.p().is_prelude_item(bd, "Free") {
                 return true;
+            }
+        }
+        return false;
+    }
+
+    // Does generic parameter `gp` of module `m` carry any interface bound beyond zero-method
+    // marker interfaces (`Copy`, `Send`, `Sync`), either on `gp` or in a `where` clause?
+    fn param_has_method_bound(self: &Self, m: ModuleId, gp: NodeId) bool {
+        if gp == NODE_NONE {
+            return true;
+        }
+        let a = self.p().module_ast_const(m);
+        if a.at_const(gp).kind != NodeKind::NODE_GENERIC_PARAM {
+            return true;
+        }
+        let bs = a.ext(gp).generic_param.bounds;
+        for i in 0..bs.len {
+            let bd = a.resolution_def(a.list(bs)[i as usize]);
+            if bd.node == NODE_NONE || !self.p().is_prelude_item(bd, "Copy") && !self.p().is_prelude_item(bd, "Send") && !self.p().is_prelude_item(
+                bd,
+                "Sync",
+            ) {
+                return true;
+            }
+        }
+        for w in 0..a.where_bounds.len() {
+            let wb = *a.where_bounds.at(w);
+            if a.resolution(a.at_const(wb.pred).as_data.where_predicate.ty) == gp {
+                let wbs = a.at_const(wb.pred).as_data.where_predicate.bounds;
+                for i in 0..wbs.len {
+                    let bd = a.resolution_def(a.list(wbs)[i as usize]);
+                    if bd.node == NODE_NONE || !self.p().is_prelude_item(bd, "Copy") && !self.p().is_prelude_item(
+                        bd,
+                        "Send",
+                    ) && !self.p().is_prelude_item(bd, "Sync") {
+                        return true;
+                    }
+                }
             }
         }
         return false;

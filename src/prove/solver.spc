@@ -5573,64 +5573,7 @@ extend Solver {
             if depth == 0 {
                 return false;
             }
-            let ti = t as usize;
-            let tbit = pick(pos, 128u8, 64u8);
-            let sl0 = self.lit_slots[ti];
-            if sl0.lit_stamp == self.lit_now && (sl0.lit_bits & tbit) != 0 {
-                return true;
-            }
-            let d1 = (depth + 1).min(15) as u8;
-            if sl0.ref_stamp == self.ref_now {
-                let fd = sl0.ref_depth;
-                let cur = if pos {
-                    fd >> 4
-                } else {
-                    fd & 0xFu8
-                };
-                if cur >= d1 {
-                    return false;
-                }
-            }
-            let xa = tx.a;
-            let xb = tx.b;
-            let ra = self.refuted(tm, xa, pos, depth - 1);
-            // A conjunction that holds (a disjunction that fails) is false where one part is.
-            let res = if op == T_AND == pos {
-                ra || self.refuted(tm, xb, pos, depth - 1)
-            } else {
-                ra && self.refuted(tm, xb, pos, depth - 1)
-            };
-            let sl = self.lit_slots.index_mut(ti);
-            if res {
-                if sl.lit_stamp == self.lit_now {
-                    sl.lit_bits = sl.lit_bits | tbit;
-                } else {
-                    sl.lit_stamp = self.lit_now;
-                    sl.lit_bits = tbit;
-                }
-            } else if sl.ref_stamp != self.ref_now {
-                sl.ref_stamp = self.ref_now;
-                sl.ref_depth = if pos {
-                    d1 << 4
-                } else {
-                    d1
-                };
-            } else {
-                let old = sl.ref_depth;
-                let nv = if pos {
-                    if old >> 4 < d1 {
-                        old & 0xFu8 | d1 << 4
-                    } else {
-                        old
-                    }
-                } else if (old & 0xFu8) < d1 {
-                    old & 0xF0u8 | d1
-                } else {
-                    old
-                };
-                sl.ref_depth = nv;
-            }
-            return res;
+            return self.refuted_conj(tm, t, depth << 1 | pos as u32);
         }
         // Check literal table first (single L1D load) before cold equality-constant / type-bounds paths.
         let sl_a = self.lit_slots[t as usize];
@@ -5642,7 +5585,7 @@ extend Solver {
                 let xa = tx.a;
                 let aw = ts[xa as usize].w;
                 if aw != W_BOOL && aw != 0 {
-                    return self.refuted_eqc_slow(tm, t, pos, xa, tx.b);
+                    return self.refuted_eqc_slow(tm, t, pos);
                 }
             }
             return false;
@@ -5656,17 +5599,86 @@ extend Solver {
                 let op_a = ax.op;
                 let op_b = bx.op;
                 if op_a == T_INT || op_b == T_INT || op_a == T_REM || op_a == T_BAND || op_b == T_REM || op_b == T_BAND {
-                    return self.refuted_ord_slow(tm, op == T_LT, pos, xa, xb);
+                    return self.refuted_ord_slow(tm, t, pos);
                 }
             }
         }
         return false;
     }
 
+    @noinline
+    fn refuted_conj(self: &mut Self, tm: &Terms, t: u32, pos_depth: u32) bool {
+        let pos = (pos_depth & 1) != 0;
+        let depth = pos_depth >> 1;
+        let ti = t as usize;
+        let tbit = pick(pos, 128u8, 64u8);
+        let sl0 = self.lit_slots[ti];
+        if sl0.lit_stamp == self.lit_now && (sl0.lit_bits & tbit) != 0 {
+            return true;
+        }
+        let d1 = (depth + 1).min(15) as u8;
+        if sl0.ref_stamp == self.ref_now {
+            let fd = sl0.ref_depth;
+            let cur = if pos {
+                fd >> 4
+            } else {
+                fd & 0xFu8
+            };
+            if cur >= d1 {
+                return false;
+            }
+        }
+        let tx = &tm.ts[ti];
+        let op = tx.op;
+        let xa = tx.a;
+        let xb = tx.b;
+        let ra = self.refuted(tm, xa, pos, depth - 1);
+        // A conjunction that holds (a disjunction that fails) is false where one part is.
+        let res = if op == T_AND == pos {
+            ra || self.refuted(tm, xb, pos, depth - 1)
+        } else {
+            ra && self.refuted(tm, xb, pos, depth - 1)
+        };
+        let sl = self.lit_slots.index_mut(ti);
+        if res {
+            if sl.lit_stamp == self.lit_now {
+                sl.lit_bits = sl.lit_bits | tbit;
+            } else {
+                sl.lit_stamp = self.lit_now;
+                sl.lit_bits = tbit;
+            }
+        } else if sl.ref_stamp != self.ref_now {
+            sl.ref_stamp = self.ref_now;
+            sl.ref_depth = if pos {
+                d1 << 4
+            } else {
+                d1
+            };
+        } else {
+            let old = sl.ref_depth;
+            let nv = if pos {
+                if old >> 4 < d1 {
+                    old & 0xFu8 | d1 << 4
+                } else {
+                    old
+                }
+            } else if (old & 0xFu8) < d1 {
+                old & 0xF0u8 | d1
+            } else {
+                old
+            };
+            sl.ref_depth = nv;
+        }
+        return res;
+    }
+
     @cold
     @noinline
-    fn refuted_eqc_slow(self: &mut Self, tm: &Terms, t: u32, pos: bool, xa: u32, xb: u32) bool {
+    fn refuted_eqc_slow(self: &mut Self, tm: &Terms, t: u32, pos: bool) bool {
         let tsp = tm.ts.as_ptr();
+        let tx = unsafe &tsp[t as usize];
+        let xa = tx.a;
+        let xb = tx.b;
         let ax = unsafe &tsp[xa as usize];
         let bx = unsafe &tsp[xb as usize];
         let (k, v, kop, vop) = if bx.op == T_INT {
@@ -5705,7 +5717,11 @@ extend Solver {
 
     @cold
     @noinline
-    const fn refuted_ord_slow(self: &Self, tm: &Terms, strict: bool, pos: bool, xa: u32, xb: u32) bool {
+    const fn refuted_ord_slow(self: &Self, tm: &Terms, t: u32, pos: bool) bool {
+        let tx = &tm.ts[t as usize];
+        let strict = tx.op == T_LT;
+        let xa = tx.a;
+        let xb = tx.b;
         if pos {
             if let Some(al) = tm.low(xa) {
                 if let Some(bh) = tm.high(xb) {
@@ -7546,6 +7562,14 @@ extend Solver {
         if both_bloom == 0 {
             return;
         }
+        self.eliminate_work(n, both_bloom);
+    }
+
+    @noinline
+    fn eliminate_work(self: &mut Self, n: usize, both_bloom: u64) {
+        let lrp = self.lrows.as_slice();
+        let lpp = self.lpool.as_slice();
+        let rtag = self.elim_rtag.as_mut_slice();
         for i in 0..n {
             if self.erows.len() >= ELIM_EQS_MAX {
                 break;

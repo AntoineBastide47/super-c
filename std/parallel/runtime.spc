@@ -4227,6 +4227,7 @@ pub fn cancel_probe() i32 {
 /// Open a compiled cancellation ladder: consume the callee's poison flag and MASK cleanup from here
 /// (a wait inside a defer or a destructor parks non-cancellably and no nested edge fires).
 /// Compiler-inserted; never call it.
+@cold
 pub fn cancel_ladder_begin() {
     let co = current();
     if co == null {
@@ -4239,6 +4240,7 @@ pub fn cancel_ladder_begin() {
 
 /// Close a compiled cancellation ladder: lift the cleanup mask and hand the edge to the caller (its
 /// probe reads the returned value as poison). Compiler-inserted; never call it.
+@cold
 pub fn cancel_ladder_end() {
     let co = current();
     if co == null {

@@ -4089,7 +4089,7 @@ extend Blaster {
     @always_inline
     const fn and_of(self: &Self, lit: u32) u64 {
         let vi = (lit >> 1) as usize;
-        if vi < self.var_and.len() {
+        if likely(vi < self.var_and.len()) {
             return self.var_and[vi];
         }
         return 0;
@@ -4121,6 +4121,11 @@ extend Blaster {
         if b == L_TRUE {
             return a;
         }
+        return self.and2_slow(a, b);
+    }
+
+    @noinline
+    fn and2_slow(self: &mut Self, a: u32, b: u32) u32 {
         // 2-level AIG local rewriting (idempotence, contradiction, absorption, De Morgan dual).
         let pa = self.and_of(a);
         if pa != 0 {
@@ -4202,6 +4207,11 @@ extend Blaster {
         if a0 == (b0 ^ 1) {
             return L_TRUE;
         }
+        return self.xor2_slow(a0, b0);
+    }
+
+    @noinline
+    fn xor2_slow(self: &mut Self, a0: u32, b0: u32) u32 {
         let neg = (a0 ^ b0) & 1;
         let a = a0 & ~1u32;
         let b = b0 & ~1u32;
@@ -4230,17 +4240,22 @@ extend Blaster {
         if t == (e ^ 1) {
             return self.xor2(s, e);
         }
-        if t == L_TRUE || t == s {
-            return self.and2(s ^ 1, e ^ 1) ^ 1;
-        }
         if t == L_FALSE || t == (s ^ 1) {
             return self.and2(s ^ 1, e);
         }
-        if e == L_TRUE || e == (s ^ 1) {
-            return self.and2(s, t ^ 1) ^ 1;
-        }
         if e == L_FALSE || e == s {
             return self.and2(s, t);
+        }
+        return self.mux_slow(s, t, e);
+    }
+
+    @noinline
+    fn mux_slow(self: &mut Self, s: u32, t: u32, e: u32) u32 {
+        if t == L_TRUE || t == s {
+            return self.and2(s ^ 1, e ^ 1) ^ 1;
+        }
+        if e == L_TRUE || e == (s ^ 1) {
+            return self.and2(s, t ^ 1) ^ 1;
         }
         // One gate per inputs: `s ? t : e` is `!s ? e : t`.
         let (s1, t1, e1) = pick((s & 1) != 0, (s ^ 1, e, t), (s, t, e));

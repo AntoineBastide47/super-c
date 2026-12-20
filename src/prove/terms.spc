@@ -742,7 +742,7 @@ extend Num {
 
     @inline
     pub(package) fn hash_mix(self: &Self, h0: u64) u64 {
-        if (self.raw & 1) == 0 {
+        if likely((self.raw & 1) == 0) {
             let v = self.raw as i64 >> 1;
             let mut h = hmix(h0, v as u64);
             let ext: u64 = pick(v < 0, u64::MAX, 0u64);
@@ -3918,19 +3918,8 @@ extend Terms {
         const LEAF_OP_MASK: u64 = 1u64 << T_INT as u64 | 1u64 << T_BOOL as u64 | 1u64 << T_VAR as u64 | 1u64 << T_MREF as u64 | 1u64 << T_PREF as u64;
         let x = self.ref_at(t);
         let op = x.op;
-        if pooled(op) {
-            let nb = x.b as usize;
-            if nb != 0 {
-                out.reserve(nb);
-                let ap = self.args.as_slice();
-                let s = x.a as usize;
-                if likely(s <= ap.len() && ap.len() - s >= nb) {
-                    let sub = ap[s..s + nb];
-                    for j in 0..nb {
-                        out.push(sub[j]);
-                    }
-                }
-            }
+        if unlikely(pooled(op)) {
+            self.push_ops_pooled(x.a, x.b, out);
             return;
         }
         if (LEAF_OP_MASK >> (op & 63) as u64 & 1u64) != 0 {
@@ -3939,6 +3928,22 @@ extend Terms {
         out.push(x.a);
         if !unary_op(op) {
             out.push(x.b);
+        }
+    }
+
+    @noinline
+    fn push_ops_pooled(self: &Self, a: u32, b: u32, out: &mut Vector<u32>) {
+        let nb = b as usize;
+        if nb != 0 {
+            out.reserve(nb);
+            let ap = self.args.as_slice();
+            let s = a as usize;
+            if likely(s <= ap.len() && ap.len() - s >= nb) {
+                let sub = ap[s..s + nb];
+                for j in 0..nb {
+                    out.push(sub[j]);
+                }
+            }
         }
     }
 }

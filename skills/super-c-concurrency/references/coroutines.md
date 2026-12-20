@@ -35,8 +35,9 @@ a compute-bound task cannot starve the pool. A std loop is bounded by its inputs
 body can run user code, so a reachable std body ticks only then: always when it calls a fn
 value or a `dyn` method (or a std body that does), and, when it runs user code only through
 bound dispatch, only in the instances binding a type whose methods can be user code
-(`Map<u64, u64>` probes never tick; `Map<UserKey, V>` probes and `iter::for_each` over a user
-iterator do). Loops in `std::parallel`, in the substrate `ffi/sc_runtime.spc` and in the runtime
+(`Map<u64, u64>` probes and `Vector<CopyStruct>::assign_fill` / `extend_from_slice` where the
+user type is non-destructible and bound only to zero-method marker interfaces `Copy`/`Send`/`Sync`
+never tick; `Map<UserKey, V>` probes and `iter::for_each` over a user iterator do). Loops in `std::parallel`, in the substrate `ffi/sc_runtime.spc` and in the runtime
 `std::rt` never tick (`loader::runtime_path`): a tick inside a spinlock, a parked wait or a signal
 handler is a fault.
 

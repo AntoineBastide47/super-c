@@ -1309,6 +1309,7 @@ extend TermMark {
     }
 
     @inline
+    @always_inline
     fn push_ops(self: &mut Self, tm: &Terms, t: u32) {
         tm.push_ops(t, &mut self.stack);
     }

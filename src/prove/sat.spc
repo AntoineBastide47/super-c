@@ -1961,7 +1961,8 @@ extend Sat {
         self.vdata[vi].reason = NONE;
     }
 
-    // Scan `pool[start..end]` for a non-false literal (kept out-of-line so `propagate` keeps hot state in registers).
+    // Scan `pool[start..end]` for a non-false literal (kept out-of-line + preserve_most so `propagate` keeps hot state in registers).
+    @cold
     @noinline
     const fn scan_clause_rest(vp: []u8, cl: []u32, mask: u32) usize
         requires vp.len() > mask as usize
@@ -1993,8 +1994,7 @@ extend Sat {
         return 0;
     }
 
-    // Level-0 propagation (cold path: emits LRAT unit steps for forced assignments).
-    @cold
+    // Level-0 propagation (emits LRAT unit steps for forced assignments).
     @noinline
     fn propagate_root(self: &mut Self) u32 {
         let mut steps = self.steps;
@@ -2112,7 +2112,7 @@ extend Sat {
 
     // Propagate the trail from `qhead`: the conflicting long `cref`, `BIN_CONFLICT`, or `NONE`.
     fn propagate(self: &mut Self) u32 {
-        if unlikely(self.lims_len == 0) {
+        if self.lims_len == 0 {
             return self.propagate_root();
         }
         let mut qh = self.qhead;
