@@ -9631,7 +9631,7 @@ extend Prover {
 
     @always_inline
     const fn text(self: &Self, m: ModuleId, sp: tok::Span) str {
-        return self.pkg().modules.at(m as usize).source.as_str().slice(sp.start as usize, sp.end as usize);
+        return self.pkg().source_of(m as usize).slice(sp.start as usize, sp.end as usize);
     }
 
     // Report the failed obligation `key` once per body, with up to two notes.
@@ -18320,7 +18320,7 @@ extend Prover {
 
     // The line of byte offset `at` of the module the prover is in.
     const fn line_at(self: &Self, at: u32) u32 {
-        let src = self.pkg().modules.at(self.m as usize).source.as_str();
+        let src = self.pkg().source_of(self.m as usize);
         let mut line: u32 = 1;
         for q in 0..(at as usize).min(src.len()) {
             line += (src.byte_at(q) == 10u8) as u32;
@@ -21983,7 +21983,7 @@ extend Prover {
     // literal rounded once from its text, a folded call's bits, an integer literal through `f64`.
     fn float_const(self: &mut Self, cb: &ir::CoreBody, c: &ir::Constant, fw: u16) u32 {
         let sm = pick(c.item.node != NODE_NONE, c.item.module, cb.module);
-        let src = self.pkg().modules.at(sm as usize).source.as_str();
+        let src = self.pkg().source_of(sm as usize);
         let mut v: i64 = c.val;
         let f = if c.kind == ir::CK_FLOAT {
             float_literal_value(src, c.raw, fw == 32)
@@ -22029,7 +22029,7 @@ extend Prover {
                 cb.module
             };
             let mut v: i64 = 0;
-            let src = self.pkg().modules.at(sm as usize).source.as_str();
+            let src = self.pkg().source_of(sm as usize);
             if c.int_value(src, &mut v) {
                 // A literal's digits name a magnitude: into `int` one from 2^63 on stays positive.
                 let spelled = c.raw.start < c.raw.end && c.raw.end as usize <= src.len() && src.byte_at(
@@ -22050,7 +22050,7 @@ extend Prover {
             } else {
                 cb.module
             };
-            let src = self.pkg().modules.at(sm as usize).source.as_str();
+            let src = self.pkg().source_of(sm as usize);
             if c.raw.end as usize <= src.len() {
                 let mut tmp = String::new();
                 let mut bytes = String::new();
@@ -36007,10 +36007,7 @@ extend Prover {
         }
         let c = a.container_of(d.node);
         let sp_name = a.at_const(a.ext_name(d.node)).span;
-        let name = self.pkg().modules.at(d.module as usize).source.as_str().slice(
-            sp_name.start as usize,
-            sp_name.end as usize,
-        );
+        let name = self.pkg().source_of(d.module as usize).slice(sp_name.start as usize, sp_name.end as usize);
         let rty = cb.place(cb.dest_arg(t.dests_start as usize)).ty;
         if c == NODE_NONE {
             if t.args_len == 2 && name == "swizzle_or_zero" {
@@ -36245,10 +36242,7 @@ extend Prover {
             return NONE;
         }
         let sp_name = a.at_const(a.ext_name(d.node)).span;
-        let full = self.pkg().modules.at(d.module as usize).source.as_str().slice(
-            sp_name.start as usize,
-            sp_name.end as usize,
-        );
+        let full = self.pkg().source_of(d.module as usize).slice(sp_name.start as usize, sp_name.end as usize);
         // `f32_bits`/`f32_from_bits`/`f64_bits`/`f64_from_bits` keep the encoding; `sc_f16_to_f32` and
         // `sc_f32_to_f16` are hardware IEEE binary16 conversions.
         if in_flt && t.args_len == 1 {
@@ -36676,10 +36670,7 @@ extend Prover {
             return NONE;
         }
         let sp_name = a.at_const(a.ext_name(d.node)).span;
-        let name = self.pkg().modules.at(d.module as usize).source.as_str().slice(
-            sp_name.start as usize,
-            sp_name.end as usize,
-        );
+        let name = self.pkg().source_of(d.module as usize).slice(sp_name.start as usize, sp_name.end as usize);
         let rty = cb.place(cb.dest_arg(t.dests_start as usize)).ty;
         let (rw, _rsg) = self.secret_elem(cm, rty);
         // The arguments: a `Secret`'s integer, or the value of another argument.
@@ -44458,7 +44449,7 @@ extend Prover {
         let m = b.module;
         let a = self.ast_of(m);
         let fname = self.text(m, a.at_const(a.ext_name(b.owner.node)).span);
-        let src = self.pkg().modules.at(m as usize).source.as_str();
+        let src = self.pkg().source_of(m as usize);
         let mut line: u32 = 1;
         for i in 0..(at as usize).min(src.len()) {
             line += (src.byte_at(i) == b'\n') as u32;
@@ -54519,7 +54510,7 @@ fn input_args(job: &PJob, x: u64, out: &mut Vector<iri::IVal>) {
 
 // Input `x` of `job` by the parameters of body `b`: `for example: x = 3, c = Color::Red`.
 fn describe_input(p: &loader::Package, b: &ir::CoreBody, job: &PJob, x: u64, out: &mut String) {
-    let src = p.modules.at(b.module as usize).source.as_str();
+    let src = p.source_of(b.module as usize);
     out.push_str("for example: ");
     for j in 0..job.dims.len() {
         let d = &job.dims[j];
@@ -54534,7 +54525,7 @@ fn describe_input(p: &loader::Package, b: &ir::CoreBody, job: &PJob, x: u64, out
             out.push_str(pick(i == 0, "false", "true"));
         } else if d.kind == PD_ENUM {
             let ea = p.module_ast_const(d.em);
-            let es = p.modules.at(d.em as usize).source.as_str();
+            let es = p.source_of(d.em as usize);
             let en = ea.at_const(ea.ext_name(d.decl)).span;
             out.push_str(es.slice(en.start as usize, en.end as usize));
             out.push_str("::");
@@ -54561,7 +54552,7 @@ fn fn_name(p: &loader::Package, d: DefId) str {
         return "<closure>";
     }
     let sp = a.at_const(a.ext_name(d.node)).span;
-    return p.modules.at(d.module as usize).source.as_str().slice(sp.start as usize, sp.end as usize);
+    return p.source_of(d.module as usize).slice(sp.start as usize, sp.end as usize);
 }
 
 // Run inputs [`r.from`, `r.to`) of `job` in order, to the first that fails (`PRes`), or to one after a
@@ -54623,9 +54614,7 @@ fn fail_report(p: &loader::Package, b: &ir::CoreBody, e: &mut iri::Interp, k: u8
         let ca = p.module_ast_const(e.pa_owner.module);
         let clause = if e.pa_kind != iri::PA_PLAIN {
             let sp = ca.span_of_node(ca.contracts.at(e.pa_clause as usize).expr);
-            String::from_str(
-                p.modules.at(e.pa_owner.module as usize).source.as_str().slice(sp.start as usize, sp.end as usize),
-            )
+            String::from_str(p.source_of(e.pa_owner.module as usize).slice(sp.start as usize, sp.end as usize))
         } else {
             String::new()
         };
@@ -54938,7 +54927,7 @@ pub(package) fn omi_set_of(p: &loader::Package, keep: &irl::Keep) Map<u64, bool>
             continue;
         }
         let sp = p.module_ast_const(d.module).at_const(d.node).span;
-        let src = p.modules.at(d.module as usize).source.as_str();
+        let src = p.source_of(d.module as usize);
         if sp.end >= sp.start + 9 && sp.start as usize + 9 <= src.len() && src.slice(
             sp.start as usize,
             sp.start as usize + 9,

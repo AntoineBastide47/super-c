@@ -256,21 +256,21 @@ fn main(argv: Vector<str>) i32 {
     // Default live mode uses native statistical sampling (zero external tools).
     let rt = cli::superc_in(root, "hotspot --top=5 -- 25000000");
     assert(rt.ok(), "default native sampling hotspot succeeds");
-    assert(rt.out_has("hotspot [release, -O3, post-opt LIR] sample"), "sample text release header");
-    assert(rt.out_has("@ 999 Hz"), "default 999 Hz sampling frequency");
-    assert(rt.out_has("cpu_kernel"), "identifies hot leaf function cpu_kernel");
-    assert(rt.out_has("driver_loop"), "attributes inclusive samples through clone-suffix caller driver_loop");
-    assert(rt.out_has("hot pc @ +0x"), "reports hottest machine PC offset");
+    assert(rt.out_shows("hotspot [release, -O3, post-opt LIR] sample"), "sample text release header");
+    assert(rt.out_shows("@ 999 Hz"), "default 999 Hz sampling frequency");
+    assert(rt.out_shows("cpu_kernel"), "identifies hot leaf function cpu_kernel");
+    assert(rt.out_shows("driver_loop"), "attributes inclusive samples through clone-suffix caller driver_loop");
+    assert(rt.out_shows("hot pc @ +0x"), "reports hottest machine PC offset");
 
     // Explicit `--sample=1000 --json`: child stdout must not leak, cpu_kernel ranks #1 by Self%.
     let rj = cli::superc_in(root, "hotspot --sample=1000 --json -- 25000000");
     assert(rj.ok(), "hotspot --sample=1000 --json succeeds");
-    assert(rj.out_has("\"mode\":\"static+runtime\",\"profile_source\":\"live\""), "live runtime json");
-    assert(rj.out_has("\"profile_mode\":\"sample\",\"sample_hz\":1000"), "sample mode + 1000 Hz metadata");
+    assert(rj.out_shows("\"mode\":\"static+runtime\",\"profile_source\":\"live\""), "live runtime json");
+    assert(rj.out_shows("\"profile_mode\":\"sample\",\"sample_hz\":1000"), "sample mode + 1000 Hz metadata");
     assert(!rj.out_has("\"total_samples\":0"), "collected non-zero CPU samples");
     assert(!rj.out_has("done="), "child stdout does not corrupt --json output");
-    assert(rj.out_has("\"rank\":1,\"name\":\"cpu_kernel\""), "cpu_kernel ranks #1 by real self CPU samples");
-    assert(rj.out_has("\"external_hotspots\":["), "json carries external_hotspots array");
+    assert(rj.out_shows("\"rank\":1,\"name\":\"cpu_kernel\""), "cpu_kernel ranks #1 by real self CPU samples");
+    assert(rj.out_shows("\"external_hotspots\":["), "json carries external_hotspots array");
 
     // Offline `--profile-file` auto-detects `SC_SAMPLE_PROFILE 1` files with `SYM` records.
     p.mkfile(

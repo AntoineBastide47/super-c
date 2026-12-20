@@ -410,6 +410,8 @@ extend Session {
                 None => null,
             },
             deadline: opts.deadline_ns,
+            poll_fn: None,
+            poll_ctx: null,
             stopped: false,
         };
         let mut sc = SourceCtx { files: null, err: None };

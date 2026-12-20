@@ -23,9 +23,9 @@ pub(module) const fn closure_body_ret(a: &Ast, n: NodeId) bool {
     return a.ext_closure(n).expr_body || a.ext_closure(n).ret_infer;
 }
 
-const fn rt_src<'a>(pkg: &'a loader::Package, a: &Ast, cur_src: str<'a>, m: ModuleId) str<'a> {
+fn rt_src<'a>(pkg: &'a loader::Package, a: &Ast, cur_src: str<'a>, m: ModuleId) str<'a> {
     if m != a.module {
-        return pkg.modules[m as usize].source.as_str();
+        return pkg.source_of(m as usize);
     }
     return cur_src;
 }
@@ -478,7 +478,7 @@ pub(package) fn render_type_str(pkg: &loader::Package, a: &Ast, cur_src: str, ti
 /// the trailing generic arguments that equal their parameter's default dropped (`Vector<i32>`,
 /// `Vector<i32, Arena>`).
 pub(package) fn render_qualified_name(pkg: &loader::Package, a: &Ast, tid: TypeId, out: &mut String) {
-    render_ty(pkg, a, &pkg.modules[a.module as usize].source, true, tid, out);
+    render_ty(pkg, a, pkg.source_of(a.module as usize), true, tid, out);
 }
 
 // Does argument `arg` (a type of `a`) equal the default of generic parameter `i` of declaration
@@ -513,7 +513,7 @@ fn enum_arg(pkg: &loader::Package, ma: &Ast, pm: ModuleId, decl: NodeId, i: u32,
         return false;
     }
     let ea = rt_ast(pkg, a, ed.module);
-    let src = pkg.modules[ed.module as usize].source.as_str();
+    let src = pkg.source_of(ed.module as usize);
     let ms = ea.ext(ed.node).aggregate.members;
     let mut next: i64 = 0;
     for j in 0..ms.len {
@@ -817,7 +817,7 @@ fn canon_type_hash(pkg: &loader::Package, m: ModuleId, tid: TypeId, h0: u64, dep
             h = fnv_str(h, &pkg.modules[dm as usize].path);
             let da = pkg.module_ast_const(dm);
             let nsp = da.at_const(da.ext_name(dn)).as_data.name.text;
-            let dsrc = pkg.modules[dm as usize].source.as_str();
+            let dsrc = pkg.source_of(dm as usize);
             return fnv_str(h, dsrc.slice(nsp.start as usize, nsp.end as usize));
         },
         TypeKind::TYPE_INSTANCE => {
@@ -825,7 +825,7 @@ fn canon_type_hash(pkg: &loader::Package, m: ModuleId, tid: TypeId, h0: u64, dep
             h = fnv_str(h, &pkg.modules[it.module as usize].path);
             let da = pkg.module_ast_const(it.module);
             let nsp = da.at_const(da.ext_name(it.decl)).as_data.name.text;
-            let dsrc = pkg.modules[it.module as usize].source.as_str();
+            let dsrc = pkg.source_of(it.module as usize);
             h = fnv_str(h, dsrc.slice(nsp.start as usize, nsp.end as usize));
             h = fnv_u64(h, it.n);
             for i in 0..it.n {
@@ -852,7 +852,7 @@ fn canon_type_hash(pkg: &loader::Package, m: ModuleId, tid: TypeId, h0: u64, dep
             if dn != NODE_NONE {
                 let da = pkg.module_ast_const(dm);
                 let nsp = da.at_const(da.ext_name(dn)).as_data.name.text;
-                let dsrc = pkg.modules[dm as usize].source.as_str();
+                let dsrc = pkg.source_of(dm as usize);
                 h = fnv_str(h, dsrc.slice(nsp.start as usize, nsp.end as usize));
             }
             return h;

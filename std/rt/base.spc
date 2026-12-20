@@ -2056,7 +2056,7 @@ unsafe fn lk_calloc(count: usize, n: usize) *mut void {
 @cold
 unsafe fn lk_aligned_alloc_slow(n: usize, align: usize, site: *mut void) *mut void {
     let track = lk_on();
-    let p = if !lk_held() && align <= SLAB_MAX_ALIGN && n <= SLAB_MAX_BLOCK {
+    let p = if !lk_held() && align <= SLAB_MAX_ALIGN && n <= SLAB_ALIGN_MAX_BLOCK {
         slab_alloc_aligned_or_c(n, align)
     } else if !lk_held() && align <= SLAB_SIZE && n <= MED_MAX_BLOCK {
         slab_med_alloc_or_c(n, align)
@@ -2076,7 +2076,7 @@ unsafe fn lk_aligned_alloc_slow(n: usize, align: usize, site: *mut void) *mut vo
 @noinline
 unsafe fn lk_aligned_alloc(n: usize, align: usize) *mut void {
     if likely(lk_fast()) {
-        if likely(align <= SLAB_MAX_ALIGN && n <= SLAB_MAX_BLOCK) {
+        if likely(align <= SLAB_MAX_ALIGN && n <= SLAB_ALIGN_MAX_BLOCK) {
             return slab_alloc_aligned_fast(n, align);
         }
         if align <= SLAB_SIZE && n <= MED_MAX_BLOCK {
@@ -2444,10 +2444,11 @@ const SLAB_MASK: usize = 65535;
 const SLAB_HDR_SIZE: usize = 256;
 const SLAB_DIRECT_MAX: usize = 1024;
 const SLAB_DIRECT_LEN: usize = 65;
-const SLAB_MAX_BLOCK: usize = 16384;
+const SLAB_MAX_BLOCK: usize = 32640;
+const SLAB_ALIGN_MAX_BLOCK: usize = 16384;
 const MED_MAX_BLOCK: usize = 65536;
 const SLAB_MAX_ALIGN: usize = 4096;
-const SLAB_CLASSES: usize = 40;
+const SLAB_CLASSES: usize = 42;
 const LK_CACHE_MARK: usize = 0x5ca1ab1e;
 const USIZE_TOP_BIT: usize = sizeof(usize) * 8 - 1;
 
@@ -2494,15 +2495,17 @@ const RS_ABANDONED: usize = 2;
 @platform(macos | ios | linux | android | windows)
 const RS_MASK: usize = 3;
 
-static_assert(SLAB_MAX_BLOCK == 16384, "size-class formulas assume a 16384-byte ceiling");
+static_assert(SLAB_MAX_BLOCK == 32640, "size-class formulas assume a 32640-byte ceiling");
 static_assert(SLAB_CLASSES == slab_class(SLAB_MAX_BLOCK) + 1, "one class per size up to SLAB_MAX_BLOCK");
 static_assert(slab_class(0) == 0 && slab_class(16) == 0 && slab_class(17) == 1 && slab_class(256) == 15, "small class boundaries");
 static_assert(slab_class(257) == 16 && slab_class(320) == 16 && slab_class(321) == 17 && slab_class(512) == 19, "mid class boundaries");
 static_assert(slab_class(1024) == 23 && slab_class(2048) == 27 && slab_class(4096) == 31 && slab_class(8192) == 35 && slab_class(
     16384,
-) == 39, "large class boundaries");
+) == 39 && slab_class(21760) == 40 && slab_class(32640) == 41, "large class boundaries");
 static_assert(slab_class_size(0) == 16 && slab_class_size(3) == 64 && slab_class_size(15) == 256, "small classes");
-static_assert(slab_class_size(31) == 4096 && slab_class_size(35) == 8192 && slab_class_size(39) == 16384, "large slab classes");
+static_assert(slab_class_size(31) == 4096 && slab_class_size(35) == 8192 && slab_class_size(39) == 16384 && slab_class_size(
+    40,
+) == 21760 && slab_class_size(41) == 32640, "large slab classes");
 
 // Hold the native allocator (`on` nonzero) or release it: while held, allocations go to the C allocator so
 // allocation accounting (`std::testing::bench_sys`) counts each request.
@@ -2545,6 +2548,13 @@ const fn slab_class(n0: usize) usize {
             n0.wrapping_sub(1) >> 4
         };
     }
+    if n0 > 16384 {
+        return if n0 <= 21760 {
+            40
+        } else {
+            41
+        };
+    }
     let x = n0.wrapping_sub(1);
     let b = USIZE_TOP_BIT.wrapping_sub(x.leading_zeros());
     return (b.wrapping_sub(5) << 2).wrapping_add(x >> b.wrapping_sub(2));
@@ -2554,6 +2564,13 @@ const fn slab_class(n0: usize) usize {
 const fn slab_class_size(k: usize) usize {
     if k < 16 {
         return k + 1 << 4;
+    }
+    if k >= 40 {
+        return if k == 40 {
+            21760
+        } else {
+            32640
+        };
     }
     let grp = k - 16 >> 2;
     let sub = (k - 16 & 3) + 1;
@@ -2676,15 +2693,15 @@ struct ScHeap {
     pub empty_n: usize,
     pub next_retired: *mut ScHeap,
     pub pad_mid: u64,
-    pub active: [*mut ScSlab; 40],
-    pub full: [*mut ScSlab; 40],
-    pub pad_line: u64,
+    pub active: [*mut ScSlab; 42],
+    pub full: [*mut ScSlab; 42],
+    pub pad_line: [u64; 13],
     pub delayed_free: usize,
     pub pad_tail: [u64; 15],
 }
 
 @platform(macos | ios | linux | android | windows)
-static_assert(sizeof(ScHeap) == 1408, "ScHeap must align delayed_free on a 128-byte boundary");
+static_assert(sizeof(ScHeap) == 1536, "ScHeap must align delayed_free on a 128-byte boundary");
 
 // Permanent empty slab sentinel stored in `ScHeap.direct[i]` whenever class `k` has no active slab:
 // `local_free == null` and `bump_cur == bump_end == null` funnel straight into `slab_alloc_class_slow`
@@ -2815,7 +2832,7 @@ static mut SLAB_WARM_N: usize = 0;
 @platform(macos | ios | linux | android | windows)
 static mut SLAB_ABANDONED_LOCK: i32 = 0;
 @platform(macos | ios | linux | android | windows)
-static mut SLAB_ABANDONED_LIST: [*mut ScSlab; 40] = [null as *mut ScSlab; 40];
+static mut SLAB_ABANDONED_LIST: [*mut ScSlab; 42] = [null as *mut ScSlab; 42];
 
 @platform(macos | ios | linux | android | windows)
 static mut SLAB_HEAP_LOCK: i32 = 0;
@@ -4474,10 +4491,26 @@ fn slab_realloc(p: *mut void, n: usize) *mut void {
 
 @platform(macos | ios | linux | android | windows)
 fn slab_trim() {
+    slab_drain_retired();
     let heap = unsafe SLAB_HEAP;
     if heap != null {
         slab_remote_flush(heap);
         slab_drain_delayed(heap);
+        for k in 0..SLAB_CLASSES {
+            let mut s = unsafe (*heap).active[k];
+            while s != null {
+                let next = unsafe (*s).next;
+                if (unsafe atomic_load_usize(&(*s).remote_free, RELAXED) & ~RS_MASK) != 0 {
+                    let _ = slab_drain_remote(s);
+                    if unsafe (*s).used == 0 {
+                        slab_active_remove(heap, k, s);
+                        unsafe atomic_store_usize(&mut (*s).owner_raw, 0, RELEASE);
+                        slab_decommit_now(s);
+                    }
+                }
+                s = next;
+            }
+        }
         let m = unsafe (*heap).med_head;
         unsafe (*heap).med_head = null;
         unsafe (*heap).med_n = 0;
@@ -4493,7 +4526,6 @@ fn slab_trim() {
             e = next;
         }
     }
-    slab_drain_retired();
     slab_lock(unsafe &mut SLAB_ARENA_LOCK);
     let mut w = unsafe SLAB_WARM_HEAD;
     unsafe SLAB_WARM_HEAD = null;

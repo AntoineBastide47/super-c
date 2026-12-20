@@ -3560,7 +3560,8 @@ pub(package) fn load_binary_symbols(bin_path: str) BinSymTable {
             }
         }
     } else if b.byte_at(0) == b'M' && b.byte_at(1) == b'Z' {
-        // PE32+ / COFF symbol table (when unstripped).
+        // PE / COFF symbol table (when unstripped). `std::rt::sampler::image_slide()` returns the
+        // runtime image base (`GetModuleHandleA(null)`), so `pc - slide` is an RVA relative to 0.
         let pe = rd_u32_le(b, 0x3c) as usize;
         if pe + 24 <= b.len() && b.byte_at(pe) == b'P' && b.byte_at(pe + 1) == b'E' && b.byte_at(pe + 2) == 0 && b.byte_at(
             pe + 3,
@@ -3571,8 +3572,7 @@ pub(package) fn load_binary_symbols(bin_path: str) BinSymTable {
             let opt_sz = rd_u16_le(b, pe + 20) as usize;
             let opt_off = pe + 24;
             let sec_off = opt_off + opt_sz;
-            if sym_off != 0 && nsyms != 0 && opt_sz >= 32 && sec_off + nsec * 40 <= b.len() {
-                let img_base = rd_u64_le(b, opt_off + 24);
+            if sym_off != 0 && nsyms != 0 && sec_off + nsec * 40 <= b.len() {
                 let mut sec_rva = Vector::<u64>::with_capacity(nsec + 1);
                 let mut sec_exec = Vector::<bool>::with_capacity(nsec + 1);
                 sec_rva.push(0);
@@ -3592,8 +3592,11 @@ pub(package) fn load_binary_symbols(bin_path: str) BinSymTable {
                     }
                     let val = rd_u32_le(b, eo + 8) as u64;
                     let sec_num = rd_u16_le(b, eo + 12) as i16;
+                    let sclass = b.byte_at(eo + 16);
                     let aux = b.byte_at(eo + 17) as usize;
-                    if sec_num > 0 && sec_num as usize < sec_exec.len() && sec_exec[sec_num as usize] {
+                    // Keep only external (2) and static (3) defined executable symbols, skipping
+                    // section/debug markers (`.text`, `.bf`, `.ef`, `.L...`).
+                    if (sclass == 2 || sclass == 3) && sec_num > 0 && sec_num as usize < sec_exec.len() && sec_exec[sec_num as usize] {
                         let z = rd_u32_le(b, eo);
                         let nm = if z == 0 {
                             let so = rd_u32_le(b, eo + 4) as usize;
@@ -3601,8 +3604,8 @@ pub(package) fn load_binary_symbols(bin_path: str) BinSymTable {
                         } else {
                             rd_cstr_at(b, eo, eo + 8)
                         };
-                        if nm.len() != 0 {
-                            addrs.push(img_base + sec_rva[sec_num as usize] + val);
+                        if nm.len() != 0 && nm.byte_at(0) != b'.' {
+                            addrs.push(sec_rva[sec_num as usize] + val);
                             names.push(String::from_str(nm));
                         }
                     }

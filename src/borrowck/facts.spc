@@ -5053,12 +5053,12 @@ extend Owner {
         return self.p().module_syntax(m);
     }
 
-    const fn src_of(self: &Self, m: ModuleId) str<'static> {
-        let s = self.p().modules.at(m as usize).source.as_str();
-        return s;
+    fn src_of(self: &Self, m: ModuleId) str<'static> {
+        let s = self.p().source_of(m as usize);
+        return unsafe str::from_raw(s.ptr(), s.len());
     }
 
-    pub(package) const fn span_text_is(self: &Self, m: ModuleId, sp: tok::Span, what: str) bool {
+    pub(package) fn span_text_is(self: &Self, m: ModuleId, sp: tok::Span, what: str) bool {
         let s = self.src_of(m);
         if sp.end <= sp.start || sp.end as usize > s.len() {
             return false;

@@ -1804,9 +1804,10 @@ extend<'a> TypeChecker<'a> {
         return self.ast;
     }
     /// Module `m`'s source text, for span rendering.
-    pub(package) const fn mod_src(self: &Self, m: ModuleId) str<'a> {
+    pub(package) fn mod_src(self: &Self, m: ModuleId) str<'a> {
         if m != self.cur_module() {
-            return self.pkg().modules[m as usize].source.as_str();
+            let s = self.pkg().source_of(m as usize);
+            return unsafe str::from_raw(s.ptr(), s.len());
         }
         return self.source;
     }
@@ -42526,8 +42527,8 @@ pub(package) fn check_annotated_fns(p: &mut loader::Package, first_err: *mut Str
                     let fd = da.ext(fnode).function;
                     let fsp = da.at_const(fnode).span;
                     let fn_nsp = da.at_const(da.ext_name(fnode)).as_data.name.text;
-                    let fn_nm = p.modules[dm].source.as_str().slice(fn_nsp.start as usize, fn_nsp.end as usize);
-                    let qsrc = p.modules[qm].source.as_str();
+                    let fn_nm = p.source_of(dm).slice(fn_nsp.start as usize, fn_nsp.end as usize);
+                    let qsrc = p.source_of(qm);
                     let at_s = type_str_of(p, qa, qsrc, q.attr_ty);
                     let exp_s = type_str_of(p, qa, qsrc, q.fn_ty);
                     if fd.generics.len != 0 {

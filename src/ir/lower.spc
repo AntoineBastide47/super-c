@@ -327,6 +327,16 @@ extend Keep {
         self.ix.reserve(n);
     }
 
+    /// Approximate owned heap bytes of all kept bodies in this store.
+    pub(package) const fn retained_bytes(self: &Self) usize {
+        let mut b: usize = self.kept.capacity() * sizeof(KeptBody);
+        for i in 0..self.kept.len() {
+            let kb = self.kept.at(i);
+            b += kb.body.retained_bytes() as usize + kb.closures.capacity() * 4;
+        }
+        return b;
+    }
+
     /// Empty `kept` and `ix` while retaining allocated buffers for reuse across borrow jobs.
     pub(package) fn clear(self: &mut Self) {
         self.kept.clear();
@@ -433,7 +443,7 @@ extend Lowerer {
     pub(package) fn new(pkg: *const loader::Package, module: ModuleId, owner: NodeId) Lowerer {
         let pk = unsafe &*pkg;
         let a = pk.module_ast_const(module);
-        let sp = pk.modules.at(module as usize).source.as_str();
+        let sp = pk.source_of(module as usize);
         return Lowerer {
             f: facts::TypedFacts::of(a),
             pkg: pkg,
@@ -487,7 +497,7 @@ extend Lowerer {
         let p = self.p();
         self.f = facts::TypedFacts::of(p.module_ast_const(module));
         self.module = module;
-        let sp = p.modules.at(module as usize).source.as_str();
+        let sp = p.source_of(module as usize);
         self.src = sp;
         self.env.truncate(0);
     }
@@ -3390,7 +3400,7 @@ extend Lowerer {
         };
         if node != NODE_NONE {
             let da = self.p().module_ast_const(dm);
-            let dsrc = self.p().modules.at(dm as usize).source.as_str();
+            let dsrc = self.p().source_of(dm as usize);
             for i in 0..da.metas.len() {
                 let m2 = *da.metas.at(i);
                 if m2.owner == node && dsrc.slice(m2.key.start as usize, m2.key.end as usize) == key {
@@ -3535,7 +3545,7 @@ extend Lowerer {
             return false;
         }
         let onm = oa.at_const(oa.ext_name(od.node)).as_data.name.text;
-        let osrc = self.p().modules[od.module as usize].source.as_str();
+        let osrc = self.p().source_of(od.module as usize);
         if osrc.slice(onm.start as usize, onm.end as usize) != "Reflect" {
             return false;
         }
@@ -3886,7 +3896,7 @@ extend Lowerer {
                         let da3 = self.p().module_ast_const(mdm2);
                         let ma3 = *da3.metas.at(mmv as usize);
                         if ma3.vkind == 2 {
-                            let dsrc3 = self.p().modules.at(mdm2 as usize).source.as_str();
+                            let dsrc3 = self.p().source_of(mdm2 as usize);
                             eqv = dsrc3.slice(ma3.vspan.start as usize, ma3.vspan.end as usize) == want;
                         }
                     } else {
@@ -4685,7 +4695,7 @@ extend Lowerer {
             return NODE_NONE;
         }
         let sp2 = a.at_const(a.ext_name(t.node)).as_data.name.text;
-        if p.modules.at(t.module as usize).source.as_str().slice(sp2.start as usize, sp2.end as usize) != "rev" {
+        if p.source_of(t.module as usize).slice(sp2.start as usize, sp2.end as usize) != "rev" {
             return NODE_NONE;
         }
         return r;
@@ -4862,7 +4872,7 @@ extend Lowerer {
     // The declared field ordinal + decl of `name` on struct `sd`; -1 when absent.
     fn field_of(self: &Self, sd: DefId, name: str, decl: &mut NodeId) i64 {
         let a = self.p().module_ast_const(sd.module);
-        let src = self.p().modules.at(sd.module as usize).source.as_str();
+        let src = self.p().source_of(sd.module as usize);
         let ms = a.ext(sd.node).aggregate.members;
         for i in 0..ms.len {
             let fid = a.list(ms)[i as usize];
@@ -6186,7 +6196,7 @@ extend Lowerer {
         if a.at_const(e.node).kind != NodeKind::NODE_ENUM {
             return DefId { module: 0, node: NODE_NONE };
         }
-        let src = self.p().modules.at(e.module as usize).source.as_str();
+        let src = self.p().source_of(e.module as usize);
         let ms = a.ext(e.node).aggregate.members;
         for j in 0..ms.len {
             let vn = a.list(ms)[j as usize];
@@ -6612,7 +6622,7 @@ extend Lowerer {
             Some(at) => at.str_span,
             None => a.at_const(a.ext_name(callee.node)).as_data.name.text,
         };
-        let src = self.p().modules.at(callee.module as usize).source.as_str();
+        let src = self.p().source_of(callee.module as usize);
         let k = ir::ci_of_name(src.slice(nsp.start as usize, nsp.end as usize));
         if k == ir::CI_NONE || ir::ci_arity(k) != n {
             return ir::CI_NONE;
@@ -7654,7 +7664,7 @@ extend Lowerer {
             return 0;
         }
         let sp = at.unwrap().str_span;
-        let src = self.p().modules.at(f.module as usize).source.as_str();
+        let src = self.p().source_of(f.module as usize);
         return ir::simd_intrinsic(src.slice(sp.start as usize, sp.end as usize));
     }
 
@@ -7747,7 +7757,7 @@ extend Lowerer {
             return 0;
         }
         let sp2 = a.at_const(a.ext_name(t.node)).as_data.name.text;
-        let nm = p.modules.at(t.module as usize).source.as_str().slice(sp2.start as usize, sp2.end as usize);
+        let nm = p.source_of(t.module as usize).slice(sp2.start as usize, sp2.end as usize);
         if nm == "assert" {
             return 1;
         }
@@ -8047,7 +8057,7 @@ extend Lowerer {
                 return false;
             }
             let onm = oa.at_const(oa.ext_name(od.node)).as_data.name.text;
-            let osrc = self.p().modules[od.module as usize].source.as_str();
+            let osrc = self.p().source_of(od.module as usize);
             if osrc.slice(onm.start as usize, onm.end as usize) != "Reflect" {
                 return false;
             }
@@ -8198,7 +8208,7 @@ extend Lowerer {
         let is_var = sd.node != NODE_NONE && self.decl_kind(sd) == NodeKind::NODE_VARIANT;
         if sd.node != NODE_NONE {
             let da = self.p().module_ast_const(sd.module);
-            let dsrc = self.p().modules.at(sd.module as usize).source.as_str();
+            let dsrc = self.p().source_of(sd.module as usize);
             let members = if is_var {
                 da.at_const(sd.node).as_data.variant.payload
             } else {

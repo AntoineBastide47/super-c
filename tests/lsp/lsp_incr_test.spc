@@ -296,7 +296,7 @@ fn operators_define_to_their_method() {
         let l = d.unwrap();
         let dm = p.modules.at(l.module as usize);
         assert(dm.file.as_str().ends_with(w.1), w.0);
-        assert(dm.source.as_str().slice(l.start as usize, l.end as usize) == w.2, w.0);
+        assert(p.source_of(l.module as usize).slice(l.start as usize, l.end as usize) == w.2, w.0);
         let h = feat::hover(&p, m, off);
         assert(h.is_some() && h.unwrap().as_str().contains("fn"), w.0);
     }
@@ -367,7 +367,7 @@ fn diags_equal(a: &Vector<an::DiagRec>, b: &Vector<an::DiagRec>) bool {
 // spliced arena and a fresh one.
 fn probe_res(p: &loader::Package, mid: usize, needle: str) u64 {
     let a = p.modules.at(mid).ast.get_ref();
-    let src = p.modules.at(mid).source.as_str();
+    let src = p.source_of(mid);
     for i0 in 1..a.nnodes() {
         let i = a.nth_id(i0);
         let n = a.at_const(i);
@@ -964,7 +964,7 @@ fn release_reference_record_names_referencers() {
 // The declaration node named `needle` in module `mid` (a function's name node resolves to it).
 fn probe_decl(p: &loader::Package, mid: usize, needle: str) NodeId {
     let a = p.modules.at(mid).ast.get_ref();
-    let src = p.modules.at(mid).source.as_str();
+    let src = p.source_of(mid);
     for i0 in 1..a.nnodes() {
         let i = a.nth_id(i0);
         let n = a.at_const(i);
@@ -1198,7 +1198,7 @@ fn main() i32 {
 // arena takes part when `bodies` is set.
 fn state_lines(p: &loader::Package, m: usize, bodies: bool) Vector<String> {
     let a = p.modules.at(m).ast.get_ref();
-    let src = p.modules.at(m).source.as_str();
+    let src = p.source_of(m);
     let mut out = Vector::<String>::new();
     let nn = if bodies {
         a.nnodes()
@@ -1248,7 +1248,7 @@ fn state_equal(p: &loader::Package, q: &loader::Package) bool {
             return false;
         }
         let mj = q.modules.at(j);
-        if mi.source.as_str() != mj.source.as_str() {
+        if p.source_of(i) != q.source_of(j) {
             eprintln("state_equal: {}: the sources differ", mi.file.as_str());
             return false;
         }
@@ -1314,18 +1314,31 @@ fn summary_lines(p: &loader::Package, m: usize) Vector<String> {
         let mut line = format("fn@{} entry {}", a.at_const(fs.node).span.start, fs.entry);
         for x in 0..fs.count {
             let pt = *s.points.at((fs.first + x) as usize);
-            line.format_into(" | {} {}..{}", pt.kind, pt.span.start, pt.span.end);
-            if pt.kind == recur::PK_CALL {
+            line.format_into(" | {} {}..{}", pt.kind(), pt.span.start, pt.span.end);
+            if pt.kind() == recur::PK_CALL {
                 let ta = p.module_ast_const(pt.callee.module);
                 line.format_into(
                     " -> {}@{}",
                     p.modules.at(pt.callee.module as usize).path.as_str(),
                     ta.at_const(pt.callee.node).span.start,
                 );
+                if pt.succ_start != recur::NONE {
+                    line.format_into(" {}", pt.succ_start);
+                }
+            } else {
+                for k in 0..pt.succ_len() {
+                    line.format_into(" {}", s.succ[(pt.succ_start + k) as usize]);
+                }
             }
-            for k in 0..pt.succ_len {
-                line.format_into(" {}", s.succ[(pt.succ_start + k) as usize]);
-            }
+        }
+        for ei in fs.extra_start..fs.extra_start + fs.extra_count {
+            let cal = *s.extra.at(ei as usize);
+            let ta = p.module_ast_const(cal.module);
+            line.format_into(
+                " + {}@{}",
+                p.modules.at(cal.module as usize).path.as_str(),
+                ta.at_const(cal.node).span.start,
+            );
         }
         out.push(line);
     }
@@ -2225,4 +2238,49 @@ pub fn twice(x: u32) u32
             "the same record",
         );
     }
+}
+
+// A completion probe replaces a module's Ast temporarily while every other module stays on the
+// package type table (`Package.tt`); `probe_begin` must bind the replacement Ast to `gt` so
+// cross-module method/receiver lookups resolve final package TypeIds instead of hitting the
+// module's empty provisional pool.
+@test
+fn probe_begin_preserves_package_type_table() {
+    let a0 = M"(import b;
+
+fn main() i32 {
+    let x = b::Boxed { v: 1 };
+    return x.get();
+}
+)";
+    let b0 = M"(pub struct Boxed {
+    pub v: i32,
+}
+
+extend Boxed {
+    pub fn get(self: &Self) i32 {
+        return self.v;
+    }
+}
+)";
+    let ws = ws_of(a0, b0, "", "");
+    let mut ovf = Vector::<String>::new();
+    let mut ovt = Vector::<String>::new();
+    ov(&ws, "a.spc", a0, &mut ovf, &mut ovt);
+    let mut diags = Vector::<an::DiagRec>::new();
+    let mut p = fresh(&ws, &ovf, &ovt, &mut diags);
+    let ma = mod_of(&p, "/a.spc");
+    let synth = M"(import b;
+
+fn main() i32 {
+    let x = b::Boxed { v: 1 };
+    let _p = x.get();
+    return x.get();
+}
+)";
+    let sv = an::probe_begin(&mut p, unsafe shim::sc_host_platform(), ma, synth);
+    assert(sv.ok, "probe_begin succeeds against package type table");
+    assert(p.modules.at(ma).ast.get_ref().gt.p != null, "probed Ast stays bound to Package.tt");
+    an::probe_end(&mut p, ma, sv);
+    assert(p.modules.at(ma).ast.get_ref().gt.p != null, "restored Ast stays bound to Package.tt");
 }

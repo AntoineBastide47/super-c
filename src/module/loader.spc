@@ -602,6 +602,14 @@ pub(package) struct Package {
     /// node of the module's item that names it. The unused-item lint reads them while the module's
     /// bodies are released. Indexed by module; shorter than the module table means "unrecorded".
     pub(package) item_edges: Vector<Vector<RefEdge>>,
+    /// LSP: per module, the bodies of closed files are released; their source text may also be
+    /// dropped from RAM (`Package::release_source`) and re-read lazily on demand via `source_of` /
+    /// `hydrate_source`, verified against `Module.src_id`.
+    pub(package) src_released: Vector<bool>,
+    pub(package) src_cache: UnsafeCell<SourceCache>,
+    /// LSP: true once one-shot small-buffer slab compaction (`lsp::analysis::repack_closed`) has
+    /// evacuated surviving closed-module allocations out of abandoned worker slabs.
+    pub(package) lsp_packed: bool,
     /// LSP: per module, the borrow check an analysis still owes it (the module was analyzed again
     /// and its borrow records are not current). Its body syntax stays live until the check ran.
     pub(package) bc_pending: Vector<bool>,
@@ -621,6 +629,7 @@ pub(package) struct Package {
     /// coroutine runtime is not loaded or the module was not typed), and whether one changed since
     /// the last `reach_solve` over them.
     pub(package) reach_scans: Vector<ReachScan>,
+    pub(package) reach_scanned: bool,
     pub(package) reach_stale: bool,
     /// LSP: the reachability the last solve over `reach_scans` gave (`driver::tuc::reach_fold`).
     pub(package) reach_key: u64,
@@ -644,6 +653,14 @@ pub(package) struct Package {
     /// Synthesized concrete structs and `extend` blocks emitted by `gen_struct::desugar_package`
     /// (key `module << 32 | node`): skipped by report-only unused/const-suggest lints.
     pub(package) gen_synth_items: Set<u64>,
+}
+
+/// Transient per-request cache of lazily re-read closed-module sources (`Package::source_of`):
+/// boxed strings keep stable addresses across append-only reads within one LSP request and are
+/// dropped between requests (`Package::clear_src_cache`).
+pub(package) struct SourceCache {
+    pub(package) mods: Vector<u32>,
+    pub(package) texts: Vector<Box<String>>,
 }
 
 /// One synthesized concrete method entry for a generative struct (`Package.gen_fn_map`).
@@ -1469,6 +1486,8 @@ fn load_error(msg: &String) {
 pub(package) struct StopReq {
     pub(package) tok: *const ptask::CancelToken,
     pub(package) deadline: u64,
+    pub(package) poll_fn: Option<fn(*mut void) bool>,
+    pub(package) poll_ctx: *mut void,
     pub(package) stopped: bool,
 }
 
@@ -1491,7 +1510,13 @@ pub(package) fn stop_now() bool {
         return false;
     }
     let rr = unsafe &*r;
-    return rr.stopped || rr.tok != null && unsafe (*rr.tok).is_cancelled() || rr.deadline != 0 && clock::monotonic_ns() >= rr.deadline;
+    if rr.stopped || rr.tok != null && unsafe (*rr.tok).is_cancelled() || rr.deadline != 0 && clock::monotonic_ns() >= rr.deadline {
+        return true;
+    }
+    if let Some(pf) = rr.poll_fn {
+        return pf(rr.poll_ctx);
+    }
+    return false;
 }
 
 /// `stop_now`, recorded in the request when true: the analysis that polls ends early.
@@ -2568,7 +2593,15 @@ extend PUnits {
 
     // The parse task of unit `k`, which reports to `done`.
     const fn task(self: &mut Self, k: usize, tags: bool, done: *const PDone) PParse {
-        return PParse { u: self.units.index_mut(k).deref_mut(), k: k as u32, tags: tags, done: done };
+        return PParse {
+            u: self.units.index_mut(k).deref_mut(),
+            k: k as u32,
+            tags: tags,
+            done: done,
+            ov_ptr: null,
+            ov_len: 0,
+            has_ov: false,
+        };
     }
 }
 
@@ -2596,6 +2629,9 @@ struct PParse {
     pub(package) k: u32,
     pub(package) tags: bool,
     pub(package) done: *const PDone,
+    pub(package) ov_ptr: *const u8,
+    pub(package) ov_len: usize,
+    pub(package) has_ov: bool,
 }
 
 // The unit is boxed, so it stays in place for the task's lifetime, and each task owns exactly one unit;
@@ -2641,14 +2677,25 @@ fn par_parse_task(t: PParse) {
 
 fn par_parse_one(t: PParse) {
     let u = unsafe &mut *t.u;
-    switch read_module(&u.path, &u.file, &mut u.mtime, &mut u.src_id) {
-        Some(sx) => {
-            u.source = sx;
-        },
-        None => {
-            u.ok = false;
-            return;
-        },
+    if t.has_ov {
+        let mut s = String::with_capacity(t.ov_len + lexer::SOURCE_PAD);
+        if t.ov_len != 0 {
+            s.push_str(unsafe str::from_raw(t.ov_ptr, t.ov_len));
+        }
+        s.pad_nul(lexer::SOURCE_PAD);
+        u.src_id = dutil::str_id(&s);
+        u.mtime = 0;
+        u.source = s;
+    } else {
+        switch read_module(&u.path, &u.file, &mut u.mtime, &mut u.src_id) {
+            Some(sx) => {
+                u.source = sx;
+            },
+            None => {
+                u.ok = false;
+                return;
+            },
+        }
     }
     let d = unsafe &*t.done;
     let mut recycled = {
@@ -3572,6 +3619,9 @@ extend Package {
     /// settings whose prelude is the one `q` loaded (`load_prelude_stage`), while `q` is checked. Nothing
     /// starts when loading is serial or the root names a loaded module.
     pub(package) fn spec_user(self: &Self, q: &Package, root_file: str, target: i32) Box<UserSpec> {
+        if root_file.len() == 0 {
+            return UserSpec::new();
+        }
         let rp = stem_of(root_file);
         if unsafe G_LOAD_JOBS == 1 || self.overlay_files.len() != 0 || files_set() || q.find(&rp) >= 0 {
             return UserSpec::new();
@@ -3738,7 +3788,7 @@ extend Package {
         }
         let a = self.modules[m as usize].ast.get_ref();
         let nm = a.at_const(a.ext_name(f)).as_data.name.text;
-        if self.modules[m as usize].source.as_str().slice(nm.start as usize, nm.end as usize) != "main" {
+        if self.source_of(m as usize).slice(nm.start as usize, nm.end as usize) != "main" {
             return false;
         }
         let items = a.at_const(a.root).as_data.program.items;
@@ -4581,6 +4631,9 @@ extend Package {
             clo_lists: UnsafeCell::<Vector<Vector<ModuleId>>>::new(Vector::<Vector<ModuleId>>::new()),
             clo_built: UnsafeCell::<Vector<bool>>::new(Vector::<bool>::new()),
             wl_got: UnsafeCell::<Vector<u8>>::new(Vector::<u8>::new()),
+            src_cache: UnsafeCell::<SourceCache>::new(
+                SourceCache { mods: Vector::<u32>::new(), texts: Vector::<Box<String>>::new() },
+            ),
             arch: if unsafe G_ARCH < 0 {
                 unsafe shim::sc_host_arch()
             } else {
@@ -5815,7 +5868,7 @@ extend Package {
                 continue;
             }
             let a = self.module_ast_const(mid);
-            let src = self.modules.at(mid as usize).source.as_str();
+            let src = self.source_of(mid as usize);
             let items = a.at_const(a.root).as_data.program.items;
             for i in 0..items.len {
                 let it = a.list(items)[i as usize];
@@ -5845,7 +5898,7 @@ extend Package {
     fn co_dispatch(self: &Self, ifm: &mut Vector<u64>, imp: &mut Vector<u64>, defs: &mut Vector<u64>) {
         for m in 0..self.modules.len() {
             let a = self.module_ast_const(m as ModuleId);
-            let src = self.modules.at(m).source.as_str();
+            let src = self.source_of(m);
             let items = a.at_const(a.root).as_data.program.items;
             for i in 0..items.len {
                 let n = a.at_const(a.list(items)[i as usize]);
@@ -6001,14 +6054,167 @@ extend Package {
     }
 
     /// Whether function `f`'s first parameter is `self` (a method, not an associated function).
-    pub(package) const fn self_first(self: &Self, f: DefId) bool {
+    pub(package) fn self_first(self: &Self, f: DefId) bool {
         let a = self.module_ast_const(f.module);
         let ps = a.ext(f.node).function.params;
         if ps.len == 0 {
             return false;
         }
         let nm = a.at_const(a.at_const(a.list(ps)[0]).as_data.parameter.name).as_data.name.text;
-        return self.modules[f.module as usize].source.as_str().slice(nm.start as usize, nm.end as usize) == "self";
+        return self.source_of(f.module as usize).slice(nm.start as usize, nm.end as usize) == "self";
+    }
+
+    /// Source text of module `m`, lazily re-reading from disk into `src_cache` when closed-module
+    /// compaction released `Module.source`.
+    pub(package) fn source_of<'a>(self: &'a Self, m: usize) str<'a> {
+        if m >= self.src_released.len() || !self.src_released[m] {
+            return self.modules.at(m).source.as_str();
+        }
+        let c = unsafe &mut *self.src_cache.get();
+        for i in 0..c.mods.len() {
+            if c.mods[i] as usize == m {
+                let s = c.texts.at(i).deref().as_str();
+                return unsafe str::from_raw(s.ptr(), s.len());
+            }
+        }
+        let mm = self.modules.at(m);
+        let mut mt: i64 = 0;
+        let mut id: u64 = 0;
+        switch read_module(&mm.path, &mm.file, &mut mt, &mut id) {
+            Some(txt) => {
+                if id == mm.src_id {
+                    c.mods.push(m as u32);
+                    c.texts.push(Box::<String>::new(txt));
+                    let s = c.texts.at(c.texts.len() - 1).deref().as_str();
+                    return unsafe str::from_raw(s.ptr(), s.len());
+                }
+            },
+            None => {},
+        }
+        return "";
+    }
+
+    /// Clear transient lazily-loaded closed-module source texts between LSP requests.
+    pub(package) fn clear_src_cache(self: &mut Self) {
+        let c = unsafe &mut *self.src_cache.get();
+        if c.mods.len() != 0 {
+            c.mods = Vector::<u32>::new();
+            c.texts = Vector::<Box<String>>::new();
+        }
+    }
+
+    /// True when module `m`'s analyzed original source equals `text`, without reading disk when
+    /// `m`'s source text is released.
+    pub(package) const fn orig_source_matches(self: &Self, m: usize, text: str) bool {
+        if m < self.src_released.len() && self.src_released[m] {
+            return dutil::str_id(text) == self.modules.at(m).src_id;
+        }
+        return text == self.modules.at(m).orig_source();
+    }
+
+    /// Drop `Module.source` for closed disk-backed module `m` so idle LSP memory does not retain
+    /// full source text of every closed file; `source_of` / `hydrate_source` reloads on demand.
+    pub(package) fn release_source(self: &mut Self, m: usize) {
+        if m >= self.modules.len() || files_set() {
+            return;
+        }
+        let mm = &mut self.modules[m];
+        if mm.mtime == 0 || mm.file.len() == 0 || mm.implicit_index || mm.orig_src_len != 0xFFFFFFFF || mm.source.len() == 0 || mm.path.as_str().starts_with(
+            "__std::",
+        ) {
+            return;
+        }
+        if mm.src_id == 0 {
+            mm.src_id = dutil::str_id(&mm.source);
+        }
+        mm.source = String::new();
+        if self.src_released.len() < self.modules.len() {
+            self.src_released.resize_default(self.modules.len());
+        }
+        self.src_released.set(m, true);
+    }
+
+    /// Reload released source text of module `m` back into `Module.source` (padded for lexing).
+    /// Returns false if the disk file changed or became unreadable.
+    pub(package) fn hydrate_source(self: &mut Self, m: usize) bool {
+        if m >= self.src_released.len() || !self.src_released[m] {
+            return true;
+        }
+        let mm = &mut self.modules[m];
+        let mut mt: i64 = 0;
+        let mut id: u64 = 0;
+        switch read_module(&mm.path, &mm.file, &mut mt, &mut id) {
+            Some(txt) => {
+                if id != mm.src_id {
+                    return false;
+                }
+                mm.source = txt;
+                self.src_released.set(m, false);
+                return true;
+            },
+            None => {
+                return false;
+            },
+        }
+    }
+
+    /// Restore released source text of module `m` from an already-loaded in-memory buffer `text`.
+    pub(package) fn hydrate_source_from(self: &mut Self, m: usize, text: str) {
+        if m >= self.src_released.len() || !self.src_released[m] {
+            return;
+        }
+        let mut s = String::with_capacity(text.len() + lexer::SOURCE_PAD);
+        s.push_str(text);
+        s.pad_nul(lexer::SOURCE_PAD);
+        if dutil::str_id(&s) != self.modules[m].src_id {
+            self.modules[m].mtime = 0;
+        }
+        self.modules[m].source = s;
+        self.src_released.set(m, false);
+    }
+
+    /// Hydrate `m`, its transitive import closure, and the prelude so TypeChecker/Resolver/Lowerer
+    /// can read `Module.source` directly. Returns false if any released file changed on disk.
+    pub(package) fn hydrate_closure_sources(self: &mut Self, m: usize) bool {
+        if self.src_released.len() == 0 {
+            return true;
+        }
+        if !self.hydrate_source(m) {
+            return false;
+        }
+        for i in 0..self.modules.len() {
+            if self.modules[i].prelude && i < self.src_released.len() && self.src_released[i] {
+                if !self.hydrate_source(i) {
+                    return false;
+                }
+            }
+        }
+        let clo = unsafe &*self.module_closure(m as ModuleId);
+        let nclo = clo.len();
+        let mut mods = Vector::<ModuleId>::with_capacity(nclo);
+        for j in 0..nclo {
+            mods.push(clo[j]);
+        }
+        for j in 0..mods.len() {
+            let q = mods[j] as usize;
+            if q < self.src_released.len() && self.src_released[q] {
+                if !self.hydrate_source(q) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Hydrate every released module source in the package. Returns false if any changed on disk.
+    pub(package) fn hydrate_all_sources(self: &mut Self) bool {
+        let nr = self.src_released.len().min(self.modules.len());
+        for i in 0..nr {
+            if self.src_released[i] && !self.hydrate_source(i) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /// Approximate owned bytes across the package's retained analyses (the LSP budget's accounting
@@ -6028,7 +6234,7 @@ extend Package {
         for i in 0..self.reach_scans.len() {
             b += self.reach_scans.at(i).retained_bytes();
         }
-        return b + self.recur.retained_bytes();
+        return b + self.recur.retained_bytes() + self.prove_cache.retained_bytes();
     }
 
     /// The index record of declaration node `node` in module `m`, or ITEM_NONE when the node is
@@ -6763,9 +6969,9 @@ extend Package {
     }
 
     /// Load `file_path` as module `mod_path` with its whole import closure (parallel when load jobs
-    /// are set and no overlays are active). Returns the module's id, or -1 when the root is unreadable.
+    /// are set). Returns the module's id, or -1 when the root is unreadable.
     pub(package) fn load_module(self: &mut Self, mod_path: str, file_path: str, bootstrap_tags: bool, target: i32) i32 {
-        if unsafe G_LOAD_JOBS != 1 && self.overlay_files.len() == 0 && !files_set() {
+        if unsafe G_LOAD_JOBS != 1 && !files_set() {
             return self.load_module_par(mod_path, file_path, bootstrap_tags, target);
         }
         return self.load_module_serial(mod_path, file_path, -1, IMPORT_OFF_NONE, bootstrap_tags, target);
@@ -6808,12 +7014,31 @@ extend Package {
             if busy == 0 && us.units.len() - started == 1 {
                 // A lone unit (the root of a load, mostly) parses inline: a task could overlap with
                 // nothing and would start the worker pool for it.
-                par_parse_one(us.task(started, bootstrap_tags, &done));
+                let mut t = us.task(started, bootstrap_tags, &done);
+                if self.overlay_files.len() != 0 {
+                    let ovi = self.overlay_index(&us.units.at(started).file);
+                    if ovi >= 0 {
+                        let ot = self.overlay_texts.at(ovi as usize);
+                        t.ov_ptr = ot.as_str().ptr();
+                        t.ov_len = ot.len();
+                        t.has_ov = true;
+                    }
+                }
+                par_parse_one(t);
                 ready.push(started as u32);
                 started += 1;
             }
             while started < us.units.len() {
-                let t = us.task(started, bootstrap_tags, &done);
+                let mut t = us.task(started, bootstrap_tags, &done);
+                if self.overlay_files.len() != 0 {
+                    let ovi = self.overlay_index(&us.units.at(started).file);
+                    if ovi >= 0 {
+                        let ot = self.overlay_texts.at(ovi as usize);
+                        t.ov_ptr = ot.as_str().ptr();
+                        t.ov_len = ot.len();
+                        t.has_ov = true;
+                    }
+                }
                 wg.add(1);
                 let wgc = wg.clone();
                 launch || {
@@ -7351,7 +7576,7 @@ extend Package {
         }
         let want = da.intern_dyn(ai.module, iface, ai.args[1..ai.n as usize], TypeQualifier::TYPE_QUAL_NONE as u8);
         let an = ia.at_const(ia.at_const(ai.decl).as_data.type_alias.name).as_data.name.text;
-        let aname = self.modules.at(ai.module as usize).source.as_str().slice(an.start as usize, an.end as usize);
+        let aname = self.source_of(ai.module as usize).slice(an.start as usize, an.end as usize);
         // The conformances by target first, then the generic ones (`T as I`), as every other
         // conformance lookup orders them: a generic one applies only where no own one does.
         for pass in 0..2 {
@@ -7400,7 +7625,7 @@ extend Package {
                             continue;
                         }
                         let hs = ea.at_const(hn.as_data.type_alias.name).as_data.name.text;
-                        if self.modules.at(xm).source.as_str().slice(hs.start as usize, hs.end as usize) != aname {
+                        if self.source_of(xm).slice(hs.start as usize, hs.end as usize) != aname {
                             continue;
                         }
                         let at = ea.type_of(hn.as_data.type_alias.ty);
@@ -9017,7 +9242,7 @@ extend Package {
     /// module names a vector (`Ast.names_vectors`, or `user_vectors`; std's own simd.spc aside): its
     /// `@simd_impl` entries are what the lowering planner calls. A program without vectors loads none,
     /// so it pays nothing for it.
-    fn load_backend(self: &mut Self, std_dir: str, target: i32, user_vectors: bool) {
+    pub(package) fn load_backend(self: &mut Self, std_dir: str, target: i32, user_vectors: bool) {
         if std_dir.len() == 0 {
             return;
         }
@@ -9247,7 +9472,7 @@ extend Package {
             return SOA_NONE;
         }
         let sp = a.at_const(nm).as_data.name.text;
-        let s = mo.source.as_str().slice(sp.start as usize, sp.end as usize);
+        let s = self.source_of(dm as usize).slice(sp.start as usize, sp.end as usize);
         if s == "SoA" {
             return SOA_DYN;
         }
@@ -9288,7 +9513,7 @@ extend Package {
         }
         let mo = self.modules.at(sm as usize);
         let a = mo.ast.get_ref();
-        let src = mo.source.as_str();
+        let src = self.source_of(sm as usize);
         let items = a.at_const(a.root).as_data.program.items;
         for i in 0..items.len {
             let it = a.list(items)[i as usize];

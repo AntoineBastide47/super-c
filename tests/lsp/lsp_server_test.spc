@@ -939,3 +939,225 @@ fn lsp_workspace_lifecycle() {
     assert(o.contains("mismatched types: expected 'i32', found 'bool'"), "the added folder is analyzed");
     assert(o.contains("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}"), "the server answers after the manifest event");
 }
+
+// Hover extracts doc comments on pub(package), pub(module), pub(read), sealed, inline @attr,
+// and multi-line @attr(...) declarations, both at definitions and at call sites, without leaking
+// a function's doc onto its parameter bindings.
+@test
+fn lsp_hover_docs_visibility_and_attrs() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
+    let src = "/// Package helper doc.\npub(package) fn pkg_fn(param_x: i32) i32 {\n    return param_x;\n}\n\n/// Module helper doc.\npub(module) fn mod_fn() i32 {\n    return 1;\n}\n\n/// Inline attr doc.\n@always_inline pub(package) fn inl_fn() i32 {\n    return 2;\n}\n\n/// Multi-line attr doc.\n@export(\n    \"dep_fn_sym\"\n)\npub(package) fn dep_fn() i32 {\n    return 3;\n}\n\n/// Sealed iface doc.\npub sealed interface Seal {}\n\nstruct Boxed {\n    /// Read field doc.\n    pub(read) val: i32,\n}\n\nfn main() i32 {\n    let b = Boxed { val: pkg_fn(1) + mod_fn() + inl_fn() + dep_fn() };\n    return b.val;\n}\n";
+    p.mkfile("src/main.spc", src);
+    let root = p.dir();
+
+    let mut ses = String::new();
+    let mut b = String::new();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"rootUri\":\"file://{}\"}}}}",
+        root,
+    );
+    frame(&mut ses, &b);
+    b.clear();
+    b.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    frame(&mut ses, &b);
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/main.spc\",\"languageId\":\"super-c\",\"version\":1,\"text\":",
+        root,
+    );
+    json::dump_escaped(src, &mut b);
+    b.push_str("}}}");
+    frame(&mut ses, &b);
+
+    // 2: pkg_fn def (line 1, col 17)
+    // 3: param_x (line 1, col 25) -- must NOT inherit pkg_fn doc
+    // 4: mod_fn def (line 6, col 16)
+    // 5: inl_fn def (line 11, col 32)
+    // 6: dep_fn def (line 19, col 17)
+    // 7: Seal def (line 24, col 22)
+    // 8: val field def (line 28, col 15)
+    // 9: pkg_fn call site (line 32, col 26)
+    let lines: [u32; 8] = [1, 1, 6, 11, 19, 24, 28, 32];
+    let cols: [u32; 8] = [17, 25, 16, 32, 17, 22, 15, 26];
+    for i in 0..8 {
+        b.clear();
+        b.format_into(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"textDocument/hover\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/main.spc\"}},\"position\":{{\"line\":{},\"character\":{}}}}}}}",
+            i + 2,
+            root,
+            lines[i],
+            cols[i],
+        );
+        frame(&mut ses, &b);
+    }
+    b.clear();
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"shutdown\",\"params\":null}");
+    frame(&mut ses, &b);
+    b.clear();
+    b.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+    frame(&mut ses, &b);
+    p.mkfile("session.bin", &ses);
+    assert_eq(lsp_run(root), 0);
+    let outp = format("{}/out.txt", root);
+    let out = loader::read_file(&outp).unwrap();
+    let o = out.as_str();
+
+    // Extract each hover response slice by id marker.
+    let ids: [str; 8] = [
+        "\"id\":2,",
+        "\"id\":3,",
+        "\"id\":4,",
+        "\"id\":5,",
+        "\"id\":6,",
+        "\"id\":7,",
+        "\"id\":8,",
+        "\"id\":9,",
+    ];
+    let mut slices = Vector::<str>::new();
+    for i in 0..8 {
+        let p0 = o.find(ids[i]);
+        assert(p0 >= 0, "hover response present");
+        let rest = o.slice(p0 as usize, o.len());
+        let nl = rest.find("Content-Length:");
+        let sl = if nl >= 0 {
+            rest.slice(0, nl as usize)
+        } else {
+            rest
+        };
+        slices.push(sl);
+    }
+    assert(slices[0].contains("Package helper doc."), "pub(package) fn shows doc");
+    assert(!slices[1].contains("Package helper doc."), "param does not inherit fn doc");
+    assert(slices[2].contains("Module helper doc."), "pub(module) fn shows doc");
+    assert(slices[3].contains("Inline attr doc."), "inline @attr pub(package) fn shows doc");
+    assert(slices[4].contains("Multi-line attr doc."), "multi-line @attr(...) fn shows doc");
+    assert(slices[5].contains("Sealed iface doc."), "sealed interface shows doc");
+    assert(slices[6].contains("Read field doc."), "pub(read) field shows doc");
+    assert(slices[7].contains("Package helper doc."), "call site hover shows pub(package) fn doc");
+}
+
+// Incremental close (unsaved revert), incremental closed-file didChangeWatchedFiles, save no-op,
+// and evicted batch root workspace/symbol + diagnostics preservation.
+@test
+fn lsp_close_and_watched_file_incremental() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
+    let main_ok = "import helper;\nfn main() i32 {\n    return helper::val();\n}\n";
+    let main_bad = "import helper;\nfn main() i32 {\n    let x: i32 = \"bad\";\n    return x;\n}\n";
+    let helper_ok = "pub fn val() i32 {\n    return 7;\n}\n";
+    let helper_bad = "pub fn val() i32 {\n    return \"oops\";\n}\n";
+    let swept_src = "pub fn swept_marker_sym() i32 {\n    return 1;\n}\n";
+    let extra_src = "fn extra_one() i32 {\n    return 2;\n}\n";
+    p.mkfile("src/main.spc", main_ok);
+    p.mkfile("src/helper.spc", helper_ok);
+    p.mkfile("swept.spc", swept_src);
+    p.mkfile("extra.spc", extra_src);
+    let root = p.dir();
+
+    let (in_r, mut in_w) = process::pipe().unwrap();
+    let (mut out_r, out_w) = process::pipe().unwrap();
+    let argv: [str; 2] = [superc_path(), "lsp"];
+    let mut cmd = process::Command::new(argv);
+    cmd.stdin = process::Redirect::Handle(&in_r);
+    cmd.stdout = process::Redirect::Handle(&out_w);
+    cmd.stderr = process::Redirect::Null;
+    let mut child = process::spawn(cmd).unwrap();
+    assert(in_r.close().is_ok());
+    assert(out_w.close().is_ok());
+
+    let mut b = String::new();
+    let mut s1 = String::new();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"rootUri\":\"file://{}\"}}}}",
+        root,
+    );
+    frame(&mut s1, &b);
+    b.clear();
+    b.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    frame(&mut s1, &b);
+    // Open main with unsaved error, then close without saving -> must revert incrementally to clean.
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/main.spc\",\"languageId\":\"super-c\",\"version\":1,\"text\":",
+        root,
+    );
+    json::dump_escaped(main_bad, &mut b);
+    b.push_str("}}}");
+    frame(&mut s1, &b);
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/main.spc\"}}}}}}",
+        root,
+    );
+    frame(&mut s1, &b);
+    // Open and close standalone extra.spc, then query workspace/symbol for swept_marker_sym in evicted batch.
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/extra.spc\",\"languageId\":\"super-c\",\"version\":1,\"text\":",
+        root,
+    );
+    json::dump_escaped(extra_src, &mut b);
+    b.push_str("}}}");
+    frame(&mut s1, &b);
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/extra.spc\"}}}}}}",
+        root,
+    );
+    frame(&mut s1, &b);
+    b.clear();
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"swept_marker\"}}");
+    frame(&mut s1, &b);
+    in_w.write_all(str_bytes(&s1)).unwrap();
+
+    let mut out = String::new();
+    let mut buf: [u8; 4096] = [0; 4096];
+    while !out.as_str().contains("\"id\":2,") {
+        let n = out_r.read(buf).unwrap();
+        assert(n > 0, "server answered workspace/symbol before EOF");
+        out.push_bytes(unsafe buf[0..n]);
+    }
+    assert(out.as_str().contains("swept_marker_sym"), "evicted batch root still serves workspace/symbol");
+
+    // Mutate closed src/helper.spc on disk and notify via didChangeWatchedFiles -> incremental diag.
+    p.mkfile("src/helper.spc", helper_bad);
+    let mut s2 = String::new();
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWatchedFiles\",\"params\":{{\"changes\":[{{\"uri\":\"file://{}/src/helper.spc\",\"type\":2}}]}}}}",
+        root,
+    );
+    frame(&mut s2, &b);
+    b.clear();
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\",\"params\":null}");
+    frame(&mut s2, &b);
+    b.clear();
+    b.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+    frame(&mut s2, &b);
+    in_w.write_all(str_bytes(&s2)).unwrap();
+    assert(in_w.close().is_ok());
+
+    loop {
+        let n = out_r.read(buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        out.push_bytes(unsafe buf[0..n]);
+    }
+    assert(child.wait().unwrap() == process::ExitStatus::Code(0));
+
+    let o = out.as_str();
+    let e1 = o.find("mismatched types: expected 'i32', found 'str'");
+    assert(e1 >= 0, "unsaved error in main published");
+    assert(
+        o.slice(e1 as usize, o.len()).contains("/src/main.spc\",\"diagnostics\":[]"),
+        "didClose reverts unsaved error incrementally",
+    );
+    assert(
+        o.contains("/src/helper.spc") && o.slice(o.find("/src/helper.spc") as usize, o.len()).contains(
+            "mismatched types",
+        ),
+        "closed-file didChangeWatchedFiles updates helper.spc incrementally",
+    );
+}

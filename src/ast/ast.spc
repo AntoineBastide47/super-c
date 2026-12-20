@@ -3479,6 +3479,40 @@ extend<T: Copy> ChunkPool<T> {
 
 // usize MAX on every target width: the cast wraps the u64 value at the target's pointer width, so
 // a 32-bit target gets 0xFFFFFFFF instead of a truncated always-false 64-bit literal.
+fn repack_small_vec<T: Copy>(v: &mut Vector<T>) {
+    let n = v.len();
+    if n == 0 {
+        if v.capacity() != 0 {
+            *v = Vector::<T>::new();
+        }
+        return;
+    }
+    if n * sizeof(T) > 32640 {
+        return;
+    }
+    let mut nv = Vector::<T>::with_capacity(n);
+    for i in 0..n {
+        nv.push(*v.at(i));
+    }
+    *v = nv;
+}
+
+fn repack_small_map<K: Copy + Hash + Eq, V: Copy>(m: &mut Map<K, V>) {
+    let n = m.len();
+    if n == 0 {
+        if m.capacity() != 0 {
+            *m = Map::<K, V>::new();
+        }
+        return;
+    }
+    let mut nm = Map::<K, V>::new();
+    nm.reserve(n);
+    for k in m.keys() {
+        nm.insert(*k, *m.get(k).unwrap());
+    }
+    *m = nm;
+}
+
 const SV_UNFROZEN: usize = 0xFFFFFFFFFFFFFFFFu64 as usize;
 
 /// Flat storage with a frontier-only overflow arena. Serial (unfrozen): a plain Vector -- one
@@ -3597,10 +3631,25 @@ extend<T: Copy> SplitVec<T> {
         if self.split != SV_UNFROZEN {
             return;
         }
+        if self.ovf.len() == 0 && self.ovf.retained() != 0 {
+            self.ovf = ChunkPool::<T>::new();
+        }
         let n = self.base.len();
-        if self.base.capacity() > n + (n >> 3) + 16 {
+        if self.base.capacity() > n + 16 {
             self.base.shrink_to_fit();
         }
+    }
+
+    /// Reallocate small unfrozen storage (<= 32640 B) onto the calling thread's slabs to evacuate
+    /// abandoned worker slabs and fragmented active slabs after initial LSP compilation.
+    pub(package) fn repack_small(self: &mut Self) {
+        if self.split != SV_UNFROZEN {
+            return;
+        }
+        if self.ovf.len() == 0 && self.ovf.retained() != 0 {
+            self.ovf = ChunkPool::<T>::new();
+        }
+        repack_small_vec(&mut self.base);
     }
 
     @always_inline
@@ -4897,9 +4946,9 @@ extend Ast {
         self.seeds.truncate(w);
     }
 
-    /// LSP closed-module compaction: drop codegen-only / transient tables that no LSP query or
-    /// cross-module check reads once a module's bodies are released, and trim excess capacity
-    /// from the retained module-arena SplitVecs.
+    /// LSP closed-module compaction: drop codegen-only / transient tables and dead body-arena
+    /// side-table entries that no LSP query or cross-module check reads once a module's bodies
+    /// are released, and trim excess capacity from retained module-arena SplitVecs and vectors.
     pub(package) fn compact_closed(self: &mut Self) {
         self.scratch = Vector::<u32>::new();
         self.tlog = Vector::<u64>::new();
@@ -4929,6 +4978,218 @@ extend Ast {
         self.ob_guards = Vector::<GuardEnt>::new();
         self.call_lts = Vector::<u64>::new();
         self.call_lt_at = Map::<u64, u32>::new();
+        self.ghost_refs = Vector::<u64>::new();
+        self.ghost_types = Vector::<u64>::new();
+        if self.b.released {
+            if self.contracts.len() == 0 {
+                self.body_spans = Map::<u32, u64>::new();
+            } else if self.body_spans.len() != 0 {
+                let mut bs = Map::<u32, u64>::new();
+                for i in 0..self.contracts.len() {
+                    let c = *self.contracts.at(i);
+                    if c.expr != NODE_NONE && Ast::in_body(c.expr) {
+                        if let Some(v) = self.body_spans.get(&c.expr) {
+                            bs.insert(c.expr, *v);
+                        }
+                    }
+                    if c.owner != NODE_NONE && Ast::in_body(c.owner) {
+                        if let Some(v) = self.body_spans.get(&c.owner) {
+                            bs.insert(c.owner, *v);
+                        }
+                    }
+                }
+                self.body_spans = bs;
+            }
+            let mut ci = Map::<u32, u64>::new();
+            for k in self.call_info.keys() {
+                if !Ast::in_body(*k) {
+                    ci.insert(*k, *self.call_info.get(k).unwrap());
+                }
+            }
+            self.call_info = ci;
+            let mut om = Map::<u32, u64>::new();
+            for k in self.op_method.keys() {
+                if !Ast::in_body(*k) {
+                    om.insert(*k, *self.op_method.get(k).unwrap());
+                }
+            }
+            self.op_method = om;
+            let mut pv = Map::<u32, u64>::new();
+            for k in self.pat_vals.keys() {
+                if !Ast::in_body(*k) {
+                    pv.insert(*k, *self.pat_vals.get(k).unwrap());
+                }
+            }
+            self.pat_vals = pv;
+            let mut mk = Vector::<MonoUse>::new();
+            let mut m_max: usize = 0;
+            for i in 0..self.mono.len() {
+                let u = *self.mono.at(i);
+                if !Ast::in_body(u.node) && u.node as usize < self.mono_at.len() && self.mono_at[u.node as usize] == i as u32 + 1 {
+                    self.mono_at[u.node as usize] = mk.len() as u32 + 1;
+                    if u.node as usize + 1 > m_max {
+                        m_max = u.node as usize + 1;
+                    }
+                    mk.push(u);
+                }
+            }
+            self.mono = mk;
+            if self.mono.len() == 0 {
+                self.mono_at = Vector::<u32>::new();
+            } else {
+                self.mono.shrink_to_fit();
+                self.mono_at.truncate(m_max);
+                self.mono_at.shrink_to_fit();
+            }
+            let mut dk = Vector::<DynUse>::new();
+            let mut d_max: usize = 0;
+            for i in 0..self.dyn_uses.len() {
+                let u = *self.dyn_uses.at(i);
+                if !Ast::in_body(u.node) && u.node as usize < self.dyn_at.len() && self.dyn_at[u.node as usize] == i as u32 + 1 {
+                    self.dyn_at[u.node as usize] = dk.len() as u32 + 1;
+                    if u.node as usize + 1 > d_max {
+                        d_max = u.node as usize + 1;
+                    }
+                    dk.push(u);
+                }
+            }
+            self.dyn_uses = dk;
+            if self.dyn_uses.len() == 0 {
+                self.dyn_at = Vector::<u32>::new();
+            } else {
+                self.dyn_uses.shrink_to_fit();
+                self.dyn_at.truncate(d_max);
+                self.dyn_at.shrink_to_fit();
+            }
+            let mut rk = Vector::<DerefUse>::new();
+            let mut r_max: usize = 0;
+            for i in 0..self.deref_uses.len() {
+                let u = *self.deref_uses.at(i);
+                if !Ast::in_body(u.node) && u.node as usize < self.deref_at.len() && self.deref_at[u.node as usize] == i as u32 + 1 {
+                    self.deref_at[u.node as usize] = rk.len() as u32 + 1;
+                    if u.node as usize + 1 > r_max {
+                        r_max = u.node as usize + 1;
+                    }
+                    rk.push(u);
+                }
+            }
+            self.deref_uses = rk;
+            if self.deref_uses.len() == 0 {
+                self.deref_at = Vector::<u32>::new();
+            } else {
+                self.deref_uses.shrink_to_fit();
+                self.deref_at.truncate(r_max);
+                self.deref_at.shrink_to_fit();
+            }
+            let mut ck = Vector::<CoerceUse>::new();
+            let mut cm = Map::<u32, u32>::new();
+            for i in 0..self.coerces.len() {
+                let u = *self.coerces.at(i);
+                if !Ast::in_body(u.node) {
+                    if let Some(p) = self.coerce_at.get(&u.node) {
+                        if *p == i as u32 {
+                            cm.insert(u.node, ck.len() as u32);
+                            ck.push(u);
+                        }
+                    }
+                }
+            }
+            self.coerces = ck;
+            self.coerce_at = cm;
+            let mut bk = Vector::<BoundCall>::new();
+            let mut bm = Map::<u32, u32>::new();
+            for i in 0..self.bound_calls.len() {
+                let u = *self.bound_calls.at(i);
+                if !Ast::in_body(u.node) {
+                    if let Some(p) = self.bound_call_at.get(&u.node) {
+                        if *p == i as u32 {
+                            bm.insert(u.node, bk.len() as u32);
+                            bk.push(u);
+                        }
+                    }
+                }
+            }
+            self.bound_calls = bk;
+            self.bound_call_at = bm;
+            let mut sk = Vector::<SeqPatUse>::new();
+            let mut sm = Map::<u32, u32>::new();
+            for i in 0..self.seq_pats.len() {
+                let u = *self.seq_pats.at(i);
+                if !Ast::in_body(u.node) {
+                    if let Some(p) = self.seq_pat_at.get(&u.node) {
+                        if *p == i as u32 {
+                            sm.insert(u.node, sk.len() as u32);
+                            sk.push(u);
+                        }
+                    }
+                }
+            }
+            self.seq_pats = sk;
+            self.seq_pat_at = sm;
+            let mut mvk = Vector::<MatchViewUse>::new();
+            let mut mvm = Map::<u32, u32>::new();
+            for i in 0..self.match_views.len() {
+                let u = *self.match_views.at(i);
+                if !Ast::in_body(u.node) {
+                    if let Some(p) = self.match_view_at.get(&u.node) {
+                        if *p == i as u32 {
+                            mvm.insert(u.node, mvk.len() as u32);
+                            mvk.push(u);
+                        }
+                    }
+                }
+            }
+            self.match_views = mvk;
+            self.match_view_at = mvm;
+            let mut wk = Vector::<WideLit>::new();
+            for i in 0..self.wide_lits.len() {
+                let u = *self.wide_lits.at(i);
+                if !Ast::in_body(u.node) {
+                    wk.push(u);
+                }
+            }
+            self.wide_lits = wk;
+            self.coerces.shrink_to_fit();
+            self.bound_calls.shrink_to_fit();
+            self.seq_pats.shrink_to_fit();
+            self.match_views.shrink_to_fit();
+            self.wide_lits.shrink_to_fit();
+        }
+        self.attrs.shrink_to_fit();
+        self.attr_vals.shrink_to_fit();
+        self.metas.shrink_to_fit();
+        self.custom_attrs.shrink_to_fit();
+        self.lifetime_decls.shrink_to_fit();
+        self.where_bounds.shrink_to_fit();
+        self.contracts.shrink_to_fit();
+        self.seeds.shrink_to_fit();
+        if self.method_refs.len() > 1 {
+            self.method_refs.sort_by(
+                |a: &MethodRef, b: &MethodRef| {
+                    if a.owner != b.owner {
+                        return pick(a.owner < b.owner, -1, 1);
+                    }
+                    if a.callee.module != b.callee.module {
+                        return pick(a.callee.module < b.callee.module, -1, 1);
+                    }
+                    if a.callee.node != b.callee.node {
+                        return pick(a.callee.node < b.callee.node, -1, 1);
+                    }
+                    return 0;
+                },
+            );
+            let mut mw: usize = 1;
+            for i in 1..self.method_refs.len() {
+                let prev = *self.method_refs.at(mw - 1);
+                let cur = *self.method_refs.at(i);
+                if cur.owner != prev.owner || cur.callee.module != prev.callee.module || cur.callee.node != prev.callee.node {
+                    self.method_refs.set(mw, cur);
+                    mw += 1;
+                }
+            }
+            self.method_refs.truncate(mw);
+        }
+        self.method_refs.shrink_to_fit();
         self.nodes.shrink_to_fit();
         self.ext.shrink_to_fit();
         self.children.shrink_to_fit();
@@ -4936,14 +5197,58 @@ extend Ast {
         self.types.shrink_to_fit();
     }
 
-    /// Additional compaction for a finished workspace-batch module (never incrementally recompiled).
-    pub(package) fn compact_batch(self: &mut Self) {
-        self.compact_closed();
-        self.method_refs = Vector::<MethodRef>::new();
-        self.bc_sites = Vector::<NodeId>::new();
-        self.bc_errs = Vector::<BcErr>::new();
-        self.bc_cuts = Vector::<BcCut>::new();
-        self.bc_names = Vector::<u64>::new();
+    /// Evacuate small (<= 32640 B) retained buffers and maps from abandoned worker slabs and
+    /// fragmented compile-time slabs onto densely packed main-thread slabs.
+    pub(package) fn repack_small(self: &mut Self) {
+        self.nodes.repack_small();
+        self.ext.repack_small();
+        self.children.repack_small();
+        self.resolutions.repack_small();
+        self.types.repack_small();
+        repack_small_vec(&mut self.mono);
+        repack_small_vec(&mut self.mono_at);
+        repack_small_vec(&mut self.method_refs);
+        repack_small_vec(&mut self.wide_lits);
+        repack_small_vec(&mut self.coerces);
+        repack_small_vec(&mut self.bound_calls);
+        repack_small_vec(&mut self.seq_pats);
+        repack_small_vec(&mut self.match_views);
+        repack_small_vec(&mut self.dyn_uses);
+        repack_small_vec(&mut self.dyn_at);
+        repack_small_vec(&mut self.deref_uses);
+        repack_small_vec(&mut self.deref_at);
+        repack_small_vec(&mut self.attrs);
+        repack_small_vec(&mut self.attr_vals);
+        repack_small_vec(&mut self.metas);
+        repack_small_vec(&mut self.custom_attrs);
+        repack_small_vec(&mut self.lifetime_decls);
+        repack_small_vec(&mut self.where_bounds);
+        repack_small_vec(&mut self.contracts);
+        repack_small_vec(&mut self.assert_fns);
+        repack_small_vec(&mut self.seeds);
+        repack_small_vec(&mut self.gen_field_refs);
+        repack_small_vec(&mut self.gen_method_refs);
+        repack_small_vec(&mut self.annotated_queries);
+        repack_small_vec(&mut self.soa_col_projs);
+        repack_small_vec(&mut self.soa_elems);
+        repack_small_vec(&mut self.soa_fors);
+        repack_small_vec(&mut self.caller_loc_calls);
+        repack_small_vec(&mut self.mono_live);
+        repack_small_map(&mut self.coerce_at);
+        repack_small_map(&mut self.bound_call_at);
+        repack_small_map(&mut self.seq_pat_at);
+        repack_small_map(&mut self.match_view_at);
+        repack_small_map(&mut self.attr_ix);
+        repack_small_map(&mut self.lifetime_at);
+        repack_small_map(&mut self.member_of);
+        repack_small_map(&mut self.ghost_at);
+        repack_small_map(&mut self.ghost_field);
+        repack_small_map(&mut self.contract_at);
+        repack_small_map(&mut self.call_info);
+        repack_small_map(&mut self.path_bindings);
+        repack_small_map(&mut self.op_method);
+        repack_small_map(&mut self.pat_vals);
+        repack_small_map(&mut self.body_spans);
     }
 
     /// Free the whole module's syntax (`Package::release_syntax`): its arenas, side tables and type pool. The

@@ -29,7 +29,10 @@ parallel item-level type checking (`driver::sched::Jobs`).
 4. Borrow check: mark module items `IrReady`.
 5. `finalize` (on demand): build full final ranges + `sig_hash` for `SC_ITEM_STATS` and tests.
 
-The LSP opens the index for readiness states and `item_of` without building component ranges.
+Initial LSP compiles build the schedule graph for item-parallel typechecking
+(`driver::emit::lsp_typecheck_stage`), then drop compile-only schedule graph arrays after
+borrowck (`lsp::analysis::trim_lsp_sched`) while keeping item keys, node ranges, readiness
+states, and result-attributability verdicts.
 
 ## Edges
 

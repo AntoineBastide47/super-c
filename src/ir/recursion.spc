@@ -54,13 +54,26 @@ const REP_CHAIN: u32 = 1;
 const REP_NONE: u32 = 2;
 const REP_BLOCK: u32 = 3;
 
-/// One point of a summarized body.
+/// One point of a summarized body. For `PK_CALL`, `succ_start` holds its single successor point
+/// directly (`NONE` when none) so calls consume no `Sums.succ` entries. `kind_len` packs `kind` in
+/// the top 2 bits and `succ_len` in the low 30 bits.
 pub(package) struct Point {
     pub(package) callee: DefId, // PK_CALL: the function called
     pub(package) span: tok::Span, // PK_CALL: the call
-    pub(package) succ_start: u32, // its successors in `Sums.succ`, as points of its function
-    pub(package) succ_len: u32,
-    pub(package) kind: u8,
+    pub(package) succ_start: u32, // PK_BRANCH: start in `Sums.succ`; PK_CALL: direct successor or NONE
+    pub(package) kind_len: u32, // (kind << 30) | succ_len
+}
+
+extend Point {
+    @always_inline
+    pub(package) const fn kind(self: &Self) u8 {
+        return (self.kind_len >> 30) as u8;
+    }
+
+    @always_inline
+    pub(package) const fn succ_len(self: &Self) u32 {
+        return self.kind_len & 0x3FFFFFFF;
+    }
 }
 
 /// The summary of one function's body.
@@ -69,6 +82,8 @@ pub(package) struct FnSum {
     pub(package) first: u32, // its points in `Sums.points`
     pub(package) count: u32,
     pub(package) entry: u32, // the point its paths reach first, NONE when none reaches one
+    pub(package) extra_start: u32, // distinct callees pruned behind a PK_END-collapsed branch (SCC edges)
+    pub(package) extra_count: u32,
 }
 
 /// The summaries of one module's functions.
@@ -76,17 +91,49 @@ pub(package) struct Sums {
     pub(package) fns: Vector<FnSum>,
     pub(package) points: Vector<Point>,
     pub(package) succ: Vector<u32>,
+    pub(package) extra: Vector<DefId>,
 }
 
 extend Sums {
     pub(package) fn new() Sums {
-        return Sums { fns: Vector::<FnSum>::new(), points: Vector::<Point>::new(), succ: Vector::<u32>::new() };
+        return Sums {
+            fns: Vector::<FnSum>::new(),
+            points: Vector::<Point>::new(),
+            succ: Vector::<u32>::new(),
+            extra: Vector::<DefId>::new(),
+        };
     }
 
     /// Heap bytes held (capacity).
     pub(package) const fn retained_bytes(self: &Self) usize {
-        return self.fns.capacity() * sizeof(FnSum) + self.points.capacity() * sizeof(Point) + self.succ.capacity() * 4;
+        return self.fns.capacity() * sizeof(FnSum) + self.points.capacity() * sizeof(Point) + self.succ.capacity() * 4 + self.extra.capacity() * sizeof(DefId);
     }
+
+    /// Reallocate small (<= 32640 B) buffers onto packed slabs after borrowck finishes.
+    pub(package) fn repack_small(self: &mut Self) {
+        repack_vec_r(&mut self.fns);
+        repack_vec_r(&mut self.points);
+        repack_vec_r(&mut self.succ);
+        repack_vec_r(&mut self.extra);
+    }
+}
+
+fn repack_vec_r<T: Copy>(v: &mut Vector<T>) {
+    let n = v.len();
+    if n == 0 {
+        if v.capacity() != 0 {
+            *v = Vector::<T>::new();
+        }
+        return;
+    }
+    if n * sizeof(T) > 32640 {
+        return;
+    }
+    let mut nv = Vector::<T>::with_capacity(n);
+    for i in 0..n {
+        nv.push(*v.at(i));
+    }
+    *v = nv;
 }
 
 /// The language server's recursion state of a package: per module, the summaries of its last borrow
@@ -135,6 +182,10 @@ extend Summarizer {
 
     /// The summaries added since the last take.
     pub(package) fn take(self: &mut Self) Sums {
+        self.out.fns.shrink_to_fit();
+        self.out.points.shrink_to_fit();
+        self.out.succ.shrink_to_fit();
+        self.out.extra.shrink_to_fit();
         return replace(&mut self.out, Sums::new());
     }
 
@@ -225,11 +276,132 @@ extend Summarizer {
                 cur = self.next[cur as usize];
             }
         }
+        // Collapse trivial branches whose arms all reach the same target (e.g. `if`/`for` blocks
+        // containing no reported call or end) into passing blocks, then re-resolve chains.
+        for _ in 0..8 {
+            let mut collapsed = false;
+            for k in 0..nb {
+                if self.role[k] != PK_BRANCH {
+                    continue;
+                }
+                let t = &b.block(k as u32).term;
+                let self_r = REP_BLOCK + k as u32;
+                let mut uniq = REP_UNSET;
+                let mut diff = false;
+                for i in 0..t.sw_len {
+                    let v = self.rep[(b.switch_pair((t.sw_start + i) as usize) & 0xFFFFFFFFu64) as usize];
+                    if v == self_r {
+                        continue;
+                    }
+                    if uniq == REP_UNSET {
+                        uniq = v;
+                    } else if uniq != v {
+                        diff = true;
+                        break;
+                    }
+                }
+                if !diff {
+                    let v = self.rep[t.t0 as usize];
+                    if v != self_r {
+                        if uniq == REP_UNSET {
+                            uniq = v;
+                        } else if uniq != v {
+                            diff = true;
+                        }
+                    }
+                }
+                if !diff {
+                    collapsed = true;
+                    if uniq == REP_UNSET || uniq == REP_NONE {
+                        self.role.set(k, R_DEAD);
+                    } else {
+                        self.role.set(k, R_PASS);
+                        self.next.set(k, uniq - REP_BLOCK);
+                    }
+                }
+            }
+            if !collapsed {
+                break;
+            }
+            for k in 0..nb {
+                self.rep.set(k, REP_UNSET);
+            }
+            for k in 0..nb {
+                if self.rep[k] != REP_UNSET {
+                    continue;
+                }
+                let mut cur = k as u32;
+                let mut r = REP_NONE;
+                loop {
+                    let s = self.rep[cur as usize];
+                    if s != REP_UNSET {
+                        if s != REP_CHAIN {
+                            r = s;
+                        }
+                        break;
+                    }
+                    let role = self.role[cur as usize];
+                    if role != R_PASS {
+                        if role != R_DEAD {
+                            r = REP_BLOCK + cur;
+                        }
+                        self.rep.set(cur as usize, r);
+                        break;
+                    }
+                    self.rep.set(cur as usize, REP_CHAIN);
+                    cur = self.next[cur as usize];
+                }
+                cur = k as u32;
+                while self.rep[cur as usize] == REP_CHAIN {
+                    self.rep.set(cur as usize, r);
+                    cur = self.next[cur as usize];
+                }
+            }
+        }
+        // Back-propagate PK_END through PK_BRANCH: any branch with an arm reaching PK_END without
+        // passing a call unconditionally ends the function once reached, so it collapses to PK_END.
+        // If the entry itself collapses to PK_END, the function always ends without crossing any
+        // reported call and needs no summary at all.
+        let mut collapsed_end = false;
+        for _ in 0..nb + 1 {
+            let mut changed = false;
+            for k in 0..nb {
+                if self.role[k] != PK_BRANCH {
+                    continue;
+                }
+                let t = &b.block(k as u32).term;
+                let mut hits_end = false;
+                for i in 0..t.sw_len {
+                    let v = self.rep[(b.switch_pair((t.sw_start + i) as usize) & 0xFFFFFFFFu64) as usize];
+                    if v != REP_NONE && self.role[(v - REP_BLOCK) as usize] == PK_END {
+                        hits_end = true;
+                        break;
+                    }
+                }
+                if !hits_end {
+                    let v = self.rep[t.t0 as usize];
+                    if v != REP_NONE && self.role[(v - REP_BLOCK) as usize] == PK_END {
+                        hits_end = true;
+                    }
+                }
+                if hits_end {
+                    self.role.set(k, PK_END);
+                    changed = true;
+                    collapsed_end = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let e = self.rep[b.entry as usize];
+        if e != REP_NONE && self.role[(e - REP_BLOCK) as usize] == PK_END {
+            return;
+        }
         // Number the points reachable from the entry, breadth first; each is queued once.
         let first = self.out.points.len() as u32;
         self.queue.truncate(0);
         let mut entry = NONE;
-        let e = self.rep[b.entry as usize];
         if e != REP_NONE {
             entry = 0;
             self.at.set((e - REP_BLOCK) as usize, 1);
@@ -244,42 +416,106 @@ extend Summarizer {
             let mut pt = Point {
                 callee: DefId { module: 0, node: NODE_NONE },
                 span: tok::Span::empty(),
-                succ_start: self.out.succ.len() as u32,
-                succ_len: 0,
-                kind: role,
+                succ_start: NONE,
+                kind_len: role as u32 << 30,
             };
             if role == R_SELF {
-                pt.kind = PK_CALL;
+                pt.kind_len = PK_CALL as u32 << 30;
                 pt.callee = b.owner;
                 pt.span = t.span;
             } else if role == PK_CALL {
                 pt.callee = t.callee;
                 pt.span = t.span;
-                self.succ_to(t.t0);
+                pt.succ_start = self.succ_one(t.t0);
             } else if role == PK_BRANCH {
+                let s0 = self.out.succ.len() as u32;
+                pt.succ_start = s0;
                 for i in 0..t.sw_len {
-                    self.succ_to((b.switch_pair((t.sw_start + i) as usize) & 0xFFFFFFFFu64) as u32);
+                    self.succ_to_dedup((b.switch_pair((t.sw_start + i) as usize) & 0xFFFFFFFFu64) as u32, s0);
                 }
-                self.succ_to(t.t0);
+                self.succ_to_dedup(t.t0, s0);
+                let slen = self.out.succ.len() as u32 - s0;
+                pt.kind_len = PK_BRANCH as u32 << 30 | slen;
             }
-            pt.succ_len = self.out.succ.len() as u32 - pt.succ_start;
             self.out.points.push(pt);
         }
-        self.out.fns.push(FnSum { node: b.owner.node, first: first, count: self.queue.len() as u32, entry: entry });
+        // Preserve static SCC edges for calls pruned behind a PK_END-collapsed branch.
+        let ex0 = self.out.extra.len() as u32;
+        if collapsed_end {
+            let p_end = self.out.points.len();
+            for k in 0..nb {
+                if self.at[k] != 0 {
+                    continue;
+                }
+                let role = self.role[k];
+                let cal = if role == R_SELF {
+                    b.owner
+                } else if role == PK_CALL {
+                    b.block(k as u32).term.callee
+                } else {
+                    continue;
+                };
+                let mut dup = false;
+                for pi in first as usize..p_end {
+                    let pp = self.out.points.at(pi);
+                    if pp.kind() == PK_CALL && pp.callee.module == cal.module && pp.callee.node == cal.node {
+                        dup = true;
+                        break;
+                    }
+                }
+                if !dup {
+                    for ei in ex0 as usize..self.out.extra.len() {
+                        let ex = *self.out.extra.at(ei);
+                        if ex.module == cal.module && ex.node == cal.node {
+                            dup = true;
+                            break;
+                        }
+                    }
+                }
+                if !dup {
+                    self.out.extra.push(cal);
+                }
+            }
+        }
+        let ex_cnt = self.out.extra.len() as u32 - ex0;
+        self.out.fns.push(
+            FnSum {
+                node: b.owner.node,
+                first: first,
+                count: self.queue.len() as u32,
+                entry: entry,
+                extra_start: ex0,
+                extra_count: ex_cnt,
+            },
+        );
     }
 
-    // Record block `blk` as a successor of the point being built, numbering its point first.
-    fn succ_to(self: &mut Self, blk: u32) {
+    // Number `blk` if reachable and return its local point id, or NONE.
+    fn succ_one(self: &mut Self, blk: u32) u32 {
         let v = self.rep[blk as usize];
         if v == REP_NONE {
-            return;
+            return NONE;
         }
         let r = (v - REP_BLOCK) as usize;
         if self.at[r] == 0 {
             self.queue.push(r as u32);
             self.at.set(r, self.queue.len() as u32);
         }
-        self.out.succ.push(self.at[r] - 1);
+        return self.at[r] - 1;
+    }
+
+    // Record block `blk` as a branch successor if not already present in `succ[s0..]`.
+    fn succ_to_dedup(self: &mut Self, blk: u32, s0: u32) {
+        let id = self.succ_one(blk);
+        if id == NONE {
+            return;
+        }
+        for i in s0 as usize..self.out.succ.len() {
+            if self.out.succ[i] == id {
+                return;
+            }
+        }
+        self.out.succ.push(id);
     }
 }
 
@@ -507,9 +743,9 @@ fn call_ends(p: &loader::Package, t: &ir::Terminator) bool {
 }
 
 // The name of index item `item`.
-const fn item_name(p: &loader::Package, item: u32) str {
+fn item_name(p: &loader::Package, item: u32) str {
     let it = *p.idx().items.at(item as usize);
-    return p.modules.at(it.module as usize).source.as_str().slice(it.start as usize, (it.start + it.len) as usize);
+    return p.source_of(it.module as usize).slice(it.start as usize, (it.start + it.len) as usize);
 }
 
 // Does call point `a` come before call point `b` in source order (then by callee, so the choice never
@@ -733,13 +969,25 @@ extend Recur {
     fn link(self: &mut Recur, sums: &Vector<Sums>) {
         for f in 0..self.members.len() {
             self.members[f].edge_start = self.edges.len() as u32;
+            let m = self.members[f].module as usize;
             let fs = self.fsum(sums, f as u32);
             for x in 0..fs.count {
                 let pt = self.point(sums, f as u32, x);
-                if pt.kind != PK_CALL {
+                if pt.kind() != PK_CALL {
                     continue;
                 }
                 let g = self.member_of(pt.callee);
+                if g == NONE {
+                    continue;
+                }
+                self.edges.push(g);
+                if g == f as u32 {
+                    self.members[f].cyclic = true;
+                }
+            }
+            let ex = &sums.at(m).extra;
+            for ei in fs.extra_start..fs.extra_start + fs.extra_count {
+                let g = self.member_of(*ex.at(ei as usize));
                 if g == NONE {
                     continue;
                 }
@@ -849,8 +1097,15 @@ extend Recur {
 
     // Queue the successors of point `pt` of member `f`.
     fn visit_succ(self: &mut Recur, sums: &Vector<Sums>, f: u32, pt: &Point) {
+        if pt.kind() == PK_CALL {
+            if pt.succ_start != NONE {
+                self.visit(f, pt.succ_start);
+            }
+            return;
+        }
         let m = self.members[f as usize].module as usize;
-        for i in 0..pt.succ_len {
+        let n = pt.succ_len();
+        for i in 0..n {
             let x = sums.at(m).succ[(pt.succ_start + i) as usize];
             self.visit(f, x);
         }
@@ -906,9 +1161,9 @@ extend Recur {
                 continue;
             }
             let pt = self.point(sums, f, x);
-            if pt.kind == PK_END {
+            if pt.kind() == PK_END {
                 self.finish(sums, f);
-            } else if pt.kind == PK_CALL {
+            } else if pt.kind() == PK_CALL {
                 let g = self.member_in(pt.callee, c);
                 if g == NONE || self.members[g as usize].ends {
                     self.visit_succ(sums, f, &pt);
@@ -980,7 +1235,7 @@ extend Recur {
                 );
             }
             if errs.errors.len() != 0 {
-                errs.finalize(&p.modules.at(m as usize).source, &p.modules.at(m as usize).file);
+                errs.finalize(p.source_of(m as usize), &p.modules.at(m as usize).file);
                 out.push(Report { module: m, errs: errs });
             }
         }

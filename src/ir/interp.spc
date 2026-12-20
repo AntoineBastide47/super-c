@@ -1418,11 +1418,12 @@ extend Interp {
         return (lay::target_for(self.p().arch).ptr * 8) as i32;
     }
 
-    const fn src_of<'a>(self: &Self, m: ModuleId) str<'a> {
-        return self.p().modules.at(m as usize).source.as_str();
+    fn src_of<'a>(self: &Self, m: ModuleId) str<'a> {
+        let s = self.p().source_of(m as usize);
+        return unsafe str::from_raw(s.ptr(), s.len());
     }
 
-    const fn span_is(self: &Self, m: ModuleId, s: tok::Span, lit: str) bool {
+    fn span_is(self: &Self, m: ModuleId, s: tok::Span, lit: str) bool {
         let n = lit.len();
         if (s.end - s.start) as usize != n {
             return false;
@@ -3844,7 +3845,7 @@ extend Interp {
         }
         let a = self.p().module_ast_const(m);
         let ok = !a.b.released && a.b.types.len() >= a.b.nodes.len();
-        if !ok {
+        if !ok && !self.lint_on {
             self.note_missing(m);
         }
         return ok;
@@ -18385,7 +18386,7 @@ fn ann_item_name(p: &loader::Package, dm: ModuleId, owner: NodeId) str {
         return "";
     }
     let sp = da.at_const(nid).as_data.name.text;
-    return p.modules[dm as usize].source.as_str().slice(sp.start as usize, sp.end as usize);
+    return p.source_of(dm as usize).slice(sp.start as usize, sp.end as usize);
 }
 
 const fn ann_entry_lt(p: &loader::Package, a: &AnnEntry, b: &AnnEntry) bool {

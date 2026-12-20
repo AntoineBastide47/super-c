@@ -697,6 +697,16 @@ const THREAD_SUSPEND_RESUME: u32 = 2;
 @platform(windows)
 const THREAD_GET_CONTEXT: u32 = 8;
 @platform(windows)
+const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+@platform(windows)
+const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x00000002;
+@platform(windows)
+const TIMER_ALL_ACCESS: u32 = 0x001F0003;
+@platform(windows)
+const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+@platform(windows)
+const WIN_MAX_THREADS: usize = 64;
+@platform(windows)
 const CONTEXT_CONTROL_X64: u32 = 0x00100001;
 @platform(windows)
 const CONTEXT_INTEGER_X64: u32 = 0x00100002;
@@ -721,12 +731,26 @@ struct ThreadEntry32 {
 @platform(windows)
 extern "C" {
     fn GetCurrentProcessId() u32;
+    fn GetCurrentProcess() *mut void;
     fn GetCurrentThreadId() u32;
+    fn GetCurrentThread() *mut void;
+    fn DuplicateHandle(
+        src_proc: *mut void,
+        src_h: *mut void,
+        dst_proc: *mut void,
+        dst_h: *mut *mut void,
+        access: u32,
+        inherit: i32,
+        options: u32,
+    ) i32;
+    fn SetThreadPriority(h: *mut void, pri: i32) i32;
     fn GetModuleHandleA(name: *const char) usize;
     fn CreateThread(sa: *mut void, stack: usize, start: fn(*mut void) u32, arg: *mut void, flags: u32, tid: *mut u32) *mut void;
     fn WaitForSingleObject(h: *mut void, ms: u32) u32;
     fn CloseHandle(h: *mut void) i32;
     fn Sleep(ms: u32);
+    fn CreateWaitableTimerExW(sa: *mut void, name: *const u16, flags: u32, access: u32) *mut void;
+    fn SetWaitableTimer(h: *mut void, due: *const i64, period: i32, comp: *mut void, arg: *mut void, resume: i32) i32;
     fn CreateToolhelp32Snapshot(flags: u32, pid: u32) *mut void;
     fn Thread32First(snap: *mut void, te: *mut ThreadEntry32) i32;
     fn Thread32Next(snap: *mut void, te: *mut ThreadEntry32) i32;
@@ -734,10 +758,18 @@ extern "C" {
     fn SuspendThread(h: *mut void) u32;
     fn ResumeThread(h: *mut void) u32;
     fn GetThreadContext(h: *mut void, ctx: *mut void) i32;
+    fn QueryThreadCycleTime(h: *mut void, cycles: *mut u64) i32;
+    fn VirtualQuery(addr: *const void, buf: *mut void, len: usize) usize;
 }
 
 @platform(windows)
 static mut WIN_THREAD: *mut void = null;
+@platform(windows)
+static mut WIN_MAIN_HANDLE: *mut void = null;
+@platform(windows)
+static mut WIN_MAIN_TID: u32 = 0;
+@platform(windows)
+static mut WIN_READY: i32 = 0;
 
 @platform(windows)
 @arch(x86_64)
@@ -782,90 +814,271 @@ fn win_get_regs(h: *mut void, pc: &mut u64, fp: &mut usize, sp: &mut usize, lr: 
 }
 
 @platform(windows)
+fn win_refresh_threads(
+    my_pid: u32,
+    my_tid: u32,
+    tids: &mut [u32; 64],
+    handles: &mut [*mut void; 64],
+    cycles: &mut [u64; 64],
+    count: &mut usize,
+) {
+    let snap = unsafe CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if snap as usize == INVALID_HANDLE || snap == null {
+        return;
+    }
+    let mut seen: [u8; 64] = [0; 64];
+    let mut te = ThreadEntry32 {
+        dw_size: sizeof(ThreadEntry32) as u32,
+        cnt_usage: 0,
+        th32_thread_id: 0,
+        th32_owner_process_id: 0,
+        tp_base_pri: 0,
+        tp_delta_pri: 0,
+        dw_flags: 0,
+    };
+    let access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION;
+    if unsafe Thread32First(snap, &mut te) != 0 {
+        loop {
+            if te.th32_owner_process_id == my_pid && te.th32_thread_id != my_tid {
+                let mut found: usize = WIN_MAX_THREADS;
+                for i in 0..*count {
+                    if tids[i] == te.th32_thread_id {
+                        seen[i] = 1;
+                        found = i;
+                        break;
+                    }
+                }
+                if found == WIN_MAX_THREADS && *count < WIN_MAX_THREADS {
+                    let th = unsafe OpenThread(access, 0, te.th32_thread_id);
+                    if th != null {
+                        let mut cyc: u64 = 0;
+                        let _ = unsafe QueryThreadCycleTime(th, &mut cyc);
+                        let idx = *count;
+                        tids[idx] = te.th32_thread_id;
+                        handles[idx] = th;
+                        cycles[idx] = cyc;
+                        seen[idx] = 1;
+                        *count = idx + 1;
+                    }
+                }
+            }
+            te.dw_size = sizeof(ThreadEntry32) as u32;
+            if unsafe Thread32Next(snap, &mut te) == 0 {
+                break;
+            }
+        }
+    }
+    let _ = unsafe CloseHandle(snap);
+    // Drop handles for threads that exited since the last snapshot.
+    let mut i: usize = 0;
+    while i < *count {
+        if seen[i] == 0 {
+            let _ = unsafe CloseHandle(handles[i]);
+            let last = *count - 1;
+            tids[i] = tids[last];
+            handles[i] = handles[last];
+            cycles[i] = cycles[last];
+            seen[i] = seen[last];
+            handles[last] = null;
+            *count = last;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+@platform(windows)
 fn win_sampler_main(_arg: *mut void) u32 {
+    let _ = unsafe SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     let my_pid = unsafe GetCurrentProcessId();
     let my_tid = unsafe GetCurrentThreadId();
+    let hz = unsafe SP_HZ;
     let max_d = unsafe SP_MAX_DEPTH;
-    let ms = (1000u64 / unsafe SP_HZ).max(1) as u32;
+    let ms = (1000u64 / hz).max(1) as u32;
+    // High-resolution waitable timer (~0.5-1 ms on Win10 1803+) avoids the 15.6 ms `Sleep(1)` tick.
+    let timer = unsafe CreateWaitableTimerExW(null, null, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    let period_100ns: i64 = -((10000000u64 / hz).max(1000) as i64);
     let mut frames: [u64; 32] = [0; 32];
+    let mut tids: [u32; 64] = [0; 64];
+    let mut handles: [*mut void; 64] = [null as *mut void; 64];
+    let mut cycles: [u64; 64] = [0; 64];
+    let mut nthreads: usize = 0;
 
+    // Seed the main thread immediately from `WIN_MAIN_HANDLE` (duplicated in `platform_start`)
+    // without waiting on a slow system-wide `CreateToolhelp32Snapshot` before sampling begins.
+    let main_h = unsafe WIN_MAIN_HANDLE;
+    if main_h != null {
+        unsafe WIN_MAIN_HANDLE = null;
+        let mut cyc: u64 = 0;
+        let _ = unsafe QueryThreadCycleTime(main_h, &mut cyc);
+        tids[0] = unsafe WIN_MAIN_TID;
+        handles[0] = main_h;
+        cycles[0] = cyc;
+        nthreads = 1;
+    }
+    unsafe atomic_store_i32(&mut WIN_READY, 1, RELEASE);
+
+    let mut first = true;
+    let mut tick: u32 = 0;
     while unsafe atomic_load_i32(&SP_STOP, ACQUIRE) == 0 {
-        unsafe Sleep(ms);
+        if timer != null {
+            let due = if first {
+                first = false;
+                period_100ns / 2
+            } else {
+                period_100ns
+            };
+            if unsafe SetWaitableTimer(timer, &due, 0, null, null, 0) != 0 {
+                let _ = unsafe WaitForSingleObject(timer, 100);
+            } else {
+                unsafe Sleep(ms);
+            }
+        } else {
+            unsafe Sleep(ms);
+        }
         if unsafe atomic_load_i32(&SP_STOP, ACQUIRE) != 0 {
             break;
         }
-        let snap = unsafe CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if snap as usize == INVALID_HANDLE || snap == null {
-            continue;
+        tick += 1;
+        if nthreads == 0 || (tick & 15) == 0 {
+            win_refresh_threads(my_pid, my_tid, &mut tids, &mut handles, &mut cycles, &mut nthreads);
         }
-        let mut te = ThreadEntry32 {
-            dw_size: sizeof(ThreadEntry32) as u32,
-            cnt_usage: 0,
-            th32_thread_id: 0,
-            th32_owner_process_id: 0,
-            tp_base_pri: 0,
-            tp_delta_pri: 0,
-            dw_flags: 0,
-        };
-        if unsafe Thread32First(snap, &mut te) != 0 {
-            loop {
-                if te.th32_owner_process_id == my_pid && te.th32_thread_id != my_tid {
-                    let th = unsafe OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, te.th32_thread_id);
-                    if th != null {
-                        let mut depth: usize = 0;
-                        if unsafe SuspendThread(th) != 0xFFFFFFFFu32 {
-                            let mut pc: u64 = 0;
-                            let mut fp: usize = 0;
-                            let mut sp: usize = 0;
-                            let mut lr: u64 = 0;
-                            if win_get_regs(th, &mut pc, &mut fp, &mut sp, &mut lr) {
-                                if pc >= 0x10000 {
-                                    frames[0] = pc;
-                                    depth = 1;
-                                }
-                                let mut prev_fp = sp;
-                                while depth < max_d && fp >= prev_fp && fp - prev_fp <= 262144 && (fp & 7) == 0 {
-                                    let next_fp = unsafe *(fp as *const usize);
-                                    let ra = unsafe *((fp + 8) as *const u64);
-                                    if ra < 0x10000 {
-                                        break;
-                                    }
-                                    frames[depth] = ra - 1;
-                                    depth += 1;
-                                    if next_fp <= fp {
-                                        break;
-                                    }
-                                    prev_fp = fp;
-                                    fp = next_fp;
-                                }
-                            }
-                            let _ = unsafe ResumeThread(th);
+        let mut ti: usize = 0;
+        while ti < nthreads {
+            let th = handles[ti];
+            let mut depth: usize = 0;
+            let mut alive = true;
+            if unsafe SuspendThread(th) != 0xFFFFFFFFu32 {
+                // After `SuspendThread`, Windows has flushed the thread's `CycleTime`; require
+                // >= 50,000 retired cycles (~15 us) so idle thread-pool workers woken only by
+                // suspend/resume APC overhead are skipped.
+                let mut cyc: u64 = 0;
+                let has_cyc = unsafe QueryThreadCycleTime(th, &mut cyc) != 0;
+                let active = !has_cyc || cyc.wrapping_sub(cycles[ti]) >= 50000;
+                if has_cyc {
+                    cycles[ti] = cyc;
+                }
+                if active {
+                    let mut pc: u64 = 0;
+                    let mut fp: usize = 0;
+                    let mut sp: usize = 0;
+                    let mut lr: u64 = 0;
+                    if win_get_regs(th, &mut pc, &mut fp, &mut sp, &mut lr) {
+                        if pc >= 0x10000 {
+                            frames[0] = pc;
+                            depth = 1;
                         }
-                        let _ = unsafe CloseHandle(th);
-                        if depth > 0 {
-                            sp_record_stack(&frames[0], depth);
+                        // Query committed stack region containing `sp` (`MEMORY_BASIC_INFORMATION`: 48 bytes
+                        // on 64-bit Windows) so walking a non-FP frame cannot read past StackBase.
+                        let mut mbi: [u64; 6] = [0; 6];
+                        let mut whi = sp;
+                        if sp >= 0x10000 && unsafe VirtualQuery(sp as *const void, (&mut mbi[0]) as *mut u64, 48) >= 48 {
+                            let base = mbi[0] as usize;
+                            let rsize = mbi[3] as usize;
+                            let state = (mbi[4] & 0xffffffffu64) as u32;
+                            let prot = (mbi[4] >> 32) as u32;
+                            if state == 0x1000u32 && (prot & 0x101u32) == 0 {
+                                whi = base.wrapping_add(rsize);
+                            }
+                        }
+                        if lr >= 0x10000 && depth < max_d {
+                            let mut saved_ra: u64 = 0;
+                            if fp >= sp && fp + 16 <= whi && (fp & 7) == 0 {
+                                saved_ra = unsafe *((fp + 8) as *const u64);
+                            }
+                            if lr != saved_ra {
+                                frames[depth] = lr - 1;
+                                depth += 1;
+                            }
+                        }
+                        let mut prev_fp = sp;
+                        while depth < max_d && fp >= prev_fp && fp + 16 <= whi && fp - prev_fp <= 262144 && (fp & 7) == 0 {
+                            let next_fp = unsafe *(fp as *const usize);
+                            let ra = unsafe *((fp + 8) as *const u64);
+                            if ra < 0x10000 {
+                                break;
+                            }
+                            frames[depth] = ra - 1;
+                            depth += 1;
+                            if next_fp <= fp {
+                                break;
+                            }
+                            prev_fp = fp;
+                            fp = next_fp;
                         }
                     }
                 }
-                te.dw_size = sizeof(ThreadEntry32) as u32;
-                if unsafe Thread32Next(snap, &mut te) == 0 {
-                    break;
-                }
+                let _ = unsafe ResumeThread(th);
+            } else {
+                alive = false;
+            }
+            if depth > 0 {
+                sp_record_stack(&frames[0], depth);
+            }
+            if !alive {
+                let _ = unsafe CloseHandle(th);
+                let last = nthreads - 1;
+                tids[ti] = tids[last];
+                handles[ti] = handles[last];
+                cycles[ti] = cycles[last];
+                handles[last] = null;
+                nthreads = last;
+            } else {
+                ti += 1;
             }
         }
-        let _ = unsafe CloseHandle(snap);
+    }
+    for i in 0..nthreads {
+        if handles[i] != null {
+            let _ = unsafe CloseHandle(handles[i]);
+        }
+    }
+    if timer != null {
+        let _ = unsafe CloseHandle(timer);
     }
     return 0;
 }
 
 @platform(windows)
 fn platform_start() bool {
+    let access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION;
+    let mut main_h: *mut void = null;
+    let proc = unsafe GetCurrentProcess();
+    if unsafe DuplicateHandle(proc, GetCurrentThread(), proc, &mut main_h, access, 0, 0) != 0 {
+        let main_tid = unsafe GetCurrentThreadId();
+        unsafe WIN_MAIN_HANDLE = main_h;
+        unsafe WIN_MAIN_TID = main_tid;
+    } else {
+        unsafe WIN_MAIN_HANDLE = null;
+        unsafe WIN_MAIN_TID = 0;
+    }
+    unsafe atomic_store_i32(&mut WIN_READY, 0, RELEASE);
     let mut tid: u32 = 0;
     let h = unsafe CreateThread(null, 0, win_sampler_main, null, 0, &mut tid);
     if h == null {
+        let mh = unsafe WIN_MAIN_HANDLE;
+        if mh != null {
+            unsafe WIN_MAIN_HANDLE = null;
+            let _ = unsafe CloseHandle(mh);
+        }
         return false;
     }
+    let _ = unsafe SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
     unsafe WIN_THREAD = h;
+    // Wait briefly so the sampler thread is scheduled and holding `main`'s handle before short
+    // user workloads begin (prevents 0-sample runs under heavy CPU contention).
+    for i in 0..100 {
+        if unsafe atomic_load_i32(&WIN_READY, ACQUIRE) != 0 {
+            break;
+        }
+        unsafe Sleep(
+            if i < 16 {
+                0
+            } else {
+                1
+            },
+        );
+    }
     return true;
 }
 

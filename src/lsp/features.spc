@@ -182,7 +182,7 @@ pub(package) fn target_at(p: &loader::Package, mi: usize, off: u32) DefId {
 /// binding up to its type: capped so hover stays a one-liner-ish.
 pub(package) fn decl_signature(p: &loader::Package, d: DefId) String {
     let da = mod_ast(p, d.module as usize);
-    let src = p.modules.at(d.module as usize).source.as_str();
+    let src = p.source_of(d.module as usize);
     let n = da.at_const(d.node);
     let s = n.span.start;
     let mut e = n.span.end;
@@ -258,25 +258,130 @@ const fn next_line_start(src: str, le: usize) usize {
     return le + 1;
 }
 
-/// The contiguous `//`/`///` comment block sitting directly above the declaration (attribute lines
-/// between the comments and the item are skipped): the item's documentation. Comments are lexer
-// trivia, dropped before the AST, so hover recovers them straight from the defining module's source.
+// True when `pre` (trimmed text before `sp.start` on the declaration's own line) holds only
+// declaration-leading modifiers: inline `@attr[(...)]`, `pub`/`pub(package)`/`pub(module)`/`pub(read)`,
+// and `sealed`. Rejects mid-line nodes such as parameters inside `fn f(x: i32)`.
+const fn is_decl_prefix(pre: str) bool {
+    let mut i: usize = 0;
+    let n = pre.len();
+    while i < n {
+        while i < n && (pre[i] == b' ' || pre[i] == b'\t') {
+            i += 1;
+        }
+        if i >= n {
+            return true;
+        }
+        if pre[i] == b'@' {
+            i += 1;
+            let ns = i;
+            while i < n && (ltext::ident_byte(pre[i]) || pre[i] == b'.') {
+                i += 1;
+            }
+            if i == ns {
+                return false;
+            }
+            if i < n && pre[i] == b'(' {
+                let mut d: i32 = 0;
+                let mut in_str: u8 = 0;
+                while i < n {
+                    let c = pre[i];
+                    i += 1;
+                    if in_str != 0 {
+                        if c == b'\\' && i < n {
+                            i += 1;
+                        } else if c == in_str {
+                            in_str = 0;
+                        }
+                    } else if c == b'"' || c == b'\'' {
+                        in_str = c;
+                    } else if c == b'(' {
+                        d += 1;
+                    } else if c == b')' {
+                        d -= 1;
+                        if d == 0 {
+                            break;
+                        }
+                    }
+                }
+                if d != 0 {
+                    return false;
+                }
+            }
+        } else if pre.slice(i, n).starts_with("pub") {
+            i += 3;
+            if i < n && pre[i] == b'(' {
+                let mut j = i + 1;
+                while j < n && pre[j] != b')' {
+                    j += 1;
+                }
+                if j >= n {
+                    return false;
+                }
+                let inner = pre.slice(i + 1, j).trim();
+                if inner != "package" && inner != "module" && inner != "read" {
+                    return false;
+                }
+                i = j + 1;
+            } else if i < n && pre[i] != b' ' && pre[i] != b'\t' {
+                return false;
+            }
+        } else if pre.slice(i, n).starts_with("sealed") && (i + 6 == n || pre[i + 6] == b' ' || pre[i + 6] == b'\t') {
+            i += 6;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Net `( - )` parenthesis delta on one line, ignoring string/char literals and `//` comments.
+const fn line_paren_delta(line: str) i32 {
+    let mut d: i32 = 0;
+    let mut i: usize = 0;
+    let n = line.len();
+    let mut in_str: u8 = 0;
+    while i < n {
+        let c = line[i];
+        i += 1;
+        if in_str != 0 {
+            if c == b'\\' && i < n {
+                i += 1;
+            } else if c == in_str {
+                in_str = 0;
+            }
+        } else if c == b'/' && i < n && line[i] == b'/' {
+            break;
+        } else if c == b'"' || c == b'\'' {
+            in_str = c;
+        } else if c == b'(' {
+            d += 1;
+        } else if c == b')' {
+            d -= 1;
+        }
+    }
+    return d;
+}
+
+/// The contiguous `//`/`///` comment block sitting directly above the declaration (single- and
+/// multi-line attribute blocks between the comments and the item are skipped): the item's
+/// documentation. Comments are lexer trivia, dropped before the AST, so hover recovers them
+/// straight from the defining module's source.
 pub(package) fn decl_doc(p: &loader::Package, d: DefId) String {
     let da = mod_ast(p, d.module as usize);
-    let src = p.modules.at(d.module as usize).source.as_str();
+    let src = p.source_of(d.module as usize);
     let sp = da.at_const(d.node).span;
     if sp.start as usize > src.len() {
         return String::new();
     }
     let decl_ls = line_start_of(src, sp.start as usize);
-    // Only a declaration that STARTS its line owns the comment block above it: a parameter's node
-    // sits mid-line inside the fn header and must not inherit the function's docs. Item spans begin
-    // after their visibility keyword, so a lone `pub` prefix still counts as line-leading.
+    // Only a declaration that starts its line owns the comment block above it: a parameter's node
+    // sits mid-line inside the fn header and must not inherit the function's docs.
     let pre = src.slice(decl_ls, sp.start as usize).trim();
-    if pre.len() != 0 && pre != "pub" {
+    if !is_decl_prefix(pre) {
         return String::new();
     }
     let mut top = decl_ls;
+    let mut doc_end = decl_ls;
     let mut cur = decl_ls;
     while cur > 0 {
         let ple = prev_line_end(src, cur);
@@ -286,15 +391,41 @@ pub(package) fn decl_doc(p: &loader::Package, d: DefId) String {
             top = pls;
             cur = pls;
         } else if line.starts_with("@") {
-            // An attribute between the comments and the item.
+            // A single-line attribute between the comments and the item.
+            if top == decl_ls {
+                doc_end = pls;
+            }
             cur = pls;
+        } else if line.ends_with(")") || line.ends_with("),") {
+            // Possible closing line of a multi-line `@attr(...)` block: walk back to balanced `(`.
+            let mut bal = -line_paren_delta(line);
+            let mut a_cur = pls;
+            let mut ok = false;
+            while bal > 0 && a_cur > 0 {
+                let ape = prev_line_end(src, a_cur);
+                let aps = line_start_of(src, ape);
+                let aline = src.slice(aps, ape).trim();
+                bal -= line_paren_delta(aline);
+                a_cur = aps;
+                if bal == 0 {
+                    ok = aline.starts_with("@");
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            if top == decl_ls {
+                doc_end = a_cur;
+            }
+            cur = a_cur;
         } else {
             break;
         }
     }
     let mut out = String::new();
     let mut i = top;
-    while i < decl_ls {
+    while i < doc_end {
         let mut le = i;
         while le < src.len() && !is_eol(src[le]) {
             le += 1;
@@ -1045,7 +1176,7 @@ fn reflect_doc_md(d: &ReflectDoc) String {
 /// elsewhere.
 pub(package) fn reflect_hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
     let a = mod_ast(p, mi);
-    let src = p.modules.at(mi).source.as_str();
+    let src = p.source_of(mi);
     let id = node_at_or_before(a, off);
     if id == NODE_NONE {
         return None;
@@ -1187,7 +1318,7 @@ pub(package) fn attribute_hover(src: str, off: u32) Option<String> {
 /// when `off` is on none.
 fn spec_word_hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
     let a = mod_ast(p, mi);
-    let src = p.modules.at(mi).source.as_str();
+    let src = p.source_of(mi);
     let pos = off as usize;
     if pos >= src.len() || !ltext::ident_byte(src[pos]) {
         return None;
@@ -1330,7 +1461,7 @@ pub(package) fn keyword_hover(src: str, off: u32) Option<String> {
 /// else the expression's rendered type, then the resolved declaration's head. None when the position
 /// carries none of them.
 pub(package) fn hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
-    let src = p.modules.at(mi).source.as_str();
+    let src = p.source_of(mi);
     let ah = attribute_hover(src, off);
     if ah.is_some() {
         return ah;
@@ -1365,7 +1496,7 @@ pub(package) fn hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
     let d = target_at(p, mi, off);
     if t != TYPE_NONE {
         let mut buf = String::new();
-        let src = p.modules.at(mi).source.as_str();
+        let src = p.source_of(mi);
         // An interface name in a bound, a conformance or a `dyn` type: the interface instance with
         // its defaulted arguments (`Mul<Simd<T, N>>`), not the erased value type that records it.
         if d.node != NODE_NONE && a.type_at(t).kind == TypeKind::TYPE_DYN && mod_ast(p, d.module as usize).at_const(
@@ -1887,7 +2018,7 @@ const fn tok_cmp(a: &Tok, b: &Tok) i32 {
 /// declaration's own name (with the `declaration` modifier). Sorted by start offset.
 pub(package) fn semantic_tokens(p: &loader::Package, mi: usize) Vector<Tok> {
     let a = mod_ast(p, mi);
-    let src = p.modules.at(mi).source.as_str();
+    let src = p.source_of(mi);
     let par_range = p.sugar_item(loader::SugarItem::SI_PAR_RANGE);
     let mut out = Vector::<Tok>::new();
     let mut mc = MethodCache { mods: Vector::<u32>::new(), sets: Vector::<Vector<NodeId>>::new() };
@@ -2028,7 +2159,7 @@ const fn name_str(p: &loader::Package, m: usize, name_node: NodeId) str {
         return "";
     }
     let sp = a.at_const(name_node).as_data.name.text;
-    let src = p.modules.at(m).source.as_str();
+    let src = p.source_of(m);
     if sp.start > sp.end || sp.end as usize > src.len() {
         return "";
     }
@@ -2081,7 +2212,7 @@ fn comp_gen_fields(p: &loader::Package, req_mod: usize, a: &Ast, ty: TypeId, out
     if gi < 0 || !checker.gen_infos[gi as usize].ok {
         return;
     }
-    let src = p.modules.at(req_mod).source.as_str();
+    let src = p.source_of(req_mod);
     let nf = checker.gen_infos[gi as usize].fields.len();
     for i in 0..nf {
         let gf = checker.gen_infos[gi as usize].fields.at(i);
@@ -2125,7 +2256,7 @@ fn comp_gen_ext_methods(p: &loader::Package, req_mod: usize, a: &Ast, ty: TypeId
     if gi < 0 {
         return;
     }
-    let src = p.modules.at(req_mod).source.as_str();
+    let src = p.source_of(req_mod);
     let nm = checker.gen_ext_infos[gi as usize].methods.len();
     for i in 0..nm {
         let gm = checker.gen_ext_infos[gi as usize].methods.at(i);
@@ -2160,7 +2291,7 @@ fn comp_soa_fields(p: &loader::Package, req_mod: usize, a: &Ast, elem_ty: TypeId
     if da.at_const(dn).kind != NodeKind::NODE_STRUCT || da.ext_agg(dn).is_union {
         return;
     }
-    let src = p.modules.at(dm).source.as_str();
+    let src = p.source_of(dm);
     let members = da.ext(dn).aggregate.members;
     for i in 0..members.len {
         let mid = da.list(members)[i as usize];
@@ -2679,7 +2810,7 @@ pub(package) fn complete_custom_attributes(p: &loader::Package, mi: usize, out: 
         if a.at_const(iid).kind != NodeKind::NODE_IMPORT {
             continue;
         }
-        let path = loader::join_parts(a, &p.modules.at(mi).source, a.at_const(iid).as_data.import_decl.path, "::");
+        let path = loader::join_parts(a, p.source_of(mi), a.at_const(iid).as_data.import_decl.path, "::");
         let target = p.find_in(mi as ModuleId, &path);
         if target >= 0 {
             visible[target as usize] = true;
@@ -2777,7 +2908,7 @@ pub(package) fn complete_interfaces(p: &loader::Package, mi: usize) Vector<CompI
         if a.at_const(iid).kind != NodeKind::NODE_IMPORT {
             continue;
         }
-        let path = loader::join_parts(a, &p.modules.at(mi).source, a.at_const(iid).as_data.import_decl.path, "::");
+        let path = loader::join_parts(a, p.source_of(mi), a.at_const(iid).as_data.import_decl.path, "::");
         let target = p.find_in(mi as ModuleId, &path);
         if target >= 0 {
             visible[target as usize] = true;
@@ -2818,7 +2949,7 @@ pub(package) fn complete_labels(p: &loader::Package, mi: usize, off: u32) Vector
         return out;
     }
     let a = mod_ast(p, mi);
-    let src = p.modules.at(mi).source.as_str();
+    let src = p.source_of(mi);
     let n = a.nnodes();
     for i0 in 1..n {
         let i = a.nth_id(i0);
@@ -2906,7 +3037,7 @@ pub(package) fn document_symbols(p: &loader::Package, mi: usize, detail: bool) V
         return out;
     }
     let a = mod_ast(p, mi);
-    let src = p.modules.at(mi).source.as_str();
+    let src = p.source_of(mi);
     let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
         let iid = a.list(items)[i as usize];
@@ -2992,7 +3123,7 @@ pub(package) struct WsSym {
 }
 
 // Case-insensitive substring match (an empty query matches everything).
-const fn fuzzy_has(name: str, q: str) bool {
+pub(package) const fn fuzzy_has(name: str, q: str) bool {
     if q.len() == 0 {
         return true;
     }
@@ -3090,7 +3221,7 @@ fn generic_decl_named(p: &loader::Package, mi: usize, qual: str, name: str) DefI
             if name_str(p, mi, nm) != qual {
                 continue;
             }
-            let path = loader::join_parts(a, &p.modules.at(mi).source, parts, "::");
+            let path = loader::join_parts(a, p.source_of(mi), parts, "::");
             let target = p.find_in(mi as ModuleId, &path);
             if target >= 0 {
                 mods.push(target as usize);
@@ -3126,7 +3257,7 @@ const TARG_SCAN: usize = 1024;
 /// the active one. Read from the text, so a list still being typed is found. None outside one, or
 /// when the name before `<` names no generic declaration.
 pub(package) fn type_args_help(p: &loader::Package, mi: usize, off: u32) Option<SigInfo> {
-    let src = p.modules.at(mi).source.as_str();
+    let src = p.source_of(mi);
     if off as usize > src.len() {
         return None;
     }
@@ -3199,7 +3330,7 @@ pub(package) fn type_args_help(p: &loader::Package, mi: usize, off: u32) Option<
         return None;
     }
     let da = mod_ast(p, d.module as usize);
-    let dsrc = p.modules.at(d.module as usize).source.as_str();
+    let dsrc = p.source_of(d.module as usize);
     let gs = decl_generics(da, d.node);
     let mut params = Vector::<String>::new();
     for k in 0..gs.len {
@@ -3247,7 +3378,7 @@ pub(package) fn signature_help(p: &loader::Package, mi: usize, off: u32) Option<
     if da.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
         return None;
     }
-    let dsrc = p.modules.at(d.module as usize).source.as_str();
+    let dsrc = p.source_of(d.module as usize);
     let mut params = Vector::<String>::new();
     let ps = da.ext(d.node).function.params;
     let mut skip_self = false;
@@ -3462,7 +3593,7 @@ pub(package) fn implementations(p: &loader::Package, mi: usize, off: u32) Vector
 /// Foldable spans: multi-line item bodies and blocks, plus runs of full-line comments.
 pub(package) fn folding_ranges(p: &loader::Package, mi: usize) Vector<Loc> {
     let mut out = Vector::<Loc>::new();
-    let src = p.modules.at(mi).source.as_str();
+    let src = p.source_of(mi);
     if p.modules.at(mi).has_ast {
         let a = mod_ast(p, mi);
         let n = a.nnodes();
@@ -3594,7 +3725,7 @@ pub(package) fn inlay_hints(p: &loader::Package, mi: usize, start: u32, end: u32
         if t == TYPE_NONE {
             continue;
         }
-        let buf = rnd::type_str_of(p, a, &p.modules.at(mi).source, t);
+        let buf = rnd::type_str_of(p, a, p.source_of(mi), t);
         let rendered = buf.as_str();
         if rendered.len() == 0 || rendered.len() > 60 {
             continue;
@@ -4101,6 +4232,37 @@ pub(package) fn calls_in(p: &loader::Package, mi: usize, fnid: NodeId) Vector<Ca
     return out;
 }
 
+/// One public top-level declaration exported by a non-prelude module, cached before root eviction
+/// so `codeAction` still offers missing imports after the batch package is dropped.
+pub(package) struct ExportSym {
+    pub(package) name: String,
+    pub(package) path: String,
+}
+
+/// Collect public top-level `(name, module_path)` pairs of non-prelude modules (`only_lint`: only
+/// modules marked in `Package.lint_set`).
+pub(package) fn import_exports(p: &loader::Package, only_lint: bool) Vector<ExportSym> {
+    let mut out = Vector::<ExportSym>::new();
+    let nmods = p.modules.len();
+    for mm in 0..nmods {
+        if p.modules.at(mm).prelude || !p.modules.at(mm).has_ast || p.modules.at(mm).path.len() == 0 {
+            continue;
+        }
+        if only_lint && (mm >= p.lint_set.len() || !p.lint_set[mm]) {
+            continue;
+        }
+        let am = mod_ast(p, mm);
+        let items = am.at_const(am.root).as_data.program.items;
+        for i in 0..items.len {
+            let nm = public_item_name(p, nmods, mm, am.list(items)[i as usize]);
+            if nm.len() != 0 {
+                out.push(ExportSym { name: String::from_str(nm), path: p.modules.at(mm).path.clone() });
+            }
+        }
+    }
+    return out;
+}
+
 /// Module paths (import spellings) whose PUBLIC top-level declarations contain `name`. Prelude
 /// modules are auto-imported and the requesting module itself is excluded.
 pub(package) fn import_candidates(p: &loader::Package, mi: usize, name: str) Vector<String> {
@@ -4126,8 +4288,8 @@ pub(package) fn import_candidates(p: &loader::Package, mi: usize, name: str) Vec
 
 /// Byte offset where a new `import ...;` line belongs in module `mi`: right after the last existing
 /// top-level import line, else at the top of the file.
-pub(package) const fn import_insert_at(p: &loader::Package, mi: usize) u32 {
-    let src = p.modules.at(mi).source.as_str();
+pub(package) fn import_insert_at(p: &loader::Package, mi: usize) u32 {
+    let src = p.source_of(mi);
     let mut at: u32 = 0;
     let mut i: usize = 0;
     while i < src.len() {
@@ -4198,7 +4360,7 @@ pub(package) fn iface_stub(p: &loader::Package, mi: usize, off: u32, method_name
     if ia.at_const(idf.node).kind != NodeKind::NODE_INTERFACE {
         return none;
     }
-    let isrc = p.modules.at(idf.module as usize).source.as_str();
+    let isrc = p.source_of(idf.module as usize);
     let ms = ia.ext(idf.node).interface_def.items;
     for k in 0..ms.len {
         let fid = ia.list(ms)[k as usize];

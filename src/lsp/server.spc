@@ -32,25 +32,41 @@ pub(package) struct Doc {
     pub(package) version: i64,
 }
 
+/// One cached workspace symbol retained after a root's package is evicted: name, LSP kind, module
+/// index into `Root.files`, byte start for deduplication, and precomputed LSP line/character range.
+pub(package) struct CachedSym {
+    pub(package) name: String,
+    pub(package) kind: i32,
+    pub(package) module: u32,
+    pub(package) start: u32,
+    pub(package) sl: u32,
+    pub(package) sc: u32,
+    pub(package) el: u32,
+    pub(package) ec: u32,
+}
+
 /// One compiled unit: the manifest root (build.toml's entry), a per-file root for an open doc outside
-/// the manifest closure, or the workspace-batch root (sweep=true, origin ""): one shared package for
-/// every closed .spc no other package owns, the `super-c lint` one-package recipe. Per-file sweep
-/// roots are rejected: their prelude and closure copies held ~1 GB on this repo.
+/// the manifest closure, or a workspace-batch chunk (sweep=true, origin ""): bounded shared packages
+/// for closed .spc files outside the manifest closure. Batch packages evict immediately after
+/// extracting diagnostics and workspace symbols, keeping resident memory flat.
 pub(package) struct Root {
     pub(package) ws: String, // canonical workspace folder that owns this root ("" for a per-file root)
     pub(package) root_file: String,
     pub(package) root_dir: String,
     pub(package) alt_dir: String,
     pub(package) origin: String, // "" for the manifest/batch roots; the file path that spawned a per-file root
-    pub(package) sweep: bool, // the workspace-batch root: rebuilt when its member set changes, else cached
+    pub(package) sweep: bool, // workspace-batch chunk: built cooperatively on large repos, evicted when done
+    pub(package) chunk: u32, // chunk index within a (ws, root_dir, alt_dir) batch group
     pub(package) members: Vector<String>, // batch only: the swept files (relative paths) it lints
     pub(package) pkg: loader::Package,
     pub(package) files: Vector<String>, // canonical module file paths, index-aligned with pkg.modules
     pub(package) file_order: Vector<u32>, // indices into `files`, sorted by path for O(log N) lookup
     pub(package) diags: Vector<analysis::DiagRec>, // last build's records (codeAction reads the fixes)
-    pub(package) pos: Vector<u32>, // after budget eviction: each diag's LSP range as 4 values (start line/char, end line/char)
+    pub(package) pos: Vector<u32>, // after eviction: each diag's LSP range as 4 values (start line/char, end line/char)
+    pub(package) ws_syms: Vector<CachedSym>, // after eviction: workspace/symbol entries
+    pub(package) exports: Vector<feat::ExportSym>, // after eviction: public module exports for missing-import codeAction
     pub(package) built: bool,
-    pub(package) compacted: bool, // finished batch root has compacted its incremental-only tables
+    pub(package) compacted: bool, // finished batch root has compacted/evicted its package
     pub(package) last_used: u64, // server tick of the last build or input touching this root (LRU eviction order)
 }
 
@@ -120,14 +136,21 @@ pub(package) struct SweptDir {
 // a real directory cycle (a bind mount) could recurse further.
 const SWEEP_MAX_DEPTH: u32 = 64;
 
+// Maximum swept files per workspace-batch chunk (bounds transient batch peak memory), and maximum
+// unbuilt swept files processed synchronously inside `rebuild_all` before deferring remaining chunks
+// to the interruptible background round.
+const BATCH_CHUNK_MAX: usize = 100;
+const SYNC_SWEEP_MAX: usize = 32;
+
 // Messages the server reads ahead of the loop (`Server.queue`), and the didChange notifications
 // one analysis round folds.
 const QUEUE_MAX: usize = 256;
 const FOLD_MAX: usize = 65536;
 
 // The kind of a queued message (`Server.queue_kind`): a didChange notification (it folds into an
-// analysis round and stops the borrow round at once), a request (it stops the borrow round between
-// modules), or anything else (it waits for the round).
+// analysis round and stops the borrow round at once), a request or open/close notification (it stops
+// the borrow round between modules and interrupts background batch sweeps immediately), or anything
+// else (it waits for the round).
 const Q_OTHER: u8 = 0;
 const Q_EDIT: u8 = 1;
 const Q_REQUEST: u8 = 2;
@@ -138,13 +161,28 @@ fn msg_kind(msg: str) u8 {
             Q_OTHER
         } else if v.contains_key("id") {
             Q_REQUEST
-        } else if v.value_str("method") == "textDocument/didChange" {
-            Q_EDIT
         } else {
-            Q_OTHER
+            let m = v.value_str("method");
+            if m == "textDocument/didChange" {
+                Q_EDIT
+            } else if m == "textDocument/didOpen" || m == "textDocument/didClose" {
+                Q_REQUEST
+            } else {
+                Q_OTHER
+            }
         },
         Err(_) => Q_OTHER,
     };
+}
+
+// Loader stop callback for cooperative workspace-batch compilation: yields immediately on any
+// incoming request, edit, open, or close.
+fn batch_poll_stop(ctx: *mut void) bool {
+    return bc_stop(ctx, true);
+}
+
+const fn never_bc_stop(_ctx: *mut void, _between: bool) bool {
+    return false;
 }
 
 // The borrow round's stop poll (`analysis::borrowck_pending`): the messages that arrived since the
@@ -418,6 +456,11 @@ struct KeyedSym {
     pub(package) path: String,
     pub(package) r: u32,
     pub(package) sym: feat::WsSym,
+    pub(package) cached: bool,
+    pub(package) sl: u32,
+    pub(package) sc: u32,
+    pub(package) el: u32,
+    pub(package) ec: u32,
 }
 
 const fn keyed_sym_cmp(x: &KeyedSym, y: &KeyedSym) i32 {
@@ -662,14 +705,22 @@ fn serve(std_dir: str, target: i32, log: &mut String) i32 {
                 }
             },
         }
+        sv.clear_src_caches();
         // Remaining unknown notifications ($/setTrace, ...) are ignored.
         if sv.initialized && !sv.shutdown_seen {
             sv.borrowck_round(fout, &mut rd);
+            sv.clear_src_caches();
         }
     }
 }
 
 extend Server {
+    fn clear_src_caches(self: &mut Self) {
+        for r in 0..self.roots.len() {
+            self.roots[r].pkg.clear_src_cache();
+        }
+    }
+
     const fn find_doc(self: &Self, uri: str) i32 {
         for i in 0..self.docs.len() {
             if self.docs.at(i).uri.as_str() == uri {
@@ -735,6 +786,29 @@ extend Server {
             }
         }
         return -1;
+    }
+
+    // True when `path` is already known to the server: owned by a resident root, recorded in an
+    // evicted batch root's file table, or present in the last workspace directory walk (`swept`).
+    const fn is_known_file(self: &Self, path: str) bool {
+        if self.owning_root(path) >= 0 {
+            return true;
+        }
+        for r in 0..self.roots.len() {
+            if self.root_module(r, path) >= 0 {
+                return true;
+            }
+        }
+        for s in 0..self.swept.len() {
+            let files = &self.swept.at(s).files;
+            for k in 0..files.len() {
+                let sf = files.at(k);
+                if sf.canon.as_str() == path || sf.path.as_str() == path {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     // Every open doc must belong to some root; docs outside every built package get a per-file root
@@ -878,33 +952,45 @@ extend Server {
         }
         let osk = String::from_str(self.out_skip_of(folder));
         let mut files = Vector::<SweptFile>::new();
-        Server::walk_project(folder, 0, &osk, &self.std_dir, &mut files);
+        Server::walk_project(folder, 0, &osk, &mut files);
         files.sort_by(|x: &SweptFile, y: &SweptFile| x.path.cmp(&y.path));
         self.swept.push(SweptDir { folder: String::from_str(folder), files: files });
         return self.swept.len() - 1;
     }
 
-    // One batch root per workspace folder and import roots: every unowned .spc under the folder
-    // joins the batch of the roots its walk gave it. A batch whose roots no file has any more
-    // empties: it builds nothing, and the next round drops it (`drop_orphan_roots`).
+    // One or more bounded batch chunks per workspace folder and import roots: every .spc under the
+    // folder not owned by a manifest root joins the batch of its import roots, split into chunks of
+    // One batch root per distinct `(root_dir, alt_dir)` import group. Open
+    // per-file roots do NOT alter batch membership (`owning_root` and `publish_slot` already give
+    // open per-file roots precedence), so opening or closing a test file never invalidates batches.
     fn ensure_folder_sweep(self: &mut Self, folder: str) {
-        // The walked files no other package owns, in walk order (sorted), per import roots: `gfile`
-        // names a file of each group.
         let si = self.swept_index(folder);
         let mut gfile = Vector::<usize>::new();
-        let mut cand = Vector::<Vector<String>>::new();
-        for k in 0..self.swept.at(si).files.len() {
-            let sf = self.swept.at(si).files.at(k);
-            let own = self.owning_root(&sf.canon);
-            let mut have = own >= 0 && !self.is_batch(own as usize);
+        let mut raw_cand = Vector::<Vector<String>>::new();
+        let nfiles = self.swept.at(si).files.len();
+        for k in 0..nfiles {
+            let mut in_manifest = false;
             for r in 0..self.roots.len() {
-                if self.roots.at(r).origin.as_str() == sf.canon.as_str() {
-                    have = true;
+                if !self.is_batch(r) && self.roots.at(r).origin.len() == 0 && self.root_module(
+                    r,
+                    &self.swept.at(si).files.at(k).canon,
+                ) >= 0 {
+                    in_manifest = true;
+                    break;
                 }
             }
-            if have {
+            if in_manifest {
                 continue;
             }
+            if self.swept.at(si).files.at(k).root_dir.len() == 0 {
+                let fp = self.swept.at(si).files.at(k).path.clone();
+                let mut rd = String::new();
+                let mut ad = String::new();
+                self.file_roots(&fp, &mut rd, &mut ad);
+                self.swept.index_mut(si).files.index_mut(k).root_dir = rd;
+                self.swept.index_mut(si).files.index_mut(k).alt_dir = ad;
+            }
+            let sf = self.swept.at(si).files.at(k);
             let mut g = gfile.len();
             for j in 0..gfile.len() {
                 let gf = self.swept.at(si).files.at(gfile[j]);
@@ -914,25 +1000,51 @@ extend Server {
             }
             if g == gfile.len() {
                 gfile.push(k);
-                cand.push(Vector::<String>::new());
+                raw_cand.push(Vector::<String>::new());
             }
-            cand.index_mut(g).push(sf.path.clone());
+            raw_cand.index_mut(g).push(sf.path.clone());
+        }
+        // Split very large import-root groups into bounded chunks of at most BATCH_CHUNK_MAX files
+        // so loading hundreds of standalone test files never spikes peak memory on top of the
+        // manifest root, while keeping chunk count small (1-3 chunks) so shared `src/` imports are
+        // not re-compiled excessively.
+        let mut c_gfile = Vector::<usize>::new();
+        let mut c_idx = Vector::<u32>::new();
+        let mut cand = Vector::<Vector<String>>::new();
+        for g in 0..gfile.len() {
+            let all = raw_cand.at(g);
+            let mut off: usize = 0;
+            let mut ci: u32 = 0;
+            while off < all.len() {
+                let end = (off + BATCH_CHUNK_MAX).min(all.len());
+                let mut part = Vector::<String>::with_capacity(end - off);
+                for i in off..end {
+                    part.push(all.at(i).clone());
+                }
+                c_gfile.push(gfile[g]);
+                c_idx.push(ci);
+                cand.push(part);
+                off = end;
+                ci += 1;
+            }
         }
         let mut found = Vector::<bool>::new();
-        found.resize_default(gfile.len());
+        found.resize_default(c_gfile.len());
         for r in 0..self.roots.len() {
             if !self.is_batch(r) || self.roots.at(r).ws.as_str() != folder {
                 continue;
             }
-            let mut g = gfile.len();
-            for j in 0..gfile.len() {
-                let gf = self.swept.at(si).files.at(gfile[j]);
-                if gf.root_dir.as_str() == self.roots.at(r).root_dir.as_str() && gf.alt_dir.as_str() == self.roots.at(r).alt_dir.as_str() {
+            let mut g = c_gfile.len();
+            for j in 0..c_gfile.len() {
+                let gf = self.swept.at(si).files.at(c_gfile[j]);
+                if c_idx[j] == self.roots.at(r).chunk && gf.root_dir.as_str() == self.roots.at(r).root_dir.as_str() && gf.alt_dir.as_str() == self.roots.at(
+                    r,
+                ).alt_dir.as_str() {
                     g = j;
                 }
             }
             let mut want = Vector::<String>::new();
-            if g < gfile.len() {
+            if g < c_gfile.len() {
                 found.set(g, true);
                 want = replace(cand.index_mut(g), Vector::<String>::new());
             }
@@ -947,20 +1059,22 @@ extend Server {
             if !same {
                 self.roots[r].members = want;
                 self.roots[r].built = false;
+                self.roots[r].compacted = false;
             }
         }
-        for g in 0..gfile.len() {
+        for g in 0..c_gfile.len() {
             if found[g] {
                 continue;
             }
-            let rd = self.swept.at(si).files.at(gfile[g]).root_dir.clone();
-            let ad = self.swept.at(si).files.at(gfile[g]).alt_dir.clone();
+            let rd = self.swept.at(si).files.at(c_gfile[g]).root_dir.clone();
+            let ad = self.swept.at(si).files.at(c_gfile[g]).alt_dir.clone();
             self.roots.push(
                 Root {
                     ws: String::from_str(folder),
                     root_dir: rd,
                     alt_dir: ad,
                     sweep: true,
+                    chunk: c_idx[g],
                     members: replace(cand.index_mut(g), Vector::<String>::new()),
                     pkg: loader::Package::new(),
                 },
@@ -993,34 +1107,17 @@ extend Server {
 
     // Append every .spc file of the project at `proj` (`depth` levels below its workspace folder: the
     // folder itself, or a directory with its own build.toml) to `out`, with its out-dir `osk`
-    // skipped.
-    fn walk_project(proj: str, depth: u32, osk: str, std_dir: str, out: &mut Vector<SweptFile>) {
-        let src = Server::abs_under(proj, "src");
-        let alt = if dutil::is_dir(&src) {
-            src
-        } else {
-            String::new()
-        };
-        Server::walk_dir(proj, proj, &alt, "", depth, osk, std_dir, out);
+    // skipped. Import roots are resolved lazily in `ensure_folder_sweep` for non-manifest files only.
+    fn walk_project(proj: str, depth: u32, osk: str, out: &mut Vector<SweptFile>) {
+        Server::walk_dir(proj, proj, depth, osk, out);
     }
 
     // Append every .spc file under `dir` (`depth` levels below its workspace folder) of the project
-    // at `proj` to `out`, with the import roots the workspace lint gives it (`roots_of`; `alt` is the
-    // project's `src/` or "", `sub` the top directory under the project that holds `dir`). A
-    // directory with its own build.toml is a nested project: its own roots, its own out-dir
+    // at `proj` to `out`. A directory with its own build.toml is a nested project: its own out-dir
     // skipped. Links to directories are never followed (a link can point back up the tree); a link
     // to a .spc file counts as that file. Hidden entries and, in the project itself, the out-dir
     // `osk` are skipped.
-    fn walk_dir(
-        dir: str,
-        proj: str,
-        alt: str,
-        sub: str,
-        depth: u32,
-        osk: str,
-        std_dir: str,
-        out: &mut Vector<SweptFile>,
-    ) {
+    fn walk_dir(dir: str, proj: str, depth: u32, osk: str, out: &mut Vector<SweptFile>) {
         if depth > SWEEP_MAX_DEPTH {
             return;
         }
@@ -1051,22 +1148,14 @@ extend Server {
                 if let Some(m) = bman::load(&mp, false) {
                     nosk = m.out_dir.clone();
                 }
-                Server::walk_project(&p, depth + 1, &nosk, std_dir, out);
+                Server::walk_project(&p, depth + 1, &nosk, out);
             } else if real_dir {
-                let ns = if top {
-                    p.as_str()
-                } else {
-                    sub
-                };
-                Server::walk_dir(&p, proj, alt, ns, depth + 1, "", std_dir, out);
+                Server::walk_dir(&p, proj, depth + 1, "", out);
             } else if kind != fs::FileKind::DirSymlink && p.as_str().ends_with(".spc") && fs::stat(&p).map(
                 |m: fs::Metadata| m.kind != fs::FileKind::Dir,
             ).unwrap_or(false) {
                 let cp = analysis::canon_path(&p);
-                let mut rd = String::new();
-                let mut ad = String::new();
-                Server::roots_of(&p, dir, proj, alt, sub, std_dir, &mut rd, &mut ad);
-                out.push(SweptFile { path: p, canon: cp, root_dir: rd, alt_dir: ad });
+                out.push(SweptFile { path: p, canon: cp, root_dir: String::new(), alt_dir: String::new() });
             }
         }
     }
@@ -1102,11 +1191,23 @@ extend Server {
     }
 
     // Rebuild `r` from the current overlays, converting its DiagRecs into per-URI publish entries.
-    // `incr` allows the incremental path (document edits only): a built root updates in place, and
-    // only the edit's reach re-analyzes; anything outside the incremental domain falls back to the
-    // full compile below. SC_LSP_NO_INCR=1 disables the path entirely (identical full-rebuild
-    // behavior, the cache-off parity mode).
+    // `incr` allows the incremental path (document edits, closes, and watched-file updates): a built
+    // root updates in place, and only the edit's reach re-analyzes; anything outside the incremental
+    // domain falls back to the full compile below. SC_LSP_NO_INCR=1 disables the path entirely.
     fn build_root(self: &mut Self, r: usize, ps: &mut PubSet, incr: bool) {
+        let ef = Vector::<str>::new();
+        let et = Vector::<str>::new();
+        self.build_root_with_disk(r, ps, incr, &ef, &et);
+    }
+
+    fn build_root_with_disk(
+        self: &mut Self,
+        r: usize,
+        ps: &mut PubSet,
+        incr: bool,
+        disk_files: &Vector<str>,
+        disk_texts: &Vector<str>,
+    ) {
         if incr && self.roots.at(r).built && self.roots.at(r).pkg.modules.len() != 0 && stdlib::getenv("SC_LSP_NO_INCR") == null {
             // The incremental round borrows the documents; only the full compile below owns copies.
             let mut ovf = Vector::<str>::new();
@@ -1123,13 +1224,15 @@ extend Server {
             };
             let mut st = analysis::RecompileStats {};
             let mut old_diags = replace(&mut self.roots[r].diags, Vector::<analysis::DiagRec>::new());
-            let ok = analysis::recompile(
+            let ok = analysis::recompile_with_disk(
                 &mut self.roots[r].pkg,
                 self.target,
                 &rf9,
                 &ld9,
                 &ovf,
                 &ovt,
+                disk_files,
+                disk_texts,
                 &mut old_diags,
                 &mut st,
             );
@@ -1157,6 +1260,8 @@ extend Server {
             self.roots[r].file_order = Vector::<u32>::new();
             self.roots[r].diags = diags;
             self.roots[r].pos = Vector::<u32>::new();
+            self.roots[r].ws_syms = Vector::<CachedSym>::new();
+            self.roots[r].exports = Vector::<feat::ExportSym>::new();
             self.roots[r].built = true;
             return;
         }
@@ -1181,6 +1286,12 @@ extend Server {
         } else {
             analysis::compile(&rf, &rd, &ad, &self.std_dir, self.target, ovf, ovt, &ld, &mut diags)
         };
+        self.install_built_pkg(r, pkg, diags);
+        self.publish_root_diags(r, ps, "");
+    }
+
+    // Install a freshly compiled `pkg` and `diags` into root `r`, building its sorted file map.
+    fn install_built_pkg(self: &mut Self, r: usize, pkg: loader::Package, diags: Vector<analysis::DiagRec>) {
         self.roots[r].pkg = pkg;
         let nmods = self.roots.at(r).pkg.modules.len();
         let mut files = Vector::<String>::with_capacity(nmods);
@@ -1204,10 +1315,10 @@ extend Server {
         self.roots[r].built = true;
         self.roots[r].compacted = false;
         self.roots[r].last_used = self.tick;
-        // Retain the records: publishing + codeAction read from them until the next rebuild.
         self.roots[r].diags = diags;
         self.roots[r].pos = Vector::<u32>::new();
-        self.publish_root_diags(r, ps, "");
+        self.roots[r].ws_syms = Vector::<CachedSym>::new();
+        self.roots[r].exports = Vector::<feat::ExportSym>::new();
     }
 
     // Where module `m` of root `r` publishes: its slot in `ps`, or -1 when it publishes elsewhere
@@ -1300,7 +1411,7 @@ extend Server {
             let range = if evicted {
                 range_json_pos(root.pos[4 * k], root.pos[4 * k + 1], root.pos[4 * k + 2], root.pos[4 * k + 3])
             } else {
-                let src = root.pkg.modules.at(m).source.as_str();
+                let src = root.pkg.source_of(m);
                 lm.update(r, d.module, src);
                 range_json(src, &lm.ls, d.start, d.len)
             };
@@ -1328,7 +1439,7 @@ extend Server {
             if sl < 0 {
                 continue;
             }
-            let src = root.pkg.modules.at(m).source.as_str();
+            let src = root.pkg.source_of(m);
             lm.update(r, m as u32, src);
             let dead = &root.pkg.modules.at(m).ast.get_ref().bc_dead;
             for k in 0..dead.len() {
@@ -1363,7 +1474,7 @@ extend Server {
                 }
                 continue;
             }
-            let src = root.pkg.modules.at(d.module as usize).source.as_str();
+            let src = root.pkg.source_of(d.module as usize);
             lm.update(r, d.module, src);
             let sp = text::offset_to_pos(src, &lm.ls, d.start);
             let ep = text::offset_to_pos(src, &lm.ls, d.start + d.len);
@@ -1373,6 +1484,72 @@ extend Server {
             pos.push(ep.character);
         }
         return pos;
+    }
+
+    // Extract workspace/symbol entries of root `r` before dropping its package on eviction. For a
+    // batch root, only its own member files (not shared manifest modules already indexed by their
+    // manifest root) are cached.
+    fn cached_ws_syms(self: &Self, r: usize) Vector<CachedSym> {
+        let root = self.roots.at(r);
+        let mut out = Vector::<CachedSym>::new();
+        if root.pkg.modules.len() == 0 {
+            return out;
+        }
+        let batch = self.is_batch(r);
+        let mut searched = Vector::<bool>::new();
+        searched.reserve(root.files.len());
+        for m in 0..root.files.len() {
+            let ok = if batch {
+                m < root.pkg.lint_set.len() && root.pkg.lint_set[m] && self.in_workspace(root.files.at(m).as_str())
+            } else {
+                self.in_workspace(root.files.at(m).as_str())
+            };
+            searched.push(ok);
+        }
+        let mut hits = Vector::<feat::WsSym>::new();
+        feat::workspace_symbols(&root.pkg, "", 0xFFFFFFFFusize, &searched, &mut hits);
+        let mut lm = LsMemo::new();
+        out.reserve(hits.len());
+        for i in 0..hits.len() {
+            let h = hits.at(i);
+            let m = h.module as usize;
+            if m >= root.pkg.modules.len() {
+                continue;
+            }
+            let src = root.pkg.source_of(m);
+            lm.update(r, h.module, src);
+            let sp = text::offset_to_pos(src, &lm.ls, h.start);
+            let ep = text::offset_to_pos(src, &lm.ls, h.end);
+            out.push(
+                CachedSym {
+                    name: h.name.clone(),
+                    kind: h.kind,
+                    module: h.module,
+                    start: h.start,
+                    sl: sp.line,
+                    sc: sp.character,
+                    el: ep.line,
+                    ec: ep.character,
+                },
+            );
+        }
+        return out;
+    }
+
+    // Cache diagnostics' LSP ranges, workspace symbols, and public exports of root `r`, then drop its package.
+    fn evict_root(self: &mut Self, r: usize) {
+        if self.roots.at(r).pkg.modules.len() == 0 {
+            return;
+        }
+        let pos = self.diag_positions(r);
+        let ws_syms = self.cached_ws_syms(r);
+        let exports = feat::import_exports(&self.roots.at(r).pkg, self.is_batch(r));
+        self.roots[r].pos = pos;
+        self.roots[r].ws_syms = ws_syms;
+        self.roots[r].exports = exports;
+        self.roots[r].pkg = loader::Package::new();
+        self.roots[r].compacted = true;
+        Global::trim();
     }
 
     // The version of the open document the round analyzed (the round is synchronous, so its
@@ -1414,6 +1591,19 @@ extend Server {
     // last round but clean now gets an explicit empty list. `rescan` walks the workspace folders again
     // (see `ensure_sweep_roots`).
     fn rebuild_all(self: &mut Self, f: *mut stdio::FILE, incr: bool, rescan: bool) {
+        let ef = Vector::<str>::new();
+        let et = Vector::<str>::new();
+        self.rebuild_all_with_disk(f, incr, rescan, &ef, &et);
+    }
+
+    fn rebuild_all_with_disk(
+        self: &mut Self,
+        f: *mut stdio::FILE,
+        incr: bool,
+        rescan: bool,
+        disk_files: &Vector<str>,
+        disk_texts: &Vector<str>,
+    ) {
         self.drop_orphan_roots();
         // Manifest roots build first: they decide which docs need per-file roots. Such a build is
         // this round's build of that root: the loop below republishes it instead of compiling twice.
@@ -1427,15 +1617,35 @@ extend Server {
             }
         }
         self.ensure_roots(rescan);
+        // Small workspaces (<= SYNC_SWEEP_MAX unbuilt swept files) build and evict batch chunks
+        // synchronously here; large repos defer unbuilt batch chunks to the interruptible background
+        // round (`borrowck_round`) so the manifest root publishes and answers queries immediately.
+        let mut pending_batch_files: usize = 0;
+        for r in 0..self.roots.len() {
+            if self.is_batch(r) && !self.roots.at(r).built {
+                pending_batch_files += self.roots.at(r).members.len();
+            }
+        }
+        let sync_batches = pending_batch_files <= SYNC_SWEEP_MAX;
         let mut ps = PubSet { uris: Vector::<String>::new(), arrs: Vector::<json::JSON>::new() };
         for r in 0..self.roots.len() {
-            // A built sweep root for a closed file republishes its cached diagnostics: rebuilding
-            // every workspace file on each keystroke would be unusable.
-            let cached = self.roots.at(r).sweep && self.roots.at(r).built && !self.doc_open(&self.roots.at(r).origin);
-            if cached || r < seeded.len() && seeded[r] {
+            if self.is_batch(r) {
+                if self.roots.at(r).built {
+                    self.publish_root_diags(r, &mut ps, "");
+                } else if sync_batches {
+                    let mut ps0 = PubSet { uris: Vector::<String>::new(), arrs: Vector::<json::JSON>::new() };
+                    self.build_root(r, &mut ps0, false);
+                    let mut diags = replace(&mut self.roots[r].diags, Vector::<analysis::DiagRec>::new());
+                    let none = Vector::<str>::new();
+                    let _ = analysis::borrowck_pending(&mut self.roots[r].pkg, &mut diags, &none, never_bc_stop, null);
+                    self.roots[r].diags = diags;
+                    self.evict_root(r);
+                    self.publish_root_diags(r, &mut ps, "");
+                }
+            } else if r < seeded.len() && seeded[r] {
                 self.publish_root_diags(r, &mut ps, "");
             } else {
-                self.build_root(r, &mut ps, incr);
+                self.build_root_with_disk(r, &mut ps, incr, disk_files, disk_texts);
             }
         }
         self.publish_set(f, &mut ps);
@@ -1516,9 +1726,8 @@ extend Server {
                 }
             }
             if !has_work {
-                if self.is_batch(r) && !self.roots.at(r).compacted {
-                    analysis::compact_batch_package(&mut self.roots[r].pkg);
-                    self.roots[r].compacted = true;
+                if self.is_batch(r) && self.roots.at(r).pkg.modules.len() != 0 {
+                    self.evict_root(r);
                 }
                 continue;
             }
@@ -1532,59 +1741,105 @@ extend Server {
                 self.roots[r].diags = diags;
             }
         }
-        if !todo {
-            // A stopped round's records publish once no edit waits (its analysis publishes them).
-            if self.bc_unpublished && !bc_stop(sp, false) {
-                self.republish(f);
-            }
-            return;
-        }
         let mut changed = false;
         let mut checked = false;
-        for r in 0..self.roots.len() {
-            if !self.roots.at(r).built || self.roots.at(r).pkg.modules.len() == 0 {
-                continue;
-            }
-            // A root that finished a check counts as the round's progress: a waiting request is
-            // served before the next root's first check.
-            if checked && bc_stop(sp, true) {
-                self.bc_unpublished = self.bc_unpublished || changed;
-                return;
-            }
-            let mut diags = replace(&mut self.roots[r].diags, Vector::<analysis::DiagRec>::new());
-            let mut res = analysis::BcRound {};
-            {
-                let mut ovf = Vector::<str>::new();
-                for i in 0..self.docs.len() {
-                    ovf.push(&self.docs.at(i).path);
+        if todo {
+            for r in 0..self.roots.len() {
+                if !self.roots.at(r).built || self.roots.at(r).pkg.modules.len() == 0 {
+                    continue;
                 }
-                res = analysis::borrowck_pending(&mut self.roots[r].pkg, &mut diags, &ovf, bc_stop, sp);
-            }
-            self.roots[r].diags = diags;
-            changed = changed || res.changed;
-            checked = checked || res.checked;
-            if res.canceled {
-                // The checks that finished stand; the round that finishes publishes them, or the
-                // analysis round of the edit that stopped this one.
-                self.bc_unpublished = self.bc_unpublished || changed;
-                return;
-            }
-            if self.is_batch(r) && !self.roots.at(r).compacted && !self.roots.at(r).pkg.recur.stale {
-                let mut still = false;
-                let np = self.roots.at(r).pkg.bc_pending.len().min(self.roots.at(r).pkg.modules.len());
-                for m in 0..np {
-                    if self.roots.at(r).pkg.bc_pending[m] {
-                        still = true;
-                        break;
+                // A root that finished a check counts as the round's progress: a waiting request is
+                // served before the next root's first check.
+                if checked && bc_stop(sp, true) {
+                    self.bc_unpublished = self.bc_unpublished || changed;
+                    return;
+                }
+                let mut diags = replace(&mut self.roots[r].diags, Vector::<analysis::DiagRec>::new());
+                let mut res = analysis::BcRound {};
+                {
+                    let mut ovf = Vector::<str>::new();
+                    for i in 0..self.docs.len() {
+                        ovf.push(&self.docs.at(i).path);
                     }
+                    res = analysis::borrowck_pending(&mut self.roots[r].pkg, &mut diags, &ovf, bc_stop, sp);
                 }
-                if !still {
-                    analysis::compact_batch_package(&mut self.roots[r].pkg);
-                    self.roots[r].compacted = true;
+                self.roots[r].diags = diags;
+                changed = changed || res.changed;
+                checked = checked || res.checked;
+                if res.canceled {
+                    // The checks that finished stand; the round that finishes publishes them, or the
+                    // analysis round of the edit that stopped this one.
+                    self.bc_unpublished = self.bc_unpublished || changed;
+                    return;
+                }
+                if self.is_batch(r) && !self.roots.at(r).pkg.recur.stale {
+                    let mut still = false;
+                    let np = self.roots.at(r).pkg.bc_pending.len().min(self.roots.at(r).pkg.modules.len());
+                    for m in 0..np {
+                        if self.roots.at(r).pkg.bc_pending[m] {
+                            still = true;
+                            break;
+                        }
+                    }
+                    if !still {
+                        self.evict_root(r);
+                    }
                 }
             }
         }
+        // Publish finished manifest/open-doc borrow records before starting any background batch sweep.
         self.bc_unpublished = self.bc_unpublished || changed;
+        if self.bc_unpublished && !bc_stop(sp, false) {
+            self.republish(f);
+            changed = false;
+        }
+        // Cooperative background sweep for deferred workspace-batch chunks: builds one bounded chunk
+        // at a time, yields immediately to any incoming request/edit/open/close, and evicts each
+        // chunk's package as soon as its diagnostics and workspace symbols are cached.
+        for r in 0..self.roots.len() {
+            if !self.is_batch(r) || self.roots.at(r).built || self.roots.at(r).members.len() == 0 {
+                continue;
+            }
+            if bc_stop(sp, true) {
+                return;
+            }
+            let rd_s = self.roots.at(r).root_dir.clone();
+            let ad_s = self.roots.at(r).alt_dir.clone();
+            let mut diags = Vector::<analysis::DiagRec>::new();
+            let mut sreq = loader::StopReq { poll_fn: Some(batch_poll_stop), poll_ctx: sp };
+            loader::set_stop(&mut sreq);
+            let pkg = analysis::compile_batch(
+                &self.roots.at(r).members,
+                &rd_s,
+                &ad_s,
+                &self.std_dir,
+                self.target,
+                Vector::<String>::new(),
+                Vector::<String>::new(),
+                &mut diags,
+            );
+            loader::set_stop(null);
+            if sreq.stopped || pkg.modules.len() == 0 {
+                // Interrupted by an incoming message: leave unbuilt and yield immediately.
+                return;
+            }
+            self.install_built_pkg(r, pkg, diags);
+            let mut bdiags = replace(&mut self.roots[r].diags, Vector::<analysis::DiagRec>::new());
+            let none = Vector::<str>::new();
+            let bres = analysis::borrowck_pending(&mut self.roots[r].pkg, &mut bdiags, &none, bc_stop, sp);
+            self.roots[r].diags = bdiags;
+            if bres.canceled {
+                self.bc_unpublished = true;
+                return;
+            }
+            self.evict_root(r);
+            self.bc_unpublished = true;
+            if !bc_stop(sp, true) {
+                self.republish(f);
+            } else {
+                return;
+            }
+        }
         if self.bc_unpublished && !bc_stop(sp, false) {
             self.republish(f);
         }
@@ -1635,9 +1890,7 @@ extend Server {
                 break;
             }
             let b = self.roots.at(pick as usize).pkg.retained_bytes();
-            let pos = self.diag_positions(pick as usize);
-            self.roots[pick as usize].pos = pos;
-            self.roots[pick as usize].pkg = loader::Package::new();
+            self.evict_root(pick as usize);
             total -= b;
         }
     }
@@ -1785,7 +2038,7 @@ extend Server {
             let uri = td.value_str("uri");
             let p = uri_doc_path(uri);
             let di = self.find_doc(uri);
-            let known = self.owning_root(&p) >= 0;
+            let known = !p.ends_with(".spc") || self.is_known_file(&p);
             if di >= 0 {
                 self.docs[di as usize].txt = String::from_str(td.value_str("text"));
                 self.docs[di as usize].version = td.value_i64("version", 0);
@@ -1799,7 +2052,7 @@ extend Server {
                     },
                 );
             }
-            // Only rescan the filesystem if the opened file is not already owned by any root.
+            // Only rescan the filesystem if the opened file is not already known to any root or walk.
             self.rebuild_all(f, true, !known);
         }
     }
@@ -1938,13 +2191,75 @@ extend Server {
             }
             let uri = tdo.unwrap().value_str("uri");
             let di = self.find_doc(uri);
+            let mut closed_path = String::new();
+            let mut closed_txt = String::new();
             if di >= 0 {
-                let _ = self.docs.remove(di as usize);
+                let mut doc = self.docs.remove(di as usize).unwrap();
+                closed_path = replace(&mut doc.path, String::new());
+                closed_txt = replace(&mut doc.txt, String::new());
             }
             self.token_cache_drop(uri);
-            // Overlays revert to the on-disk content.
-            self.rebuild_all(f, false, true);
+            if closed_path.len() == 0 || !closed_path.as_str().ends_with(".spc") {
+                self.rebuild_all(f, true, false);
+                self.trim_idle_roots();
+                return;
+            }
+            // If this closed doc had its own per-file root, dropping it is sufficient (no manifest
+            // rebuild and no batch invalidation).
+            let mut had_pf = false;
+            for r in 0..self.roots.len() {
+                if self.roots.at(r).origin.as_str() == closed_path.as_str() {
+                    had_pf = true;
+                    break;
+                }
+            }
+            if had_pf {
+                self.rebuild_all(f, true, false);
+                self.trim_idle_roots();
+                return;
+            }
+            // Closed doc inside a manifest root: compare buffer against disk. Unmodified/saved
+            // buffers just release bodies incrementally; unsaved buffers revert that module
+            // incrementally via `rebuild_all_with_disk`.
+            switch loader::read_file(&closed_path) {
+                Some(disk) => {
+                    if disk.as_str() == closed_txt.as_str() {
+                        self.rebuild_all(f, true, false);
+                    } else {
+                        let mut df = Vector::<str>::new();
+                        let mut dt = Vector::<str>::new();
+                        df.push(&closed_path);
+                        dt.push(&disk);
+                        self.rebuild_all_with_disk(f, true, false, &df, &dt);
+                    }
+                },
+                None => {
+                    self.rebuild_all(f, false, true);
+                },
+            }
+            self.trim_idle_roots();
         }
+    }
+
+    // Release transient proof caches on roots that have no open documents left and decommit freed
+    // allocator slabs back to the OS.
+    fn trim_idle_roots(self: &mut Self) {
+        for r in 0..self.roots.len() {
+            if self.roots.at(r).pkg.modules.len() == 0 {
+                continue;
+            }
+            let mut has_open = false;
+            for d in 0..self.docs.len() {
+                if self.root_module(r, &self.docs.at(d).path) >= 0 {
+                    has_open = true;
+                    break;
+                }
+            }
+            if !has_open {
+                analysis::clear_prove_cache(&mut self.roots[r].pkg);
+            }
+        }
+        Global::trim();
     }
 
     // Map a request's (uri, position) onto (root, module, byte offset). Fails cleanly when the doc is
@@ -1962,7 +2277,7 @@ extend Server {
         let mut h = self.doc_hit(doc_uri(req));
         if h.ok {
             let pv = pos.unwrap();
-            let src = self.roots.at(h.r).pkg.modules.at(h.m).source.as_str();
+            let src = self.roots.at(h.r).pkg.source_of(h.m);
             h.off = text::pos_to_offset_direct(src, pv.value_i64("line", 0) as u32, pv.value_i64("character", 0) as u32);
             h.end = h.off;
         }
@@ -1980,7 +2295,7 @@ extend Server {
             return Hit {};
         }
         let rv = ro.unwrap();
-        let src = self.roots.at(h.r).pkg.modules.at(h.m).source.as_str();
+        let src = self.roots.at(h.r).pkg.source_of(h.m);
         if let Some(v) = rv.value("start") {
             h.off = text::pos_to_offset_direct(src, v.value_i64("line", 0) as u32, v.value_i64("character", 0) as u32);
         } else {
@@ -2026,7 +2341,7 @@ extend Server {
 
     // A feat::Loc as an LSP Location against root `r`'s modules; `lm` keeps the last module's line starts.
     fn loc_json(self: &Self, r: usize, l: &feat::Loc, lm: &mut LsMemo) json::JSON {
-        let src = self.roots.at(r).pkg.modules.at(l.module as usize).source.as_str();
+        let src = self.roots.at(r).pkg.source_of(l.module as usize);
         lm.update(r, l.module, src);
         let mut o = json::JSON::object();
         o.emplace("uri", json::JSON::string(text::path_to_uri(self.roots.at(r).files.at(l.module as usize).as_str())));
@@ -2247,7 +2562,7 @@ extend Server {
             return;
         }
         let sp = spo.unwrap();
-        let src = pkg.modules.at(h.m).source.as_str();
+        let src = pkg.source_of(h.m);
         let ls = text::line_starts(src);
         let mut res = json::JSON::object();
         res.emplace("range", range_json(src, &ls, sp.start, sp.end - sp.start));
@@ -2350,7 +2665,7 @@ extend Server {
                 }
             }
             let rh0 = *g.at(0);
-            let src = self.roots.at(rh0.r as usize).pkg.modules.at(rh0.m as usize).source.as_str();
+            let src = self.roots.at(rh0.r as usize).pkg.source_of(rh0.m as usize);
             let ls = text::line_starts(src);
             let uri = text::path_to_uri(files.at(k).as_str());
             let mut edits = json::JSON::array();
@@ -2419,7 +2734,7 @@ extend Server {
     fn token_data(self: &Self, r: usize, m: usize, w_start: u32, w_end: u32) Vector<u32> {
         let pkg = &self.roots.at(r).pkg;
         let toks = feat::semantic_tokens(pkg, m);
-        let src = pkg.modules.at(m).source.as_str();
+        let src = pkg.source_of(m);
         let ls = text::line_starts(src);
         let mut data = Vector::<u32>::new();
         let mut prev_line: u32 = 0;
@@ -2989,7 +3304,7 @@ extend Server {
 
     // One lint fix (diags[k] of root r, module m, whose line starts are `ls`) as a WorkspaceEdit JSON.
     fn fix_edit_json(self: &Self, r: usize, m: usize, k: usize, ls: &Vector<u32>) json::JSON {
-        let src = self.roots.at(r).pkg.modules.at(m).source.as_str();
+        let src = self.roots.at(r).pkg.source_of(m);
         let mut edits = json::JSON::array();
         edits.push_back(Server::fix_text_edit(self.roots.at(r).diags.at(k), src, ls));
         return self.workspace_edit(r, m, edits);
@@ -2998,7 +3313,7 @@ extend Server {
     // Every machine-applicable fix of module `m` as ONE WorkspaceEdit: sorted by descending start,
     // overlapping fixes dropped (first by position wins), so applying the set is always safe.
     fn fixall_edit_json(self: &Self, r: usize, m: usize, ls: &Vector<u32>) json::JSON {
-        let src = self.roots.at(r).pkg.modules.at(m).source.as_str();
+        let src = self.roots.at(r).pkg.source_of(m);
         let diags = &self.roots.at(r).diags;
         // The fixes of module `m` by DESCENDING start; equal starts keep diagnostic order.
         let mut ks = Vector::<u32>::new();
@@ -3034,7 +3349,7 @@ extend Server {
 
     // The diagnostic echo attached to an action so the client pins it to its squiggle.
     fn diag_echo(self: &Self, r: usize, m: usize, k: usize, ls: &Vector<u32>) json::JSON {
-        let src = self.roots.at(r).pkg.modules.at(m).source.as_str();
+        let src = self.roots.at(r).pkg.source_of(m);
         let d = self.roots.at(r).diags.at(k);
         let dj = diag_json(range_json(src, ls, d.start, d.len), d.severity, d.code, "super-c", &d.msg);
         let mut dl = json::JSON::array();
@@ -3104,7 +3419,7 @@ extend Server {
                 }
             }
         }
-        let src = self.roots.at(h.r).pkg.modules.at(h.m).source.as_str();
+        let src = self.roots.at(h.r).pkg.source_of(h.m);
         let ls = text::line_starts(src);
         let uri = text::path_to_uri(self.roots.at(h.r).files.at(h.m).as_str());
         let diags = &self.roots.at(h.r).diags;
@@ -3158,7 +3473,18 @@ extend Server {
                     let own_path = self.roots.at(h.r).pkg.modules.at(h.m).path.as_str();
                     let mut cands = feat::import_candidates(&self.roots.at(h.r).pkg, h.m, nm);
                     for r2 in 0..self.roots.len() {
-                        if r2 == h.r || !self.roots.at(r2).built || self.roots.at(r2).pkg.modules.len() == 0 {
+                        if r2 == h.r || !self.roots.at(r2).built {
+                            continue;
+                        }
+                        if self.roots.at(r2).pkg.modules.len() == 0 {
+                            let ex = &self.roots.at(r2).exports;
+                            for x in 0..ex.len() {
+                                if ex.at(x).name.as_str() == nm && ex.at(x).path.as_str() != own_path && !cands.contains(
+                                    &ex.at(x).path,
+                                ) {
+                                    cands.push(ex.at(x).path.clone());
+                                }
+                            }
                             continue;
                         }
                         let nmods = self.roots.at(r2).pkg.modules.len();
@@ -3272,7 +3598,7 @@ extend Server {
         let r = h.r;
         let m = h.m;
         let mut out = action.clone();
-        let ls = text::line_starts(&self.roots.at(r).pkg.modules.at(m).source);
+        let ls = text::line_starts(self.roots.at(r).pkg.source_of(m));
         let fixall = data.value("fixall").is_some();
         if fixall {
             out.emplace("edit", self.fixall_edit_json(r, m, &ls));
@@ -3292,27 +3618,81 @@ extend Server {
     // Project-state notifications.
 
     // Watched-file changes: a build.toml change reloads that folder's manifest (keeping the last
-    // valid model when the new one fails to parse); a .spc create/change/delete invalidates the
-    // roots that could own it. One rebuild round follows.
+    // valid model when the new one fails to parse); a .spc save matching an already-open editor
+    // overlay is a no-op; a closed .spc modified on disk updates its manifest root incrementally.
     fn on_watched_files(self: &mut Self, req: &json::JSON, f: *mut stdio::FILE) {
-        let mut any = false;
+        let mut any_work = false;
+        let mut need_full = false;
+        let mut need_rescan = false;
+        let mut df_own = Vector::<String>::new();
+        let mut dt_own = Vector::<String>::new();
         if let Some(params) = req.value("params") {
             if let Some(chs) = params.value("changes") {
                 if chs.is_array() {
                     for i in 0..chs.size() {
-                        let u = chs.at(i).value_str("uri");
+                        let ch = chs.at(i);
+                        let u = ch.value_str("uri");
                         if u.len() == 0 {
                             continue;
                         }
+                        let kind = ch.value_i64("type", 2); // 1 Created, 2 Changed, 3 Deleted
                         let p = uri_doc_path(u);
-                        any = true;
                         if is_manifest_path(&p) {
                             self.reload_manifest_for(&p);
+                            any_work = true;
+                            need_full = true;
+                            need_rescan = true;
                         } else if p.as_str().ends_with(".spc") {
-                            // The owning packages are stale: force their rebuild.
+                            if kind == 1 || kind == 3 {
+                                any_work = true;
+                                need_rescan = true;
+                                for r in 0..self.roots.len() {
+                                    if self.root_module(r, &p) >= 0 {
+                                        self.roots[r].built = false;
+                                        need_full = need_full || !self.is_batch(r);
+                                    }
+                                }
+                                continue;
+                            }
+                            // Modified on disk (`type == 2`): if the file is open and its editor
+                            // buffer already matches disk (normal Cmd+S save), skip rebuild.
+                            let mut open_matches = false;
+                            for d in 0..self.docs.len() {
+                                if self.docs.at(d).path.as_str() == p.as_str() {
+                                    if let Some(disk) = loader::read_file(&p) {
+                                        if disk.as_str() == self.docs.at(d).txt.as_str() {
+                                            open_matches = true;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            if open_matches {
+                                continue;
+                            }
+                            any_work = true;
+                            let mut in_manifest = false;
                             for r in 0..self.roots.len() {
-                                if self.root_module(r, &p) >= 0 {
+                                if !self.is_batch(r) && self.root_module(r, &p) >= 0 {
+                                    in_manifest = true;
+                                } else if self.is_batch(r) && self.root_module(r, &p) >= 0 {
                                     self.roots[r].built = false;
+                                }
+                            }
+                            if in_manifest {
+                                switch loader::read_file(&p) {
+                                    Some(disk) => {
+                                        df_own.push(p);
+                                        dt_own.push(disk);
+                                    },
+                                    None => {
+                                        for r in 0..self.roots.len() {
+                                            if !self.is_batch(r) && self.root_module(r, &p) >= 0 {
+                                                self.roots[r].built = false;
+                                            }
+                                        }
+                                        need_full = true;
+                                    },
                                 }
                             }
                         }
@@ -3320,9 +3700,16 @@ extend Server {
                 }
             }
         }
-        if any {
-            self.rebuild_all(f, false, true);
+        if !any_work {
+            return;
         }
+        let mut df = Vector::<str>::new();
+        let mut dt = Vector::<str>::new();
+        for i in 0..df_own.len() {
+            df.push(&df_own[i]);
+            dt.push(&dt_own[i]);
+        }
+        self.rebuild_all_with_disk(f, !need_full, need_rescan, &df, &dt);
     }
 
     // Reload the manifest owning `manifest_path` (folder = its directory). An unparseable manifest
@@ -3436,7 +3823,7 @@ extend Server {
             return;
         }
         let locs = feat::document_highlights(&self.roots.at(h.r).pkg, h.m, h.off);
-        let src = self.roots.at(h.r).pkg.modules.at(h.m).source.as_str();
+        let src = self.roots.at(h.r).pkg.source_of(h.m);
         let ls = text::line_starts(src);
         let mut arr = json::JSON::array();
         for i in 0..locs.len() {
@@ -3494,7 +3881,7 @@ extend Server {
         let m = h.m;
         let pkg = &self.roots.at(r).pkg;
         let syms = feat::document_symbols(pkg, m, true);
-        let src = pkg.modules.at(m).source.as_str();
+        let src = pkg.source_of(m);
         let ls = text::line_starts(src);
         if self.cap_hier_symbols {
             let mut arr = json::JSON::array();
@@ -3539,10 +3926,43 @@ extend Server {
         // lists), each root capped before the merge, so a filtered-out module never uses up the cap.
         let mut keyed = Vector::<KeyedSym>::new();
         for r in 0..self.roots.len() {
-            if !self.roots.at(r).built || self.roots.at(r).pkg.modules.len() == 0 {
+            if !self.roots.at(r).built {
                 continue;
             }
             let files = &self.roots.at(r).files;
+            if self.roots.at(r).pkg.modules.len() == 0 {
+                let syms = &self.roots.at(r).ws_syms;
+                let mut added: usize = 0;
+                for i in 0..syms.len() {
+                    if added >= self.max_results {
+                        break;
+                    }
+                    let cs = syms.at(i);
+                    if cs.module as usize >= files.len() || !feat::fuzzy_has(&cs.name, query) {
+                        continue;
+                    }
+                    keyed.push(
+                        KeyedSym {
+                            path: files.at(cs.module as usize).clone(),
+                            r: r as u32,
+                            sym: feat::WsSym {
+                                name: cs.name.clone(),
+                                kind: cs.kind,
+                                module: cs.module,
+                                start: cs.start,
+                                end: cs.start,
+                            },
+                            cached: true,
+                            sl: cs.sl,
+                            sc: cs.sc,
+                            el: cs.el,
+                            ec: cs.ec,
+                        },
+                    );
+                    added += 1;
+                }
+                continue;
+            }
             let mut searched = Vector::<bool>::new();
             searched.reserve(files.len());
             for m in 0..files.len() {
@@ -3554,7 +3974,18 @@ extend Server {
             loop {
                 switch hits.pop() {
                     Some(h) => {
-                        keyed.push(KeyedSym { path: files.at(h.module as usize).clone(), r: r as u32, sym: h });
+                        keyed.push(
+                            KeyedSym {
+                                path: files.at(h.module as usize).clone(),
+                                r: r as u32,
+                                sym: h,
+                                cached: false,
+                                sl: 0,
+                                sc: 0,
+                                el: 0,
+                                ec: 0,
+                            },
+                        );
                     },
                     _ => {
                         break;
@@ -3574,11 +4005,18 @@ extend Server {
                 continue;
             }
             let ks = keyed.at(i);
-            let l = feat::Loc { module: ks.sym.module, start: ks.sym.start, end: ks.sym.end };
             let mut o = json::JSON::object();
             o.emplace("name", json::JSON::str(&ks.sym.name));
             o.emplace("kind", json::JSON::integer(ks.sym.kind));
-            o.emplace("location", self.loc_json(ks.r as usize, &l, &mut ls));
+            if ks.cached {
+                let mut loc = json::JSON::object();
+                loc.emplace("uri", json::JSON::string(text::path_to_uri(&ks.path)));
+                loc.emplace("range", range_json_pos(ks.sl, ks.sc, ks.el, ks.ec));
+                o.emplace("location", loc);
+            } else {
+                let l = feat::Loc { module: ks.sym.module, start: ks.sym.start, end: ks.sym.end };
+                o.emplace("location", self.loc_json(ks.r as usize, &l, &mut ls));
+            }
             arr.push_back(o);
         }
         respond(f, req.at_key("id"), &arr);
@@ -3595,7 +4033,7 @@ extend Server {
         let m = h.m;
         let pkg = &self.roots.at(r).pkg;
         let locs = feat::folding_ranges(pkg, m);
-        let src = pkg.modules.at(m).source.as_str();
+        let src = pkg.source_of(m);
         let ls = text::line_starts(src);
         let mut arr = json::JSON::array();
         for i in 0..locs.len() {
@@ -3630,7 +4068,7 @@ extend Server {
         let r = h.r;
         let m = h.m;
         let pkg = &self.roots.at(r).pkg;
-        let src = pkg.modules.at(m).source.as_str();
+        let src = pkg.source_of(m);
         let ls = text::line_starts(src);
         let mut arr = json::JSON::array();
         for pi in 0..positions.size() {
@@ -3668,7 +4106,7 @@ extend Server {
         }
         let pkg = &self.roots.at(h.r).pkg;
         let hints = feat::inlay_hints(pkg, h.m, h.off, h.end);
-        let src = pkg.modules.at(h.m).source.as_str();
+        let src = pkg.source_of(h.m);
         let ls = text::line_starts(src);
         let mut arr = json::JSON::array();
         for i in 0..hints.len() {
@@ -3764,7 +4202,7 @@ extend Server {
         } else {
             full
         };
-        let src = pkg.modules.at(d.module as usize).source.as_str();
+        let src = pkg.source_of(d.module as usize);
         let ls = text::line_starts(src);
         let mut o = json::JSON::object();
         o.emplace("name", json::JSON::str(src.slice(nsp.start as usize, nsp.end as usize)));
@@ -3865,7 +4303,7 @@ extend Server {
         let mut fns = Vector::<feat::FnSpan>::new();
         for i in 0..hits.len() {
             let rh = *hits.at(i);
-            let src = self.roots.at(rh.r as usize).pkg.modules.at(rh.m as usize).source.as_str();
+            let src = self.roots.at(rh.r as usize).pkg.source_of(rh.m as usize);
             if lm.r != rh.r as usize || lm.m != rh.m {
                 fns = feat::body_functions(&self.roots.at(rh.r as usize).pkg, rh.m as usize);
                 lm.update(rh.r as usize, rh.m, src);
@@ -3910,7 +4348,7 @@ extend Server {
         analysis::ensure_bodies(&mut self.roots[h.r].pkg, d.module as usize);
         let pkg = &self.roots.at(h.r).pkg;
         let calls = feat::calls_in(pkg, d.module as usize, d.node);
-        let src = pkg.modules.at(d.module as usize).source.as_str();
+        let src = pkg.source_of(d.module as usize);
         let ls = text::line_starts(src);
         let mut tos = Vector::<astn::DefId>::new();
         let mut ranges = Vector::<json::JSON>::new();

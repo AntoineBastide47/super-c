@@ -564,6 +564,7 @@ struct RsCtx {
     pub(package) outs: *mut RsOut,
     pub(package) from: usize,
     pub(package) lint: bool,
+    pub(package) lint_mask: *const bool, // non-null for LSP: per-module lint gate
     pub(package) spans: *const Vector<gitems::Spans>, // every module's declaration spans, read-only
 }
 
@@ -573,7 +574,15 @@ fn rs_job(raw: *mut void, j: u32) {
     let p = unsafe &mut *t.p;
     let i = t.from + j as usize;
     let out = unsafe &mut *(t.outs + i);
-    let do_lint = t.lint && lint_reported(p, i, -1);
+    if !p.modules[i].has_ast {
+        out.ok = false;
+        return;
+    }
+    let do_lint = if t.lint_mask != null {
+        unsafe t.lint_mask[i]
+    } else {
+        t.lint && lint_reported(p, i, -1)
+    };
     {
         let m = &mut p.modules[i];
         let mut r = resolver::Resolver::new(m.ast.get_mut(), &m.source, pkg);
@@ -617,7 +626,7 @@ fn resolve_all_par(p: &mut loader::Package, lint: bool) {
             g.cost.set(j, p.modules[from + j].source.len() as u64);
         }
         g.sort_cost = true;
-        let mut ctx = RsCtx { p: p, outs: outs.index_mut(0), from: from, lint: lint, spans: &spans };
+        let mut ctx = RsCtx { p: p, outs: outs.index_mut(0), from: from, lint: lint, lint_mask: null, spans: &spans };
         sch::run_jobs(&mut g, p.jobs, rs_job, &mut ctx, null);
     }
     for i in 0..n {
@@ -639,6 +648,78 @@ fn resolve_all_par(p: &mut loader::Package, lint: bool) {
     if p.carry.keep {
         p.carry.rs_edges = edges;
     }
+}
+
+/// LSP resolution + HIR lowering + item-schedule build for modules `p.root_module..n` (parallel
+/// when `p.jobs != 1`), collecting per-module diagnostics into `out_errs` instead of logging them.
+pub(package) fn lsp_resolve_stage(
+    p: &mut loader::Package,
+    lint: &Vector<bool>,
+    out_errs: &mut Vector<diag::Errors>,
+    res_ok: &mut Vector<bool>,
+) {
+    let n = p.modules.len();
+    let from = p.root_module as usize;
+    p.ensure_index();
+    for i in 0..n {
+        let _ = p.module_closure(i as ModuleId);
+    }
+    let mut outs = Vector::<RsOut>::with_capacity(n);
+    for _ in 0..n {
+        outs.push(RsOut { ok: true, warns: 0, errors: diag::Errors::new(), edges: Vector::<u64>::new() });
+    }
+    gitems::open(p);
+    let spans = gitems::spans_all(p);
+    if from < n {
+        let par = p.jobs != 1 && n - from > 1;
+        if par {
+            for i in 0..n {
+                p.modules[i].ast.get_mut().freeze_nodes();
+            }
+            prt::set_stack_size(8usize << 20);
+        }
+        let mut ctx = RsCtx {
+            p: p,
+            outs: outs.index_mut(0),
+            from: from,
+            lint: false,
+            lint_mask: lint.as_ptr(),
+            spans: &spans,
+        };
+        if par {
+            let mut g = sch::Jobs::independent(n - from);
+            for j in 0..n - from {
+                g.cost.set(j, p.modules[from + j].source.len() as u64);
+            }
+            g.sort_cost = true;
+            sch::run_jobs(&mut g, p.jobs, rs_job, &mut ctx, null);
+            for i in 0..n {
+                p.modules[i].ast.get_mut().thaw_nodes();
+            }
+        } else {
+            let ctxp = (&mut ctx) as *mut RsCtx;
+            for j in 0..n - from {
+                rs_job(ctxp, j as u32);
+            }
+        }
+    }
+    out_errs.clear();
+    res_ok.clear();
+    for i in 0..n {
+        out_errs.push(diag::Errors::new());
+        res_ok.push(i < from);
+    }
+    let mut edges = replace(&mut p.carry.rs_edges, Vector::<u64>::new());
+    for i in from..n {
+        let o = outs.index_mut(i);
+        res_ok.set(i, o.ok);
+        out_errs.set(i, replace(&mut o.errors, diag::Errors::new()));
+        for k in 0..o.edges.len() {
+            edges.push(o.edges[k]);
+        }
+    }
+    gitems::build(p, &edges);
+    mark_c_shaped(p, from);
 }
 
 // ---- The type check stage -------------------------------------------------------------------
@@ -991,6 +1072,26 @@ fn typecheck_stage(
     fixes: *mut Vector<diag::LintFix>,
     ftexts: *mut Vector<String>,
 ) bool {
+    return typecheck_stage_into(p, lint, fixes, ftexts, null);
+}
+
+/// LSP entry point to `typecheck_stage`: runs item-parallel typechecking over `p.root_module..n`,
+/// storing finalized per-module diagnostics into `out_errs` instead of logging them to stderr.
+pub(package) fn lsp_typecheck_stage(p: &mut loader::Package, lint: &Vector<bool>, out_errs: &mut Vector<diag::Errors>) bool {
+    out_errs.clear();
+    for _ in 0..p.modules.len() {
+        out_errs.push(diag::Errors::new());
+    }
+    return typecheck_stage_into(p, lint, null, null, out_errs);
+}
+
+fn typecheck_stage_into(
+    p: &mut loader::Package,
+    lint: &Vector<bool>,
+    fixes: *mut Vector<diag::LintFix>,
+    ftexts: *mut Vector<String>,
+    out_errs: *mut Vector<diag::Errors>,
+) bool {
     let n = p.modules.len();
     let ni = p.idx().items.len();
     let par = p.jobs != 1 && n > 1;
@@ -1066,7 +1167,8 @@ fn typecheck_stage(
     }
     // A module without items has no job: its top-level nodes (a `static_assert`) check now, once
     // every item is typed.
-    for m in 0..n {
+    let from = p.root_module as usize;
+    for m in from..n {
         if p.modules[m].has_ast && p.idx().mod_items[m] == p.idx().mod_items[m + 1] {
             let pkg = p as *mut loader::Package;
             let mm = &mut p.modules[m];
@@ -1107,28 +1209,34 @@ fn typecheck_stage(
         if had {
             ok = false;
         }
-        if had || fixes == null && errs.has_warnings() {
-            errs.log();
-        }
         p.lint_warnings = p.lint_warnings + errs.warns.len() as u32;
-        if fixes != null && lint[m] {
-            // Replace fixes index into the caller's shared fix_texts pool: rebase and copy the payloads.
-            let base = if ftexts != null {
-                (unsafe (*ftexts).len()) as u32
-            } else {
-                0u32
-            };
-            for k in 0..errs.fixes.len() {
-                let mut f = errs.fixes[k];
-                if f.text != 0xFFFFFFFF {
-                    f.text = f.text + base;
-                }
-                f.module = m as u32;
-                unsafe (*fixes).push(f);
+        if out_errs != null {
+            if m >= from {
+                unsafe (*out_errs).set(m, errs);
             }
-            if ftexts != null {
-                for k in 0..errs.fix_texts.len() {
-                    unsafe (*ftexts).push(errs.fix_texts.at(k).clone());
+        } else {
+            if had || fixes == null && errs.has_warnings() {
+                errs.log();
+            }
+            if fixes != null && lint[m] {
+                // Replace fixes index into the caller's shared fix_texts pool: rebase and copy the payloads.
+                let base = if ftexts != null {
+                    (unsafe (*ftexts).len()) as u32
+                } else {
+                    0u32
+                };
+                for k in 0..errs.fixes.len() {
+                    let mut f = errs.fixes[k];
+                    if f.text != 0xFFFFFFFF {
+                        f.text = f.text + base;
+                    }
+                    f.module = m as u32;
+                    unsafe (*fixes).push(f);
+                }
+                if ftexts != null {
+                    for k in 0..errs.fix_texts.len() {
+                        unsafe (*ftexts).push(errs.fix_texts.at(k).clone());
+                    }
                 }
             }
         }
@@ -1165,7 +1273,9 @@ fn typecheck_stage(
         if !unsafe tc::SIMPLIFY {
             assert_no_error_type(p);
         }
-        ok = mark_c_reads(p);
+        if out_errs == null {
+            ok = mark_c_reads(p);
+        }
     }
     return ok;
 }
@@ -16179,7 +16289,7 @@ fn lint_report_item(p: &loader::Package, errs: &mut diag::Errors, a: &Ast, m: Mo
             }
         }
     }
-    let src = p.modules[m as usize].source.as_str();
+    let src = p.source_of(m as usize);
     let what = if it.kind == NodeKind::NODE_FUNCTION {
         "function"
     } else if it.kind == NodeKind::NODE_STRUCT && a.ext_agg(iid).is_union {
@@ -16274,7 +16384,7 @@ pub(package) fn lint_unused_items(p: &mut loader::Package, only_mod: i32, sink: 
             lint_build_entries(p, m, only_mod, &mut e);
             if removed.len() != 0 {
                 let a = p.module_ast_const(m as ModuleId);
-                let src = p.modules[m].source.as_str();
+                let src = p.source_of(m);
                 for k in 0..e.len() {
                     let nid = lint_item_name(a, e[k].node);
                     if !e[k].root && nid != NODE_NONE {

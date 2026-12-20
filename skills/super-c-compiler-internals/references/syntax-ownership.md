@@ -56,10 +56,13 @@ emission and keeps all arenas.
 
 ## Language Server: Closed-Document Release
 
-Between analysis rounds, the LSP releases the body arena of every closed module
-(`release_closed`) except modules demanded by the constant engine (`Package.body_hold`) and
-modules owing a borrow check (`Package.bc_pending`). Recursion summaries (`Package.recur`) and
-coroutine scans (`Package.reach_scans`) persist across release.
+Between analysis rounds, the LSP releases the body arena and compacts retained side tables
+(`Ast::compact_closed`) of every closed module (`release_closed`) except modules demanded by the
+constant engine (`Package.body_hold`) and modules owing a borrow check (`Package.bc_pending`).
+Once borrow checks finish, closed disk-backed modules also release `Module.source` (re-read lazily
+through `Package::source_of` / `hydrate_source`), and a one-shot `repack_closed` compacts small
+retained buffers onto main-thread slabs. Recursion summaries (`Package.recur`) and coroutine
+scans (`Package.reach_scans`) persist across release.
 
 - **On-demand reparse (`reparse_bodies`)**: reparses source to restore an identical body arena
   (parser is deterministic from source), then re-resolves and re-typechecks. Triggered for
