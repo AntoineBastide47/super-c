@@ -2078,9 +2078,13 @@ fn hotspot_run(
     std_dir: str,
     jobs: u32,
     static_only: bool,
+    block_counts: bool,
+    sample_hz: u64,
     include_std: bool,
     json: bool,
     suggest_only: bool,
+    verbose: bool,
+    sort_by: u8,
     top: usize,
     profile_file: str,
     run_args: &Vector<String>,
@@ -2096,6 +2100,20 @@ fn hotspot_run(
     let simd_w = co.simd_width;
     let simd_disp = co.simd_dispatch.clone();
 
+    // Default to `release` (-O3) so hotspot reflects optimized code and avoids debug-build code
+    // bloat; honor explicit `--profile=P` or `-O0..-O3` overrides.
+    let eff_profile: str = if bo.profile.len() != 0 {
+        bo.profile
+    } else if co.opt != bman::OPT_NONE {
+        if co.opt > 0 {
+            "release"
+        } else {
+            "debug"
+        }
+    } else {
+        "release"
+    };
+
     if is_manifest {
         chdir_to_manifest();
         if !has_manifest(".") {
@@ -2107,6 +2125,10 @@ fn hotspot_run(
             return 1;
         }
         let mut man = mo.unwrap();
+        if man.profile_index(eff_profile) < 0 {
+            eprintln("hotspot: unknown profile '{}'", eff_profile);
+            return 1;
+        }
         man.arch = co.arch;
         man.target = co.target;
         if co.target_cpu.len() != 0 {
@@ -2115,7 +2137,7 @@ fn hotspot_run(
         if !bsys::check_features(&man, &co.target_features) {
             return 1;
         }
-        lf = bsys::features_for(&man, bo.profile, &co.target_features);
+        lf = bsys::features_for(&man, eff_profile, &co.target_features);
         if ce_steps == 0 {
             ce_steps = man.ce_steps;
         }
@@ -2146,6 +2168,11 @@ fn hotspot_run(
         alt_dir = String::from_str(loader::dirname_of(&root_file));
         man_opt = Some(man);
     } else {
+        let bi_chk = bman::builtins_only();
+        if bi_chk.profile_index(eff_profile) < 0 {
+            eprintln("hotspot: unknown profile '{}'", eff_profile);
+            return 1;
+        }
         if !cf::apply(&co.target_features, co.target, co.arch, true, &mut lf, &mut lerr) {
             eprintln("error: {}", lerr.as_str());
             return 1;
@@ -2156,68 +2183,17 @@ fn hotspot_run(
         }
     }
 
-    // Phase 1: Frontend + Core IR lowering for static complexity & call-graph analysis.
     let closed_feats = cf::close(lf);
-    loader::set_load_target(co.arch, closed_feats);
-    loader::set_load_jobs(jobs);
-    let root_dir = loader::dirname_of(&root_file);
-    let mut p = loader::package_new(root_dir, &alt_dir, std_dir);
-    p.arch = co.arch;
-    p.features = closed_feats;
-    p.simd_width = pick(simd_w != 0, simd_w, 256);
-    p.simd_dispatch = simd_disp.clone();
-    if is_manifest {
-        let mref = man_opt.as_ref().unwrap();
-        let pname = if bo.profile.len() != 0 {
-            bo.profile
-        } else {
-            mref.default_profile.as_str()
-        };
-        bsys::apply_profile(mref, pname, &mut p);
-        p.profile = String::from_str(pname);
-        p.profiles = bsys::profile_names(mref);
-    } else {
-        let mut bi = bman::builtins_only();
-        bi.override_profiles(co.opt, co.cg_on, co.cg_off);
-        bsys::apply_profile(&bi, bo.profile, &mut p);
-        if bo.profile.len() == 0 {
-            bsys::apply_flags(co.opt, co.cg_on, co.cg_off, &mut p);
-        }
-        p.profile = String::from_str(bo.profile);
-        p.profiles = bsys::profile_names(&bi);
-    }
-    p.bootstrap = co.bootstrap_tags;
-    let mut cirv = iri::interp_master((&mut p) as *mut loader::Package, ce_steps, ce_mem);
-    let cdir = ocache::prelude_dir();
-    if prelude_stage(&mut p, &mut cirv, std_dir, &root_file, co.target, jobs, &cdir) {
-        if is_manifest {
-            let mref = man_opt.as_ref().unwrap();
-            p.std_internals = mref.std_internals;
-            p.prove_steps = mref.prove_steps;
-            p.lib_build = mref.lib_name.len() != 0 && root_file.as_str() == mref.lib_root.as_str();
-            p.lib_exports_c = p.lib_build && mref.lib_exports_c;
-        }
-        p.load_user(&root_file, std_dir, co.target);
-    }
-    loader::set_load_jobs(1);
-    if !p.ok {
-        if jobs != 1 {
-            prt::shutdown();
-        }
-        return 1;
-    }
-    p.jobs = jobs;
-    p.cir = &mut cirv;
-    let mut keep = irl::Keep::new();
-    if !analyze_package(&mut p, co.target, &mut keep) {
-        return 1;
-    }
 
-    // Phase 2: Runtime block-count profiling (unless `--static` or `--profile-file=PATH`).
+    // Phase 1: Runtime profiling (native statistical sampling by default, or exact `-fblock-counts`
+    // when `--block-counts` is passed). Runs before static analysis so `fork`/`exec` happens with
+    // no worker pool threads active and compile errors fail fast once.
     let mut prof_text = String::new();
+    let mut bin_syms = hotspot::BinSymTable::empty();
     let mut has_rt = false;
     let mut prof_source: str<'static> = "none";
     let mut child_rc: i32 = 0;
+    let use_sampling = !block_counts && !tgt::os(co.target).own_libc;
 
     if !static_only {
         if profile_file.len() != 0 {
@@ -2232,7 +2208,25 @@ fn hotspot_run(
         } else {
             let pid = process::pid().unwrap_or(0);
             let tdir = fs::temp_dir().unwrap_or(String::from_str("/tmp"));
-            let tmp_base = format("{}/sc_hotspot_{}.bin", tdir.as_str(), pid);
+            // In manifest mode, place the profiled binary inside `<out_dir>/hotspot` (two levels
+            // under the project root, like `build/release/`) so executables that discover sibling
+            // assets relative to their binary (such as `super-c` finding `std/`) work without extra
+            // env vars; always unlink on exit.
+            let hs_out_dir = if is_manifest {
+                if bo.out_dir.len() != 0 {
+                    String::from_str(bo.out_dir)
+                } else {
+                    format("{}/hotspot", man_opt.as_ref().unwrap().out_dir.as_str())
+                }
+            } else {
+                String::new()
+            };
+            let tmp_base = if is_manifest {
+                mkdir_p(&hs_out_dir);
+                format("{}/sc_hotspot_{}.bin", hs_out_dir.as_str(), pid)
+            } else {
+                format("{}/sc_hotspot_{}.bin", tdir.as_str(), pid)
+            };
             let tmp_bin = bsys::exe_name(&tmp_base, co.target);
             let tmp_prof = format("{}/sc_hotspot_{}.prof", tdir.as_str(), pid);
             let tmp_log = format("{}/sc_hotspot_{}.log", tdir.as_str(), pid);
@@ -2242,14 +2236,25 @@ fn hotspot_run(
                 let _ = fs::unlink(&tmp_log);
             }
             let _ = fs::unlink(&tmp_prof);
-            let cg_on_prof = co.cg_on | bman::CG_BLOCK_COUNTS;
+            let cg_on_prof = if use_sampling {
+                co.cg_on | bman::CG_SAMPLE_PROFILE
+            } else {
+                co.cg_on | bman::CG_BLOCK_COUNTS
+            };
 
             let build_rc = if is_manifest {
                 let mut man = man_opt.unwrap();
-                man.override_profiles(co.opt, cg_on_prof, co.cg_off);
-                if bo.out_dir.len() != 0 {
-                    man.out_dir = String::from_str(bo.out_dir);
+                let saved_out = man.out_dir.clone();
+                let mut saved_opt = Vector::<i32>::with_capacity(man.profiles.len());
+                let mut saved_on = Vector::<u64>::with_capacity(man.profiles.len());
+                let mut saved_off = Vector::<u64>::with_capacity(man.profiles.len());
+                for pi in 0..man.profiles.len() {
+                    saved_opt.push(man.profiles[pi].opt);
+                    saved_on.push(man.profiles[pi].cg_on);
+                    saved_off.push(man.profiles[pi].cg_off);
                 }
+                man.override_profiles(co.opt, cg_on_prof, co.cg_off);
+                man.out_dir = hs_out_dir.clone();
                 let cx = bsys::BuildCtx {
                     jobs: jobs,
                     std_dir: std_dir,
@@ -2266,7 +2271,15 @@ fn hotspot_run(
                     opt_report: "",
                     layout_report: "",
                 };
-                bsys::manifest_build(&man, bo.profile, &tmp_bin, bo.bin_sel, &cx)
+                let rc = bsys::manifest_build(&man, eff_profile, &tmp_bin, bo.bin_sel, &cx);
+                man.out_dir = saved_out;
+                for pi in 0..man.profiles.len() {
+                    man.profiles[pi].opt = saved_opt[pi];
+                    man.profiles[pi].cg_on = saved_on[pi];
+                    man.profiles[pi].cg_off = saved_off[pi];
+                }
+                man_opt = Some(man);
+                rc
             } else {
                 let topts0 = TestOpts {
                     enabled: false,
@@ -2300,7 +2313,7 @@ fn hotspot_run(
                     jobs: jobs,
                     out_dir: bo.out_dir,
                     sysroot: bo.sysroot,
-                    profile: bo.profile,
+                    profile: eff_profile,
                     opt: co.opt,
                     cg_on: cg_on_prof,
                     cg_off: co.cg_off,
@@ -2317,17 +2330,49 @@ fn hotspot_run(
                 return build_rc;
             }
 
-            // Execute instrumented binary with SC_BLOCK_PROFILE pointing at `tmp_prof`.
-            let prev_prof = stdlib::get_env("SC_BLOCK_PROFILE");
-            let _ = unsafe env::set("SC_BLOCK_PROFILE", &tmp_prof);
+            // Execute profiled binary with either SC_SAMPLE_PROFILE or SC_BLOCK_PROFILE.
+            let prev_prof = stdlib::get_env(
+                if use_sampling {
+                    "SC_SAMPLE_PROFILE"
+                } else {
+                    "SC_BLOCK_PROFILE"
+                },
+            );
+            let prev_hz = if use_sampling {
+                stdlib::get_env("SC_SAMPLE_HZ")
+            } else {
+                Option::<String>::None
+            };
+            if use_sampling {
+                let _ = unsafe env::set("SC_SAMPLE_PROFILE", &tmp_prof);
+                let hz_s = format("{}", sample_hz);
+                let _ = unsafe env::set("SC_SAMPLE_HZ", &hz_s);
+            } else {
+                let _ = unsafe env::set("SC_BLOCK_PROFILE", &tmp_prof);
+            }
             defer {
+                let var = if use_sampling {
+                    "SC_SAMPLE_PROFILE"
+                } else {
+                    "SC_BLOCK_PROFILE"
+                };
                 switch prev_prof {
                     Some(v) => {
-                        let _ = unsafe env::set("SC_BLOCK_PROFILE", &v);
+                        let _ = unsafe env::set(var, &v);
                     },
                     None => {
-                        let _ = unsafe env::unset("SC_BLOCK_PROFILE");
+                        let _ = unsafe env::unset(var);
                     },
+                }
+                if use_sampling {
+                    switch prev_hz {
+                        Some(v) => {
+                            let _ = unsafe env::set("SC_SAMPLE_HZ", &v);
+                        },
+                        None => {
+                            let _ = unsafe env::unset("SC_SAMPLE_HZ");
+                        },
+                    }
                 }
             }
             let mut argv_run = Vector::<String>::with_capacity(1 + run_args.len());
@@ -2344,25 +2389,89 @@ fn hotspot_run(
             if child_rc != 0 {
                 eprintln("hotspot: profiled binary exited with code {}", child_rc);
             }
+            if use_sampling {
+                bin_syms = hotspot::load_binary_symbols(&tmp_bin);
+            }
             if let Some(txt) = hotspot::read_profile_file(&tmp_prof) {
                 prof_text = txt;
                 has_rt = true;
                 prof_source = "live";
             } else {
-                eprintln("hotspot: warning: profiled binary produced no block profile; showing static analysis only");
+                eprintln(
+                    "hotspot: warning: profiled binary produced no {} profile; showing static analysis only",
+                    if use_sampling {
+                        "sample"
+                    } else {
+                        "block"
+                    },
+                );
             }
         }
     }
 
-    // Phase 3: Link static complexity + runtime block counts and render report.
-    let rep = hotspot::analyze(&p, &keep, &prof_text, has_rt);
+    // Phase 2: Frontend, borrowck, prover, and post-optimization LIR analysis at `eff_profile`.
+    loader::set_load_target(co.arch, closed_feats);
+    loader::set_load_jobs(jobs);
+    let root_dir = loader::dirname_of(&root_file);
+    let mut p = loader::package_new(root_dir, &alt_dir, std_dir);
+    p.arch = co.arch;
+    p.features = closed_feats;
+    p.simd_width = pick(simd_w != 0, simd_w, 256);
+    p.simd_dispatch = simd_disp.clone();
+    p.prove_dir = ocache::prove_dir();
+    if is_manifest {
+        let mut man = man_opt.unwrap();
+        man.override_profiles(co.opt, co.cg_on, co.cg_off);
+        bsys::apply_profile(&man, eff_profile, &mut p);
+        p.profile = String::from_str(eff_profile);
+        p.profiles = bsys::profile_names(&man);
+        man_opt = Some(man);
+    } else {
+        let mut bi = bman::builtins_only();
+        bi.override_profiles(co.opt, co.cg_on, co.cg_off);
+        bsys::apply_profile(&bi, eff_profile, &mut p);
+        p.profile = String::from_str(eff_profile);
+        p.profiles = bsys::profile_names(&bi);
+    }
+    p.bootstrap = co.bootstrap_tags;
+    let mut cirv = iri::interp_master((&mut p) as *mut loader::Package, ce_steps, ce_mem);
+    let cdir = ocache::prelude_dir();
+    if prelude_stage(&mut p, &mut cirv, std_dir, &root_file, co.target, jobs, &cdir) {
+        if is_manifest {
+            let mref = man_opt.as_ref().unwrap();
+            p.std_internals = mref.std_internals;
+            p.prove_steps = mref.prove_steps;
+            p.lib_build = mref.lib_name.len() != 0 && root_file.as_str() == mref.lib_root.as_str();
+            p.lib_exports_c = p.lib_build && mref.lib_exports_c;
+        }
+        p.load_user(&root_file, std_dir, co.target);
+    }
+    loader::set_load_jobs(1);
+    if !p.ok {
+        if jobs != 1 {
+            prt::shutdown();
+        }
+        return 1;
+    }
+    p.jobs = jobs;
+    p.cir = &mut cirv;
+    let mut rep = hotspot::HotspotReport::empty();
+    if !analyze_package_hotspot(&mut p, co.target, &prof_text, has_rt, &bin_syms, &mut rep) {
+        return 1;
+    }
+
+    // Phase 3: Render report.
     let hopts = hotspot::HotspotOpts {
         static_only: static_only,
         include_std: include_std,
         json: json,
         suggest_only: suggest_only,
+        verbose: verbose,
+        sort_by: sort_by,
         top: top,
         profile_source: prof_source,
+        profile_name: String::from_str(eff_profile),
+        opt_level: p.opt,
         child_exit_code: child_rc,
     };
     hotspot::print_report(&rep, &hopts);
@@ -2893,7 +3002,8 @@ COMMANDS:
     update [--check]       download the latest release for this platform and replace this binary
     audit [<path>...]      list every trusted-code site (unsafe, extern, @trusted, asm, static mut)
     api dump|diff ...      dump public API snapshot or diff two snapshots/sources with semver rules
-    hotspot [<file>]       static complexity (Big-O + full) linked with live runtime block profiling
+    hotspot [<file>]       post-opt complexity & native CPU sampler (default: --profile=release;
+                           --sample[=HZ], --block-counts, --static, --sort=self|incl|calls, --suggest)
     lir <file.lir>         verify, optimize, check axioms, or compile a LIR file to an object/LIR
 
 OPTIONS:
@@ -2935,7 +3045,9 @@ OPTIONS:
                            function-sections, data-sections, vectorize, strict-aliasing, plt (-fno-plt),
                            block-counts (native: write each function's block executions at exit to
                            $SC_BLOCK_COUNTS, `%p` the process id), branch-hint-check (native: write
-                           likely()/unlikely() hit/miss counts at exit to $SC_BRANCH_HINTS)
+                           likely()/unlikely() hit/miss counts at exit to $SC_BRANCH_HINTS),
+                           sample-profile (native: in-process CPU sampler writing stacks at exit to
+                           $SC_SAMPLE_PROFILE)
     --const-eval-steps=N   compile-time evaluation step budget
     --const-eval-memory=B  compile-time evaluation memory budget (B, or NK/NM/NG)
     --no-lint              disable the on-by-default lints during a build
@@ -3053,10 +3165,15 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     let mut api_out: str = "";
     let mut api_json = false;
     let mut api_fail_breaking = false;
-    let mut hotspot_static = false; // hotspot --static: static analysis only (no instrumented run)
+    let mut hotspot_static = false; // hotspot --static: static analysis only (no live run)
+    let mut hotspot_block_counts = false; // hotspot --block-counts: exact Core IR block counters
+    let mut hotspot_sample_flag = false; // hotspot --sample[=HZ]: explicit statistical CPU sampling
+    let mut hotspot_sample_hz: u64 = 999;
     let mut hotspot_std = false; // hotspot --std: include std/ffi functions in report
     let mut hotspot_json = false; // hotspot --json: structured JSON output
     let mut hotspot_suggest = false; // hotspot --suggest: print only complexity-lowering rewrite suggestions
+    let mut hotspot_verbose = false; // hotspot --verbose: print full polynomials and all call edges
+    let mut hotspot_sort: u8 = hotspot::SORT_SELF; // hotspot --sort=self|incl|calls
     let mut hotspot_top: usize = 25; // hotspot --top=N (0 = all)
     let mut hotspot_prof: str = ""; // hotspot --profile-file=PATH: read existing SC_BLOCK_PROFILE
     let mut hotspot_args = Vector::<String>::new(); // hotspot -- <args>... forwarded to binary
@@ -3192,6 +3309,9 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 }
                 i = i + 1;
             }
+            if hotspot_sample_flag && hotspot_block_counts {
+                co.bad = true;
+            }
         },
         MODE_LINT => {
             while i < argc {
@@ -3211,6 +3331,9 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     extra.push(i);
                 }
                 i = i + 1;
+            }
+            if hotspot_sample_flag && hotspot_block_counts {
+                co.bad = true;
             }
         },
         MODE_COMMAND => {
@@ -3240,6 +3363,9 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 }
                 i = i + 1;
             }
+            if hotspot_sample_flag && hotspot_block_counts {
+                co.bad = true;
+            }
         },
         MODE_CLEAN => {
             while i < argc {
@@ -3251,6 +3377,9 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     co.reject(argv[i]);
                 }
                 i = i + 1;
+            }
+            if hotspot_sample_flag && hotspot_block_counts {
+                co.bad = true;
             }
         },
         MODE_TEST => {
@@ -3287,6 +3416,9 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 }
                 i = i + 1;
             }
+            if hotspot_sample_flag && hotspot_block_counts {
+                co.bad = true;
+            }
         },
         MODE_LSP => {
             while i < argc {
@@ -3296,6 +3428,9 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     co.reject(argv[i]);
                 }
                 i = i + 1;
+            }
+            if hotspot_sample_flag && hotspot_block_counts {
+                co.bad = true;
             }
         },
         MODE_NEW => {
@@ -3328,6 +3463,9 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     co.reject(arg);
                 }
                 i = i + 1;
+            }
+            if hotspot_sample_flag && hotspot_block_counts {
+                co.bad = true;
             }
         },
         MODE_VENDOR => {
@@ -3450,6 +3588,9 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 }
                 i = i + 1;
             }
+            if hotspot_sample_flag && hotspot_block_counts {
+                co.bad = true;
+            }
         },
         MODE_API => {
             while i < argc {
@@ -3491,12 +3632,43 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 }
                 if co.common_flag(arg) || bo.build_flag(&mut co, arg) {} else if arg == "--static" {
                     hotspot_static = true;
+                } else if arg == "--block-counts" {
+                    hotspot_block_counts = true;
+                } else if arg == "--sample" {
+                    hotspot_sample_flag = true;
+                } else if arg.starts_with("--sample=") {
+                    hotspot_sample_flag = true;
+                    switch arg.slice(9, arg.len()).parse_u64() {
+                        Some(v) => {
+                            if v < 10 || v > 10000 {
+                                co.bad = true;
+                            } else {
+                                hotspot_sample_hz = v;
+                            }
+                        },
+                        None => {
+                            co.bad = true;
+                        },
+                    }
                 } else if arg == "--std" {
                     hotspot_std = true;
                 } else if arg == "--json" {
                     hotspot_json = true;
                 } else if arg == "--suggest" {
                     hotspot_suggest = true;
+                } else if arg == "--verbose" {
+                    hotspot_verbose = true;
+                } else if arg.starts_with("--sort=") {
+                    let sv = arg.slice(7, arg.len());
+                    if sv == "self" {
+                        hotspot_sort = hotspot::SORT_SELF;
+                    } else if sv == "incl" {
+                        hotspot_sort = hotspot::SORT_INCL;
+                    } else if sv == "calls" {
+                        hotspot_sort = hotspot::SORT_CALLS;
+                    } else {
+                        co.bad = true;
+                    }
                 } else if arg.starts_with("--top=") {
                     switch arg.slice(6, arg.len()).parse_u64() {
                         Some(v) => {
@@ -3519,6 +3691,9 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     co.reject(arg);
                 }
                 i = i + 1;
+            }
+            if hotspot_sample_flag && hotspot_block_counts {
+                co.bad = true;
             }
         },
         MODE_LIR => {
@@ -3558,8 +3733,11 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     if !topts.enabled && (topts.jobs != 0 || topts.no_fork || topts.filter != null || topts.shards != 0 || topts.durations != null || topts.record) {
         co.bad = true;
     }
-    // `--help` or `-h`, in any position: the usage on stdout, and success.
+    // `--help` or `-h`, before `--`: the usage on stdout, and success.
     for k in 1..argc {
+        if argv[k] == "--" {
+            break;
+        }
         if argv[k] == "--help" || argv[k] == "-h" {
             print_usage(stdio::stdout());
             return 0;
@@ -3813,9 +3991,13 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             &std_dir,
             jobs,
             hotspot_static,
+            hotspot_block_counts,
+            hotspot_sample_hz,
             hotspot_std,
             hotspot_json,
             hotspot_suggest,
+            hotspot_verbose,
+            hotspot_sort,
             hotspot_top,
             hotspot_prof,
             &hotspot_args,

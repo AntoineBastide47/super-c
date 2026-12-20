@@ -2139,7 +2139,7 @@ fn engine_build_i(
         if link_kind == 2 && m.lib_exports_c && !export_flags(&gen, &pdir, cx.target, &mut largs) {
             return 1;
         }
-        let strip = prof.strip && (link_kind == 0 || link_kind == 2 && m.lib_exports_c);
+        let strip = prof.strip && (prof.cg_on & mf::CG_SAMPLE_PROFILE) == 0 && (link_kind == 0 || link_kind == 2 && m.lib_exports_c);
         let mut fp = render_cmd(&largs);
         if link_kind == 1 {
             fp.push_str(" +archive");

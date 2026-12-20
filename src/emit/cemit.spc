@@ -731,9 +731,11 @@ extend CEmit {
             l.strict = (pk.cg & bman::CG_STRICT_ALIASING) != 0;
             l.counts = (pk.cg & bman::CG_BLOCK_COUNTS) != 0;
             l.branch_hints = (pk.cg & bman::CG_BRANCH_HINTS) != 0;
+            l.sample_profile = (pk.cg & bman::CG_SAMPLE_PROFILE) != 0;
             l.relaxed_acquire = (pk.cg & bman::CG_RELAXED_ACQUIRE) != 0;
             l.rt_counts_mod = pk.rt_counts;
             l.rt_branch_hints_mod = pk.rt_branch_hints;
+            l.rt_sampler_mod = pk.rt_sampler;
             // A training run's counts guide the build (`lir::ir::profile_parse`).
             if let Some(path) = stdlib::get_env("SC_PROFILE_USE") {
                 switch loader::read_file(&path) {

@@ -12,6 +12,7 @@ import lexer::token as tok;
 import lexer::token_type as tt;
 import ir::core as ir;
 import ir::lower as irl;
+import lir::ir as lir_ir;
 import emit::mangle as mangle;
 import module::loader as loader;
 import utils::errors as diag;
@@ -28,7 +29,7 @@ const REC_LOG: u8 = 3;
 const REC_DIV_CONQ: u8 = 4;
 const REC_BRANCH: u8 = 5;
 const REC_MUTUAL: u8 = 6;
-const REC_IN_LOOP: u8 = 7;
+const REC_TREE: u8 = 7;
 const REC_IN_LOOP_CONST: u8 = 8;
 const REC_FACTORIAL: u8 = 9;
 const REC_SUPER_EXP: u8 = 10;
@@ -319,6 +320,59 @@ extend Poly {
         return p;
     }
 
+    // Interprocedural multiplication (`site_mult * callee.incl_poly` or `scc_base * rec_factor`):
+    // prevents runaway transitive compounding across unrelated call layers (e.g. `n^13 * 256^n`):
+    // - Never multiplies two super-polynomial factors across a call boundary (keeps the dominant one).
+    // - Caps newly compounded polynomial degree at `max(4, max(a.deg, b.deg))` while preserving
+    //   any genuine single-function degree > 4.
+    pub(package) fn mul_interproc(self: &Self, other: &Poly) Poly {
+        if self.terms.len() == 0 || other.terms.len() == 0 {
+            return Poly::constant(1);
+        }
+        let mut out = Vector::<Term>::with_capacity(self.terms.len() * other.terms.len());
+        for i in 0..self.terms.len() {
+            let ta = self.terms[i];
+            for j in 0..other.terms.len() {
+                let tb = other.terms[j];
+                let a_super = ta.nn_deg > 0 || ta.fact_deg > 0 || ta.exp_base >= 2;
+                let b_super = tb.nn_deg > 0 || tb.fact_deg > 0 || tb.exp_base >= 2;
+                let mut m = term_mul(ta, tb);
+                if a_super && b_super {
+                    // Keep the asymptotically dominant super-polynomial factor instead of squaring 2^n -> 4^n -> 256^n.
+                    if term_order_cmp(ta, tb) >= 0 {
+                        m.nn_deg = ta.nn_deg;
+                        m.fact_deg = ta.fact_deg;
+                        m.exp_base = ta.exp_base;
+                    } else {
+                        m.nn_deg = tb.nn_deg;
+                        m.fact_deg = tb.fact_deg;
+                        m.exp_base = tb.exp_base;
+                    }
+                }
+                let max_d = if ta.deg > tb.deg {
+                    ta.deg
+                } else {
+                    tb.deg
+                };
+                let deg_cap: u8 = if max_d > 4 {
+                    max_d
+                } else {
+                    4u8
+                };
+                if m.deg > deg_cap {
+                    m.deg = deg_cap;
+                }
+                if m.log_deg > 2 {
+                    m.log_deg = 2;
+                }
+                out.push(m);
+            }
+        }
+        let mut p = Poly { terms: out };
+        p.normalize();
+        return p;
+    }
+
     pub(package) fn scale(self: &Self, k: u64) Poly {
         if k == 0 {
             return Poly::zero();
@@ -578,10 +632,15 @@ struct FnRecord {
     rec_has_bitmask: bool,
     is_pure: bool,
     is_const_fn: bool,
+    is_iface_default: bool,
     allocs_in_loops: u32,
     indirect_in_loops: u32,
     self_poly: Poly,
     incl_poly: Poly,
+    // Post-optimization LIR summary (when opt >= 1)
+    post_opt_seen: bool,
+    post_opt_insts: u32,
+    post_opt_loop_depth: u32,
     // Per-block data kept for runtime linking
     blk_ops: Vector<u64>,
     blk_line: Vector<u32>,
@@ -598,6 +657,7 @@ struct FnRecord {
     rt_incl_ops: u64,
     rt_hottest_line: u32,
     rt_hottest_execs: u64,
+    rt_hot_pc_off: u64,
     rt_obs_max_trips: u64,
     rt_block_counts: Vector<u64>,
     // Graph links (indices into `edges`)
@@ -622,6 +682,7 @@ struct RewriteSuggestion {
     file: String,
     line: u32,
     loop_line: u32,
+    callee_symbol: String,
     before_big_o: String,
     after_big_o: String,
     before_full: String,
@@ -632,14 +693,89 @@ struct RewriteSuggestion {
     rank_score: u64,
 }
 
+pub(package) struct PostOptFn {
+    pub(package) insts: u32,
+    pub(package) blocks: u32,
+    pub(package) max_loop_depth: u32,
+    pub(package) has_div_rem_in_loop: bool,
+    pub(package) has_panic_in_loop: bool,
+    pub(package) has_indirect_in_loop: bool,
+    pub(package) loop_callees: Set<String>,
+    pub(package) loop_div_lines: Set<u32>,
+    pub(package) loop_panic_lines: Set<u32>,
+    pub(package) loop_call_lines: Set<u32>,
+}
+
+pub(package) struct PostOptSummary {
+    pub(package) active: bool,
+    pub(package) opt_level: i32,
+    pub(package) fns: Map<String, PostOptFn>,
+    pub(package) live_loop_callees: Set<String>,
+    pub(package) live_loop_div_sites: Set<String>,
+    pub(package) live_loop_panic_sites: Set<String>,
+}
+
+pub(package) const SORT_SELF: u8 = 0;
+pub(package) const SORT_INCL: u8 = 1;
+pub(package) const SORT_CALLS: u8 = 2;
+
 pub(package) struct HotspotOpts {
     pub(package) static_only: bool,
     pub(package) include_std: bool,
     pub(package) json: bool,
     pub(package) suggest_only: bool,
+    pub(package) verbose: bool,
+    pub(package) sort_by: u8, // SORT_SELF, SORT_INCL, SORT_CALLS
     pub(package) top: usize, // 0 = all
     pub(package) profile_source: str<'static>, // "live", "file", "none"
+    pub(package) profile_name: String,
+    pub(package) opt_level: i32,
     pub(package) child_exit_code: i32,
+}
+
+struct BinSym {
+    addr: u64,
+    name: String,
+}
+
+pub(package) struct BinSymTable {
+    syms: Vector<BinSym>,
+}
+
+extend BinSymTable {
+    pub(package) fn empty() BinSymTable {
+        return BinSymTable { syms: Vector::<BinSym>::new() };
+    }
+
+    const fn resolve(self: &Self, vm_addr: u64) Option<(str, u64)> {
+        let n = self.syms.len();
+        if n == 0 || vm_addr < self.syms.at(0).addr {
+            return None;
+        }
+        let mut lo: usize = 0;
+        let mut hi: usize = n;
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.syms.at(mid).addr <= vm_addr {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let s = self.syms.at(lo);
+        let off = vm_addr - s.addr;
+        // Sanity cap (4 MiB max single function) so distant shared-library PCs never alias the last text symbol.
+        if off >= 4194304 {
+            return None;
+        }
+        return Some((s.name.as_str(), off));
+    }
+}
+
+struct ExtSample {
+    name: String,
+    self_samples: u64,
+    incl_samples: u64,
 }
 
 pub(package) struct HotspotReport {
@@ -649,10 +785,39 @@ pub(package) struct HotspotReport {
     suggestions: Vector<RewriteSuggestion>,
     ranked: Vector<usize>,
     has_runtime: bool,
+    is_sample: bool,
+    sample_hz: u64,
+    total_samples: u64,
+    ext_samples: Vector<ExtSample>,
+    post_opt: bool,
+    opt_level: i32,
     total_rt_ops: u64,
     total_rt_blocks: u64,
     matched_profile_entries: usize,
     total_profile_entries: usize,
+}
+
+extend HotspotReport {
+    pub(package) fn empty() HotspotReport {
+        return HotspotReport {
+            fns: Vector::<FnRecord>::new(),
+            edges: Vector::<CallEdge>::new(),
+            alerts: Vector::<AlertRecord>::new(),
+            suggestions: Vector::<RewriteSuggestion>::new(),
+            ranked: Vector::<usize>::new(),
+            has_runtime: false,
+            is_sample: false,
+            sample_hz: 0,
+            total_samples: 0,
+            ext_samples: Vector::<ExtSample>::new(),
+            post_opt: false,
+            opt_level: 0,
+            total_rt_ops: 0,
+            total_rt_blocks: 0,
+            matched_profile_entries: 0,
+            total_profile_entries: 0,
+        };
+    }
 }
 
 // ============================================================================
@@ -695,8 +860,8 @@ const fn rec_kind_name(k: u8) str<'static> {
     if k == REC_MUTUAL {
         return "mutual";
     }
-    if k == REC_IN_LOOP {
-        return "recursive-in-loop";
+    if k == REC_TREE {
+        return "tree";
     }
     if k == REC_IN_LOOP_CONST {
         return "branching-in-const-loop";
@@ -1339,7 +1504,7 @@ fn detect_submask_loop(
 fn classify_loop(b: &ir::CoreBody, src: str, lp: &mut LoopInfo, preds_off: &Vector<u32>, preds: &Vector<u32>) {
     let nb = b.blocks_len();
     let header = lp.header;
-    let written = compute_loop_written(b, &lp.members);
+    let written = compute_loop_written_basic(b, &lp.members);
 
     // 1. Check `CoreBody.ranges`: `for i in start..end` always steps by +1.
     for ri in 0..b.ranges.len() {
@@ -2191,12 +2356,147 @@ fn trace_call_arg_pattern(
     *out_base = cur;
 }
 
+// True when a recursive call at `blk` passes a stepped scalar parameter (e.g. `n - 1`, `n - 2`,
+// `i + 1`). Distinguishes exponential scalar recurrences (`fib(n-1) + fib(n-2)`) from AST/tree
+// traversals (`walk(node.left) + walk(node.right)`).
+fn call_arg_is_stepped_scalar(b: &ir::CoreBody, src: str, ba: &BodyAnalysis, blk: u32) bool {
+    let t = b.block(blk).term;
+    if t.kind != ir::TM_CALL || t.args_len == 0 {
+        return false;
+    }
+    for ai in 0..t.args_len {
+        let op_id = b.oper_arg(t.args_start as usize + ai as usize);
+        let mut base = ir::IR_NONE;
+        let mut delta: i64 = 0;
+        let mut is_bitor = false;
+        trace_call_arg_pattern(b, src, op_id, blk, &mut base, &mut delta, &mut is_bitor);
+        if delta != 0 && base >= 1 && base <= b.args {
+            return true;
+        }
+        // Check a unique immediate predecessor block (e.g. `let m = n - 1; ...; f(m)`).
+        if delta == 0 && base != ir::IR_NONE && (base < 1 || base > b.args) {
+            let ps = ba.preds_off[blk as usize];
+            let pe = ba.preds_off[blk as usize + 1];
+            if pe == ps + 1 {
+                let pblk = ba.preds[ps as usize];
+                let pk = b.block(pblk);
+                let mut k = pk.stmt_len;
+                while k > 0 {
+                    k -= 1;
+                    let st = b.stmt(pk.stmt_start + k);
+                    if st.kind == ir::ST_ASSIGN {
+                        let dpl = b.place(st.place);
+                        if dpl.proj_len == 0 && dpl.base == base {
+                            let rv = b.rvalue(st.rvalue);
+                            if rv.kind == ir::RV_BINARY && (rv.c == tt::TokenType::Plus as u8 || rv.c == tt::TokenType::Minus as u8) {
+                                let mut c: i64 = 0;
+                                if operand_const_int(b, src, rv.b, pblk, &mut c) && c > 0 {
+                                    let la = unwrap_local_in_block(b, rv.a, pblk, 0);
+                                    if la >= 1 && la <= b.args {
+                                        return true;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// Compute the maximum number of recursive calls to `scc_id` along any single acyclic CFG path
+// in `b` (skipping loop back-edges). Mutually exclusive `switch`/`if` arms take max(), while
+// sequential calls (`fib(n-1) + fib(n-2)`) sum().
+fn max_acyclic_path_rec_calls(b: &ir::CoreBody, ba: &BodyAnalysis, is_rec_blk: &Vector<bool>) u32 {
+    let nb = ba.nb;
+    if nb == 0 {
+        return 0;
+    }
+    // Build a loop-backedge filter: an edge `u -> v` is a back-edge if `v` is header of a loop containing `u`.
+    let mut is_hdr = Vector::<bool>::new();
+    is_hdr.resize_default(nb);
+    for li in 0..ba.loops.len() {
+        let h = ba.loops.at(li).header as usize;
+        if h < nb {
+            is_hdr.set(h, true);
+        }
+    }
+    // Iterative longest-path DP bounded by `nb` iterations (DAG after removing back-edges).
+    let mut dp = Vector::<u32>::new();
+    dp.resize_default(nb);
+    for blk in 0..nb {
+        if is_rec_blk[blk] {
+            dp.set(blk, 1);
+        }
+    }
+    let mut succs = Vector::<u32>::with_capacity(8);
+    let max_iter = if nb < 64 {
+        nb
+    } else {
+        64usize
+    };
+    for _it in 0..max_iter {
+        let mut changed = false;
+        let mut blk = nb;
+        while blk > 0 {
+            blk -= 1;
+            if ba.cold[blk] {
+                continue;
+            }
+            succs.truncate(0);
+            collect_succs(b, blk as u32, &mut succs);
+            let mut best_s: u32 = 0;
+            for si in 0..succs.len() {
+                let s = succs[si] as usize;
+                if s >= nb || ba.cold[s] || s == blk {
+                    continue;
+                }
+                // Skip loop back-edges `blk -> s` where `s` is header of a loop containing `blk`.
+                let mut back = false;
+                if is_hdr[s] {
+                    for li in 0..ba.loops.len() {
+                        let lp = ba.loops.at(li);
+                        if lp.header as usize == s && lp.members[blk] {
+                            back = true;
+                            break;
+                        }
+                    }
+                }
+                if !back && dp[s] > best_s {
+                    best_s = dp[s];
+                }
+            }
+            let nv = best_s + if is_rec_blk[blk] {
+                1u32
+            } else {
+                0u32
+            };
+            let capped = if nv > 16 {
+                16u32
+            } else {
+                nv
+            };
+            if capped > dp[blk] {
+                dp.set(blk, capped);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    return dp[0];
+}
+
 // Classify a recursive self-call inside one or more loops:
 // returns `(rec_kind, branch_base, has_bitmask)`:
-// - `REC_IN_LOOP_CONST` (O(K^n)) when enclosed only by constant-bounded loops with product K >= 2
+// - `REC_IN_LOOP_CONST` (O(K^n)) when enclosed only by constant-bounded loops with product K >= 2 AND a stepped scalar arg
 // - `REC_FACTORIAL` (O(n!)) for shrinking-start/end range loops or visited-bitmask recursion
 // - `REC_SUPER_EXP` (O(n^n)) for non-shrinking `0..n` loops with a separate decrementing/incrementing depth param
-// - `REC_IN_LOOP` (O(2^n)) fallback for general recursion inside a loop (e.g. tree/AST traversal)
+// - `REC_TREE` (O(n)) fallback for general recursion inside a loop (e.g. tree/AST/directory traversal)
 fn classify_rec_in_loop(b: &ir::CoreBody, src: str, ba: &BodyAnalysis, call_blk: u32) (u8, u8, bool) {
     let mut const_prod: u64 = 1;
     let mut has_const_loop = false;
@@ -2223,7 +2523,7 @@ fn classify_rec_in_loop(b: &ir::CoreBody, src: str, ba: &BodyAnalysis, call_blk:
     }
 
     if !has_non_const && has_const_loop {
-        if const_prod >= 2 {
+        if const_prod >= 2 && call_arg_is_stepped_scalar(b, src, ba, call_blk) {
             let kb = if const_prod > 16 {
                 16u8
             } else {
@@ -2231,17 +2531,17 @@ fn classify_rec_in_loop(b: &ir::CoreBody, src: str, ba: &BodyAnalysis, call_blk:
             };
             return (REC_IN_LOOP_CONST, kb, false);
         }
-        return (REC_LINEAR, 0, false);
+        return (REC_TREE, 0, false);
     }
 
     if lin_idx < 0 {
-        return (REC_IN_LOOP, 2, false);
+        return (REC_TREE, 0, false);
     }
 
     let lp = ba.loops.at(lin_idx as usize);
     let t = b.block(call_blk).term;
     if t.kind != ir::TM_CALL || t.args_len == 0 {
-        return (REC_IN_LOOP, 2, false);
+        return (REC_TREE, 0, false);
     }
 
     let ind_init_param = find_init_local_before_loop(b, lp.header, lp.ind_local, &lp.members, &ba.preds_off, &ba.preds);
@@ -2261,8 +2561,8 @@ fn classify_rec_in_loop(b: &ir::CoreBody, src: str, ba: &BodyAnalysis, call_blk:
             base = trace_local_source_outside(b, base, &lp.members, 0);
         }
 
-        // Factorial pattern 3: visited bitmask (`mask | (1 << i)` passed into `mask`).
-        if is_bitor && lp.bound_local != ir::IR_NONE {
+        // Factorial pattern 3: visited bitmask (`mask | (1 << i)` passed into the same `mask` param).
+        if is_bitor && base == param_loc && lp.bound_local != ir::IR_NONE {
             return (REC_FACTORIAL, 0, true);
         }
         // Factorial pattern 1: shrinking start (`for i in start..n { rec(start + 1, n); }` or `i + 1`).
@@ -2323,7 +2623,7 @@ fn classify_rec_in_loop(b: &ir::CoreBody, src: str, ba: &BodyAnalysis, call_blk:
         return (REC_SUPER_EXP, 0, false);
     }
 
-    return (REC_IN_LOOP, 2, false);
+    return (REC_TREE, 0, false);
 }
 
 // Divide a polynomial by one factor of `n` (for recurrences `T(n) = n * T(n-1) + O(n)` where the
@@ -2355,7 +2655,7 @@ const fn rec_in_loop_rank(rk: u8, b: u8) u32 {
     if rk == REC_IN_LOOP_CONST {
         return 2000 + b as u32;
     }
-    if rk == REC_IN_LOOP {
+    if rk == REC_TREE {
         return 1000;
     }
     return 0;
@@ -2522,12 +2822,780 @@ fn parse_block_profile(text: str) Vector<ProfileEntry> {
     return out;
 }
 
+const fn rd_u16_le(b: str, off: usize) u16 {
+    if off + 2 > b.len() {
+        return 0;
+    }
+    return b.byte_at(off) as u16 | b.byte_at(off + 1) as u16 << 8;
+}
+
+const fn rd_u32_le(b: str, off: usize) u32 {
+    if off + 4 > b.len() {
+        return 0;
+    }
+    return b.byte_at(off) as u32 | b.byte_at(off + 1) as u32 << 8 | b.byte_at(off + 2) as u32 << 16 | b.byte_at(off + 3) as u32 << 24;
+}
+
+const fn rd_u64_le(b: str, off: usize) u64 {
+    if off + 8 > b.len() {
+        return 0;
+    }
+    let lo = rd_u32_le(b, off) as u64;
+    let hi = rd_u32_le(b, off + 4) as u64;
+    return lo | hi << 32;
+}
+
+const fn rd_cstr_at(b: str, off: usize, limit: usize) str {
+    let end_lim = if limit > b.len() {
+        b.len()
+    } else {
+        limit
+    };
+    if off >= end_lim {
+        return "";
+    }
+    let mut i = off;
+    while i < end_lim && b.byte_at(i) != 0 {
+        i += 1;
+    }
+    return b.slice(off, i);
+}
+
+const fn parse_hex_u64(s: str) u64 {
+    let mut start: usize = 0;
+    if s.len() >= 2 && s.byte_at(0) == b'0' && (s.byte_at(1) == b'x' || s.byte_at(1) == b'X') {
+        start = 2;
+    }
+    let mut v: u64 = 0;
+    for i in start..s.len() {
+        let c = s.byte_at(i);
+        let d: u64 = if c >= b'0' && c <= b'9' {
+            c - b'0'
+        } else if c >= b'a' && c <= b'f' {
+            c - b'a' + 10
+        } else if c >= b'A' && c <= b'F' {
+            c - b'A' + 10
+        } else {
+            break;
+        };
+        v = v << 4 | d;
+    }
+    return v;
+}
+
+fn format_hex_u64(mut v: u64) String {
+    if v == 0 {
+        return String::from_str("0");
+    }
+    let digits = "0123456789abcdef";
+    let mut buf: [u8; 16] = [0; 16];
+    let mut n: usize = 0;
+    while v != 0 && n < 16 {
+        buf[n] = digits.byte_at((v & 15) as usize);
+        v = v >> 4;
+        n += 1;
+    }
+    let mut out = String::with_capacity(n);
+    while n > 0 {
+        n -= 1;
+        out.push_byte(buf[n]);
+    }
+    return out;
+}
+
+fn sym_order_less(addrs: &Vector<u64>, names: &Vector<String>, a: usize, b: usize) bool {
+    let aa = addrs[a];
+    let ba = addrs[b];
+    if aa != ba {
+        return aa < ba;
+    }
+    let an = names.at(a).as_str();
+    let bn = names.at(b).as_str();
+    // Prefer longer (more specific) symbol names at identical addresses.
+    if an.len() != bn.len() {
+        return an.len() > bn.len();
+    }
+    return an.cmp(&bn) < 0;
+}
+
+fn heapsort_sym_indices(order: &mut Vector<usize>, addrs: &Vector<u64>, names: &Vector<String>) {
+    let n = order.len();
+    if n <= 1 {
+        return;
+    }
+    let mut start = n / 2;
+    while start > 0 {
+        start -= 1;
+        let mut root = start;
+        loop {
+            let left = root * 2 + 1;
+            if left >= n {
+                break;
+            }
+            let mut big = left;
+            let right = left + 1;
+            if right < n && sym_order_less(addrs, names, order[big], order[right]) {
+                big = right;
+            }
+            if sym_order_less(addrs, names, order[root], order[big]) {
+                let tmp = order[root];
+                order.set(root, order[big]);
+                order.set(big, tmp);
+                root = big;
+            } else {
+                break;
+            }
+        }
+    }
+    let mut end = n;
+    while end > 1 {
+        end -= 1;
+        let tmp = order[0];
+        order.set(0, order[end]);
+        order.set(end, tmp);
+        let mut root: usize = 0;
+        loop {
+            let left = root * 2 + 1;
+            if left >= end {
+                break;
+            }
+            let mut big = left;
+            let right = left + 1;
+            if right < end && sym_order_less(addrs, names, order[big], order[right]) {
+                big = right;
+            }
+            if sym_order_less(addrs, names, order[root], order[big]) {
+                let t2 = order[root];
+                order.set(root, order[big]);
+                order.set(big, t2);
+                root = big;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Load defined executable-section symbols from an unstripped Mach-O 64, ELF 64, or PE/COFF binary.
+pub(package) fn load_binary_symbols(bin_path: str) BinSymTable {
+    if bin_path.len() == 0 {
+        return BinSymTable::empty();
+    }
+    let data = switch loader::read_file(bin_path) {
+        Some(d) => d,
+        None => {
+            return BinSymTable::empty();
+        },
+    };
+    let b = data.as_str();
+    if b.len() < 64 {
+        return BinSymTable::empty();
+    }
+    let mut addrs = Vector::<u64>::new();
+    let mut names = Vector::<String>::new();
+
+    let magic = rd_u32_le(b, 0);
+    if magic == 0xfeedfacfu32 {
+        // Mach-O 64-bit little-endian.
+        let ncmds = rd_u32_le(b, 16) as usize;
+        let mut off: usize = 32;
+        let mut symoff: usize = 0;
+        let mut nsyms: usize = 0;
+        let mut stroff: usize = 0;
+        let mut strsize: usize = 0;
+        let mut text_sect = Vector::<bool>::new();
+        text_sect.push(false); // 1-based section index 0 = NO_SECT
+        for _ci in 0..ncmds {
+            if off + 8 > b.len() {
+                break;
+            }
+            let cmd = rd_u32_le(b, off);
+            let cmdsize = rd_u32_le(b, off + 4) as usize;
+            if cmdsize < 8 || off + cmdsize > b.len() {
+                break;
+            }
+            if cmd == 0x19 && cmdsize >= 72 {
+                // LC_SEGMENT_64
+                let segname = rd_cstr_at(b, off + 8, off + 24);
+                let is_text = segname == "__TEXT";
+                let nsects = rd_u32_le(b, off + 64) as usize;
+                for _si in 0..nsects {
+                    text_sect.push(is_text);
+                }
+            } else if cmd == 0x02 && cmdsize >= 24 {
+                // LC_SYMTAB
+                symoff = rd_u32_le(b, off + 8) as usize;
+                nsyms = rd_u32_le(b, off + 12) as usize;
+                stroff = rd_u32_le(b, off + 16) as usize;
+                strsize = rd_u32_le(b, off + 20) as usize;
+            }
+            off += cmdsize;
+        }
+        if symoff != 0 && nsyms != 0 && stroff != 0 && stroff + strsize <= b.len() {
+            let str_end = stroff + strsize;
+            for i in 0..nsyms {
+                let eo = symoff + i * 16;
+                if eo + 16 > b.len() {
+                    break;
+                }
+                let n_strx = rd_u32_le(b, eo) as usize;
+                let n_type = b.byte_at(eo + 4);
+                let n_sect = b.byte_at(eo + 5) as usize;
+                let n_val = rd_u64_le(b, eo + 8);
+                // Non-STAB (`(n_type & 0xE0) == 0`) defined section symbol (`(n_type & 0x0E) == 0x0E`).
+                if (n_type & 0xE0) != 0 || (n_type & 0x0E) != 0x0E || n_sect == 0 || n_val == 0 {
+                    continue;
+                }
+                if n_sect >= text_sect.len() || !text_sect[n_sect] {
+                    continue;
+                }
+                let raw = rd_cstr_at(b, stroff + n_strx, str_end);
+                if raw.len() == 0 || raw == "__mh_execute_header" || raw == "_mh_execute_header" {
+                    continue;
+                }
+                // Mach-O C symbols carry a leading `_`.
+                let clean = if raw.byte_at(0) == b'_' && raw.len() > 1 {
+                    raw.slice(1, raw.len())
+                } else {
+                    raw
+                };
+                addrs.push(n_val);
+                names.push(String::from_str(clean));
+            }
+        }
+    } else if b.byte_at(0) == 0x7f && b.byte_at(1) == b'E' && b.byte_at(2) == b'L' && b.byte_at(3) == b'F' && b.byte_at(
+        4,
+    ) == 2 {
+        // ELF 64-bit little-endian.
+        let shoff = rd_u64_le(b, 40) as usize;
+        let shent = rd_u16_le(b, 58) as usize;
+        let shnum = rd_u16_le(b, 60) as usize;
+        if shoff != 0 && shent >= 64 && shnum != 0 && shoff + shent * shnum <= b.len() {
+            let mut exec_sect = Vector::<bool>::with_capacity(shnum);
+            let mut sym_sh: usize = 0;
+            for si in 0..shnum {
+                let h = shoff + si * shent;
+                let sh_type = rd_u32_le(b, h + 4);
+                let sh_flags = rd_u64_le(b, h + 8);
+                exec_sect.push((sh_flags & 4) != 0); // SHF_EXECINSTR
+                if sh_type == 2 {
+                    // SHT_SYMTAB
+                    sym_sh = h;
+                }
+            }
+            if sym_sh != 0 {
+                let so = rd_u64_le(b, sym_sh + 24) as usize;
+                let ssz = rd_u64_le(b, sym_sh + 32) as usize;
+                let str_idx = rd_u32_le(b, sym_sh + 40) as usize;
+                if str_idx < shnum && so + ssz <= b.len() {
+                    let str_h = shoff + str_idx * shent;
+                    let stro = rd_u64_le(b, str_h + 24) as usize;
+                    let strsz = rd_u64_le(b, str_h + 32) as usize;
+                    let str_end = if stro + strsz <= b.len() {
+                        stro + strsz
+                    } else {
+                        b.len()
+                    };
+                    let nsyms = ssz / 24;
+                    for i in 0..nsyms {
+                        let eo = so + i * 24;
+                        let st_name = rd_u32_le(b, eo) as usize;
+                        let st_info = b.byte_at(eo + 4);
+                        let st_shndx = rd_u16_le(b, eo + 6) as usize;
+                        let st_val = rd_u64_le(b, eo + 8);
+                        let st_type = st_info & 0x0f;
+                        if st_shndx == 0 || st_shndx >= exec_sect.len() || !exec_sect[st_shndx] || st_val == 0 {
+                            continue;
+                        }
+                        if st_type != 2 && st_type != 0 {
+                            continue;
+                        }
+                        let nm = rd_cstr_at(b, stro + st_name, str_end);
+                        if nm.len() == 0 {
+                            continue;
+                        }
+                        addrs.push(st_val);
+                        names.push(String::from_str(nm));
+                    }
+                }
+            }
+        }
+    } else if b.byte_at(0) == b'M' && b.byte_at(1) == b'Z' {
+        // PE32+ / COFF symbol table (when unstripped).
+        let pe = rd_u32_le(b, 0x3c) as usize;
+        if pe + 24 <= b.len() && b.byte_at(pe) == b'P' && b.byte_at(pe + 1) == b'E' && b.byte_at(pe + 2) == 0 && b.byte_at(
+            pe + 3,
+        ) == 0 {
+            let nsec = rd_u16_le(b, pe + 6) as usize;
+            let sym_off = rd_u32_le(b, pe + 12) as usize;
+            let nsyms = rd_u32_le(b, pe + 16) as usize;
+            let opt_sz = rd_u16_le(b, pe + 20) as usize;
+            let opt_off = pe + 24;
+            let sec_off = opt_off + opt_sz;
+            if sym_off != 0 && nsyms != 0 && opt_sz >= 32 && sec_off + nsec * 40 <= b.len() {
+                let img_base = rd_u64_le(b, opt_off + 24);
+                let mut sec_rva = Vector::<u64>::with_capacity(nsec + 1);
+                let mut sec_exec = Vector::<bool>::with_capacity(nsec + 1);
+                sec_rva.push(0);
+                sec_exec.push(false);
+                for si in 0..nsec {
+                    let sh = sec_off + si * 40;
+                    sec_rva.push(rd_u32_le(b, sh + 12));
+                    let ch = rd_u32_le(b, sh + 36);
+                    sec_exec.push((ch & 0x20000000u32) != 0); // IMAGE_SCN_MEM_EXECUTE
+                }
+                let str_off = sym_off + nsyms * 18;
+                let mut i: usize = 0;
+                while i < nsyms {
+                    let eo = sym_off + i * 18;
+                    if eo + 18 > b.len() {
+                        break;
+                    }
+                    let val = rd_u32_le(b, eo + 8) as u64;
+                    let sec_num = rd_u16_le(b, eo + 12) as i16;
+                    let aux = b.byte_at(eo + 17) as usize;
+                    if sec_num > 0 && sec_num as usize < sec_exec.len() && sec_exec[sec_num as usize] {
+                        let z = rd_u32_le(b, eo);
+                        let nm = if z == 0 {
+                            let so = rd_u32_le(b, eo + 4) as usize;
+                            rd_cstr_at(b, str_off + so, b.len())
+                        } else {
+                            rd_cstr_at(b, eo, eo + 8)
+                        };
+                        if nm.len() != 0 {
+                            addrs.push(img_base + sec_rva[sec_num as usize] + val);
+                            names.push(String::from_str(nm));
+                        }
+                    }
+                    i += 1 + aux;
+                }
+            }
+        }
+    }
+
+    let n = addrs.len();
+    if n == 0 {
+        return BinSymTable::empty();
+    }
+    let mut order = Vector::<usize>::with_capacity(n);
+    for i in 0..n {
+        order.push(i);
+    }
+    heapsort_sym_indices(&mut order, &addrs, &names);
+    let mut syms = Vector::<BinSym>::with_capacity(n);
+    for i in 0..n {
+        let idx = order[i];
+        let a = addrs[idx];
+        if syms.len() != 0 && syms.at(syms.len() - 1).addr == a {
+            continue;
+        }
+        syms.push(BinSym { addr: a, name: names.at(idx).clone() });
+    }
+    return BinSymTable { syms: syms };
+}
+
 fn strip_first_mod_prefix(s: str) str {
     let cut = s.find("__");
     if cut > 0 && cut as usize + 2 < s.len() {
         return s.slice(cut as usize + 2, s.len());
     }
     return s;
+}
+
+// Fast O(segments) lookup of a runtime symbol name (from block-counts, binary symtab, or `dladdr`)
+// into `fns` via exact, `main` alias, stripped module prefix, and monomorphized base-name maps.
+fn resolve_fn_index(
+    raw_name: str,
+    exact_map: &Map<String, usize>,
+    bare_map: &Map<String, usize>,
+    bare_dup: &Set<String>,
+) i64 {
+    let pnm0 = if raw_name.len() > 1 && raw_name.byte_at(0) == b'_' && !raw_name.starts_with("__sc_") && !raw_name.starts_with(
+        "__std",
+    ) {
+        raw_name.slice(1, raw_name.len())
+    } else {
+        raw_name
+    };
+    // Strip LIR optimizer specialization/clone suffixes (`.cp1`, `.cold`, `.v2`, etc.).
+    let dot = pnm0.find(".");
+    let pnm = if dot > 0 {
+        pnm0.slice(0, dot as usize)
+    } else {
+        pnm0
+    };
+    let key = String::from_str(pnm);
+    // 1. Exact mangled symbol match.
+    switch exact_map.get(&key) {
+        Some(idx) => {
+            return (*idx) as i64;
+        },
+        None => {},
+    }
+    // 2. Entry `main` alias (`__sc_user_main`, `__sc_main`, or `main`).
+    if pnm == "main" || pnm == "__sc_user_main" || pnm == "__sc_main" {
+        let mk = String::from_str("main");
+        switch exact_map.get(&mk) {
+            Some(idx) => {
+                return (*idx) as i64;
+            },
+            None => {},
+        }
+    }
+    // 3. Stripped leading module prefix match (`mod__fn` <-> `fn`).
+    let stripped = strip_first_mod_prefix(pnm);
+    if stripped.len() != pnm.len() {
+        let sk = String::from_str(stripped);
+        switch exact_map.get(&sk) {
+            Some(idx) => {
+                return (*idx) as i64;
+            },
+            None => {
+                if !bare_dup.contains(&sk) {
+                    switch bare_map.get(&sk) {
+                        Some(idx) => {
+                            return (*idx) as i64;
+                        },
+                        None => {},
+                    }
+                }
+            },
+        }
+    }
+    // 4. Monomorphized generic instance match: strip trailing `__<type_args>` segments in O(segments).
+    let mut end = pnm.len();
+    while end > 2 {
+        let mut found_sep: i64 = -1;
+        let mut pos = end - 2;
+        loop {
+            if pnm.byte_at(pos) == b'_' && pnm.byte_at(pos + 1) == b'_' {
+                found_sep = pos as i64;
+                break;
+            }
+            if pos == 0 {
+                break;
+            }
+            pos -= 1;
+        }
+        if found_sep <= 0 {
+            break;
+        }
+        end = found_sep as usize;
+        let cand = String::from_str(pnm.slice(0, end));
+        switch exact_map.get(&cand) {
+            Some(idx) => {
+                return (*idx) as i64;
+            },
+            None => {},
+        }
+        let cstrip = strip_first_mod_prefix(&cand);
+        if cstrip.len() != cand.len() {
+            let ck = String::from_str(cstrip);
+            switch exact_map.get(&ck) {
+                Some(idx) => {
+                    return (*idx) as i64;
+                },
+                None => {
+                    if !bare_dup.contains(&ck) {
+                        switch bare_map.get(&ck) {
+                            Some(idx) => {
+                                return (*idx) as i64;
+                            },
+                            None => {},
+                        }
+                    }
+                },
+            }
+        }
+    }
+    return -1;
+}
+
+// Parse and apply an `SC_SAMPLE_PROFILE 1` file (from `std::rt::sampler`) using `bin_syms` + `SYM` fallbacks.
+// Returns `(hz, total_samples, matched_unique_fns, total_stacks, ext_samples)`.
+fn apply_sample_profile(
+    fns: &mut Vector<FnRecord>,
+    edges: &mut Vector<CallEdge>,
+    profile_text: str,
+    bin_syms: &BinSymTable,
+) (u64, u64, usize, usize, Vector<ExtSample>) {
+    let mut exact_map = Map::<String, usize>::new();
+    let mut bare_map = Map::<String, usize>::new();
+    let mut bare_dup = Set::<String>::new();
+    for i in 0..fns.len() {
+        let f = fns.at(i);
+        if f.symbol.len() != 0 {
+            exact_map.insert(f.symbol.clone(), i);
+        }
+        if f.bare_symbol.len() != 0 {
+            if bare_map.contains_key(&f.bare_symbol) {
+                bare_dup.insert(f.bare_symbol.clone());
+            } else {
+                bare_map.insert(f.bare_symbol.clone(), i);
+            }
+        }
+    }
+
+    let mut hz: u64 = 999;
+    let mut slide: u64 = 0;
+    let mut total_samples: u64 = 0;
+    let mut total_stacks: usize = 0;
+    let mut sym_fallback = Map::<u64, (String, u64)>::new();
+    // Cache resolved PC -> (fn_idx or -1, byte_offset, ext_name).
+    let mut pc_fn_cache = Map::<u64, i64>::new();
+    let mut pc_off_cache = Map::<u64, u64>::new();
+    let mut pc_ext_cache = Map::<u64, String>::new();
+    let mut ext_map = Map::<String, usize>::new();
+    let mut ext_samples = Vector::<ExtSample>::new();
+    // Per-function hottest PC offset tracking: key = (fi << 32) | (off & 0xffffffff).
+    let mut hot_pc_counts = Map::<u64, u64>::new();
+    // Edge lookup map: key = (caller << 32) | callee -> first edge index.
+    let mut edge_map = Map::<u64, usize>::new();
+    for ei in 0..edges.len() {
+        let e = edges.at(ei);
+        let ek = e.caller as u64 << 32 | e.callee as u64;
+        if !edge_map.contains_key(&ek) {
+            edge_map.insert(ek, ei);
+        }
+    }
+
+    // Pass 1: header (`HZ`, `SLIDE`) and `SYM` fallback records.
+    let mut pos: usize = 0;
+    while pos < profile_text.len() {
+        let mut nl = pos;
+        while nl < profile_text.len() && profile_text.byte_at(nl) != b'\n' {
+            nl += 1;
+        }
+        let mut line = profile_text.slice(pos, nl);
+        if line.len() != 0 && line.byte_at(line.len() - 1) == b'\r' {
+            line = line.slice(0, line.len() - 1);
+        }
+        pos = if nl < profile_text.len() {
+            nl + 1
+        } else {
+            nl
+        };
+        if line.starts_with("HZ ") {
+            hz = line.slice(3, line.len()).parse_u64().unwrap_or(999);
+        } else if line.starts_with("SLIDE ") {
+            slide = parse_hex_u64(line.slice(6, line.len()));
+        } else if line.starts_with("SYM ") {
+            // `SYM <hex_pc> <hex_saddr> <name>`
+            let rest = line.slice(4, line.len());
+            let sp1 = rest.find(" ");
+            if sp1 > 0 {
+                let pc = parse_hex_u64(rest.slice(0, sp1 as usize));
+                let rest2 = rest.slice(sp1 as usize + 1, rest.len());
+                let sp2 = rest2.find(" ");
+                if sp2 > 0 {
+                    let saddr = parse_hex_u64(rest2.slice(0, sp2 as usize));
+                    let nm = rest2.slice(sp2 as usize + 1, rest2.len());
+                    if nm.len() != 0 {
+                        sym_fallback.insert(pc, (String::from_str(nm), pc.saturating_sub(saddr)));
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: aggregate `STACK <count> <pc0> <pc1> ...` lines.
+    pos = 0;
+    let mut stack_fns = Vector::<i64>::new();
+    let mut seen_fns = Vector::<usize>::new();
+    let mut seen_exts = Vector::<usize>::new();
+    while pos < profile_text.len() {
+        let mut nl = pos;
+        while nl < profile_text.len() && profile_text.byte_at(nl) != b'\n' {
+            nl += 1;
+        }
+        let mut line = profile_text.slice(pos, nl);
+        if line.len() != 0 && line.byte_at(line.len() - 1) == b'\r' {
+            line = line.slice(0, line.len() - 1);
+        }
+        pos = if nl < profile_text.len() {
+            nl + 1
+        } else {
+            nl
+        };
+        if !line.starts_with("STACK ") {
+            continue;
+        }
+        let rest = line.slice(6, line.len());
+        let sp = rest.find(" ");
+        if sp <= 0 {
+            continue;
+        }
+        let cnt = rest.slice(0, sp as usize).parse_u64().unwrap_or(0);
+        if cnt == 0 {
+            continue;
+        }
+        total_samples = total_samples.saturating_add(cnt);
+        total_stacks += 1;
+
+        stack_fns.clear();
+        seen_fns.clear();
+        seen_exts.clear();
+        let mut lp = sp as usize + 1;
+        let mut depth: usize = 0;
+        while lp < rest.len() {
+            while lp < rest.len() && rest.byte_at(lp) == b' ' {
+                lp += 1;
+            }
+            if lp >= rest.len() {
+                break;
+            }
+            let st = lp;
+            while lp < rest.len() && rest.byte_at(lp) != b' ' {
+                lp += 1;
+            }
+            let pc = parse_hex_u64(rest.slice(st, lp));
+            let mut fi: i64 = -1;
+            let mut off: u64 = 0;
+            let mut ext_nm = String::new();
+            switch pc_fn_cache.get(&pc) {
+                Some(cached) => {
+                    fi = *cached;
+                    if fi >= 0 {
+                        off = *pc_off_cache.get(&pc).unwrap_or(&0u64);
+                    } else {
+                        switch pc_ext_cache.get(&pc) {
+                            Some(en) => {
+                                ext_nm = en.clone();
+                            },
+                            None => {},
+                        }
+                    }
+                },
+                None => {
+                    let vm_pc = pc.wrapping_sub(slide);
+                    let mut sym_name = String::new();
+                    switch bin_syms.resolve(vm_pc) {
+                        Some((nm, o)) => {
+                            sym_name = String::from_str(nm);
+                            off = o;
+                        },
+                        None => {
+                            switch sym_fallback.get(&pc) {
+                                Some((nm, o)) => {
+                                    sym_name = nm.clone();
+                                    off = *o;
+                                },
+                                None => {},
+                            }
+                        },
+                    }
+                    if sym_name.len() != 0 {
+                        fi = resolve_fn_index(&sym_name, &exact_map, &bare_map, &bare_dup);
+                        if fi < 0 {
+                            ext_nm = sym_name;
+                            pc_ext_cache.insert(pc, ext_nm.clone());
+                        } else {
+                            pc_off_cache.insert(pc, off);
+                        }
+                    }
+                    pc_fn_cache.insert(pc, fi);
+                },
+            }
+            stack_fns.push(fi);
+            if fi >= 0 {
+                let ufi = fi as usize;
+                let f = fns.index_mut(ufi);
+                f.rt_matched = true;
+                if depth == 0 {
+                    f.rt_self_ops = f.rt_self_ops.saturating_add(cnt);
+                    f.rt_blocks = f.rt_blocks.saturating_add(cnt);
+                    let pk = ufi as u64 << 32 | off & 0xffffffffu64;
+                    let ncnt = hot_pc_counts.get(&pk).unwrap_or(&0u64).saturating_add(cnt);
+                    hot_pc_counts.insert(pk, ncnt);
+                    if ncnt > f.rt_hottest_execs {
+                        f.rt_hottest_execs = ncnt;
+                        f.rt_hot_pc_off = off;
+                    }
+                }
+                let mut dup = false;
+                for si in 0..seen_fns.len() {
+                    if seen_fns[si] == ufi {
+                        dup = true;
+                        break;
+                    }
+                }
+                if !dup {
+                    seen_fns.push(ufi);
+                    f.rt_incl_ops = f.rt_incl_ops.saturating_add(cnt);
+                    f.rt_calls = f.rt_calls.saturating_add(cnt);
+                }
+            } else if ext_nm.len() != 0 {
+                let eidx = switch ext_map.get(&ext_nm) {
+                    Some(ix) => *ix,
+                    None => {
+                        let ix = ext_samples.len();
+                        ext_map.insert(ext_nm.clone(), ix);
+                        ext_samples.push(ExtSample { name: ext_nm, self_samples: 0, incl_samples: 0 });
+                        ix
+                    },
+                };
+                if depth == 0 {
+                    ext_samples.index_mut(eidx).self_samples = ext_samples.at(eidx).self_samples.saturating_add(cnt);
+                }
+                let mut edup = false;
+                for si in 0..seen_exts.len() {
+                    if seen_exts[si] == eidx {
+                        edup = true;
+                        break;
+                    }
+                }
+                if !edup {
+                    seen_exts.push(eidx);
+                    ext_samples.index_mut(eidx).incl_samples = ext_samples.at(eidx).incl_samples.saturating_add(cnt);
+                }
+            }
+            depth += 1;
+        }
+
+        // Attribute stack transitions `(caller = stack[k+1], callee = stack[k])` to static call edges.
+        if stack_fns.len() >= 2 {
+            for k in 0..stack_fns.len() - 1 {
+                let callee = stack_fns[k];
+                let caller = stack_fns[k + 1];
+                if caller >= 0 && callee >= 0 && caller != callee {
+                    let ek = caller as u64 << 32 | callee as u64;
+                    switch edge_map.get(&ek) {
+                        Some(ei) => {
+                            edges.index_mut(*ei).runtime_calls = edges.at(*ei).runtime_calls.saturating_add(cnt);
+                        },
+                        None => {},
+                    }
+                }
+            }
+        }
+    }
+
+    // Sort external hotspots by self_samples descending.
+    for i in 1..ext_samples.len() {
+        let mut j = i;
+        while j > 0 && ext_samples.at(j).self_samples > ext_samples.at(j - 1).self_samples {
+            let tmp = ExtSample {
+                name: ext_samples.at(j).name.clone(),
+                self_samples: ext_samples.at(j).self_samples,
+                incl_samples: ext_samples.at(j).incl_samples,
+            };
+            *ext_samples.index_mut(j) = ExtSample {
+                name: ext_samples.at(j - 1).name.clone(),
+                self_samples: ext_samples.at(j - 1).self_samples,
+                incl_samples: ext_samples.at(j - 1).incl_samples,
+            };
+            *ext_samples.index_mut(j - 1) = tmp;
+            j -= 1;
+        }
+    }
+
+    let mut matched_fns: usize = 0;
+    for fi in 0..fns.len() {
+        if fns.at(fi).rt_matched {
+            matched_fns += 1;
+        }
+    }
+    return (hz, total_samples, matched_fns, total_stacks, ext_samples);
 }
 
 fn apply_runtime_profile(
@@ -2558,60 +3626,7 @@ fn apply_runtime_profile(
     let mut matched_entries: usize = 0;
     for pi in 0..prof_entries.len() {
         let pe = prof_entries.at(pi);
-        let pnm = pe.name.as_str();
-        let mut target: i64 = -1;
-        // 1. Exact mangled symbol match.
-        switch exact_map.get(&pe.name) {
-            Some(idx) => {
-                target = (*idx) as i64;
-            },
-            None => {},
-        }
-        // 2. Entry `main` alias (`__sc_user_main`, `__sc_main`, or `main`).
-        if target < 0 && (pnm == "main" || pnm == "__sc_user_main" || pnm == "__sc_main") {
-            let mk = String::from_str("main");
-            switch exact_map.get(&mk) {
-                Some(idx) => {
-                    target = (*idx) as i64;
-                },
-                None => {},
-            }
-        }
-        // 3. Stripped leading module prefix match (`mod__fn` <-> `fn`).
-        if target < 0 {
-            let stripped = strip_first_mod_prefix(pnm);
-            if stripped.len() != pnm.len() {
-                let sk = String::from_str(stripped);
-                switch exact_map.get(&sk) {
-                    Some(idx) => {
-                        target = (*idx) as i64;
-                    },
-                    None => {
-                        if !bare_dup.contains(&sk) {
-                            switch bare_map.get(&sk) {
-                                Some(idx) => {
-                                    target = (*idx) as i64;
-                                },
-                                None => {},
-                            }
-                        }
-                    },
-                }
-            }
-        }
-        // 4. Monomorphized generic instance match: `<sym>__<type_args>` -> `<sym>`.
-        if target < 0 {
-            let mut best_len: usize = 0;
-            for fi in 0..fns.len() {
-                let sym = fns.at(fi).symbol.as_str();
-                if sym.len() > best_len && pnm.len() > sym.len() + 2 && pnm.starts_with(sym) && pnm.byte_at(sym.len()) == b'_' && pnm.byte_at(
-                    sym.len() + 1,
-                ) == b'_' {
-                    best_len = sym.len();
-                    target = fi as i64;
-                }
-            }
-        }
+        let target = resolve_fn_index(&pe.name, &exact_map, &bare_map, &bare_dup);
         if target < 0 {
             continue;
         }
@@ -2836,7 +3851,13 @@ fn apply_runtime_profile(
 // Master Analysis Entrypoint: Static Complexity + Optional Runtime Profile Link
 // ============================================================================
 
-pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str, has_runtime: bool) HotspotReport {
+pub(package) fn analyze(
+    p: &loader::Package,
+    keep: &irl::Keep,
+    profile_text: str,
+    has_runtime: bool,
+    bin_syms: &BinSymTable,
+) HotspotReport {
     let nmods = p.modules.len();
     let mut mod_lines = Vector::<Vector<u32>>::with_capacity(nmods);
     for m in 0..nmods {
@@ -2848,11 +3869,41 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
     let mut def_to_fn = Map::<u64, usize>::new();
     let mut analyses = Vector::<BodyAnalysis>::new();
 
+    // Pre-scan interface declarations so interface default methods (e.g. `Eq::eq` calling
+    // `reflect_any_eq`) are never misclassified as same-type branching self-recursion.
+    let mut iface_methods = Set::<u64>::new();
+    for m in 0..nmods {
+        let md = p.modules.at(m);
+        if !md.has_ast {
+            continue;
+        }
+        let a = p.module_ast_const(m as ast::ModuleId);
+        if a.root == ast::NODE_NONE || a.root as usize >= a.nodes.len() {
+            continue;
+        }
+        if a.at_const(a.root).kind != ast::NodeKind::NODE_PROGRAM {
+            continue;
+        }
+        let items = a.at_const(a.root).as_data.program.items;
+        for ii in 0..items.len {
+            let nid = a.list(items)[ii as usize];
+            if nid != ast::NODE_NONE && nid as usize < a.nodes.len() && a.at_const(nid).kind == ast::NodeKind::NODE_INTERFACE {
+                let mlist = a.ext(nid).interface_def.items;
+                for mi in 0..mlist.len {
+                    let mid = a.list(mlist)[mi as usize];
+                    if mid != ast::NODE_NONE && mid as usize < a.nodes.len() && a.at_const(mid).kind == ast::NodeKind::NODE_FUNCTION {
+                        iface_methods.insert(m as u64 << 32 | mid as u64);
+                    }
+                }
+            }
+        }
+    }
+
     // 1. Analyze every kept Core IR body individually.
     for ki in 0..keep.kept.len() {
         let kb = keep.kept.at(ki);
         let b = &kb.body;
-        if b.owner.node == ast::NODE_NONE || b.owner.module as usize >= nmods {
+        if b.blocks_len() == 0 || b.owner.node == ast::NODE_NONE || b.owner.module as usize >= nmods {
             continue;
         }
         let m = b.owner.module;
@@ -2862,6 +3913,9 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
             continue;
         }
         let a = p.module_ast_const(m);
+        if node as usize >= a.nodes.len() {
+            continue;
+        }
         let sp = a.at_const(node).span;
         let line = span_line(mod_lines.at(m as usize), md.source.len(), sp);
         let (pkg_name, pkg_kind) = pkg_info(p, md.pkg);
@@ -2869,6 +3923,8 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
         let mut sym = String::new();
         let nkind = a.at_const(node).kind;
         let mut is_const_fn = false;
+        let dkey = m as u64 << 32 | node as u64;
+        let is_iface_default = iface_methods.contains(&dkey);
         if nkind == ast::NodeKind::NODE_FUNCTION {
             let tgt = mg.method_target(m, node);
             let _ = mg.fn_sym(m, node, tgt, &mut sym);
@@ -2885,7 +3941,6 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
         }
 
         let fi = fns.len();
-        let dkey = m as u64 << 32 | node as u64;
         def_to_fn.insert(dkey, fi);
         fns.push(
             FnRecord {
@@ -2904,10 +3959,14 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
                 rec_has_bitmask: false,
                 is_pure: false,
                 is_const_fn: is_const_fn,
+                is_iface_default: is_iface_default,
                 allocs_in_loops: 0,
                 indirect_in_loops: 0,
                 self_poly: ba.self_poly.clone_poly(),
                 incl_poly: ba.self_poly.clone_poly(),
+                post_opt_seen: false,
+                post_opt_insts: 0,
+                post_opt_loop_depth: ba.max_depth,
                 blk_ops: ba.blk_ops.clone(),
                 blk_line: ba.blk_line.clone(),
                 preds_off: ba.preds_off.clone(),
@@ -2922,6 +3981,7 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
                 rt_incl_ops: 0,
                 rt_hottest_line: line,
                 rt_hottest_execs: 0,
+                rt_hot_pc_off: 0,
                 rt_obs_max_trips: 0,
                 rt_block_counts: Vector::<u64>::new(),
                 out_edges: Vector::<usize>::new(),
@@ -2981,21 +4041,25 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
                     switch def_to_fn.get(&ckey) {
                         Some(cidx) => {
                             let callee = *cidx;
-                            let ei = edges.len();
-                            edges.push(
-                                CallEdge {
-                                    caller: fi,
-                                    callee: callee,
-                                    block: blk as u32,
-                                    line: sline,
-                                    loop_depth: ba.blk_depth[blk],
-                                    site_mult: ba.blk_mult.at(blk).clone_poly(),
-                                    runtime_calls: 0,
-                                    is_tail_jump: false,
-                                },
-                            );
-                            fns.index_mut(fi).out_edges.push(ei);
-                            fns.index_mut(callee).in_edges.push(ei);
+                            // Skip polymorphic interface default methods (`Eq::eq`, etc.): monomorphized
+                            // calls dispatch to concrete `T::eq` (O(1)), not recursive `reflect_any_eq`.
+                            if !fns.at(callee).is_iface_default {
+                                let ei = edges.len();
+                                edges.push(
+                                    CallEdge {
+                                        caller: fi,
+                                        callee: callee,
+                                        block: blk as u32,
+                                        line: sline,
+                                        loop_depth: ba.blk_depth[blk],
+                                        site_mult: ba.blk_mult.at(blk).clone_poly(),
+                                        runtime_calls: 0,
+                                        is_tail_jump: false,
+                                    },
+                                );
+                                fns.index_mut(fi).out_edges.push(ei);
+                                fns.index_mut(callee).in_edges.push(ei);
+                            }
                         },
                         None => {},
                     }
@@ -3034,10 +4098,11 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
         let grp = sccs.at(si);
         // Check if this SCC is recursive (size > 1 or self-edge).
         let mut is_rec = grp.len() > 1;
-        let mut max_rec_sites: u32 = 0;
+        let mut max_path_rec_sites: u32 = 0;
         let mut any_tail = false;
         let mut any_non_tail = false;
         let mut any_halved = false;
+        let mut any_stepped_scalar = false;
         let mut any_in_loop = false;
         let mut best_loop_rec: u8 = REC_NONE;
         let mut best_loop_branch: u8 = 0;
@@ -3045,15 +4110,21 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
 
         for gi in 0..grp.len() {
             let u = grp[gi];
-            let mut u_rec_sites: u32 = 0;
             let kb = keep.kept.at(fns.at(u).kept_idx);
+            let ba_u = analyses.at(u);
             let msrc = p.modules.at(kb.body.owner.module as usize).source.as_str();
             let oe = &fns.at(u).out_edges;
+            let mut is_rec_blk = Vector::<bool>::new();
+            is_rec_blk.resize_default(ba_u.nb);
+            let mut has_u_rec = false;
             for j in 0..oe.len() {
                 let e = edges.at(oe[j]);
                 if comp[e.callee] == comp[u] {
                     is_rec = true;
-                    u_rec_sites += 1;
+                    has_u_rec = true;
+                    if e.block as usize < ba_u.nb {
+                        is_rec_blk.set(e.block as usize, true);
+                    }
                     if e.is_tail_jump {
                         any_tail = true;
                     } else {
@@ -3061,13 +4132,16 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
                         if call_arg_is_halved(&kb.body, msrc, e.block) {
                             any_halved = true;
                         }
+                        if call_arg_is_stepped_scalar(&kb.body, msrc, ba_u, e.block) {
+                            any_stepped_scalar = true;
+                        }
                     }
                     if e.loop_depth > 0 {
                         any_in_loop = true;
                         let (rk, rb, bm) = if e.callee == u {
-                            classify_rec_in_loop(&kb.body, msrc, analyses.at(u), e.block)
+                            classify_rec_in_loop(&kb.body, msrc, ba_u, e.block)
                         } else {
-                            (REC_IN_LOOP, 2u8, false)
+                            (REC_TREE, 0u8, false)
                         };
                         if rec_in_loop_rank(rk, rb) > rec_in_loop_rank(best_loop_rec, best_loop_branch) {
                             best_loop_rec = rk;
@@ -3079,8 +4153,11 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
                     }
                 }
             }
-            if u_rec_sites > max_rec_sites {
-                max_rec_sites = u_rec_sites;
+            if has_u_rec {
+                let u_path_rec = max_acyclic_path_rec_calls(&kb.body, ba_u, &is_rec_blk);
+                if u_path_rec > max_path_rec_sites {
+                    max_path_rec_sites = u_path_rec;
+                }
             }
         }
 
@@ -3093,7 +4170,7 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
             for j in 0..oe.len() {
                 let e = edges.at(oe[j]);
                 if comp[e.callee] != comp[u] {
-                    let child_cost = e.site_mult.mul(&fns.at(e.callee).incl_poly);
+                    let child_cost = e.site_mult.mul_interproc(&fns.at(e.callee).incl_poly);
                     inc = inc.add(&child_cost);
                 }
             }
@@ -3147,11 +4224,13 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
                     branch_b = best_loop_branch;
                     rec_factor = Poly::exp_n(branch_b);
                 } else {
-                    rec_kind = REC_IN_LOOP;
-                    branch_b = 2;
-                    rec_factor = Poly::exp_n(2);
+                    // Tree / AST / directory traversal (`for child in children { walk(child) }`):
+                    // total work across the tree is linear in node count O(n), not O(2^n).
+                    rec_kind = REC_TREE;
+                    rec_factor = Poly::var_n();
+                    div_one_n = true;
                 }
-            } else if max_rec_sites >= 2 && any_halved {
+            } else if max_path_rec_sites >= 2 && any_halved {
                 // Divide-and-conquer T(n) = 2*T(n/2) + f(n):
                 // f(n) = O(1) -> O(n); f(n) = O(n) -> O(n log n); f(n) = O(n^k), k>=2 -> O(n^k).
                 rec_kind = REC_DIV_CONQ;
@@ -3163,11 +4242,15 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
                 } else {
                     rec_factor = Poly::constant(2);
                 }
-            } else if max_rec_sites >= 2 {
-                // Branching recursion T(n) = b*T(n-1) + f(n) -> O(b^n).
+            } else if max_path_rec_sites >= 2 && any_stepped_scalar {
+                // True scalar branching recursion T(n) = b*T(n-1) + f(n) -> O(b^n).
                 rec_kind = REC_BRANCH;
-                branch_b = clamp_u8(max_rec_sites, 8);
+                branch_b = clamp_u8(max_path_rec_sites, 8);
                 rec_factor = Poly::exp_n(branch_b);
+            } else if max_path_rec_sites >= 2 {
+                // Multi-branch structural tree/AST traversal (disjoint subtrees) -> O(n).
+                rec_kind = REC_TREE;
+                rec_factor = Poly::var_n();
             } else if any_halved {
                 // Single halving recursion T(n) = T(n/2) + f(n):
                 // f(n) = O(1) -> O(log n); f(n) = O(n^k), k>=1 -> O(n^k).
@@ -3194,7 +4277,7 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
             } else {
                 scc_base.clone_poly()
             };
-            let scc_total = base_adj.mul(&rec_factor);
+            let scc_total = base_adj.mul_interproc(&rec_factor);
             for gi in 0..grp.len() {
                 let u = grp[gi];
                 fns.index_mut(u).recursion = rec_kind;
@@ -3206,10 +4289,10 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
                 } else {
                     fns.at(u).self_poly.clone_poly()
                 };
-                let new_self = self_adj.mul(&rec_factor);
+                let new_self = self_adj.mul_interproc(&rec_factor);
                 fns.index_mut(u).self_poly = new_self;
                 fns.index_mut(u).incl_poly = scc_total.clone_poly();
-                let is_hi_rec = rec_kind == REC_BRANCH || rec_kind == REC_IN_LOOP || rec_kind == REC_IN_LOOP_CONST || rec_kind == REC_FACTORIAL || rec_kind == REC_SUPER_EXP;
+                let is_hi_rec = rec_kind == REC_BRANCH || rec_kind == REC_IN_LOOP_CONST || rec_kind == REC_FACTORIAL || rec_kind == REC_SUPER_EXP;
                 if is_hi_rec && fns.at(u).pkg_kind == PKG_PROJECT {
                     let akind: str<'static> = if rec_kind == REC_SUPER_EXP {
                         "super-exponential-recursion"
@@ -3224,14 +4307,13 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
                             file: fns.at(u).file.clone(),
                             line: fns.at(u).line,
                             detail: format(
-                                "{} has {} recursion -> {} (full: {})",
+                                "{} has {} recursion -> {}",
                                 fns.at(u).name.as_str(),
                                 rec_kind_name(rec_kind),
-                                fns.at(u).incl_poly.format_big_o().as_str(),
-                                fns.at(u).incl_poly.format_full().as_str(),
+                                fns.at(u).self_poly.format_big_o().as_str(),
                             ),
                             runtime_calls: 0,
-                            severity_rank: fns.at(u).incl_poly.asymptotic_rank(),
+                            severity_rank: fns.at(u).self_poly.asymptotic_rank(),
                         },
                     );
                 }
@@ -3239,21 +4321,38 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
         }
     }
 
-    // 4. Link runtime profile if provided.
+    // 4. Link runtime profile if provided (auto-detects native sample profile vs block-count profile).
     let mut total_rt_ops: u64 = 0;
     let mut total_rt_blocks: u64 = 0;
     let mut matched_entries: usize = 0;
     let mut total_prof_entries: usize = 0;
+    let mut is_sample = false;
+    let mut sample_hz: u64 = 0;
+    let mut total_samples: u64 = 0;
+    let mut ext_samples = Vector::<ExtSample>::new();
     if has_runtime && profile_text.len() != 0 {
-        let prof_entries = parse_block_profile(profile_text);
-        total_prof_entries = prof_entries.len();
-        let (to, tb, me) = apply_runtime_profile(&mut fns, &mut edges, &sccs, &comp, &prof_entries);
-        total_rt_ops = to;
-        total_rt_blocks = tb;
-        matched_entries = me;
+        if profile_text.starts_with("SC_SAMPLE_PROFILE ") {
+            is_sample = true;
+            let (hz, tot, mf, ts, exts) = apply_sample_profile(&mut fns, &mut edges, profile_text, bin_syms);
+            sample_hz = hz;
+            total_samples = tot;
+            total_rt_ops = tot;
+            total_rt_blocks = tot;
+            matched_entries = mf;
+            total_prof_entries = ts;
+            ext_samples = exts;
+        } else {
+            let prof_entries = parse_block_profile(profile_text);
+            total_prof_entries = prof_entries.len();
+            let (to, tb, me) = apply_runtime_profile(&mut fns, &mut edges, &sccs, &comp, &prof_entries);
+            total_rt_ops = to;
+            total_rt_blocks = tb;
+            matched_entries = me;
+        }
     }
 
-    // 5. Generate complexity-amplification alerts (non-O(1) callee called inside a non-O(1) loop).
+    // 5. Generate complexity-amplification alerts (callee with non-O(1) self work called inside a
+    // non-O(1) loop — avoids cascading 30,000 alerts through O(1) wrapper chains).
     for ei in 0..edges.len() {
         let e = edges.at(ei);
         if e.loop_depth == 0 || e.site_mult.is_const_order() {
@@ -3264,19 +4363,19 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
         if caller.pkg_kind != PKG_PROJECT {
             continue;
         }
-        if !callee.incl_poly.is_const_order() && e.caller != e.callee {
-            let amp = e.site_mult.mul(&callee.incl_poly);
+        if (!callee.self_poly.is_const_order() || callee.recursion != REC_NONE) && e.caller != e.callee {
+            let amp = e.site_mult.mul_interproc(&callee.self_poly);
             alerts.push(
                 AlertRecord {
                     kind: "amplified-call",
                     file: caller.file.clone(),
                     line: e.line,
                     detail: format(
-                        "{} calls {} ({}) inside loop (mult {}) -> amplifies to {}",
+                        "{} calls {} ({}) in loop(d={}) -> {}",
                         caller.name.as_str(),
                         callee.name.as_str(),
-                        callee.incl_poly.format_big_o().as_str(),
-                        e.site_mult.format_full().as_str(),
+                        callee.self_poly.format_big_o().as_str(),
+                        e.loop_depth,
                         amp.format_big_o().as_str(),
                     ),
                     runtime_calls: e.runtime_calls,
@@ -3289,7 +4388,7 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
     // 6. Generate complexity-lowering rewrite suggestions (order + coefficient).
     let mut suggestions = collect_rewrite_suggestions(p, keep, &fns, &analyses, &edges, &comp, &def_to_fn, &mod_lines);
 
-    // 7. Rank functions deterministically.
+    // 7. Rank functions, deduplicate & sort alerts and rewrite suggestions deterministically.
     let mut ranked = Vector::<usize>::with_capacity(fns.len());
     for i in 0..fns.len() {
         ranked.push(i);
@@ -3305,7 +4404,7 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
         ranked.set(j, key);
     }
 
-    // Sort alerts deterministically by runtime_calls (if profiled), severity_rank, file:line.
+    // Sort & deduplicate alerts by (kind, file, line).
     for i in 1..alerts.len() {
         let mut j = i;
         while j > 0 && alert_ranks_before(alerts.at(j), alerts.at(j - 1), use_rt) {
@@ -3313,9 +4412,28 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
             j -= 1;
         }
     }
+    let mut dedup_alerts = Vector::<AlertRecord>::with_capacity(alerts.len());
+    let mut seen_alerts = Set::<String>::new();
+    for i in 0..alerts.len() {
+        let al = alerts.at(i);
+        let akey = format("{}:{}:{}", al.kind, al.file.as_str(), al.line);
+        if !seen_alerts.contains(&akey) {
+            seen_alerts.insert(akey);
+            dedup_alerts.push(
+                AlertRecord {
+                    kind: al.kind,
+                    file: al.file.clone(),
+                    line: al.line,
+                    detail: al.detail.clone(),
+                    runtime_calls: al.runtime_calls,
+                    severity_rank: al.severity_rank,
+                },
+            );
+        }
+    }
+    alerts = dedup_alerts;
 
-    // Sort rewrite suggestions deterministically: order reductions first, then runtime impact, exact
-    // before advisory, severity rank, and file:line.
+    // Sort & deduplicate rewrite suggestions by (fn_idx, line, kind).
     for i in 1..suggestions.len() {
         let mut j = i;
         while j > 0 && suggestion_ranks_before(suggestions.at(j), suggestions.at(j - 1), use_rt) {
@@ -3323,6 +4441,40 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
             j -= 1;
         }
     }
+    let mut dedup_sugs = Vector::<RewriteSuggestion>::with_capacity(suggestions.len());
+    let mut seen_sugs = Set::<String>::new();
+    for i in 0..suggestions.len() {
+        let sg = suggestions.at(i);
+        // Drop any "order" suggestion whose displayed Big-O does not actually improve.
+        if sg.reduction == "order" && sg.before_big_o == sg.after_big_o {
+            continue;
+        }
+        let skey = format("{}:{}:{}", sg.fn_idx, sg.line, sg.kind);
+        if !seen_sugs.contains(&skey) {
+            seen_sugs.insert(skey);
+            dedup_sugs.push(
+                RewriteSuggestion {
+                    kind: sg.kind,
+                    reduction: sg.reduction,
+                    confidence: sg.confidence,
+                    fn_idx: sg.fn_idx,
+                    file: sg.file.clone(),
+                    line: sg.line,
+                    loop_line: sg.loop_line,
+                    callee_symbol: sg.callee_symbol.clone(),
+                    before_big_o: sg.before_big_o.clone(),
+                    after_big_o: sg.after_big_o.clone(),
+                    before_full: sg.before_full.clone(),
+                    after_full: sg.after_full.clone(),
+                    runtime_execs: sg.runtime_execs,
+                    summary: sg.summary.clone(),
+                    rewrite: sg.rewrite.clone(),
+                    rank_score: sg.rank_score,
+                },
+            );
+        }
+    }
+    suggestions = dedup_sugs;
 
     return HotspotReport {
         fns: fns,
@@ -3330,7 +4482,13 @@ pub(package) fn analyze(p: &loader::Package, keep: &irl::Keep, profile_text: str
         alerts: alerts,
         suggestions: suggestions,
         ranked: ranked,
-        has_runtime: use_rt,
+        has_runtime: use_rt || is_sample,
+        is_sample: is_sample,
+        sample_hz: sample_hz,
+        total_samples: total_samples,
+        ext_samples: ext_samples,
+        post_opt: false,
+        opt_level: p.opt,
         total_rt_ops: total_rt_ops,
         total_rt_blocks: total_rt_blocks,
         matched_profile_entries: matched_entries,
@@ -3448,8 +4606,21 @@ fn local_name_text(b: &ir::CoreBody, src: str, loc: ir::LocalId) String {
     return String::new();
 }
 
-// Compute every local potentially mutated (or mutably borrowed / dropped) inside `members`.
-fn compute_loop_written(b: &ir::CoreBody, members: &Vector<bool>) Vector<bool> {
+// True when local `loc` in `b` has a mutable reference (`&mut T`) or mutable pointer (`*mut T`) type.
+const fn local_is_mut_ref_or_ptr(a: &ast::Ast, b: &ir::CoreBody, loc: ir::LocalId) bool {
+    if loc == ir::IR_NONE || loc as usize >= b.locals_len() {
+        return false;
+    }
+    let tid = b.local(loc).ty;
+    if tid == ast::TYPE_NONE || tid == ast::TYPE_ERROR {
+        return false;
+    }
+    let ty = a.type_at(tid);
+    return (ty.kind == ast::TypeKind::TYPE_REFERENCE || ty.kind == ast::TypeKind::TYPE_POINTER) && ty.qualifier == ast::TypeQualifier::TYPE_QUAL_MUT as u8;
+}
+
+// Basic loop-written locals (direct assigns, `&mut`/`*mut` borrows, call destinations, drops).
+fn compute_loop_written_basic(b: &ir::CoreBody, members: &Vector<bool>) Vector<bool> {
     let mut written = Vector::<bool>::new();
     written.resize_default(b.locals_len());
     let nb = b.blocks_len();
@@ -3480,6 +4651,52 @@ fn compute_loop_written(b: &ir::CoreBody, members: &Vector<bool>) Vector<bool> {
             }
         } else if t.kind == ir::TM_DROP && t.a != ir::IR_NONE {
             written.set(b.place(t.a).base as usize, true);
+        }
+    }
+    return written;
+}
+
+// Compute every local potentially mutated (or mutably borrowed / passed as `&mut`/`*mut` to a
+// non-pure call / dropped) inside `members`.
+fn compute_loop_written(
+    p: &loader::Package,
+    b: &ir::CoreBody,
+    members: &Vector<bool>,
+    fns: &Vector<FnRecord>,
+    def_to_fn: &Map<u64, usize>,
+) Vector<bool> {
+    let mut written = compute_loop_written_basic(b, members);
+    let a = p.module_ast_const(b.owner.module);
+    let nb = b.blocks_len();
+    for blk in 0..nb {
+        if !members[blk] {
+            continue;
+        }
+        let t = b.block(blk as u32).term;
+        if t.kind == ir::TM_CALL {
+            // Check whether callee is known pure; if not, any `&mut`/`*mut` parameter or mutable
+            // borrow passed into the call may mutate its underlying local (e.g. `out.pop()` where
+            // `out: &mut String` has no fresh `RV_REF`).
+            let mut callee_pure = false;
+            if t.callee.node != ast::NODE_NONE {
+                let ckey = t.callee.module as u64 << 32 | t.callee.node as u64;
+                if let Some(cidx) = def_to_fn.get(&ckey) {
+                    callee_pure = fns.at(*cidx).is_pure;
+                }
+            }
+            if !callee_pure {
+                for ai in 0..t.args_len {
+                    let op_id = b.oper_arg(t.args_start as usize + ai as usize);
+                    let uloc = arg_underlying_local(b, op_id, blk as u32);
+                    if uloc != ir::IR_NONE && (operand_is_mut_ref(b, op_id, blk as u32) || local_is_mut_ref_or_ptr(
+                        a,
+                        b,
+                        uloc,
+                    )) {
+                        written.set(uloc as usize, true);
+                    }
+                }
+            }
         }
     }
     return written;
@@ -3732,6 +4949,12 @@ fn container_preallocated_outside_loop(p: &loader::Package, b: &ir::CoreBody, me
 
 const fn is_linear_lookup_name(name: str) bool {
     return name == "contains" || name == "find" || name == "position" || name == "index_of" || name == "linear_search";
+}
+
+const fn is_assoc_container_file(f: str) bool {
+    return f.contains("set.spc") || f.contains("map.spc") || f.contains("btree") || f.contains("hash") || f.contains(
+        "cpu.spc",
+    ) || f.contains("topology.spc");
 }
 
 const fn is_push_grow_name(name: str) bool {
@@ -4431,7 +5654,7 @@ fn collect_rewrite_suggestions(
     mod_lines: &Vector<Vector<u32>>,
 ) Vector<RewriteSuggestion> {
     let mut out = Vector::<RewriteSuggestion>::new();
-    let max_total: usize = 64;
+    let max_total: usize = 512;
 
     for fi in 0..fns.len() {
         let f = fns.at(fi);
@@ -4465,6 +5688,7 @@ fn collect_rewrite_suggestions(
                         file: f.file.clone(),
                         line: f.line,
                         loop_line: f.line,
+                        callee_symbol: String::new(),
                         before_big_o: bef_bo.clone(),
                         after_big_o: aft_bo.clone(),
                         before_full: bef_full,
@@ -4507,6 +5731,7 @@ fn collect_rewrite_suggestions(
                         file: f.file.clone(),
                         line: f.line,
                         loop_line: f.line,
+                        callee_symbol: String::new(),
                         before_big_o: bef_bo.clone(),
                         after_big_o: aft_bo.clone(),
                         before_full: bef_full,
@@ -4555,6 +5780,7 @@ fn collect_rewrite_suggestions(
                     file: f.file.clone(),
                     line: f.line,
                     loop_line: f.line,
+                    callee_symbol: String::new(),
                     before_big_o: bef_bo.clone(),
                     after_big_o: aft_bo.clone(),
                     before_full: f.incl_poly.format_full(),
@@ -4604,6 +5830,7 @@ fn collect_rewrite_suggestions(
                     file: f.file.clone(),
                     line: f.line,
                     loop_line: f.line,
+                    callee_symbol: String::new(),
                     before_big_o: bef_bo.clone(),
                     after_big_o: aft_bo.clone(),
                     before_full: f.incl_poly.format_full(),
@@ -4661,6 +5888,7 @@ fn collect_rewrite_suggestions(
                     file: f.file.clone(),
                     line: f.line,
                     loop_line: f.line,
+                    callee_symbol: String::new(),
                     before_big_o: bef_bo.clone(),
                     after_big_o: aft_bo.clone(),
                     before_full: f.incl_poly.format_full(),
@@ -4688,7 +5916,7 @@ fn collect_rewrite_suggestions(
         let nloops = ba.loops.len();
         let mut loop_written = Vector::<Vector<bool>>::with_capacity(nloops);
         for li in 0..nloops {
-            loop_written.push(compute_loop_written(b, &ba.loops.at(li).members));
+            loop_written.push(compute_loop_written(p, b, &ba.loops.at(li).members, fns, def_to_fn));
         }
 
         // Track edges already handled by Detector A so Detector C does not duplicate them.
@@ -4803,6 +6031,7 @@ fn collect_rewrite_suggestions(
                     file: f.file.clone(),
                     line: e.line,
                     loop_line: outer_hoist_line,
+                    callee_symbol: callee.symbol.clone(),
                     before_big_o: bef_bo.clone(),
                     after_big_o: aft_bo.clone(),
                     before_full: bef_full,
@@ -4845,6 +6074,15 @@ fn collect_rewrite_suggestions(
             if callee.recursion != REC_NONE || cdom.nn_deg > 0 || cdom.fact_deg > 0 || cdom.exp_base >= 2 || cdom.deg != 1 {
                 continue;
             }
+            // Never suggest indexing an already-indexed associative container (`Set`/`Map`/`BTree`).
+            if is_assoc_container_file(&callee.file) {
+                continue;
+            }
+            // Only suggest indexing a non-std O(n) callee into a Map/Set when it is a pure
+            // query/lookup (not a mutating builder like `copy_unrolled` or an OS syscall like `fs::stat`).
+            if !callee.is_pure && !is_linear_lookup_name(&callee.name) {
+                continue;
+            }
             let c1 = Poly::constant(2);
             let setup = callee.incl_poly.clone_poly();
             let after_incl = recompute_incl_with_edge(fns, edges, comp, fi, ei, &e.site_mult, &c1, &setup);
@@ -4873,6 +6111,7 @@ fn collect_rewrite_suggestions(
                     file: f.file.clone(),
                     line: e.line,
                     loop_line: outer_line,
+                    callee_symbol: callee.symbol.clone(),
                     before_big_o: bef_bo.clone(),
                     after_big_o: aft_bo.clone(),
                     before_full: bef_full,
@@ -4977,6 +6216,7 @@ fn collect_rewrite_suggestions(
                                 file: f.file.clone(),
                                 line: in_line,
                                 loop_line: out_line,
+                                callee_symbol: String::new(),
                                 before_big_o: bef_bo.clone(),
                                 after_big_o: aft_bo.clone(),
                                 before_full: f.incl_poly.format_full(),
@@ -5017,6 +6257,7 @@ fn collect_rewrite_suggestions(
                                 file: f.file.clone(),
                                 line: in_line,
                                 loop_line: out_line,
+                                callee_symbol: String::new(),
                                 before_big_o: bef_bo.clone(),
                                 after_big_o: aft_bo.clone(),
                                 before_full: f.incl_poly.format_full(),
@@ -5058,6 +6299,7 @@ fn collect_rewrite_suggestions(
                                 file: f.file.clone(),
                                 line: in_line,
                                 loop_line: out_line,
+                                callee_symbol: String::new(),
                                 before_big_o: bef_bo.clone(),
                                 after_big_o: aft_bo.clone(),
                                 before_full: f.incl_poly.format_full(),
@@ -5111,6 +6353,7 @@ fn collect_rewrite_suggestions(
                                 file: f.file.clone(),
                                 line: in_line,
                                 loop_line: out_line,
+                                callee_symbol: String::new(),
                                 before_big_o: bef_bo.clone(),
                                 after_big_o: aft_bo.clone(),
                                 before_full: f.incl_poly.format_full(),
@@ -5164,6 +6407,7 @@ fn collect_rewrite_suggestions(
                                 file: f.file.clone(),
                                 line: in_line,
                                 loop_line: out_line,
+                                callee_symbol: String::new(),
                                 before_big_o: bef_bo.clone(),
                                 after_big_o: aft_bo.clone(),
                                 before_full: f.incl_poly.format_full(),
@@ -5226,6 +6470,7 @@ fn collect_rewrite_suggestions(
                             file: f.file.clone(),
                             line: in_line,
                             loop_line: in_line,
+                            callee_symbol: String::new(),
                             before_big_o: bef_bo.clone(),
                             after_big_o: aft_bo.clone(),
                             before_full: f.incl_poly.format_full(),
@@ -5350,6 +6595,7 @@ fn collect_rewrite_suggestions(
                                     file: f.file.clone(),
                                     line: sline,
                                     loop_line: hline,
+                                    callee_symbol: String::new(),
                                     before_big_o: bo.clone(),
                                     after_big_o: bo,
                                     before_full: f.incl_poly.format_full(),
@@ -5389,6 +6635,7 @@ fn collect_rewrite_suggestions(
                                 file: f.file.clone(),
                                 line: sline,
                                 loop_line: hline,
+                                callee_symbol: String::new(),
                                 before_big_o: bo.clone(),
                                 after_big_o: bo,
                                 before_full: f.incl_poly.format_full(),
@@ -5423,44 +6670,61 @@ fn collect_rewrite_suggestions(
                     ba.blk_line[blk]
                 };
 
-                // Detector C (std linear scan): `slice/vec.contains(...)` / `find(...)` inside loop.
-                if !emitted_std_scan && is_linear_lookup_name(cs) && t.args_len >= 2 {
+                // Detector C (std linear scan): `slice/vec/str.contains(...)` / `find(...)` inside loop.
+                // Exclude O(1)/O(log n) associative containers (`Set::contains`, `Map::contains`, `BitSet`, `BTree`).
+                let cfile = if t.callee.module as usize < p.modules.len() {
+                    p.modules.at(t.callee.module as usize).file.as_str()
+                } else {
+                    ""
+                };
+                let is_assoc_container = is_assoc_container_file(cfile);
+                if !emitted_std_scan && !is_assoc_container && is_linear_lookup_name(cs) && t.args_len >= 2 {
                     let r0 = arg_underlying_local(b, b.oper_arg(t.args_start as usize), blk as u32);
                     if r0 != ir::IR_NONE && !wr[r0 as usize] {
                         let vn = Poly::var_n();
                         let scan_cost = ba.blk_mult.at(blk).mul(&vn);
-                        let bef_poly = f.incl_poly.add(&scan_cost);
-                        let aft_poly = f.incl_poly.add(&vn);
-                        out.push(
-                            RewriteSuggestion {
-                                kind: "index-linear-lookup",
-                                reduction: "order",
-                                confidence: "advisory",
-                                fn_idx: fi,
-                                file: f.file.clone(),
-                                line: sline,
-                                loop_line: hline,
-                                before_big_o: bef_poly.format_big_o(),
-                                after_big_o: aft_poly.format_big_o(),
-                                before_full: bef_poly.format_full(),
-                                after_full: aft_poly.format_full(),
-                                runtime_execs: blk_rt,
-                                summary: format(
-                                    "repeated linear `{}` lookup inside loop in {} ({} -> {})",
-                                    cs,
-                                    f.name.as_str(),
-                                    bef_poly.format_big_o().as_str(),
-                                    aft_poly.format_big_o().as_str(),
-                                ),
-                                rewrite: format(
-                                    "Index the searched collection into a Set/Map before loop at line {} to turn O(n) lookup into O(1)",
-                                    hline,
-                                ),
-                                rank_score: bef_poly.asymptotic_rank(),
-                            },
-                        );
-                        emitted_std_scan = true;
-                        fn_sugs += 1;
+                        let mut bef_poly = f.incl_poly.add(&scan_cost);
+                        let mut aft_poly = f.incl_poly.add(&vn);
+                        if bef_poly.asymptotic_rank() >> 32 == aft_poly.asymptotic_rank() >> 32 {
+                            // Unrelated higher-order loop dominates `f.incl_poly`: show the site's own order reduction.
+                            bef_poly = scan_cost;
+                            aft_poly = ba.blk_mult.at(blk).clone_poly();
+                        }
+                        if bef_poly.asymptotic_rank() >> 32 > aft_poly.asymptotic_rank() >> 32 {
+                            let bef_bo = bef_poly.format_big_o();
+                            let aft_bo = aft_poly.format_big_o();
+                            out.push(
+                                RewriteSuggestion {
+                                    kind: "index-linear-lookup",
+                                    reduction: "order",
+                                    confidence: "advisory",
+                                    fn_idx: fi,
+                                    file: f.file.clone(),
+                                    line: sline,
+                                    loop_line: hline,
+                                    callee_symbol: String::new(),
+                                    before_big_o: bef_bo.clone(),
+                                    after_big_o: aft_bo.clone(),
+                                    before_full: bef_poly.format_full(),
+                                    after_full: aft_poly.format_full(),
+                                    runtime_execs: blk_rt,
+                                    summary: format(
+                                        "repeated linear `{}` lookup inside loop in {} ({} -> {})",
+                                        cs,
+                                        f.name.as_str(),
+                                        bef_bo.as_str(),
+                                        aft_bo.as_str(),
+                                    ),
+                                    rewrite: format(
+                                        "Index the searched collection into a Set/Map before loop at line {} to turn O(n) lookup into O(1)",
+                                        hline,
+                                    ),
+                                    rank_score: bef_poly.asymptotic_rank(),
+                                },
+                            );
+                            emitted_std_scan = true;
+                            fn_sugs += 1;
+                        }
                     }
                 }
 
@@ -5495,6 +6759,7 @@ fn collect_rewrite_suggestions(
                                     file: f.file.clone(),
                                     line: sline,
                                     loop_line: hline,
+                                    callee_symbol: String::new(),
                                     before_big_o: bo.clone(),
                                     after_big_o: bo,
                                     before_full: f.incl_poly.format_full(),
@@ -5554,6 +6819,7 @@ fn collect_rewrite_suggestions(
                                             file: f.file.clone(),
                                             line: sline,
                                             loop_line: hline,
+                                            callee_symbol: String::new(),
                                             before_big_o: bo.clone(),
                                             after_big_o: bo,
                                             before_full: f.incl_poly.format_full(),
@@ -5598,7 +6864,542 @@ fn collect_rewrite_suggestions(
     return out;
 }
 
+// ============================================================================
+// Post-Optimization LIR Summary & Suggestion Cross-Check
+// ============================================================================
+
+const fn path_tail(p: str) str {
+    let mut i = p.len();
+    while i > 0 {
+        i -= 1;
+        let c = p[i];
+        if c == b'/' || c == b'\\' {
+            return p.slice(i + 1, p.len());
+        }
+    }
+    return p;
+}
+
+const fn is_panic_sym_name(s: str) bool {
+    return s.contains("panic") || s.contains("bounds_fail") || s.contains("index_fail");
+}
+
+// Compute natural-loop depth per block of a post-opt LIR `Body` using iterative dominators.
+fn lir_body_loop_depths(b: &lir_ir::Body, out_depth: &mut Vector<u32>) u32 {
+    let nb = b.blocks.len();
+    out_depth.truncate(0);
+    out_depth.resize_default(nb);
+    if nb <= 1 {
+        return 0;
+    }
+
+    // Build flat predecessor lists.
+    let mut pred_cnt = Vector::<u32>::new();
+    pred_cnt.resize_default(nb);
+    let mut succ_e = Vector::<u32>::with_capacity(8);
+    let mut total_e: usize = 0;
+    for u in 0..nb {
+        let bk = b.blocks[u];
+        if bk.len == 0 {
+            continue;
+        }
+        let term = b.insts[(bk.start + bk.len - 1) as usize];
+        b.succ_edges(term, &mut succ_e);
+        for si in 0..succ_e.len() {
+            let v = b.edge_target(succ_e[si]) as usize;
+            if v < nb {
+                pred_cnt.set(v, pred_cnt[v] + 1);
+                total_e += 1;
+            }
+        }
+    }
+    let mut p_off = Vector::<u32>::with_capacity(nb + 1);
+    let mut cur: u32 = 0;
+    for u in 0..nb {
+        p_off.push(cur);
+        cur += pred_cnt[u];
+    }
+    p_off.push(cur);
+    let mut preds = Vector::<u32>::new();
+    preds.resize_default(total_e);
+    let mut fill = p_off.clone();
+    for u in 0..nb {
+        let bk = b.blocks[u];
+        if bk.len == 0 {
+            continue;
+        }
+        let term = b.insts[(bk.start + bk.len - 1) as usize];
+        b.succ_edges(term, &mut succ_e);
+        for si in 0..succ_e.len() {
+            let v = b.edge_target(succ_e[si]) as usize;
+            if v < nb {
+                let pos = fill[v] as usize;
+                preds.set(pos, u as u32);
+                fill.set(v, (pos + 1) as u32);
+            }
+        }
+    }
+
+    // BFS reachability + reverse-postorder-like order from entry block 0.
+    let mut reach = Vector::<bool>::new();
+    reach.resize_default(nb);
+    let mut bfs = Vector::<u32>::with_capacity(nb);
+    reach.set(0, true);
+    bfs.push(0);
+    let mut qi: usize = 0;
+    while qi < bfs.len() {
+        let u = bfs[qi] as usize;
+        qi += 1;
+        let bk = b.blocks[u];
+        if bk.len == 0 {
+            continue;
+        }
+        let term = b.insts[(bk.start + bk.len - 1) as usize];
+        b.succ_edges(term, &mut succ_e);
+        for si in 0..succ_e.len() {
+            let v = b.edge_target(succ_e[si]) as usize;
+            if v < nb && !reach[v] {
+                reach.set(v, true);
+                bfs.push(v as u32);
+            }
+        }
+    }
+
+    // Assign bfs rank (smaller = closer to entry) and compute idom via Cooper-Harvey-Kennedy.
+    let mut rank = Vector::<u32>::new();
+    rank.resize_default(nb);
+    for i in 0..bfs.len() {
+        rank.set(bfs[i] as usize, i as u32);
+    }
+    let undef = nb as u32;
+    let mut idom = Vector::<u32>::with_capacity(nb);
+    for _u in 0..nb {
+        idom.push(undef);
+    }
+    idom.set(0, 0);
+    for _iter in 0..64 {
+        let mut changed = false;
+        for bi in 1..bfs.len() {
+            let u = bfs[bi] as usize;
+            let ps = p_off[u] as usize;
+            let pe = p_off[u + 1] as usize;
+            let mut new_idom = undef;
+            for pi in ps..pe {
+                let pr = preds[pi] as usize;
+                if idom[pr] == undef {
+                    continue;
+                }
+                if new_idom == undef {
+                    new_idom = pr as u32;
+                } else {
+                    let mut f1 = pr as u32;
+                    let mut f2 = new_idom;
+                    let mut guard: u32 = 0;
+                    while f1 != f2 && guard < 128 {
+                        guard += 1;
+                        while rank[f1 as usize] > rank[f2 as usize] && f1 != 0 && guard < 128 {
+                            f1 = idom[f1 as usize];
+                            guard += 1;
+                        }
+                        while rank[f2 as usize] > rank[f1 as usize] && f2 != 0 && guard < 128 {
+                            f2 = idom[f2 as usize];
+                            guard += 1;
+                        }
+                    }
+                    new_idom = if f1 == f2 {
+                        f1
+                    } else {
+                        0
+                    };
+                }
+            }
+            if new_idom != undef && new_idom != idom[u] {
+                idom.set(u, new_idom);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Collect natural loops by header and increment `out_depth` once per distinct loop header.
+    let mut hdr_seen = Vector::<bool>::new();
+    hdr_seen.resize_default(nb);
+    let mut in_lp = Vector::<bool>::new();
+    let mut wl = Vector::<u32>::new();
+    let mut max_d: u32 = 0;
+    for u in 0..nb {
+        if !reach[u] {
+            continue;
+        }
+        let bk = b.blocks[u];
+        if bk.len == 0 {
+            continue;
+        }
+        let term = b.insts[(bk.start + bk.len - 1) as usize];
+        b.succ_edges(term, &mut succ_e);
+        for si in 0..succ_e.len() {
+            let h = b.edge_target(succ_e[si]) as usize;
+            if h >= nb || !reach[h] {
+                continue;
+            }
+            // Check if `h` dominates `u`.
+            let mut cur_d = u as u32;
+            let mut dom = cur_d == h as u32;
+            let mut guard: u32 = 0;
+            while !dom && cur_d != 0 && cur_d != undef && guard < 128 {
+                cur_d = idom[cur_d as usize];
+                guard += 1;
+                if cur_d == h as u32 {
+                    dom = true;
+                }
+            }
+            if !dom || hdr_seen[h] {
+                continue;
+            }
+            hdr_seen.set(h, true);
+            in_lp.truncate(0);
+            in_lp.resize_default(nb);
+            wl.truncate(0);
+            in_lp.set(h, true);
+            if !in_lp[u] {
+                in_lp.set(u, true);
+                wl.push(u as u32);
+            }
+            // Also seed any other back-edges into the same header `h`.
+            let hps = p_off[h] as usize;
+            let hpe = p_off[h + 1] as usize;
+            for hpi in hps..hpe {
+                let hp = preds[hpi] as usize;
+                if !reach[hp] || in_lp[hp] {
+                    continue;
+                }
+                let mut cd2 = hp as u32;
+                let mut d2 = cd2 == h as u32;
+                let mut g2: u32 = 0;
+                while !d2 && cd2 != 0 && cd2 != undef && g2 < 128 {
+                    cd2 = idom[cd2 as usize];
+                    g2 += 1;
+                    if cd2 == h as u32 {
+                        d2 = true;
+                    }
+                }
+                if d2 {
+                    in_lp.set(hp, true);
+                    wl.push(hp as u32);
+                }
+            }
+            while wl.len() != 0 {
+                let cur_n = wl.pop().unwrap() as usize;
+                let ps = p_off[cur_n] as usize;
+                let pe = p_off[cur_n + 1] as usize;
+                for pi in ps..pe {
+                    let pr = preds[pi] as usize;
+                    if reach[pr] && !in_lp[pr] {
+                        in_lp.set(pr, true);
+                        wl.push(pr as u32);
+                    }
+                }
+            }
+            for bi in 0..nb {
+                if in_lp[bi] {
+                    let nd = out_depth[bi] + 1;
+                    out_depth.set(bi, nd);
+                    if nd > max_d && (b.blocks[bi].flags & lir_ir::BLOCK_COLD) == 0 {
+                        max_d = nd;
+                    }
+                }
+            }
+        }
+    }
+    return max_d;
+}
+
+// True when block `t` is a trap/panic block (ends in `O_PANIC` or calls a panic helper).
+fn lir_block_is_trap(pkg: &lir_ir::Package, b: &lir_ir::Body, bi: usize) bool {
+    if bi >= b.blocks.len() {
+        return false;
+    }
+    let bk = b.blocks[bi];
+    if bk.len == 0 {
+        return false;
+    }
+    let last = b.insts[(bk.start + bk.len - 1) as usize];
+    if last.op == lir_ir::O_PANIC {
+        return true;
+    }
+    for idx in bk.start as usize..(bk.start + bk.len) as usize {
+        let inst = b.insts[idx];
+        if inst.op == lir_ir::O_PANIC {
+            return true;
+        }
+        if inst.op == lir_ir::O_CALL && inst.a as usize < b.syms.len() {
+            let ps = b.syms[inst.a as usize] as usize;
+            if ps < pkg.syms.len() && is_panic_sym_name(pkg.spell(pkg.syms[ps].name)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Extract compact post-optimization LIR facts from `pkg` right after `lir::opt` finishes.
+pub(package) fn summarize_post_opt(pkg: &lir_ir::Package, opt_level: i32) PostOptSummary {
+    let mut sum = PostOptSummary {
+        active: true,
+        opt_level: opt_level,
+        fns: Map::<String, PostOptFn>::new(),
+        live_loop_callees: Set::<String>::new(),
+        live_loop_div_sites: Set::<String>::new(),
+        live_loop_panic_sites: Set::<String>::new(),
+    };
+    let mut depths = Vector::<u32>::new();
+    let mut succ_e = Vector::<u32>::with_capacity(8);
+
+    for s in 0..pkg.syms.len() {
+        let sym = pkg.syms[s];
+        if sym.kind != lir_ir::SK_FUNC || sym.def == lir_ir::NONE {
+            continue;
+        }
+        let def_i = sym.def as usize;
+        if def_i >= pkg.bodies.len() {
+            continue;
+        }
+        let b = pkg.bodies.at(def_i);
+        let max_d = lir_body_loop_depths(b, &mut depths);
+        let mut pf = PostOptFn {
+            insts: b.insts.len() as u32,
+            blocks: b.blocks.len() as u32,
+            max_loop_depth: max_d,
+            has_div_rem_in_loop: false,
+            has_panic_in_loop: false,
+            has_indirect_in_loop: false,
+            loop_callees: Set::<String>::new(),
+            loop_div_lines: Set::<u32>::new(),
+            loop_panic_lines: Set::<u32>::new(),
+            loop_call_lines: Set::<u32>::new(),
+        };
+
+        for bi in 0..b.blocks.len() {
+            if depths[bi] == 0 {
+                continue;
+            }
+            let bk = b.blocks[bi];
+            if (bk.flags & lir_ir::BLOCK_COLD) != 0 || bk.len == 0 {
+                continue;
+            }
+            for idx in bk.start as usize..(bk.start + bk.len) as usize {
+                let inst = b.insts[idx];
+                let mut line: u32 = 0;
+                let mut file_tail: str = "";
+                if idx < b.locs.len() {
+                    let lid = b.locs[idx] as usize;
+                    if lid != 0 && lid < b.lines.len() {
+                        let loc = b.lines[lid];
+                        line = loc.line;
+                        if loc.file as usize < pkg.files.len() {
+                            file_tail = path_tail(pkg.spell(pkg.files[loc.file as usize]));
+                        }
+                    }
+                }
+                if inst.op == lir_ir::O_SDIV || inst.op == lir_ir::O_UDIV || inst.op == lir_ir::O_SREM || inst.op == lir_ir::O_UREM {
+                    pf.has_div_rem_in_loop = true;
+                    if line != 0 {
+                        pf.loop_div_lines.insert(line);
+                        if file_tail.len() != 0 {
+                            sum.live_loop_div_sites.insert(format("{}:{}", file_tail, line));
+                        }
+                    }
+                } else if inst.op == lir_ir::O_PANIC {
+                    pf.has_panic_in_loop = true;
+                    if line != 0 {
+                        pf.loop_panic_lines.insert(line);
+                        if file_tail.len() != 0 {
+                            sum.live_loop_panic_sites.insert(format("{}:{}", file_tail, line));
+                        }
+                    }
+                } else if inst.op == lir_ir::O_CALL {
+                    if inst.a as usize < b.syms.len() {
+                        let ps = b.syms[inst.a as usize] as usize;
+                        if ps < pkg.syms.len() {
+                            let cname = pkg.spell(pkg.syms[ps].name);
+                            if is_panic_sym_name(cname) {
+                                pf.has_panic_in_loop = true;
+                                if line != 0 {
+                                    pf.loop_panic_lines.insert(line);
+                                    if file_tail.len() != 0 {
+                                        sum.live_loop_panic_sites.insert(format("{}:{}", file_tail, line));
+                                    }
+                                }
+                            } else {
+                                pf.loop_callees.insert(String::from_str(cname));
+                                sum.live_loop_callees.insert(String::from_str(cname));
+                                if line != 0 {
+                                    pf.loop_call_lines.insert(line);
+                                }
+                            }
+                        }
+                    }
+                } else if inst.op == lir_ir::O_CALLIND {
+                    pf.has_indirect_in_loop = true;
+                }
+            }
+            // Check whether the loop block's branch targets a cold trap/panic block (bounds check!).
+            let term_idx = (bk.start + bk.len - 1) as usize;
+            let term = b.insts[term_idx];
+            if term.op == lir_ir::O_BR || term.op == lir_ir::O_SWITCH {
+                b.succ_edges(term, &mut succ_e);
+                for si in 0..succ_e.len() {
+                    let tgt = b.edge_target(succ_e[si]) as usize;
+                    if tgt < b.blocks.len() && lir_block_is_trap(pkg, b, tgt) {
+                        pf.has_panic_in_loop = true;
+                        let mut pline: u32 = 0;
+                        let mut pfile: str = "";
+                        if term_idx < b.locs.len() {
+                            let lid = b.locs[term_idx] as usize;
+                            if lid != 0 && lid < b.lines.len() {
+                                let loc = b.lines[lid];
+                                pline = loc.line;
+                                if loc.file as usize < pkg.files.len() {
+                                    pfile = path_tail(pkg.spell(pkg.files[loc.file as usize]));
+                                }
+                            }
+                        }
+                        if pline != 0 {
+                            pf.loop_panic_lines.insert(pline);
+                            if pfile.len() != 0 {
+                                sum.live_loop_panic_sites.insert(format("{}:{}", pfile, pline));
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        let sname = String::from_str(pkg.spell(sym.name));
+        sum.fns.insert(sname, pf);
+    }
+    return sum;
+}
+
+/// Filter pre-opt Core IR suggestions and update function metadata against the post-optimization
+/// LIR summary (`summarize_post_opt`) so anything already inlined, LICM-hoisted, strength-reduced,
+/// unrolled, or BCE/prover-discharged at the selected profile's opt level is never suggested.
+pub(package) fn apply_post_opt(rep: &mut HotspotReport, post: &PostOptSummary) {
+    rep.post_opt = post.active;
+    rep.opt_level = post.opt_level;
+    if !post.active {
+        return;
+    }
+
+    for fi in 0..rep.fns.len() {
+        let sym = rep.fns.at(fi).symbol.clone();
+        if let Some(pf) = post.fns.get(&sym) {
+            let f = rep.fns.index_mut(fi);
+            f.post_opt_seen = true;
+            f.post_opt_insts = pf.insts;
+            f.post_opt_loop_depth = pf.max_loop_depth;
+        }
+    }
+
+    let mut kept = Vector::<RewriteSuggestion>::with_capacity(rep.suggestions.len());
+    for si in 0..rep.suggestions.len() {
+        let sg = rep.suggestions.at(si);
+        let f = rep.fns.at(sg.fn_idx);
+        let pf_opt = post.fns.get(&f.symbol);
+        let ftail = path_tail(&sg.file);
+        let site_key = format("{}:{}", ftail, sg.line);
+        let mut keep_sg = true;
+
+        if sg.kind == "hoist-invariant-call" {
+            if sg.callee_symbol.len() != 0 {
+                if let Some(pf) = pf_opt {
+                    if !pf.loop_callees.contains(&sg.callee_symbol) {
+                        // Inlining an O(1) helper eliminates the call; inlining an O(n)+ callee
+                        // inside an outer loop still leaves a nested loop (`max_loop_depth >= 2`).
+                        if sg.reduction != "order" || pf.max_loop_depth < 2 {
+                            keep_sg = false;
+                        }
+                    }
+                } else {
+                    if sg.reduction != "order" && !post.live_loop_callees.contains(&sg.callee_symbol) {
+                        keep_sg = false;
+                    }
+                }
+            }
+        } else if sg.kind == "hoist-invariant-expr" {
+            if let Some(pf) = pf_opt {
+                if !pf.has_div_rem_in_loop {
+                    keep_sg = false;
+                } else if sg.line != 0 && pf.loop_div_lines.len() != 0 && !pf.loop_div_lines.contains(&sg.line) {
+                    keep_sg = false;
+                }
+            } else {
+                if sg.line != 0 && !post.live_loop_div_sites.contains(&site_key) {
+                    keep_sg = false;
+                }
+            }
+        } else if sg.kind == "discharge-bounds-check" {
+            if let Some(pf) = pf_opt {
+                if !pf.has_panic_in_loop {
+                    keep_sg = false;
+                } else if sg.line != 0 && pf.loop_panic_lines.len() != 0 && !pf.loop_panic_lines.contains(&sg.line) {
+                    keep_sg = false;
+                }
+            } else {
+                if sg.line != 0 && !post.live_loop_panic_sites.contains(&site_key) {
+                    keep_sg = false;
+                }
+            }
+        } else if sg.kind == "hoist-invariant-loop" || sg.kind == "prefix-sum" || sg.kind == "submask-iteration" || sg.kind == "sos-dp" {
+            if let Some(pf) = pf_opt {
+                if pf.max_loop_depth < 2 {
+                    keep_sg = false;
+                }
+            }
+        } else if sg.kind == "preallocate-loop" || sg.kind == "dedup-map-lookup" || sg.kind == "index-linear-lookup" {
+            if let Some(pf) = pf_opt {
+                if pf.max_loop_depth == 0 {
+                    keep_sg = false;
+                }
+            }
+        }
+
+        if keep_sg {
+            kept.push(
+                RewriteSuggestion {
+                    kind: sg.kind,
+                    reduction: sg.reduction,
+                    confidence: sg.confidence,
+                    fn_idx: sg.fn_idx,
+                    file: sg.file.clone(),
+                    line: sg.line,
+                    loop_line: sg.loop_line,
+                    callee_symbol: sg.callee_symbol.clone(),
+                    before_big_o: sg.before_big_o.clone(),
+                    after_big_o: sg.after_big_o.clone(),
+                    before_full: sg.before_full.clone(),
+                    after_full: sg.after_full.clone(),
+                    runtime_execs: sg.runtime_execs,
+                    summary: sg.summary.clone(),
+                    rewrite: sg.rewrite.clone(),
+                    rank_score: sg.rank_score,
+                },
+            );
+        }
+    }
+    rep.suggestions = kept;
+}
+
 fn suggestion_ranks_before(a: &RewriteSuggestion, b: &RewriteSuggestion, use_rt: bool) bool {
+    if use_rt {
+        let arun = a.runtime_execs > 0;
+        let brun = b.runtime_execs > 0;
+        if arun != brun {
+            return arun;
+        }
+    }
     let ao = a.reduction == "order";
     let bo = b.reduction == "order";
     if ao != bo {
@@ -5624,27 +7425,56 @@ fn suggestion_ranks_before(a: &RewriteSuggestion, b: &RewriteSuggestion, use_rt:
     return a.line < b.line;
 }
 
-fn fn_ranks_before(a: &FnRecord, b: &FnRecord, use_rt: bool) bool {
-    if use_rt {
-        if a.rt_incl_ops != b.rt_incl_ops {
-            return a.rt_incl_ops > b.rt_incl_ops;
+fn fn_ranks_before_by(a: &FnRecord, b: &FnRecord, use_rt: bool, sort_by: u8) bool {
+    if sort_by == SORT_CALLS && use_rt {
+        if a.rt_calls != b.rt_calls {
+            return a.rt_calls > b.rt_calls;
         }
         if a.rt_self_ops != b.rt_self_ops {
             return a.rt_self_ops > b.rt_self_ops;
         }
-    }
-    let ar = a.incl_poly.asymptotic_rank();
-    let br = b.incl_poly.asymptotic_rank();
-    if ar != br {
-        return ar > br;
-    }
-    let asr = a.self_poly.asymptotic_rank();
-    let bsr = b.self_poly.asymptotic_rank();
-    if asr != bsr {
-        return asr > bsr;
-    }
-    if a.max_loop_depth != b.max_loop_depth {
-        return a.max_loop_depth > b.max_loop_depth;
+    } else if sort_by == SORT_INCL {
+        if use_rt {
+            if a.rt_incl_ops != b.rt_incl_ops {
+                return a.rt_incl_ops > b.rt_incl_ops;
+            }
+            if a.rt_self_ops != b.rt_self_ops {
+                return a.rt_self_ops > b.rt_self_ops;
+            }
+        }
+        let ar = a.incl_poly.asymptotic_rank();
+        let br = b.incl_poly.asymptotic_rank();
+        if ar != br {
+            return ar > br;
+        }
+        let asr = a.self_poly.asymptotic_rank();
+        let bsr = b.self_poly.asymptotic_rank();
+        if asr != bsr {
+            return asr > bsr;
+        }
+    } else {
+        // Default (`SORT_SELF`): rank by self CPU work (live) or self complexity (static).
+        if use_rt {
+            if a.rt_self_ops != b.rt_self_ops {
+                return a.rt_self_ops > b.rt_self_ops;
+            }
+            if a.rt_incl_ops != b.rt_incl_ops {
+                return a.rt_incl_ops > b.rt_incl_ops;
+            }
+        }
+        let asr = a.self_poly.asymptotic_rank();
+        let bsr = b.self_poly.asymptotic_rank();
+        if asr != bsr {
+            return asr > bsr;
+        }
+        if a.max_loop_depth != b.max_loop_depth {
+            return a.max_loop_depth > b.max_loop_depth;
+        }
+        let ar = a.incl_poly.asymptotic_rank();
+        let br = b.incl_poly.asymptotic_rank();
+        if ar != br {
+            return ar > br;
+        }
     }
     let af = a.file.as_str();
     let bf = b.file.as_str();
@@ -5658,6 +7488,10 @@ fn fn_ranks_before(a: &FnRecord, b: &FnRecord, use_rt: bool) bool {
     let an = a.name.as_str();
     let bn = b.name.as_str();
     return an.cmp(&bn) < 0;
+}
+
+fn fn_ranks_before(a: &FnRecord, b: &FnRecord, use_rt: bool) bool {
+    return fn_ranks_before_by(a, b, use_rt, SORT_SELF);
 }
 
 fn alert_ranks_before(a: &AlertRecord, b: &AlertRecord, use_rt: bool) bool {
@@ -5687,6 +7521,41 @@ const fn visible_fn(f: &FnRecord, include_std: bool) bool {
     return true;
 }
 
+fn push_trunc_padded(out: &mut String, s: str, width: usize) {
+    if s.len() <= width {
+        push_padded_right(out, s, width);
+        return;
+    }
+    if width <= 3 {
+        for _i in 0..width {
+            out.push_byte(b'.');
+        }
+        return;
+    }
+    // Keep the tail (`...Type::method`) because module prefixes are repetitive.
+    out.push_str("...");
+    out.push_str(s.slice(s.len() - (width - 3), s.len()));
+}
+
+fn format_count_compact(n: u64) String {
+    if n >= 1000000000 {
+        let whole = n / 1000000000;
+        let tenth = n % 1000000000 / 100000000;
+        return format("{}.{}G", whole, tenth);
+    }
+    if n >= 1000000 {
+        let whole = n / 1000000;
+        let tenth = n % 1000000 / 100000;
+        return format("{}.{}M", whole, tenth);
+    }
+    if n >= 10000 {
+        let whole = n / 1000;
+        let tenth = n % 1000 / 100;
+        return format("{}.{}k", whole, tenth);
+    }
+    return format("{}", n);
+}
+
 fn build_flags_str(f: &FnRecord, edges: &Vector<CallEdge>, fns: &Vector<FnRecord>) String {
     let mut s = String::new();
     if f.max_loop_depth > 0 {
@@ -5702,18 +7571,18 @@ fn build_flags_str(f: &FnRecord, edges: &Vector<CallEdge>, fns: &Vector<FnRecord
         if s.len() != 0 {
             s.push_byte(b',');
         }
-        s.format_into("alloc-in-loop({})", f.allocs_in_loops);
+        s.format_into("alloc({})", f.allocs_in_loops);
     }
     if f.indirect_in_loops > 0 {
         if s.len() != 0 {
             s.push_byte(b',');
         }
-        s.format_into("indirect-in-loop({})", f.indirect_in_loops);
+        s.format_into("indirect({})", f.indirect_in_loops);
     }
     let mut amplified = false;
     for j in 0..f.out_edges.len() {
         let e = edges.at(f.out_edges[j]);
-        if e.loop_depth > 0 && !e.site_mult.is_const_order() && !fns.at(e.callee).incl_poly.is_const_order() && e.caller != e.callee {
+        if e.loop_depth > 0 && !e.site_mult.is_const_order() && !fns.at(e.callee).self_poly.is_const_order() && e.caller != e.callee {
             amplified = true;
             break;
         }
@@ -5728,8 +7597,7 @@ fn build_flags_str(f: &FnRecord, edges: &Vector<CallEdge>, fns: &Vector<FnRecord
 }
 
 pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
-    let mut shown = Vector::<usize>::new();
-    let mut total_visible: usize = 0;
+    let mut visible = Vector::<usize>::new();
     let mut vis_rt_ops: u64 = 0;
     for i in 0..rep.ranked.len() {
         let fi = rep.ranked[i];
@@ -5737,13 +7605,43 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
         if !visible_fn(f, opts.include_std) {
             continue;
         }
-        total_visible += 1;
         vis_rt_ops = vis_rt_ops.saturating_add(f.rt_self_ops);
-        if opts.top == 0 || shown.len() < opts.top {
-            shown.push(fi);
+        visible.push(fi);
+    }
+    if opts.sort_by != SORT_SELF {
+        for i in 1..visible.len() {
+            let key = visible[i];
+            let mut j = i;
+            while j > 0 && fn_ranks_before_by(
+                rep.fns.at(key),
+                rep.fns.at(visible[j - 1]),
+                rep.has_runtime,
+                opts.sort_by,
+            ) {
+                visible.set(j, visible[j - 1]);
+                j -= 1;
+            }
+            visible.set(j, key);
         }
     }
-    let pct_denom = if !opts.include_std && vis_rt_ops > 0 {
+    let total_visible = visible.len();
+    let mut shown = Vector::<usize>::with_capacity(
+        if opts.top == 0 || opts.top > total_visible {
+            total_visible
+        } else {
+            opts.top
+        },
+    );
+    for i in 0..total_visible {
+        if opts.top == 0 || shown.len() < opts.top {
+            shown.push(visible[i]);
+        } else {
+            break;
+        }
+    }
+    let pct_denom = if rep.is_sample {
+        rep.total_samples
+    } else if !opts.include_std && vis_rt_ops > 0 {
         vis_rt_ops
     } else {
         rep.total_rt_ops
@@ -5754,31 +7652,57 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
         return;
     }
 
+    let prof_lbl = if opts.profile_name.len() != 0 {
+        opts.profile_name.as_str()
+    } else if opts.opt_level > 0 {
+        "release"
+    } else {
+        "debug"
+    };
+    let opt_stage = if rep.post_opt {
+        "post-opt LIR"
+    } else {
+        "pre-opt"
+    };
+
     // Header summary
-    if rep.has_runtime {
-        if !opts.include_std && vis_rt_ops != rep.total_rt_ops {
+    if rep.has_runtime && rep.is_sample {
+        let smp_s = format_count_compact(rep.total_samples);
+        println(
+            "hotspot [{}, -O{}, {}] sample ({} functions, {} user, {} samples @ {} Hz)",
+            prof_lbl,
+            opts.opt_level,
+            opt_stage,
+            rep.fns.len(),
+            total_visible,
+            smp_s.as_str(),
+            rep.sample_hz,
+        );
+        if rep.total_samples == 0 {
             println(
-                "hotspot: static+runtime ({}, {} functions analyzed, {} visible, {} user ops / {} total ops, {} block execs)",
-                opts.profile_source,
-                rep.fns.len(),
-                total_visible,
-                vis_rt_ops,
-                rep.total_rt_ops,
-                rep.total_rt_blocks,
-            );
-        } else {
-            println(
-                "hotspot: static+runtime ({}, {} functions analyzed, {} visible, {} runtime ops, {} block execs)",
-                opts.profile_source,
-                rep.fns.len(),
-                total_visible,
-                rep.total_rt_ops,
-                rep.total_rt_blocks,
+                "note: 0 samples collected (workload finished in < 1ms; pass --block-counts for exact short-run counts)",
             );
         }
+    } else if rep.has_runtime {
+        let ops_s = format_count_compact(vis_rt_ops);
+        let blk_s = format_count_compact(rep.total_rt_blocks);
+        println(
+            "hotspot [{}, -O{}, {}] {} ({} functions, {} user, {} ops, {} blocks)",
+            prof_lbl,
+            opts.opt_level,
+            opt_stage,
+            opts.profile_source,
+            rep.fns.len(),
+            total_visible,
+            ops_s.as_str(),
+            blk_s.as_str(),
+        );
     } else {
         println(
-            "hotspot: static ({} functions analyzed, {} visible; run without --static for runtime profiling)",
+            "hotspot [{}, -O{}, {}] static ({} functions, {} user)",
+            prof_lbl,
+            opts.opt_level,
+            opt_stage,
             rep.fns.len(),
             total_visible,
         );
@@ -5789,29 +7713,72 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
     }
 
     if !opts.suggest_only {
-        // Table header
+        // Compute compact, aligned column widths.
+        let mut fn_w: usize = 20;
+        let mut self_w: usize = 6;
+        let mut incl_w: usize = 6;
+        for idx in 0..shown.len() {
+            let f = rep.fns.at(shown[idx]);
+            if f.name.len() > fn_w {
+                fn_w = f.name.len();
+            }
+            let sbo = f.self_poly.format_big_o();
+            let ibo = f.incl_poly.format_big_o();
+            if sbo.len() > self_w {
+                self_w = sbo.len();
+            }
+            if ibo.len() > incl_w {
+                incl_w = ibo.len();
+            }
+        }
+        if !opts.verbose && fn_w > 36 {
+            fn_w = 36;
+        }
+        if self_w > 18 {
+            self_w = 18;
+        }
+        if incl_w > 18 {
+            incl_w = 18;
+        }
+
+        println("");
         let mut hdr = String::new();
         push_padded_left(&mut hdr, "#", 3);
-        hdr.push_str("  ");
-        push_padded_right(&mut hdr, "Function", 28);
         hdr.push_str("  ");
         if rep.has_runtime {
             push_padded_left(&mut hdr, "Self%", 6);
             hdr.push_str("  ");
             push_padded_left(&mut hdr, "Incl%", 6);
             hdr.push_str("  ");
-            push_padded_left(&mut hdr, "Calls", 8);
-            hdr.push_str("  ");
-            push_padded_left(&mut hdr, "Trips", 7);
+            if rep.is_sample {
+                push_padded_left(&mut hdr, "Samples", 7);
+                hdr.push_str("  ");
+                push_padded_left(&mut hdr, "Incl#", 6);
+            } else {
+                push_padded_left(&mut hdr, "Calls", 7);
+                hdr.push_str("  ");
+                push_padded_left(&mut hdr, "Trips", 6);
+            }
             hdr.push_str("  ");
         }
-        push_padded_right(&mut hdr, "Self O()", 12);
+        push_padded_right(&mut hdr, "Self", self_w);
         hdr.push_str("  ");
-        push_padded_right(&mut hdr, "Incl O()", 12);
+        push_padded_right(&mut hdr, "Incl", incl_w);
         hdr.push_str("  ");
-        push_padded_right(&mut hdr, "Full Complexity (Incl)", 26);
+        push_padded_right(&mut hdr, "Function", fn_w);
         hdr.push_str("  Location");
         println("{}", hdr.as_str());
+
+        let mut rule = String::with_capacity(hdr.len() + 12);
+        let rlen = if hdr.len() + 12 < 104 {
+            hdr.len() + 12
+        } else {
+            104usize
+        };
+        for _ri in 0..rlen {
+            rule.push_byte(b'-');
+        }
+        println("{}", rule.as_str());
 
         for idx in 0..shown.len() {
             let fi = shown[idx];
@@ -5819,8 +7786,6 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
             let mut row = String::new();
             let rank_s = format("{}", idx + 1);
             push_padded_left(&mut row, &rank_s, 3);
-            row.push_str("  ");
-            push_padded_right(&mut row, &f.name, 28);
             row.push_str("  ");
             if rep.has_runtime {
                 let incl_capped = if f.rt_incl_ops > pct_denom {
@@ -5830,9 +7795,15 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
                 };
                 let sp = format("{}%", format_pct_tenths(f.rt_self_ops, pct_denom).as_str());
                 let ip = format("{}%", format_pct_tenths(incl_capped, pct_denom).as_str());
-                let cs = format("{}", f.rt_calls);
-                let ts = if f.rt_obs_max_trips > 0 {
-                    format("~{}", f.rt_obs_max_trips)
+                let cs = if rep.is_sample {
+                    format_count_compact(f.rt_self_ops)
+                } else {
+                    format_count_compact(f.rt_calls)
+                };
+                let ts = if rep.is_sample {
+                    format_count_compact(f.rt_incl_ops)
+                } else if f.rt_obs_max_trips > 0 {
+                    format("~{}", format_count_compact(f.rt_obs_max_trips).as_str())
                 } else {
                     String::from_str("-")
                 };
@@ -5840,154 +7811,230 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
                 row.push_str("  ");
                 push_padded_left(&mut row, &ip, 6);
                 row.push_str("  ");
-                push_padded_left(&mut row, &cs, 8);
+                push_padded_left(&mut row, &cs, 7);
                 row.push_str("  ");
-                push_padded_left(&mut row, &ts, 7);
+                push_padded_left(&mut row, &ts, 6);
                 row.push_str("  ");
             }
             let sbo = f.self_poly.format_big_o();
             let ibo = f.incl_poly.format_big_o();
-            let ifull = f.incl_poly.format_full();
-            push_padded_right(&mut row, &sbo, 12);
+            push_padded_right(&mut row, &sbo, self_w);
             row.push_str("  ");
-            push_padded_right(&mut row, &ibo, 12);
+            push_padded_right(&mut row, &ibo, incl_w);
             row.push_str("  ");
-            push_padded_right(&mut row, &ifull, 26);
+            if opts.verbose {
+                push_padded_right(&mut row, &f.name, fn_w);
+            } else {
+                push_trunc_padded(&mut row, &f.name, fn_w);
+            }
             row.push_str("  ");
             row.format_into("{}:{}", f.file.as_str(), f.line);
             let flags = build_flags_str(f, &rep.edges, &rep.fns);
             if flags.len() != 0 {
-                row.format_into(" [{}]", flags.as_str());
+                row.format_into("  [{}]", flags.as_str());
             }
             println("{}", row.as_str());
         }
 
-        // Linked Hotspot Call Graph (connect callers, callees, and hot blocks for top hotspots).
-        let link_cap = if shown.len() < 10 {
+        // Hot Call Chains: compact caller/callee context for the top functions.
+        // Default mode shows top 5 functions and only non-trivial callees (> O(1) or profiled),
+        // deduplicated per callee; `--verbose` prints full polynomials and all edges.
+        let link_cap = if opts.verbose {
+            if shown.len() < 10 {
+                shown.len()
+            } else {
+                10usize
+            }
+        } else if shown.len() < 5 {
             shown.len()
         } else {
-            10usize
+            5usize
         };
         let mut printed_links = false;
         for idx in 0..link_cap {
             let fi = shown[idx];
             let f = rep.fns.at(fi);
-            let has_detail = f.in_edges.len() != 0 || f.out_edges.len() != 0 || f.rt_hottest_execs > 0 || f.self_poly.format_full() != f.incl_poly.format_full();
+            // Collect non-trivial callees (or all callees when `--verbose`).
+            let mut hot_callees = Vector::<usize>::new();
+            let mut seen_callee = Set::<usize>::new();
+            for ci in 0..f.out_edges.len() {
+                let ei = f.out_edges[ci];
+                let e = rep.edges.at(ei);
+                let callee = rep.fns.at(e.callee);
+                if !visible_fn(callee, opts.include_std) {
+                    continue;
+                }
+                let interesting = opts.verbose || !callee.self_poly.is_const_order() || callee.recursion != REC_NONE || e.runtime_calls > 0 && rep.has_runtime;
+                if !interesting {
+                    continue;
+                }
+                if !opts.verbose && seen_callee.contains(&e.callee) {
+                    continue;
+                }
+                seen_callee.insert(e.callee);
+                hot_callees.push(ei);
+                if !opts.verbose && hot_callees.len() >= 4 {
+                    break;
+                }
+            }
+            let mut hot_callers = Vector::<usize>::new();
+            let mut seen_caller = Set::<usize>::new();
+            for ci in 0..f.in_edges.len() {
+                let ei = f.in_edges[ci];
+                let e = rep.edges.at(ei);
+                let caller = rep.fns.at(e.caller);
+                if !visible_fn(caller, opts.include_std) {
+                    continue;
+                }
+                if !opts.verbose && seen_caller.contains(&e.caller) {
+                    continue;
+                }
+                seen_caller.insert(e.caller);
+                hot_callers.push(ei);
+                if !opts.verbose && hot_callers.len() >= 3 {
+                    break;
+                }
+            }
+            let has_detail = hot_callees.len() != 0 || hot_callers.len() != 0 || rep.has_runtime && f.rt_hottest_execs > 0;
             if !has_detail {
                 continue;
             }
             if !printed_links {
                 println("");
-                println("Linked Hotspots:");
+                println("Hot Call Chains:");
                 printed_links = true;
             }
-            let sfull = f.self_poly.format_full();
-            let ifull = f.incl_poly.format_full();
-            if rep.has_runtime {
+            if opts.verbose {
+                let sfull = f.self_poly.format_full();
+                let ifull = f.incl_poly.format_full();
+                if rep.has_runtime {
+                    let incl_capped = if f.rt_incl_ops > pct_denom {
+                        pct_denom
+                    } else {
+                        f.rt_incl_ops
+                    };
+                    println(
+                        "  {}. {} ({}:{})  self={} [{}]  incl={} [{}]  rt: {}% / {}%",
+                        idx + 1,
+                        f.name.as_str(),
+                        f.file.as_str(),
+                        f.line,
+                        f.self_poly.format_big_o().as_str(),
+                        sfull.as_str(),
+                        f.incl_poly.format_big_o().as_str(),
+                        ifull.as_str(),
+                        format_pct_tenths(f.rt_self_ops, pct_denom).as_str(),
+                        format_pct_tenths(incl_capped, pct_denom).as_str(),
+                    );
+                } else {
+                    println(
+                        "  {}. {} ({}:{})  self={} [{}]  incl={} [{}]",
+                        idx + 1,
+                        f.name.as_str(),
+                        f.file.as_str(),
+                        f.line,
+                        f.self_poly.format_big_o().as_str(),
+                        sfull.as_str(),
+                        f.incl_poly.format_big_o().as_str(),
+                        ifull.as_str(),
+                    );
+                }
+            } else if rep.has_runtime {
                 let incl_capped = if f.rt_incl_ops > pct_denom {
                     pct_denom
                 } else {
                     f.rt_incl_ops
                 };
                 println(
-                    "  {} ({}:{})  self={} [{}]  incl={} [{}]  rt: self {}% / incl {}% ({} ops)",
+                    "  {}. {}  {}:{}  self={} ({}%)  incl={} ({}%)",
+                    idx + 1,
                     f.name.as_str(),
                     f.file.as_str(),
                     f.line,
                     f.self_poly.format_big_o().as_str(),
-                    sfull.as_str(),
-                    f.incl_poly.format_big_o().as_str(),
-                    ifull.as_str(),
                     format_pct_tenths(f.rt_self_ops, pct_denom).as_str(),
+                    f.incl_poly.format_big_o().as_str(),
                     format_pct_tenths(incl_capped, pct_denom).as_str(),
-                    f.rt_incl_ops,
                 );
             } else {
                 println(
-                    "  {} ({}:{})  self={} [{}]  incl={} [{}]",
+                    "  {}. {}  {}:{}  self={}  incl={}",
+                    idx + 1,
                     f.name.as_str(),
                     f.file.as_str(),
                     f.line,
                     f.self_poly.format_big_o().as_str(),
-                    sfull.as_str(),
                     f.incl_poly.format_big_o().as_str(),
-                    ifull.as_str(),
                 );
             }
             if rep.has_runtime && f.rt_hottest_execs > 0 {
-                if f.rt_obs_max_trips > 0 {
+                let hex = format_count_compact(f.rt_hottest_execs);
+                if rep.is_sample {
+                    let off_hex = format_hex_u64(f.rt_hot_pc_off);
+                    println("     hot pc @ +0x{} ({} samples)", off_hex.as_str(), hex.as_str());
+                } else if f.rt_obs_max_trips > 0 {
+                    let htr = format_count_compact(f.rt_obs_max_trips);
                     println(
-                        "    * hot block @ {}:{} ({} execs, max avg loop trips ~{})",
-                        f.file.as_str(),
+                        "     hot block @ L{} ({} execs, ~{} trips/loop)",
                         f.rt_hottest_line,
-                        f.rt_hottest_execs,
-                        f.rt_obs_max_trips,
+                        hex.as_str(),
+                        htr.as_str(),
                     );
                 } else {
-                    println(
-                        "    * hot block @ {}:{} ({} execs)",
-                        f.file.as_str(),
-                        f.rt_hottest_line,
-                        f.rt_hottest_execs,
-                    );
+                    println("     hot block @ L{} ({} execs)", f.rt_hottest_line, hex.as_str());
                 }
             }
-            // Callers
-            for ci in 0..f.in_edges.len() {
-                let e = rep.edges.at(f.in_edges[ci]);
+            let edge_unit = if rep.is_sample {
+                "samples"
+            } else {
+                "calls"
+            };
+            for ci in 0..hot_callers.len() {
+                let e = rep.edges.at(hot_callers[ci]);
                 let caller = rep.fns.at(e.caller);
-                if !visible_fn(caller, opts.include_std) {
-                    continue;
-                }
-                if rep.has_runtime {
+                if rep.has_runtime && e.runtime_calls > 0 {
+                    let rc = format_count_compact(e.runtime_calls);
                     println(
-                        "    <- called by {} @ {}:{} (loop d={}, mult {}, {} calls)",
+                        "     <- {} @ {}:{}  loop(d={}), {} {}",
                         caller.name.as_str(),
                         caller.file.as_str(),
                         e.line,
                         e.loop_depth,
-                        e.site_mult.format_full().as_str(),
-                        e.runtime_calls,
+                        rc.as_str(),
+                        edge_unit,
                     );
                 } else {
                     println(
-                        "    <- called by {} @ {}:{} (loop d={}, mult {})",
+                        "     <- {} @ {}:{}  loop(d={})",
                         caller.name.as_str(),
                         caller.file.as_str(),
                         e.line,
                         e.loop_depth,
-                        e.site_mult.format_full().as_str(),
                     );
                 }
             }
-            // Callees
-            for ci in 0..f.out_edges.len() {
-                let e = rep.edges.at(f.out_edges[ci]);
+            for ci in 0..hot_callees.len() {
+                let e = rep.edges.at(hot_callees[ci]);
                 let callee = rep.fns.at(e.callee);
-                if !visible_fn(callee, opts.include_std) {
-                    continue;
-                }
-                let amp = e.site_mult.mul(&callee.incl_poly);
-                if rep.has_runtime {
+                let amp = e.site_mult.mul_interproc(&callee.incl_poly);
+                if rep.has_runtime && e.runtime_calls > 0 {
+                    let rc = format_count_compact(e.runtime_calls);
                     println(
-                        "    -> calls {} @ {}:{} (loop d={}, mult {} * {} = {}, {} calls)",
+                        "     -> {} @ L{}  {} * {} = {}  ({} {})",
                         callee.name.as_str(),
-                        f.file.as_str(),
                         e.line,
-                        e.loop_depth,
-                        e.site_mult.format_full().as_str(),
+                        e.site_mult.format_big_o().as_str(),
                         callee.incl_poly.format_big_o().as_str(),
                         amp.format_big_o().as_str(),
-                        e.runtime_calls,
+                        rc.as_str(),
+                        edge_unit,
                     );
                 } else {
                     println(
-                        "    -> calls {} @ {}:{} (loop d={}, mult {} * {} = {})",
+                        "     -> {} @ L{}  {} * {} = {}",
                         callee.name.as_str(),
-                        f.file.as_str(),
                         e.line,
-                        e.loop_depth,
-                        e.site_mult.format_full().as_str(),
+                        e.site_mult.format_big_o().as_str(),
                         callee.incl_poly.format_big_o().as_str(),
                         amp.format_big_o().as_str(),
                     );
@@ -5995,28 +8042,79 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
             }
         }
 
+        // External / Runtime Library Hotspots (e.g. malloc, memcpy, syscalls) in sample mode.
+        if rep.is_sample && rep.total_samples > 0 && rep.ext_samples.len() != 0 {
+            let mut ext_shown: usize = 0;
+            let ext_lim: usize = if opts.verbose {
+                12
+            } else {
+                5
+            };
+            for ei in 0..rep.ext_samples.len() {
+                if ext_shown >= ext_lim {
+                    break;
+                }
+                let ex = rep.ext_samples.at(ei);
+                if ex.self_samples == 0 {
+                    continue;
+                }
+                if !opts.verbose && ex.self_samples.saturating_mul(200) < rep.total_samples {
+                    break;
+                }
+                if ext_shown == 0 {
+                    println("");
+                    println("External / Runtime Hotspots:");
+                }
+                let pct = format("{}%", format_pct_tenths(ex.self_samples, rep.total_samples).as_str());
+                let sc = format_count_compact(ex.self_samples);
+                let ic = format_count_compact(ex.incl_samples);
+                let mut erow = String::from_str("  ");
+                push_padded_left(&mut erow, &pct, 6);
+                erow.format_into("  ({} self, {} incl)  {}", sc.as_str(), ic.as_str(), ex.name.as_str());
+                println("{}", erow.as_str());
+                ext_shown += 1;
+            }
+        }
+
         // Complexity & Amplification Alerts
         if rep.alerts.len() != 0 {
-            println("");
-            println("Hotspot Alerts ({}):", rep.alerts.len());
-            let acap = if rep.alerts.len() < 15 {
+            let acap = if opts.verbose {
+                if rep.alerts.len() < 25 {
+                    rep.alerts.len()
+                } else {
+                    25usize
+                }
+            } else if rep.alerts.len() < 8 {
                 rep.alerts.len()
             } else {
-                15usize
+                8usize
+            };
+            println("");
+            if acap < rep.alerts.len() {
+                println("Alerts (showing {} of {}):", acap, rep.alerts.len());
+            } else {
+                println("Alerts ({}):", rep.alerts.len());
+            }
+            let alert_unit = if rep.is_sample {
+                "samples"
+            } else {
+                "calls"
             };
             for ai in 0..acap {
                 let al = rep.alerts.at(ai);
                 if rep.has_runtime && al.runtime_calls > 0 {
+                    let rc = format_count_compact(al.runtime_calls);
                     println(
-                        "  [{}] {}:{} {} ({} runtime calls)",
+                        "  [{}] {}:{}  {} ({} {})",
                         al.kind,
                         al.file.as_str(),
                         al.line,
                         al.detail.as_str(),
-                        al.runtime_calls,
+                        rc.as_str(),
+                        alert_unit,
                     );
                 } else {
-                    println("  [{}] {}:{} {}", al.kind, al.file.as_str(), al.line, al.detail.as_str());
+                    println("  [{}] {}:{}  {}", al.kind, al.file.as_str(), al.line, al.detail.as_str());
                 }
             }
         }
@@ -6024,47 +8122,67 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
 
     // Complexity-Lowering Rewrite Suggestions
     if rep.suggestions.len() != 0 {
-        println("");
-        println("Rewrite Suggestions ({}):", rep.suggestions.len());
+        let def_cap = if opts.verbose {
+            25usize
+        } else {
+            10usize
+        };
         let scap = if opts.top != 0 && opts.top < rep.suggestions.len() {
             opts.top
-        } else if rep.suggestions.len() < 20 {
+        } else if rep.suggestions.len() < def_cap {
             rep.suggestions.len()
         } else {
-            20usize
+            def_cap
+        };
+        println("");
+        if scap < rep.suggestions.len() {
+            println("Rewrite Suggestions (showing {} of {}):", scap, rep.suggestions.len());
+        } else {
+            println("Rewrite Suggestions ({}):", rep.suggestions.len());
+        }
+        let sug_unit = if rep.is_sample {
+            "samples"
+        } else {
+            "execs"
         };
         for si in 0..scap {
             let sg = rep.suggestions.at(si);
+            let delta_s = if sg.reduction == "order" {
+                format("{} -> {}", sg.before_big_o.as_str(), sg.after_big_o.as_str())
+            } else {
+                format("{} (lower coeff)", sg.before_big_o.as_str())
+            };
             if rep.has_runtime && sg.runtime_execs > 0 {
+                let rx = format_count_compact(sg.runtime_execs);
                 println(
-                    "  [{}/{}/{}] {}:{} {} ({} execs)",
+                    "  {}. [{}/{}] {}  {}:{}  {}  ({} {})",
+                    si + 1,
                     sg.reduction,
                     sg.confidence,
                     sg.kind,
                     sg.file.as_str(),
                     sg.line,
-                    sg.summary.as_str(),
-                    sg.runtime_execs,
+                    delta_s.as_str(),
+                    rx.as_str(),
+                    sug_unit,
                 );
             } else {
                 println(
-                    "  [{}/{}/{}] {}:{} {}",
+                    "  {}. [{}/{}] {}  {}:{}  {}",
+                    si + 1,
                     sg.reduction,
                     sg.confidence,
                     sg.kind,
                     sg.file.as_str(),
                     sg.line,
-                    sg.summary.as_str(),
+                    delta_s.as_str(),
                 );
             }
-            println(
-                "    delta:   {} [{}]  ->  {} [{}]",
-                sg.before_big_o.as_str(),
-                sg.before_full.as_str(),
-                sg.after_big_o.as_str(),
-                sg.after_full.as_str(),
-            );
-            println("    rewrite: {}", sg.rewrite.as_str());
+            println("     {}", sg.summary.as_str());
+            if opts.verbose {
+                println("     poly: {} -> {}", sg.before_full.as_str(), sg.after_full.as_str());
+            }
+            println("     -> {}", sg.rewrite.as_str());
         }
     } else if opts.suggest_only {
         println("hotspot: no complexity-lowering rewrites found");
@@ -6091,6 +8209,42 @@ fn print_json(
     );
     out.push_str(",\"profile_source\":");
     push_json_escaped(&mut out, opts.profile_source);
+    out.push_str(",\"profile_mode\":");
+    push_json_escaped(
+        &mut out,
+        if rep.is_sample {
+            "sample"
+        } else if rep.has_runtime {
+            "block-counts"
+        } else {
+            "none"
+        },
+    );
+    out.push_str(",\"sample_hz\":");
+    out.push_u64(rep.sample_hz);
+    out.push_str(",\"total_samples\":");
+    out.push_u64(rep.total_samples);
+    out.push_str(",\"profile\":");
+    push_json_escaped(
+        &mut out,
+        if opts.profile_name.len() != 0 {
+            opts.profile_name.as_str()
+        } else if opts.opt_level > 0 {
+            "release"
+        } else {
+            "debug"
+        },
+    );
+    out.push_str(",\"opt_level\":");
+    out.format_into("{}", opts.opt_level);
+    out.push_str(",\"post_opt\":");
+    out.push_str(
+        if rep.post_opt {
+            "true"
+        } else {
+            "false"
+        },
+    );
     out.push_str(",\"include_std\":");
     out.push_str(
         if opts.include_std {
@@ -6142,6 +8296,8 @@ fn print_json(
         push_json_escaped(&mut out, f.incl_poly.format_full().as_str());
         out.push_str(",\"max_loop_depth\":");
         out.push_u64(f.max_loop_depth);
+        out.push_str(",\"post_opt_insts\":");
+        out.push_u64(f.post_opt_insts);
         out.push_str(",\"recursion\":");
         push_json_escaped(&mut out, rec_kind_name(f.recursion));
         out.push_str(",\"allocs_in_loops\":");
@@ -6171,6 +8327,8 @@ fn print_json(
         out.push_u64(f.rt_hottest_line);
         out.push_str(",\"hottest_block_execs\":");
         out.push_u64(f.rt_hottest_execs);
+        out.push_str(",\"hot_pc_offset\":");
+        out.push_u64(f.rt_hot_pc_off);
         out.push_str(",\"observed_max_trips\":");
         out.push_u64(f.rt_obs_max_trips);
         out.push_str(",\"callers\":[");
@@ -6211,7 +8369,7 @@ fn print_json(
                 out.push_byte(b',');
             }
             first_o = false;
-            let amp = e.site_mult.mul(&callee.incl_poly);
+            let amp = e.site_mult.mul_interproc(&callee.incl_poly);
             out.push_str("{\"name\":");
             push_json_escaped(&mut out, &callee.name);
             out.push_str(",\"file\":");
@@ -6231,6 +8389,28 @@ fn print_json(
             out.push_byte(b'}');
         }
         out.push_str("]}");
+    }
+    out.push_str("],\"external_hotspots\":[");
+    let ext_json_lim = if rep.ext_samples.len() < 32 {
+        rep.ext_samples.len()
+    } else {
+        32usize
+    };
+    for ei in 0..ext_json_lim {
+        if ei != 0 {
+            out.push_byte(b',');
+        }
+        let ex = rep.ext_samples.at(ei);
+        out.push_str("{\"name\":");
+        push_json_escaped(&mut out, &ex.name);
+        out.push_str(",\"self_samples\":");
+        out.push_u64(ex.self_samples);
+        out.push_str(",\"incl_samples\":");
+        out.push_u64(ex.incl_samples);
+        out.push_str(",\"self_pct\":");
+        let ep = format_pct_tenths(ex.self_samples, pct_denom);
+        out.push_string(&ep);
+        out.push_byte(b'}');
     }
     out.push_str("],\"alerts\":[");
     for ai in 0..rep.alerts.len() {

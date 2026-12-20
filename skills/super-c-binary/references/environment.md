@@ -24,6 +24,9 @@
 | `SC_BLOCK_COUNTS` | `-fblock-counts` binary: append per-function block counts on exit (`%p` = pid) |
 | `SC_BLOCK_PROFILE` | `-fblock-counts` binary: append per-block counts on exit for `SC_PROFILE_USE` |
 | `SC_BRANCH_HINTS` | `-fbranch-hint-check` binary: write sorted JSONL `likely()`/`unlikely()` hit/miss counts on exit (`-` or unset = stderr) |
+| `SC_SAMPLE_PROFILE` | `-fsample-profile` binary: write sampled CPU stacks (`SC_SAMPLE_PROFILE 1`) on exit (`%p` = pid) |
+| `SC_SAMPLE_HZ` | `-fsample-profile` binary: sampling frequency in Hz (default `999`, range `10..10000`) |
+| `SC_SAMPLE_MAX_DEPTH` | `-fsample-profile` binary: max stack-walk depth per sample (default `32`, range `1..32`) |
 | `SC_PROFILE_USE` | Optimizing native build: profile file guiding cold-function/unlikely-block placement (disables unit/opt caches) |
 | `SC_NATIVE_STATS` | Print trimmed dyn table words, per-module native/replay status, and object/optimizer reuse counts |
 | `SC_TYPE_STATS` | Print type-table interning, publication, and layout cache counters (`type-identity.md`) |

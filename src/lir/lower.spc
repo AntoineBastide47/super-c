@@ -204,12 +204,16 @@ pub(package) struct Lower {
     pub(package) counts: bool,
     /// Each `likely`/`unlikely` hint counts runtime hits and misses (`-fbranch-hint-check`).
     pub(package) branch_hints: bool,
+    /// In-process statistical CPU sampler (`-fsample-profile`): `main` calls `__sc_sp_init` and `atexit(__sc_sp_dump)`.
+    pub(package) sample_profile: bool,
     /// Upgrade Relaxed atomic loads (and CAS failure loads) to Acquire (`-frelaxed-acquire` / `-fno-weak-relaxed-atomics`).
     pub(package) relaxed_acquire: bool,
     /// Module id of `std::rt::counts` (-1 when absent): skipped by `count_block` so the runtime never counts itself.
     pub(package) rt_counts_mod: i32,
     /// Module id of `std::rt::branch_hints` (-1 when absent): skipped by branch-hint instrumentation.
     pub(package) rt_branch_hints_mod: i32,
+    /// Module id of `std::rt::sampler` (-1 when absent): skipped by block-count and branch-hint instrumentation.
+    pub(package) rt_sampler_mod: i32,
     /// The training runs' block counts by function (`SC_PROFILE_USE`, `profile_parse`): a block they never
     /// entered, of a function that ran, is unlikely (`profile_blocks`).
     pub(package) prof: Map<u64, Vector<u64>>,
@@ -322,6 +326,7 @@ extend Lower {
             wrap: wrap,
             rt_counts_mod: -1,
             rt_branch_hints_mod: -1,
+            rt_sampler_mod: -1,
             ctr: NONE,
             dump: stdlib::get_env("SC_LIR_DUMP").unwrap_or(String::new()),
             b: Body::new(),
@@ -2491,7 +2496,9 @@ extend Lower {
             self.bh_fn.clear();
             self.bh_fn.push_str(name);
             self.bh_seq = 0;
-            self.bh_skip = b.module as i32 == self.rt_branch_hints_mod || name.starts_with("__sc_bh_");
+            self.bh_skip = b.module as i32 == self.rt_branch_hints_mod || b.module as i32 == self.rt_sampler_mod || name.starts_with(
+                "__sc_bh_",
+            ) || name.starts_with("__sc_sp_");
         } else {
             self.bh_skip = true;
         }
@@ -2695,9 +2702,9 @@ extend Lower {
         if !self.entry(c, b, ncaps, nparams, cap_base, cnode == NODE_NONE && self.variadic(c, b)) {
             return false;
         }
-        let skip_ctr = self.m as i32 == self.rt_counts_mod || name.starts_with("__sc_bc_") || name.starts_with(
-            "__sc_rt_bc_",
-        ) || name == "sc_runtime__posix_thread_tramp" || name == "sc_runtime__thread_tramp";
+        let skip_ctr = self.m as i32 == self.rt_counts_mod || self.m as i32 == self.rt_sampler_mod || name.starts_with(
+            "__sc_bc_",
+        ) || name.starts_with("__sc_sp_") || name.starts_with("__sc_rt_bc_") || name == "sc_runtime__posix_thread_tramp" || name == "sc_runtime__thread_tramp";
         self.ctr = if self.counts && !skip_ctr {
             self.pkg.symbol(format("{}{}", COUNTER_PREFIX, name).as_str(), SK_DATA)
         } else {
@@ -14956,6 +14963,16 @@ extend Lower {
         // A `-fbranch-hint-check` program dumps its `likely`/`unlikely` accuracy report at exit.
         if self.branch_hints {
             let f = self.symaddr("__sc_bh_dump", SK_FUNC);
+            let fa: []Value = [f];
+            let ft: []u32 = [T_PTR as u32];
+            let _ = self.call_sym("atexit", fa, ft, T_I32);
+        }
+        // A `-fsample-profile` program starts its statistical sampler and writes its stacks at exit.
+        if self.sample_profile {
+            let noa: []Value = [];
+            let not: []u32 = [];
+            let _ = self.call_sym("__sc_sp_init", noa, not, T_NONE);
+            let f = self.symaddr("__sc_sp_dump", SK_FUNC);
             let fa: []Value = [f];
             let ft: []u32 = [T_PTR as u32];
             let _ = self.call_sym("atexit", fa, ft, T_I32);

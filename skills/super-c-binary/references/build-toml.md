@@ -102,6 +102,7 @@ keys (last wins). Both key the emit stamp and native object keys. `-march=C` ali
 | `contract-checks` | off | Emit runtime assertions for program-module contracts (off = zero codegen impact) |
 | `block-counts` | off | Native block execution counters written to `$SC_BLOCK_COUNTS` / `$SC_BLOCK_PROFILE` (for `SC_PROFILE_USE`) |
 | `branch-hint-check` | off | Native `likely()`/`unlikely()` hit/miss verifier written as sorted JSONL at exit to `$SC_BRANCH_HINTS` (default stderr) |
+| `sample-profile` | off | Native in-process statistical CPU sampler (`std/rt/sampler.spc`, keeps frame pointers and symbols) writing stack samples at exit to `$SC_SAMPLE_PROFILE` |
 | `relaxed-acquire` | off | Upgrade `MemoryOrder::Relaxed` loads and CAS failure orders to `Acquire` (C header + LIR); alias `-fno-weak-relaxed-atomics` |
 
 ## Build Cache, Proofs, and Wasm C Library

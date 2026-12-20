@@ -105,19 +105,28 @@ fn hotspot_static_complexity_and_linking() {
     p.mkfile("main.spc", SAMPLE_SRC);
     let root = p.dir();
 
-    // Text static report (manifest mode).
+    // Text static report (manifest mode; defaults to release / -O3 with post-opt LIR).
     let rt = cli::superc_in(root, "hotspot --static");
     assert(rt.ok(), "hotspot --static succeeds");
-    assert(rt.out_has("hotspot: static"), "static mode header");
-    assert(rt.out_has("Linked Hotspots:"), "prints linked hotspots section");
-    assert(rt.out_has("Hotspot Alerts"), "prints alerts section");
+    assert(rt.out_has("hotspot [release, -O3, post-opt LIR] static"), "static mode release header");
+    assert(rt.out_has("Hot Call Chains:"), "prints hot call chains section");
+    assert(rt.out_has("Alerts"), "prints alerts section");
     assert(rt.out_has("[exponential-recursion]"), "flags branching recursion");
     assert(rt.out_has("[amplified-call]"), "flags loop-amplified callee");
+
+    // `--verbose` prints full polynomial expressions alongside Big-O.
+    let rv = cli::superc_in(root, "hotspot --static --verbose");
+    assert(rv.ok(), "hotspot --static --verbose succeeds");
+    assert(rv.out_has("self=O(2^n) ["), "verbose mode shows raw polynomial expression");
 
     // Structured JSON static report: verify every complexity class + full expression + call links.
     let rj = cli::superc_in(root, "hotspot --static --json");
     assert(rj.ok(), "hotspot --static --json succeeds");
     assert(rj.out_has("\"schema_version\":1,\"mode\":\"static\""), "json static schema");
+    assert(
+        rj.out_has("\"profile\":\"release\",\"opt_level\":3,\"post_opt\":true"),
+        "json records release post-opt metadata",
+    );
     assert(rj.out_has("\"name\":\"const_loop\""), "const_loop present");
     assert(rj.out_has("\"self_big_o\":\"O(1)\""), "const_loop is O(1)");
     assert(rj.out_has("\"name\":\"halving_loop\""), "halving_loop present");
@@ -138,11 +147,21 @@ fn hotspot_static_complexity_and_linking() {
     assert(rj.out_has("\"recursion\":\"branching\""), "fib_branch recursion kind");
     assert(rj.out_has("\"amplified_big_o\":\"O(n^2)\""), "callee edge shows O(n^2) amplification");
 
-    // `--top=2` bounds the returned hotspot list; `--std` includes std functions.
+    // `--top=2` bounds the returned hotspot list; `--top=0 --json` returns all visible functions;
+    // `--sort=incl` ranks by inclusive complexity; `--std` includes std functions.
     let rtop = cli::superc_in(root, "hotspot --static --top=2 --json");
     assert(rtop.ok(), "hotspot --top=2 succeeds");
     assert(rtop.out_has("\"rank\":2"), "top=2 includes rank 2");
     assert(!rtop.out_has("\"rank\":3"), "top=2 omits rank 3");
+
+    let rall = cli::superc_in(root, "hotspot --static --top=0 --json");
+    assert(rall.ok(), "hotspot --top=0 --json succeeds");
+    assert(rall.out_has("\"rank\":1"), "top=0 --json returns non-empty hotspot list");
+    assert(rall.out_has("\"name\":\"const_loop\""), "top=0 --json includes every visible function");
+
+    let rsort = cli::superc_in(root, "hotspot --static --sort=incl --top=3 --json");
+    assert(rsort.ok(), "hotspot --sort=incl succeeds");
+    assert(rsort.out_has("\"rank\":1"), "sort=incl returns ranked results");
 
     let rstd = cli::superc_in(root, "hotspot --static --std --top=5 --json");
     assert(rstd.ok(), "hotspot --std succeeds");
@@ -159,11 +178,12 @@ fn hotspot_live_runtime_profile_and_arg_forwarding() {
     p.mkfile("main.spc", SAMPLE_SRC);
     let root = p.dir();
 
-    // Live static+runtime JSON run in manifest mode (child prints `sum=...` to stdout, which must
-    // NOT leak into JSON stdout!).
-    let rj = cli::superc_in(root, "hotspot --json -- 60");
-    assert(rj.ok(), "live hotspot --json succeeds");
+    // Live exact block-count static+runtime JSON run in manifest mode (child prints `sum=...` to
+    // stdout, which must NOT leak into JSON stdout!).
+    let rj = cli::superc_in(root, "hotspot --block-counts --json -- 60");
+    assert(rj.ok(), "live hotspot --block-counts --json succeeds");
     assert(rj.out_has("\"mode\":\"static+runtime\",\"profile_source\":\"live\""), "live static+runtime mode");
+    assert(rj.out_has("\"profile_mode\":\"block-counts\""), "block-counts profile mode");
     assert(!rj.out_has("sum="), "child stdout does not corrupt --json output");
     assert(rj.out_has("\"name\":\"main\""), "main present");
     assert(rj.out_has("\"runtime_incl_pct\":100.0"), "main accounts for 100% inclusive user work");
@@ -172,13 +192,107 @@ fn hotspot_live_runtime_profile_and_arg_forwarding() {
     assert(rj.out_has("\"name\":\"quad_caller\""), "quad_caller present");
     assert(rj.out_has("\"incl_big_o\":\"O(n^2)\""), "quad_caller keeps static O(n^2)");
 
-    // Single-file mode with live text output.
-    let rs = cli::superc_in(root, "hotspot main.spc -- 25");
-    assert(rs.ok(), "single-file live hotspot succeeds");
-    assert(rs.out_has("hotspot: static+runtime (live,"), "live text header");
-    assert(rs.out_has("Linked Hotspots:"), "live linked hotspots");
-    assert(rs.out_has("-> calls linear_scan"), "links quad_caller to linear_scan");
-    assert(rs.out_has("* hot block @"), "reports hottest block line");
+    // Live `--block-counts --sort=calls` ranks `fib_branch` (177 calls) #1.
+    let rcalls = cli::superc_in(root, "hotspot --block-counts --sort=calls --top=1 --json -- 25");
+    assert(rcalls.ok(), "live hotspot --block-counts --sort=calls succeeds");
+    assert(rcalls.out_has("\"rank\":1,\"name\":\"fib_branch\""), "sort=calls puts fib_branch (177 calls) at rank 1");
+
+    // Single-file mode with live block-count text output (default release profile).
+    let rs = cli::superc_in(root, "hotspot main.spc --block-counts -- 25");
+    assert(rs.ok(), "single-file live block-counts hotspot succeeds");
+    assert(rs.out_has("hotspot [release, -O3, post-opt LIR] live"), "live text release header");
+    assert(rs.out_has("Hot Call Chains:"), "live hot call chains");
+    assert(rs.out_has("-> linear_scan @"), "links quad_caller to linear_scan");
+    assert(rs.out_has("hot block @ L"), "reports hottest block line");
+}
+
+@test
+fn hotspot_native_sampling_profiler() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"sampler_app\"\nroot = \"main.spc\"\n");
+    p.mkfile(
+        "main.spc",
+        M"(@noinline
+fn cpu_kernel(iters: i64) i64 {
+    let mut x: i64 = 1;
+    for i in 0..iters {
+        x = x.wrapping_mul(6364136223846793005i64).wrapping_add(i);
+        x = x ^ (x >> 17);
+    }
+    return x;
+}
+
+@noinline
+fn driver_loop(iters: i64) i64 {
+    let mut s: i64 = 0;
+    for _ in 0..20 {
+        s = s.wrapping_add(cpu_kernel(iters));
+    }
+    return s;
+}
+
+@noinline
+fn cold_helper(x: i64) i64 {
+    return x + 1;
+}
+
+fn main(argv: Vector<str>) i32 {
+    let iters: i64 = if argv.len() > 1 {
+        argv[1].parse_i64().unwrap_or(25000000)
+    } else {
+        25000000
+    };
+    let r = driver_loop(iters) + cold_helper(7);
+    println("done={}", r & 1);
+    return 0;
+}
+)",
+    );
+    let root = p.dir();
+
+    // Default live mode uses native statistical sampling (zero external tools).
+    let rt = cli::superc_in(root, "hotspot --top=5 -- 25000000");
+    assert(rt.ok(), "default native sampling hotspot succeeds");
+    assert(rt.out_has("hotspot [release, -O3, post-opt LIR] sample"), "sample text release header");
+    assert(rt.out_has("@ 999 Hz"), "default 999 Hz sampling frequency");
+    assert(rt.out_has("cpu_kernel"), "identifies hot leaf function cpu_kernel");
+    assert(rt.out_has("driver_loop"), "attributes inclusive samples through clone-suffix caller driver_loop");
+    assert(rt.out_has("hot pc @ +0x"), "reports hottest machine PC offset");
+
+    // Explicit `--sample=1000 --json`: child stdout must not leak, cpu_kernel ranks #1 by Self%.
+    let rj = cli::superc_in(root, "hotspot --sample=1000 --json -- 25000000");
+    assert(rj.ok(), "hotspot --sample=1000 --json succeeds");
+    assert(rj.out_has("\"mode\":\"static+runtime\",\"profile_source\":\"live\""), "live runtime json");
+    assert(rj.out_has("\"profile_mode\":\"sample\",\"sample_hz\":1000"), "sample mode + 1000 Hz metadata");
+    assert(!rj.out_has("\"total_samples\":0"), "collected non-zero CPU samples");
+    assert(!rj.out_has("done="), "child stdout does not corrupt --json output");
+    assert(rj.out_has("\"rank\":1,\"name\":\"cpu_kernel\""), "cpu_kernel ranks #1 by real self CPU samples");
+    assert(rj.out_has("\"external_hotspots\":["), "json carries external_hotspots array");
+
+    // Offline `--profile-file` auto-detects `SC_SAMPLE_PROFILE 1` files with `SYM` records.
+    p.mkfile(
+        "offline.sprof",
+        "SC_SAMPLE_PROFILE 1\nHZ 500\nSLIDE 0\nTOTAL 10\nSYM 100010 100000 main__cpu_kernel\nSYM 100050 100040 main__driver_loop.cp1\nSYM 7fff0010 7fff0000 malloc\nSTACK 8 100010 100050\nSTACK 2 7fff0010 100050\n",
+    );
+    let ro = cli::superc_in(root, "hotspot --profile-file=offline.sprof --json");
+    assert(ro.ok(), "hotspot --profile-file on sample profile succeeds");
+    assert(
+        ro.out_has("\"profile_source\":\"file\",\"profile_mode\":\"sample\",\"sample_hz\":500,\"total_samples\":10"),
+        "parses offline sample header",
+    );
+    assert(ro.out_has("\"rank\":1,\"name\":\"cpu_kernel\""), "cpu_kernel ranks #1 from offline sample file");
+    assert(
+        ro.out_has("\"runtime_self_ops\":8,\"runtime_incl_ops\":8,\"runtime_self_pct\":80.0"),
+        "80% self samples for cpu_kernel",
+    );
+    assert(ro.out_has("\"name\":\"driver_loop\""), "driver_loop matched through .cp1 suffix");
+    assert(
+        ro.out_has("\"name\":\"malloc\",\"self_samples\":2,\"incl_samples\":2,\"self_pct\":20.0"),
+        "tracks external libc hotspots",
+    );
 }
 
 @test
@@ -350,9 +464,11 @@ fn main() i32 {
     );
     let root = p.dir();
 
-    // JSON suggestions check (static mode: fast and deterministic).
-    let rj = cli::superc_in(root, "hotspot rewrites.spc --static --json");
-    assert(rj.ok(), "hotspot --static --json on rewrites succeeds");
+    // JSON suggestions check at `--profile=debug` (-O0 pre-opt): verifies every pre-opt detector
+    // (including trivial helper inlining & invariant div hoisting before LIR opts eliminate them).
+    let rj = cli::superc_in(root, "hotspot rewrites.spc --static --profile=debug --json");
+    assert(rj.ok(), "hotspot --static --profile=debug --json on rewrites succeeds");
+    assert(rj.out_has("\"profile\":\"debug\",\"opt_level\":0,\"post_opt\":false"), "debug profile is pre-opt -O0");
     assert(rj.out_has("\"suggestions\":["), "json includes suggestions array");
 
     // 1. Order hoist (exact): order_hoist O(n^2) -> O(n).
@@ -443,10 +559,101 @@ fn main() i32 {
     );
 
     // `--suggest` prints only the rewrite suggestions section (no function table).
-    let rs = cli::superc_in(root, "hotspot rewrites.spc --static --suggest");
+    let rs = cli::superc_in(root, "hotspot rewrites.spc --static --profile=debug --suggest");
     assert(rs.ok(), "hotspot --suggest succeeds");
     assert(rs.out_has("Rewrite Suggestions ("), "suggest mode prints suggestions header");
-    assert(!rs.out_has("Linked Hotspots:"), "suggest mode omits full table/links");
+    assert(!rs.out_has("Hot Call Chains:"), "suggest mode omits full table/links");
+
+    // Default release (-O3) post-opt LIR filtering: trivial O(1) helper (`pure_const_helper`)
+    // and loop-invariant division (`invariant_div`) are eliminated by LIR inlining/LICM and must
+    // NOT be suggested under default release, while genuine algorithmic/allocation rewrites remain.
+    let rrel = cli::superc_in(root, "hotspot rewrites.spc --static --json");
+    assert(rrel.ok(), "hotspot --static (default release) on rewrites succeeds");
+    assert(
+        rrel.out_has("\"profile\":\"release\",\"opt_level\":3,\"post_opt\":true"),
+        "default release runs post-opt LIR",
+    );
+    assert(
+        !rrel.out_has(
+            "\"kind\":\"hoist-invariant-call\",\"reduction\":\"coefficient\",\"confidence\":\"exact\",\"function\":\"coeff_hoist_const_call\"",
+        ),
+        "post-opt release drops O(1) helper already inlined by lir::opt",
+    );
+    assert(
+        !rrel.out_has(
+            "\"kind\":\"hoist-invariant-expr\",\"reduction\":\"coefficient\",\"confidence\":\"exact\",\"function\":\"invariant_div\"",
+        ),
+        "post-opt release drops invariant div already hoisted/folded by lir::opt",
+    );
+    assert(
+        rrel.out_has(
+            "\"kind\":\"matrix-exponentiation\",\"reduction\":\"order\",\"confidence\":\"exact\",\"function\":\"fib_pure\"",
+        ),
+        "post-opt release keeps genuine O(2^n) -> O(log n) rewrite",
+    );
+    assert(
+        rrel.out_has(
+            "\"kind\":\"preallocate-loop\",\"reduction\":\"coefficient\",\"confidence\":\"exact\",\"function\":\"unreserved_push\"",
+        ),
+        "post-opt release keeps genuine container preallocation rewrite",
+    );
+}
+
+@test
+fn hotspot_mut_param_soundness_and_set_lookup() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile(
+        "sound.spc",
+        M"(// Soundness: `out` is `&mut String` mutated via `out.pop()` inside the loop -> must NEVER
+// suggest hoisting `out.len()`.
+fn trim_trailing(out: &mut String) i64 {
+    let mut dropped: i64 = 0;
+    while out.len() != 0 {
+        let _ = out.pop();
+        dropped += 1;
+    }
+    return dropped;
+}
+
+// Soundness: `seen.contains(&i)` is O(1) hash lookup on `Set<i64>` -> must NEVER suggest
+// `index-linear-lookup` ("Index into a Set/Map").
+fn check_set(seen: &Set<i64>, n: i64) i64 {
+    let mut hits: i64 = 0;
+    for i in 0..n {
+        if seen.contains(&i) {
+            hits += 1;
+        }
+    }
+    return hits;
+}
+
+fn main() i32 {
+    let mut s = String::from_str("hello");
+    let mut seen = Set::<i64>::new();
+    seen.insert(2);
+    let r = trim_trailing(&mut s) + check_set(&seen, 10);
+    return if r > 0 { 0 } else { 1 };
+}
+)",
+    );
+    let root = p.dir();
+    let rj = cli::superc_in(root, "hotspot sound.spc --static --profile=debug --json");
+    assert(rj.ok(), "hotspot on soundness fixture succeeds");
+    assert(
+        !rj.out_has(
+            "\"kind\":\"hoist-invariant-call\",\"reduction\":\"coefficient\",\"confidence\":\"exact\",\"function\":\"trim_trailing\"",
+        ),
+        "never suggests hoisting out.len() when &mut param out is mutated in loop",
+    );
+    assert(
+        !rj.out_has(
+            "\"kind\":\"index-linear-lookup\",\"reduction\":\"order\",\"confidence\":\"advisory\",\"function\":\"check_set\"",
+        ),
+        "never suggests indexing an O(1) Set::contains lookup",
+    );
 }
 
 @test

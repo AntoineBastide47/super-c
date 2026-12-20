@@ -19,6 +19,7 @@ import typechecker::typechecker as tc;
 import utils::errors as diag;
 import driver::util as *;
 import build_system::objcache as ocache;
+import build_system::manifest as bman;
 import build_system::build as bsys;
 import link::link as lk;
 import link::util as lu;
@@ -700,7 +701,8 @@ pub(package) fn native_link_and_run(
     bsys::link_head(&mut args, &outp, objs, &p.sysroot, target, p.cg);
     push_ldflags(&mut args, build_out_path(root, "__ldflags", "").as_str());
     let mut why = String::new();
-    let lr = lk::link_args(target, p.arch, &args, bsys::profile_strip(&p.profile), p.jobs, mem, &mut why);
+    let strip = bsys::profile_strip(&p.profile) && (p.cg & bman::CG_SAMPLE_PROFILE) == 0;
+    let lr = lk::link_args(target, p.arch, &args, strip, p.jobs, mem, &mut why);
     if p.jobs != 1 {
         prt::shutdown(); // the link may have started the pool
     }

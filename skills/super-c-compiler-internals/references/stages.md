@@ -146,7 +146,8 @@ Transitive TU pruning keeps live modules plus every symbol-edge target, then wri
 
 `write_test_main` generates `__test_main.c` invoking `sc_test_main` in `std::rt::test` (loaded
 as a runtime module so user mangling is unchanged). Similarly, `--target=wasm` loads
-`std::rt::libc`/`libm` and `-fblock-counts` loads `std::rt::counts`.
+`std::rt::libc`/`libm`, `-fblock-counts` loads `std::rt::counts`, `-fbranch-hint-check` loads
+`std::rt::branch_hints`, and `-fsample-profile` loads `std::rt::sampler`.
 
 ## 13. LIR Optimization, Native Objects, and Linking
 

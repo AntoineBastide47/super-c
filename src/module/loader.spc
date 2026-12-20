@@ -304,6 +304,9 @@ pub(package) struct Package {
     /// The branch-hint verifier a `-fbranch-hint-check` build links (`std::rt::branch_hints`, loaded with
     /// the runtime); -1 in any other build.
     pub(package) rt_branch_hints: i32,
+    /// The statistical sampler a `-fsample-profile` build links (`std::rt::sampler`, loaded with the
+    /// runtime); -1 in any other build.
+    pub(package) rt_sampler: i32,
     /// The C library of a wasm build (`std::rt::libc` and `std::rt::libm`, loaded with the runtime): wasm
     /// has no system C library, and these call WASI directly; -1 for any other target.
     pub(package) rt_libc: i32,
@@ -3148,7 +3151,7 @@ extend Package {
     /// `-fblock-counts` build's counts writer, or wasm's C library. None is a program module: its symbols always take their module prefix, it shadows
     /// no name, its allocations are not tracked, and its extern headers stay out of the forward header.
     pub(package) const fn is_rt(self: &Self, m: i32) bool {
-        return m >= 0 && (m == self.rt_module || m == self.rt_test || m == self.rt_counts || m == self.rt_branch_hints || m == self.rt_builtins || self.is_libc(
+        return m >= 0 && (m == self.rt_module || m == self.rt_test || m == self.rt_counts || m == self.rt_branch_hints || m == self.rt_sampler || m == self.rt_builtins || self.is_libc(
             m,
         ));
     }
@@ -4593,6 +4596,7 @@ extend Package {
             rt_test: -1,
             rt_counts: -1,
             rt_branch_hints: -1,
+            rt_sampler: -1,
             rt_libc: -1,
             rt_builtins: -1,
             rt_libm: -1,
@@ -9036,6 +9040,11 @@ extend Package {
         let bhf = join2(std_dir, "rt/branch_hints.spc");
         if (self.cg_on & bman::CG_BRANCH_HINTS) != 0 && self.rt_branch_hints < 0 && dutil::file_mtime(&bhf) != 0 {
             self.rt_branch_hints = self.load_module("std::rt::branch_hints", &bhf, self.bootstrap, target);
+        }
+        // The statistical CPU sampler of a `-fsample-profile` build (`__sc_sp_init` / `__sc_sp_dump`).
+        let spf = join2(std_dir, "rt/sampler.spc");
+        if (self.cg_on & bman::CG_SAMPLE_PROFILE) != 0 && self.rt_sampler < 0 && dutil::file_mtime(&spf) != 0 {
+            self.rt_sampler = self.load_module("std::rt::sampler", &spf, self.bootstrap, target);
         }
         // The 128-bit routines the native code calls, where only the C toolchain's archives hold them.
         let bf0 = join2(std_dir, "rt/builtins.spc");

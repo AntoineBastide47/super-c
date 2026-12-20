@@ -14,6 +14,7 @@ import std::platform::process;
 import graph::items as gitems;
 import driver::stats as bst;
 import driver::audit as audit;
+import driver::hotspot as hotspot;
 import driver::lint_conc as lconc;
 import driver::lint_unsafe as lunsafe;
 import lexer::token as tok;
@@ -6532,6 +6533,12 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             let bm = p.rt_branch_hints as usize;
             l.deref_mut().branch_hint_registry(bm as u32, &p.modules.at(bm).file);
             o.lir = Some(l);
+        }
+    }
+    if (p.cg & bman::CG_SAMPLE_PROFILE) != 0 && p.ok {
+        if !p.native || p.rt_sampler < 0 || o.lir.is_none() {
+            eprintln("error: -fsample-profile needs a native build with std's `rt/sampler.spc`");
+            p.ok = false;
         }
     }
     // An optimizing build optimizes the finished LIR: every constant's data is defined by now.
@@ -21344,15 +21351,219 @@ pub(package) fn lint_package(
     return 0;
 }
 
-/// Frontend + Core IR lowering for static analysis commands (`super-c hotspot`): runs platform
-/// filtering, resolution, typechecking, desugaring, and borrowck, leaving all lowered Core IR
-/// bodies in `keep` for callers to inspect. Returns true on success.
-pub(package) fn analyze_package(p: &mut loader::Package, target: i32, keep: &mut irl::Keep) bool {
+// Apply proved facts across Channels 1-3 onto kept CoreBodies before inlining/emission.
+// Groups dead switch edges per `(kept_idx, block_idx)` so multi-edge folds run once cleanly.
+fn apply_proved_facts(irkeep: &mut irl::Keep, facts: &Vector<u64>) (u32, u32, u32, u32) {
+    let (mut n_chk, mut n_bin, mut n_asrt, mut n_sw) = (0u32, 0u32, 0u32, 0u32);
+    let mut sw_dead = Map::<u64, Vector<u32>>::new();
+    for j in 0..facts.len() {
+        let f = facts[j];
+        let ki = (f >> 32) as usize;
+        let payload = (f & 0xFFFFFFFFu64) as u32;
+        let body = &mut irkeep.kept.index_mut(ki).body;
+        if (payload & irc::FACT_CALL_BOUNDS) != 0 {
+            let bi = payload & irc::FACT_CALL_MASK;
+            let tm = body.block(bi).term;
+            if tm.kind == irc::TM_CALL {
+                let kind = if (payload & irc::FACT_CALL_NOPANIC) == irc::FACT_CALL_NOPANIC {
+                    irc::CP_NO_PANIC
+                } else {
+                    irc::CP_BOUNDS
+                };
+                // `CP_BOUNDS` takes precedence over `CP_NO_PANIC`.
+                if tm.proved != irc::CP_BOUNDS {
+                    body.set_term_proved(bi, kind);
+                }
+            }
+            continue;
+        }
+        let tag = payload & irc::FACT_TAG_MASK;
+        let val = payload & irc::FACT_VAL_MASK;
+        if tag == 0 {
+            let rv = body.rvalue(payload);
+            if rv.kind == irc::RV_INTRINSIC && irc::is_check(rv.c) {
+                body.set_rv_check_proved(payload, irc::proven_twin(rv.c), irc::CHECK_PROVER);
+                n_chk += 1;
+            } else if rv.kind == irc::RV_BINARY {
+                body.set_rv_check_proved(payload, rv.c, irc::CHECK_PROVER);
+                n_bin += 1;
+            } else if rv.kind == irc::RV_SIMD && rv.c == irc::SIMD_GATHER {
+                body.set_rv_check_proved(payload, irc::SIMD_GATHER_UNCHECKED, irc::CHECK_PROVER);
+                n_chk += 1;
+            }
+        } else if tag == irc::FACT_SW_DEAD {
+            let bi = val >> 8;
+            let arm = val & 0xFF;
+            if arm == irc::FACT_ASSERT_ARM {
+                let tm = body.block(bi).term;
+                if tm.kind == irc::TM_ASSERT {
+                    body.set_term_proved(bi, irc::CP_ASSUME);
+                    n_asrt += 1;
+                }
+            } else {
+                let skey = ki as u64 << 32 | bi as u64;
+                if let Some(v) = sw_dead.get_mut(&skey) {
+                    v.push(arm);
+                } else {
+                    let mut v = Vector::<u32>::new();
+                    v.push(arm);
+                    sw_dead.insert(skey, v);
+                }
+            }
+        } else if tag == irc::FACT_ARITH_NUW {
+            body.set_rv_pflag(val, irc::RVF_NUW);
+        } else if tag == irc::FACT_ARITH_NSW {
+            body.set_rv_pflag(val, irc::RVF_NSW);
+        } else if tag == irc::FACT_DIV_EXACT {
+            body.set_rv_pflag(val, irc::RVF_EXACT);
+        } else if tag == irc::FACT_BODY_FLAGS {
+            body.body_flags |= val as u8;
+        } else if tag == irc::FACT_FLOAT_LOCAL {
+            let ff = val >> 24 & 0xF;
+            let loc = val & 0x00FFFFFF;
+            if loc == 0 && body.returns == 1 {
+                if (ff & irc::FF_NONNAN) != 0 {
+                    body.ret_flags |= irc::CRET_F_NONNAN;
+                }
+                if (ff & irc::FF_FINITE) != 0 {
+                    body.ret_flags |= irc::CRET_F_FINITE;
+                }
+                if (ff & irc::FF_NONNEG) != 0 {
+                    body.ret_flags |= irc::CRET_F_NONNEG;
+                }
+                if (ff & irc::FF_NONEG0) != 0 {
+                    body.ret_flags |= irc::CRET_F_NONEG0;
+                }
+            } else {
+                let mut found = false;
+                for q in 0..body.float_params.len() {
+                    if (body.float_params[q] & 0x00FFFFFF) == loc {
+                        body.float_params[q] |= ff << 24;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    body.float_params.push(ff << 24 | loc);
+                }
+            }
+        } else if tag == irc::FACT_FLOAT_RV {
+            let ff = val >> 24 & 0xF;
+            let rid = (val & 0x00FFFFFF) as usize;
+            let mut pf: u8 = 0;
+            if (ff & irc::FF_NONNAN) != 0 {
+                pf |= irc::RVF_F_NONNAN;
+            }
+            if (ff & irc::FF_FINITE) != 0 {
+                pf |= irc::RVF_F_FINITE;
+            }
+            if (ff & irc::FF_NONNEG) != 0 {
+                pf |= irc::RVF_F_NONNEG;
+            }
+            if (ff & irc::FF_NONEG0) != 0 {
+                pf |= irc::RVF_F_NONEG0;
+            }
+            body.set_rv_pflag(rid as u32, pf);
+        }
+    }
+    let mut sw_keys = Vector::<u64>::with_capacity(sw_dead.len());
+    for (k, _v) in sw_dead.iter() {
+        sw_keys.push(*k);
+    }
+    sw_keys.sort();
+    for q in 0..sw_keys.len() {
+        let skey = sw_keys[q];
+        let ki = (skey >> 32) as usize;
+        let bi = (skey & 0xFFFFFFFFu64) as usize;
+        let arms = sw_dead.get(&skey).unwrap();
+        let body = &mut irkeep.kept.index_mut(ki).body;
+        let tm = body.block(bi as u32).term;
+        if tm.kind != irc::TM_SWITCH {
+            continue;
+        }
+        let mut dflt_dead = false;
+        let mut live_tgt = irc::IR_NONE;
+        let mut nlive: u32 = 0;
+        for ai in 0..tm.sw_len {
+            let mut dead = false;
+            for aj in 0..arms.len() {
+                if arms[aj] == ai {
+                    dead = true;
+                    break;
+                }
+            }
+            if !dead {
+                nlive += 1;
+                live_tgt = (body.switch_pair((tm.sw_start + ai) as usize) & 0xFFFFFFFFu64) as u32;
+            }
+        }
+        for aj in 0..arms.len() {
+            if arms[aj] == irc::FACT_DFLT_ARM {
+                dflt_dead = true;
+                break;
+            }
+        }
+        if !dflt_dead {
+            nlive += 1;
+            live_tgt = tm.t0;
+        }
+        if nlive == 1 && live_tgt != irc::IR_NONE {
+            let mut nt = irc::term0(irc::TM_GOTO, tm.span);
+            nt.t0 = live_tgt;
+            body.set_term(bi as u32, nt);
+            n_sw += 1;
+        } else if nlive > 1 {
+            let mut unreach = irc::IR_NONE;
+            if dflt_dead || arms.len() != 0 {
+                unreach = body.push_empty_block(irc::term0(irc::TM_UNREACHABLE, tm.span));
+            }
+            if unreach != irc::IR_NONE {
+                for aj in 0..arms.len() {
+                    let arm = arms[aj];
+                    if arm == irc::FACT_DFLT_ARM {
+                        let mut bt = body.block(bi as u32).term;
+                        bt.t0 = unreach;
+                        bt.proved = irc::CP_SW_COVERED;
+                        body.set_term(bi as u32, bt);
+                        n_sw += 1;
+                    } else if arm < tm.sw_len {
+                        body.set_switch_target((tm.sw_start + arm) as usize, unreach);
+                        n_sw += 1;
+                    }
+                }
+            }
+        }
+    }
+    return (n_chk, n_bin, n_asrt, n_sw);
+}
+
+/// Full frontend, borrowck, layout, prover, and (when `p.opt > 0` and native backend is supported)
+/// LIR lowering + LIR optimizer (`lir::opt`) pipeline for `super-c hotspot`. Runs without disk
+/// writes or codegen, cross-checking static complexity & rewrite suggestions against prover facts
+/// and post-optimization LIR.
+pub(package) fn analyze_package_hotspot(
+    p: &mut loader::Package,
+    target: i32,
+    profile_text: str,
+    has_runtime: bool,
+    bin_syms: &hotspot::BinSymTable,
+    out_report: &mut hotspot::HotspotReport,
+) bool {
     defer {
         if p.jobs != 1 {
             prt::shutdown();
         }
     }
+    let nat_ok = nat::supported(target, p.arch);
+    p.native = nat_ok;
+    let so = stdlib::get_env("SC_LIR_OPT");
+    p.lir_opt = if so.is_some() {
+        so.unwrap().as_str() == "1"
+    } else {
+        p.opt > 0
+    };
+    p.cg = bman::cg_effective(p.opt, p.cg_on, p.cg_off);
+    stamp_prover_hash(p);
     p.platform_filter(target);
     p.tok_scratch = Vector::<tok::Token>::new();
     p.index_append();
@@ -21380,23 +21591,123 @@ pub(package) fn analyze_package(p: &mut loader::Package, target: i32, keep: &mut
     if !p.ok {
         return false;
     }
-    {
-        let cirp1 = p.cir as *mut iri::Interp;
-        if cirp1 != null {
-            unsafe (*cirp1).all_typed = true;
-        }
+    let cirf = p.cir as *mut iri::Interp;
+    if cirf != null {
+        let cirp1 = unsafe &mut *cirf;
+        cirp1.all_typed = true;
+        cirp1.record_folds = true;
     }
+    let mut irkeep = irl::Keep::new();
     p.init_full_std();
-    p.ok = borrowck_all(p, keep, false, false) && p.ok;
+    p.ok = borrowck_all(p, &mut irkeep, false, true) && p.ok;
     Global::trim();
     if !p.ok {
         return false;
     }
     layout_pass(p);
-    let cirk = p.cir as *mut iri::Interp;
-    if cirk != null {
-        unsafe (*cirk).keep_view_clear();
+    let mut comp = Vector::<u32>::new();
+    p.ok = check_recursion(p, &irkeep, -1, &mut comp) && p.ok;
+    if !p.ok {
+        return false;
     }
+    let bm = if cirf != null {
+        let c = unsafe &mut *cirf;
+        let m = c.body_mark();
+        let pv = p as *mut loader::Package;
+        c.flush_asserts(flush_assert_err, pv);
+        m
+    } else {
+        iri::BodyMark {}
+    };
+    if cirf != null {
+        let pv = p as *mut loader::Package;
+        flush_inst_asserts(p);
+        unsafe (*cirf).flush_consts(flush_const_err, pv);
+    }
+    let mut shared_caps = cap::CaptureStore::new();
+    if irkeep.kept.len() != 0 {
+        shared_caps.build(p, &irkeep);
+        p.cap_store = &shared_caps;
+    }
+    defer {
+        p.cap_store = null;
+    }
+    // Run the prover (using shared/bundled proof caches) so prover-discharged bounds checks
+    // (`IN_BOUNDS_PROVEN` / `CP_BOUNDS`) and folded dead switches are reflected in Core IR.
+    if (p.cg & bman::CG_NO_PROVE) == 0 {
+        let mut facts = Vector::<u64>::new();
+        let empty_root = String::new();
+        let shp = tuc::shapes_early(p, &empty_root);
+        p.ok = prove_cached(p, &irkeep, &comp, target, false, &mut facts, &shp) && p.ok;
+        let _ = apply_proved_facts(&mut irkeep, &facts);
+        Global::trim();
+    }
+    skip_kept_contracts(p, &mut irkeep, p.pat_checks_run());
+    if cirf != null {
+        unsafe (*cirf).release_pass(bm);
+    }
+    // Drop ghost bodies (lemmas/spec functions) before static analysis and LIR lowering.
+    for k in 0..irkeep.kept.len() {
+        let o = irkeep.kept.at(k).body.owner;
+        if p.ghost_fn(o) {
+            *irkeep.kept.index_mut(k) = irl::KeptBody::empty(o.module, o.node);
+        }
+    }
+    if !p.ok {
+        return false;
+    }
+
+    // Core IR static analysis (with prover facts already applied) + runtime linking.
+    let mut rep = hotspot::analyze(p, &irkeep, profile_text, has_runtime, bin_syms);
+
+    // When optimizing (`opt >= 1`, e.g. default `release`), lower to LIR (running BCE) and run
+    // the full LIR optimizer (`lir::opt`) in memory (empty `gen_root` = zero disk I/O), then
+    // filter rewrite suggestions against the post-opt LIR.
+    if p.ok && p.native && p.lir_opt {
+        p.gen_root = String::new();
+        let live = compute_emit_live(p);
+        if cirf != null {
+            let cirp = unsafe &mut *cirf;
+            cirp.call_memo.clear();
+            cirp.item_memo.clear();
+            cirp.ememo.clear();
+            cirp.copy_kept = true;
+            for m in 0..n {
+                if !p.modules[m].has_ast {
+                    continue;
+                }
+                let a = p.module_ast_const(m as ModuleId);
+                for i in 0..a.nodes.len() {
+                    let nd = a.at_const(i as NodeId);
+                    if nd.kind != NodeKind::NODE_CONST || nd.as_const_def().is_extern {
+                        continue;
+                    }
+                    let v = nd.as_data.const_def.value;
+                    if v != NODE_NONE && !cirp.whole.contains(&(m as u64 << 32 | v as u64)) {
+                        let _ = cirp.eval_const_in(m as ModuleId, i as NodeId);
+                    }
+                }
+            }
+            cirp.copy_kept = false;
+            cirp.keep_view_clear();
+        }
+        native_header_facts(p);
+        lir_lines(p);
+        let plan = TestPlan::new(n);
+        let mut co = CemitOut::new(n);
+        let wms = Vector::<facts::FactsWatermark>::new();
+        cemit_package(p, false, &plan, live.as_ptr(), target, &mut co, &mut irkeep);
+        syntax_done(p, false, &wms, &mut co);
+        lir_stage(p, &mut co);
+        if p.ok && co.lir.is_some() {
+            let post = hotspot::summarize_post_opt(&co.lir.as_ref().unwrap().deref().pkg, p.opt);
+            hotspot::apply_post_opt(&mut rep, &post);
+        }
+    } else if cirf != null {
+        unsafe (*cirf).keep_view_clear();
+    }
+
+    *out_report = rep;
     return p.ok;
 }
 
@@ -22239,191 +22550,7 @@ pub(package) fn run_package(
             p.prove_fd.insert(key, s.wrapping_add(h));
         }
         // Apply all proved facts across Channels 1-3 onto kept CoreBodies before inlining/emission.
-        // Group dead switch edges per `(kept_idx, block_idx)` so multi-edge folds run once cleanly.
-        let (mut n_chk, mut n_bin, mut n_asrt, mut n_sw) = (0u32, 0u32, 0u32, 0u32);
-        let mut sw_dead = Map::<u64, Vector<u32>>::new();
-        for j in 0..facts.len() {
-            let f = facts[j];
-            let ki = (f >> 32) as usize;
-            let payload = (f & 0xFFFFFFFFu64) as u32;
-            let body = &mut irkeep.kept.index_mut(ki).body;
-            if (payload & irc::FACT_CALL_BOUNDS) != 0 {
-                let bi = payload & irc::FACT_CALL_MASK;
-                let tm = body.block(bi).term;
-                if tm.kind == irc::TM_CALL {
-                    let kind = if (payload & irc::FACT_CALL_NOPANIC) == irc::FACT_CALL_NOPANIC {
-                        irc::CP_NO_PANIC
-                    } else {
-                        irc::CP_BOUNDS
-                    };
-                    // `CP_BOUNDS` takes precedence over `CP_NO_PANIC`.
-                    if tm.proved != irc::CP_BOUNDS {
-                        body.set_term_proved(bi, kind);
-                    }
-                }
-                continue;
-            }
-            let tag = payload & irc::FACT_TAG_MASK;
-            let val = payload & irc::FACT_VAL_MASK;
-            if tag == 0 {
-                let rv = body.rvalue(payload);
-                if rv.kind == irc::RV_INTRINSIC && irc::is_check(rv.c) {
-                    body.set_rv_check_proved(payload, irc::proven_twin(rv.c), irc::CHECK_PROVER);
-                    n_chk += 1;
-                } else if rv.kind == irc::RV_BINARY {
-                    body.set_rv_check_proved(payload, rv.c, irc::CHECK_PROVER);
-                    n_bin += 1;
-                } else if rv.kind == irc::RV_SIMD && rv.c == irc::SIMD_GATHER {
-                    body.set_rv_check_proved(payload, irc::SIMD_GATHER_UNCHECKED, irc::CHECK_PROVER);
-                    n_chk += 1;
-                }
-            } else if tag == irc::FACT_SW_DEAD {
-                let bi = val >> 8;
-                let arm = val & 0xFF;
-                if arm == irc::FACT_ASSERT_ARM {
-                    let tm = body.block(bi).term;
-                    if tm.kind == irc::TM_ASSERT {
-                        body.set_term_proved(bi, irc::CP_ASSUME);
-                        n_asrt += 1;
-                    }
-                } else {
-                    let skey = ki as u64 << 32 | bi as u64;
-                    if let Some(v) = sw_dead.get_mut(&skey) {
-                        v.push(arm);
-                    } else {
-                        let mut v = Vector::<u32>::new();
-                        v.push(arm);
-                        sw_dead.insert(skey, v);
-                    }
-                }
-            } else if tag == irc::FACT_ARITH_NUW {
-                body.set_rv_pflag(val, irc::RVF_NUW);
-            } else if tag == irc::FACT_ARITH_NSW {
-                body.set_rv_pflag(val, irc::RVF_NSW);
-            } else if tag == irc::FACT_DIV_EXACT {
-                body.set_rv_pflag(val, irc::RVF_EXACT);
-            } else if tag == irc::FACT_BODY_FLAGS {
-                body.body_flags |= val as u8;
-            } else if tag == irc::FACT_FLOAT_LOCAL {
-                let ff = val >> 24 & 0xF;
-                let loc = val & 0x00FFFFFF;
-                if loc == 0 && body.returns == 1 {
-                    if (ff & irc::FF_NONNAN) != 0 {
-                        body.ret_flags |= irc::CRET_F_NONNAN;
-                    }
-                    if (ff & irc::FF_FINITE) != 0 {
-                        body.ret_flags |= irc::CRET_F_FINITE;
-                    }
-                    if (ff & irc::FF_NONNEG) != 0 {
-                        body.ret_flags |= irc::CRET_F_NONNEG;
-                    }
-                    if (ff & irc::FF_NONEG0) != 0 {
-                        body.ret_flags |= irc::CRET_F_NONEG0;
-                    }
-                } else {
-                    let mut found = false;
-                    for q in 0..body.float_params.len() {
-                        if (body.float_params[q] & 0x00FFFFFF) == loc {
-                            body.float_params[q] |= ff << 24;
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found {
-                        body.float_params.push(ff << 24 | loc);
-                    }
-                }
-            } else if tag == irc::FACT_FLOAT_RV {
-                let ff = val >> 24 & 0xF;
-                let rid = (val & 0x00FFFFFF) as usize;
-                let mut pf: u8 = 0;
-                if (ff & irc::FF_NONNAN) != 0 {
-                    pf |= irc::RVF_F_NONNAN;
-                }
-                if (ff & irc::FF_FINITE) != 0 {
-                    pf |= irc::RVF_F_FINITE;
-                }
-                if (ff & irc::FF_NONNEG) != 0 {
-                    pf |= irc::RVF_F_NONNEG;
-                }
-                if (ff & irc::FF_NONEG0) != 0 {
-                    pf |= irc::RVF_F_NONEG0;
-                }
-                body.set_rv_pflag(rid as u32, pf);
-            }
-        }
-        // Apply grouped dead switch edges deterministically (sorted keys).
-        let mut sw_keys = Vector::<u64>::with_capacity(sw_dead.len());
-        for (k, _v) in sw_dead.iter() {
-            sw_keys.push(*k);
-        }
-        sw_keys.sort();
-        for q in 0..sw_keys.len() {
-            let skey = sw_keys[q];
-            let ki = (skey >> 32) as usize;
-            let bi = (skey & 0xFFFFFFFFu64) as usize;
-            let arms = sw_dead.get(&skey).unwrap();
-            let body = &mut irkeep.kept.index_mut(ki).body;
-            let tm = body.block(bi as u32).term;
-            if tm.kind != irc::TM_SWITCH {
-                continue;
-            }
-            let mut dflt_dead = false;
-            let mut live_tgt = irc::IR_NONE;
-            let mut nlive: u32 = 0;
-            for ai in 0..tm.sw_len {
-                let mut dead = false;
-                for aj in 0..arms.len() {
-                    if arms[aj] == ai {
-                        dead = true;
-                        break;
-                    }
-                }
-                if !dead {
-                    nlive += 1;
-                    live_tgt = (body.switch_pair((tm.sw_start + ai) as usize) & 0xFFFFFFFFu64) as u32;
-                }
-            }
-            for aj in 0..arms.len() {
-                if arms[aj] == irc::FACT_DFLT_ARM {
-                    dflt_dead = true;
-                    break;
-                }
-            }
-            if !dflt_dead {
-                nlive += 1;
-                live_tgt = tm.t0;
-            }
-            if nlive == 1 && live_tgt != irc::IR_NONE {
-                // Sole live edge: fold `TM_SWITCH` directly to `TM_GOTO`.
-                let mut nt = irc::term0(irc::TM_GOTO, tm.span);
-                nt.t0 = live_tgt;
-                body.set_term(bi as u32, nt);
-                n_sw += 1;
-            } else if nlive > 1 {
-                // Multi-way switch with some dead edges: redirect dead arms to a fresh `TM_UNREACHABLE` block
-                // and stamp `CP_SW_COVERED` when the default edge is dead.
-                let mut unreach = irc::IR_NONE;
-                if dflt_dead || arms.len() != 0 {
-                    unreach = body.push_empty_block(irc::term0(irc::TM_UNREACHABLE, tm.span));
-                }
-                if unreach != irc::IR_NONE {
-                    for aj in 0..arms.len() {
-                        let arm = arms[aj];
-                        if arm == irc::FACT_DFLT_ARM {
-                            let mut bt = body.block(bi as u32).term;
-                            bt.t0 = unreach;
-                            bt.proved = irc::CP_SW_COVERED;
-                            body.set_term(bi as u32, bt);
-                            n_sw += 1;
-                        } else if arm < tm.sw_len {
-                            body.set_switch_target((tm.sw_start + arm) as usize, unreach);
-                            n_sw += 1;
-                        }
-                    }
-                }
-            }
-        }
+        let (n_chk, n_bin, n_asrt, n_sw) = apply_proved_facts(&mut irkeep, &facts);
         if tstat {
             eprint("prove facts: {} bounds, {} binop, {} assert, {} switch\n", n_chk, n_bin, n_asrt, n_sw);
         }
