@@ -2164,12 +2164,65 @@ extend Lower {
         return true;
     }
 
+    // Peel `O_PTRADD` chains to classify a pointer's root allocation:
+    // `(kind, id, const_off, has_dyn)` where kind 1 = stack slot, 2 = global symbol, 3 = entry param, 0 = other.
+    const fn ptr_root(self: &Self, mut v: Value) (u8, u32, i64, bool) {
+        let mut off: i64 = 0;
+        let mut dyn_off = false;
+        let mut steps: u32 = 0;
+        while steps < 16 {
+            steps += 1;
+            if v == VNONE {
+                return (0, 0, off, true);
+            }
+            if (v & VPARAM) != 0 {
+                if (v & PHI_TAG) != 0 || self.b.blocks.len() == 0 {
+                    return (0, v, off, true);
+                }
+                let pid = v & ~VPARAM;
+                let e0 = self.b.blocks[0];
+                if pid >= e0.param_start && pid < e0.param_start + e0.param_len as u32 {
+                    return (3, pid, off, dyn_off);
+                }
+                return (0, v, off, true);
+            }
+            if (v & VFLAG) != 0 || v as usize >= self.b.insts.len() {
+                return (0, v, off, true);
+            }
+            let t = self.b.insts[v as usize];
+            if t.op == O_SLOTADDR {
+                return (1, t.a, off, dyn_off);
+            }
+            if t.op == O_SYMADDR {
+                return (2, t.a, off, dyn_off);
+            }
+            if t.op == O_PTRADD {
+                off += t.c as i32;
+                if t.b != VNONE {
+                    dyn_off = true;
+                }
+                v = t.a;
+                continue;
+            }
+            return (0, v, off, true);
+        }
+        return (0, v, off, true);
+    }
+
     fn memcpy(self: &mut Self, dst: Value, src: Value, n: u32) {
         if n == 0 || dst == src {
             return;
         }
+        let (kd, id, od, dd) = self.ptr_root(dst);
+        let (ks, is_, os, ds) = self.ptr_root(src);
+        let disjoint = kd == 1 && ks == 1 && id != is_ || kd == 2 && ks == 2 && id != is_ || kd == 1 && (ks == 2 || ks == 3) || ks == 1 && (kd == 2 || kd == 3) || kd != 0 && kd == ks && id == is_ && !dd && !ds && (od >= os && od - os >= n as i64 || os > od && os - od >= n as i64);
+        let flags: u16 = if disjoint {
+            0u16
+        } else {
+            MEM_OVERLAP
+        };
         let k = self.iconst(self.ptr_int(), n);
-        let _ = self.inst(O_MEMCPY, T_NONE, MEM_OVERLAP, dst, src, k);
+        let _ = self.inst(O_MEMCPY, T_NONE, flags, dst, src, k);
     }
 
     // Whether the niche enum at `addr` of niche `k` is `some`: its niche word is not its `none` value.

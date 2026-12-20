@@ -56,22 +56,28 @@ extend Hash128 {
 
     // `n` 32-bit words at `p`, after their count.
     pub(package) const fn u32s(self: &mut Self, p: *const u32, n: usize) {
-        self.w(n as u64);
+        let mut h = *self;
+        h.w(n as u64);
         let mut i: usize = 0;
         while i + 1 < n {
-            self.w((unsafe p[i]) as u64 | (unsafe p[i + 1]) as u64 << 32);
+            h.w((unsafe p[i]) as u64 | (unsafe p[i + 1]) as u64 << 32);
             i += 2;
         }
         if i < n {
-            self.w(unsafe p[i]);
+            h.w(unsafe p[i]);
         }
+        *self = h;
     }
 
     pub(package) const fn u64s(self: &mut Self, v: &Vector<u64>) {
-        self.w(v.len() as u64);
-        for k in 0..v.len() {
-            self.w(v[k]);
+        let n = v.len();
+        let mut h = *self;
+        h.w(n as u64);
+        let sl = v.as_slice();
+        for k in 0..n {
+            h.w(sl[k]);
         }
+        *self = h;
     }
 
     pub(package) const fn key(self: &Self) u128 {

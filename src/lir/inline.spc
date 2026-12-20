@@ -35,8 +35,8 @@ extend Budget as Copy {}
 pub(package) const NONE_INLINES: Budget = Budget { warm: 0, all: 0 };
 pub(package) const SHRINK: Budget = Budget { warm: 8, all: 24 };
 pub(package) const SIZE: Budget = Budget { warm: 12, all: 48 };
-pub(package) const X64_SPEED: Budget = Budget { warm: 28, all: 100 };
-pub(package) const X64_FAST: Budget = Budget { warm: 44, all: 160 };
+pub(package) const X64_SPEED: Budget = Budget { warm: 40, all: 160 };
+pub(package) const X64_FAST: Budget = Budget { warm: 60, all: 240 };
 pub(package) const SPEED: Budget = Budget { warm: 40, all: 160 };
 pub(package) const FAST: Budget = Budget { warm: 60, all: 240 };
 
@@ -47,23 +47,28 @@ pub(package) struct InlEvent {
     pub(package) reason: str<'static>,
 }
 
-/// Whether body `b` of function symbol `s` of `pk` may be copied into a caller: not `@noinline`, naked,
-/// variadic or a routine whose calls must stay out of line (`le::keep_call`); no inline assembly,
-/// variadic access, return address or call of itself; its blocks in order in its instruction array
-/// (as the optimizer leaves them).
-pub(package) const fn shape_ok(pk: &Package, s: u32, b: &Body) bool {
-    let sy = pk.syms[s as usize];
-    if sy.noinline || b.naked || b.tail_call || b.sig == NONE || (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 || le::keep_call(
-        pk.spell(sy.name),
-    ) {
-        return false;
-    }
+/// Whether `b`'s blocks appear contiguously in order in `b.insts` (as `Inliner::build` requires).
+pub(package) const fn blocks_contiguous(b: &Body) bool {
     let mut at: u32 = 0;
     for k in 0..b.blocks.len() {
         if b.blocks[k].start != at {
             return false;
         }
         at += b.blocks[k].len;
+    }
+    return true;
+}
+
+/// Whether body `b` of function symbol `s` of `pk` may be copied into a caller: not `@noinline`, naked,
+/// variadic or a routine whose calls must stay out of line (`le::keep_call`); no inline assembly,
+/// variadic access, return address or call of itself. Block contiguity (`blocks_contiguous`) is checked
+/// after optimization when publishing `IL_OK` so `.cp*` specialized bodies pass `shape_ok`.
+pub(package) const fn shape_ok(pk: &Package, s: u32, b: &Body) bool {
+    let sy = pk.syms[s as usize];
+    if sy.noinline || b.naked || b.tail_call || b.sig == NONE || (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 || le::keep_call(
+        pk.spell(sy.name),
+    ) {
+        return false;
     }
     for i in 0..b.insts.len() {
         let t = b.insts[i];
@@ -558,9 +563,11 @@ const fn warm_count(b: &Body, limit: u32) u32 {
 /// message): a copy adds the caller no more than its call does there (`IL_CHEAP`).
 pub(package) const fn cheap(b: &Body) bool {
     let mut warm: u32 = 0;
+    let mut has_rare = false;
     for k in 0..b.blocks.len() {
         let bk = b.blocks[k];
         if (bk.flags & BLOCK_RARE) != 0 {
+            has_rare = true;
             continue;
         }
         for i in bk.start..bk.start + bk.len {
@@ -568,7 +575,12 @@ pub(package) const fn cheap(b: &Body) bool {
             warm += (op != O_ICONST && op != O_FCONST && op != O_SYMADDR && op != O_SLOTADDR && op != O_RET) as u32;
         }
     }
-    return warm <= SHRINK.warm && b.insts.len() as u32 <= SHRINK.all;
+    let lim = if has_rare {
+        12u32
+    } else {
+        SHRINK.warm
+    };
+    return warm <= lim && b.insts.len() as u32 <= SHRINK.all;
 }
 
 // A call to inline: its instruction, the callee's body and the bases of the copy's blocks, values and
@@ -772,11 +784,12 @@ extend Inliner {
         unit: &Vector<u32>,
         ci: u32,
         ci_sole: bool,
+        c_always: bool,
         known_acyclic: bool,
         bu: Budget,
         c: &mut Body,
     ) bool {
-        if !self.plan(pk, rd, level, unit, ci, ci_sole, known_acyclic, bu, c) {
+        if !self.plan(pk, rd, level, unit, ci, ci_sole, c_always, known_acyclic, bu, c) {
             return false;
         }
         for q in 0..self.sites.len() {
@@ -1002,7 +1015,7 @@ extend Inliner {
                         o.counts.push(ck);
                     }
                     let site = site_of(c, i, true);
-                    self.copy(c, s, c.locs[i as usize], site, have_counts, ck, &mut o);
+                    self.copy(c, &s, c.locs[i as usize], site, have_counts, ck, &mut o);
                     start = o.insts.len() as u32;
                     if s.kparam == NONE {
                         ps = 0;
@@ -1145,14 +1158,16 @@ extend Inliner {
         unit: &Vector<u32>,
         ci: u32,
         ci_sole: bool,
+        c_always: bool,
         known_acyclic: bool,
         bu: Budget,
         c: &Body,
     ) bool {
         self.sites.truncate(0);
         let mut size = c.insts.len() as u32;
-        let c_small = small(c, bu);
-        let c_fwd = c_small && forwarder(c);
+        let c_multi_always = c_always && !ci_sole;
+        let c_small = small(c, bu) || c_multi_always;
+        let c_fwd = !c_multi_always && c_small && forwarder(c);
         // Compute warm loop membership lazily: skipped completely when `Opt::cfg` already proved the
         // body acyclic, or when no eligible `IL_OK` call site exists in `c`.
         let mut loops_done = false;
@@ -1222,13 +1237,16 @@ extend Inliner {
                 }
                 let e = rd.body(callee);
                 let f = rd.facts(callee);
-                // A callee no bigger than its call (a field read, a checked index whose failure path is
-                // rare: `IL_CHEAP`) adds at most SHRINK's instructions per call the caller holds: CALLER_MAX
-                // does not stop it. A failure path takes forwarders alone.
-                let tiny = e.blocks.len() == 1 && e.insts.len() <= 3 || (f & IL_CHEAP) != 0;
                 // An `@always_inline` callee passes the size, cold and rare-path gates (the Core IR's
                 // inliner, which a native build skips, did as much: `ir::inline::always_native`).
                 let always = pk.syms[c.syms[t.a as usize] as usize].always;
+                // A callee no bigger than its call (a field read, a checked index whose failure path is
+                // rare: `IL_CHEAP`, or a small `@always_inline` warm-leaf helper) adds at most a small
+                // fixed cost per call site: CALLER_MAX does not stop it. A failure path takes forwarders alone.
+                let tiny = e.blocks.len() == 1 && e.insts.len() <= 3 || (f & IL_CHEAP) != 0 || always && e.insts.len() <= 128 || bu.warm >= X64_FAST.warm && (bk.flags & BLOCK_RARE) == 0 && e.insts.len() as u32 <= 40 && size < 14000 && warm_leaf(
+                    pk,
+                    e,
+                );
                 // The only reference to a callee internal to its unit or package (`IL_SOLE`): only at the original
                 // call site (`site_of == 0`, not a copy duplicated by inlining its wrapper); either it reads
                 // or writes an aggregate through a slot of the caller (`slot_params`: capped to avoid merging
@@ -1306,7 +1324,7 @@ extend Inliner {
                     &mut self.work,
                     &mut self.edges,
                 );
-                let sole = !pgo_cold && !slow_site && (bk.flags & BLOCK_RARE) == 0 && (f & IL_SOLE) != 0 && site_of(
+                let sole = !c_multi_always && !pgo_cold && !slow_site && (bk.flags & BLOCK_RARE) == 0 && (f & IL_SOLE) != 0 && site_of(
                     c,
                     i,
                     false,
@@ -1467,13 +1485,24 @@ extend Inliner {
             let sc = c.scopes[x];
             o.scopes.push(Scope { site: sc.site, group: sc.group, root: self.cval(sc.root) });
         }
-        self.smap.clear_keeping(KEEP_SLOTS);
-        for k in 0..c.syms.len() {
-            self.smap.insert(c.syms[k], k as u32);
+        let mut need_sym = false;
+        let mut need_msg = false;
+        for x in 0..self.sites.len() {
+            let e = rd.body(self.sites[x].callee);
+            need_sym = need_sym || e.syms.len() != 0;
+            need_msg = need_msg || e.msgs.len() != 0;
         }
-        self.mmap.clear_keeping(KEEP_SLOTS);
-        for k in 0..c.msgs.len() {
-            self.mmap.insert(c.msgs[k], k as u32);
+        if need_sym {
+            self.smap.clear_keeping(KEEP_SLOTS);
+            for k in 0..c.syms.len() {
+                self.smap.insert(c.syms[k], k as u32);
+            }
+        }
+        if need_msg {
+            self.mmap.clear_keeping(KEEP_SLOTS);
+            for k in 0..c.msgs.len() {
+                self.mmap.insert(c.msgs[k], k as u32);
+            }
         }
         fill(&mut self.done, c.pool.len(), false);
         let have_counts = c.counts.len() == c.blocks.len() && c.counts.len() != 0;
@@ -1500,7 +1529,9 @@ extend Inliner {
                         let a = self.cval(c.pool[(t.c + q) as usize]);
                         self.args.push(a);
                     }
-                    Inliner::emit_site_assumes(c, e, k, i, t, &self.args, o);
+                    if e.ranges.len() != 0 || e.rels.len() != 0 {
+                        Inliner::emit_site_assumes(c, e, k, i, t, &self.args, o);
+                    }
                     let edge = o.edge(s.bbase, &self.args);
                     o.insts.push(Inst { op: O_JMP, ty: T_NONE, aux: 0, a: edge, b: 0, c: 0 });
                     o.locs.push(c.locs[i as usize]);
@@ -1523,14 +1554,17 @@ extend Inliner {
                         // A site of its own: the copy's instructions alone hold it (`Scope`).
                         o.lines.push(c.lines[site as usize]);
                         site = o.lines.len() as u32 - 1;
-                        Inliner::scopes(e, s, site, o);
+                        Inliner::scopes(e, &s, site, o);
                     }
                     // When an inlined call executes unconditionally in the caller's entry block (no earlier
                     // instruction in block 0 may trap or diverge), its parameter bool/range facts transfer.
-                    if k == 0 && Inliner::entry_reaches(c, i) {
+                    if k == 0 && (e.bools != 0 || e.ranges.len() != 0 || e.rels.len() != 0 || e.field_ranges.len() != 0 || e.field_rels.len() != 0) && Inliner::entry_reaches(
+                        c,
+                        i,
+                    ) {
                         Inliner::merge_facts(c, e, &self.args, o);
                     }
-                    self.copy(e, s, c.locs[i as usize], site, have_counts, ck, o);
+                    self.copy(e, &s, c.locs[i as usize], site, have_counts, ck, o);
                     // The continuation: the call's result as its parameter.
                     start = o.insts.len() as u32;
                     if s.kparam == NONE {
@@ -1568,6 +1602,7 @@ extend Inliner {
     // sites' own `lines` entries), so that no copy grows a table by doubling. The instruction, block,
     // parameter and pool tables take a quarter more: the first walk adds constants and hoisted copies, the
     // loop passes preheaders, and a full table would double for those few.
+    @noinline
     fn reserve(self: &Self, rd: &oc::Reads, c: &Body, o: &mut Body) {
         let mut pool = c.pool.len();
         let mut words = c.words.len();
@@ -1611,40 +1646,62 @@ extend Inliner {
         return self.cmap[(v & ~VFLAG) as usize] | v & VFLAG;
     }
 
+    @noinline
+    const fn cedge(self: &mut Self, o: &mut Body, e: u32) {
+        if !self.done[e as usize] {
+            self.done[e as usize] = true;
+            o.pool[e as usize] = self.cbmap[o.pool[e as usize] as usize];
+            for q in 0..o.pool[e as usize + 1] {
+                self.cpool(o, e + 2 + q);
+            }
+        }
+    }
+
     // Caller instruction `t` with its values, blocks and pool lists in the new numbering.
-    fn caller_inst(self: &mut Self, c: &Body, t0: Inst, o: &mut Body) Inst {
+    @always_inline
+    const fn caller_inst(self: &mut Self, c: &Body, t0: Inst, o: &mut Body) Inst {
         let mut t = t0;
-        let f = op_form(t.op);
-        if lv::operand_a(f) {
+        let m = lv::op_use_mask(t.op);
+        if (m & lv::U_A) != 0 {
             t.a = self.cval(t.a);
         }
-        if lv::operand_b(f) {
+        if (m & lv::U_B) != 0 {
             t.b = self.cval(t.b);
         }
-        if lv::operand_c(f) {
+        if (m & lv::U_C) != 0 {
             t.c = self.cval(t.c);
         }
-        if f == F_CALL || f == F_CALLIND {
-            for q in 0..t.aux as u32 {
-                self.cpool(o, t.c + q);
-            }
-        } else if f == F_VOP || f == F_ASM {
-            for q in 0..t.b {
-                self.cpool(o, t.a + q);
-            }
+        if unlikely((m & (lv::U_POOL | lv::U_EDGE)) != 0) {
+            self.caller_inst_pool_edge(c, m, t, o);
         }
-        c.succ_edges(t, &mut self.edges);
-        for x in 0..self.edges.len() {
-            let e = self.edges[x];
-            if !self.done[e as usize] {
-                self.done[e as usize] = true;
-                o.pool[e as usize] = self.cbmap[o.pool[e as usize] as usize];
-                for q in 0..o.pool[e as usize + 1] {
-                    self.cpool(o, e + 2 + q);
+        return t;
+    }
+
+    @noinline
+    const fn caller_inst_pool_edge(self: &mut Self, c: &Body, m: u8, t: Inst, o: &mut Body) {
+        if (m & lv::U_POOL) != 0 {
+            if t.op == O_CALL || t.op == O_CALLIND {
+                for q in 0..t.aux as u32 {
+                    self.cpool(o, t.c + q);
+                }
+            } else {
+                for q in 0..t.b {
+                    self.cpool(o, t.a + q);
                 }
             }
         }
-        return t;
+        if (m & lv::U_EDGE) != 0 {
+            if t.op == O_JMP {
+                self.cedge(o, t.a);
+            } else if t.op == O_BR {
+                self.cedge(o, t.b);
+                self.cedge(o, t.c);
+            } else if t.op == O_SWITCH {
+                for q in 0..t.aux as u32 + 1 {
+                    self.cedge(o, c.pool[(t.c + q) as usize]);
+                }
+            }
+        }
     }
 
     const fn cpool(self: &mut Self, o: &mut Body, at: u32) {
@@ -1825,12 +1882,14 @@ extend Inliner {
         return Inliner::site_assumes(c, e, k, i, t, [], Option::<&mut Body>::None);
     }
 
+    @noinline
     fn emit_site_assumes(c: &Body, e: &Body, k: usize, i: u32, t: Inst, args: &Vector<Value>, o: &mut Body) {
         let _ = Inliner::site_assumes(c, e, k, i, t, args.as_slice(), Some(o));
     }
 
     // Transfer callee `e`'s `bools` and `ranges` for parameters passed directly from caller `c`'s entry
     // parameters at an unconditional entry-block call site.
+    @noinline
     fn merge_facts(c: &Body, e: &Body, args: &Vector<Value>, o: &mut Body) {
         if e.bools == 0 && e.ranges.len() == 0 && e.rels.len() == 0 && e.field_ranges.len() == 0 && e.field_rels.len() == 0 {
             return;
@@ -2043,7 +2102,11 @@ extend Inliner {
     // are the copies of the loads of its element pointer, when the callee reads the parameter only as
     // loads' address; an `@owned` field's are its pointer loads when the parameter does not escape and
     // the field is not overwritten in `e`.
-    fn scopes(e: &Body, s: Site, site: u32, o: &mut Body) {
+    @noinline
+    fn scopes(e: &Body, s: &Site, site: u32, o: &mut Body) {
+        if e.refs.len() == 0 && e.owned.len() == 0 {
+            return;
+        }
         let e0 = e.blocks[0];
         let np = e.pool[e.sig as usize];
         for k in 0..e.refs.len() as u32 {
@@ -2069,12 +2132,19 @@ extend Inliner {
                 }
             }
         }
-        if e.owned.len() == 0 {
-            return;
+        if e.owned.len() != 0 {
+            Inliner::scopes_owned(e, s, site, o);
         }
+    }
+
+    @noinline
+    fn scopes_owned(e: &Body, s: &Site, site: u32, o: &mut Body) {
+        let e0 = e.blocks[0];
         // Preserve `@owned` fields of exclusive non-view parameters when `e` uses the parameter only for
         // loads/stores/ptradd/icmp (no escape) and never overwrites the `@owned` field.
-        let mut uses = Vector::<Value>::new();
+        let mut loads = Vector::<u32>::new();
+        let insts = e.insts.as_slice();
+        let pool = e.pool.as_slice();
         for oi in 0..e.owned.len() as u32 {
             let k = (e.owned[oi as usize] >> 32) as u32;
             let off = e.owned[oi as usize] as u32;
@@ -2084,17 +2154,20 @@ extend Inliner {
             let p = VPARAM | e0.param_start + k;
             let mut safe = true;
             let mut blk = NONE;
-            let mut loads = Vector::<u32>::new();
+            loads.truncate(0);
             for bk in 0..e.blocks.len() as u32 {
                 let b = e.blocks[bk as usize];
                 for x in b.start..b.start + b.len {
-                    let t = e.insts[x as usize];
-                    lv::uses_edges(e, t, &mut uses);
-                    for u in 0..uses.len() {
-                        if uses[u] != p {
+                    let t = insts[x as usize];
+                    let m = lv::op_use_mask(t.op);
+                    if (m & (lv::U_POOL | lv::U_EDGE)) == 0 {
+                        let hit_a = (m & lv::U_A) != 0 && t.a == p;
+                        let hit_b = (m & lv::U_B) != 0 && t.b == p;
+                        let hit_c = (m & lv::U_C) != 0 && t.c == p;
+                        if !hit_a && !hit_b && !hit_c {
                             continue;
                         }
-                        if t.op == O_LOAD && u == 0 {
+                        if t.op == O_LOAD && hit_a && !hit_b && !hit_c {
                             if t.ty == T_PTR && t.c == off {
                                 if blk == NONE {
                                     blk = bk;
@@ -2108,7 +2181,7 @@ extend Inliner {
                             ) as i64 {
                                 safe = false;
                             }
-                        } else if t.op == O_STORE && u == 0 && t.b != p {
+                        } else if t.op == O_STORE && hit_a && !hit_b && !hit_c {
                             let n = type_bytes(e.type_of(t.b), 8) as i64;
                             if (t.c as i32) as i64 < off as i64 + 8 && off as i64 < (t.c as i32) as i64 + n {
                                 safe = false;
@@ -2116,9 +2189,51 @@ extend Inliner {
                         } else if t.op != O_ICMP {
                             safe = false;
                         }
+                        if !safe {
+                            break;
+                        }
+                        continue;
                     }
-                    if !safe {
+                    // No `O_LOAD`, `O_STORE`, or `O_ICMP` has `U_POOL` or `U_EDGE`, so any hit escapes `p`.
+                    if (m & lv::U_A) != 0 && t.a == p || (m & lv::U_B) != 0 && t.b == p || (m & lv::U_C) != 0 && t.c == p {
+                        safe = false;
                         break;
+                    }
+                    if (m & lv::U_POOL) != 0 {
+                        let (ps, pn) = if t.op == O_CALL || t.op == O_CALLIND {
+                            (t.c as usize, t.aux as usize)
+                        } else {
+                            (t.a as usize, t.b as usize)
+                        };
+                        for q in ps..ps + pn {
+                            if pool[q] == p {
+                                safe = false;
+                                break;
+                            }
+                        }
+                        if !safe {
+                            break;
+                        }
+                    }
+                    if (m & lv::U_EDGE) != 0 {
+                        let nec = edge_count(t);
+                        for ei in 0..nec {
+                            let ed = edge_of(e, t, ei);
+                            let na = e.edge_nargs(ed) as usize;
+                            let es = ed as usize + 2;
+                            for q in es..es + na {
+                                if pool[q] == p {
+                                    safe = false;
+                                    break;
+                                }
+                            }
+                            if !safe {
+                                break;
+                            }
+                        }
+                        if !safe {
+                            break;
+                        }
                     }
                 }
                 if !safe {
@@ -2139,6 +2254,13 @@ extend Inliner {
         let mut uses = Vector::<Value>::new();
         for x in 0..e.insts.len() {
             let t = e.insts[x];
+            let m = lv::op_use_mask(t.op);
+            if (m & (lv::U_POOL | lv::U_EDGE)) == 0 {
+                if (m & lv::U_A) != 0 && t.a == p && t.op != O_LOAD || (m & lv::U_B) != 0 && t.b == p || (m & lv::U_C) != 0 && t.c == p {
+                    return false;
+                }
+                continue;
+            }
             lv::uses_edges(e, t, &mut uses);
             for u in 0..uses.len() {
                 if uses[u] == p && !(t.op == O_LOAD && u == 0) {
@@ -2152,7 +2274,8 @@ extend Inliner {
     // Copy callee `e` into `o` for site `s` (the call at location `loc`, inlined from the caller's statement
     // at `site`): its tables appended, its blocks and values at the site's bases, each `ret` a jump to
     // the continuation.
-    fn copy(self: &mut Self, e: &Body, s: Site, loc: u32, site: u32, have_counts: bool, ck: u64, o: &mut Body) {
+    @noinline
+    fn copy(self: &mut Self, e: &Body, s: &Site, loc: u32, site: u32, have_counts: bool, ck: u64, o: &mut Body) {
         let bs = Bases {
             pool: o.pool.len() as u32,
             words: o.words.len() as u32,
@@ -2168,13 +2291,17 @@ extend Inliner {
         }
         o.params.extend_copy(&e.params);
         self.done.resize_default(o.pool.len());
-        fill(&mut self.csym, e.syms.len(), 0);
-        for q in 0..e.syms.len() {
-            self.csym[q] = Inliner::ref_in(&mut self.smap, &mut o.syms, e.syms[q]);
+        if e.syms.len() != 0 {
+            fill(&mut self.csym, e.syms.len(), 0);
+            for q in 0..e.syms.len() {
+                self.csym[q] = Inliner::ref_in(&mut self.smap, &mut o.syms, e.syms[q]);
+            }
         }
-        fill(&mut self.cmsg, e.msgs.len(), 0);
-        for q in 0..e.msgs.len() {
-            self.cmsg[q] = Inliner::ref_in(&mut self.mmap, &mut o.msgs, e.msgs[q]);
+        if e.msgs.len() != 0 {
+            fill(&mut self.cmsg, e.msgs.len(), 0);
+            for q in 0..e.msgs.len() {
+                self.cmsg[q] = Inliner::ref_in(&mut self.mmap, &mut o.msgs, e.msgs[q]);
+            }
         }
         let e_have = have_counts && e.counts.len() == e.blocks.len() && e.counts.len() != 0 && e.counts[0] != 0;
         let e0 = if e_have {
@@ -2186,7 +2313,7 @@ extend Inliner {
             let bk = e.blocks[k];
             let start = o.insts.len() as u32;
             for i in bk.start..bk.start + bk.len {
-                let t = self.callee_inst(e.insts[i as usize], s, bs, o);
+                let t = self.callee_inst(e.insts[i as usize], s, &bs, o);
                 o.insts.push(t);
                 let l = e.locs[i as usize];
                 o.locs.push(
@@ -2248,27 +2375,51 @@ extend Inliner {
         return syms.len() as u32 - 1;
     }
 
+    @noinline
+    const fn eedge(self: &mut Self, o: &mut Body, ed: u32, s: Site) {
+        if !self.done[ed as usize] {
+            self.done[ed as usize] = true;
+            o.pool[ed as usize] += s.bbase;
+            for q in 0..o.pool[ed as usize + 1] {
+                self.epool(o, ed + 2 + q, s);
+            }
+        }
+    }
+
     // Callee instruction `t0`, copied for site `s` with table bases `bs` into `o`.
-    fn callee_inst(self: &mut Self, t0: Inst, s: Site, bs: Bases, o: &mut Body) Inst {
+    @always_inline
+    fn callee_inst(self: &mut Self, t0: Inst, s: &Site, bs: &Bases, o: &mut Body) Inst {
         let mut t = t0;
-        let f = op_form(t.op);
-        if t.op == O_RET {
+        if unlikely(t.op == O_RET) {
             // A jump to the continuation, with the result.
             self.args.truncate(0);
             if s.kparam != NONE {
-                self.args.push(ev(s, t.a));
+                self.args.push(ev(*s, t.a));
             }
             return Inst { op: O_JMP, ty: T_NONE, aux: 0, a: o.edge(s.kblock, &self.args), b: 0, c: 0 };
         }
-        if lv::operand_a(f) {
-            t.a = ev(s, t.a);
+        let m = lv::op_use_mask(t.op);
+        if (m & lv::U_A) != 0 {
+            t.a = ev(*s, t.a);
         }
-        if lv::operand_b(f) {
-            t.b = ev(s, t.b);
+        if (m & lv::U_B) != 0 {
+            t.b = ev(*s, t.b);
         }
-        if lv::operand_c(f) {
-            t.c = ev(s, t.c);
+        if (m & lv::U_C) != 0 {
+            t.c = ev(*s, t.c);
         }
+        let f = op_form(t.op);
+        if unlikely(
+            (m & (lv::U_POOL | lv::U_EDGE)) != 0 || f == F_SYM || f == F_CALL || f == F_SLOT || f == F_WIDE || f == F_PANIC,
+        ) {
+            return self.callee_inst_extra(t, f, m, s, bs, o);
+        }
+        return t;
+    }
+
+    @noinline
+    const fn callee_inst_extra(self: &mut Self, t0: Inst, f: u8, m: u8, s: &Site, bs: &Bases, o: &mut Body) Inst {
+        let mut t = t0;
         if f == F_SYM || f == F_CALL {
             t.a = self.csym[t.a as usize];
         } else if f == F_SLOT {
@@ -2278,44 +2429,39 @@ extend Inliner {
         } else if f == F_PANIC {
             t.a = self.cmsg[t.a as usize];
         }
-        if f == F_CALL || f == F_CALLIND {
-            t.b += bs.pool;
-            t.c += bs.pool;
-            self.sig_fix(o, t.b, bs.pool);
-            for q in 0..t.aux as u32 {
-                self.epool(o, t.c + q, s);
-            }
-        } else if f == F_VOP {
-            t.a += bs.pool;
-            for q in 0..t.b {
-                self.epool(o, t.a + q, s);
-            }
-            if t.c != VNONE {
+        if (m & (lv::U_POOL | lv::U_EDGE)) != 0 {
+            if f == F_CALL || f == F_CALLIND {
+                t.b += bs.pool;
                 t.c += bs.pool;
-            }
-        } else if f == F_SWITCH {
-            t.b += bs.words;
-            t.c += bs.pool;
-            for q in 0..t.aux as u32 + 1 {
-                if !self.done[(t.c + q) as usize] {
-                    self.done[(t.c + q) as usize] = true;
-                    o.pool[(t.c + q) as usize] += bs.pool;
+                self.sig_fix(o, t.b, bs.pool);
+                for q in 0..t.aux as u32 {
+                    self.epool(o, t.c + q, *s);
                 }
-            }
-        } else if f == F_JMP {
-            t.a += bs.pool;
-        } else if f == F_BR {
-            t.b += bs.pool;
-            t.c += bs.pool;
-        }
-        o.succ_edges(t, &mut self.edges);
-        for x in 0..self.edges.len() {
-            let ed = self.edges[x];
-            if !self.done[ed as usize] {
-                self.done[ed as usize] = true;
-                o.pool[ed as usize] += s.bbase;
-                for q in 0..o.pool[ed as usize + 1] {
-                    self.epool(o, ed + 2 + q, s);
+            } else if f == F_VOP {
+                t.a += bs.pool;
+                for q in 0..t.b {
+                    self.epool(o, t.a + q, *s);
+                }
+                if t.c != VNONE {
+                    t.c += bs.pool;
+                }
+            } else if f == F_JMP {
+                t.a += bs.pool;
+                self.eedge(o, t.a, *s);
+            } else if f == F_BR {
+                t.b += bs.pool;
+                t.c += bs.pool;
+                self.eedge(o, t.b, *s);
+                self.eedge(o, t.c, *s);
+            } else if f == F_SWITCH {
+                t.b += bs.words;
+                t.c += bs.pool;
+                for q in 0..t.aux as u32 + 1 {
+                    if !self.done[(t.c + q) as usize] {
+                        self.done[(t.c + q) as usize] = true;
+                        o.pool[(t.c + q) as usize] += bs.pool;
+                    }
+                    self.eedge(o, o.pool[(t.c + q) as usize], *s);
                 }
             }
         }

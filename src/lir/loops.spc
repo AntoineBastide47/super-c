@@ -2199,7 +2199,7 @@ extend LoopOpt {
             }
             let bk = b.blocks[k];
             for i in bk.start..bk.start + bk.len {
-                lv::uses(b, b.insts[i as usize], &mut self.uses);
+                lv::uses_edges(b, b.insts[i as usize], &mut self.uses);
                 for u_i in 0..self.uses.len() {
                     let v = self.uses[u_i];
                     if (v & VPARAM) != 0 {
@@ -2207,7 +2207,7 @@ extend LoopOpt {
                         if po >= hb.param_start && po < hb.param_start + hb.param_len as u32 {
                             return false;
                         }
-                    } else if (v & VFLAG) == 0 && v != VNONE && v >= hb.start && v < hb.start + hb.len {
+                    } else if v != VNONE && (v & ~VFLAG) >= hb.start && (v & ~VFLAG) < hb.start + hb.len {
                         return false;
                     }
                 }
@@ -3028,7 +3028,7 @@ extend LoopOpt {
                 if cf_pure(b, u) {
                     continue;
                 }
-                if u.op == O_STORE && sts.len() < MR_PAIRS {
+                if (u.op == O_STORE || u.op == O_MEMSET) && sts.len() < MR_PAIRS {
                     sts.push(i);
                 } else if u.op == O_LOAD && lds.len() < MR_PAIRS {
                     lds.push(i);
@@ -3082,7 +3082,16 @@ extend LoopOpt {
         if st != NONE && lds.len() <= 1 && pure && !rest {
             run = self.mem_run(b, ptr, cl, h, eb, st, ld);
         } else if sts.len() > 1 && lds.len() == sts.len() && pure && !rest {
-            run = self.mem_pairs(b, ptr, cl, h, eb, &sts, &lds);
+            let mut all_st = true;
+            for q in 0..sts.len() {
+                if b.insts[sts[q] as usize].op != O_STORE {
+                    all_st = false;
+                    break;
+                }
+            }
+            if all_st {
+                run = self.mem_pairs(b, ptr, cl, h, eb, &sts, &lds);
+            }
         }
         if (sts.len() != 0 || lds.len() != 0) && run.is_none() {
             pure = false;
@@ -3380,17 +3389,33 @@ extend LoopOpt {
             return none;
         };
         let t = b.insts[st as usize];
+        let is_mset = t.op == O_MEMSET;
         let ty = b.type_of(t.b);
-        if !is_int(ty) || ty == T_I128 || (t.aux & MEM_VOLATILE) != 0 {
-            return none;
-        }
-        let n = type_bytes(ty, ptr);
+        let n = if is_mset {
+            if !is_const(b, t.c) {
+                return none;
+            }
+            let nc = raw_const(b, t.c);
+            if nc == 0 || nc > PTR_SCALE as u64 {
+                return none;
+            }
+            nc as u32
+        } else {
+            if !is_int(ty) || ty == T_I128 || (t.aux & MEM_VOLATILE) != 0 {
+                return none;
+            }
+            type_bytes(ty, ptr)
+        };
         let mut dst_load = NONE;
         let mut copy_ld = ld;
-        if ld != NONE && t.b != ld {
+        if ld != NONE && (is_mset || t.b != ld) {
             let l = b.insts[ld as usize];
             let ltag = tbaa(l);
-            let stag = tbaa(t);
+            let stag = if is_mset {
+                0
+            } else {
+                tbaa(t)
+            };
             let apart_ld = self.apart(cl, st, ld) || ltag != 0 && stag != 0 && ltag != stag;
             if l.op == O_LOAD && l.ty == T_PTR && (l.aux & MEM_VOLATILE) == 0 && !self.defined_in(l.a) && self.owner[ld as usize] == sb && apart_ld && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && self.read_only_by(
                 b,
@@ -3403,7 +3428,10 @@ extend LoopOpt {
                 return none;
             }
         }
-        let (dst, idx, doff) = self.run_addr(b, h, t.a, t.c, n, dst_load);
+        if is_mset && copy_ld != NONE {
+            return none;
+        }
+        let (dst, idx, doff) = self.run_addr(b, h, t.a, ast::pick(is_mset, 0u32, t.c), n, dst_load);
         if dst == VNONE {
             return none;
         }
@@ -3424,7 +3452,7 @@ extend LoopOpt {
             if self.defined_in(t.b) {
                 return none;
             }
-            if n == 1 {
+            if is_mset || n == 1 {
                 m.byte = t.b;
                 return Some(m);
             }
@@ -5490,7 +5518,8 @@ extend LoopOpt {
             } else if t.op == O_STORE && self.cond_store(i) != NONE {
                 v += 1 + lanes;
             } else if self.by_lane(b, t, ptr) {
-                v += 3 * lanes;
+                // Scalarizing a vector op through stack memory incurs store/load + STLF stall overhead per lane.
+                v += 10 * lanes;
             } else if t.op == O_CLZ && (self.vbits & type_bytes(ty, ptr)) == 0 {
                 // A count of leading zeros by smearing (`smear_clz`): a shift and an `or` per halving of the
                 // width, the count of bits (of its widening steps past bytes), the difference.
@@ -20457,25 +20486,6 @@ extend LoopOpt {
         } else {
             return false;
         }
-        // Verify `h` has exactly two incoming edges: `p -> h` and `u -> h`.
-        let mut in_cnt: u32 = 0;
-        let mut edges = Vector::<u32>::new();
-        for k in 0..b.blocks.len() {
-            let tk = term(b, k as u32);
-            if !is_terminator(tk.op) {
-                continue;
-            }
-            edges.truncate(0);
-            b.succ_edges(tk, &mut edges);
-            for ei in 0..edges.len() {
-                if b.edge_target(edges[ei]) == h {
-                    in_cnt += 1;
-                }
-            }
-        }
-        if in_cnt != 2 {
-            return false;
-        }
         // Require straight-line unconditional execution of `h`: only pure ops, non-volatile loads, non-volatile stores.
         for i in hb.start..hb.start + hb.len - 1 {
             let t = b.insts[i as usize];
@@ -20483,6 +20493,10 @@ extend LoopOpt {
             if !ok {
                 return false;
             }
+        }
+        // Verify `h` has exactly two incoming edges: `p -> h` and `u -> h`.
+        if !LoopOpt::header_in_two(b, h) {
+            return false;
         }
         // Find a +1 integer induction variable, or a pointer induction variable stepping by a scalar element size.
         let mut iv = VNONE;
@@ -21237,6 +21251,35 @@ extend LoopOpt {
         return self.linear_trap_chain(b, h, p, u, true);
     }
 
+    const fn header_in_two(b: &Body, h: u32) bool {
+        let mut in_cnt: u32 = 0;
+        for k in 0..b.blocks.len() {
+            let tk = term(b, k as u32);
+            if tk.op == O_JMP {
+                if b.edge_target(tk.a) == h {
+                    in_cnt += 1;
+                }
+            } else if tk.op == O_BR {
+                if b.edge_target(tk.b) == h {
+                    in_cnt += 1;
+                }
+                if b.edge_target(tk.c) == h {
+                    in_cnt += 1;
+                }
+            } else if tk.op == O_SWITCH {
+                for q in 0..=tk.aux as u32 {
+                    if b.edge_target(b.switch_edge(tk, q)) == h {
+                        in_cnt += 1;
+                    }
+                }
+            }
+            if in_cnt > 2 {
+                return false;
+            }
+        }
+        return in_cnt == 2;
+    }
+
     fn linear_trap_chain(self: &mut Self, b: &Body, h: u32, p: u32, u: u32, need_guar: bool) (
         bool,
         bool,
@@ -21252,26 +21295,18 @@ extend LoopOpt {
         if tp.op != O_JMP || b.edge_target(tp.a) != h {
             return (false, false, 0, 0, false, 0);
         }
-        let entry_ed = tp.a;
-        // Verify `h` has exactly 2 incoming edges (`p -> h` and `u -> h`).
-        let mut in_cnt: u32 = 0;
-        let mut edges = Vector::<u32>::new();
-        for k in 0..b.blocks.len() {
-            let tk = term(b, k as u32);
-            if !is_terminator(tk.op) {
-                continue;
-            }
-            edges.truncate(0);
-            b.succ_edges(tk, &mut edges);
-            for ei in 0..edges.len() {
-                if b.edge_target(edges[ei]) == h {
-                    in_cnt += 1;
-                }
-            }
-        }
-        if in_cnt != 2 {
-            return (false, false, 0, 0, false, 0);
-        }
+        return self.linear_trap_chain_slow(b, h, tp.a, u, need_guar);
+    }
+
+    @noinline
+    fn linear_trap_chain_slow(self: &mut Self, b: &Body, h: u32, entry_ed: u32, u: u32, need_guar: bool) (
+        bool,
+        bool,
+        u32,
+        u32,
+        bool,
+        u32
+    ) {
         let tu = term(b, u);
         if tu.op == O_JMP && b.edge_target(tu.a) == h && u != h {
             // Top-tested linear trap-chain loop (guaranteed >= 1 iter when `need_guar`).
@@ -21332,7 +21367,10 @@ extend LoopOpt {
                     return (false, false, 0, 0, false, 0);
                 }
             }
-            if self.uchain.len() != self.lblocks.len() || self.uchain[self.uchain.len() - 1] != u {
+            if self.uchain.len() != self.lblocks.len() || self.uchain[self.uchain.len() - 1] != u || !LoopOpt::header_in_two(
+                b,
+                h,
+            ) {
                 return (false, false, 0, 0, false, 0);
             }
             return (true, true, entry_ed, tu.a, stay_is_b, exit_ed);
@@ -21390,7 +21428,10 @@ extend LoopOpt {
                 return (false, false, 0, 0, false, 0);
             }
         }
-        if self.uchain.len() != self.lblocks.len() || self.uchain[self.uchain.len() - 1] != u {
+        if self.uchain.len() != self.lblocks.len() || self.uchain[self.uchain.len() - 1] != u || !LoopOpt::header_in_two(
+            b,
+            h,
+        ) {
             return (false, false, 0, 0, false, 0);
         }
         return (true, false, entry_ed, back_ed, back_is_b, exit_ed);

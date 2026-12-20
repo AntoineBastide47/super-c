@@ -30458,3 +30458,286 @@ b2:
     assert_eq(text_of(&inc, "from_own").as_str(), clean_from_own.as_str());
     assert_eq(text_of(&inc, "from_non_own").as_str(), clean_from_non_own.as_str());
 }
+
+// A dominating `(v & k) == c` branch records `k & ~c` as known-zero bits on `v` (`order_facts` -> `note_kzero`),
+// folding dominated bit-tests (`v & m`), redundant masks (`v & ~zero_bits`), and impossible equalities (`v == d`).
+@test
+fn branch_known_zero_folds_dominated_masks_and_eq() {
+    let text = M"(lir ptr 8
+sym @zero_branch fn global
+sym @partial_branch fn global
+fn @zero_branch
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 3221225472
+  v2 = and.i32 v0, v1
+  v3 = iconst.i32 0
+  v4 = icmp.eq v2, v3
+  br v4, b1, b4
+b1:
+  v5 = iconst.i32 4294967295
+  v6 = icmp.eq v0, v5
+  br v6, b2, b3
+b2:
+  v7 = iconst.i32 99
+  ret v7
+b3:
+  v8 = iconst.i32 2147483648
+  v9 = and.i32 v0, v8
+  v10 = iconst.i32 2147483647
+  v11 = and.i32 v0, v10
+  v12 = add.i32 v9, v11
+  ret v12
+b4:
+  v13 = iconst.i32 7
+  ret v13
+fn @partial_branch
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 3221225472
+  v2 = and.i32 v0, v1
+  v3 = iconst.i32 1073741824
+  v4 = icmp.eq v2, v3
+  br v4, b1, b2
+b1:
+  v5 = iconst.i32 2147483648
+  v6 = and.i32 v0, v5
+  v7 = iconst.i32 2147483647
+  v8 = and.i32 v0, v7
+  v9 = add.i32 v6, v8
+  ret v9
+b2:
+  v10 = iconst.i32 11
+  ret v10
+)";
+    let (before, after) = optimized(text);
+    let inputs: [u64; 5] = [0u64, 42u64, 0x40000005u64, 0x80000009u64, 0xFFFFFFFFu64];
+    let want_zero: [u64; 5] = [0u64, 42u64, 7u64, 7u64, 7u64];
+    let want_part: [u64; 5] = [11u64, 11u64, 0x40000005u64, 11u64, 11u64];
+    for q in 0..5usize {
+        let args: [u64; 1] = [inputs[q]];
+        same_result(&before, &after, "zero_branch", args[0..1], want_zero[q]);
+        same_result(&before, &after, "partial_branch", args[0..1], want_part[q]);
+    }
+    let zt = text_of(&after, "zero_branch");
+    assert(!zt.contains("4294967295"), zt.as_str());
+    assert(!zt.contains("2147483647"), zt.as_str());
+    assert(!zt.contains("add.i32"), zt.as_str());
+    let pt = text_of(&after, "partial_branch");
+    assert(!pt.contains("2147483647"), pt.as_str());
+    assert(!pt.contains("add.i32"), pt.as_str());
+}
+
+// A counted loop whose body runs `memset(base + i * S, byte, S)` collapses to a single `memset(base, byte, n * S)`.
+@test
+fn struct_memset_loop_collapses_to_single_memset() {
+    let (b, a) = optimized_loops(
+        M"(lir ptr 8
+sym @fill_struct fn global noinline
+sym @check fn global
+sym @buf data global
+fn @fill_struct
+  sig (ptr, i64, i8) -> void
+b0(v0: ptr, v1: i64, v2: i8):
+  v3 = iconst.i64 0
+  v4 = icmp.ne v1, v3
+  br v4, b1(v3), b2
+b1(v5: i64):
+  v6 = ptradd v0, v5 * 40
+  v7 = iconst.i64 40
+  memset v6, v2, v7
+  v8 = iconst.i64 1
+  v9 = add.i64 v5, v8
+  v10 = icmp.ult v9, v1
+  br v10, b1(v9), b2
+b2:
+  ret
+fn @check
+  sig (i64, i8) -> i64
+b0(v0: i64, v1: i8):
+  v2 = symaddr @buf
+  v3 = iconst.i8 0
+  v4 = iconst.i64 200
+  memset v2, v3, v4
+  call @fill_struct(v2, v0, v1) : (ptr, i64, i8) -> void
+  v5 = iconst.i64 0
+  jmp b1(v5, v5)
+b1(v6: i64, v7: i64):
+  v8 = iconst.i64 200
+  v9 = icmp.ult v6, v8
+  br v9, b2, b3
+b2:
+  v10 = ptradd v2, v6 * 1
+  v11 = load.i8 v10 align 1
+  v12 = zext.i64 v11
+  v13 = add.i64 v7, v12
+  v14 = iconst.i64 1
+  v15 = add.i64 v6, v14
+  jmp b1(v15, v13)
+b3:
+  ret v7
+data @buf size 200 align 8
+)",
+        0,
+        false,
+        lu::Budgets {
+            peel: 0,
+            partial: 0,
+            version: 0,
+            version_checks: u32::MAX,
+            unswitch: 0,
+            rotate: 0,
+            vector: 0,
+            interleave: 0,
+            fin: 64,
+        },
+    );
+    let a0: [u64; 2] = [0u64, 7u64];
+    let a1: [u64; 2] = [3u64, 5u64];
+    let a2: [u64; 2] = [5u64, 3u64];
+    same_result(&b, &a, "check", a0[0..2], 0u64);
+    same_result(&b, &a, "check", a1[0..2], 600u64);
+    same_result(&b, &a, "check", a2[0..2], 600u64);
+    let ft = text_of(&a, "fill_struct");
+    assert(ft.contains("memset") && !ft.contains("icmp.ult"), ft.as_str());
+}
+
+// Variable-vs-variable comparisons implied by dominating branches (including across a diamond and
+// through a `zext` in the join block) jump-thread so redundant post-loop exit checks fold away.
+@test
+fn implied_icmp_threads_loop_exit_comparison() {
+    let src = M"(lir ptr 8
+sym @scan fn global
+fn @scan
+  sig (i32, i64, i32) -> i64
+b0(v0: i32, v1: i64, v2: i32):
+  v3 = zext.i64 v0
+  v4 = icmp.ult v3, v1
+  br v4, b1, b6
+b1:
+  v5 = iconst.i32 0
+  v6 = icmp.eq v2, v5
+  br v6, b2, b3
+b2:
+  jmp b3
+b3:
+  v7 = iconst.i32 1
+  v8 = icmp.eq v2, v7
+  br v8, b4(v0), b5(v0)
+b4(v9: i32):
+  v10 = iconst.i32 1
+  v11 = add.i32 v9, v10
+  v12 = zext.i64 v11
+  v13 = icmp.ult v12, v1
+  br v13, b8, b5(v11)
+b5(v14: i32):
+  v15 = zext.i64 v14
+  v16 = icmp.ult v15, v1
+  br v16, b7, b6
+b6:
+  v17 = iconst.i64 99
+  ret v17
+b7:
+  v18 = zext.i64 v14
+  ret v18
+b8:
+  jmp b5(v11)
+)";
+    let (before, after) = optimized(src);
+    let a0: [u64; 3] = [2u64, 5u64, 0u64];
+    let a1: [u64; 3] = [2u64, 5u64, 1u64];
+    let a2: [u64; 3] = [4u64, 5u64, 1u64];
+    let a3: [u64; 3] = [5u64, 5u64, 0u64];
+    same_result(&before, &after, "scan", a0[0..3], 2u64);
+    same_result(&before, &after, "scan", a1[0..3], 3u64);
+    same_result(&before, &after, "scan", a2[0..3], 99u64);
+    same_result(&before, &after, "scan", a3[0..3], 99u64);
+    // Only the two original `icmp.ult` checks remain (`b0` and `b4`); the redundant `b5` check threads away.
+    let sbody = &after.bodies[after.syms[after.find_symbol("scan") as usize].def as usize];
+    let mut n_ult: u32 = 0;
+    for i in 0..sbody.insts.len() {
+        let t = sbody.insts[i];
+        if t.op == O_ICMP && t.aux == C_ULT {
+            n_ult += 1;
+        }
+    }
+    assert(n_ult == 2, text_of(&after, "scan").as_str());
+}
+
+@test
+fn bit_set_folds_two_leaf_adjacent_and_one_bit_diff() {
+    let src = M"(lir ptr 8
+sym @adj fn global
+sym @bit1 fn global
+sym @zero1_ne fn global
+fn @adj
+  sig (i8) -> i8
+b0(v0: i8):
+  v1 = iconst.i8 23
+  v2 = iconst.i8 24
+  v3 = icmp.eq v0, v1
+  v4 = icmp.eq v0, v2
+  v5 = or.i8 v3, v4
+  ret v5
+fn @bit1
+  sig (i8) -> i8
+b0(v0: i8):
+  v1 = iconst.i8 65
+  v2 = iconst.i8 97
+  v3 = icmp.eq v0, v1
+  v4 = icmp.eq v0, v2
+  v5 = or.i8 v3, v4
+  ret v5
+fn @zero1_ne
+  sig (i8) -> i8
+b0(v0: i8):
+  v1 = iconst.i8 0
+  v2 = iconst.i8 1
+  v3 = icmp.ne v0, v1
+  v4 = icmp.ne v0, v2
+  v5 = and.i8 v3, v4
+  ret v5
+)";
+    let (before, after) = optimized(src);
+    for x in [0u64, 1, 2, 22, 23, 24, 25, 64, 65, 66, 96, 97, 98, 255] {
+        let a: [u64; 1] = [x];
+        same_result(
+            &before,
+            &after,
+            "adj",
+            a[0..1],
+            if x == 23 || x == 24 {
+                1
+            } else {
+                0
+            },
+        );
+        same_result(
+            &before,
+            &after,
+            "bit1",
+            a[0..1],
+            if x == 65 || x == 97 {
+                1
+            } else {
+                0
+            },
+        );
+        same_result(
+            &before,
+            &after,
+            "zero1_ne",
+            a[0..1],
+            if x != 0 && x != 1 {
+                1
+            } else {
+                0
+            },
+        );
+    }
+    assert(text_of(&after, "adj").as_str().contains("icmp.ule"), text_of(&after, "adj").as_str());
+    assert(!text_of(&after, "adj").as_str().contains("or.i8"), text_of(&after, "adj").as_str());
+    assert(text_of(&after, "bit1").as_str().contains("or.i8"), text_of(&after, "bit1").as_str());
+    assert(text_of(&after, "zero1_ne").as_str().contains("icmp.ugt"), text_of(&after, "zero1_ne").as_str());
+    assert(!text_of(&after, "zero1_ne").as_str().contains("and.i8"), text_of(&after, "zero1_ne").as_str());
+}

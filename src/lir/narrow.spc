@@ -31,6 +31,17 @@ const MODE_U: u8 = 1; // unsigned [0, 2^w - 1], extends via O_ZEXT
 const MODE_S: u8 = 2; // signed [-2^(w-1), 2^(w-1) - 1], extends via O_SEXT
 const MODE_BOTH: u8 = 3; // non-negative and fits signed [0, 2^(w-1) - 1]
 
+struct NarrowCtx<'a> {
+    order: []'a u32,
+    pred_at: []'a u32,
+    preds: []'a u32,
+    inner: []'a u32,
+    lparent: []'a u32,
+    idom: []'a u32,
+    has_csum: []'a bool,
+    csums: []'a BodySum,
+}
+
 /// Signed + unsigned 64-bit-bounded interval for an integer SSA value (T_I8..T_I128).
 /// For T_I128, `u_ok` means the value fits in `u64` (`[ulo, uhi]`); `s_ok` means it fits in `i64`
 /// (`[slo, shi]`). Values exceeding 64 bits leave `u_ok`/`s_ok` false so they stay T_I128.
@@ -70,6 +81,7 @@ const fn r_bottom() Range {
     return Range { known: false, u_ok: false, s_ok: false, ulo: 0, uhi: 0, slo: 0, shi: 0 };
 }
 
+@always_inline
 const fn r_top(ty: u8) Range {
     if ty == T_I128 {
         return Range { known: true, u_ok: false, s_ok: false, ulo: 0, uhi: ~0u64, slo: i64::MIN, shi: i64::MAX };
@@ -81,6 +93,7 @@ const fn r_top(ty: u8) Range {
     return Range { known: true, u_ok: true, s_ok: true, ulo: 0, uhi: umask(w), slo: smin_of(w), shi: smax_of(w) };
 }
 
+@always_inline
 const fn r_const_u64(ty: u8, raw: u64) Range {
     if ty == T_I128 {
         let s_ok = raw <= i64::MAX as u64;
@@ -761,6 +774,8 @@ pub(package) struct Narrow {
     ref_start: Vector<u32>,
     ref_end: Vector<u32>,
     refs: Vector<RefFact>,
+    ref_gen: Vector<u32>,
+    cur_ref_gen: u32,
     // Per value: block index where it is defined.
     def_blk: Vector<u32>,
     // Per block: whether it sits in a vectorizable innermost loop.
@@ -803,6 +818,7 @@ pub(package) struct Narrow {
     edge_args: Vector<Value>,
     types_tmp: Vector<u8>,
     edges_tmp: Vector<u32>,
+    inner_hdr: Vector<bool>,
 }
 
 extend Narrow {
@@ -814,6 +830,8 @@ extend Narrow {
             ref_start: Vector::<u32>::new(),
             ref_end: Vector::<u32>::new(),
             refs: Vector::<RefFact>::new(),
+            ref_gen: Vector::<u32>::new(),
+            cur_ref_gen: 0,
             def_blk: Vector::<u32>::new(),
             vec_loop: Vector::<bool>::new(),
             trip_max: Vector::<u64>::new(),
@@ -844,7 +862,13 @@ extend Narrow {
             edge_args: Vector::<Value>::new(),
             types_tmp: Vector::<u8>::new(),
             edges_tmp: Vector::<u32>::new(),
+            inner_hdr: Vector::<bool>::new(),
         };
+    }
+
+    @always_inline
+    const fn is_secret(self: &Self, x: usize) bool {
+        return unlikely(self.secret.len() != 0) && self.secret[x];
     }
 
     const fn vix(self: &Self, v: Value) usize {
@@ -864,32 +888,18 @@ extend Narrow {
         return false;
     }
 
-    // Read the refined range of `v` valid at instruction `at_inst` inside block `k`
-    // (use `NONE` when querying at block terminator / outgoing edges).
-    const fn range_at(self: &Self, b: &Body, k: u32, at_inst: u32, v: Value, idom: []u32) Range {
-        if v == VNONE {
-            return r_bottom();
-        }
-        if (v & VFLAG) != 0 {
-            return Range { known: true, u_ok: true, s_ok: true, ulo: 0, uhi: 1, slo: 0, shi: 1 };
-        }
-        let ty = b.type_of(v);
-        if !is_narrow_int(ty) {
-            return r_bottom();
-        }
-        let mut r = self.ranges[self.vix(v)];
-        if !r.known || self.refs.len() == 0 {
-            return r;
-        }
+    @noinline
+    const fn range_at_refs(self: &Self, ty: u8, k: u32, at_inst: u32, v: Value, idom: []u32, ix: usize) Range {
+        let mut r = self.ranges[ix];
         let mut cur = k;
         let mut steps: u32 = 0;
+        let refs = self.refs.as_slice();
         while cur != NONE && steps < 32 {
             let s = self.ref_start[cur as usize];
             let e = self.ref_end[cur as usize];
             for idx in s..e {
-                let f = self.refs[idx as usize];
-                if f.val == v && (cur != k || f.at_inst <= at_inst) {
-                    r = r_meet(ty, r, f.rng);
+                if refs[idx as usize].val == v && (cur != k || refs[idx as usize].at_inst <= at_inst) {
+                    r = r_meet(ty, r, refs[idx as usize].rng);
                 }
             }
             if cur == 0 {
@@ -903,6 +913,27 @@ extend Narrow {
             steps += 1;
         }
         return r;
+    }
+
+    // Read the refined range of `v` valid at instruction `at_inst` inside block `k`
+    // (use `NONE` when querying at block terminator / outgoing edges).
+    @always_inline
+    const fn range_at(self: &Self, b: &Body, k: u32, at_inst: u32, v: Value, idom: []u32) Range {
+        if v == VNONE {
+            return r_bottom();
+        }
+        if (v & VFLAG) != 0 {
+            return Range { known: true, u_ok: true, s_ok: true, ulo: 0, uhi: 1, slo: 0, shi: 1 };
+        }
+        let ty = b.type_of(v);
+        if !is_narrow_int(ty) {
+            return r_bottom();
+        }
+        let ix = self.vix(v);
+        if !self.ranges[ix].known || self.refs.len() == 0 || self.ref_gen[ix] != self.cur_ref_gen {
+            return self.ranges[ix];
+        }
+        return self.range_at_refs(ty, k, at_inst, v, idom, ix);
     }
 
     // Apply `cond == holds` (recursing into `O_AND` / `O_OR` / `O_XOR 1`) to refine values into `self.refs`.
@@ -948,10 +979,16 @@ extend Narrow {
         let na = refine_cmp(ty, cc, ra, rb_);
         if na != ra && !is_const_int(b, t.a) {
             self.refs.push(RefFact { at_inst: at_inst, val: t.a, rng: na });
+            if (t.a & VFLAG) == 0 {
+                self.ref_gen[self.vix(t.a)] = self.cur_ref_gen;
+            }
         }
         let nb = refine_cmp(ty, swap_cond(cc), rb_, ra);
         if nb != rb_ && !is_const_int(b, t.b) {
             self.refs.push(RefFact { at_inst: at_inst, val: t.b, rng: nb });
+            if (t.b & VFLAG) == 0 {
+                self.ref_gen[self.vix(t.b)] = self.cur_ref_gen;
+            }
         }
     }
 
@@ -1018,21 +1055,30 @@ extend Narrow {
     }
 
     // Evaluate transfer function of instruction `i` in block `k`.
-    fn eval_inst(self: &Self, b: &Body, k: u32, i: u32, idom: []u32, has_csum: []bool, csums: []BodySum) Range {
+    fn eval_inst(self: &Self, b: &Body, k: u32, i: u32, ctx: &NarrowCtx) Range {
         let t = b.insts[i as usize];
         if !is_narrow_int(t.ty) {
             return r_bottom();
         }
-        let ty = t.ty;
-        let w = type_bits(ty, 8);
         if t.op == O_ICONST {
-            return r_const_u64(ty, t.b as u64 << 32 | t.a as u64);
-        }
-        if t.op == O_WCONST && ty == T_I128 && t.b == 2 {
-            return r_const_i128(b.words[t.a as usize], b.words[t.a as usize + 1]);
+            return r_const_u64(t.ty, t.b as u64 << 32 | t.a as u64);
         }
         if t.op == O_ICMP {
             return Range { known: true, u_ok: true, s_ok: true, ulo: 0, uhi: 1, slo: 0, shi: 1 };
+        }
+        return self.eval_inst_slow(b, k, i, ctx);
+    }
+
+    @noinline
+    fn eval_inst_slow(self: &Self, b: &Body, k: u32, i: u32, ctx: &NarrowCtx) Range {
+        let idom = ctx.idom;
+        let has_csum = ctx.has_csum;
+        let csums = ctx.csums;
+        let t = b.insts[i as usize];
+        let ty = t.ty;
+        let w = type_bits(ty, 8);
+        if t.op == O_WCONST && ty == T_I128 && t.b == 2 {
+            return r_const_i128(b.words[t.a as usize], b.words[t.a as usize + 1]);
         }
         if t.op == O_CLZ || t.op == O_CTZ || t.op == O_POPCNT {
             let sw = type_bits(b.type_of(t.a), 8) as u64;
@@ -1492,16 +1538,12 @@ extend Narrow {
     }
 
     // Try to bound a loop-header parameter `p` (slot `q` of header `h`) and record `trip_max[h]`.
-    fn bound_loop_header(
-        self: &mut Self,
-        b: &Body,
-        h: u32,
-        pred_at: []u32,
-        preds: []u32,
-        inner: []u32,
-        lparent: []u32,
-        idom: []u32,
-    ) {
+    fn bound_loop_header(self: &mut Self, b: &Body, h: u32, ctx: &NarrowCtx) {
+        let pred_at = ctx.pred_at;
+        let preds = ctx.preds;
+        let inner = ctx.inner;
+        let lparent = ctx.lparent;
+        let idom = ctx.idom;
         let hb = b.blocks[h as usize];
         if hb.param_len == 0 || hb.len == 0 {
             return;
@@ -1848,18 +1890,8 @@ extend Narrow {
     }
 
     // Forward whole-body interval analysis. Returns `true` when the fixed point converged.
-    fn analyze(
-        self: &mut Self,
-        b: &Body,
-        order: []u32,
-        pred_at: []u32,
-        preds: []u32,
-        inner: []u32,
-        lparent: []u32,
-        idom: []u32,
-        has_csum: []bool,
-        csums: []BodySum,
-    ) bool {
+    @noinline
+    fn analyze(self: &mut Self, b: &Body, ctx: &NarrowCtx) bool {
         let ni = b.insts.len();
         let npar = b.params.len();
         let nb = b.blocks.len();
@@ -1868,6 +1900,9 @@ extend Narrow {
         fill(&mut self.ranges, ni + npar, r_bottom());
         fill(&mut self.def_blk, ni + npar, NONE);
         fill(&mut self.trip_max, nb, 0u64);
+        if self.ref_gen.len() < ni + npar {
+            self.ref_gen.resize_default(ni + npar);
+        }
 
         for k in 0..nb {
             let bk = b.blocks[k];
@@ -1924,9 +1959,14 @@ extend Narrow {
             fill(&mut self.ref_start, nb, 0u32);
             fill(&mut self.ref_end, nb, 0u32);
             self.refs.truncate(0);
+            self.cur_ref_gen = self.cur_ref_gen.wrapping_add(1);
+            if self.cur_ref_gen == 0 {
+                fill(&mut self.ref_gen, self.ref_gen.len(), 0u32);
+                self.cur_ref_gen = 1;
+            }
             // Build per-block refinements and update block params + instructions in RPO.
-            for oi in 0..order.len() {
-                let k = order[oi];
+            for oi in 0..ctx.order.len() {
+                let k = ctx.order[oi];
                 let bk = b.blocks[k as usize];
                 let rstart = self.refs.len() as u32;
                 self.ref_start[k as usize] = rstart;
@@ -1934,15 +1974,15 @@ extend Narrow {
 
                 // If `k` has exactly one predecessor block and one incoming edge from a conditional `O_BR`,
                 // record the branch condition as dominating `k`.
-                let ps = pred_at[k as usize];
-                let pe = pred_at[k as usize + 1];
+                let ps = ctx.pred_at[k as usize];
+                let pe = ctx.pred_at[k as usize + 1];
                 if k != 0 && pe > ps {
                     let mut uniq_pb = NONE;
                     let mut uniq_ed = NONE;
                     let mut multi = false;
                     for pi in ps..pe {
-                        let pb = preds[pi as usize];
-                        if pi > ps && preds[pi as usize - 1] == pb {
+                        let pb = ctx.preds[pi as usize];
+                        if pi > ps && ctx.preds[pi as usize - 1] == pb {
                             continue;
                         }
                         let pbk = b.blocks[pb as usize];
@@ -1968,7 +2008,7 @@ extend Narrow {
                         let pt = b.insts[(pbk.start + pbk.len - 1) as usize];
                         if pt.op == O_BR && pt.b != pt.c {
                             let before_n = self.refs.len();
-                            self.push_cond_refs(b, uniq_pb, NONE, pt.a, uniq_ed == pt.b, COND_DEPTH, idom);
+                            self.push_cond_refs(b, uniq_pb, NONE, pt.a, uniq_ed == pt.b, COND_DEPTH, ctx.idom);
                             for idx in before_n..self.refs.len() {
                                 self.refs.index_mut(idx).at_inst = 0;
                             }
@@ -1979,7 +2019,7 @@ extend Narrow {
 
                 // Join incoming edge arguments for non-entry block parameters.
                 if k != 0 && bk.param_len != 0 {
-                    let is_hdr = inner[k as usize] == k;
+                    let is_hdr = ctx.inner[k as usize] == k;
                     let bound_hdr = is_hdr && iter >= 1;
                     if bound_hdr {
                         self.hdr_old.truncate(0);
@@ -1995,8 +2035,8 @@ extend Narrow {
                         }
                         let mut joined = r_bottom();
                         for pi in ps..pe {
-                            let pb = preds[pi as usize];
-                            if pi > ps && preds[pi as usize - 1] == pb {
+                            let pb = ctx.preds[pi as usize];
+                            if pi > ps && ctx.preds[pi as usize - 1] == pb {
                                 continue;
                             }
                             let pbk = b.blocks[pb as usize];
@@ -2011,8 +2051,8 @@ extend Narrow {
                                     continue;
                                 }
                                 let arg = b.edge_arg(ed, q);
-                                let mut ar = self.range_at(b, pb, NONE, arg, idom);
-                                ar = self.refine_on_edge(b, pb, ed, arg, ar, idom);
+                                let mut ar = self.range_at(b, pb, NONE, arg, ctx.idom);
+                                ar = self.refine_on_edge(b, pb, ed, arg, ar, ctx.idom);
                                 joined = r_join(ty, joined, ar);
                             }
                         }
@@ -2031,7 +2071,7 @@ extend Narrow {
                     }
                     // Apply loop-header IV & counted accumulator bounds on headers (once every block ran).
                     if bound_hdr {
-                        self.bound_loop_header(b, k, pred_at, preds, inner, lparent, idom);
+                        self.bound_loop_header(b, k, ctx);
                         for q in 0..bk.param_len as u32 {
                             if self.ranges[ni + (bk.param_start + q) as usize] != self.hdr_old[q as usize] {
                                 changed = true;
@@ -2044,14 +2084,16 @@ extend Narrow {
                 for i in bk.start..bk.start + bk.len {
                     let t = b.insts[i as usize];
                     if t.op == O_ASSUME && t.aux == AK_COND {
-                        self.push_cond_refs(b, k, i, t.a, true, COND_DEPTH, idom);
+                        self.push_cond_refs(b, k, i, t.a, true, COND_DEPTH, ctx.idom);
                         self.ref_end[k as usize] = self.refs.len() as u32;
                         continue;
                     }
                     if is_narrow_int(t.ty) {
-                        let old = self.ranges[i as usize];
-                        let nxt = self.eval_inst(b, k, i, idom, has_csum, csums);
-                        if nxt != old {
+                        if iter > 0 && (t.op == O_ICONST || t.op == O_ICMP) {
+                            continue;
+                        }
+                        let nxt = self.eval_inst(b, k, i, ctx);
+                        if nxt != self.ranges[i as usize] {
                             self.ranges[i as usize] = nxt;
                             changed = true;
                         }
@@ -2068,19 +2110,26 @@ extend Narrow {
     }
 
     // Mark `O_SECRET`-tainted SSA values (stopped at `O_PUBLIC`) so constant-time values are never narrowed.
+    @noinline
     fn mark_secrets(self: &mut Self, b: &Body, order: []u32) {
         let ni = self.ni;
         let npar = self.npar;
-        fill(&mut self.secret, ni + npar, false);
         let mut any = false;
         for i in 0..ni {
             if b.insts[i].op == O_SECRET {
-                self.secret[i] = true;
                 any = true;
+                break;
             }
         }
         if !any {
+            self.secret.truncate(0);
             return;
+        }
+        fill(&mut self.secret, ni + npar, false);
+        for i in 0..ni {
+            if b.insts[i].op == O_SECRET {
+                self.secret[i] = true;
+            }
         }
         for _ in 0..4 {
             let mut ch = false;
@@ -2134,47 +2183,58 @@ extend Narrow {
     }
 
     // Identify blocks inside innermost loops suitable for SIMD vectorization.
+    @noinline
     fn mark_vec_loops(self: &mut Self, b: &Body, order: []u32, inner: []u32, lparent: []u32) {
         let nb = b.blocks.len();
         fill(&mut self.vec_loop, nb, false);
-        // A header `h` is an innermost loop if no other header has `lparent[x] == h`.
-        let mut is_inner_hdr = Vector::<bool>::new();
-        fill(&mut is_inner_hdr, nb, false);
+        let mut has_hdr = false;
         for k in 0..nb {
             if inner[k] == k as u32 {
-                is_inner_hdr[k] = true;
+                has_hdr = true;
+                break;
+            }
+        }
+        if !has_hdr {
+            return;
+        }
+        // A header `h` is an innermost loop if no other header has `lparent[x] == h`.
+        fill(&mut self.inner_hdr, nb, false);
+        for k in 0..nb {
+            if inner[k] == k as u32 {
+                self.inner_hdr[k] = true;
             }
         }
         for k in 0..nb {
             if inner[k] == k as u32 && lparent[k] != NONE {
-                is_inner_hdr[lparent[k] as usize] = false;
+                self.inner_hdr[lparent[k] as usize] = false;
             }
         }
         // Reject loops containing calls, atomics, inline asm, or syscalls.
         for oi in 0..order.len() {
             let k = order[oi];
             let h = inner[k as usize];
-            if h == NONE || !is_inner_hdr[h as usize] {
+            if h == NONE || !self.inner_hdr[h as usize] {
                 continue;
             }
             let bk = b.blocks[k as usize];
             for i in bk.start..bk.start + bk.len {
                 let op = b.insts[i as usize].op;
                 if op == O_CALL || op == O_CALLIND || op == O_ASM || op == O_SYS || op >= O_ALOAD && op <= O_FENCE {
-                    is_inner_hdr[h as usize] = false;
+                    self.inner_hdr[h as usize] = false;
                     break;
                 }
             }
         }
         for k in 0..nb {
             let h = inner[k];
-            if h != NONE && is_inner_hdr[h as usize] {
+            if h != NONE && self.inner_hdr[h as usize] {
                 self.vec_loop[k] = true;
             }
         }
     }
 
     // Analyze private stack slots for uniform-stride integer element narrowing.
+    @noinline
     fn analyze_slots(self: &mut Self, b: &Body, order: []u32, idom: []u32) bool {
         self.slot_of.truncate(0);
         self.slots.truncate(0);
@@ -2245,9 +2305,9 @@ extend Narrow {
                             self.slots.index_mut((self.slot_of[t.b as usize] - 1) as usize).ok = false;
                         }
                         let vt = b.type_of(t.b);
-                        if (t.aux & (MEM_VOLATILE | MEM_BLOCK | MEM_BOOL)) != 0 || !is_narrow_int(vt) || vt == T_I8 || t.b == VNONE || self.secret[self.vix(
-                            t.b,
-                        )] {
+                        if (t.aux & (MEM_VOLATILE | MEM_BLOCK | MEM_BOOL)) != 0 || !is_narrow_int(vt) || vt == T_I8 || t.b == VNONE || self.is_secret(
+                            self.vix(t.b),
+                        ) {
                             self.slots.index_mut(s).ok = false;
                         } else if self.slots[s].orig_ty == T_NONE || self.slots[s].orig_ty == vt {
                             let vr = self.range_at(b, k, i, t.b, idom);
@@ -2642,6 +2702,7 @@ extend Narrow {
     }
 
     // Plan which SSA values should be narrowed based on legality + target-aware profitability.
+    @noinline
     fn plan_ssa(
         self: &mut Self,
         b: &Body,
@@ -2747,7 +2808,7 @@ extend Narrow {
                     let p = bk.param_start + q;
                     let px = ni + p as usize;
                     let orig = b.params[p as usize];
-                    if !is_narrow_int(orig) || orig == T_I8 || self.secret[px] {
+                    if !is_narrow_int(orig) || orig == T_I8 || self.is_secret(px) {
                         continue;
                     }
                     if self.is_iv[px] && orig != T_I128 {
@@ -2788,7 +2849,7 @@ extend Narrow {
                                     continue;
                                 }
                                 let arg = b.edge_arg(ed, q);
-                                if arg == VNONE || (arg & VFLAG) != 0 || self.secret[self.vix(arg)] {
+                                if arg == VNONE || (arg & VFLAG) != 0 || self.is_secret(self.vix(arg)) {
                                     shared = MODE_NONE;
                                     break;
                                 }
@@ -2810,7 +2871,9 @@ extend Narrow {
                 let t = b.insts[i as usize];
                 let orig = t.ty;
                 // Constants are narrowed on-demand by consumers, not as standalone candidates.
-                if !is_narrow_int(orig) || orig == T_I8 || t.op == O_ICONST || t.op == O_WCONST || self.secret[i as usize] {
+                if !is_narrow_int(orig) || orig == T_I8 || t.op == O_ICONST || t.op == O_WCONST || self.is_secret(
+                    i as usize,
+                ) {
                     continue;
                 }
                 if self.is_iv[i as usize] && orig != T_I128 {
@@ -3201,6 +3264,7 @@ extend Narrow {
     }
 
     // Rewrite narrowed private slots + narrowed SSA webs into `out` in RPO.
+    @noinline
     fn rewrite(self: &mut Self, b: &Body, order: []u32, rpo: []u32, idom: []u32, slots_changed: bool, out: &mut Body) {
         let ni = self.ni;
         let npar = self.npar;
@@ -3546,7 +3610,17 @@ extend Narrow {
         if !has_int {
             return false;
         }
-        if !self.analyze(b, order, pred_at, preds, inner, lparent, idom, has_csum, csums) {
+        let ctx = NarrowCtx {
+            order: order,
+            pred_at: pred_at,
+            preds: preds,
+            inner: inner,
+            lparent: lparent,
+            idom: idom,
+            has_csum: has_csum,
+            csums: csums,
+        };
+        if !self.analyze(b, &ctx) {
             return false;
         }
         self.mark_secrets(b, order);

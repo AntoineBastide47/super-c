@@ -98,6 +98,7 @@ pub(package) fn splat_words(b: &mut Body, vt: u8, x: u64) (u32, u32) {
 
 /// The lane bits of vector `v` of `b` when every lane holds the same constant (a wide constant, or a splat
 /// of a constant), else None.
+@inline
 pub(package) const fn splat_of(b: &Body, v: Value) Option<u64> {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         return None;
@@ -135,11 +136,13 @@ pub(package) const fn splat_of(b: &Body, v: Value) Option<u64> {
 /// The size of type `t` in bytes, with pointers of `ptr` bytes.
 /// The alignment of type `t` in memory: its size, a vector's capped at 16 bytes (the C layout on every
 /// target).
+@inline
 pub(package) const fn type_align(t: u8, ptr: u32) u32 {
     let n = type_bytes(t, ptr);
     return ast::pick(is_vec(t) && n > 16, 16, n);
 }
 
+@always_inline
 pub(package) const fn type_bytes(t: u8, ptr: u32) u32 {
     if is_vec(t) {
         // A lane of 2^e bytes (integers 0 .. 3: e = 0 .. 3; `ELEM_F32`, `ELEM_F64`: 2, 3), 2^(t & 7)
@@ -168,6 +171,7 @@ pub(package) const fn type_bytes(t: u8, ptr: u32) u32 {
 }
 
 /// The width of integer, float or pointer type `t` in bits.
+@always_inline
 pub(package) const fn type_bits(t: u8, ptr: u32) u32 {
     return type_bytes(t, ptr) * 8;
 }
@@ -924,6 +928,7 @@ pub(package) const fn const_bits(b: &Body, v: Value) Option<u64>
 }
 
 /// The slot whose address `v` of `b` is, through at most 8 pointer sums, or NONE.
+@inline
 pub(package) const fn slot_of(b: &Body, v: Value) u32 {
     let mut x = v;
     // Each step leaves one pointer sum.
@@ -1057,6 +1062,7 @@ pub(package) const fn address(b: &Body, t: Inst) (Value, i64) {
 }
 
 /// Address value `v` of `b` as a base under at most 8 constant offsets (`address`) and the bytes past it.
+@inline
 pub(package) const fn address_of(b: &Body, v: Value) (Value, i64) {
     let mut base = v;
     let mut off: i64 = 0;
@@ -2579,6 +2585,7 @@ extend Body {
     // ---- Reading ----
 
     /// The type of value `v`.
+    @always_inline
     pub(package) const fn type_of(self: &Self, v: Value) u8
         panics if (v & VPARAM) != 0 && (v & ~VPARAM) as int >= self.params.view().len() || (v & (VPARAM | VFLAG)) == 0 && v as int >= self.insts.view().len()
     {
@@ -2613,6 +2620,7 @@ extend Body {
     }
 
     /// Instruction `t` appended with instruction `from`'s location and inline site. Its value.
+    @inline
     pub(package) fn push_at(self: &mut Self, t: Inst, from: u32) Value {
         let v = self.insts.len() as u32;
         self.insts.push(t);
@@ -2645,6 +2653,7 @@ extend Body {
     }
 
     /// Edge `k` of switch `t`: case `k`'s, the default's at `k == aux`.
+    @always_inline
     pub(package) const fn switch_edge(self: &Self, t: Inst, k: u32) u32 {
         return self.pool[(t.c + k) as usize];
     }

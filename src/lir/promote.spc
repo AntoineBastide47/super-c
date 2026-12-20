@@ -38,14 +38,14 @@ import ast::ast as ast;
 
 // A slot with more fields than this, or a body whose fields times blocks pass PROMOTE_WORK_MAX, keeps
 // its memory: the placement is linear in the blocks per field.
-const FIELDS_MAX: u32 = 64;
+const FIELDS_MAX: u32 = 128;
 // A slot with more distinct accesses (offset, type and kind) than this keeps its memory: their sort is
 // quadratic.
-const ACCS_MAX: usize = 256;
+const ACCS_MAX: usize = 512;
 // `bound_after` looks at most this many instructions past a copy.
-const AFTER_MAX: u32 = 16;
+const AFTER_MAX: u32 = 32;
 // `stored_before` looks at most this many instructions before a call.
-const BEFORE_MAX: u32 = 64;
+const BEFORE_MAX: u32 = 128;
 // The copies a body tries to merge at most (`Promoter::merges`: one walk of its blocks each).
 const MERGE_TRIES: u32 = 256;
 const PROMOTE_WORK_MAX: u64 = 1 << 22;
@@ -680,26 +680,25 @@ extend Promoter {
                 continue;
             }
             let n = Promoter::ret_size(b, t);
-            let nc = (n + 7) / 8;
-            let mut k: i64 = 0;
+            let mut offs: [u32; 6] = [0; 6];
+            let mut lens: [u32; 6] = [0; 6];
+            let nc = chunk_plan(n, &mut offs, &mut lens);
+            let mut k: u32 = 0;
             let mut mask: u32 = 0;
-            while k < nc && ci + 1 + k as u32 < ni as u32 {
-                let u = b.insts[(ci + 1 + k as u32) as usize];
+            while k < nc && ci + 1 + k < ni as u32 {
+                let u = b.insts[(ci + 1 + k) as usize];
                 if u.op != O_LOAD || u.a != rv || (u.aux & MEM_VOLATILE) != 0 {
                     break;
                 }
                 let off = (u.c as i32) as i64;
-                let ch = off / 8;
-                if off < 0 || off % 8 != 0 || ch >= nc || (mask >> ch as u32 & 1) != 0 {
+                let ch = find_chunk(&offs, &lens, nc, off, size_of(u.ty, self.ptr));
+                if ch == NONE || (mask >> ch & 1) != 0 {
                     break;
                 }
-                if size_of(u.ty, self.ptr) != (n - off).min(8) {
-                    break;
-                }
-                mask |= 1u32 << ch as u32;
+                mask |= 1u32 << ch;
                 k += 1;
             }
-            self.scanon[sl] += k as u32;
+            self.scanon[sl] += k;
         }
         for x in 0..self.rret_calls.len() {
             let sl = self.rret_slot[self.rret_calls[x] as usize] as usize;
@@ -763,10 +762,6 @@ extend Promoter {
         if size == 0 || size > 32 || off < 0 || off + size as i64 > b.slots[sl as usize].size as i64 {
             return false;
         }
-        let rem = size - 8 * ((size - 1) / 8);
-        if rem != 1 && rem != 2 && rem != 4 && rem != 8 {
-            return false;
-        }
         for l in 0..b.pool[lay + 2] as usize {
             let ty = b.pool[lay + 4 + 2 * l] as u8;
             if ty != T_PTR && !is_int(ty) && !is_float(ty) || ty == T_I128 && b.pool[lay + 3 + 2 * l] % 8 != 0 {
@@ -781,7 +776,7 @@ extend Promoter {
     }
 
     // Whether argument `q` of call `t` of `b` is a slot's address the call takes by value, as an aggregate
-    // the backend passes in registers (`argreg`, up to 32 B), its 8-byte chunks of 1, 2, 4 or 8 bytes each,
+    // the backend passes in registers (`argreg`, up to 32 B), chunked into power-of-two sub-chunks (`chunk_plan`),
     // every leaf an integer of at most 8 bytes, an i128 at a chunk's start, a pointer or a float, inside the
     // slot: the callee's is a copy, and the call reads each chunk.
     const fn by_value(self: &Self, b: &Body, t: Inst, q: u32) bool {
@@ -796,10 +791,6 @@ extend Promoter {
         let off = self.doff[v as usize];
         let lim = self.argreg.min(32);
         if size == 0 || size > lim || off < 0 || off + size as i64 > b.slots[sl as usize].size as i64 {
-            return false;
-        }
-        let rem = size - 8 * ((size - 1) / 8);
-        if rem != 1 && rem != 2 && rem != 4 && rem != 8 {
             return false;
         }
         for l in 0..b.pool[lay + 2] as usize {
@@ -829,7 +820,9 @@ extend Promoter {
                 size = Promoter::arg_size(b, t, q);
             }
         }
-        let need = ((size + 7) / 8) as u32;
+        let mut offs: [u32; 6] = [0; 6];
+        let mut lens: [u32; 6] = [0; 6];
+        let need = chunk_plan(size, &mut offs, &mut lens);
         let mut seen: u32 = 0;
         let lo = if i - first > BEFORE_MAX {
             i - BEFORE_MAX
@@ -843,11 +836,12 @@ extend Promoter {
             let u = b.insts[j as usize];
             if u.op == O_STORE && self.slot_of(u.a) == sl {
                 let c = self.doff[u.a as usize] + (u.c as i32) as i64 - base;
+                let ch = find_chunk(&offs, &lens, need, c, size_of(b.type_of(u.b), self.ptr));
                 // Not a whole chunk: the slot's fields are narrower.
-                if c < 0 || c % 8 != 0 || c / 8 >= need as i64 || size_of(b.type_of(u.b), self.ptr) != (size - c).min(8) {
+                if ch == NONE {
                     break;
                 }
-                seen |= 1u32 << (c / 8) as u32;
+                seen |= 1u32 << ch;
                 continue;
             }
             // An access of the slot, or a call (which may take it): the run of stores ends.
@@ -1180,13 +1174,16 @@ extend Promoter {
                     self.rret_useful[s as usize] = true;
                     self.cargs_cnt[s as usize] += 1;
                     let n = Promoter::arg_size(b, t, q);
-                    for c in 0..(n + 7) / 8 {
+                    let mut offs: [u32; 6] = [0; 6];
+                    let mut lens: [u32; 6] = [0; 6];
+                    let nc = chunk_plan(n, &mut offs, &mut lens);
+                    for c in 0..nc as usize {
                         self.accs.push(
                             Acc {
                                 slot: s,
-                                off: self.doff[v as usize] + 8 * c,
+                                off: self.doff[v as usize] + offs[c] as i64,
                                 size: 0,
-                                ty: int_type((n - 8 * c).min(8) as u32),
+                                ty: int_type(lens[c]),
                                 kind: W_LOAD,
                             },
                         );
@@ -1404,10 +1401,13 @@ extend Promoter {
                     }
                     continue;
                 }
-                for c in 0..(n + 7) / 8 {
-                    let off = doff + 8 * c;
-                    let cn = (n - 8 * c).min(8);
-                    if self.cand[s as usize] && self.field_at(s, off, int_type(cn as u32)) == NONE && !self.spannable_load(
+                let mut offs: [u32; 6] = [0; 6];
+                let mut lens: [u32; 6] = [0; 6];
+                let nc = chunk_plan(n, &mut offs, &mut lens);
+                for c in 0..nc as usize {
+                    let off = doff + offs[c] as i64;
+                    let cn = lens[c] as i64;
+                    if self.cand[s as usize] && self.field_at(s, off, int_type(lens[c])) == NONE && !self.spannable_load(
                         s,
                         off,
                         cn,
@@ -1417,7 +1417,7 @@ extend Promoter {
                     }
                 }
             }
-            // Every promoted field overlapping an aggregate return (`rret`) must lie cleanly inside one 8-byte chunk of it.
+            // Every promoted field overlapping an aggregate return (`rret`) must lie cleanly inside one chunk of it.
             for x in 0..self.rret_calls.len() {
                 let ci = self.rret_calls[x];
                 let s = self.rret_slot[ci as usize];
@@ -1435,6 +1435,9 @@ extend Promoter {
                     }
                     continue;
                 }
+                let mut offs: [u32; 6] = [0; 6];
+                let mut lens: [u32; 6] = [0; 6];
+                let nc = chunk_plan(n, &mut offs, &mut lens);
                 for f in self.fat[s as usize]..self.fat[s as usize + 1] {
                     let fl = self.flds[f as usize];
                     let fb = size_of(fl.ty, self.ptr);
@@ -1442,7 +1445,7 @@ extend Promoter {
                         continue;
                     }
                     let rel = fl.off - doff;
-                    if rel < 0 || rel + fb > n || rel / 8 != (rel + fb - 1) / 8 || is_vec(fl.ty) {
+                    if rel < 0 || rel + fb > n || chunk_containing(&offs, &lens, nc, rel, fb) == NONE || is_vec(fl.ty) {
                         self.cand[s as usize] = false;
                         dropped = true;
                         break;
@@ -2736,17 +2739,20 @@ extend Promoter {
             }
             let lay = (b.pool[(t.b + 3 + q) as usize] & ~AGG) as usize;
             let is_f64_hfa = hfa_f64(b, lay);
-            // The values first, then the stores together (`by_value`: up to four 8-byte chunks).
-            let mut vals: [u32; 4] = [NONE; 4];
-            for c in 0..(n + 7) / 8 {
-                let off = doff + 8 * c;
+            // The values first, then the stores together (`by_value`: up to six power-of-two sub-chunks).
+            let mut offs: [u32; 6] = [0; 6];
+            let mut lens: [u32; 6] = [0; 6];
+            let nc = chunk_plan(n, &mut offs, &mut lens) as usize;
+            let mut vals: [u32; 6] = [NONE; 6];
+            for c in 0..nc {
+                let off = doff + offs[c] as i64;
                 let ct = if is_f64_hfa {
                     T_F64
                 } else {
-                    int_type((n - 8 * c).min(8) as u32)
+                    int_type(lens[c])
                 };
                 let f = self.field_at(s, off, ct);
-                vals[c as usize] = if f != NONE {
+                vals[c] = if f != NONE {
                     let fv = self.value(b, f);
                     self.convert(b, i, fv, self.flds[f as usize].ty, ct)
                 } else {
@@ -2765,10 +2771,8 @@ extend Promoter {
                 dst = self.push(b, i, Inst { op: O_SLOTADDR, ty: T_PTR, aux: 0, a: ns_id, b: VNONE, c: VNONE });
                 self.xpool.push((t.c + q) as u64 << 32 | dst as u64);
             }
-            for c in 0..(n + 7) / 8 {
-                self.xins.push(
-                    (i, Inst { op: O_STORE, ty: T_NONE, aux: 0, a: dst, b: vals[c as usize], c: (8 * c) as u32 }),
-                );
+            for c in 0..nc {
+                self.xins.push((i, Inst { op: O_STORE, ty: T_NONE, aux: 0, a: dst, b: vals[c], c: offs[c] }));
             }
         }
     }
@@ -2785,12 +2789,14 @@ extend Promoter {
         if self.partial[s as usize] && (self.poison_overlaps(s, doff, n) || !self.covered_by_fields(s, doff, n)) {
             return true;
         }
-        let nc = ((n + 7) / 8) as usize;
+        let mut offs: [u32; 6] = [0; 6];
+        let mut lens: [u32; 6] = [0; 6];
+        let nc = chunk_plan(n, &mut offs, &mut lens);
         let f_lo = self.fat[s as usize];
         let f_hi = self.fat[s as usize + 1];
-        let mut need_chunk: [bool; 4] = [false; 4];
-        let mut sole_fld: [u32; 4] = [NONE; 4];
-        let mut multi_fld: [bool; 4] = [false; 4];
+        let mut need_chunk: [bool; 6] = [false; 6];
+        let mut sole_fld: [u32; 6] = [NONE; 6];
+        let mut multi_fld: [bool; 6] = [false; 6];
         for f2 in f_lo..f_hi {
             let fl = self.flds[f2 as usize];
             if !in_range(fl, doff, n, self.ptr) {
@@ -2801,7 +2807,7 @@ extend Promoter {
             if self.cur[f2 as usize] != NONE {
                 return false;
             }
-            let ch = ((fl.off - doff) / 8) as usize;
+            let ch = chunk_containing(&offs, &lens, nc, fl.off - doff, size_of(fl.ty, self.ptr)) as usize;
             need_chunk[ch] = true;
             if sole_fld[ch] == NONE && !multi_fld[ch] {
                 sole_fld[ch] = f2;
@@ -2825,14 +2831,14 @@ extend Promoter {
             self.xpool.push((t.c + np) as u64 << 32 | rdst as u64);
         }
         let at = i + 1;
-        let mut chunk_v: [u32; 4] = [NONE; 4];
-        let mut chunk_ty: [u8; 4] = [T_NONE; 4];
+        let mut chunk_v: [u32; 6] = [NONE; 6];
+        let mut chunk_ty: [u8; 6] = [T_NONE; 6];
         // Emit all chunk loads consecutively first right after `i` so `place::result_loads` matches them.
-        for c in 0..nc {
+        for c in 0..nc as usize {
             if !need_chunk[c] {
                 continue;
             }
-            let cs = (n - 8 * c as i64).min(8) as u32;
+            let cs = lens[c];
             let mut lty = if is_f64_hfa {
                 T_F64
             } else {
@@ -2841,14 +2847,14 @@ extend Promoter {
             let sf = sole_fld[c];
             if !is_f64_hfa && sf != NONE {
                 let fl = self.flds[sf as usize];
-                if fl.off - doff == 8 * c as i64 && size_of(fl.ty, self.ptr) == cs as i64 && (fl.ty == T_PTR || is_int(
+                if fl.off - doff == offs[c] as i64 && size_of(fl.ty, self.ptr) == cs as i64 && (fl.ty == T_PTR || is_int(
                     fl.ty,
                 )) {
                     lty = fl.ty;
                 }
             }
             chunk_ty[c] = lty;
-            chunk_v[c] = self.push(b, at, Inst { op: O_LOAD, ty: lty, aux: 0, a: rdst, b: VNONE, c: (8 * c) as u32 });
+            chunk_v[c] = self.push(b, at, Inst { op: O_LOAD, ty: lty, aux: 0, a: rdst, b: VNONE, c: offs[c] });
         }
         // Extract each promoted field from its chunk load and bind it in SSA.
         for f2 in f_lo..f_hi {
@@ -2857,12 +2863,12 @@ extend Promoter {
                 continue;
             }
             let rel = fl.off - doff;
-            let c = (rel / 8) as usize;
+            let fb = size_of(fl.ty, self.ptr);
+            let c = chunk_containing(&offs, &lens, nc, rel, fb) as usize;
             let cty = chunk_ty[c];
             let cv = chunk_v[c];
-            let sub = rel - 8 * c as i64;
-            let fb = size_of(fl.ty, self.ptr);
-            let cs = (n - 8 * c as i64).min(8);
+            let sub = rel - offs[c] as i64;
+            let cs = lens[c] as i64;
             if sub == 0 && fb == cs {
                 let v = self.convert(b, at, cv, cty, fl.ty);
                 self.set(f2, v);
@@ -3510,6 +3516,69 @@ const fn fill_const(ty: u8, byte: u64, ptr: u32) Inst {
         return Inst { op: O_FCONST, ty: ty, aux: 0, a: x as u32, b: (x >> 32) as u32, c: VNONE };
     }
     return Inst { op: NO_CONST, ty: T_NONE, aux: 0, a: 0, b: 0, c: 0 };
+}
+
+// Partition an aggregate of `n` bytes (1..=32) into power-of-two sub-chunks (full 8-byte chunks, then
+// greedy 4/2/1 tail chunks). Returns the chunk count (at most 6).
+const fn chunk_plan(n: i64, offs: &mut [u32; 6], lens: &mut [u32; 6]) u32 {
+    if n <= 0 || n > 32 {
+        return 0;
+    }
+    let mut off: u32 = 0;
+    let mut rem = n as u32;
+    let mut nc: u32 = 0;
+    while rem >= 8 && nc < 6 {
+        offs[nc as usize] = off;
+        lens[nc as usize] = 8;
+        off += 8;
+        rem -= 8;
+        nc += 1;
+    }
+    if rem >= 4 && nc < 6 {
+        offs[nc as usize] = off;
+        lens[nc as usize] = 4;
+        off += 4;
+        rem -= 4;
+        nc += 1;
+    }
+    if rem >= 2 && nc < 6 {
+        offs[nc as usize] = off;
+        lens[nc as usize] = 2;
+        off += 2;
+        rem -= 2;
+        nc += 1;
+    }
+    if rem >= 1 && nc < 6 {
+        offs[nc as usize] = off;
+        lens[nc as usize] = 1;
+        nc += 1;
+    }
+    return nc;
+}
+
+// Index of the chunk in `chunk_plan` matching `(off, sz)` exactly, or NONE.
+const fn find_chunk(offs: &[u32; 6], lens: &[u32; 6], nc: u32, off: i64, sz: i64) u32 {
+    for c in 0..nc {
+        if offs[c as usize] as i64 == off && lens[c as usize] as i64 == sz {
+            return c;
+        }
+    }
+    return NONE;
+}
+
+// Index of the chunk in `chunk_plan` that contains `[rel .. rel + fb)` completely, or NONE.
+const fn chunk_containing(offs: &[u32; 6], lens: &[u32; 6], nc: u32, rel: i64, fb: i64) u32 {
+    if rel < 0 || fb <= 0 {
+        return NONE;
+    }
+    for c in 0..nc {
+        let co = offs[c as usize] as i64;
+        let cl = lens[c as usize] as i64;
+        if rel >= co && rel + fb <= co + cl {
+            return c;
+        }
+    }
+    return NONE;
 }
 
 // A constant of scalar type `ty` (an integer, a pointer or a float) of bits `x`.

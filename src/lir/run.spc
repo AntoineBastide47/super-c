@@ -297,7 +297,7 @@ extend Run {
             let f = hd.flags[k - held as usize];
             shape[k] = (f & HELD_SHAPE) != 0;
             pre_insts.push(hd.pre_insts[k - held as usize]);
-            ok[k] = if (f & HELD_OK) != 0 {
+            ok[k] = if (f & HELD_OK) != 0 && il::blocks_contiguous(&bodies[k]) {
                 il::facts(&bodies[k], cf.inline) | sole[k] as u8 * il::IL_SOLE
             } else {
                 0u8
@@ -650,8 +650,9 @@ extend Run {
         } else {
             r.cf.inline
         };
+        let c_always = r.bsym[j as usize] != NONE && p.syms[r.bsym[j as usize] as usize].always;
         let acyc1 = sc.o.known_acyclic();
-        let inlined = sc.il.run(p, &rd, &r.level, &r.unit, j, r.sole[j as usize], acyc1, inl_bu, b);
+        let inlined = sc.il.run(p, &rd, &r.level, &r.unit, j, r.sole[j as usize], c_always, acyc1, inl_bu, b);
         if rep_on {
             drain_inline(p, fn_name, &mut sc.il.events, &mut rep_batch);
         }
@@ -695,7 +696,7 @@ extend Run {
             };
             sc.il.events.truncate(0);
             let acyc2 = sc.o.known_acyclic();
-            let more = sc.il.run(p, &rd, &r.level, &r.unit, j, r.sole[j as usize], acyc2, inl_bu, b);
+            let more = sc.il.run(p, &rd, &r.level, &r.unit, j, r.sole[j as usize], c_always, acyc2, inl_bu, b);
             if rep_on {
                 drain_inline(p, fn_name, &mut sc.il.events, &mut rep_batch);
             }
@@ -723,7 +724,7 @@ extend Run {
                 null
             };
             sc.il.events.truncate(0);
-            let more = sc.il.run(p, &rd, &r.level, &r.unit, j, r.sole[j as usize], known_acyc, inl_bu, b);
+            let more = sc.il.run(p, &rd, &r.level, &r.unit, j, r.sole[j as usize], c_always, known_acyc, inl_bu, b);
             if rep_on {
                 drain_inline(p, fn_name, &mut sc.il.events, &mut rep_batch);
             }
@@ -1082,7 +1083,7 @@ extend Run {
         };
         // An `@always_inline` body inlines whatever its size, as does one whose call is its only reference.
         let pgo_fit = r.pgo_hot != 0 && il::bounded_pgo(check_b, r.cf.inline);
-        let facts = if fits && (il::bounded(check_b, r.cf.inline) || pgo_fit || r.always[j as usize] || r.sole[j as usize]) {
+        let facts = if fits && il::blocks_contiguous(check_b) && (il::bounded(check_b, r.cf.inline) || pgo_fit || r.always[j as usize] || r.sole[j as usize]) {
             il::facts(check_b, r.cf.inline) | r.sole[j as usize] as u8 * il::IL_SOLE
         } else {
             0u8
@@ -2260,62 +2261,65 @@ fn pre_rare_callees(
             continue;
         }
     }
-    // Single pass for address-taken / variadic call disqualifiers + per-block panic flag.
-    let mut blk_cold = Vector::<bool>::new();
+    // Single pass over bodies for address-taken / variadic disqualifiers and candidate warm call edges,
+    // followed by up to 3 lightweight edge-list cascade rounds.
     let mut seen_call = Vector::<bool>::new();
     let mut warm_call = Vector::<bool>::new();
     fill(&mut seen_call, ns, false);
     fill(&mut warm_call, ns, false);
-    for round in 0..4u32 {
-        if round != 0 {
-            for s in 0..ns {
-                seen_call[s] = false;
-                warm_call[s] = false;
-            }
+    let mut warm_edges = Vector::<u64>::new();
+    let mut idx = order.len();
+    while idx != 0 {
+        idx -= 1;
+        let bi = order[idx] as usize;
+        if bi >= nb {
+            continue;
         }
-        // Walk callers before callees (reverse topological `order`) so coldness cascades in 1-2 rounds.
-        let mut idx = order.len();
-        while idx != 0 {
-            idx -= 1;
-            let bi = order[idx] as usize;
-            if bi >= nb {
-                continue;
-            }
-            let b = &bodies[bi];
-            let caller_own = bsym[bi] != NONE && pk.syms[bsym[bi] as usize].own;
-            let caller_cold = pre_rare[bi];
-            let nbl = b.blocks.len();
-            if round == 0 || !caller_cold {
-                blk_cold.truncate(0);
-                blk_cold.reserve(nbl);
-                for k in 0..nbl {
-                    let bk = b.blocks[k];
-                    let is_panic = bk.len != 0 && b.insts[(bk.start + bk.len - 1) as usize].op == O_PANIC;
-                    blk_cold.push(
-                        caller_cold || (bk.flags & (BLOCK_COLD | BLOCK_UNLIKELY | BLOCK_RARE)) != 0 || is_panic,
-                    );
-                }
-            }
-            for k in 0..nbl {
-                let bk = b.blocks[k];
-                let is_cold = caller_cold || blk_cold[k];
-                for i in bk.start..bk.start + bk.len {
-                    let t = b.insts[i as usize];
-                    if t.op == O_SYMADDR {
-                        bad[b.syms[t.a as usize] as usize] = true;
-                    } else if t.op == O_CALL {
-                        let cs = b.syms[t.a as usize] as usize;
-                        if caller_own && !(pk.syms[cs].own && pk.syms[cs].linkage == SL_LOCAL) {
+        let b = &bodies[bi];
+        if b.syms.len() == 0 {
+            continue;
+        }
+        let caller_own = bsym[bi] != NONE && pk.syms[bsym[bi] as usize].own;
+        let caller_cold = pre_rare[bi];
+        let nbl = b.blocks.len();
+        for k in 0..nbl {
+            let bk = b.blocks[k];
+            let is_panic = bk.len != 0 && b.insts[(bk.start + bk.len - 1) as usize].op == O_PANIC;
+            let is_cold = caller_cold || (bk.flags & (BLOCK_COLD | BLOCK_UNLIKELY | BLOCK_RARE)) != 0 || is_panic;
+            for i in bk.start..bk.start + bk.len {
+                let t = b.insts[i as usize];
+                if t.op == O_SYMADDR {
+                    bad[b.syms[t.a as usize] as usize] = true;
+                } else if t.op == O_CALL {
+                    let cs = b.syms[t.a as usize] as usize;
+                    if caller_own && !(pk.syms[cs].own && pk.syms[cs].linkage == SL_LOCAL) {
+                        bad[cs] = true;
+                    } else {
+                        seen_call[cs] = true;
+                        if (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 {
                             bad[cs] = true;
-                        } else {
-                            seen_call[cs] = true;
-                            if (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 {
-                                bad[cs] = true;
-                            } else if !is_cold {
-                                warm_call[cs] = true;
+                        } else if !is_cold {
+                            warm_call[cs] = true;
+                            if !bad[cs] {
+                                warm_edges.push(bi as u64 << 32 | cs as u64);
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+    for round in 0..4u32 {
+        if round != 0 {
+            for s in 0..ns {
+                warm_call[s] = false;
+            }
+            for e in 0..warm_edges.len() {
+                let edge = warm_edges[e];
+                let bi = (edge >> 32) as usize;
+                let cs = (edge & 0xFFFFFFFF) as usize;
+                if !pre_rare[bi] {
+                    warm_call[cs] = true;
                 }
             }
         }
