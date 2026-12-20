@@ -1426,8 +1426,6 @@ extend Gen {
                     return self.refuse("a call passes an aggregate whose C class is unknown");
                 }
                 need = self.call_bytes(t);
-            } else if t.op == O_MULO && t.ty == T_I64 {
-                need = 16;
             } else if t.op == O_JMP || t.op == O_BR || t.op == O_SWITCH {
                 // An edge passing several memory values goes through the area.
                 b.succ_edges(t, &mut self.succ);
@@ -2964,33 +2962,103 @@ extend Gen {
     }
 
     // Copy `n` bytes from `sl + soff` to `dl + doff` (both locals holding addresses).
-    fn copy_mem(self: &mut Self, dl: u32, doff: u32, sl: u32, soff: u32, n: u32) {
-        let mut k: u32 = 0;
-        while self.simd && k + 16 <= n {
-            self.c.local(w::LOCAL_GET, dl);
-            self.c.local(w::LOCAL_GET, sl);
+    fn copy_chunk_load(self: &mut Self, kind: u8, off: u32) {
+        if kind == T_NONE {
             self.sop(w::V128_LOAD);
-            self.c.memarg(0, soff + k);
+            self.c.memarg(0, off);
+        } else {
+            self.load_al(kind, off, 0);
+        }
+    }
+
+    fn copy_chunk_store(self: &mut Self, kind: u8, off: u32) {
+        if kind == T_NONE {
             self.sop(w::V128_STORE);
-            self.c.memarg(0, doff + k);
-            k += 16;
+            self.c.memarg(0, off);
+        } else {
+            self.store_al(kind, off, 0);
         }
-        while k + 8 <= n {
-            self.c.local(w::LOCAL_GET, dl);
-            self.c.local(w::LOCAL_GET, sl);
-            self.load_al(T_I64, soff + k, 0);
-            self.store_al(T_I64, doff + k, 0);
-            k += 8;
+    }
+
+    fn copy_mem(self: &mut Self, dl: u32, doff: u32, sl: u32, soff: u32, n: u32) {
+        self.copy_mem_ex(dl, doff, sl, soff, n, false);
+    }
+
+    // Copy `n` bytes from `sl + soff` to `dl + doff` using SIMD128/scalar chunks with overlapping tails.
+    // When `overlap` is true, loads every chunk onto the Wasm value stack before any store (exact memmove).
+    fn copy_mem_ex(self: &mut Self, dl: u32, doff: u32, sl: u32, soff: u32, n: u32, overlap: bool) {
+        if n == 0 {
+            return;
         }
-        let tail: []u8 = [T_I32, T_I16, T_I8];
-        let size: []u32 = [4, 2, 1];
-        for q in 0..3usize {
-            if k + size[q] <= n {
+        let mut offs: [u32; 10] = [0; 10];
+        let mut kinds: [u8; 10] = [0; 10];
+        let mut m: usize = 0;
+        if self.simd && n >= 16 {
+            let mut k: u32 = 0;
+            while k + 16 <= n && m < 10 {
+                offs[m] = k;
+                kinds[m] = T_NONE;
+                m += 1;
+                k += 16;
+            }
+            if k < n && m < 10 {
+                offs[m] = n - 16;
+                kinds[m] = T_NONE;
+                m += 1;
+            }
+        } else if n >= 8 {
+            let mut k: u32 = 0;
+            while k + 8 <= n && m < 10 {
+                offs[m] = k;
+                kinds[m] = T_I64;
+                m += 1;
+                k += 8;
+            }
+            if k < n && m < 10 {
+                offs[m] = n - 8;
+                kinds[m] = T_I64;
+                m += 1;
+            }
+        } else if n >= 4 {
+            offs[0] = 0;
+            kinds[0] = T_I32;
+            m = 1;
+            if n > 4 {
+                offs[1] = n - 4;
+                kinds[1] = T_I32;
+                m = 2;
+            }
+        } else {
+            let mut k: u32 = 0;
+            if n >= 2 {
+                offs[m] = 0;
+                kinds[m] = T_I16;
+                m += 1;
+                k = 2;
+            }
+            if k < n {
+                offs[m] = k;
+                kinds[m] = T_I8;
+                m += 1;
+            }
+        }
+        if overlap {
+            for q in 0..m {
                 self.c.local(w::LOCAL_GET, dl);
                 self.c.local(w::LOCAL_GET, sl);
-                self.load_al(tail[q], soff + k, 0);
-                self.store_al(tail[q], doff + k, 0);
-                k += size[q];
+                self.copy_chunk_load(kinds[q], soff + offs[q]);
+            }
+            let mut q = m;
+            while q > 0 {
+                q -= 1;
+                self.copy_chunk_store(kinds[q], doff + offs[q]);
+            }
+        } else {
+            for q in 0..m {
+                self.c.local(w::LOCAL_GET, dl);
+                self.c.local(w::LOCAL_GET, sl);
+                self.copy_chunk_load(kinds[q], soff + offs[q]);
+                self.copy_chunk_store(kinds[q], doff + offs[q]);
             }
         }
     }
@@ -3335,15 +3403,16 @@ extend Gen {
         }
         if op == O_MEMCPY || op == O_MEMSET {
             let mut n: u64 = 0;
+            let overlap = op == O_MEMCPY && t.aux == MEM_OVERLAP;
             let lim: u64 = ast::pick(self.simd, 128u64, 64u64);
-            if self.const_of(t.c, &mut n) && n > 0 && n <= lim && (op == O_MEMSET || t.aux != MEM_OVERLAP) {
+            if self.const_of(t.c, &mut n) && n > 0 && n <= lim {
                 let nu = n as u32;
                 let (dl, doff) = self.mem_base(t.a, nu);
                 if op == O_MEMSET {
                     self.fill_mem(dl, doff, t.b, nu);
                 } else {
                     let (sl, soff) = self.mem_base(t.b, nu);
-                    self.copy_mem(dl, doff, sl, soff, nu);
+                    self.copy_mem_ex(dl, doff, sl, soff, nu, overlap);
                 }
                 return true;
             }
@@ -3946,7 +4015,8 @@ extend Gen {
         return true;
     }
 
-    // A checked 64-bit product through compiler-rt: `__mulodi4` (signed), or the high word of `__multi3`.
+    // Inline checked 64-bit product with a fast 32-bit range check (zero calls, zero shadow-stack
+    // traffic) and exact trap-free division check on the rare wide path.
     fn mulo64(self: &mut Self, i: u32, t: Inst, signed: bool, fx: u32, fl: u32) bool {
         if fl == NONE {
             if self.local_of[i as usize] != NONE {
@@ -3957,43 +4027,100 @@ extend Gen {
             }
             return true;
         }
-        let area = 0u32;
+        let la = self.local_for(t.a, self.plain_local(t.a));
+        let lb = self.local_for(t.b, self.plain_local(t.b));
+        let dst = self.local_of[i as usize];
+        let lp = if dst != NONE && dst != la && dst != lb {
+            dst
+        } else {
+            self.tmp(w::I64)
+        };
+        self.c.local(w::LOCAL_GET, la);
+        self.c.local(w::LOCAL_GET, lb);
+        self.c.op(w::I64_MUL);
+        self.c.local(w::LOCAL_SET, lp);
         if signed {
-            self.get(t.a);
-            self.get(t.b);
-            self.c.local(w::LOCAL_GET, self.fp);
-            if area != 0 {
-                self.c.i32_const(area as i32);
-                self.c.op(w::I32_ADD);
-            }
-            self.call_rt("__mulodi4", [w::I64, w::I64, w::I32], [w::I64]);
-            self.put(i);
-            self.c.local(w::LOCAL_GET, self.fp);
-            self.load_op(T_I32, area);
+            // If both operands fit in signed i32, |a * b| <= 2^62 < 2^63: overflow is impossible.
+            self.c.local(w::LOCAL_GET, la);
+            self.c.i64_const(32);
+            self.c.op(w::I64_SHL);
+            self.c.i64_const(32);
+            self.c.op(w::I64_SHR_S);
+            self.c.local(w::LOCAL_GET, la);
+            self.c.op(w::I64_XOR);
+            self.c.local(w::LOCAL_GET, lb);
+            self.c.i64_const(32);
+            self.c.op(w::I64_SHL);
+            self.c.i64_const(32);
+            self.c.op(w::I64_SHR_S);
+            self.c.local(w::LOCAL_GET, lb);
+            self.c.op(w::I64_XOR);
+            self.c.op(w::I64_OR);
+            self.c.op(w::I64_EQZ);
+            self.open_if();
+            self.c.op(w::I32);
             self.c.i32_const(0);
-            self.c.op(w::I32_NE);
-            self.c.local(w::LOCAL_SET, fl);
-            self.value_write(fx);
-            return true;
+            self.c.op(w::ELSE);
+            self.c.local(w::LOCAL_GET, la);
+            self.c.op(w::I64_EQZ);
+            self.open_if();
+            self.c.op(w::I32);
+            self.c.i32_const(0);
+            self.c.op(w::ELSE);
+            self.c.local(w::LOCAL_GET, la);
+            self.c.i64_const(-1);
+            self.c.op(w::I64_EQ);
+            self.c.local(w::LOCAL_GET, lb);
+            self.c.i64_const(i64::MIN);
+            self.c.op(w::I64_EQ);
+            self.c.op(w::I32_AND);
+            self.open_if();
+            self.c.op(w::I32);
+            self.c.i32_const(1);
+            self.c.op(w::ELSE);
+            self.c.local(w::LOCAL_GET, lp);
+            self.c.local(w::LOCAL_GET, la);
+            self.c.op(w::I64_DIV_S);
+            self.c.local(w::LOCAL_GET, lb);
+            self.c.op(w::I64_NE);
+            self.c.op(w::END);
+            self.c.op(w::END);
+            self.c.op(w::END);
+        } else {
+            // If both operands fit in u32, a * b <= (2^32 - 1)^2 < 2^64: overflow is impossible.
+            self.c.local(w::LOCAL_GET, la);
+            self.c.local(w::LOCAL_GET, lb);
+            self.c.op(w::I64_OR);
+            self.c.i64_const(32);
+            self.c.op(w::I64_SHR_U);
+            self.c.op(w::I64_EQZ);
+            self.open_if();
+            self.c.op(w::I32);
+            self.c.i32_const(0);
+            self.c.op(w::ELSE);
+            self.c.local(w::LOCAL_GET, la);
+            self.c.op(w::I64_EQZ);
+            self.open_if();
+            self.c.op(w::I32);
+            self.c.i32_const(0);
+            self.c.op(w::ELSE);
+            self.c.local(w::LOCAL_GET, lp);
+            self.c.local(w::LOCAL_GET, la);
+            self.c.op(w::I64_DIV_U);
+            self.c.local(w::LOCAL_GET, lb);
+            self.c.op(w::I64_NE);
+            self.c.op(w::END);
+            self.c.op(w::END);
         }
-        self.c.local(w::LOCAL_GET, self.fp);
-        self.get(t.a);
-        self.c.i64_const(0);
-        self.get(t.b);
-        self.c.i64_const(0);
-        self.call_rt("__multi3", [w::I32, w::I64, w::I64, w::I64, w::I64], []);
-        if self.local_of[i as usize] != NONE {
-            self.c.local(w::LOCAL_GET, self.fp);
-            self.load_op(T_I64, area);
-            self.c.local(w::LOCAL_SET, self.local_of[i as usize]);
-            self.value_write(i);
-        }
-        self.c.local(w::LOCAL_GET, self.fp);
-        self.load_op(T_I64, area + 8);
-        self.c.i64_const(0);
-        self.c.op(w::I64_NE);
         self.c.local(w::LOCAL_SET, fl);
         self.value_write(fx);
+        if dst != NONE {
+            if lp != dst {
+                self.c.local(w::LOCAL_GET, lp);
+                self.c.local(w::LOCAL_SET, dst);
+            }
+            self.value_write(i);
+        }
         return true;
     }
 

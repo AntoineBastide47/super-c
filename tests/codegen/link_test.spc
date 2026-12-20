@@ -1198,6 +1198,54 @@ fn wasm_leb_unpad_and_freq_sort_shrinks_and_runs() {
     }
 }
 
+@test
+fn wasm_inline_overlap_copy_runs_under_wasmtime() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        "extern \"C\" {\n    fn memmove(dst: *mut u8, src: *const u8, n: usize) *mut u8;\n}\n@noinline\nfn check_move(n: usize, shift: usize, forward: bool) i32 {\n    let mut buf: [u8; 160] = [0; 160];\n    let mut exp: [u8; 160] = [0; 160];\n    for i in 0..160usize {\n        buf[i] = ((i * 37 + 13) & 0xFF) as u8;\n        exp[i] = buf[i];\n    }\n    let dst_off = if forward { shift } else { 0usize };\n    let src_off = if forward { 0usize } else { shift };\n    for i in 0..n {\n        exp[dst_off + i] = ((src_off + i) * 37 + 13 & 0xFF) as u8;\n    }\n    unsafe {\n        let d = &mut buf[dst_off] as *mut u8;\n        let s = &buf[src_off] as *const u8;\n        switch n {\n            3 => { let _ = memmove(d, s, 3); },\n            7 => { let _ = memmove(d, s, 7); },\n            15 => { let _ = memmove(d, s, 15); },\n            16 => { let _ = memmove(d, s, 16); },\n            24 => { let _ = memmove(d, s, 24); },\n            31 => { let _ = memmove(d, s, 31); },\n            48 => { let _ = memmove(d, s, 48); },\n            63 => { let _ = memmove(d, s, 63); },\n            64 => { let _ = memmove(d, s, 64); },\n            72 => { let _ = memmove(d, s, 72); },\n            127 => { let _ = memmove(d, s, 127); },\n            _ => { let _ = memmove(d, s, 128); },\n        }\n    }\n    for i in 0..160usize {\n        if buf[i] != exp[i] {\n            return (i + 1) as i32;\n        }\n    }\n    return 0;\n}\nfn main(args: Vector<str>) i32 {\n    let _ = args.len();\n    let sizes: [usize; 12] = [3, 7, 15, 16, 24, 31, 48, 63, 64, 72, 127, 128];\n    for s in sizes {\n        let r1 = check_move(s, 1, true);\n        if r1 != 0 { return r1; }\n        let r2 = check_move(s, 1, false);\n        if r2 != 0 { return r2 + 100; }\n        let r3 = check_move(s, 5, true);\n        if r3 != 0 { return r3 + 200; }\n        let r4 = check_move(s, 5, false);\n        if r4 != 0 { return r4 + 300; }\n    }\n    return 0;\n}\n",
+    );
+    let out = format("{}/overlap.wasm", p.dir());
+    let a = format("build main.spc -O2 --target=wasm -o \"{}\"", out.as_str());
+    assert(cli::superc_in(p.dir(), &a).ok(), "wasm overlap build");
+    if cli::run_with("wasmtime --version", null, null, null, "") == 0 {
+        let comp = if ARCH == Arch::X86_64 {
+            "-C compiler=winch "
+        } else {
+            ""
+        };
+        let mut run = format("wasmtime run {}\"{}\"", comp, out.as_str());
+        assert_eq(cli::run_with(run.cstr(), null, null, null, ""), 0);
+    }
+}
+
+@test
+fn wasm_inline_mulo64_runs_under_wasmtime() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        "@noinline\nfn smul(a: i64, b: i64) i32 {\n    let (v, ov) = a.overflowing_mul(b);\n    let _ = v;\n    return if ov { 1 } else { 0 };\n}\n@noinline\nfn umul(a: u64, b: u64) i32 {\n    let (v, ov) = a.overflowing_mul(b);\n    let _ = v;\n    return if ov { 1 } else { 0 };\n}\nfn main(args: Vector<str>) i32 {\n    let _ = args.len();\n    let min64: i64 = i64::MIN;\n    let max64: i64 = i64::MAX;\n    if smul(0, min64) != 0 { return 1; }\n    if smul(min64, 0) != 0 { return 2; }\n    if smul(-1, min64) != 1 { return 3; }\n    if smul(min64, -1) != 1 { return 4; }\n    if smul(-2147483648, -2147483648) != 0 { return 5; }\n    if smul(2147483647, 2147483647) != 0 { return 6; }\n    if smul(-1, -2147483649) != 0 { return 7; }\n    if smul(max64, 2) != 1 { return 8; }\n    if smul(3037000499, 3037000499) != 0 { return 9; }\n    if smul(3037000500, 3037000500) != 1 { return 10; }\n    if umul(0, u64::MAX) != 0 { return 11; }\n    if umul(u64::MAX, 0) != 0 { return 12; }\n    if umul(u64::MAX, 1) != 0 { return 13; }\n    if umul(u64::MAX, 2) != 1 { return 14; }\n    if umul(0xFFFFFFFFu64, 0xFFFFFFFFu64) != 0 { return 15; }\n    if umul(0x100000000u64, 0x100000000u64) != 1 { return 16; }\n    return 0;\n}\n",
+    );
+    let out = format("{}/mulo64.wasm", p.dir());
+    let a = format("build main.spc -O2 --target=wasm -o \"{}\"", out.as_str());
+    assert(cli::superc_in(p.dir(), &a).ok(), "wasm mulo64 build");
+    if cli::run_with("wasmtime --version", null, null, null, "") == 0 {
+        let comp = if ARCH == Arch::X86_64 {
+            "-C compiler=winch "
+        } else {
+            ""
+        };
+        let mut run = format("wasmtime run {}\"{}\"", comp, out.as_str());
+        assert_eq(cli::run_with(run.cstr(), null, null, null, ""), 0);
+    }
+}
+
 // `ElfScratch` / `CoffScratch` reuse across objects emits byte-identical output to fresh writers,
 // ELF `code_order` keeps `.text.hot` / `.text` / `.text.unlikely` ordered independently, and
 // COFF emits `.text$h` / `.text` / `.text$u` buckets cleanly.
