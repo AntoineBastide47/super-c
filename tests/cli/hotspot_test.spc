@@ -949,3 +949,335 @@ fn main() i32 {
         "never emits prefix-sum for non-additive outer-dependent loop",
     );
 }
+
+@test
+fn hotspot_accuracy_regression_guards() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile(
+        "acc.spc",
+        M"(const MAX_DEPTH: u32 = 8;
+
+// 1. Recursive function with trivial `Vector::len()` inside nested loop: must NEVER emit
+// `hoist-invariant-call` or fake order reduction.
+fn rec_with_vec_len(segs: &Vector<i64>, depth: u32) i64 {
+    if depth >= MAX_DEPTH {
+        return 0;
+    }
+    let mut tot: i64 = 0;
+    for i in 0..segs.len() {
+        for j in 0..segs.len() {
+            tot += segs[i] + segs[j];
+        }
+    }
+    return tot + rec_with_vec_len(segs, depth + 1);
+}
+
+// 2. Depth-capped branching recursion with literal upper guard (`depth > 8`) -> bounded O(1).
+fn walk_lit_cap(x: i64, depth: u32) i64 {
+    if depth > 8 || x <= 0 {
+        return x;
+    }
+    return walk_lit_cap(x - 1, depth + 1) + walk_lit_cap(x - 2, depth + 1);
+}
+
+// 3. Depth-capped branching recursion with named `const` (`depth >= MAX_DEPTH`) -> bounded O(1).
+fn walk_const_cap(x: i64, depth: u32) i64 {
+    if depth >= MAX_DEPTH || x <= 0 {
+        return x;
+    }
+    return walk_const_cap(x - 1, depth + 1) + walk_const_cap(x - 2, depth + 1);
+}
+
+// 4. Multi-arg structural walker with downward fuel (`depth == 0` / `depth > 0`) -> bounded O(1).
+fn walk_down_fuel(a: i64, b: i64, depth: u32) i64 {
+    if depth == 0 {
+        return a + b;
+    }
+    return walk_down_fuel(a, b, depth - 1) + walk_down_fuel(b, a, depth - 1);
+}
+
+fn walk_gt0_fuel(a: i64, b: i64, depth: u32) i64 {
+    if depth > 0 {
+        return walk_gt0_fuel(a, b, depth - 1) + walk_gt0_fuel(b, a, depth - 1);
+    }
+    return a + b;
+}
+
+// 5. Constant-guarded `1 << cl` loop (`cl <= 8`) -> O(1), NOT O(2^n).
+fn bounded_shift_loop(cl: u32) i64 {
+    if cl > 8 {
+        return 0;
+    }
+    let mut acc: i64 = 0;
+    for r in 0..(1u64 << cl) {
+        acc += r as i64;
+    }
+    return acc;
+}
+
+// 6. `str::contains` inside a loop -> must NEVER suggest `index-linear-lookup`.
+fn str_substr_scan(items: &Vector<String>) i64 {
+    let mut hits: i64 = 0;
+    for i in 0..items.len() {
+        if items.at(i).as_str().contains("needle") {
+            hits += 1;
+        }
+    }
+    return hits;
+}
+
+// 7. Fixed-width `u128` comparison/shift in loop -> must NEVER suggest `index-linear-lookup`.
+fn u128_in_loop(xs: &Vector<u128>) u64 {
+    let mut acc: u64 = 0;
+    let lim: u128 = 1000;
+    for i in 0..xs.len() {
+        let v = xs[i];
+        if v >= lim {
+            acc += (v >> 64) as u64;
+        }
+    }
+    return acc;
+}
+
+// 8. Preallocate soundness guards: inner-declared vec, cleared scratch vec, and custom `.push()`.
+struct Bucket {
+    total: i64,
+}
+extend Bucket {
+    fn push(self: &mut Self, x: i64) {
+        self.total += x;
+    }
+}
+
+fn inner_declared_vec(n: usize) usize {
+    let mut tot: usize = 0;
+    for i in 0..n {
+        let mut tmp = Vector::<usize>::new();
+        tmp.push(i);
+        tot += tmp.len();
+    }
+    return tot;
+}
+
+fn cleared_scratch_vec(n: usize) usize {
+    let mut buf = Vector::<usize>::new();
+    let mut tot: usize = 0;
+    for i in 0..n {
+        buf.clear_copy();
+        buf.push(i);
+        tot += buf.len();
+    }
+    return tot;
+}
+
+fn custom_push_type(n: i64) i64 {
+    let mut b = Bucket { total: 0 };
+    for i in 0..n {
+        b.push(i);
+    }
+    return b.total;
+}
+
+// 9. Duplicate lookup on immutable `&Map` -> must suggest `m.get(&k)`, NOT `m.get_mut(&k)`.
+fn immut_double_lookup(m: &Map<i64, i64>, n: i64) i64 {
+    let mut tot: i64 = 0;
+    for i in 0..n {
+        let k = i;
+        if m.contains_key(&k) {
+            if let Some(v) = m.get(&k) {
+                tot += *v;
+            }
+        }
+    }
+    return tot;
+}
+
+// 10. Guarded trapping div/rem, guarded O(1) call, and guarded inner loop must NEVER be hoisted
+// across their `if` guard (hoisting `j % denom` before `if i == target` traps when `denom == 0`).
+const fn guarded_helper(x: i64) i64 {
+    return x * 3 + 1;
+}
+
+fn guarded_hoist_hazards(n: i64, m: i64, target: i64, j: i64, denom: i64) i64 {
+    let mut acc: i64 = 0;
+    for i in 0..n {
+        if i == target {
+            let lane = j % denom;
+            acc += lane + guarded_helper(j);
+            for k in 0..m {
+                acc += k;
+            }
+        }
+    }
+    return acc;
+}
+
+fn main() i32 {
+    let mut segs = Vector::<i64>::new();
+    segs.push(1);
+    let mut items = Vector::<String>::new();
+    items.push(String::from_str("needle"));
+    let mut uxs = Vector::<u128>::new();
+    uxs.push(2000u128);
+    let mut m = Map::<i64, i64>::new();
+    m.insert(1, 7);
+    let r = rec_with_vec_len(&segs, 0) + walk_lit_cap(4, 0) + walk_const_cap(4, 0) + walk_down_fuel(1, 2, 3) + walk_gt0_fuel(1, 2, 3) + bounded_shift_loop(3) + str_substr_scan(&items) + u128_in_loop(&uxs) as i64 + inner_declared_vec(4) as i64 + cleared_scratch_vec(4) as i64 + custom_push_type(4) + immut_double_lookup(&m, 4) + guarded_hoist_hazards(4, 3, 2, 5, 2);
+    return if r > 0 { 0 } else { 1 };
+}
+)",
+    );
+    let root = p.dir();
+
+    let rj = cli::superc_in(root, "hotspot acc.spc --static --top=0 --json");
+    assert(rj.ok(), "hotspot --static --top=0 --json on accuracy fixture succeeds");
+
+    // 1. Recursive function with `Vector::len`: no `hoist-invariant-call`.
+    assert(
+        !rj.out_has(
+            "\"kind\":\"hoist-invariant-call\",\"reduction\":\"order\",\"confidence\":\"exact\",\"function\":\"rec_with_vec_len\"",
+        ),
+        "never emits order hoist-invariant-call on Vector::len in recursive fn",
+    );
+    assert(
+        !rj.out_has("\"function\":\"rec_with_vec_len\",\"file\":\"acc.spc\""),
+        "never suggests hoisting trivial Vector::len in rec_with_vec_len",
+    );
+
+    // 2-4. Constant-depth-capped recursions classify as bounded O(1), NOT exponential.
+    assert(rj.out_has("\"name\":\"walk_lit_cap\""), "walk_lit_cap present in JSON");
+    assert(!rj.out_has("\"kind\":\"exponential-recursion\""), "no exponential-recursion alert on bounded walkers");
+    assert(rj.out_has("\"recursion\":\"bounded\""), "depth-capped walkers report bounded recursion");
+
+    // 5. Constant-guarded `1 << cl` loop is O(1), not O(2^n).
+    assert(
+        !rj.out_has("\"kind\":\"meet-in-the-middle\""),
+        "bounded 1<<cl (cl <= 8) does not trigger O(2^n) meet-in-the-middle",
+    );
+
+    // 6. `str::contains` never emits `index-linear-lookup`.
+    assert(
+        !rj.out_has(
+            "\"kind\":\"index-linear-lookup\",\"reduction\":\"order\",\"confidence\":\"advisory\",\"function\":\"str_substr_scan\"",
+        ),
+        "str::contains never suggests Set/Map indexing",
+    );
+
+    // 7. Fixed-width `u128` never emits `index-linear-lookup`.
+    assert(
+        !rj.out_has(
+            "\"kind\":\"index-linear-lookup\",\"reduction\":\"order\",\"confidence\":\"advisory\",\"function\":\"u128_in_loop\"",
+        ),
+        "u128 comparisons/shifts never suggest Set/Map indexing",
+    );
+
+    // 8. Preallocate soundness guards.
+    assert(
+        !rj.out_has(
+            "\"kind\":\"preallocate-loop\",\"reduction\":\"coefficient\",\"confidence\":\"exact\",\"function\":\"inner_declared_vec\"",
+        ),
+        "never suggests reserve for container declared inside loop",
+    );
+    assert(
+        !rj.out_has(
+            "\"kind\":\"preallocate-loop\",\"reduction\":\"coefficient\",\"confidence\":\"exact\",\"function\":\"cleared_scratch_vec\"",
+        ),
+        "never suggests reserve for scratch container cleared in loop",
+    );
+    assert(
+        !rj.out_has(
+            "\"kind\":\"preallocate-loop\",\"reduction\":\"coefficient\",\"confidence\":\"exact\",\"function\":\"custom_push_type\"",
+        ),
+        "never suggests reserve for non-std custom struct with push()",
+    );
+
+    // 9. Duplicate lookup on immutable `&Map` suggests `m.get(&k)`, not `m.get_mut(&k)`.
+    assert(
+        rj.out_has(
+            "\"kind\":\"dedup-map-lookup\",\"reduction\":\"coefficient\",\"confidence\":\"exact\",\"function\":\"immut_double_lookup\"",
+        ),
+        "detects dedup-map-lookup on immut_double_lookup",
+    );
+    assert(rj.out_has("if let Some(v) = m.get(&k)"), "immutable map dedup suggests m.get(&k)");
+    assert(!rj.out_has("m.get_mut(&k)"), "immutable map dedup does not suggest m.get_mut(&k)");
+
+    // 10. Guarded div/rem, guarded O(1) call, and guarded inner loop must NEVER be hoisted across
+    // their `if` guard (tested even in pre-opt `--profile=debug` mode).
+    let rdbg = cli::superc_in(root, "hotspot acc.spc --static --profile=debug --top=0 --json");
+    assert(rdbg.ok(), "hotspot --static --profile=debug --json on accuracy fixture succeeds");
+    assert(
+        !rdbg.out_has(
+            "\"kind\":\"hoist-invariant-expr\",\"reduction\":\"coefficient\",\"confidence\":\"exact\",\"function\":\"guarded_hoist_hazards\"",
+        ),
+        "never hoists guarded trapping div/rem across branch guard",
+    );
+    assert(
+        !rdbg.out_has(
+            "\"kind\":\"hoist-invariant-call\",\"reduction\":\"coefficient\",\"confidence\":\"exact\",\"function\":\"guarded_hoist_hazards\"",
+        ),
+        "never hoists guarded O(1) call across branch guard",
+    );
+    assert(
+        !rdbg.out_has(
+            "\"kind\":\"hoist-invariant-loop\",\"reduction\":\"order\",\"confidence\":\"exact\",\"function\":\"guarded_hoist_hazards\"",
+        ),
+        "never hoists guarded inner loop across branch guard",
+    );
+}
+
+@test
+fn hotspot_rust_style_suggestions_rendering() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile(
+        "rusty.spc",
+        M"(const fn pure_sum(n: i64) i64 {
+    let mut s: i64 = 0;
+    for i in 0..n {
+        s += i;
+    }
+    return s;
+}
+
+fn hoist_demo(n: i64) i64 {
+    let mut tot: i64 = 0;
+    for i in 0..n {
+        tot += pure_sum(n) + i;
+    }
+    return tot;
+}
+
+fn push_demo(xs: &Vector<i64>) usize {
+    let mut out = Vector::<i64>::new();
+    for i in 0..xs.len() {
+        out.push(xs[i]);
+    }
+    return out.len();
+}
+
+fn main() i32 {
+    let mut v = Vector::<i64>::new();
+    v.push(1);
+    return if hoist_demo(10) + push_demo(&v) as i64 > 0 { 0 } else { 1 };
+}
+)",
+    );
+    let root = p.dir();
+
+    let rs = cli::superc_in(root, "hotspot rusty.spc --static --profile=debug --suggest");
+    assert(rs.ok(), "hotspot --suggest succeeds");
+    assert(rs.out_has("Rewrite Suggestions ("), "keeps suggestions header");
+    assert(rs.out_has("warning[hoist-invariant-call]:"), "order reduction renders as warning[kind]");
+    assert(rs.out_has("help[preallocate-loop]:"), "coeff reduction renders as help[kind]");
+    assert(rs.out_has("--> rusty.spc:"), "renders file:line:col arrow");
+    assert(rs.out_has("^^^"), "renders exact-span caret underline");
+    assert(rs.out_has("---"), "renders enclosing loop secondary underline");
+    assert(rs.out_has("= note: in `hoist_demo`"), "renders structured note");
+    assert(rs.out_has("= help:"), "renders help section");
+    assert(rs.out_has("out.reserve(xs.len());"), "renders concrete reserve diff with real bound");
+    assert(rs.out_has("let _hoisted = pure_sum(n);"), "renders concrete hoist diff");
+}

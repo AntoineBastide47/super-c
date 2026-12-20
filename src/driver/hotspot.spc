@@ -33,6 +33,7 @@ const REC_TREE: u8 = 7;
 const REC_IN_LOOP_CONST: u8 = 8;
 const REC_FACTORIAL: u8 = 9;
 const REC_SUPER_EXP: u8 = 10;
+const REC_BOUNDED: u8 = 11;
 
 const LOOP_LINEAR: u8 = 0;
 const LOOP_CONST: u8 = 1;
@@ -681,6 +682,8 @@ struct RewriteSuggestion {
     fn_idx: usize,
     file: String,
     line: u32,
+    col: u32,
+    span_len: u32,
     loop_line: u32,
     callee_symbol: String,
     before_big_o: String,
@@ -690,7 +693,44 @@ struct RewriteSuggestion {
     runtime_execs: u64,
     summary: String,
     rewrite: String,
+    src_line: String,
+    loop_src_line: String,
+    primary_label: String,
+    loop_label: String,
+    diff_lines: Vector<String>,
     rank_score: u64,
+}
+
+fn clone_suggestion(sg: &RewriteSuggestion) RewriteSuggestion {
+    let mut dl = Vector::<String>::with_capacity(sg.diff_lines.len());
+    for i in 0..sg.diff_lines.len() {
+        dl.push(sg.diff_lines.at(i).clone());
+    }
+    return RewriteSuggestion {
+        kind: sg.kind,
+        reduction: sg.reduction,
+        confidence: sg.confidence,
+        fn_idx: sg.fn_idx,
+        file: sg.file.clone(),
+        line: sg.line,
+        col: sg.col,
+        span_len: sg.span_len,
+        loop_line: sg.loop_line,
+        callee_symbol: sg.callee_symbol.clone(),
+        before_big_o: sg.before_big_o.clone(),
+        after_big_o: sg.after_big_o.clone(),
+        before_full: sg.before_full.clone(),
+        after_full: sg.after_full.clone(),
+        runtime_execs: sg.runtime_execs,
+        summary: sg.summary.clone(),
+        rewrite: sg.rewrite.clone(),
+        src_line: sg.src_line.clone(),
+        loop_src_line: sg.loop_src_line.clone(),
+        primary_label: sg.primary_label.clone(),
+        loop_label: sg.loop_label.clone(),
+        diff_lines: dl,
+        rank_score: sg.rank_score,
+    };
 }
 
 pub(package) struct PostOptFn {
@@ -872,6 +912,9 @@ const fn rec_kind_name(k: u8) str<'static> {
     if k == REC_SUPER_EXP {
         return "super-exponential";
     }
+    if k == REC_BOUNDED {
+        return "bounded";
+    }
     return "none";
 }
 
@@ -885,6 +928,148 @@ const fn span_line(line_starts: &Vector<u32>, src_len: usize, sp: tok::Span) u32
         src_len as u32
     };
     return diag::line_in(line_starts, off);
+}
+
+// Verbatim text of 1-based line `line_no` (without trailing CR/LF).
+fn source_line_text(line_starts: &Vector<u32>, src: str, line_no: u32) String {
+    if line_no == 0 || line_no as usize > line_starts.len() || src.len() == 0 {
+        return String::new();
+    }
+    let ls = line_starts[(line_no - 1) as usize] as usize;
+    if ls >= src.len() {
+        return String::new();
+    }
+    let mut le = if line_no as usize < line_starts.len() {
+        line_starts[line_no as usize] as usize
+    } else {
+        src.len()
+    };
+    if le > src.len() {
+        le = src.len();
+    }
+    while le > ls && (src.byte_at(le - 1) == b'\n' || src.byte_at(le - 1) == b'\r') {
+        le -= 1;
+    }
+    return String::from_str(src.slice(ls, le));
+}
+
+// Leading whitespace prefix (spaces/tabs) of `line`.
+const fn line_leading_ws(line: str) str {
+    let mut i: usize = 0;
+    while i < line.len() && (line.byte_at(i) == b' ' || line.byte_at(i) == b'\t') {
+        i += 1;
+    }
+    return line.slice(0, i);
+}
+
+// 1-based `(col, len)` of `sp` clipped to 1-based `line_no`; falls back to the trimmed content
+// span of `line_no` when `sp` is empty or lies on another line.
+const fn span_col_and_len(line_starts: &Vector<u32>, src: str, line_no: u32, sp: tok::Span) (u32, u32) {
+    if line_no == 0 || line_no as usize > line_starts.len() || src.len() == 0 {
+        return (1u32, 1u32);
+    }
+    let ls = line_starts[(line_no - 1) as usize] as usize;
+    let mut le = if line_no as usize < line_starts.len() {
+        line_starts[line_no as usize] as usize
+    } else {
+        src.len()
+    };
+    if le > src.len() {
+        le = src.len();
+    }
+    while le > ls && (src.byte_at(le - 1) == b'\n' || src.byte_at(le - 1) == b'\r') {
+        le -= 1;
+    }
+    if sp.end > sp.start && sp.start as usize >= ls && sp.start as usize < le {
+        let col = (sp.start as usize - ls + 1) as u32;
+        let end_c = if sp.end as usize <= le {
+            sp.end as usize
+        } else {
+            le
+        };
+        let slen = if end_c > sp.start as usize {
+            (end_c - sp.start as usize) as u32
+        } else {
+            1u32
+        };
+        return (col, slen);
+    }
+    let mut s = ls;
+    while s < le && (src.byte_at(s) == b' ' || src.byte_at(s) == b'\t') {
+        s += 1;
+    }
+    let mut e = le;
+    while e > s && (src.byte_at(e - 1) == b' ' || src.byte_at(e - 1) == b'\t') {
+        e -= 1;
+    }
+    let col = (s - ls + 1) as u32;
+    let slen = if e > s {
+        (e - s) as u32
+    } else {
+        1u32
+    };
+    return (col, slen);
+}
+
+// Replace `[col-1 .. col-1+span_len)` inside `src_line` with `repl`.
+fn replace_span_in_line(src_line: str, col: u32, span_len: u32, repl: str) String {
+    if col == 0 || span_len == 0 {
+        return String::new();
+    }
+    let s = (col - 1) as usize;
+    let e = s + span_len as usize;
+    if s >= src_line.len() || e > src_line.len() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(src_line.len() + repl.len());
+    out.push_str(src_line.slice(0, s));
+    out.push_str(repl);
+    out.push_str(src_line.slice(e, src_line.len()));
+    return out;
+}
+
+// Extract the upper-bound expression from a simple `for <var> in 0..<expr> {` loop header line.
+// Returns empty string when the loop does not start at `0..` or the bound is not a clean single expression.
+fn extract_range_bound_from_line(line: str) String {
+    let idx = line.find(" in 0..");
+    if idx < 0 {
+        return String::new();
+    }
+    let mut s = idx as usize + 7;
+    if s < line.len() && line.byte_at(s) == b'=' {
+        s += 1;
+    }
+    while s < line.len() && line.byte_at(s) == b' ' {
+        s += 1;
+    }
+    let mut e = s;
+    let mut depth: i32 = 0;
+    while e < line.len() {
+        let ch = line.byte_at(e);
+        if ch == b'(' || ch == b'[' {
+            depth += 1;
+        } else if ch == b')' || ch == b']' {
+            depth -= 1;
+            if depth < 0 {
+                break;
+            }
+        } else if depth == 0 && (ch == b'{' || ch == b';') {
+            break;
+        }
+        e += 1;
+    }
+    while e > s && (line.byte_at(e - 1) == b' ' || line.byte_at(e - 1) == b'\t') {
+        e -= 1;
+    }
+    if e <= s || e - s > 40 {
+        return String::new();
+    }
+    let raw = line.slice(s, e);
+    // Reject expressions with `..` or `&&` / `||` / comments.
+    if raw.contains("..") || raw.contains("//") || raw.contains("&&") || raw.contains("||") {
+        return String::new();
+    }
+    return String::from_str(raw);
 }
 
 fn node_ident_str<'a>(a: &ast::Ast, src: str<'a>, id: ast::NodeId) str<'a> {
@@ -1161,6 +1346,65 @@ const fn operand_const_int(b: &ir::CoreBody, src: str, op_id: ir::OperandId, blk
     return false;
 }
 
+// True when `d` is an immutable compile-time `const` declaration (not `static mut` or `extern`).
+const fn def_is_immutable_const(p: &loader::Package, d: ast::DefId) bool {
+    if d.node == ast::NODE_NONE || d.module as usize >= p.modules.len() {
+        return false;
+    }
+    let dn = p.module_ast_const(d.module).at_const(d.node);
+    return dn.kind == ast::NodeKind::NODE_CONST && !dn.as_const_def().is_static_mut && !dn.as_const_def().is_extern;
+}
+
+// True when `op_id` is a named `const` item (`ir::CK_ITEM` or immutable `const` `ir::LS_STATIC_REF`),
+// chasing simple local copies in `blk`.
+const fn operand_is_const_item(p: &loader::Package, b: &ir::CoreBody, op_id: ir::OperandId, blk: u32) bool {
+    if op_id == ir::IR_NONE || op_id as usize >= b.operands_len() {
+        return false;
+    }
+    let op = b.operand(op_id);
+    if op.kind == ir::OP_CONST {
+        return b.constant(op.data).kind == ir::CK_ITEM;
+    }
+    if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
+        let pl = b.place(op.data);
+        if pl.proj_len != 0 {
+            return false;
+        }
+        let loc = pl.base;
+        let ld = b.local(loc);
+        if ld.storage == ir::LS_STATIC_REF && def_is_immutable_const(p, ld.item) {
+            return true;
+        }
+        let bk = b.block(blk);
+        let mut k = bk.stmt_len;
+        while k > 0 {
+            k -= 1;
+            let st = b.stmt(bk.stmt_start + k);
+            if st.kind == ir::ST_ASSIGN {
+                let dpl = b.place(st.place);
+                if dpl.proj_len == 0 && dpl.base == loc {
+                    let rv = b.rvalue(st.rvalue);
+                    if rv.kind == ir::RV_USE || rv.kind == ir::RV_CAST {
+                        let inner = b.operand(rv.a);
+                        if inner.kind == ir::OP_CONST {
+                            return b.constant(inner.data).kind == ir::CK_ITEM;
+                        }
+                        if inner.kind == ir::OP_COPY || inner.kind == ir::OP_MOVE {
+                            let ipl = b.place(inner.data);
+                            if ipl.proj_len == 0 {
+                                let ild = b.local(ipl.base);
+                                return ild.storage == ir::LS_STATIC_REF && def_is_immutable_const(p, ild.item);
+                            }
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 // Find a constant initial assignment to `local` in predecessor blocks outside `members`.
 const fn find_const_init_before_loop(
     b: &ir::CoreBody,
@@ -1313,6 +1557,49 @@ fn trace_local_source_outside(b: &ir::CoreBody, loc: ir::LocalId, members: &Vect
     return loc;
 }
 
+// True when `loc` has a constant upper-bound guard (`loc > K`, `loc >= K`, `K < loc`, `K <= loc`,
+// `loc < K`, or `loc <= K` with `1 <= K <= 16`) in a block outside `members`, bounding `1 << loc`
+// to a compile-time constant (e.g. `if cl > 8 { return 0; } for r in 0..1u64 << cl`).
+fn local_has_const_upper_bound(b: &ir::CoreBody, src: str, loc: ir::LocalId, members: &Vector<bool>, out_max: &mut u64) bool {
+    if loc == ir::IR_NONE || loc as usize >= b.locals_len() {
+        return false;
+    }
+    let nb = b.blocks_len();
+    for blk in 0..nb {
+        if members[blk] {
+            continue;
+        }
+        let bk = b.block(blk as u32);
+        for k in 0..bk.stmt_len {
+            let st = b.stmt(bk.stmt_start + k);
+            if st.kind != ir::ST_ASSIGN {
+                continue;
+            }
+            let rv = b.rvalue(st.rvalue);
+            if rv.kind != ir::RV_BINARY {
+                continue;
+            }
+            let is_gt = rv.c == tt::TokenType::GreaterThan as u8 || rv.c == tt::TokenType::GreaterThanEqual as u8;
+            let is_lt = rv.c == tt::TokenType::LessThan as u8 || rv.c == tt::TokenType::LessThanEqual as u8;
+            if !is_gt && !is_lt {
+                continue;
+            }
+            let la = unwrap_local_in_block(b, rv.a, blk as u32, 0);
+            let lb = unwrap_local_in_block(b, rv.b, blk as u32, 0);
+            let mut c: i64 = 0;
+            if la == loc && operand_const_int(b, src, rv.b, blk as u32, &mut c) && c >= 1 && c <= 16 {
+                *out_max = c as u64;
+                return true;
+            }
+            if lb == loc && operand_const_int(b, src, rv.a, blk as u32, &mut c) && c >= 1 && c <= 16 {
+                *out_max = c as u64;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Detect whether `loc` is defined as `c << var` (returns 2 for LOOP_EXP2) or `c << K` (returns 1
 // with `*out_const = c << K`), searching `header` and blocks outside `members`.
 fn local_is_pow2_shift(
@@ -1377,6 +1664,17 @@ fn local_is_pow2_shift(
                     if exp_loc != ir::IR_NONE {
                         let root_exp = trace_local_source_outside(b, exp_loc, members, 0);
                         if !written[root_exp as usize] || blk as u32 == header && !written[exp_loc as usize] {
+                            let mut max_k: u64 = 0;
+                            if local_has_const_upper_bound(b, src, root_exp, members, &mut max_k) || exp_loc != root_exp && local_has_const_upper_bound(
+                                b,
+                                src,
+                                exp_loc,
+                                members,
+                                &mut max_k,
+                            ) {
+                                *out_const = lhs_c as u64 << max_k;
+                                return 1;
+                            }
                             return 2;
                         }
                     }
@@ -1841,7 +2139,7 @@ fn classify_loop(b: &ir::CoreBody, src: str, lp: &mut LoopInfo, preds_off: &Vect
     lp.const_trips = 0;
 }
 
-fn analyze_body(b: &ir::CoreBody, src: str, line_starts: &Vector<u32>, fn_line: u32) BodyAnalysis {
+fn analyze_body(b: &ir::CoreBody, src: str, line_starts: &Vector<u32>, fn_line: u32, fixed_width_int: bool) BodyAnalysis {
     let nb = b.blocks_len();
     let mut succ_off = Vector::<u32>::with_capacity(nb + 1);
     let mut succs = Vector::<u32>::new();
@@ -2046,9 +2344,16 @@ fn analyze_body(b: &ir::CoreBody, src: str, line_starts: &Vector<u32>, fn_line: 
         }
     }
 
-    // Classify each natural loop.
+    // Classify each natural loop. Fixed-width integer operations in `std/int.spc` (`UInt<BITS>`,
+    // `Int<BITS>`) loop over compile-time limb counts (`BITS / 64`), which are O(1).
     for li in 0..loops.len() {
-        classify_loop(b, src, loops.index_mut(li), &preds_off, &preds);
+        if fixed_width_int {
+            let lp = loops.index_mut(li);
+            lp.kind = LOOP_CONST;
+            lp.const_trips = 4;
+        } else {
+            classify_loop(b, src, loops.index_mut(li), &preds_off, &preds);
+        }
     }
 
     // Compute per-block depth, symbolic multiplier, static op count, and source line.
@@ -2356,23 +2661,127 @@ fn trace_call_arg_pattern(
     *out_base = cur;
 }
 
-// True when a recursive call at `blk` passes a stepped scalar parameter (e.g. `n - 1`, `n - 2`,
-// `i + 1`). Distinguishes exponential scalar recurrences (`fib(n-1) + fib(n-2)`) from AST/tree
-// traversals (`walk(node.left) + walk(node.right)`).
-fn call_arg_is_stepped_scalar(b: &ir::CoreBody, src: str, ba: &BodyAnalysis, blk: u32) bool {
-    let t = b.block(blk).term;
-    if t.kind != ir::TM_CALL || t.args_len == 0 {
+// True when `param_loc` has a constant upper-bound guard (`depth > K` / `depth >= K`, `1 <= K <= 64`)
+// True when `param_loc` has a constant/named-const upper guard (`depth > K`, `depth >= K`,
+// `depth < K`, `depth <= K`, or `depth >= max_depth` for a depth/fuel parameter) anywhere in `b`,
+// capping upward-counting recursion (`depth + 1`) to O(1) levels. Returns `K` (or 8 for named const) or 0.
+fn param_has_const_upper_guard(p: &loader::Package, b: &ir::CoreBody, src: str, param_loc: ir::LocalId) u64 {
+    if param_loc < 1 || param_loc > b.args {
+        return 0;
+    }
+    let pnm = local_name_text(b, src, param_loc);
+    let is_fuel_nm = pnm.len() != 0 && is_depth_fuel_name(&pnm);
+    let nb = b.blocks_len();
+    for blk in 0..nb {
+        let bk = b.block(blk as u32);
+        for k in 0..bk.stmt_len {
+            let st = b.stmt(bk.stmt_start + k);
+            if st.kind != ir::ST_ASSIGN {
+                continue;
+            }
+            let rv = b.rvalue(st.rvalue);
+            if rv.kind != ir::RV_BINARY {
+                continue;
+            }
+            let is_ord = rv.c == tt::TokenType::GreaterThan as u8 || rv.c == tt::TokenType::GreaterThanEqual as u8 || rv.c == tt::TokenType::LessThan as u8 || rv.c == tt::TokenType::LessThanEqual as u8;
+            if !is_ord {
+                continue;
+            }
+            let la = unwrap_local_in_block(b, rv.a, blk as u32, 0);
+            let lb = unwrap_local_in_block(b, rv.b, blk as u32, 0);
+            let other = if la == param_loc {
+                rv.b
+            } else if lb == param_loc {
+                rv.a
+            } else {
+                ir::IR_NONE
+            };
+            if other == ir::IR_NONE {
+                continue;
+            }
+            let mut c: i64 = 0;
+            if operand_const_int(b, src, other, blk as u32, &mut c) && c >= 1 && c <= 64 {
+                return c as u64;
+            }
+            if operand_is_const_item(p, b, other, blk as u32) {
+                return 8;
+            }
+            if is_fuel_nm {
+                let oloc = unwrap_local_in_block(b, other, blk as u32, 0);
+                if oloc != ir::IR_NONE {
+                    let onm = local_name_text(b, src, oloc);
+                    let os = onm.as_str();
+                    if os == "max_depth" || os == "max_d" || os == "limit" || os == "cap" {
+                        return 8;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+const fn is_depth_fuel_name(nm: str) bool {
+    return nm == "depth" || nm == "d" || nm == "rem_depth" || nm == "max_depth" || nm == "fuel" || nm == "budget" || nm == "limit" || nm == "hops" || nm == "steps_left" || nm == "rem";
+}
+
+// True when `param_loc` is a bounded fuel/depth counter on a multi-argument structural walker
+// (`b.args >= 3`, named `depth`/`d`/`fuel`/..., and guarded by `param == 0` or `param <= 0`).
+// Never matches 1-2 arg math recurrences like `fib(n)` or `choose(n, k)`.
+fn param_is_depth_fuel(b: &ir::CoreBody, src: str, param_loc: ir::LocalId) bool {
+    if b.args < 3 || param_loc < 1 || param_loc > b.args {
         return false;
     }
+    let nm = local_name_text(b, src, param_loc);
+    if nm.len() == 0 || !is_depth_fuel_name(&nm) {
+        return false;
+    }
+    let nb = b.blocks_len();
+    for blk in 0..nb {
+        let bk = b.block(blk as u32);
+        for k in 0..bk.stmt_len {
+            let st = b.stmt(bk.stmt_start + k);
+            if st.kind != ir::ST_ASSIGN {
+                continue;
+            }
+            let rv = b.rvalue(st.rvalue);
+            if rv.kind != ir::RV_BINARY {
+                continue;
+            }
+            let is_zero_cmp = rv.c == tt::TokenType::EqualEqual as u8 || rv.c == tt::TokenType::LessThanEqual as u8 || rv.c == tt::TokenType::LessThan as u8 || rv.c == tt::TokenType::GreaterThan as u8 || rv.c == tt::TokenType::GreaterThanEqual as u8;
+            if !is_zero_cmp {
+                continue;
+            }
+            let la = unwrap_local_in_block(b, rv.a, blk as u32, 0);
+            let lb = unwrap_local_in_block(b, rv.b, blk as u32, 0);
+            let mut c: i64 = 0;
+            if la == param_loc && operand_const_int(b, src, rv.b, blk as u32, &mut c) && c >= 0 && c <= 1 {
+                return true;
+            }
+            if lb == param_loc && operand_const_int(b, src, rv.a, blk as u32, &mut c) && c >= 0 && c <= 1 {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Classify whether a recursive call at `blk` passes an unbounded stepped scalar parameter
+// (`2`: genuine unbounded scalar step like `fib(n-1)`, `1`: constant-capped depth/fuel parameter
+// like `depth + 1` with `depth > 8` or `depth - 1` on a structural walker, `0`: none).
+fn call_arg_stepped_kind(p: &loader::Package, b: &ir::CoreBody, src: str, ba: &BodyAnalysis, blk: u32) u8 {
+    let t = b.block(blk).term;
+    if t.kind != ir::TM_CALL || t.args_len == 0 {
+        return 0;
+    }
+    let mut saw_capped = false;
+    let mut saw_unbounded = false;
     for ai in 0..t.args_len {
         let op_id = b.oper_arg(t.args_start as usize + ai as usize);
         let mut base = ir::IR_NONE;
         let mut delta: i64 = 0;
         let mut is_bitor = false;
         trace_call_arg_pattern(b, src, op_id, blk, &mut base, &mut delta, &mut is_bitor);
-        if delta != 0 && base >= 1 && base <= b.args {
-            return true;
-        }
         // Check a unique immediate predecessor block (e.g. `let m = n - 1; ...; f(m)`).
         if delta == 0 && base != ir::IR_NONE && (base < 1 || base > b.args) {
             let ps = ba.preds_off[blk as usize];
@@ -2393,7 +2802,12 @@ fn call_arg_is_stepped_scalar(b: &ir::CoreBody, src: str, ba: &BodyAnalysis, blk
                                 if operand_const_int(b, src, rv.b, pblk, &mut c) && c > 0 {
                                     let la = unwrap_local_in_block(b, rv.a, pblk, 0);
                                     if la >= 1 && la <= b.args {
-                                        return true;
+                                        base = la;
+                                        delta = if rv.c == tt::TokenType::Plus as u8 {
+                                            c
+                                        } else {
+                                            -c
+                                        };
                                     }
                                 }
                             }
@@ -2403,8 +2817,25 @@ fn call_arg_is_stepped_scalar(b: &ir::CoreBody, src: str, ba: &BodyAnalysis, blk
                 }
             }
         }
+        if delta != 0 && base >= 1 && base <= b.args {
+            if delta > 0 && param_has_const_upper_guard(p, b, src, base) > 0 || delta < 0 && param_is_depth_fuel(
+                b,
+                src,
+                base,
+            ) {
+                saw_capped = true;
+            } else {
+                saw_unbounded = true;
+            }
+        }
     }
-    return false;
+    return if saw_capped {
+        1u8
+    } else if saw_unbounded {
+        2u8
+    } else {
+        0u8
+    };
 }
 
 // Compute the maximum number of recursive calls to `scc_id` along any single acyclic CFG path
@@ -2497,7 +2928,11 @@ fn max_acyclic_path_rec_calls(b: &ir::CoreBody, ba: &BodyAnalysis, is_rec_blk: &
 // - `REC_FACTORIAL` (O(n!)) for shrinking-start/end range loops or visited-bitmask recursion
 // - `REC_SUPER_EXP` (O(n^n)) for non-shrinking `0..n` loops with a separate decrementing/incrementing depth param
 // - `REC_TREE` (O(n)) fallback for general recursion inside a loop (e.g. tree/AST/directory traversal)
-fn classify_rec_in_loop(b: &ir::CoreBody, src: str, ba: &BodyAnalysis, call_blk: u32) (u8, u8, bool) {
+fn classify_rec_in_loop(p: &loader::Package, b: &ir::CoreBody, src: str, ba: &BodyAnalysis, call_blk: u32) (
+    u8,
+    u8,
+    bool
+) {
     let mut const_prod: u64 = 1;
     let mut has_const_loop = false;
     let mut has_non_const = false;
@@ -2523,13 +2958,17 @@ fn classify_rec_in_loop(b: &ir::CoreBody, src: str, ba: &BodyAnalysis, call_blk:
     }
 
     if !has_non_const && has_const_loop {
-        if const_prod >= 2 && call_arg_is_stepped_scalar(b, src, ba, call_blk) {
+        let sk = call_arg_stepped_kind(p, b, src, ba, call_blk);
+        if const_prod >= 2 && sk == 2 {
             let kb = if const_prod > 16 {
                 16u8
             } else {
                 const_prod as u8
             };
             return (REC_IN_LOOP_CONST, kb, false);
+        }
+        if sk == 1 {
+            return (REC_BOUNDED, 0, false);
         }
         return (REC_TREE, 0, false);
     }
@@ -3932,7 +4371,8 @@ pub(package) fn analyze(
         }
         let bare = String::from_str(strip_first_mod_prefix(&sym));
 
-        let ba = analyze_body(b, &md.source, mod_lines.at(m as usize), line);
+        let is_fixed_int = pkg_kind == PKG_STD && is_fixed_width_int_file(&md.file);
+        let ba = analyze_body(b, &md.source, mod_lines.at(m as usize), line, is_fixed_int);
         let mut lheaders = Vector::<u32>::with_capacity(ba.loops.len());
         let mut lmembers = Vector::<Vector<bool>>::with_capacity(ba.loops.len());
         for li in 0..ba.loops.len() {
@@ -4103,6 +4543,7 @@ pub(package) fn analyze(
         let mut any_non_tail = false;
         let mut any_halved = false;
         let mut any_stepped_scalar = false;
+        let mut any_const_capped = false;
         let mut any_in_loop = false;
         let mut best_loop_rec: u8 = REC_NONE;
         let mut best_loop_branch: u8 = 0;
@@ -4132,14 +4573,17 @@ pub(package) fn analyze(
                         if call_arg_is_halved(&kb.body, msrc, e.block) {
                             any_halved = true;
                         }
-                        if call_arg_is_stepped_scalar(&kb.body, msrc, ba_u, e.block) {
+                        let sk = call_arg_stepped_kind(p, &kb.body, msrc, ba_u, e.block);
+                        if sk == 2 {
                             any_stepped_scalar = true;
+                        } else if sk == 1 {
+                            any_const_capped = true;
                         }
                     }
                     if e.loop_depth > 0 {
                         any_in_loop = true;
                         let (rk, rb, bm) = if e.callee == u {
-                            classify_rec_in_loop(&kb.body, msrc, ba_u, e.block)
+                            classify_rec_in_loop(p, &kb.body, msrc, ba_u, e.block)
                         } else {
                             (REC_TREE, 0u8, false)
                         };
@@ -4223,6 +4667,9 @@ pub(package) fn analyze(
                     rec_kind = REC_IN_LOOP_CONST;
                     branch_b = best_loop_branch;
                     rec_factor = Poly::exp_n(branch_b);
+                } else if best_loop_rec == REC_BOUNDED {
+                    rec_kind = REC_BOUNDED;
+                    rec_factor = Poly::constant(8);
                 } else {
                     // Tree / AST / directory traversal (`for child in children { walk(child) }`):
                     // total work across the tree is linear in node count O(n), not O(2^n).
@@ -4247,6 +4694,10 @@ pub(package) fn analyze(
                 rec_kind = REC_BRANCH;
                 branch_b = clamp_u8(max_path_rec_sites, 8);
                 rec_factor = Poly::exp_n(branch_b);
+            } else if any_const_capped && !any_stepped_scalar {
+                // Constant-depth-capped recursion (`depth > K` or `depth == 0` fuel guard): O(1) depth.
+                rec_kind = REC_BOUNDED;
+                rec_factor = Poly::constant(8);
             } else if max_path_rec_sites >= 2 {
                 // Multi-branch structural tree/AST traversal (disjoint subtrees) -> O(n).
                 rec_kind = REC_TREE;
@@ -4387,13 +4838,28 @@ pub(package) fn analyze(
 
     // 6. Generate complexity-lowering rewrite suggestions (order + coefficient).
     let mut suggestions = collect_rewrite_suggestions(p, keep, &fns, &analyses, &edges, &comp, &def_to_fn, &mod_lines);
+    // In native sampling mode, attribute each suggestion's runtime weight from its owning
+    // function's observed CPU samples so hot functions always rank above cold code.
+    if is_sample {
+        for i in 0..suggestions.len() {
+            let sg = suggestions.index_mut(i);
+            if sg.runtime_execs == 0 && sg.fn_idx < fns.len() {
+                let f = fns.at(sg.fn_idx);
+                sg.runtime_execs = if f.rt_self_ops > 0 {
+                    f.rt_self_ops
+                } else {
+                    f.rt_incl_ops
+                };
+            }
+        }
+    }
 
     // 7. Rank functions, deduplicate & sort alerts and rewrite suggestions deterministically.
     let mut ranked = Vector::<usize>::with_capacity(fns.len());
     for i in 0..fns.len() {
         ranked.push(i);
     }
-    let use_rt = has_runtime && total_rt_ops > 0;
+    let use_rt = has_runtime && total_rt_ops > 0 || is_sample && total_samples > 0;
     for i in 1..ranked.len() {
         let key = ranked[i];
         let mut j = i;
@@ -4452,26 +4918,7 @@ pub(package) fn analyze(
         let skey = format("{}:{}:{}", sg.fn_idx, sg.line, sg.kind);
         if !seen_sugs.contains(&skey) {
             seen_sugs.insert(skey);
-            dedup_sugs.push(
-                RewriteSuggestion {
-                    kind: sg.kind,
-                    reduction: sg.reduction,
-                    confidence: sg.confidence,
-                    fn_idx: sg.fn_idx,
-                    file: sg.file.clone(),
-                    line: sg.line,
-                    loop_line: sg.loop_line,
-                    callee_symbol: sg.callee_symbol.clone(),
-                    before_big_o: sg.before_big_o.clone(),
-                    after_big_o: sg.after_big_o.clone(),
-                    before_full: sg.before_full.clone(),
-                    after_full: sg.after_full.clone(),
-                    runtime_execs: sg.runtime_execs,
-                    summary: sg.summary.clone(),
-                    rewrite: sg.rewrite.clone(),
-                    rank_score: sg.rank_score,
-                },
-            );
+            dedup_sugs.push(clone_suggestion(sg));
         }
     }
     suggestions = dedup_sugs;
@@ -4848,7 +5295,9 @@ const fn arg_underlying_local(b: &ir::CoreBody, op_id: ir::OperandId, blk: u32) 
 }
 
 // Recompute `fn_idx`'s inclusive polynomial with edge `override_ei` given multiplier `new_mult`
-// (and optional additive setup term `extra_cost`).
+// (and optional additive setup term `extra_cost`), using `mul_interproc` to match forward propagation.
+// Callers must NOT call this to compare against `f.incl_poly` when `f` is in a recursive SCC
+// (`f.recursion != REC_NONE`), because intra-SCC edges and `rec_factor` are excluded here.
 fn recompute_incl_with_edge(
     fns: &Vector<FnRecord>,
     edges: &Vector<CallEdge>,
@@ -4873,9 +5322,9 @@ fn recompute_incl_with_edge(
             } else {
                 &fns.at(e.callee).incl_poly
             };
-            new_mult.mul(cp)
+            new_mult.mul_interproc(cp)
         } else {
-            e.site_mult.mul(&fns.at(e.callee).incl_poly)
+            e.site_mult.mul_interproc(&fns.at(e.callee).incl_poly)
         };
         inc = inc.add(&child_cost);
     }
@@ -4955,6 +5404,159 @@ const fn is_assoc_container_file(f: str) bool {
     return f.contains("set.spc") || f.contains("map.spc") || f.contains("btree") || f.contains("hash") || f.contains(
         "cpu.spc",
     ) || f.contains("topology.spc");
+}
+
+// Fixed-width integer types in `std/int.spc` (`UInt<BITS>`, `Int<BITS>`, e.g. `u128`/`i128`).
+const fn is_fixed_width_int_file(f: str) bool {
+    return f.ends_with("/int.spc") || f == "int.spc" || f.ends_with("\\int.spc");
+}
+
+// String/str substring search (`s.contains("foo")`, `s.find("x")`) cannot be replaced by a Set/Map.
+const fn is_str_file(f: str) bool {
+    return f.ends_with("/str.spc") || f == "str.spc" || f.ends_with("/string.spc") || f == "string.spc" || f.ends_with(
+        "\\str.spc",
+    ) || f.ends_with("\\string.spc");
+}
+
+// Trivial zero-cost std field getters (e.g. `Vector::len`, `Slice::is_empty`, `String::as_str`)
+// are always inlined and LICM'd at release; hoisting them never reduces complexity.
+const fn is_trivial_std_getter(name: str) bool {
+    return name == "len" || name == "is_empty" || name == "capacity" || name == "as_ptr" || name == "as_mut_ptr" || name == "ptr" || name == "as_str" || name == "as_slice" || name == "byte_len" || name == "get_ref" || name == "is_none" || name == "is_some" || name == "is_ok" || name == "is_err";
+}
+
+// True when loop `li` is the innermost enclosing natural loop containing `blk`.
+const fn is_innermost_loop_for_block(ba: &BodyAnalysis, li: usize, blk: usize) bool {
+    let my_lp = ba.loops.at(li);
+    let mut my_sz: usize = 0;
+    for k in 0..ba.nb {
+        if my_lp.members[k] {
+            my_sz += 1;
+        }
+    }
+    for lj in 0..ba.loops.len() {
+        if lj == li {
+            continue;
+        }
+        let other = ba.loops.at(lj);
+        if !other.members[blk] {
+            continue;
+        }
+        let mut osz: usize = 0;
+        for k in 0..ba.nb {
+            if other.members[k] {
+                osz += 1;
+            }
+        }
+        if osz < my_sz {
+            return false;
+        }
+    }
+    return true;
+}
+
+// True when `loc` is defined (parameter or assigned/initialized) outside `members`, so code
+// inserted right before the loop header can legally reference `loc`.
+const fn local_defined_outside_loop(b: &ir::CoreBody, members: &Vector<bool>, loc: ir::LocalId) bool {
+    if loc == ir::IR_NONE || loc as usize >= b.locals_len() {
+        return false;
+    }
+    if loc >= 1 && loc as usize <= b.args as usize {
+        return true;
+    }
+    let nb = b.blocks_len();
+    for blk in 0..nb {
+        if members[blk] {
+            continue;
+        }
+        let bk = b.block(blk as u32);
+        for k in 0..bk.stmt_len {
+            let st = b.stmt(bk.stmt_start + k);
+            if st.kind == ir::ST_ASSIGN && b.place(st.place).base == loc {
+                return true;
+            }
+        }
+        let t = bk.term;
+        if t.kind == ir::TM_CALL {
+            for di in 0..t.dests_len {
+                let dp = b.dest_arg(t.dests_start as usize + di as usize);
+                if dp != ir::IR_NONE && b.place(dp).base == loc {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// True when `recv` is reset (`clear`/`clear_copy`/`truncate`) inside `members`, meaning the
+// container is reused across iterations rather than monotonically growing with the loop bound.
+fn container_cleared_in_loop(p: &loader::Package, b: &ir::CoreBody, members: &Vector<bool>, recv: ir::LocalId) bool {
+    let nb = b.blocks_len();
+    for blk in 0..nb {
+        if !members[blk] {
+            continue;
+        }
+        let t = b.block(blk as u32).term;
+        if t.kind != ir::TM_CALL || t.callee.node == ast::NODE_NONE || t.args_len == 0 {
+            continue;
+        }
+        let cn = def_callee_short_name(p, t.callee);
+        let cs = cn.as_str();
+        if cs == "clear" || cs == "clear_copy" || cs == "truncate" || cs == "truncate_copy" {
+            let r0 = arg_underlying_local(b, b.oper_arg(t.args_start as usize), blk as u32);
+            if r0 == recv {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// True when `blk` is executed unconditionally on every iteration of `lp` (either the loop header
+// itself, or along a non-branching chain from the header's unique in-loop successor).
+fn block_is_unconditional_in_loop(b: &ir::CoreBody, lp: &LoopInfo, blk: usize) bool {
+    if blk == lp.header as usize {
+        return true;
+    }
+    let mut succs = Vector::<u32>::with_capacity(4);
+    collect_succs(b, lp.header, &mut succs);
+    let mut cur: i64 = -1;
+    for si in 0..succs.len() {
+        let s = succs[si] as usize;
+        if s < lp.members.len() && lp.members[s] && s != lp.header as usize {
+            if cur >= 0 {
+                return false;
+            }
+            cur = s as i64;
+        }
+    }
+    let mut steps: u32 = 0;
+    while cur >= 0 && steps < 32 {
+        if cur as usize == blk {
+            return true;
+        }
+        let bt = b.block(cur as u32).term;
+        if bt.kind == ir::TM_GOTO || bt.kind == ir::TM_CALL || bt.kind == ir::TM_DROP || bt.kind == ir::TM_ASSERT {
+            let nxt = bt.t0 as usize;
+            if nxt == lp.header as usize || nxt >= lp.members.len() || !lp.members[nxt] {
+                return false;
+            }
+            cur = nxt as i64;
+        } else {
+            return false;
+        }
+        steps += 1;
+    }
+    return false;
+}
+
+// Only std growable containers that actually provide `.reserve(n)` should receive `preallocate-loop`.
+const fn is_reservable_container_file(f: str) bool {
+    return f.ends_with("/vector.spc") || f == "vector.spc" || f.ends_with("\\vector.spc") || f.ends_with("/string.spc") || f == "string.spc" || f.ends_with(
+        "\\string.spc",
+    ) || f.ends_with("/map.spc") || f == "map.spc" || f.ends_with("\\map.spc") || f.ends_with("/set.spc") || f == "set.spc" || f.ends_with(
+        "\\set.spc",
+    ) || f.ends_with("/deque.spc") || f == "deque.spc" || f.ends_with("\\deque.spc");
 }
 
 const fn is_push_grow_name(name: str) bool {
@@ -5363,6 +5965,11 @@ fn check_invariant_inner_loop(
     lp_in: &LoopInfo,
     inner_written: &Vector<bool>,
 ) bool {
+    // Reject if `lp_in` sits behind a conditional branch inside `lp_out` (hoisting across a guard
+    // could trigger traps/panics or execute dead work when the guard is false).
+    if !block_is_unconditional_in_loop(b, lp_out, lp_in.header as usize) {
+        return false;
+    }
     // Reject if `lp_out \ lp_in` or `lp_in` mutates memory or has impure calls.
     let mut outer_only = Vector::<bool>::new();
     outer_only.resize_default(ba.nb);
@@ -5667,6 +6274,9 @@ fn collect_rewrite_suggestions(
         let m = b.owner.module;
         let md = p.modules.at(m as usize);
         let src = md.source.as_str();
+        let ml = mod_lines.at(m as usize);
+        let fn_src_line = source_line_text(ml, src, f.line);
+        let (fn_col, fn_slen) = span_col_and_len(ml, src, f.line, tok::Span {});
         let mut fn_sugs: usize = 0;
 
         // Detector B1: Exact O(log n) matrix exponentiation for pure 1-arg linear recurrences (O(b^n) -> O(log n)).
@@ -5687,6 +6297,8 @@ fn collect_rewrite_suggestions(
                         fn_idx: fi,
                         file: f.file.clone(),
                         line: f.line,
+                        col: fn_col,
+                        span_len: fn_slen,
                         loop_line: f.line,
                         callee_symbol: String::new(),
                         before_big_o: bef_bo.clone(),
@@ -5707,6 +6319,11 @@ fn collect_rewrite_suggestions(
                             lin_ord,
                             lin_ord,
                         ),
+                        src_line: fn_src_line.clone(),
+                        loop_src_line: String::new(),
+                        primary_label: format("pure order-{} linear recurrence ({})", lin_ord, bef_bo.as_str()),
+                        loop_label: String::new(),
+                        diff_lines: Vector::<String>::new(),
                         rank_score: f.incl_poly.asymptotic_rank(),
                     },
                 );
@@ -5730,6 +6347,8 @@ fn collect_rewrite_suggestions(
                         fn_idx: fi,
                         file: f.file.clone(),
                         line: f.line,
+                        col: fn_col,
+                        span_len: fn_slen,
                         loop_line: f.line,
                         callee_symbol: String::new(),
                         before_big_o: bef_bo.clone(),
@@ -5747,6 +6366,11 @@ fn collect_rewrite_suggestions(
                             "Memoize {} by its parameter (Vector/Map cache) or convert to a bottom-up loop",
                             f.name.as_str(),
                         ),
+                        src_line: fn_src_line.clone(),
+                        loop_src_line: String::new(),
+                        primary_label: format("pure branching recursion ({})", bef_bo.as_str()),
+                        loop_label: String::new(),
+                        diff_lines: Vector::<String>::new(),
                         rank_score: f.incl_poly.asymptotic_rank(),
                     },
                 );
@@ -5779,6 +6403,8 @@ fn collect_rewrite_suggestions(
                     fn_idx: fi,
                     file: f.file.clone(),
                     line: f.line,
+                    col: fn_col,
+                    span_len: fn_slen,
                     loop_line: f.line,
                     callee_symbol: String::new(),
                     before_big_o: bef_bo.clone(),
@@ -5793,6 +6419,11 @@ fn collect_rewrite_suggestions(
                         aft_bo.as_str(),
                     ),
                     rewrite: rw,
+                    src_line: fn_src_line.clone(),
+                    loop_src_line: String::new(),
+                    primary_label: format("factorial recursion ({})", bef_bo.as_str()),
+                    loop_label: String::new(),
+                    diff_lines: Vector::<String>::new(),
                     rank_score: f.incl_poly.asymptotic_rank(),
                 },
             );
@@ -5829,6 +6460,8 @@ fn collect_rewrite_suggestions(
                     fn_idx: fi,
                     file: f.file.clone(),
                     line: f.line,
+                    col: fn_col,
+                    span_len: fn_slen,
                     loop_line: f.line,
                     callee_symbol: String::new(),
                     before_big_o: bef_bo.clone(),
@@ -5843,6 +6476,11 @@ fn collect_rewrite_suggestions(
                         aft_bo.as_str(),
                     ),
                     rewrite: rw,
+                    src_line: fn_src_line.clone(),
+                    loop_src_line: String::new(),
+                    primary_label: format("super-exponential recursion ({})", bef_bo.as_str()),
+                    loop_label: String::new(),
+                    diff_lines: Vector::<String>::new(),
                     rank_score: f.incl_poly.asymptotic_rank(),
                 },
             );
@@ -5887,6 +6525,8 @@ fn collect_rewrite_suggestions(
                     fn_idx: fi,
                     file: f.file.clone(),
                     line: f.line,
+                    col: fn_col,
+                    span_len: fn_slen,
                     loop_line: f.line,
                     callee_symbol: String::new(),
                     before_big_o: bef_bo.clone(),
@@ -5902,6 +6542,11 @@ fn collect_rewrite_suggestions(
                         aft_bo.as_str(),
                     ),
                     rewrite: rw,
+                    src_line: fn_src_line.clone(),
+                    loop_src_line: String::new(),
+                    primary_label: format("{}x branching in constant loop ({})", f.rec_branch_factor, bef_bo.as_str()),
+                    loop_label: String::new(),
+                    diff_lines: Vector::<String>::new(),
                     rank_score: f.incl_poly.asymptotic_rank(),
                 },
             );
@@ -5941,6 +6586,13 @@ fn collect_rewrite_suggestions(
             if t.kind != ir::TM_CALL {
                 continue;
             }
+            // Skip trivial 1-2 block O(1) std field getters (`Vector::len`, `Slice::is_empty`, etc.).
+            if callee.pkg_kind == PKG_STD && callee.incl_poly.is_const_order() && callee.nb <= 2 {
+                let short_c = def_callee_short_name(p, t.callee);
+                if is_trivial_std_getter(&short_c) {
+                    continue;
+                }
+            }
             // Reject any call taking a mutable reference/pointer argument.
             let mut has_mut_arg = false;
             for ai in 0..t.args_len {
@@ -5957,6 +6609,7 @@ fn collect_rewrite_suggestions(
             // Check invariance against each enclosing natural loop separately.
             let mut hoisted_mult = Poly::constant(1);
             let mut hoisted_any = false;
+            let mut all_hoists_uncond = true;
             let mut outer_hoist_line: u32 = e.line;
             for li in 0..nloops {
                 let lp = ba.loops.at(li);
@@ -5974,6 +6627,9 @@ fn collect_rewrite_suggestions(
                 }
                 if all_inv {
                     hoisted_any = true;
+                    if !block_is_unconditional_in_loop(b, lp, e.block as usize) {
+                        all_hoists_uncond = false;
+                    }
                     let hl = ba.blk_line[lp.header as usize];
                     if hl < outer_hoist_line {
                         outer_hoist_line = hl;
@@ -5990,26 +6646,58 @@ fn collect_rewrite_suggestions(
                 continue;
             }
 
+            // Hoisting an O(1) callee out of a loop NEVER lowers asymptotic order (the loop itself
+            // still runs O(n) iterations). For recursive SCCs, compare the call site's own cost
+            // rather than dropping intra-SCC recursion in `recompute_incl_with_edge`.
+            let old_site = e.site_mult.mul_interproc(&callee.incl_poly);
+            let new_site = hoisted_mult.mul_interproc(&callee.incl_poly);
+            let mut red: str<'static> = "coefficient";
+            let mut bef_poly = f.incl_poly.clone_poly();
+            let mut aft_poly = poly_reduce_coeff(&f.incl_poly, &e.site_mult, 1);
+            if !callee.incl_poly.is_const_order() {
+                if f.recursion == REC_NONE {
+                    let empty_p = Poly::zero();
+                    let after_incl = recompute_incl_with_edge(fns, edges, comp, fi, ei, &hoisted_mult, null, &empty_p);
+                    if after_incl.asymptotic_rank() >> 32 < f.incl_poly.asymptotic_rank() >> 32 {
+                        red = "order";
+                        aft_poly = after_incl;
+                    } else if new_site.asymptotic_rank() >> 32 < old_site.asymptotic_rank() >> 32 {
+                        red = "order";
+                        bef_poly = old_site.clone_poly();
+                        aft_poly = new_site.clone_poly();
+                    } else {
+                        aft_poly = after_incl;
+                    }
+                } else if new_site.asymptotic_rank() >> 32 < old_site.asymptotic_rank() >> 32 {
+                    red = "order";
+                    bef_poly = old_site.clone_poly();
+                    aft_poly = new_site.clone_poly();
+                }
+            }
+            // Never suggest hoisting a conditionally-guarded O(1) call across its branch guard:
+            // the guard may protect a precondition and hoisting wastes work on cold paths.
+            if !all_hoists_uncond && red != "order" {
+                continue;
+            }
             hoisted_edge.set(j, true);
-            let empty_p = Poly::zero();
-            let after_incl = recompute_incl_with_edge(fns, edges, comp, fi, ei, &hoisted_mult, null, &empty_p);
-            let bef_ord = f.incl_poly.asymptotic_rank() >> 32;
-            let aft_ord = after_incl.asymptotic_rank() >> 32;
-            let red: str<'static> = if aft_ord < bef_ord {
-                "order"
-            } else {
-                "coefficient"
-            };
+
             let call_snip = span_snippet(src, t.span, 64);
             let expr_str = if call_snip.len() != 0 {
                 call_snip
             } else {
                 format("{}(...)", callee.name.as_str())
             };
-            let guard_note = if callee.is_const_fn {
+            let guard_note = if !all_hoists_uncond {
+                " (call is inside a branch guard: cache lazily or verify guard preconditions before hoisting)"
+            } else if callee.is_const_fn {
                 ""
             } else {
                 " (guard with loop condition if 0 trips possible)"
+            };
+            let conf: str<'static> = if all_hoists_uncond {
+                "exact"
+            } else {
+                "advisory"
             };
             let rt_execs = if e.runtime_calls > 0 {
                 e.runtime_calls
@@ -6018,18 +6706,49 @@ fn collect_rewrite_suggestions(
             } else {
                 0u64
             };
-            let bef_bo = f.incl_poly.format_big_o();
-            let aft_bo = after_incl.format_big_o();
-            let bef_full = f.incl_poly.format_full();
-            let aft_full = after_incl.format_full();
+            let bef_bo = bef_poly.format_big_o();
+            let aft_bo = aft_poly.format_big_o();
+            let bef_full = bef_poly.format_full();
+            let aft_full = aft_poly.format_full();
+            let s_line_txt = source_line_text(ml, src, e.line);
+            let l_line_txt = if outer_hoist_line != e.line {
+                source_line_text(ml, src, outer_hoist_line)
+            } else {
+                String::new()
+            };
+            let (scol, slen) = span_col_and_len(ml, src, e.line, t.span);
+            let mut dlines = Vector::<String>::new();
+            if all_hoists_uncond {
+                let lws = line_leading_ws(
+                    if l_line_txt.len() != 0 {
+                        l_line_txt.as_str()
+                    } else {
+                        s_line_txt.as_str()
+                    },
+                );
+                dlines.push(format("{}+{}let _hoisted = {};", outer_hoist_line, lws, expr_str.as_str()));
+                if l_line_txt.len() != 0 {
+                    dlines.push(format("{}|{}", outer_hoist_line, l_line_txt.as_str()));
+                }
+                let repl_ln = replace_span_in_line(&s_line_txt, scol, slen, "_hoisted");
+                if repl_ln.len() != 0 && repl_ln != s_line_txt {
+                    if outer_hoist_line != e.line && e.line > outer_hoist_line + 1 {
+                        dlines.push(String::from_str("..."));
+                    }
+                    dlines.push(format("{}-{}", e.line, s_line_txt.as_str()));
+                    dlines.push(format("{}+{}", e.line, repl_ln.as_str()));
+                }
+            }
             out.push(
                 RewriteSuggestion {
                     kind: "hoist-invariant-call",
                     reduction: red,
-                    confidence: "exact",
+                    confidence: conf,
                     fn_idx: fi,
                     file: f.file.clone(),
                     line: e.line,
+                    col: scol,
+                    span_len: slen,
                     loop_line: outer_hoist_line,
                     callee_symbol: callee.symbol.clone(),
                     before_big_o: bef_bo.clone(),
@@ -6050,7 +6769,15 @@ fn collect_rewrite_suggestions(
                         outer_hoist_line,
                         guard_note,
                     ),
-                    rank_score: e.site_mult.mul(&callee.incl_poly).asymptotic_rank(),
+                    src_line: s_line_txt,
+                    loop_src_line: l_line_txt,
+                    primary_label: format(
+                        "pure {} call with loop-invariant arguments",
+                        callee.incl_poly.format_big_o().as_str(),
+                    ),
+                    loop_label: format("enclosing loop (depth {})", e.loop_depth),
+                    diff_lines: dlines,
+                    rank_score: old_site.asymptotic_rank(),
                 },
             );
             fn_sugs += 1;
@@ -6074,8 +6801,8 @@ fn collect_rewrite_suggestions(
             if callee.recursion != REC_NONE || cdom.nn_deg > 0 || cdom.fact_deg > 0 || cdom.exp_base >= 2 || cdom.deg != 1 {
                 continue;
             }
-            // Never suggest indexing an already-indexed associative container (`Set`/`Map`/`BTree`).
-            if is_assoc_container_file(&callee.file) {
+            // Never suggest indexing an already-indexed associative container or a string substring scan.
+            if is_assoc_container_file(&callee.file) || is_str_file(&callee.file) {
                 continue;
             }
             // Only suggest indexing a non-std O(n) callee into a Map/Set when it is a pure
@@ -6085,14 +6812,31 @@ fn collect_rewrite_suggestions(
             }
             let c1 = Poly::constant(2);
             let setup = callee.incl_poly.clone_poly();
-            let after_incl = recompute_incl_with_edge(fns, edges, comp, fi, ei, &e.site_mult, &c1, &setup);
-            if after_incl.asymptotic_rank() >> 32 >= f.incl_poly.asymptotic_rank() >> 32 {
-                continue;
+            let old_site = e.site_mult.mul_interproc(&callee.incl_poly);
+            let new_site = e.site_mult.mul_interproc(&c1).add(&setup);
+            let mut bef_poly = f.incl_poly.clone_poly();
+            let mut aft_poly = new_site.clone_poly();
+            if f.recursion == REC_NONE {
+                let after_incl = recompute_incl_with_edge(fns, edges, comp, fi, ei, &e.site_mult, &c1, &setup);
+                if after_incl.asymptotic_rank() >> 32 < f.incl_poly.asymptotic_rank() >> 32 {
+                    aft_poly = after_incl;
+                } else if new_site.asymptotic_rank() >> 32 < old_site.asymptotic_rank() >> 32 {
+                    bef_poly = old_site.clone_poly();
+                    aft_poly = new_site.clone_poly();
+                } else {
+                    continue;
+                }
+            } else {
+                if new_site.asymptotic_rank() >> 32 >= old_site.asymptotic_rank() >> 32 {
+                    continue;
+                }
+                bef_poly = old_site.clone_poly();
+                aft_poly = new_site.clone_poly();
             }
-            let bef_bo = f.incl_poly.format_big_o();
-            let aft_bo = after_incl.format_big_o();
-            let bef_full = f.incl_poly.format_full();
-            let aft_full = after_incl.format_full();
+            let bef_bo = bef_poly.format_big_o();
+            let aft_bo = aft_poly.format_big_o();
+            let bef_full = bef_poly.format_full();
+            let aft_full = aft_poly.format_full();
             let mut outer_line = e.line;
             for li in 0..nloops {
                 if ba.loops.at(li).members[e.block as usize] {
@@ -6102,6 +6846,14 @@ fn collect_rewrite_suggestions(
                     }
                 }
             }
+            let t = b.block(e.block).term;
+            let s_line_txt = source_line_text(ml, src, e.line);
+            let l_line_txt = if outer_line != e.line {
+                source_line_text(ml, src, outer_line)
+            } else {
+                String::new()
+            };
+            let (scol, slen) = span_col_and_len(ml, src, e.line, t.span);
             out.push(
                 RewriteSuggestion {
                     kind: "index-linear-lookup",
@@ -6110,6 +6862,8 @@ fn collect_rewrite_suggestions(
                     fn_idx: fi,
                     file: f.file.clone(),
                     line: e.line,
+                    col: scol,
+                    span_len: slen,
                     loop_line: outer_line,
                     callee_symbol: callee.symbol.clone(),
                     before_big_o: bef_bo.clone(),
@@ -6128,7 +6882,12 @@ fn collect_rewrite_suggestions(
                         "Build a Map/Set (or sort + binary search) before loop at line {}, then query in O(1)/O(log n)",
                         outer_line,
                     ),
-                    rank_score: e.site_mult.mul(&callee.incl_poly).asymptotic_rank(),
+                    src_line: s_line_txt,
+                    loop_src_line: l_line_txt,
+                    primary_label: format("O(n) call repeated on every iteration"),
+                    loop_label: format("enclosing loop (depth {})", e.loop_depth),
+                    diff_lines: Vector::<String>::new(),
+                    rank_score: old_site.asymptotic_rank(),
                 },
             );
             fn_sugs += 1;
@@ -6207,6 +6966,31 @@ fn collect_rewrite_suggestions(
                         };
                         let bef_bo = f.incl_poly.format_big_o();
                         let aft_bo = after_p.format_big_o();
+                        let s_line_txt = source_line_text(ml, src, in_line);
+                        let l_line_txt = if out_line != in_line {
+                            source_line_text(ml, src, out_line)
+                        } else {
+                            String::new()
+                        };
+                        let (scol, slen) = span_col_and_len(ml, src, in_line, tok::Span { start: 0, end: 0 });
+                        let iws = line_leading_ws(&s_line_txt);
+                        let mut dlines = Vector::<String>::new();
+                        if s_line_txt.len() != 0 {
+                            dlines.push(format("{}-{}", in_line, s_line_txt.as_str()));
+                        }
+                        dlines.push(
+                            format(
+                                "{}+{}let mut {} = {}; while {} > 0 {{ ...; {} = ({} - 1) & {}; }}",
+                                in_line,
+                                iws,
+                                m2s,
+                                m1s,
+                                m2s,
+                                m2s,
+                                m2s,
+                                m1s,
+                            ),
+                        );
                         out.push(
                             RewriteSuggestion {
                                 kind: "submask-iteration",
@@ -6215,6 +6999,8 @@ fn collect_rewrite_suggestions(
                                 fn_idx: fi,
                                 file: f.file.clone(),
                                 line: in_line,
+                                col: scol,
+                                span_len: slen,
                                 loop_line: out_line,
                                 callee_symbol: String::new(),
                                 before_big_o: bef_bo.clone(),
@@ -6238,6 +7024,11 @@ fn collect_rewrite_suggestions(
                                     m1s,
                                     in_line,
                                 ),
+                                src_line: s_line_txt,
+                                loop_src_line: l_line_txt,
+                                primary_label: String::from_str("scans all 2^n masks and filters for submasks"),
+                                loop_label: String::from_str("outer 0..(1<<n) bitmask loop"),
+                                diff_lines: dlines,
                                 rank_score: f.incl_poly.asymptotic_rank(),
                             },
                         );
@@ -6248,6 +7039,13 @@ fn collect_rewrite_suggestions(
                         let after_p = Poly::exp_n(2).mul(&vn);
                         let bef_bo = f.incl_poly.format_big_o();
                         let aft_bo = after_p.format_big_o();
+                        let s_line_txt = source_line_text(ml, src, in_line);
+                        let l_line_txt = if out_line != in_line {
+                            source_line_text(ml, src, out_line)
+                        } else {
+                            String::new()
+                        };
+                        let (scol, slen) = span_col_and_len(ml, src, in_line, tok::Span { start: 0, end: 0 });
                         out.push(
                             RewriteSuggestion {
                                 kind: "sos-dp",
@@ -6256,6 +7054,8 @@ fn collect_rewrite_suggestions(
                                 fn_idx: fi,
                                 file: f.file.clone(),
                                 line: in_line,
+                                col: scol,
+                                span_len: slen,
                                 loop_line: out_line,
                                 callee_symbol: String::new(),
                                 before_big_o: bef_bo.clone(),
@@ -6273,6 +7073,11 @@ fn collect_rewrite_suggestions(
                                     "If loop at line {} folds associative values over submasks, replace with Sum-over-Subsets DP: `for bit in 0..n {{ for mask in 0..(1 << n) {{ if (mask & (1 << bit)) != 0 {{ dp[mask] += dp[mask ^ (1 << bit)]; }} }} }}`",
                                     in_line,
                                 ),
+                                src_line: s_line_txt,
+                                loop_src_line: l_line_txt,
+                                primary_label: String::from_str("inner 0..(1<<n) loop"),
+                                loop_label: String::from_str("outer 0..(1<<n) loop"),
+                                diff_lines: Vector::<String>::new(),
                                 rank_score: f.incl_poly.asymptotic_rank(),
                             },
                         );
@@ -6290,6 +7095,13 @@ fn collect_rewrite_suggestions(
                         let after_p = Poly::exp_n(2).mul(&vn);
                         let bef_bo = f.incl_poly.format_big_o();
                         let aft_bo = after_p.format_big_o();
+                        let s_line_txt = source_line_text(ml, src, in_line);
+                        let l_line_txt = if out_line != in_line {
+                            source_line_text(ml, src, out_line)
+                        } else {
+                            String::new()
+                        };
+                        let (scol, slen) = span_col_and_len(ml, src, in_line, tok::Span { start: 0, end: 0 });
                         out.push(
                             RewriteSuggestion {
                                 kind: "sos-dp",
@@ -6298,6 +7110,8 @@ fn collect_rewrite_suggestions(
                                 fn_idx: fi,
                                 file: f.file.clone(),
                                 line: in_line,
+                                col: scol,
+                                span_len: slen,
                                 loop_line: out_line,
                                 callee_symbol: String::new(),
                                 before_big_o: bef_bo.clone(),
@@ -6315,6 +7129,11 @@ fn collect_rewrite_suggestions(
                                     "If submask loop at line {} computes an associative sum/min/max over dp[sub], use Sum-over-Subsets (SOS) DP (O(3^n) -> O(n * 2^n))",
                                     in_line,
                                 ),
+                                src_line: s_line_txt,
+                                loop_src_line: l_line_txt,
+                                primary_label: String::from_str("inner submask loop (total O(3^n))"),
+                                loop_label: String::from_str("outer 0..(1<<n) loop"),
+                                diff_lines: Vector::<String>::new(),
                                 rank_score: f.incl_poly.asymptotic_rank(),
                             },
                         );
@@ -6344,6 +7163,13 @@ fn collect_rewrite_suggestions(
                         inner_handled.set(li, true);
                         let bef_bo = f.incl_poly.format_big_o();
                         let aft_bo = after_p.format_big_o();
+                        let s_line_txt = source_line_text(ml, src, in_line);
+                        let l_line_txt = if out_line != in_line {
+                            source_line_text(ml, src, out_line)
+                        } else {
+                            String::new()
+                        };
+                        let (scol, slen) = span_col_and_len(ml, src, in_line, tok::Span { start: 0, end: 0 });
                         out.push(
                             RewriteSuggestion {
                                 kind: "hoist-invariant-loop",
@@ -6352,6 +7178,8 @@ fn collect_rewrite_suggestions(
                                 fn_idx: fi,
                                 file: f.file.clone(),
                                 line: in_line,
+                                col: scol,
+                                span_len: slen,
                                 loop_line: out_line,
                                 callee_symbol: String::new(),
                                 before_big_o: bef_bo.clone(),
@@ -6370,6 +7198,11 @@ fn collect_rewrite_suggestions(
                                     in_line,
                                     out_line,
                                 ),
+                                src_line: s_line_txt,
+                                loop_src_line: l_line_txt,
+                                primary_label: String::from_str("inner loop reads no outer-loop variables"),
+                                loop_label: String::from_str("outer loop"),
+                                diff_lines: Vector::<String>::new(),
                                 rank_score: f.incl_poly.asymptotic_rank(),
                             },
                         );
@@ -6398,6 +7231,13 @@ fn collect_rewrite_suggestions(
                         inner_handled.set(li, true);
                         let bef_bo = f.incl_poly.format_big_o();
                         let aft_bo = after_p.format_big_o();
+                        let s_line_txt = source_line_text(ml, src, in_line);
+                        let l_line_txt = if out_line != in_line {
+                            source_line_text(ml, src, out_line)
+                        } else {
+                            String::new()
+                        };
+                        let (scol, slen) = span_col_and_len(ml, src, in_line, tok::Span { start: 0, end: 0 });
                         out.push(
                             RewriteSuggestion {
                                 kind: "prefix-sum",
@@ -6406,6 +7246,8 @@ fn collect_rewrite_suggestions(
                                 fn_idx: fi,
                                 file: f.file.clone(),
                                 line: in_line,
+                                col: scol,
+                                span_len: slen,
                                 loop_line: out_line,
                                 callee_symbol: String::new(),
                                 before_big_o: bef_bo.clone(),
@@ -6426,6 +7268,11 @@ fn collect_rewrite_suggestions(
                                     out_line,
                                     in_line,
                                 ),
+                                src_line: s_line_txt,
+                                loop_src_line: l_line_txt,
+                                primary_label: format("O(n) range sum over immutable `{}`", arr_name.as_str()),
+                                loop_label: String::from_str("enclosing loop"),
+                                diff_lines: Vector::<String>::new(),
                                 rank_score: f.incl_poly.asymptotic_rank(),
                             },
                         );
@@ -6461,6 +7308,8 @@ fn collect_rewrite_suggestions(
                     } else {
                         format("n^{}*2^(n/2)", dom.deg)
                     };
+                    let s_line_txt = source_line_text(ml, src, in_line);
+                    let (scol, slen) = span_col_and_len(ml, src, in_line, tok::Span { start: 0, end: 0 });
                     out.push(
                         RewriteSuggestion {
                             kind: "meet-in-the-middle",
@@ -6469,6 +7318,8 @@ fn collect_rewrite_suggestions(
                             fn_idx: fi,
                             file: f.file.clone(),
                             line: in_line,
+                            col: scol,
+                            span_len: slen,
                             loop_line: in_line,
                             callee_symbol: String::new(),
                             before_big_o: bef_bo.clone(),
@@ -6487,6 +7338,11 @@ fn collect_rewrite_suggestions(
                                 in_line,
                                 aft_bo.as_str(),
                             ),
+                            src_line: s_line_txt,
+                            loop_src_line: String::new(),
+                            primary_label: String::from_str("enumerates all 2^n subsets"),
+                            loop_label: String::new(),
+                            diff_lines: Vector::<String>::new(),
                             rank_score: f.incl_poly.asymptotic_rank(),
                         },
                     );
@@ -6509,6 +7365,7 @@ fn collect_rewrite_suggestions(
             let wr = loop_written.at(li);
             let hline = ba.blk_line[lp.header as usize];
             let lmult = loop_factor_poly(lp);
+            let l_line_txt_hdr = source_line_text(ml, src, hline);
 
             // Check if this loop corresponds to a `RangeLoop` with an explicit bound.
             let mut has_range = false;
@@ -6531,6 +7388,9 @@ fn collect_rewrite_suggestions(
                     }
                     break;
                 }
+            }
+            if has_range && range_bound_str.len() == 0 {
+                range_bound_str = extract_range_bound_from_line(&l_line_txt_hdr);
             }
 
             let mut prealloc_seen = Vector::<ir::LocalId>::new();
@@ -6561,7 +7421,13 @@ fn collect_rewrite_suggestions(
                     }
                     let rv = b.rvalue(st.rvalue);
                     // F1: Loop-invariant division/remainder (`/` or `%`) with at least one non-const operand.
-                    if !emitted_inv_expr && rv.kind == ir::RV_BINARY && (rv.c == tt::TokenType::Slash as u8 || rv.c == tt::TokenType::Percent as u8) {
+                    // Never hoist a trapping `/` or `%` across a branch guard inside the loop (the
+                    // guard may establish `divisor != 0`, e.g. `if i == pack_ld { j % pack_lanes }`).
+                    if !emitted_inv_expr && rv.kind == ir::RV_BINARY && (rv.c == tt::TokenType::Slash as u8 || rv.c == tt::TokenType::Percent as u8) && is_innermost_loop_for_block(
+                        ba,
+                        li,
+                        blk,
+                    ) && block_is_unconditional_in_loop(b, lp, blk) {
                         let opa = b.operand(rv.a);
                         let opb = b.operand(rv.b);
                         let both_const = opa.kind == ir::OP_CONST && opb.kind == ir::OP_CONST;
@@ -6573,7 +7439,7 @@ fn collect_rewrite_suggestions(
                             0,
                         ) {
                             let sline = if st.span.end > st.span.start {
-                                span_line(mod_lines.at(m as usize), src.len(), st.span)
+                                span_line(ml, src.len(), st.span)
                             } else {
                                 ba.blk_line[blk]
                             };
@@ -6583,9 +7449,43 @@ fn collect_rewrite_suggestions(
                             } else {
                                 String::from_str("<invariant div/rem>")
                             };
+                            let mut div_c: i64 = 0;
+                            let safe_const_div = operand_const_int(b, src, rv.b, blk as u32, &mut div_c) && div_c != 0 && div_c != -1;
+                            let div_note = if safe_const_div {
+                                ""
+                            } else {
+                                " (ensure divisor != 0 if loop may execute 0 times)"
+                            };
                             let c1 = Poly::constant(1);
                             let after_p = poly_reduce_coeff(&f.incl_poly, ba.blk_mult.at(blk), 1).add(&c1);
                             let bo = f.incl_poly.format_big_o();
+                            let s_line_txt = source_line_text(ml, src, sline);
+                            let l_line_txt = if hline != sline {
+                                l_line_txt_hdr.clone()
+                            } else {
+                                String::new()
+                            };
+                            let (scol, slen) = span_col_and_len(ml, src, sline, st.span);
+                            let lws = line_leading_ws(
+                                if l_line_txt.len() != 0 {
+                                    l_line_txt.as_str()
+                                } else {
+                                    s_line_txt.as_str()
+                                },
+                            );
+                            let mut dlines = Vector::<String>::new();
+                            dlines.push(format("{}+{}let _inv = {};", hline, lws, expr_s.as_str()));
+                            if l_line_txt.len() != 0 {
+                                dlines.push(format("{}|{}", hline, l_line_txt.as_str()));
+                            }
+                            let repl_ln = replace_span_in_line(&s_line_txt, scol, slen, "_inv");
+                            if repl_ln.len() != 0 && repl_ln != s_line_txt {
+                                if hline != sline && sline > hline + 1 {
+                                    dlines.push(String::from_str("..."));
+                                }
+                                dlines.push(format("{}-{}", sline, s_line_txt.as_str()));
+                                dlines.push(format("{}+{}", sline, repl_ln.as_str()));
+                            }
                             out.push(
                                 RewriteSuggestion {
                                     kind: "hoist-invariant-expr",
@@ -6594,6 +7494,8 @@ fn collect_rewrite_suggestions(
                                     fn_idx: fi,
                                     file: f.file.clone(),
                                     line: sline,
+                                    col: scol,
+                                    span_len: slen,
                                     loop_line: hline,
                                     callee_symbol: String::new(),
                                     before_big_o: bo.clone(),
@@ -6606,10 +7508,16 @@ fn collect_rewrite_suggestions(
                                         f.name.as_str(),
                                     ),
                                     rewrite: format(
-                                        "let _inv = {}; // move before loop at line {}",
+                                        "let _inv = {}; // move before loop at line {}{}",
                                         expr_s.as_str(),
                                         hline,
+                                        div_note,
                                     ),
+                                    src_line: s_line_txt,
+                                    loop_src_line: l_line_txt,
+                                    primary_label: String::from_str("loop-invariant div/rem recomputed every iteration"),
+                                    loop_label: String::from_str("enclosing loop"),
+                                    diff_lines: dlines,
                                     rank_score: ba.blk_mult.at(blk).asymptotic_rank(),
                                 },
                             );
@@ -6620,12 +7528,19 @@ fn collect_rewrite_suggestions(
                     // F2: Unproven bounds check (`IN_BOUNDS` / `IN_RANGE_BOUNDS`) inside loop.
                     if !emitted_bounds && rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_BOUNDS || rv.c == ir::IN_RANGE_BOUNDS) {
                         let sline = if st.span.end > st.span.start {
-                            span_line(mod_lines.at(m as usize), src.len(), st.span)
+                            span_line(ml, src.len(), st.span)
                         } else {
                             ba.blk_line[blk]
                         };
                         let after_p = poly_reduce_coeff(&f.incl_poly, ba.blk_mult.at(blk), 1);
                         let bo = f.incl_poly.format_big_o();
+                        let s_line_txt = source_line_text(ml, src, sline);
+                        let l_line_txt = if hline != sline {
+                            l_line_txt_hdr.clone()
+                        } else {
+                            String::new()
+                        };
+                        let (scol, slen) = span_col_and_len(ml, src, sline, st.span);
                         out.push(
                             RewriteSuggestion {
                                 kind: "discharge-bounds-check",
@@ -6634,6 +7549,8 @@ fn collect_rewrite_suggestions(
                                 fn_idx: fi,
                                 file: f.file.clone(),
                                 line: sline,
+                                col: scol,
+                                span_len: slen,
                                 loop_line: hline,
                                 callee_symbol: String::new(),
                                 before_big_o: bo.clone(),
@@ -6649,6 +7566,11 @@ fn collect_rewrite_suggestions(
                                     "Bound loop at line {} with `for i in 0..container.len()` or add `requires` so the prover eliminates IN_BOUNDS",
                                     hline,
                                 ),
+                                src_line: s_line_txt,
+                                loop_src_line: l_line_txt,
+                                primary_label: String::from_str("bounds check remains in post-opt loop"),
+                                loop_label: String::from_str("enclosing loop"),
+                                diff_lines: Vector::<String>::new(),
                                 rank_score: ba.blk_mult.at(blk).asymptotic_rank(),
                             },
                         );
@@ -6665,20 +7587,21 @@ fn collect_rewrite_suggestions(
                 let cname = def_callee_short_name(p, t.callee);
                 let cs = cname.as_str();
                 let sline = if t.span.end > t.span.start {
-                    span_line(mod_lines.at(m as usize), src.len(), t.span)
+                    span_line(ml, src.len(), t.span)
                 } else {
                     ba.blk_line[blk]
                 };
 
-                // Detector C (std linear scan): `slice/vec/str.contains(...)` / `find(...)` inside loop.
-                // Exclude O(1)/O(log n) associative containers (`Set::contains`, `Map::contains`, `BitSet`, `BTree`).
+                // Detector C (std linear scan): `slice/vec.contains(...)` / `find(...)` inside loop.
+                // Exclude O(1)/O(log n) associative containers (`Set::contains`, `Map::contains`, `BitSet`, `BTree`)
+                // and string substring scans (`str::contains`, `String::find`), which cannot become Set/Map lookups.
                 let cfile = if t.callee.module as usize < p.modules.len() {
                     p.modules.at(t.callee.module as usize).file.as_str()
                 } else {
                     ""
                 };
                 let is_assoc_container = is_assoc_container_file(cfile);
-                if !emitted_std_scan && !is_assoc_container && is_linear_lookup_name(cs) && t.args_len >= 2 {
+                if !emitted_std_scan && !is_assoc_container && !is_str_file(cfile) && is_linear_lookup_name(cs) && t.args_len >= 2 {
                     let r0 = arg_underlying_local(b, b.oper_arg(t.args_start as usize), blk as u32);
                     if r0 != ir::IR_NONE && !wr[r0 as usize] {
                         let vn = Poly::var_n();
@@ -6693,6 +7616,32 @@ fn collect_rewrite_suggestions(
                         if bef_poly.asymptotic_rank() >> 32 > aft_poly.asymptotic_rank() >> 32 {
                             let bef_bo = bef_poly.format_big_o();
                             let aft_bo = aft_poly.format_big_o();
+                            let coll_name = local_name_text(b, src, r0);
+                            let s_line_txt = source_line_text(ml, src, sline);
+                            let l_line_txt = if hline != sline {
+                                l_line_txt_hdr.clone()
+                            } else {
+                                String::new()
+                            };
+                            let (scol, slen) = span_col_and_len(ml, src, sline, t.span);
+                            let rw_txt = if coll_name.len() != 0 {
+                                format(
+                                    "Index `{}` into a Set/Map before loop at line {} to turn O(n) `{}` into O(1)",
+                                    coll_name.as_str(),
+                                    hline,
+                                    cs,
+                                )
+                            } else {
+                                format(
+                                    "Index the searched collection into a Set/Map before loop at line {} to turn O(n) lookup into O(1)",
+                                    hline,
+                                )
+                            };
+                            let plab = if coll_name.len() != 0 {
+                                format("O(n) linear `{}` scan on `{}` per iteration", cs, coll_name.as_str())
+                            } else {
+                                format("O(n) linear `{}` scan per iteration", cs)
+                            };
                             out.push(
                                 RewriteSuggestion {
                                     kind: "index-linear-lookup",
@@ -6701,6 +7650,8 @@ fn collect_rewrite_suggestions(
                                     fn_idx: fi,
                                     file: f.file.clone(),
                                     line: sline,
+                                    col: scol,
+                                    span_len: slen,
                                     loop_line: hline,
                                     callee_symbol: String::new(),
                                     before_big_o: bef_bo.clone(),
@@ -6715,10 +7666,12 @@ fn collect_rewrite_suggestions(
                                         bef_bo.as_str(),
                                         aft_bo.as_str(),
                                     ),
-                                    rewrite: format(
-                                        "Index the searched collection into a Set/Map before loop at line {} to turn O(n) lookup into O(1)",
-                                        hline,
-                                    ),
+                                    rewrite: rw_txt,
+                                    src_line: s_line_txt,
+                                    loop_src_line: l_line_txt,
+                                    primary_label: plab,
+                                    loop_label: String::from_str("enclosing loop"),
+                                    diff_lines: Vector::<String>::new(),
                                     rank_score: bef_poly.asymptotic_rank(),
                                 },
                             );
@@ -6728,10 +7681,22 @@ fn collect_rewrite_suggestions(
                     }
                 }
 
-                // Detector D: Container growth (`push`/`push_str`/`insert`) inside a counted RangeLoop.
-                if has_range && is_push_grow_name(cs) && t.args_len >= 2 {
+                // Detector D: Container growth (`push`/`push_str`/`insert`) inside an innermost counted RangeLoop.
+                // Guard against:
+                //   - outer loops (only suggest at the innermost loop enclosing the push)
+                //   - containers declared inside the loop (cannot call `.reserve(...)` before the loop)
+                //   - reused scratch containers cleared/truncated inside the loop
+                //   - unknown loop bounds (never fabricate a nonexistent variable `n`)
+                if has_range && range_bound_str.len() != 0 && is_push_grow_name(cs) && is_reservable_container_file(
+                    cfile,
+                ) && t.args_len >= 2 && is_innermost_loop_for_block(ba, li, blk) {
                     let recv = arg_underlying_local(b, b.oper_arg(t.args_start as usize), blk as u32);
-                    if recv != ir::IR_NONE {
+                    if recv != ir::IR_NONE && local_defined_outside_loop(b, &lp.members, recv) && !container_cleared_in_loop(
+                        p,
+                        b,
+                        &lp.members,
+                        recv,
+                    ) {
                         let vname = local_name_text(b, src, recv);
                         let mut seen = false;
                         for pi in 0..prealloc_seen.len() {
@@ -6742,22 +7707,62 @@ fn collect_rewrite_suggestions(
                         }
                         if !seen && vname.len() != 0 && !container_preallocated_outside_loop(p, b, &lp.members, recv) {
                             prealloc_seen.push(recv);
-                            let bstr = if range_bound_str.len() != 0 {
-                                range_bound_str.as_str()
-                            } else {
-                                "n"
-                            };
+                            let bstr = range_bound_str.as_str();
+                            let uncond = block_is_unconditional_in_loop(b, lp, blk);
                             let c1 = Poly::constant(1);
                             let after_p = poly_reduce_coeff(&f.incl_poly, &lmult, 1).add(&c1);
                             let bo = f.incl_poly.format_big_o();
+                            let s_line_txt = source_line_text(ml, src, sline);
+                            let l_line_txt = if hline != sline {
+                                l_line_txt_hdr.clone()
+                            } else {
+                                String::new()
+                            };
+                            let (scol, slen) = span_col_and_len(ml, src, sline, t.span);
+                            let lws = line_leading_ws(
+                                if l_line_txt.len() != 0 {
+                                    l_line_txt.as_str()
+                                } else {
+                                    s_line_txt.as_str()
+                                },
+                            );
+                            let mut dlines = Vector::<String>::new();
+                            if uncond {
+                                dlines.push(format("{}+{}{}.reserve({});", hline, lws, vname.as_str(), bstr));
+                                if l_line_txt.len() != 0 {
+                                    dlines.push(format("{}|{}", hline, l_line_txt.as_str()));
+                                }
+                            }
+                            let conf = if uncond {
+                                "exact"
+                            } else {
+                                "advisory"
+                            };
+                            let rw_txt = if uncond {
+                                format("{}.reserve({}); // insert before loop at line {}", vname.as_str(), bstr, hline)
+                            } else {
+                                format(
+                                    "If most iterations push, call `{}.reserve({})` before loop at line {} (conditional push; full reserve may over-allocate)",
+                                    vname.as_str(),
+                                    bstr,
+                                    hline,
+                                )
+                            };
+                            let plab = if uncond {
+                                format("grows `{}` on every iteration without prior reserve", vname.as_str())
+                            } else {
+                                format("conditionally grows `{}` without prior reserve", vname.as_str())
+                            };
                             out.push(
                                 RewriteSuggestion {
                                     kind: "preallocate-loop",
                                     reduction: "coefficient",
-                                    confidence: "exact",
+                                    confidence: conf,
                                     fn_idx: fi,
                                     file: f.file.clone(),
                                     line: sline,
+                                    col: scol,
+                                    span_len: slen,
                                     loop_line: hline,
                                     callee_symbol: String::new(),
                                     before_big_o: bo.clone(),
@@ -6770,12 +7775,12 @@ fn collect_rewrite_suggestions(
                                         vname.as_str(),
                                         f.name.as_str(),
                                     ),
-                                    rewrite: format(
-                                        "{}.reserve({}); // insert before loop at line {}",
-                                        vname.as_str(),
-                                        bstr,
-                                        hline,
-                                    ),
+                                    rewrite: rw_txt,
+                                    src_line: s_line_txt,
+                                    loop_src_line: l_line_txt,
+                                    primary_label: plab,
+                                    loop_label: format("counted loop (bound `{}`)", bstr),
+                                    diff_lines: dlines,
                                     rank_score: ba.blk_mult.at(blk).asymptotic_rank(),
                                 },
                             );
@@ -6784,7 +7789,7 @@ fn collect_rewrite_suggestions(
                     }
                 }
 
-                // Detector E: Double Map/Set lookup (`contains_key` + `get`/`get_mut`/`insert`) in same loop.
+                // Detector E: Double Map/Set lookup (`contains_key` + `get`/`get_mut`/`insert`/`remove`) in same loop.
                 if !emitted_dedup && t.args_len >= 2 {
                     let r0 = arg_underlying_local(b, b.oper_arg(t.args_start as usize), blk as u32);
                     let k0 = arg_underlying_local(b, b.oper_arg(t.args_start as usize + 1), blk as u32);
@@ -6795,7 +7800,7 @@ fn collect_rewrite_suggestions(
                             contains_line.push(sline);
                         } else if cs == "get" || cs == "get_mut" || cs == "insert" || cs == "remove" {
                             for ci in 0..contains_recv.len() {
-                                if contains_recv[ci] == r0 && contains_key[ci] == k0 {
+                                if contains_recv[ci] == r0 && contains_key[ci] == k0 && contains_line[ci] <= sline {
                                     let mname = local_name_text(b, src, r0);
                                     let kname = local_name_text(b, src, k0);
                                     let mn = if mname.len() != 0 {
@@ -6810,6 +7815,36 @@ fn collect_rewrite_suggestions(
                                     };
                                     let after_p = poly_reduce_coeff(&f.incl_poly, ba.blk_mult.at(blk), 1);
                                     let bo = f.incl_poly.format_big_o();
+                                    let first_ln = contains_line[ci];
+                                    let s_line_txt = source_line_text(ml, src, sline);
+                                    let l_line_txt = if first_ln != 0 && first_ln != sline {
+                                        source_line_text(ml, src, first_ln)
+                                    } else if hline != sline {
+                                        l_line_txt_hdr.clone()
+                                    } else {
+                                        String::new()
+                                    };
+                                    let ctx_ln = if first_ln != 0 && first_ln != sline {
+                                        first_ln
+                                    } else {
+                                        hline
+                                    };
+                                    let (scol, slen) = span_col_and_len(ml, src, sline, t.span);
+                                    let single_expr = if cs == "get" {
+                                        format("if let Some(v) = {}.get(&{})", mn, kn)
+                                    } else if cs == "get_mut" {
+                                        format("if let Some(v) = {}.get_mut(&{})", mn, kn)
+                                    } else if cs == "remove" {
+                                        format("if let Some(v) = {}.remove(&{})", mn, kn)
+                                    } else {
+                                        format("switch {}.get_mut(&{})", mn, kn)
+                                    };
+                                    let mut dlines = Vector::<String>::new();
+                                    if first_ln != 0 && first_ln != sline && l_line_txt.len() != 0 {
+                                        let lws = line_leading_ws(&l_line_txt);
+                                        dlines.push(format("{}-{}", first_ln, l_line_txt.as_str()));
+                                        dlines.push(format("{}+{}{} {{", first_ln, lws, single_expr.as_str()));
+                                    }
                                     out.push(
                                         RewriteSuggestion {
                                             kind: "dedup-map-lookup",
@@ -6818,7 +7853,9 @@ fn collect_rewrite_suggestions(
                                             fn_idx: fi,
                                             file: f.file.clone(),
                                             line: sline,
-                                            loop_line: hline,
+                                            col: scol,
+                                            span_len: slen,
+                                            loop_line: ctx_ln,
                                             callee_symbol: String::new(),
                                             before_big_o: bo.clone(),
                                             after_big_o: bo,
@@ -6829,20 +7866,28 @@ fn collect_rewrite_suggestions(
                                                 "duplicate lookup on `{}` in {} (contains_key @ L{} + {} @ L{}; 2x -> 1x hash probes)",
                                                 mn,
                                                 f.name.as_str(),
-                                                contains_line[ci],
+                                                first_ln,
                                                 cs,
                                                 sline,
                                             ),
                                             rewrite: format(
-                                                "Replace `{}.contains_key(&{})` + `{}.{}(&{})` with a single `switch {}.get_mut(&{})`",
+                                                "Replace `{}.contains_key(&{})` + `{}.{}(&{})` with a single `{}`",
                                                 mn,
                                                 kn,
                                                 mn,
                                                 cs,
                                                 kn,
-                                                mn,
+                                                single_expr.as_str(),
+                                            ),
+                                            src_line: s_line_txt,
+                                            loop_src_line: l_line_txt,
+                                            primary_label: format(
+                                                "second hash lookup (`{}`) for the same key `{}`",
+                                                cs,
                                                 kn,
                                             ),
+                                            loop_label: format("first hash lookup (`contains_key`) on `{}`", mn),
+                                            diff_lines: dlines,
                                             rank_score: ba.blk_mult.at(blk).asymptotic_rank(),
                                         },
                                     );
@@ -7323,7 +8368,7 @@ pub(package) fn apply_post_opt(rep: &mut HotspotReport, post: &PostOptSummary) {
                         }
                     }
                 } else {
-                    if sg.reduction != "order" && !post.live_loop_callees.contains(&sg.callee_symbol) {
+                    if !post.live_loop_callees.contains(&sg.callee_symbol) {
                         keep_sg = false;
                     }
                 }
@@ -7364,29 +8409,17 @@ pub(package) fn apply_post_opt(rep: &mut HotspotReport, post: &PostOptSummary) {
                     keep_sg = false;
                 }
             }
+            if keep_sg && sg.kind == "index-linear-lookup" && sg.callee_symbol.len() != 0 {
+                if let Some(cpf) = post.fns.get(&sg.callee_symbol) {
+                    if cpf.max_loop_depth == 0 {
+                        keep_sg = false;
+                    }
+                }
+            }
         }
 
         if keep_sg {
-            kept.push(
-                RewriteSuggestion {
-                    kind: sg.kind,
-                    reduction: sg.reduction,
-                    confidence: sg.confidence,
-                    fn_idx: sg.fn_idx,
-                    file: sg.file.clone(),
-                    line: sg.line,
-                    loop_line: sg.loop_line,
-                    callee_symbol: sg.callee_symbol.clone(),
-                    before_big_o: sg.before_big_o.clone(),
-                    after_big_o: sg.after_big_o.clone(),
-                    before_full: sg.before_full.clone(),
-                    after_full: sg.after_full.clone(),
-                    runtime_execs: sg.runtime_execs,
-                    summary: sg.summary.clone(),
-                    rewrite: sg.rewrite.clone(),
-                    rank_score: sg.rank_score,
-                },
-            );
+            kept.push(clone_suggestion(sg));
         }
     }
     rep.suggestions = kept;
@@ -8140,52 +9173,249 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
         } else {
             println("Rewrite Suggestions ({}):", rep.suggestions.len());
         }
+        for si in 0..scap {
+            println("");
+            print_rusty_suggestion(rep, rep.suggestions.at(si), opts);
+        }
+    } else if opts.suggest_only {
+        println("hotspot: no complexity-lowering rewrites found");
+    }
+}
+
+const fn u32_digits(n: u32) usize {
+    let mut v = n;
+    let mut d: usize = 1;
+    while v >= 10 {
+        v /= 10;
+        d += 1;
+    }
+    return d;
+}
+
+fn push_spaces(out: &mut String, n: usize) {
+    for _ in 0..n {
+        out.push_byte(b' ');
+    }
+}
+
+fn push_gutter_num(out: &mut String, n: u32, gw: usize) {
+    let d = u32_digits(n);
+    if d < gw {
+        push_spaces(out, gw - d);
+    }
+    out.push_u64(n);
+}
+
+// Push caret/underline prefix matching tabs in `src_line` for the first `col_0` bytes.
+fn push_caret_indent(out: &mut String, src_line: str, col_0: usize) {
+    let lim = if col_0 < src_line.len() {
+        col_0
+    } else {
+        src_line.len()
+    };
+    for i in 0..lim {
+        if src_line.byte_at(i) == b'\t' {
+            out.push_byte(b'\t');
+        } else {
+            out.push_byte(b' ');
+        }
+    }
+    if col_0 > lim {
+        push_spaces(out, col_0 - lim);
+    }
+}
+
+fn print_rusty_suggestion(rep: &HotspotReport, sg: &RewriteSuggestion, opts: &HotspotOpts) {
+    let sev = if sg.reduction == "order" {
+        "warning"
+    } else {
+        "help"
+    };
+    let mut max_ln = sg.line;
+    if sg.loop_line > max_ln {
+        max_ln = sg.loop_line;
+    }
+    for di in 0..sg.diff_lines.len() {
+        let dl = sg.diff_lines.at(di).as_str();
+        let mut p: usize = 0;
+        let mut val: u32 = 0;
+        while p < dl.len() && dl.byte_at(p) >= b'0' && dl.byte_at(p) <= b'9' {
+            val = val.saturating_mul(10).saturating_add(dl.byte_at(p) - b'0');
+            p += 1;
+        }
+        if p > 0 && val > max_ln {
+            max_ln = val;
+        }
+    }
+    let gw = if u32_digits(max_ln) < 2 {
+        2usize
+    } else {
+        u32_digits(max_ln)
+    };
+    let mut pad = String::with_capacity(gw + 1);
+    push_spaces(&mut pad, gw);
+    let mut gbar = String::with_capacity(gw + 2);
+    push_spaces(&mut gbar, gw + 1);
+
+    println("{}[{}]: {}", sev, sg.kind, sg.summary.as_str());
+    let col_show = if sg.col != 0 {
+        sg.col
+    } else {
+        1u32
+    };
+    println("{}--> {}:{}:{}", pad.as_str(), sg.file.as_str(), sg.line, col_show);
+
+    let has_loop_ctx = sg.loop_src_line.len() != 0 && sg.loop_line != 0 && sg.loop_line != sg.line;
+    let has_src = sg.src_line.len() != 0;
+    if has_loop_ctx || has_src {
+        println("{}|", gbar.as_str());
+    }
+
+    if has_loop_ctx {
+        let mut row = String::new();
+        push_gutter_num(&mut row, sg.loop_line, gw);
+        row.push_str(" | ");
+        row.push_str(&sg.loop_src_line);
+        println("{}", row.as_str());
+
+        let lstr = sg.loop_src_line.as_str();
+        let mut ls: usize = 0;
+        while ls < lstr.len() && (lstr.byte_at(ls) == b' ' || lstr.byte_at(ls) == b'\t') {
+            ls += 1;
+        }
+        let mut le = lstr.len();
+        while le > ls && (lstr.byte_at(le - 1) == b' ' || lstr.byte_at(le - 1) == b'\t') {
+            le -= 1;
+        }
+        let ulen = if le > ls {
+            le - ls
+        } else {
+            1usize
+        };
+        let mut urow = String::new();
+        urow.push_str(&gbar);
+        urow.push_str("| ");
+        push_caret_indent(&mut urow, lstr, ls);
+        for _ in 0..ulen {
+            urow.push_byte(b'-');
+        }
+        if sg.loop_label.len() != 0 {
+            urow.push_byte(b' ');
+            urow.push_str(&sg.loop_label);
+        }
+        println("{}", urow.as_str());
+        if has_src && (sg.line > sg.loop_line + 1 || sg.loop_line > sg.line + 1) {
+            println("...");
+        }
+    }
+
+    if has_src {
+        let mut row = String::new();
+        push_gutter_num(&mut row, sg.line, gw);
+        row.push_str(" | ");
+        row.push_str(&sg.src_line);
+        println("{}", row.as_str());
+
+        let col0 = if sg.col > 0 {
+            (sg.col - 1) as usize
+        } else {
+            0usize
+        };
+        let slen = if sg.span_len > 0 {
+            sg.span_len as usize
+        } else {
+            1usize
+        };
+        let mut crow = String::new();
+        crow.push_str(&gbar);
+        crow.push_str("| ");
+        push_caret_indent(&mut crow, &sg.src_line, col0);
+        for _ in 0..slen {
+            crow.push_byte(b'^');
+        }
+        if sg.primary_label.len() != 0 {
+            crow.push_byte(b' ');
+            crow.push_str(&sg.primary_label);
+        }
+        println("{}", crow.as_str());
+    }
+
+    if has_loop_ctx || has_src {
+        println("{}|", gbar.as_str());
+    }
+
+    let f = rep.fns.at(sg.fn_idx);
+    let ir_tag = if rep.post_opt {
+        "post-opt LIR"
+    } else {
+        "pre-opt"
+    };
+    let delta_tag = if sg.reduction == "order" {
+        format(", {} -> {}", sg.before_big_o.as_str(), sg.after_big_o.as_str())
+    } else {
+        format(", {} (lower coeff)", sg.before_big_o.as_str())
+    };
+    if rep.has_runtime && sg.runtime_execs > 0 {
         let sug_unit = if rep.is_sample {
             "samples"
         } else {
             "execs"
         };
-        for si in 0..scap {
-            let sg = rep.suggestions.at(si);
-            let delta_s = if sg.reduction == "order" {
-                format("{} -> {}", sg.before_big_o.as_str(), sg.after_big_o.as_str())
-            } else {
-                format("{} (lower coeff)", sg.before_big_o.as_str())
-            };
-            if rep.has_runtime && sg.runtime_execs > 0 {
-                let rx = format_count_compact(sg.runtime_execs);
-                println(
-                    "  {}. [{}/{}] {}  {}:{}  {}  ({} {})",
-                    si + 1,
-                    sg.reduction,
-                    sg.confidence,
-                    sg.kind,
-                    sg.file.as_str(),
-                    sg.line,
-                    delta_s.as_str(),
-                    rx.as_str(),
-                    sug_unit,
-                );
-            } else {
-                println(
-                    "  {}. [{}/{}] {}  {}:{}  {}",
-                    si + 1,
-                    sg.reduction,
-                    sg.confidence,
-                    sg.kind,
-                    sg.file.as_str(),
-                    sg.line,
-                    delta_s.as_str(),
-                );
+        let rx = format_count_compact(sg.runtime_execs);
+        println(
+            "{}= note: in `{}` [{}, {}, {}{}, {} {}]",
+            gbar.as_str(),
+            f.name.as_str(),
+            sg.reduction,
+            sg.confidence,
+            ir_tag,
+            delta_tag.as_str(),
+            rx.as_str(),
+            sug_unit,
+        );
+    } else {
+        println(
+            "{}= note: in `{}` [{}, {}, {}{}]",
+            gbar.as_str(),
+            f.name.as_str(),
+            sg.reduction,
+            sg.confidence,
+            ir_tag,
+            delta_tag.as_str(),
+        );
+    }
+    if opts.verbose {
+        println("{}= note: polynomial: {} -> {}", gbar.as_str(), sg.before_full.as_str(), sg.after_full.as_str());
+    }
+    println("{}= help: {}", gbar.as_str(), sg.rewrite.as_str());
+
+    if sg.diff_lines.len() != 0 {
+        println("{}|", gbar.as_str());
+        for di in 0..sg.diff_lines.len() {
+            let dl = sg.diff_lines.at(di).as_str();
+            if dl == "..." {
+                println("...");
+                continue;
             }
-            println("     {}", sg.summary.as_str());
-            if opts.verbose {
-                println("     poly: {} -> {}", sg.before_full.as_str(), sg.after_full.as_str());
+            let mut p: usize = 0;
+            let mut ln: u32 = 0;
+            while p < dl.len() && dl.byte_at(p) >= b'0' && dl.byte_at(p) <= b'9' {
+                ln = ln.saturating_mul(10).saturating_add(dl.byte_at(p) - b'0');
+                p += 1;
             }
-            println("     -> {}", sg.rewrite.as_str());
+            if p > 0 && p < dl.len() {
+                let op = dl.byte_at(p);
+                let body = dl.slice(p + 1, dl.len());
+                let mut drow = String::new();
+                push_gutter_num(&mut drow, ln, gw);
+                drow.push_byte(b' ');
+                drow.push_byte(op);
+                drow.push_byte(b' ');
+                drow.push_str(body);
+                println("{}", drow.as_str());
+            }
         }
-    } else if opts.suggest_only {
-        println("hotspot: no complexity-lowering rewrites found");
+        println("{}|", gbar.as_str());
     }
 }
 
@@ -8448,6 +9678,8 @@ fn print_json(
         push_json_escaped(&mut out, &sg.file);
         out.push_str(",\"line\":");
         out.push_u64(sg.line);
+        out.push_str(",\"col\":");
+        out.push_u64(sg.col);
         out.push_str(",\"loop_line\":");
         out.push_u64(sg.loop_line);
         out.push_str(",\"before_big_o\":");
