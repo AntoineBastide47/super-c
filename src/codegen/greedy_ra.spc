@@ -84,6 +84,19 @@ extend RaFunc {
             vreg_no_csr: Vector::<bool>::new(),
         };
     }
+
+    pub(package) fn clear(self: &mut Self) {
+        self.insts.truncate(0);
+        self.blocks.truncate(0);
+        self.extra_succ_off.truncate(0);
+        self.extra_succ_len.truncate(0);
+        self.extra_succs.truncate(0);
+        self.nvregs = 0;
+        self.vreg_fp.truncate(0);
+        self.vreg_remat.truncate(0);
+        self.vreg_def.truncate(0);
+        self.vreg_no_csr.truncate(0);
+    }
 }
 
 pub(package) struct RaConfig {

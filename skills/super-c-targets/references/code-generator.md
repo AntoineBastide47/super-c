@@ -3,10 +3,14 @@
 A native backend turns verified, optimized LIR (`src/lir/ir.spc`, `src/lir/verify.spc`) into
 `codegen::obj::Obj` (`src/codegen/obj.spc`). Register backends (`src/target/a64gen.spc`,
 `src/target/x64gen.spc`) follow TPDE: one analysis pass (`src/codegen/live.spc`), then one code
-pass per body sharing `src/codegen/place.spc`. `src/target/wasmgen.spc` maps values to wasm
-locals and structures control flow (`src/codegen/structure.spc`). Under `SC_CG_VERIFY`,
-`src/codegen/verify.spc` validates register live-range non-interference, cross-block continuity,
-and stack-slot alignment/non-overlap after allocation, and `Shape::verify_shape` validates wasm
+pass per body sharing `src/codegen/place.spc`. When optimizing (`Package.tail`), eligible x86-64
+bodies also run through the virtual-register pre-RA MIR + instruction-granular Greedy RA pipeline
+(`src/target/x64mir.spc`, `x64mir_isel.spc`, `src/codegen/greedy_ra.spc`, `x64mir_emit.spc`;
+disabled via `SC_NO_X64MIR=1`) with clean fallback to `x64gen`. `src/target/wasmgen.spc` maps
+values to wasm locals and structures control flow (`src/codegen/structure.spc`). Under
+`SC_CG_VERIFY`, `src/codegen/verify.spc` validates register live-range non-interference,
+cross-block continuity, and stack-slot alignment/non-overlap after allocation, `greedy_ra::verify`
+validates x86-64 MIR allocations with a hard refusal gate, and `Shape::verify_shape` validates wasm
 CFG shapes. Read the header comment of the nearest backend before implementing a new instruction
 set.
 
@@ -112,20 +116,26 @@ function. Never emit wrong machine code.
   zero extensions and narrow masks, conditional epilogue branch cleanup,
   bottom-up IPRA across module SCCs and same-part pieces (`src/driver/emit.spc`, `a64gen.spc`),
   and at `opt >= 2` a release-only flat-array MIR optimizer (`src/target/a64mir.spc`: copy/zero
-  prop, CFG branch-narrowed `zbits`, dead-write elim, flag/branch/`ccmp` fusion, store-to-load
-  fwd/CSE, store-forwarding-guarded `ldp`/`stp` pairing including `[x29, #-off]` OOB stack
-  pairing/folding, pre/post-index folding, local list scheduling, per-CSR shrink-wrap, cold-only
-  outlining).
-- **x86-64:** `btc` for the top bit, CFG-wide narrow zero-extension analysis
-  (`Core::plan_clean_z`), bottom-up IPRA across module SCCs and same-part pieces (`x64gen.spc`,
-  `native.spc`), constant-multiply `lea`/shift chains and `ptradd`/`shl` `lea` stride chains,
-  cross-block `FOLD_XADDR` address folding (2..=4 load/store uses, looking through `FOLD_ZX32`),
-  spilled/stack-arg `cmp`/`test`/`mul`/`sext`/`zext`/`cmov` memory-operand folding (`Code::test_mi`,
-  `Code::cmov_rm`) with memory-compare flag reuse (`held_end`), sign-bit `and` test fusion
-  (`test_rr` + `CC_S`/`CC_NS`), `def_over` clean spill-copy register reuse, 32-bit `cmov`
-  clean-bit tracking, `add`/`sub` countdown and 8-bit logic `zf` reuse, CSR-base `H_REMAT`
-  rematerialization, post-RA loop latch rotation (`rotate_latches`), Win64 leaf shadow-space
-  elision (`win_leaf`), `LDOP_REACH = 32` load-op folding, and rewind emitted code only through `cut`.
+  prop with bitmask `copy_roots`/`copy32_srcs`, branch-narrowed `zbits`, dead-write elim,
+  flag/branch/`ccmp` fusion, store-to-load fwd/CSE, packed `u64` `decode_*_ldst_packed` fast
+  paths, store-fwd-guarded `ldp`/`stp` pairing incl. `[x29, #-off]`, pre/post-index folding,
+  local list scheduling, per-CSR shrink-wrap, cold-only outlining).
+- **x86-64 (`x64mir` + `x64gen`):** pre-RA virtual-register MIR (`x64mir_isel.spc`: `preserve_most`,
+  aggregate relay/`res_sroa`, direct reg-return SROA, jump tables, TSO atomics, 128-bit XMM int
+  SIMD + `vinsert`/`vextract`, paired-16B-XMM 32B vectors, `T_I128` add/sub/icmp, BMI1/BMI2,
+  `MI_BT_RR`/`MI_BT_RI`, local-exec TLS, 2-LEA `ptradd`, tick thunks, IPRA `populate_mir_ipra`,
+  load/cmp/test/select fusion + `FOLD_CMP_CROSS`, `z32` elision, `pre_ra_copy_prop`,
+  `pre_ra_commute_swap`, pressure-bounded LICM, remat/`MI_LEA` sinking, scheduling, two-addr split,
+  multi-entry `pre_ra_shrink_split`), Greedy RA (`greedy_ra.spc`: coalescing, `RAF_NO_COALESCE`,
+  `vreg_no_csr`, remat, `MI_COPY`/ALU spill folding, lazy `build_split_cfg` splitting, eviction,
+  CSR relocation, outlined slow passes, binary-search `ranges_overlap`, in-place `phys_assign`, CFG
+  verifier), and post-RA MIR peepholes (`x64mir_emit.spc`: tied-reload retargeting, copy/const prop,
+  `xmm_zero` elim, `lea` fusion, multi-pred spill / `[MEM_FB]` / `[MEM_RSP]` STLF fwd, dead
+  spill-store elim, flag reuse & `setb -> adc/sbb`, `MI_MOVI(0)` hoist, Pass 2.9 copy retargeting,
+  Pass 3 `and -> test`/`sub -> cmp`, inter-block `wide_live` & dead writes, Pass 4 empty-block
+  threading, hotness-sorted spill compaction, monotonic shrink-wrap / `warm_sp`, `noret_rels`);
+  legacy `x64gen` adds `btc`, AVX/AVX-512 GP tick thunks, `plan_clean_z`, bottom-up IPRA,
+  const-mul/stride `lea` chains, `FOLD_XADDR`, mem folding, `rotate_latches`, `win_leaf`, `cut`.
 - **Both:** redundant copy-backs are skipped; post-RA `codegen::postreg` (`src/codegen/postreg.spc`)
   runs CFG spill forwarding/promotion, constant/symbol-address CSE (`cse_mats`), and partial
   spill-frame compaction (`plan_spill_compact`); post-emission `codegen::postcfg`
@@ -156,9 +166,12 @@ Read the target `.spc` file for full tables:
     arguments).
   - **Wasm32 (`wasmgen.spc`):** `VOP_VDOT` widening dot reductions
     (`i32x4.relaxed_dot_i8x16_i7x16_add_s` on `relaxed-simd`, `extadd_pairwise` fallback on
-    `simd128`), `Isa.fill_inline = true` inlining constant-size `O_MEMSET` and non-overlapping
-    `O_MEMCPY` up to 128 B with SIMD128 `v128.store`/`v128.load` (64 B scalar `i64.store`) via
-    `fill_mem`/`copy_mem` before falling back to `memory.fill`/`memory.copy`, and `@tail_call`
+    `simd128`), inline 64-bit checked multiply (`mulo64`, avoiding `__mulodi4` and shadow-stack
+    frames), `Isa.fill_inline = true` inlining constant-size `O_MEMSET` and `O_MEMCPY` up to
+    128 B with SIMD128 `v128.store`/`v128.load` (64 B scalar `i64.store`) including overlap-safe
+    `MEM_OVERLAP` copies up to 128 B (loading all chunks onto the operand stack before storing in
+    reverse order) via `fill_mem`/`copy_mem_ex` before falling back to
+    `memory.fill`/`memory.copy`, and `@tail_call`
     bodies lower returning direct and indirect calls to `return_call` (`0x12`) and
     `return_call_indirect` (`0x13`), emit the `+tail-call` target feature in `wasmobj.spc`, and
     refuse if a tail call cannot lower.
@@ -176,8 +189,8 @@ Convention modules (`src/target/sysv.spc`, `win64.spc`, `aapcs64.spc`, `wasmabi.
     non-`preserve_most` internal functions (`place::sc_wide_ret`) return 17 to 32 byte aggregates
     in up to 4 registers (`x0..x3` on arm64 for non-HFAs; `rax/rdx/rcx/r8` and `xmm0..xmm3` on
     SysV x86-64; `rax/rdx/rcx/r8` on Win64; `Isa.ret_regs = 32`, `CallConv.c_ret_regs = 16` or `8`).
-  - Under Microsoft x64, internal functions also pass and return 9 to 16 byte integer/slice
-    aggregates in 2 registers (`w64::classify`'s `sc`).
+  - Under Microsoft x64, internal functions also pass and return 1 to 16 byte (including odd-sized)
+    integer/slice aggregates in 1 to 2 registers (`w64::classify`'s `sc`).
   - Under Wasm32 (`wasmabi.spc`, `wasmobj.spc`, `wasmgen.spc`), non-C-ABI internal functions
     promote `<= 32 B` `sret` aggregates of up to 4 scalar fields to Wasm multi-value returns.
   - Address-taken `sc` functions receive object-local C-ABI thunks (`w64::thunks`: `.msabi` on

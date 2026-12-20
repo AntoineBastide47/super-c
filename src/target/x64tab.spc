@@ -172,7 +172,7 @@ pub(package) const fn fixed_modrm(dig: u8) u8 {
 const D: u8 = D_REG;
 const N: u8 = D_NONE;
 
-pub(package) const ROWS: [Row; 1276] = [
+pub(package) const ROWS: [Row; 1291] = [
     r("nop", 0x90, 0, N, 0, F_NOSFX, 0),
     r("add", 0x0, 0, D, SB, F_LOCK, k2(K::RM, K::R)),
     r("add", 0x1, 0, D, SWLQ, F_LOCK, k2(K::RM, K::R)),
@@ -517,6 +517,14 @@ pub(package) const ROWS: [Row; 1276] = [
     r("punpcklqdq", 0xF6C, 0x66, D, 0, F_NOSFX, k2(K::X, K::XM)),
     r("punpckhqdq", 0xF6D, 0x66, D, 0, F_NOSFX, k2(K::X, K::XM)),
     r("pshufd", 0xF70, 0x66, D, 0, F_NOSFX, k3(K::X, K::XM, K::I8)),
+    r("pinsrb", 0xF3A20, 0x66, D, 0, F_NOSFX, k3(K::X, K::RM32, K::I8)),
+    r("pinsrw", 0xFC4, 0x66, D, 0, F_NOSFX, k3(K::X, K::RM32, K::I8)),
+    r("pinsrd", 0xF3A22, 0x66, D, SL, F_NOSFX, k3(K::X, K::RM, K::I8)),
+    r("pinsrq", 0xF3A22, 0x66, D, SQ, F_NOSFX, k3(K::X, K::RM, K::I8)),
+    r("pextrb", 0xF3A14, 0x66, D, 0, F_NOSFX, k3(K::RM32, K::X, K::I8)),
+    r("pextrw", 0xFC5, 0x66, D, 0, F_NOSFX, k3(K::R32, K::XR, K::I8)),
+    r("pextrd", 0xF3A16, 0x66, D, SL, F_NOSFX, k3(K::RM, K::X, K::I8)),
+    r("pextrq", 0xF3A16, 0x66, D, SQ, F_NOSFX, k3(K::RM, K::X, K::I8)),
     // The AVX-512 forms the code generator's 64-byte vectors take beyond the intrinsics' rows below.
     v("vpandd", 0xFDB, 0x66, D, EVEX | L2 | MK | MZ, k3(K::Z, K::ZV, K::ZM)),
     v("vpclmulqdq", 0xF3A44, 0x66, D, VEX, k4(K::X, K::XV, K::XM, K::I8)),
@@ -1171,7 +1179,14 @@ pub(package) const ROWS: [Row; 1276] = [
     v("vpgatherqq", 0xF3891, 0x66, D, VEX | W1, k3(K::X, K::VSX, K::XV)),
     v("vpgatherqq", 0xF3891, 0x66, D, VEX | W1 | L1, k3(K::Y, K::VSY, K::YV)),
     v("vpgatherqq", 0xF3891, 0x66, D, EVEX | W1 | L2 | N3 | MK | MR, k2(K::Z, K::VSZ)),
+    v("vpextrb", 0xF3A14, 0x66, D, VEX, k3(K::RM32, K::X, K::I8)),
+    v("vpextrw", 0xFC5, 0x66, D, VEX, k3(K::R32, K::XR, K::I8)),
+    v("vpextrd", 0xF3A16, 0x66, D, VEX, k3(K::RM32, K::X, K::I8)),
+    v("vpextrq", 0xF3A16, 0x66, D, VEX | W1, k3(K::RM64, K::X, K::I8)),
+    v("vpinsrb", 0xF3A20, 0x66, D, VEX, k4(K::X, K::XV, K::RM32, K::I8)),
+    v("vpinsrw", 0xFC4, 0x66, D, VEX, k4(K::X, K::XV, K::RM32, K::I8)),
     v("vpinsrd", 0xF3A22, 0x66, D, VEX, k4(K::X, K::XV, K::RM32, K::I8)),
+    v("vpinsrq", 0xF3A22, 0x66, D, VEX | W1, k4(K::X, K::XV, K::RM64, K::I8)),
     v("vplzcntd", 0xF3844, 0x66, D, EVEX | MK | MZ, k2(K::X, K::XM)),
     v("vplzcntd", 0xF3844, 0x66, D, EVEX | L1 | MK | MZ, k2(K::Y, K::YM)),
     v("vplzcntd", 0xF3844, 0x66, D, EVEX | L2 | MK | MZ, k2(K::Z, K::ZM)),

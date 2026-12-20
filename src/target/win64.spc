@@ -10,10 +10,9 @@
 // runtime's own `__int128` calls are `x64gen::rt_call128_win`'s).
 //
 // Super-C's own convention (`sc`), for a call of a function no C code reaches by name, differs in one
-// rule: an aggregate of 9 to 16 bytes whose last 8 or fewer bytes pass as an integer (a slice, a `str`)
-// passes in two integer registers, by position, when two remain, and returns in rax and rdx, as System V
-// passes it. `thunks` gives C a Microsoft x64 entry to each such function whose address the program
-// takes.
+// rule: any aggregate of 1 to 16 bytes passes in 1 or 2 integer registers, by position, when enough
+// remain, and returns in rax (and rdx for 9 to 16 bytes), as System V passes it. `thunks` gives C a
+// Microsoft x64 entry to each such function whose address the program takes.
 import lir::ir as *;
 import codegen::abi as *;
 import codegen::place as pl;
@@ -37,18 +36,30 @@ const fn gp_ret(k: u32) u8 {
     return (0x08010200u32 >> 8 * k & 0xFF) as u8;
 }
 
-// Whether `n` bytes pass in one integer register.
+// Whether `n` bytes pass in one integer register under Microsoft x64.
 const fn reg_size(n: u32) bool {
     return n == 1 || n == 2 || n == 4 || n == 8;
 }
 
-// Whether an aggregate of `n` bytes passes in two integer registers under Super-C's own convention.
-const fn pair_size(n: u32) bool {
-    return n > 8 && n <= 16 && reg_size(n - 8);
+// Whether an aggregate of `n` bytes (3, 5, 6, 7) passes in one integer register under Super-C's own
+// convention where Microsoft x64 passes it by reference / sret.
+const fn odd_reg_size(n: u32) bool {
+    return n > 0 && n <= 8 && !reg_size(n);
 }
 
-/// Whether signature `sig` of body `b` passes or returns an aggregate in two registers under Super-C's own
-/// convention, where Microsoft x64 passes a pointer to a copy.
+// Whether an aggregate of `n` bytes passes in two integer registers under Super-C's own convention.
+const fn pair_size(n: u32) bool {
+    return n > 8 && n <= 16;
+}
+
+// Whether an aggregate of `n` bytes passes in 1 or 2 integer registers under Super-C's own convention
+// where Microsoft x64 passes a pointer to a copy or returns via sret.
+const fn sc_small_size(n: u32) bool {
+    return n > 0 && n <= 16 && !reg_size(n);
+}
+
+/// Whether signature `sig` of body `b` passes or returns a 1 to 16 byte aggregate in registers under
+/// Super-C's own convention where Microsoft x64 passes a pointer to a copy or returns via sret.
 pub(package) const fn pairs_in(b: &Body, sig: u32) bool {
     if (b.pool[sig as usize + 1] & SIG_VARIADIC) != 0 {
         return false;
@@ -56,7 +67,7 @@ pub(package) const fn pairs_in(b: &Body, sig: u32) bool {
     let np = b.pool[sig as usize];
     for k in 0..np + 1 {
         let pt = b.pool[(sig + 2 + k) as usize];
-        if (pt & AGG) != 0 && pair_size(b.pool[(pt & ~AGG) as usize]) {
+        if (pt & AGG) != 0 && sc_small_size(b.pool[(pt & ~AGG) as usize]) {
             return true;
         }
     }
@@ -88,7 +99,7 @@ pub(package) const fn wide_arg(b: &Body, sig: u32) bool {
     if rt != T_NONE as u32 {
         let n = size_align(b, rt, 8).0;
         let t = rt as u8;
-        let reg_r = (rt & AGG) == 0 && is_float(t) || reg_size(n) || (rt & AGG) != 0 && (pair_size(n) || n > 16 && n <= 32) || (rt & AGG) == 0 && t == T_I128 || (rt & AGG) != 0 && int128(
+        let reg_r = (rt & AGG) == 0 && is_float(t) || reg_size(n) || (rt & AGG) != 0 && n > 0 && n <= 32 || (rt & AGG) == 0 && t == T_I128 || (rt & AGG) != 0 && int128(
             b,
             (rt & ~AGG) as usize,
         );
@@ -144,6 +155,11 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, sc: bool, sc_wide: bool, 
             r.kind = L_REG;
             r.n = 1;
             out.parts.push(Part { reg: 0, v: false, size: n as u8, off: 0 });
+        } else if two && (rt & AGG) != 0 && odd_reg_size(n) {
+            // rax, exact non-power-of-two width (3, 5, 6, 7 bytes).
+            r.kind = L_REG;
+            r.n = 1;
+            out.parts.push(Part { reg: 0, v: false, size: n as u8, off: 0 });
         } else if two && (rt & AGG) != 0 && pair_size(n) {
             // rax, then rdx.
             r.kind = L_REG;
@@ -190,6 +206,14 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, sc: bool, sc_wide: bool, 
             t == T_I128 || is_vec(t) && !reg_size(n)
         };
         let flt = !agg && is_float(t);
+        if two && agg && odd_reg_size(n) && at < 4 {
+            loc.kind = L_REG;
+            loc.n = 1;
+            out.parts.push(Part { reg: gp_arg(at), v: false, size: n as u8, off: 0 });
+            at += 1;
+            out.locs.push(loc);
+            continue;
+        }
         if two && agg && pair_size(n) && at + 1 < 4 {
             loc.kind = L_REG;
             loc.n = 2;

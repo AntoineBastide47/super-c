@@ -10,10 +10,10 @@ register allocation, ABI, object format, and linker rules live in `super-c-targe
 
 | Area | Files |
 |---|---|
-| Shared codegen | `src/codegen/live.spc` (analysis, layout, register plan), `place.spc` (shared reg/slot state & parallel moves), `abi.spc`, `structure.spc` (wasm), `vscalar.spc` (scalar SIMD lowering), `verify.spc` (`SC_CG_VERIFY`), `obj.spc`, `dwarf.spc` |
+| Shared codegen | `src/codegen/live.spc` (analysis, layout, register plan), `greedy_ra.spc` (instruction-granular Greedy RA + CFG lattice verifier), `place.spc` (shared reg/slot state & parallel moves), `abi.spc`, `structure.spc` (wasm), `vscalar.spc` (scalar SIMD lowering), `verify.spc` (`SC_CG_VERIFY`), `obj.spc`, `dwarf.spc` |
 | Dispatch & runtime | `src/target/native.spc` (`supported`, `object`, `own_linker`, `obj_kind`), `std/rt/builtins.spc` (128-bit compiler-rt) |
 | arm64 | `src/target/a64gen.spc`, `a64mir.spc`, `a64.spc`, `a64tab.spc`, `a64asm.spc`, `aapcs64.spc`, `a64intrin.spc` |
-| x86-64 | `src/target/x64gen.spc`, `x64.spc`, `x64tab.spc`, `x64asm.spc`, `sysv.spc`, `win64.spc`, `x64intrin.spc` |
+| x86-64 | `src/target/x64gen.spc`, `x64mir.spc`, `x64mir_isel.spc`, `x64mir_emit.spc`, `x64.spc`, `x64tab.spc`, `x64asm.spc`, `sysv.spc`, `win64.spc`, `x64intrin.spc` |
 | wasm32 | `src/target/wasmgen.spc`, `wasm.spc`, `wasmtab.spc`, `wasmasm.spc`, `wasmabi.spc`, `wasmintrin.spc` |
 | Assembly & intrinsics | `src/target/assembler.spc`, `src/target/intrin.spc`, `src/target/ctxswitch.spc` |
 | Object writers | `src/target/macho.spc`, `elf.spc`, `coff.spc`, `wasmobj.spc` |

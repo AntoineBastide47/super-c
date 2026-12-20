@@ -5,6 +5,7 @@
 //   - Phase 4a: ARM64 `a64mir::optimize` spill promotion + `spill_cleared` + `used_regs`
 //   - Phase 4b: x86-64 `x64gen::Gen` post-RA pass on SysV and Windows x64
 import std::parallel::runtime as rt;
+import std::platform::env as penv;
 import lir::ir as *;
 import lir::parse as lparse;
 import lir::verify as lver;
@@ -1383,10 +1384,18 @@ b2:
 )";
     let mut vp = parse_pkg(vf_src);
     vp.tail = true;
+    // Under x64mir (default), greedy RA keeps the flag in a callee-saved register with 0 spills.
+    let mut vobj_mir = ob::Obj::new();
+    let mut vg_mir = x64gen::Gen::new(&vp, &mut vobj_mir, true);
+    let vsy = vp.find_symbol("flag_check");
+    assert(vg_mir.func(vsy, false), "flag_check x64mir compile failed");
+    // Under legacy x64gen (`SC_NO_X64MIR=1`), spilled VFLAG must fold into `cmpb $0, off(%rsp)`.
+    assert(unsafe penv::set("SC_NO_X64MIR", "1").is_ok(), "env::set failed");
     let mut vobj = ob::Obj::new();
     let mut vg = x64gen::Gen::new(&vp, &mut vobj, true);
-    let vsy = vp.find_symbol("flag_check");
-    assert(vg.func(vsy, false), "flag_check compile failed");
+    let ok_leg = vg.func(vsy, false);
+    assert(unsafe penv::unset("SC_NO_X64MIR").is_ok(), "env::unset failed");
+    assert(ok_leg, "flag_check legacy compile failed");
     let vtext = &vobj.secs[0].bytes;
     let mut saw_cmpb_zero = false;
     for k in 0..vtext.len() {

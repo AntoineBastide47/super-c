@@ -21871,7 +21871,7 @@ sym @copyref fn global
 sym @smallref fn global
 sym @local fn global
 sym @take fn global noinline
-sym @take6 fn global noinline
+sym @take6 fn global used noinline
 fn @copyref
   layout l0 size 40 align 3 [0 i64, 8 i64, 16 i64, 24 i64, 32 i64]
   sig (ptr) -> i64
