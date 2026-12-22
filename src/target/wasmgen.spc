@@ -584,6 +584,45 @@ extend Gen {
         return k;
     }
 
+    // Deduplicated 16-byte-aligned `.rodata` shuffle LUT for `SIMD_COMPRESS`/`SIMD_EXPAND` (`n <= 4`).
+    fn ce_lut(self: &mut Self, comp: bool, n: u32, eb: u32) u32 {
+        self.msg_key.clear();
+        self.msg_key.format_into("__sc_ce_{}_{}_{}", comp as u32, n, eb);
+        if let Some(k) = self.msg_sym.get(&self.msg_key) {
+            return *k;
+        }
+        let name = self.msg_key.clone();
+        let rows = 1u32 << n;
+        let o = self.obj();
+        let k = o.sym(&name, wo::K_DATA);
+        let mut g = wo::WSeg {
+            name: format(".rodata.{}", name.as_str()),
+            align_log2: 4,
+            bytes: Vector::<u8>::with_capacity((16 * rows) as usize),
+            rels: Vector::<wo::WRel>::new(),
+            retain: false,
+        };
+        for r in 0..rows {
+            let mut row: [u8; 16] = [0xFF; 16];
+            let mut pos: u32 = 0;
+            for lane in 0..n {
+                if (r >> lane & 1) != 0 {
+                    let (dst_l, src_l) = ast::pick(comp, (pos, lane), (lane, pos));
+                    for j in 0..eb {
+                        row[(dst_l * eb + j) as usize] = (src_l * eb + j) as u8;
+                    }
+                    pos += 1;
+                }
+            }
+            for j in 0..16usize {
+                g.bytes.push(row[j]);
+            }
+        }
+        o.define_data(k, wo::F_LOCAL, g);
+        self.msg_sym.insert(name, k);
+        return k;
+    }
+
     // `i32.const` of the address of data symbol `k` plus `addend`.
     fn data_addr(self: &mut Self, k: u32, addend: i32) {
         self.c.op(w::I32_CONST);
@@ -8200,6 +8239,37 @@ extend Gen {
             self.vreduce_reg(i, c, a, lt, sg);
             return true;
         }
+        if rule == core::SR_MASKED {
+            let n = lanes(t.ty);
+            let eb = type_bytes(lane_type(t.ty), 4);
+            let sym = self.ce_lut(c == core::SIMD_COMPRESS, n, eb);
+            let idx = self.tmp(w::V128);
+            self.vpre(i);
+            self.data_addr(sym, 0);
+            self.get(a);
+            if self.vt(a) == T_I64 {
+                self.c.op(w::I32_WRAP_I64);
+            }
+            self.c.i32_const(((1u32 << n) - 1) as i32);
+            self.c.op(w::I32_AND);
+            self.c.i32_const(4);
+            self.c.op(w::I32_SHL);
+            self.c.op(w::I32_ADD);
+            self.sop(w::V128_LOAD);
+            self.c.memarg(4, 0);
+            self.c.local(w::LOCAL_SET, idx);
+            // bitselect(fill, swizzle(v, idx), idx >>s 7): 0xFF picks fill, 0..15 picks swizzle.
+            self.vget(b.pool[t.a as usize + 2]);
+            self.vget(b.pool[t.a as usize + 1]);
+            self.c.local(w::LOCAL_GET, idx);
+            self.sop(w::I8X16_SWIZZLE);
+            self.c.local(w::LOCAL_GET, idx);
+            self.c.i32_const(7);
+            self.sop(V_SHL[0] + 1);
+            self.sop(0x52);
+            self.vpost(i);
+            return true;
+        }
         self.vpre(i);
         if c == core::SIMD_SWIZZLE_ZERO && t.c == VNONE {
             // Indices below 16: relaxed SIMD's swizzle gives the exact one's lanes.
@@ -8777,6 +8847,11 @@ const fn vop_form_of(cpu: Cpu, b: &Body, t: Inst) bool {
         return (c == core::SIMD_SWIZZLE && t.b == 1 || two) && t.c != VNONE && vfit(t0) && vfit(t.ty) && lane_type(t0) == lane_type(
             t.ty,
         );
+    }
+    if rule == core::SR_MASKED {
+        return t.b == 3 && t.c == VNONE && vfit(t.ty) && lanes(t.ty) <= 4 && b.type_of(b.pool[t.a as usize + 1]) == t.ty && b.type_of(
+            b.pool[t.a as usize + 2],
+        ) == t.ty;
     }
     if t.c != VNONE || !vfit(t0) {
         return false;

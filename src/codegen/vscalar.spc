@@ -1164,7 +1164,7 @@ extend Lowerer {
                 tt[0..3],
             );
         }
-        if sl && !cs && c != core::SIMD_GATHER_UNCHECKED {
+        if sl && !cs && c != core::SIMD_GATHER_UNCHECKED && !(c == core::SIMD_SCATTER && (t.aux & VOP_UNCHECKED) != 0) {
             let tt: [u32; 4] = [T_I64 as u32, T_I64 as u32, T_I64 as u32, T_I8 as u32];
             for k in 0..n {
                 let chk = self.new_block(o, false);

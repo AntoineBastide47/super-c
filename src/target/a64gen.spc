@@ -16862,6 +16862,56 @@ extend Gen {
             }
             return;
         }
+        if rule == core::SR_MASKED && in_vreg(t.ty) && n <= 4 {
+            // `SIMD_COMPRESS` / `SIMD_EXPAND`: single `TBX` lookup against a deduplicated 16-byte LUT
+            // whose inactive lanes hold `0xFF` so `rd` (initialized to `fill`) keeps them unchanged.
+            let comp = c == core::SIMD_COMPRESS;
+            let rows = 1u32 << n;
+            let mut ws: [u64; 32] = [0; 32];
+            for r in 0..rows {
+                let mut row: [u8; 16] = [0xFF; 16];
+                let mut pos: u32 = 0;
+                for k in 0..n {
+                    if (r >> k & 1) != 0 {
+                        let (dst_l, src_l) = ast::pick(comp, (pos, k), (k, pos));
+                        for j in 0..eb {
+                            row[(dst_l * eb + j) as usize] = (src_l * eb + j) as u8;
+                        }
+                        pos += 1;
+                    }
+                }
+                let mut lo: u64 = 0;
+                let mut hi: u64 = 0;
+                for j in 0..8u32 {
+                    lo |= row[j as usize] as u64 << (8 * j) as u64;
+                    hi |= row[(8 + j) as usize] as u64 << (8 * j) as u64;
+                }
+                ws[(2 * r) as usize] = lo;
+                ws[(2 * r + 1) as usize] = hi;
+            }
+            let tk = self.cr.const_sym("__sc_ce.", ws[0..(2 * rows) as usize]);
+            let rm = self.reg(ops[0]);
+            let mut rv = (self.vec_use(ops[1], V0 + 30) - V0) as u32;
+            let rf = (self.vec_use(ops[2], V0 + 31) - V0) as u32;
+            let idx = (self.tmp(true) - V0) as u32;
+            let rd = (self.def_step(i) - V0) as u32;
+            if rd == rv && rd != rf {
+                let s = (self.tmp(true) - V0) as u32;
+                self.emit(a::vmov(nb == 16, s, rv));
+                rv = s;
+            }
+            if rd != rf {
+                self.emit(a::vmov(nb == 16, rd, rf));
+            }
+            self.reloc(a::R_PAGE21, tk, 0);
+            self.emit(a::adr(true, a::IP0, 0));
+            self.reloc(a::R_PAGEOFF12, tk, 0);
+            self.emit(a::add_imm(true, a::IP0, a::IP0, 0));
+            self.emit(a::logic_imm(true, 0, a::IP1, rm, a::logical_imm(rows - 1, true)));
+            self.emit(a::ldst_reg(a::M_VQ, true, idx, a::IP0, a::IP1, true));
+            self.emit(0x0E001000 | a::on(nb == 16, 1u32 << 30) | idx << 16 | rv << 5 | rd);
+            return;
+        }
         if rule == core::SR_HALF && nb == 16 && type_bytes(t.ty, 8) == 8 {
             // A half of a register: the low one its D view (`def_from` copies it when the vector lives on),
             // the high one moved down (EXT #8).
@@ -17603,6 +17653,11 @@ const fn vop_reg_of(b: &Body, t: Inst) bool {
     }
     if rule == core::SR_CONCAT {
         return t.b == 2 && type_bytes(t0, 8) == 8 && type_bytes(t.ty, 8) == 16 && b.type_of(b.pool[(t.a + 1) as usize]) == t0;
+    }
+    if rule == core::SR_MASKED {
+        return t.b == 3 && in_vreg(t.ty) && lanes(t.ty) <= 4 && b.type_of(b.pool[(t.a + 1) as usize]) == t.ty && b.type_of(
+            b.pool[(t.a + 2) as usize],
+        ) == t.ty;
     }
     if c == core::SIMD_GATHER_UNCHECKED {
         return Gen::gather_reg(b, t);

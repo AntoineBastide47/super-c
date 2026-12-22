@@ -6587,6 +6587,43 @@ extend Lower {
         return self.vop(unchecked, rt, args, VNONE);
     }
 
+    // Vectorized once-per-scatter bounds check mirroring `gather_checked`, then unchecked `SIMD_SCATTER`.
+    fn scatter_checked(self: &mut Self, args: []Value, code: u16) Value {
+        if (code & VOP_UNCHECKED) != 0 {
+            return self.vop(code, T_NONE, args, VNONE);
+        }
+        let xt = self.vty(args[1]);
+        let il = lane_type(xt);
+        let pt = int_type(self.pkg.ptr_bytes);
+        let mt = mask_int(lanes(xt));
+        let len = self.load(pt, args[0], self.pkg.ptr_bytes, false);
+        let mut lim = len;
+        let mut m = self.int_to(args[2], mt, false);
+        if type_bits(il, 8) < type_bits(pt, 8) {
+            let top = self.iconst(pt, ~0u64 >> (64 - type_bits(il, 8)) as u64);
+            let over = self.icmp(C_UGT, len, top);
+            lim = self.inst(O_SELECT, pt, 0, over, top, len);
+            m = self.inst(O_SELECT, mt, 0, over, self.zero(mt), m);
+        }
+        let lanes_lim = self.inst(O_SPLAT, xt, 0, self.int_to(lim, il, false), VNONE, VNONE);
+        let past = self.vop((irc::OP_SIMD + irc::SIMD_CMP_GE as u32) as u16, mt, [args[1], lanes_lim], VNONE);
+        let active = self.arith(O_AND, past, m);
+        let fail = self.icmp(C_NE, active, self.zero(mt));
+        let next = self.br_cold(fail);
+        let lane = self.inst(O_CTZ, T_I64, 0, self.int_to(active, T_I64, false), VNONE, VNONE);
+        let s = self.b.slot(type_bytes(xt, self.pkg.ptr_bytes), log2(type_align(xt, self.pkg.ptr_bytes)) as u8);
+        let sa = self.inst(O_SLOTADDR, T_PTR, 0, s, VNONE, VNONE);
+        self.store(args[1], sa, 0, false);
+        let at = self.ptradd(sa, self.int_to(lane, pt, false), type_bytes(il, 8), 0);
+        let x = self.load(il, at, 0, false);
+        let tys: [u32; 4] = [T_I64 as u32, T_I64 as u32, T_I64 as u32, T_I8 as u32];
+        let ta: [Value; 4] = [lane, self.int_to(x, T_I64, false), self.int_to(len, T_I64, false), self.iconst(T_I8, 0)];
+        let _ = self.call_sym("__sc_lane_bounds", ta[0..4], tys[0..4], T_NONE);
+        let _ = self.inst(O_UNREACHABLE, T_NONE, 0, VNONE, VNONE, VNONE);
+        self.b.begin(next);
+        return self.vop(code | VOP_UNCHECKED, T_NONE, args, VNONE);
+    }
+
     // The IEEE 754-2019 minimumNumber or maximumNumber (`code`: SIMD_MIN, SIMD_MAX) of float vectors `x` and
     // `y` of type `vt`, as the operations the target computes in registers (`Package.vminnum`); VNONE: none.
     // A NaN gives the other operand, two give `x` quieted (VOP_FIRST). The optimizer drops the quieting of
@@ -7900,6 +7937,9 @@ extend Lower {
         }
         if rv.c == irc::SIMD_GATHER && ti.cls == VC_SCALAR && is_vec(rt) && args.len() == 4 {
             return self.gather_checked(args[0..4], code, rt);
+        }
+        if rv.c == irc::SIMD_SCATTER && rt == T_NONE && args.len() == 4 {
+            return self.scatter_checked(args[0..4], code);
         }
         if ti.cls == VC_MEM {
             args.push(dst);

@@ -3029,9 +3029,10 @@ extend Eval {
         let ptrs = c == core::SIMD_GATHER_PTR || c == core::SIMD_SCATTER_PTR;
         let gat = c == core::SIMD_GATHER || c == core::SIMD_SCATTER || c == core::SIMD_GATHER_UNCHECKED;
         let sl = c < core::SIMD_GATHER_PTR;
+        let unchecked = c == core::SIMD_GATHER_UNCHECKED || c == core::SIMD_SCATTER && (t.aux & VOP_UNCHECKED) != 0;
         let mut p = self.vals[w[0] as usize];
         let mut len: u64 = 0;
-        if sl && (!self.load1(p + ptr as u64, ast::pick(ptr == 8, T_I64, T_I32), &mut len) || !self.load1(
+        if sl && (!unchecked && !self.load1(p + ptr as u64, ast::pick(ptr == 8, T_I64, T_I32), &mut len) || !self.load1(
             p,
             T_PTR,
             &mut p,
@@ -3071,7 +3072,7 @@ extend Eval {
             m.format_into("index out of bounds: {} lanes from {} but the length is {}", count, start, len);
             return self.stop(iri::IT_TRAP_UB_OOB, &m);
         }
-        if sl && c != core::SIMD_COMPRESS_STORE {
+        if sl && !unchecked && c != core::SIMD_COMPRESS_STORE {
             for i in 0..n {
                 let ix = if gat {
                     get_lane(&self.vals, iw, i, ib)

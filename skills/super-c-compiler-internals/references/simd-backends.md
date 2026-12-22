@@ -85,13 +85,14 @@ Source of truth: `src/ir/cpu_features.spc`, `src/emit/simd_plan.spc`, `std/simd/
 - **Entry headers (`--emit-c`):** rendered lazily as `static inline always_inline` in
   `__sc_t/__sc_si_<name>.h`; unused entries are never written. Constant swizzles/shuffles use
   `__builtin_shufflevector`. Without backend entries, `vec_fusion` fuses consecutive lane loops.
-- **Native LIR (`src/lir/lower.spc`):** uses the same chunk splitting; float `min_num`/`max_num`
-  lower to whole-vector LIR ops so `lir::opt` drops redundant NaN checks; prover vector `requires`
-  facts propagate via `FKNOWN_KEY` (`VOP_NUMBER`, `CV_UNCHECKED`, `VOP_UNCHECKED`, `CP_NO_PANIC`)
-  to erase NaN, saturation, `clamp`, and `swizzle_or_zero` OOB guards; `SIMD_APPROX_*` ops lower
-  through `@simd_impl` entries or trap-free LIR fallbacks (non-CTFE; `--emit-c` uses UB-free
-  `__sc_f2i_*` for `SIMD_APPROX_TRUNC`); checked gathers emit a single vectorized bounds compare
-  before `SIMD_GATHER_UNCHECKED`.
+- **Native LIR (`src/lir/lower.spc`):** uses the same chunk splitting; same-lane-count `Simd::cast`
+  lowers to native LIR vector conversion ops; float `min_num`/`max_num` lower to whole-vector LIR
+  ops so `lir::opt` drops redundant NaN checks; prover vector `requires` facts propagate via
+  `FKNOWN_KEY` (`VOP_NUMBER`, `CV_UNCHECKED`, `VOP_UNCHECKED`, `CP_NO_PANIC`) to erase NaN,
+  saturation, `clamp`, and `swizzle_or_zero` OOB guards; `SIMD_APPROX_*` ops lower through
+  `@simd_impl` entries or trap-free LIR fallbacks (non-CTFE; `--emit-c` uses UB-free `__sc_f2i_*`
+  for `SIMD_APPROX_TRUNC`); checked gathers and scatters emit a single vectorized bounds compare
+  before unchecked vector ops (`SIMD_GATHER_UNCHECKED`, `VOP_UNCHECKED`).
 
 ## New Instruction Sets and Architecture Decisions
 

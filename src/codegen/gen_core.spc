@@ -3270,7 +3270,7 @@ pub(package) const fn vop_unpack(cr: &Core, t: Inst, ops: &mut [Value; 4], tys: 
 /// Compute `(rule, vt, lt, eb, n, nb)` for `vlanes`.
 pub(package) const fn vlanes_meta(t: Inst, c: u8, tys: &[u8; 4]) (u8, u8, u8, u32, u32, u32) {
     let rule = core::simd_op(c).rule;
-    let vt = if rule == core::SR_CHOOSE {
+    let vt = if rule == core::SR_CHOOSE || rule == core::SR_MASKED {
         tys[1]
     } else if rule == core::SR_ANY {
         t.ty

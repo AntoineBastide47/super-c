@@ -23411,14 +23411,19 @@ extend Opt {
                     return true;
                 }
             } else if t.op >= O_FADD && t.op <= O_FDIV {
-                if (pk.fmath | b.fmath) != 0 && !is_vec(t.ty) {
+                if (pk.fmath | b.fmath) != 0 {
                     let r = self.fast_math(pk, b, k, i);
                     if r != VNONE {
                         self.repl[i as usize] = r;
                         return true;
                     }
                 }
-                if t.op == O_FDIV && (t.ty == T_F32 || t.ty == T_F64) {
+                let lt = if is_vec(t.ty) {
+                    lane_type(t.ty)
+                } else {
+                    t.ty
+                };
+                if t.op == O_FDIV && (lt == T_F32 || lt == T_F64) {
                     self.exact_reciprocal(b, i);
                 }
             } else if t.op == O_TRUNC && is_int(t.ty) && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
@@ -24675,6 +24680,10 @@ extend Opt {
             return false;
         }
         let nb = n * lb;
+        let ib = type_bytes(it, pk.ptr_bytes);
+        if pk.cpu_of(b).vector == 64 && nb >= 32 && (lb == 4 || lb == 8) && (ib == 4 || ib == 8) {
+            return false;
+        }
         let pi = int_type(pk.ptr_bytes);
         let ptr = self.before(
             b,
@@ -29362,51 +29371,65 @@ extend Opt {
         return false;
     }
 
-    // Division `i` of a scalar float by a power of 2 whose reciprocal is a normal number: in place, the
-    // product by that reciprocal, which rounds the same exact value once (LLVM's exact inverse; `x / 2.0`
-    // is `x * 0.5` in every mode).
+    // Division `i` of a scalar or vector float by a uniform power of 2 whose reciprocal is a normal number:
+    // in place, the product by that reciprocal, which rounds the same exact value once (LLVM's exact
+    // inverse; `x / 2.0` is `x * 0.5` in every mode).
     fn exact_reciprocal(self: &mut Self, b: &mut Body, i: u32) {
         let mut t = b.insts[i as usize];
         if t.op != O_FDIV {
             return; // `fast_math` made it a product already
         }
-        let c = float_const(b, t.b);
-        let frac = ast::pick(t.ty == T_F64, 0xFFFFFFFFFFFFFu64, 0x7FFFFFu64);
-        if c.is_none() || (c.unwrap() & frac) != 0 || !regular(t.ty, c.unwrap()) {
+        let lt = if is_vec(t.ty) {
+            lane_type(t.ty)
+        } else {
+            t.ty
+        };
+        let c = float_splat(b, t.b);
+        let frac = ast::pick(lt == T_F64, 0xFFFFFFFFFFFFFu64, 0x7FFFFFu64);
+        if c.is_none() || (c.unwrap() & frac) != 0 || !regular(lt, c.unwrap()) {
             return;
         }
-        let one = ast::pick(t.ty == T_F64, 0x3FF0000000000000u64, 0x3F800000u64);
-        let r = le::float_op(O_FDIV, t.ty, one, c.unwrap());
-        if regular(t.ty, r) {
+        let one = ast::pick(lt == T_F64, 0x3FF0000000000000u64, 0x3F800000u64);
+        let r = le::float_op(O_FDIV, lt, one, c.unwrap());
+        if regular(lt, r) {
             t.op = O_FMUL;
-            t.b = self.fconstant(b, t.ty, r);
+            t.b = self.fconst_of(b, t.ty, r);
             b.insts[i as usize] = t;
         }
     }
 
-    // The rewrites of float operation `i` the package's `fmath` allows: an identity's operand (`x + 0` without
-    // signed zeros; `x * 1`, `x / 1` and, without signed zeros either, `x * 0` and `x - x` when no value is
-    // NaN or infinite) as its replacement, or in place a division by a constant as a product by its
-    // reciprocal, two constants of one operation chain as one (reassociation), a sum of a product as a
-    // fused multiply-add (contraction). The replacement, or VNONE.
+    // The rewrites of scalar or vector float operation `i` the package's `fmath` allows: an identity's
+    // operand (`x + 0` without signed zeros; `x * 1`, `x / 1` and, without signed zeros either, `x * 0` and
+    // `x - x` when no value is NaN or infinite) as its replacement, or in place a division by a uniform
+    // constant as a product by its reciprocal, two constants of one operation chain as one (reassociation),
+    // a sum or difference of a product as a fused multiply-add (contraction). The replacement, or VNONE.
     fn fast_math(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) Value {
         let fm = pk.fmath | b.fmath;
         let mut t = b.insts[i as usize];
         let op = t.op;
+        let vec = is_vec(t.ty);
+        let lt = if vec {
+            lane_type(t.ty)
+        } else {
+            t.ty
+        };
+        if lt != T_F32 && lt != T_F64 {
+            return VNONE;
+        }
         // A commutative operation takes a constant second.
-        if (op == O_FADD || op == O_FMUL) && float_const(b, t.a).is_some() && float_const(b, t.b).is_none() {
+        if (op == O_FADD || op == O_FMUL) && float_splat(b, t.a).is_some() && float_splat(b, t.b).is_none() {
             let x = t.a;
             t.a = t.b;
             t.b = x;
             b.insts[i as usize] = t;
         }
-        let one = ast::pick(t.ty == T_F64, 0x3FF0000000000000u64, 0x3F800000u64);
-        let cb = float_const(b, t.b);
+        let one = ast::pick(lt == T_F64, 0x3FF0000000000000u64, 0x3F800000u64);
+        let cb = float_splat(b, t.b);
         let finite = (fm & FM_FINITE) != 0;
         let nsz = (fm & FM_NSZ) != 0;
         if cb.is_some() {
             let c = cb.unwrap();
-            let sign = ast::pick(t.ty == T_F64, 1u64 << 63, 1u64 << 31);
+            let sign = ast::pick(lt == T_F64, 1u64 << 63, 1u64 << 31);
             if (op == O_FADD || op == O_FSUB) && (c & ~sign) == 0 && nsz || (op == O_FMUL || op == O_FDIV) && c == one && finite {
                 return t.a;
             }
@@ -29414,10 +29437,10 @@ extend Opt {
                 return t.b;
             }
             if op == O_FDIV && (fm & FM_RECIP) != 0 {
-                let r = le::float_op(O_FDIV, t.ty, one, c);
-                if regular(t.ty, r) {
+                let r = le::float_op(O_FDIV, lt, one, c);
+                if regular(lt, r) {
                     t.op = O_FMUL;
-                    t.b = self.fconstant(b, t.ty, r);
+                    t.b = self.fconst_of(b, t.ty, r);
                     b.insts[i as usize] = t;
                     return VNONE;
                 }
@@ -29427,15 +29450,15 @@ extend Opt {
                 let x = b.insts[t.a as usize];
                 // Only an operation of two values has a value second operand (a call's is its signature).
                 let c1 = if x.op == op && x.ty == t.ty {
-                    float_const(b, x.b)
+                    float_splat(b, x.b)
                 } else {
                     Option::<u64>::None
                 };
                 if c1.is_some() {
-                    let r = le::float_op(op, t.ty, c1.unwrap(), c);
-                    if regular(t.ty, r) || r == 0 {
+                    let r = le::float_op(op, lt, c1.unwrap(), c);
+                    if regular(lt, r) || r == 0 {
                         t.a = x.a;
-                        t.b = self.fconstant(b, t.ty, r);
+                        t.b = self.fconst_of(b, t.ty, r);
                         b.insts[i as usize] = t;
                         return VNONE;
                     }
@@ -29443,14 +29466,22 @@ extend Opt {
             }
         }
         if op == O_FSUB && t.a == t.b && finite && nsz {
-            return self.fconstant(b, t.ty, 0);
+            return self.fconst_of(b, t.ty, 0);
         }
-        // a * b + c: one rounding; a * b - c and c - a * b too when the operand they negate is a constant
-        // (`-c`, `-a`). Not when `c` is a loop's accumulator, a parameter of the header of a loop holding the
-        // sum: the chain through it waits on the fused operation's latency, longer than an addition's, where
-        // the product computes beside it (GCC's FMA deferring, PR 81616).
-        if (op == O_FADD || op == O_FSUB) && (fm & FM_CONTRACT) != 0 && pk.cpu_of(b).fma {
-            let sign = if t.ty == T_F64 {
+        // a * b + c: one rounding; a * b - c and c - a * b too when the negated operand is a constant, an
+        // existing negation, or the product has one use (inserted `fneg` before `i`, leaving the dead `fmul`
+        // to DCE without mutating it in place). Not when `c` is a loop's accumulator, a parameter of the
+        // header of a loop holding the sum: the chain through it waits on the fused operation's latency,
+        // longer than an addition's, where the product computes beside it (GCC's FMA deferring, PR 81616).
+        let cpu = pk.cpu_of(b);
+        let nb = type_bytes(t.ty, 8);
+        let fma_ok = if vec {
+            cpu.fma && nb >= 8 && nb <= cpu.vector || cpu.relaxed && nb == 16
+        } else {
+            cpu.fma
+        };
+        if (op == O_FADD || op == O_FSUB) && (fm & FM_CONTRACT) != 0 && fma_ok {
+            let sign = if lt == T_F64 {
                 1u64 << 63
             } else {
                 1u64 << 31
@@ -29459,38 +29490,73 @@ extend Opt {
             let mut x = VNONE;
             let mut y = VNONE;
             let mut c = VNONE;
+            let mut neg_c = false;
+            let mut neg_x = false;
             if is_fmul(b, t.a, t.ty) {
                 m = t.a;
                 c = t.b;
-                let cc = float_const(b, c);
-                if op == O_FSUB && cc.is_none() {
-                    m = VNONE;
-                } else if op == O_FSUB {
-                    c = self.fconstant(b, t.ty, cc.unwrap() ^ sign);
+                x = b.insts[m as usize].a;
+                y = b.insts[m as usize].b;
+                if op == O_FSUB {
+                    let cc = float_splat(b, c);
+                    if cc.is_some() {
+                        c = self.fconst_of(b, t.ty, cc.unwrap() ^ sign);
+                    } else if is_fneg(b, c, t.ty) {
+                        c = b.insts[c as usize].a;
+                    } else if !self.carried(c, k) {
+                        self.readers(b);
+                        if m as usize < self.icount.len() && self.icount[m as usize] == 1 {
+                            neg_c = true;
+                        } else {
+                            m = VNONE;
+                        }
+                    } else {
+                        m = VNONE;
+                    }
                 }
-                if m != VNONE {
-                    x = b.insts[m as usize].a;
-                    y = b.insts[m as usize].b;
-                }
-            } else if is_fmul(b, t.b, t.ty) {
+            }
+            if m == VNONE && is_fmul(b, t.b, t.ty) {
                 m = t.b;
                 c = t.a;
                 x = b.insts[m as usize].a;
                 y = b.insts[m as usize].b;
                 if op == O_FSUB {
-                    let xc = float_const(b, x);
-                    let yc = float_const(b, y);
+                    let xc = float_splat(b, x);
+                    let yc = float_splat(b, y);
                     if xc.is_some() {
-                        x = self.fconstant(b, t.ty, xc.unwrap() ^ sign);
+                        x = self.fconst_of(b, t.ty, xc.unwrap() ^ sign);
                     } else if yc.is_some() {
-                        y = self.fconstant(b, t.ty, yc.unwrap() ^ sign);
+                        y = self.fconst_of(b, t.ty, yc.unwrap() ^ sign);
+                    } else if is_fneg(b, x, t.ty) {
+                        x = b.insts[x as usize].a;
+                    } else if is_fneg(b, y, t.ty) {
+                        y = b.insts[y as usize].a;
+                    } else if !self.carried(c, k) {
+                        self.readers(b);
+                        if m as usize < self.icount.len() && self.icount[m as usize] == 1 {
+                            neg_x = true;
+                        } else {
+                            m = VNONE;
+                        }
                     } else {
                         m = VNONE;
                     }
                 }
             }
             if m != VNONE && !self.carried(c, k) {
-                b.insts[i as usize] = Inst { op: O_FMA, ty: t.ty, aux: 0, a: x, b: y, c: c };
+                if neg_c {
+                    c = self.before(b, k, i, Inst { op: O_FNEG, ty: t.ty, aux: 0, a: c, b: VNONE, c: VNONE });
+                } else if neg_x {
+                    x = self.before(b, k, i, Inst { op: O_FNEG, ty: t.ty, aux: 0, a: x, b: VNONE, c: VNONE });
+                }
+                if vec {
+                    let ops = [x, y, c];
+                    let at3 = b.pool_list(ops[0..3]);
+                    let code = (core::OP_SIMD + core::SIMD_FMA as u32) as u16;
+                    b.insts[i as usize] = Inst { op: O_VOP, ty: t.ty, aux: code, a: at3, b: 3, c: VNONE };
+                } else {
+                    b.insts[i as usize] = Inst { op: O_FMA, ty: t.ty, aux: 0, a: x, b: y, c: c };
+                }
             }
         }
         return VNONE;
@@ -29517,6 +29583,32 @@ extend Opt {
             return found;
         }
         return self.add_const(b, t, h);
+    }
+
+    // Float constant `v` of scalar or vector type `ty`: `fconstant` for a scalar, uniform `O_WCONST` in the
+    // entry block for a vector, deduplicated by `(ty, v)`.
+    fn fconst_of(self: &mut Self, b: &mut Body, ty: u8, v: u64) Value {
+        if !is_vec(ty) {
+            return self.fconstant(b, ty, v);
+        }
+        let lb = type_bits(lane_type(ty), 8) as u64;
+        let x = if lb == 64 {
+            v
+        } else {
+            v & (1u64 << lb) - 1
+        };
+        let h = mix(O_WCONST as u64 | ty as u64 << 8, x);
+        let f = switch self.made.get(&h) {
+            Some(y) => *y,
+            None => NONE,
+        };
+        if f != NONE && b.insts[f as usize].op == O_WCONST && b.insts[f as usize].ty == ty && float_splat(b, f) == Some(
+            x,
+        ) {
+            return f;
+        }
+        let (w, nw) = splat_words(b, ty, x);
+        return self.add_const(b, Inst { op: O_WCONST, ty: ty, aux: 0, a: w, b: nw, c: VNONE }, h);
     }
 
     // ---- Memory ----
@@ -38936,9 +39028,14 @@ const fn regular(ty: u8, r: u64) bool {
     return e != 0 && e != top;
 }
 
-// Whether `v` of `b` is a scalar float product of type `ty`.
+// Whether `v` of `b` is a float product of type `ty`.
 const fn is_fmul(b: &Body, v: Value, ty: u8) bool {
     return (v & (VPARAM | VFLAG)) == 0 && v != VNONE && b.insts[v as usize].op == O_FMUL && b.insts[v as usize].ty == ty;
+}
+
+// Whether `v` of `b` is a float negation of type `ty`.
+const fn is_fneg(b: &Body, v: Value, ty: u8) bool {
+    return (v & (VPARAM | VFLAG)) == 0 && v != VNONE && b.insts[v as usize].op == O_FNEG && b.insts[v as usize].ty == ty;
 }
 
 // Whether `op` makes a constant or a symbol's or slot's address: the same value wherever it is made.

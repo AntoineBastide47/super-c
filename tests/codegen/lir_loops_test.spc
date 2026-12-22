@@ -24693,3 +24693,483 @@ b3:
     let bad: []u64 = [16, 600];
     same_outcome(&b, &a, "drive", bad, 0, true);
 }
+
+// Loop vectorizer Milestone 5: AVX2/AVX-512 unchecked hardware gather/scatter, DAG predicated conditional
+// loads (`SIMD_LOAD_MASKED_PTR`), stride-3 on `vmax > 16`, mixed lane widths (`hi > 2*lo`) on `vmax = 64`,
+// and exact `i64 -> f32` conversion on `vmax = 64`.
+@test
+fn loop_vectorizer_gather_scatter_predicated_load_stride3_mixed_and_i64_f32() {
+    let src = M"(lir ptr 8
+sym @gath fn global noinline
+sym @scat fn global noinline
+sym @cond_ld fn global noinline
+sym @rgb3 fn global noinline
+sym @mixed fn global noinline
+sym @i64f32 fn global noinline
+sym @drive fn global
+fn @gath
+  sig (ptr, ptr, ptr, i64) -> void
+  ref p0 0 noalias
+  ref p1 0 noalias
+  ref p2 0 noalias
+b0(v0: ptr, v1: ptr, v2: ptr, v3: i64):
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  jmp b1(v4)
+b1(v6: i64):
+  v7 = icmp.ult v6, v3
+  br v7, b2, b3
+b2:
+  v8 = ptradd v1, v6 * 4
+  v9 = load.i32 v8 align 2
+  v10 = zext.i64 v9
+  v11 = ptradd v0, v10 * 4
+  v12 = load.i32 v11 align 2
+  v13 = ptradd v2, v6 * 4
+  store v12, v13 align 2
+  v14 = add.i64 v6, v5
+  jmp b1(v14)
+b3:
+  ret
+fn @scat
+  sig (ptr, ptr, ptr, i64) -> void
+  ref p0 0 noalias
+  ref p1 0 noalias
+  ref p2 0 noalias
+b0(v0: ptr, v1: ptr, v2: ptr, v3: i64):
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  jmp b1(v4)
+b1(v6: i64):
+  v7 = icmp.ult v6, v3
+  br v7, b2, b3
+b2:
+  v8 = ptradd v1, v6 * 4
+  v9 = load.i32 v8 align 2
+  v10 = zext.i64 v9
+  v11 = ptradd v0, v6 * 4
+  v12 = load.i32 v11 align 2
+  v13 = ptradd v2, v10 * 4
+  store v12, v13 align 2
+  v14 = add.i64 v6, v5
+  jmp b1(v14)
+b3:
+  ret
+fn @cond_ld
+  sig (ptr, ptr, i64) -> i32
+  ref p0 0 noalias
+  ref p1 0 noalias
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i32 0
+  jmp b1(v3, v5)
+b1(v6: i64, v7: i32):
+  v8 = icmp.ult v6, v2
+  br v8, b2, b5
+b2:
+  v9 = ptradd v0, v6 * 4
+  v10 = load.i32 v9 align 2
+  v11 = icmp.ne v10, v5
+  br v11, b3, b4(v7)
+b3:
+  v12 = ptradd v1, v6 * 4
+  v13 = load.i32 v12 align 2
+  v14 = add.i32 v7, v13
+  jmp b4(v14)
+b4(v15: i32):
+  v16 = add.i64 v6, v4
+  jmp b1(v16, v15)
+b5:
+  ret v7
+fn @rgb3
+  sig (ptr, ptr, i64) -> void
+  ref p0 0 noalias
+  ref p1 0 noalias
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i32 3
+  v6 = iconst.i32 5
+  v7 = iconst.i32 7
+  jmp b1(v3)
+b1(v8: i64):
+  v9 = icmp.ult v8, v2
+  br v9, b2, b3
+b2:
+  v10 = ptradd v0, v8 * 12
+  v11 = load.i32 v10 align 2
+  v12 = load.i32 v10+4 align 2
+  v13 = load.i32 v10+8 align 2
+  v14 = mul.i32 v11, v5
+  v15 = mul.i32 v12, v6
+  v16 = mul.i32 v13, v7
+  v17 = add.i32 v14, v15
+  v18 = add.i32 v17, v16
+  v19 = xor.i32 v18, v11
+  v20 = mul.i32 v12, v7
+  v21 = add.i32 v20, v14
+  v22 = xor.i32 v21, v13
+  v23 = mul.i32 v13, v5
+  v24 = add.i32 v23, v15
+  v25 = xor.i32 v24, v12
+  v26 = add.i32 v19, v22
+  v27 = add.i32 v22, v25
+  v28 = add.i32 v25, v19
+  v29 = ptradd v1, v8 * 12
+  store v26, v29 align 2
+  store v27, v29+4 align 2
+  store v28, v29+8 align 2
+  v30 = add.i64 v8, v4
+  jmp b1(v30)
+b3:
+  ret
+fn @mixed
+  sig (ptr, ptr, i64) -> void
+  ref p0 0 noalias
+  ref p1 0 noalias
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i32 11
+  jmp b1(v3)
+b1(v6: i64):
+  v7 = icmp.ult v6, v2
+  br v7, b2, b3
+b2:
+  v8 = ptradd v0, v6 * 1
+  v9 = load.i8 v8 align 0
+  v10 = zext.i32 v9
+  v11 = add.i32 v10, v5
+  v12 = ptradd v1, v6 * 4
+  store v11, v12 align 2
+  v13 = add.i64 v6, v4
+  jmp b1(v13)
+b3:
+  ret
+fn @i64f32
+  sig (ptr, ptr, i64) -> void
+  ref p0 0 noalias
+  ref p1 0 noalias
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  jmp b1(v3)
+b1(v5: i64):
+  v6 = icmp.ult v5, v2
+  br v6, b2, b3
+b2:
+  v7 = ptradd v0, v5 * 8
+  v8 = load.i64 v7 align 3
+  v9 = sitofp.f32 v8
+  v10 = ptradd v1, v5 * 4
+  store v9, v10 align 2
+  v11 = add.i64 v5, v4
+  jmp b1(v11)
+b3:
+  ret
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 256 align 3
+  slot s1 size 256 align 3
+  slot s2 size 256 align 3
+  slot s3 size 384 align 3
+  slot s4 size 384 align 3
+  slot s5 size 256 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  v3 = slotaddr s2
+  v4 = slotaddr s3
+  v5 = slotaddr s4
+  v6 = slotaddr s5
+  v7 = iconst.i64 0
+  v8 = iconst.i64 1
+  v9 = iconst.i64 32
+  v10 = iconst.i32 31
+  v11 = iconst.i32 7
+  v12 = iconst.i32 1
+  jmp b1(v7)
+b1(v13: i64):
+  v14 = icmp.ult v13, v9
+  br v14, b2, b3
+b2:
+  v15 = trunc.i32 v13
+  v16 = mul.i32 v15, v11
+  v17 = and.i32 v16, v10
+  v18 = ptradd v1, v13 * 4
+  store v17, v18 align 2
+  v19 = and.i32 v15, v12
+  v20 = ptradd v2, v13 * 4
+  store v19, v20 align 2
+  v21 = ptradd v3, v13 * 4
+  store v15, v21 align 2
+  v22 = ptradd v4, v13 * 12
+  store v15, v22 align 2
+  store v16, v22+4 align 2
+  store v17, v22+8 align 2
+  v23 = ptradd v5, v13 * 8
+  store v13, v23 align 3
+  v24 = add.i64 v13, v8
+  jmp b1(v24)
+b3:
+  call @gath(v3, v1, v6, v0) : (ptr, ptr, ptr, i64) -> void
+  call @scat(v6, v1, v3, v0) : (ptr, ptr, ptr, i64) -> void
+  v25 = call.i32 @cond_ld(v2, v3, v0) : (ptr, ptr, i64) -> i32
+  call @rgb3(v4, v5, v0) : (ptr, ptr, i64) -> void
+  call @mixed(v1, v6, v0) : (ptr, ptr, i64) -> void
+  call @i64f32(v5, v3, v0) : (ptr, ptr, i64) -> void
+  v26 = sext.i64 v25
+  v27 = load.i32 v6 align 2
+  v28 = sext.i64 v27
+  v29 = load.i32 v3 align 2
+  v30 = sext.i64 v29
+  v31 = load.i32 v5 align 2
+  v32 = sext.i64 v31
+  v33 = xor.i64 v26, v28
+  v34 = xor.i64 v33, v30
+  v35 = xor.i64 v34, v32
+  ret v35
+)";
+    let (b, a32) = optimized_for(src, VECTOR, 32, VOPS_ALL);
+    let (_, a64) = optimized_for(src, VECTOR, 64, VOPS_ALL);
+    let tg64 = text_of(&a64, "gath");
+    assert(tg64.contains("vop.gather_unchecked"), tg64.as_str());
+    let tc32 = text_of(&a32, "cond_ld");
+    assert(tc32.contains("vop.load_masked_ptr"), tc32.as_str());
+    let tr32 = text_of(&a32, "rgb3");
+    assert(tr32.contains("add.v4i32"), tr32.as_str());
+    let ts64 = text_of(&a64, "scat");
+    assert(ts64.contains("vop.scatter.unchecked"), ts64.as_str());
+    let tm64 = text_of(&a64, "mixed");
+    assert(tm64.contains("zext.v16i32"), tm64.as_str());
+    let tf64 = text_of(&a64, "i64f32");
+    assert(tf64.contains("sitofp.v8f32") || tf64.contains("sitofp.v16f32"), tf64.as_str());
+    for n in [0u64, 1, 3, 4, 7, 8, 15, 16, 23, 32] {
+        let args: []u64 = [n];
+        same_as(&b, &a32, "drive", args);
+        same_as(&b, &a64, "drive", args);
+    }
+}
+
+// SLP vectorizer Milestone 6: 8/16-bit lanes, register `PK_GATHER` (`splat` + `vinsert`, no stack slot),
+// conversion op packing (`sitofp`), integer `min`/`max` reduction seeds, and 32B `perm_ok`.
+@test
+fn slp_narrow_ints_reg_gather_conversions_minmax_red_and_wide_perm() {
+    let src = M"(lir ptr 8
+sym @pack_i16 fn global noinline
+sym @reg_gath fn global noinline
+sym @conv_pack fn global noinline
+sym @smin_red fn global noinline
+sym @perm32 fn global noinline
+sym @drive fn global
+fn @pack_i16
+  sig (ptr, ptr, ptr) -> void
+  ref p0 0 noalias
+  ref p1 0 noalias
+  ref p2 0 noalias
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = iconst.i16 2
+  v4 = load.i16 v1 align 1
+  v5 = load.i16 v1+2 align 1
+  v6 = load.i16 v1+4 align 1
+  v7 = load.i16 v1+6 align 1
+  v8 = load.i16 v1+8 align 1
+  v9 = load.i16 v1+10 align 1
+  v10 = load.i16 v1+12 align 1
+  v11 = load.i16 v1+14 align 1
+  v12 = load.i16 v2 align 1
+  v13 = load.i16 v2+2 align 1
+  v14 = load.i16 v2+4 align 1
+  v15 = load.i16 v2+6 align 1
+  v16 = load.i16 v2+8 align 1
+  v17 = load.i16 v2+10 align 1
+  v18 = load.i16 v2+12 align 1
+  v19 = load.i16 v2+14 align 1
+  v20 = mul.i16 v4, v12
+  v21 = mul.i16 v5, v13
+  v22 = mul.i16 v6, v14
+  v23 = mul.i16 v7, v15
+  v24 = mul.i16 v8, v16
+  v25 = mul.i16 v9, v17
+  v26 = mul.i16 v10, v18
+  v27 = mul.i16 v11, v19
+  v28 = shl.i16 v20, v3
+  v29 = shl.i16 v21, v3
+  v30 = shl.i16 v22, v3
+  v31 = shl.i16 v23, v3
+  v32 = shl.i16 v24, v3
+  v33 = shl.i16 v25, v3
+  v34 = shl.i16 v26, v3
+  v35 = shl.i16 v27, v3
+  store v28, v0 align 1
+  store v29, v0+2 align 1
+  store v30, v0+4 align 1
+  store v31, v0+6 align 1
+  store v32, v0+8 align 1
+  store v33, v0+10 align 1
+  store v34, v0+12 align 1
+  store v35, v0+14 align 1
+  ret
+fn @reg_gath
+  sig (ptr, ptr, f32, f32, f32, f32) -> void
+  ref p0 0 noalias
+  ref p1 0 noalias
+b0(v0: ptr, v1: ptr, v2: f32, v3: f32, v4: f32, v5: f32):
+  v6 = load.f32 v1 align 2
+  v7 = load.f32 v1+4 align 2
+  v8 = load.f32 v1+8 align 2
+  v9 = load.f32 v1+12 align 2
+  v10 = fmul.f32 v6, v2
+  v11 = fmul.f32 v7, v3
+  v12 = fmul.f32 v8, v4
+  v13 = fmul.f32 v9, v5
+  v14 = fadd.f32 v10, v6
+  v15 = fadd.f32 v11, v7
+  v16 = fadd.f32 v12, v8
+  v17 = fadd.f32 v13, v9
+  store v14, v0 align 2
+  store v15, v0+4 align 2
+  store v16, v0+8 align 2
+  store v17, v0+12 align 2
+  ret
+fn @conv_pack
+  sig (ptr, ptr) -> void
+  ref p0 0 noalias
+  ref p1 0 noalias
+b0(v0: ptr, v1: ptr):
+  v2 = load.i32 v1 align 2
+  v3 = load.i32 v1+4 align 2
+  v4 = load.i32 v1+8 align 2
+  v5 = load.i32 v1+12 align 2
+  v6 = sitofp.f32 v2
+  v7 = sitofp.f32 v3
+  v8 = sitofp.f32 v4
+  v9 = sitofp.f32 v5
+  v10 = fadd.f32 v6, v6
+  v11 = fadd.f32 v7, v7
+  v12 = fadd.f32 v8, v8
+  v13 = fadd.f32 v9, v9
+  store v10, v0 align 2
+  store v11, v0+4 align 2
+  store v12, v0+8 align 2
+  store v13, v0+12 align 2
+  ret
+fn @smin_red
+  sig (ptr) -> i32
+b0(v0: ptr):
+  v1 = load.i32 v0 align 2
+  v2 = load.i32 v0+4 align 2
+  v3 = load.i32 v0+8 align 2
+  v4 = load.i32 v0+12 align 2
+  v5 = icmp.slt v1, v2
+  v6 = select.i32 v5, v1, v2
+  v7 = icmp.slt v6, v3
+  v8 = select.i32 v7, v6, v3
+  v9 = icmp.slt v8, v4
+  v10 = select.i32 v9, v8, v4
+  ret v10
+fn @perm32
+  sig (ptr, ptr, ptr) -> void
+  ref p0 0 noalias
+  ref p1 0 noalias
+  ref p2 0 noalias
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = load.i32 v1 align 2
+  v4 = load.i32 v1+4 align 2
+  v5 = load.i32 v1+8 align 2
+  v6 = load.i32 v1+12 align 2
+  v7 = load.i32 v1+16 align 2
+  v8 = load.i32 v1+20 align 2
+  v9 = load.i32 v1+24 align 2
+  v10 = load.i32 v1+28 align 2
+  v11 = load.i32 v2 align 2
+  v12 = load.i32 v2+4 align 2
+  v13 = load.i32 v2+8 align 2
+  v14 = load.i32 v2+12 align 2
+  v15 = load.i32 v2+16 align 2
+  v16 = load.i32 v2+20 align 2
+  v17 = load.i32 v2+24 align 2
+  v18 = load.i32 v2+28 align 2
+  v19 = add.i32 v3, v18
+  v20 = add.i32 v4, v17
+  v21 = add.i32 v5, v16
+  v22 = add.i32 v6, v15
+  v23 = add.i32 v7, v14
+  v24 = add.i32 v8, v13
+  v25 = add.i32 v9, v12
+  v26 = add.i32 v10, v11
+  store v19, v0 align 2
+  store v20, v0+4 align 2
+  store v21, v0+8 align 2
+  store v22, v0+12 align 2
+  store v23, v0+16 align 2
+  store v24, v0+20 align 2
+  store v25, v0+24 align 2
+  store v26, v0+28 align 2
+  ret
+fn @drive
+  sig (i32) -> i64
+  slot s0 size 32 align 4
+  slot s1 size 32 align 4
+  slot s2 size 32 align 4
+b0(v0: i32):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  v3 = slotaddr s2
+  v4 = iconst.i32 7
+  v5 = add.i32 v0, v4
+  v6 = sub.i32 v0, v4
+  v7 = mul.i32 v0, v4
+  store v0, v1 align 2
+  store v5, v1+4 align 2
+  store v6, v1+8 align 2
+  store v7, v1+12 align 2
+  store v5, v1+16 align 2
+  store v6, v1+20 align 2
+  store v7, v1+24 align 2
+  store v0, v1+28 align 2
+  store v7, v2 align 2
+  store v6, v2+4 align 2
+  store v5, v2+8 align 2
+  store v0, v2+12 align 2
+  store v0, v2+16 align 2
+  store v5, v2+20 align 2
+  store v6, v2+24 align 2
+  store v7, v2+28 align 2
+  call @pack_i16(v3, v1, v2) : (ptr, ptr, ptr) -> void
+  v8 = load.i32 v3 align 2
+  call @conv_pack(v3, v1) : (ptr, ptr) -> void
+  v9 = fconst.f32 0x3f800000
+  v10 = fconst.f32 0x40000000
+  v11 = fconst.f32 0x40400000
+  v12 = fconst.f32 0x40800000
+  call @reg_gath(v2, v3, v9, v10, v11, v12) : (ptr, ptr, f32, f32, f32, f32) -> void
+  v13 = load.i32 v2+8 align 2
+  v14 = call.i32 @smin_red(v1) : (ptr) -> i32
+  call @perm32(v3, v1, v2) : (ptr, ptr, ptr) -> void
+  v15 = load.i32 v3+4 align 2
+  v16 = xor.i32 v8, v13
+  v17 = xor.i32 v16, v14
+  v18 = xor.i32 v17, v15
+  v19 = sext.i64 v18
+  ret v19
+)";
+    let (b, a16) = optimized_for(src, VECTOR, 16, VOPS_ALL);
+    let (_, a32) = optimized_for(src, VECTOR, 32, VOPS_ALL);
+    let t16 = text_of(&a16, "pack_i16");
+    assert(t16.contains("mul.v8i16") && t16.contains("shl.v8i16"), t16.as_str());
+    let tg = text_of(&a16, "reg_gath");
+    assert(tg.contains("splat.v4f32") && tg.contains("vinsert") && !tg.contains("slot "), tg.as_str());
+    let tc = text_of(&a16, "conv_pack");
+    assert(tc.contains("sitofp.v4f32"), tc.as_str());
+    let tm = text_of(&a16, "smin_red");
+    assert(tm.contains("vop.reduce_min.s.i32"), tm.as_str());
+    let tp = text_of(&a32, "perm32");
+    assert(tp.contains("add.v8i32") && tp.contains("vop.swizzle.v8i32"), tp.as_str());
+    for x in [0u64, 1, 5, 42, 0xFFFFFFF0u64] {
+        let args: []u64 = [x];
+        same_as(&b, &a16, "drive", args);
+        same_as(&b, &a32, "drive", args);
+    }
+}

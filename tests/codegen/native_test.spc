@@ -35513,3 +35513,234 @@ b0(v0: ptr, v1: ptr, v2: ptr):
     assert(has_1to8_add, "x64 avx512 emits vaddpd {1to8}");
     assert(has_evex_vbss, "x64 avx512 emits memory-source vbroadcastss");
 }
+
+// Milestones 1-4 backend coverage: x86-64 AVX2/AVX-512 conversions, compress/expand, scatter, min/max,
+// and dynamic masked load/store; ARM64 NEON 64-bit sat/mul/min/abs_diff, float/i64 reductions, mixed
+// conversions, and TBX compress/expand (executed natively on ARM64); Wasm32 relaxed FMA, i64 abs_diff/
+// popcnt/sitofp, swizzle compress/expand, and dynamic masked load.
+@test
+fn simd_backend_gaps_conv_compress_expand_scatter_and_wide_ops() {
+    let linux = tgt::axis_index("linux", false);
+    let x64 = tgt::axis_index("x86_64", true);
+    let a64 = tgt::axis_index("aarch64", true);
+    let wasm_os = tgt::axis_index("wasm", false);
+    let wasm_isa = tgt::axis_index("wasm32", true);
+    let mut obj = Vector::<u8>::new();
+
+    // x86-64 AVX-512: vcvtqq2pd (0xE6), vcvtqq2ps (0x5B), vpcompressd (0x8B), vpexpandd (0x89),
+    // vpscatterdd (0xA0), vpminsq (0x39).
+    let lir512 = M"(lir ptr 8
+sym @x64_v4 fn global
+fn @x64_v4
+  sig (ptr, ptr, ptr, i64) -> void
+b0(v0: ptr, v1: ptr, v2: ptr, v3: i64):
+  v4 = load.v8i64 v0 align 3
+  v5 = sitofp.v8f64 v4
+  store v5, v1 align 3
+  v6 = sitofp.v8f32 v4
+  store v6, v1+64 align 2
+  v7 = load.v8i64 v0+64 align 3
+  v8 = vop.min.s.v8i64 (v4, v7)
+  store v8, v1+128 align 3
+  v9 = load.v16i32 v0+128 align 2
+  v10 = load.v16i32 v0+192 align 2
+  v11 = trunc.i16 v3
+  v12 = vop.compress.v16i32 (v11, v9, v10)
+  v13 = vop.expand.v16i32 (v11, v12, v10)
+  store v13, v1+192 align 2
+  vop.scatter.unchecked (v2, v9, v11, v13)
+  ret
+)";
+    assert(object_of(lir512, linux, x64, SSE41 | WIDE | Z512, &mut obj), "x64 avx512 ops emit");
+    let (at512, sz512) = elf_text(&obj);
+    let mut has_qq2pd = false;
+    let mut has_qq2ps = false;
+    let mut has_pminsq = false;
+    let mut has_comp = false;
+    let mut has_exp = false;
+    let mut has_scat = false;
+    for k in at512..at512 + sz512 {
+        if k + 5 < at512 + sz512 && obj[k] == 0x62 {
+            let map = obj[k + 1] & 0x0F;
+            let pp = obj[k + 2] & 0x03;
+            let opc = obj[k + 4];
+            if map == 1 && pp == 2 && opc == 0xE6 {
+                has_qq2pd = true;
+            }
+            if map == 1 && pp == 0 && opc == 0x5B {
+                has_qq2ps = true;
+            }
+            if map == 2 && pp == 1 && opc == 0x39 {
+                has_pminsq = true;
+            }
+            if map == 2 && pp == 1 && opc == 0x8B {
+                has_comp = true;
+            }
+            if map == 2 && pp == 1 && opc == 0x89 {
+                has_exp = true;
+            }
+            if map == 2 && pp == 1 && opc == 0xA0 {
+                has_scat = true;
+            }
+        }
+    }
+    assert(has_qq2pd, "x64 avx512 emits vcvtqq2pd");
+    assert(has_qq2ps, "x64 avx512 emits vcvtqq2ps");
+    assert(has_pminsq, "x64 avx512 emits vpminsq");
+    assert(has_comp, "x64 avx512 emits vpcompressd");
+    assert(has_exp, "x64 avx512 emits vpexpandd");
+    assert(has_scat, "x64 avx512 emits vpscatterdd");
+
+    // x86-64 AVX2: dynamic masked load/store emits vpmaskmovd (VEX 66 0F38 8C/8E).
+    let lir256 = M"(lir ptr 8
+sym @x64_v3_mask fn global
+fn @x64_v3_mask
+  sig (ptr, ptr, i64) -> void
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = trunc.i8 v2
+  v4 = wconst.v8i32 0x0, 0x0, 0x0, 0x0
+  v5 = vop.load_masked_ptr.v8i32 (v0, v3, v4)
+  vop.store_masked_ptr (v1, v3, v5)
+  ret
+)";
+    obj.truncate(0);
+    assert(object_of(lir256, linux, x64, SSE41 | WIDE, &mut obj), "x64 avx2 vpmaskmovd emits");
+    let (at256, sz256) = elf_text(&obj);
+    let mut has_mmld = false;
+    let mut has_mmst = false;
+    for k in at256..at256 + sz256 {
+        if k + 4 < at256 + sz256 && obj[k] == 0xC4 && (obj[k + 1] & 0x1F) == 2 && (obj[k + 2] & 0x03) == 1 {
+            if obj[k + 3] == 0x8C {
+                has_mmld = true;
+            }
+            if obj[k + 3] == 0x8E {
+                has_mmst = true;
+            }
+        }
+    }
+    assert(has_mmld && has_mmst, "x64 avx2 emits vpmaskmovd load and store");
+
+    // ARM64: 64-bit sat_add (SQADD), i64x2 mul/min/abs_diff/reduce_min, f32x4 reduce_minimum/mul_tree,
+    // mixed conversions (i32x2->f64x2, f64x2->i32x2, f32x2->i64x2), and TBX compress/expand.
+    let lir_a64 = M"(lir ptr 8
+sym @a64_ops fn global
+fn @a64_ops
+  sig (ptr, ptr, ptr, i64) -> void
+b0(v0: ptr, v1: ptr, v2: ptr, v3: i64):
+  v4 = load.v2i64 v0 align 3
+  v5 = load.v2i64 v1 align 3
+  v6 = vop.saturating_add.s.v2i64 (v4, v5)
+  store v6, v2 align 3
+  v7 = mul.v2i64 v4, v5
+  store v7, v2+16 align 3
+  v8 = vop.min.s.v2i64 (v4, v5)
+  store v8, v2+32 align 3
+  v9 = vop.abs_diff.v2i64 (v4, v5)
+  store v9, v2+48 align 3
+  v10 = vop.reduce_min.s.i64 (v4)
+  store v10, v2+64 align 3
+  v11 = load.v4f32 v0+16 align 2
+  v12 = vop.reduce_minimum.f32 (v11)
+  store v12, v2+72 align 2
+  v13 = vop.reduce_mul_tree.f32 (v11)
+  store v13, v2+76 align 2
+  v14 = load.v2i32 v0+32 align 2
+  v15 = sitofp.v2f64 v14
+  store v15, v2+80 align 3
+  v16 = fptosi.v2i32 v15
+  store v16, v2+96 align 2
+  v17 = load.v2f32 v0+40 align 2
+  v18 = fptosi.v2i64 v17
+  store v18, v2+104 align 3
+  v19 = load.v4i32 v0+48 align 2
+  v20 = load.v4i32 v1+16 align 2
+  v21 = trunc.i8 v3
+  v22 = vop.compress.v4i32 (v21, v19, v20)
+  v23 = vop.expand.v4i32 (v21, v22, v20)
+  store v22, v2+120 align 2
+  store v23, v2+136 align 2
+  ret
+)";
+    obj.truncate(0);
+    assert(object_of(lir_a64, linux, a64, 0, &mut obj), "a64 simd ops emit");
+    // SQADD.2D: 0x4EE00C00 (mask 0xFFE0FC00), FMINV.4S: 0x6EB0F800 (mask 0xFFFFFC00), TBX: 0x4E001000 (mask 0xFFE0FC00).
+    assert(elf_text_count(&obj, 0xFFE0FC00, 0x4EE00C00) != 0, "a64 emits SQADD.2D");
+    assert(elf_text_count(&obj, 0xFFFFFC00, 0x6EB0F800) != 0, "a64 emits FMINV.4S");
+    assert(elf_text_count(&obj, 0xFFE0FC00, 0x4E001000) != 0, "a64 emits TBX for compress/expand");
+    if cli::has_cc() && ARCH == Arch::AArch64 {
+        let drv = M"(#include <stdint.h>
+#include <string.h>
+void a64_ops(const void *, const void *, void *, uint64_t);
+int main(void) {
+  unsigned char in0[64], in1[32], out[160];
+  int64_t a64[2] = { 0x7ffffffffffffff0LL, -5LL };
+  int64_t b64[2] = { 100LL, 3LL };
+  float f4[4] = { 2.0f, -3.5f, 4.0f, 0.5f };
+  int32_t i2[2] = { -42, 1000 };
+  float f2[2] = { -12.75f, 99.5f };
+  int32_t c4[4] = { 10, 20, 30, 40 };
+  int32_t fill4[4] = { -1, -2, -3, -4 };
+  memcpy(in0, a64, 16); memcpy(in0 + 16, f4, 16); memcpy(in0 + 32, i2, 8);
+  memcpy(in0 + 40, f2, 8); memcpy(in0 + 48, c4, 16);
+  memcpy(in1, b64, 16); memcpy(in1 + 16, fill4, 16);
+  a64_ops(in0, in1, out, 0xAu);
+  int64_t sat[2], mul[2], mn[2], rmin, f2i64[2];
+  uint64_t ad[2];
+  float rfm, rprod;
+  double d2[2];
+  int32_t bi2[2], comp[4], expv[4];
+  memcpy(sat, out, 16); memcpy(mul, out + 16, 16); memcpy(mn, out + 32, 16);
+  memcpy(ad, out + 48, 16); memcpy(&rmin, out + 64, 8);
+  memcpy(&rfm, out + 72, 4); memcpy(&rprod, out + 76, 4);
+  memcpy(d2, out + 80, 16); memcpy(bi2, out + 96, 8); memcpy(f2i64, out + 104, 16);
+  memcpy(comp, out + 120, 16); memcpy(expv, out + 136, 16);
+  if (sat[0] != INT64_MAX || sat[1] != -2LL) return 1;
+  if (mul[0] != (int64_t)((uint64_t)a64[0] * 100ULL) || mul[1] != -15LL) return 2;
+  if (mn[0] != 100LL || mn[1] != -5LL) return 3;
+  if (ad[0] != (uint64_t)a64[0] - 100ULL || ad[1] != (uint64_t)(-5LL) - 3ULL) return 4;
+  if (rmin != -5LL) return 5;
+  if (rfm != -3.5f || rprod != -14.0f) return 6;
+  if (d2[0] != -42.0 || d2[1] != 1000.0 || bi2[0] != -42 || bi2[1] != 1000) return 7;
+  if (f2i64[0] != -12LL || f2i64[1] != 99LL) return 8;
+  if (comp[0] != 20 || comp[1] != 40 || comp[2] != -3 || comp[3] != -4) return 9;
+  if (expv[0] != -1 || expv[1] != 20 || expv[2] != -3 || expv[3] != 40) return 10;
+  return 0;
+}
+)";
+        assert_eq(run_native(lir_a64, drv), 0);
+    }
+
+    // Wasm32 (+relaxed-simd): f32x4.relaxed_madd (0xFD 0x85 0x02), i8x16.swizzle (0xFD 0x0E) for
+    // compress/expand, i64x2 abs_diff/popcnt/sitofp, and dynamic masked load.
+    let lir_w = M"(lir ptr 4
+sym @w_ops fn global
+fn @w_ops
+  sig (ptr, ptr, ptr, i32) -> void
+b0(v0: ptr, v1: ptr, v2: ptr, v3: i32):
+  v4 = load.v4f32 v0 align 2
+  v5 = load.v4f32 v1 align 2
+  v6 = vop.fma.v4f32 (v4, v5, v4)
+  store v6, v2 align 2
+  v7 = load.v2i64 v0+16 align 3
+  v8 = load.v2i64 v1+16 align 3
+  v9 = vop.abs_diff.v2i64 (v7, v8)
+  v10 = vop.count_ones.v2i64 (v9)
+  v11 = sitofp.v2f64 v10
+  store v11, v2+16 align 3
+  v12 = load.v4i32 v0+32 align 2
+  v13 = load.v4i32 v1+32 align 2
+  v14 = trunc.i8 v3
+  v15 = vop.compress.v4i32 (v14, v12, v13)
+  v16 = vop.expand.v4i32 (v14, v15, v13)
+  store v16, v2+32 align 2
+  v17 = vop.load_masked_ptr.v4i32 (v0, v14, v13)
+  store v17, v2+48 align 2
+  ret
+)";
+    obj.truncate(0);
+    assert(object_of(lir_w, wasm_os, wasm_isa, RELAXED, &mut obj), "wasm simd ops emit");
+    let rmadd: [u8; 3] = [0xFD, 0x85, 0x02];
+    let swiz: [u8; 2] = [0xFD, 0x0E];
+    assert(holds(&obj, rmadd[0..3]), "wasm emits f32x4.relaxed_madd");
+    assert(holds(&obj, swiz[0..2]), "wasm emits i8x16.swizzle for compress/expand");
+}

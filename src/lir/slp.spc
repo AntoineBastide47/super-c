@@ -49,6 +49,11 @@ const PK_PARAM: u8 = 3; // parameters of one block
 const PK_SPLAT: u8 = 4; // one value in every lane
 const PK_GATHER: u8 = 5; // any values
 const PK_PERM: u8 = 6; // another pack's lanes in another order: lane `perm_lane(n, s, k)` (`perm_ok`)
+const RK_OP: u8 = 0; // arithmetic/bitwise reduction (`reds`)
+const RK_SMIN: u8 = 1; // signed integer min reduction
+const RK_SMAX: u8 = 2; // signed integer max reduction
+const RK_UMIN: u8 = 3; // unsigned integer min reduction
+const RK_UMAX: u8 = 4; // unsigned integer max reduction
 const PK_EXTR: u8 = 7; // lanes of vectors `a` and `b` (VNONE: one), each lane an extract (`extract_src`)
 const PK_ALTOP: u8 = 8; // mixed `add`/`sub` or `fadd`/`fsub` lanes in one block (`neg_lanes` + `add`/`fadd`)
 
@@ -86,6 +91,7 @@ pub(package) struct Slp {
     // The lanes `build` takes, a stack: each call's from its `at` on.
     tmp: Vector<Value>,
     tsign: Vector<bool>, // `red_seeds`: parallel to `tmp`, whether term is subtracted
+    tuse: Vector<u8>, // `red_seeds`: parallel to `tmp`, uses of leaf freed by removing the reduction tree
     opened: Vector<bool>, // `red_seeds`: per instruction of the block, an add another add opens
     open: Vector<Value>, // `red_seeds`: the terms still to open
     osign: Vector<bool>, // `red_seeds`: parallel to `open`, whether subtree is negated
@@ -111,6 +117,7 @@ pub(package) struct Slp {
     stores: Vector<u32>, // the seeds' stores, by group
     groups: Vector<(u32, u32)>, // per store seed: its first `stores` index, the pack of its values
     reds: Vector<(u32, u32, u32)>, // per sum seed: its root add, its first pack in `rpk`, their count
+    rkind: Vector<u8>, // parallel to `reds`: RK_OP or RK_SMIN..RK_UMAX
     bvs: Vector<(u32, u32)>, // per insert seed: its last insert, the pack of its lanes
     froots: Vector<u32>, // per fdiv/fsqrt seed: its root pack (lanes extracted via O_VEXTRACT)
     ins_a: Vector<u32>, // per instruction, the inserts that take it as their vector
@@ -170,6 +177,7 @@ extend Slp {
         self.assoc = assoc;
         self.hfa = hfa;
         self.reds.truncate(0);
+        self.rkind.truncate(0);
         self.bvs.truncate(0);
         self.froots.truncate(0);
         self.rrest.truncate(0);
@@ -306,8 +314,8 @@ extend Slp {
                 };
                 cost += if self.consts(b, pk) || pk.kind == PK_SPLAT {
                     1u64
-                } else if pk.n == 2 && pk.ty == T_F64 {
-                    2u64
+                } else if is_float(pk.ty) && pk.n <= 8 {
+                    pk.n as u64
                 } else {
                     pk.n as u64 + 1 + GATHER_COST
                 } * w[k as usize];
@@ -388,9 +396,52 @@ extend Slp {
         for x in 0..self.reds.len() {
             let (r, p0, np) = self.reds[x];
             let t = b.insts[r as usize];
+            let k = self.iblk[r as usize];
+            let rk = self.rkind[x];
+            if rk != RK_OP {
+                let sg = ast::pick(rk == RK_SMIN || rk == RK_SMAX, VOP_SIGNED, 0u16);
+                let mn = rk == RK_SMIN || rk == RK_UMIN;
+                let vcode = (core::OP_SIMD + ast::pick(mn, core::SIMD_MIN, core::SIMD_MAX) as u32) as u16 | sg;
+                let rcode = (core::OP_SIMD + ast::pick(mn, core::SIMD_REDUCE_MIN, core::SIMD_REDUCE_MAX) as u32) as u16 | sg;
+                let cc = if rk == RK_SMIN {
+                    C_SLT
+                } else if rk == RK_SMAX {
+                    C_SGT
+                } else if rk == RK_UMIN {
+                    C_ULT
+                } else {
+                    C_UGT
+                };
+                let pk0 = self.rpk[p0 as usize];
+                let mut v = self.term(b, pk0, k, r);
+                for q in 1..np {
+                    let pkq = self.rpk[(p0 + q) as usize];
+                    let w = self.term(b, pkq, k, r);
+                    let two = [v, w];
+                    let at2 = b.pool_list(two[0..2]);
+                    v = self.make(
+                        b,
+                        Inst { op: O_VOP, ty: b.type_of(v), aux: vcode, a: at2, b: 2, c: VNONE },
+                        k,
+                        r,
+                        true,
+                    );
+                }
+                let one = [v];
+                let at1 = b.pool_list(one[0..1]);
+                let mut red = self.make(b, Inst { op: O_VOP, ty: t.ty, aux: rcode, a: at1, b: 1, c: VNONE }, k, r, true);
+                let (r0, nr) = self.rrest[x];
+                for q in r0..r0 + nr {
+                    let rv = self.rterm[q as usize];
+                    let cmp = self.make(b, Inst { op: O_ICMP, ty: T_I8, aux: cc, a: red, b: rv, c: VNONE }, k, r, false);
+                    red = self.make(b, Inst { op: O_SELECT, ty: t.ty, aux: 0, a: cmp, b: red, c: rv }, k, r, false);
+                }
+                let c = self.make(b, Inst { op: O_ICONST, ty: T_I8, aux: 0, a: 1, b: 0, c: VNONE }, k, r, false);
+                b.insts[r as usize] = Inst { op: O_SELECT, ty: t.ty, aux: 0, a: c, b: red, c: red };
+                continue;
+            }
             let base_op = red_base_op(t.op);
             let sub_op = ast::pick(base_op == O_FADD, O_FSUB, O_SUB);
-            let k = self.iblk[r as usize];
             let pk0 = self.rpk[p0 as usize];
             let mut v = self.term(b, pk0, k, r);
             v = self.neg_lanes(b, v, t.ty, self.packs[pk0 as usize].n, self.rpneg[p0 as usize], k, r);
@@ -466,7 +517,7 @@ extend Slp {
             if pk.vec == VNONE || pk.kind != PK_OP && pk.kind != PK_ALTOP && pk.kind != PK_LOAD {
                 continue;
             }
-            if pk.vec as usize < ni || pk.n < 2 || type_bytes(pk.ty, self.ptr) * pk.n > 16 {
+            if pk.vec as usize < ni || pk.n < 2 || type_bytes(pk.ty, self.ptr) * pk.n > self.vb {
                 continue;
             }
             let mut is_froot = false;
@@ -543,9 +594,9 @@ extend Slp {
         }
     }
 
-    // The lanes of the widest pack of `ty` (32- and 64-bit lanes only), 0 for another type.
+    // The lanes of the widest pack of `ty` (8-, 16-, 32-, and 64-bit lanes), 0 for another type.
     const fn lane_count(self: &Self, ty: u8) u32 {
-        return if ty == T_I32 || ty == T_F32 || ty == T_I64 || ty == T_F64 {
+        return if ty == T_I8 || ty == T_I16 || ty == T_I32 || ty == T_F32 || ty == T_I64 || ty == T_F64 {
             self.vb / type_bytes(ty, 8)
         } else {
             0u32
@@ -554,8 +605,8 @@ extend Slp {
 
     // ---- Seeds ----
 
-    // The sums of block `k`: a root add whose terms (through inner adds of one use in the block, at most
-    // the widest pack's lane count of them) pack.
+    // The sums and integer min/max reductions of block `k`: a root op whose terms (through inner ops of
+    // one use in the block, at most the widest pack's lane count of them) pack.
     fn red_seeds(self: &mut Self, b: &Body, k: u32) {
         let bk = b.blocks[k as usize];
         if bk.len < 4 {
@@ -567,7 +618,25 @@ extend Slp {
         for i in bk.start..bk.start + bk.len - 1 {
             let t = b.insts[i as usize];
             if red_op_ok(t.op, t.ty, self.ptr, self.assoc, b.ct) {
-                if self.inner(b, t.a, k, t) || self.inner(b, t.b, k, t) || (t.a & (VPARAM | VFLAG)) == 0 && (t.b & (VPARAM | VFLAG)) == 0 && t.a != VNONE && t.b != VNONE && b.insts[t.a as usize].op == b.insts[t.b as usize].op {
+                let n = self.lane_count(t.ty);
+                if n == 0 {
+                    continue;
+                }
+                let eb = type_bytes(t.ty, 8);
+                if bk.len < VBYTES / eb {
+                    continue;
+                }
+                if self.inner(b, t.a, k, t) || self.inner(b, t.b, k, t) || eb == 8 && (t.a & (VPARAM | VFLAG)) == 0 && (t.b & (VPARAM | VFLAG)) == 0 && t.a != VNONE && t.b != VNONE && b.insts[t.a as usize].op == b.insts[t.b as usize].op {
+                    any_cand = true;
+                    break;
+                }
+            } else if t.op == O_SELECT && red_minmax_ok(t.ty, self.vb, b.ct) {
+                let eb = type_bytes(t.ty, 8);
+                if bk.len < 2 * (VBYTES / eb) - 1 {
+                    continue;
+                }
+                let (rk, ma, mb) = minmax_of(b, i);
+                if rk != RK_OP && (self.inner_mm(b, ma, k, i, rk, t.ty) || self.inner_mm(b, mb, k, i, rk, t.ty)) {
                     any_cand = true;
                     break;
                 }
@@ -576,37 +645,79 @@ extend Slp {
         if !any_cand {
             return;
         }
-        // The reductions another reduction of the block opens (`inner`): no root.
+        // The reductions another reduction of the block opens (`inner` / `inner_mm`): no root.
         fill(&mut self.opened, bk.len as usize, false);
         for i in bk.start..bk.start + bk.len - 1 {
             let t = b.insts[i as usize];
             if red_op_ok(t.op, t.ty, self.ptr, self.assoc, b.ct) {
+                if self.lane_count(t.ty) == 0 || bk.len < VBYTES / type_bytes(t.ty, 8) {
+                    continue;
+                }
                 for o in [t.a, t.b] {
                     if self.inner(b, o, k, t) {
                         self.opened[(o - bk.start) as usize] = true;
+                    }
+                }
+            } else if t.op == O_SELECT && red_minmax_ok(t.ty, self.vb, b.ct) {
+                if bk.len < 2 * (VBYTES / type_bytes(t.ty, 8)) - 1 {
+                    continue;
+                }
+                let (rk, ma, mb) = minmax_of(b, i);
+                if rk != RK_OP {
+                    for o in [ma, mb] {
+                        if self.inner_mm(b, o, k, i, rk, t.ty) {
+                            self.opened[(o - bk.start) as usize] = true;
+                        }
                     }
                 }
             }
         }
         for i in bk.start..bk.start + bk.len - 1 {
             let t = b.insts[i as usize];
-            if !red_op_ok(t.op, t.ty, self.ptr, self.assoc, b.ct) || self.iown[i as usize] != NONE || self.opened[(i - bk.start) as usize] {
+            let mut rk = RK_OP;
+            if red_op_ok(t.op, t.ty, self.ptr, self.assoc, b.ct) {
+                // Arithmetic/bitwise reduction root.
+            } else if t.op == O_SELECT && red_minmax_ok(t.ty, self.vb, b.ct) {
+                if bk.len < 2 * (VBYTES / type_bytes(t.ty, 8)) - 1 {
+                    continue;
+                }
+                let (mk, _, _) = minmax_of(b, i);
+                if mk == RK_OP {
+                    continue;
+                }
+                rk = mk;
+            } else {
+                continue;
+            }
+            if self.iown[i as usize] != NONE || self.opened[(i - bk.start) as usize] {
                 continue;
             }
             let n = self.lane_count(t.ty);
             if n == 0 {
                 continue;
             }
-            // A standalone op with neither child in the reduction tree has only 2 terms; it can only
-            // build a non-gather pack when both operands are same-opcode instructions.
-            if !self.inner(b, t.a, k, t) && !self.inner(b, t.b, k, t) {
-                if (t.a & (VPARAM | VFLAG)) != 0 || (t.b & (VPARAM | VFLAG)) != 0 || t.a == VNONE || t.b == VNONE || b.insts[t.a as usize].op != b.insts[t.b as usize].op {
+            let eb = type_bytes(t.ty, 8);
+            if bk.len < VBYTES / eb {
+                continue;
+            }
+            if rk == RK_OP {
+                // A standalone op with neither child in the reduction tree has only 2 terms; it can only
+                // fill VBYTES when `eb == 8` and both operands are same-opcode instructions.
+                if !self.inner(b, t.a, k, t) && !self.inner(b, t.b, k, t) {
+                    if eb != 8 || (t.a & (VPARAM | VFLAG)) != 0 || (t.b & (VPARAM | VFLAG)) != 0 || t.a == VNONE || t.b == VNONE || b.insts[t.a as usize].op != b.insts[t.b as usize].op {
+                        continue;
+                    }
+                }
+            } else {
+                let (_, ma, mb) = minmax_of(b, i);
+                if !self.inner_mm(b, ma, k, i, rk, t.ty) && !self.inner_mm(b, mb, k, i, rk, t.ty) {
                     continue;
                 }
             }
             // The terms, left to right: a stack of `(value, negated)` still to open.
             let at = self.tmp.len();
             self.tsign.truncate(at);
+            self.tuse.truncate(at);
             self.open.truncate(0);
             self.osign.truncate(0);
             self.open.push(i);
@@ -617,17 +728,40 @@ extend Slp {
                 steps += 1;
                 let v = self.open.pop().unwrap();
                 let neg = self.osign.pop().unwrap();
-                if v == i || self.inner(b, v, k, t) {
-                    // Its right term after its left; `sub`/`fsub` flips the right operand's sign.
-                    let x = b.insts[v as usize];
-                    let flip = x.op == O_SUB || x.op == O_FSUB;
-                    self.open.push(x.b);
-                    self.osign.push(neg != flip);
-                    self.open.push(x.a);
-                    self.osign.push(neg);
+                if rk == RK_OP {
+                    if v == i || self.inner(b, v, k, t) {
+                        // Its right term after its left; `sub`/`fsub` flips the right operand's sign.
+                        let x = b.insts[v as usize];
+                        let flip = x.op == O_SUB || x.op == O_FSUB;
+                        self.open.push(x.b);
+                        self.osign.push(neg != flip);
+                        self.open.push(x.a);
+                        self.osign.push(neg);
+                    } else {
+                        self.tmp.push(v);
+                        self.tsign.push(neg);
+                        self.tuse.push(1);
+                    }
                 } else {
-                    self.tmp.push(v);
-                    self.tsign.push(neg);
+                    let (_, ma, mb) = minmax_of(b, v);
+                    let ucnt = ast::pick(self.uses[b.insts[v as usize].a as usize] == 1, 2u8, 1u8);
+                    // Right child pushed first so left child is visited first.
+                    if self.inner_mm(b, mb, k, v, rk, t.ty) {
+                        self.open.push(mb);
+                        self.osign.push(false);
+                    } else {
+                        self.tmp.push(mb);
+                        self.tsign.push(false);
+                        self.tuse.push(ucnt);
+                    }
+                    if self.inner_mm(b, ma, k, v, rk, t.ty) {
+                        self.open.push(ma);
+                        self.osign.push(false);
+                    } else {
+                        self.tmp.push(ma);
+                        self.tsign.push(false);
+                        self.tuse.push(ucnt);
+                    }
                 }
             }
             let got = (self.tmp.len() - at) as u32;
@@ -665,7 +799,11 @@ extend Slp {
                             nmask |= 1u64 << j as u64;
                         }
                     }
-                    let all = (1u64 << per as u64) - 1;
+                    let all = if per >= 64 {
+                        ~0u64
+                    } else {
+                        (1u64 << per as u64) - 1
+                    };
                     if nmask == all {
                         neg_cost += 1;
                     } else if nmask != 0 {
@@ -679,13 +817,15 @@ extend Slp {
                 }
                 // The ops that the vector ops and the reduction replace, less any lane-negation cost.
                 let w = self.wgt[k as usize] as i64;
-                let saved = (got - np - rest) as i64 * w - self.red_step as i64 * per.trailing_zeros() as i64 * w - neg_cost * w;
+                let per_op = ast::pick(rk != RK_OP, 2i64, 1i64);
+                let saved = (got - np - rest) as i64 * per_op * w - self.red_step as i64 * per.trailing_zeros() as i64 * w - neg_cost * w;
                 for x in at..at + (got - rest) as usize {
-                    self.use_lane(self.tmp[x], 1);
+                    self.use_lane(self.tmp[x], self.tuse[x]);
                 }
                 keep = keep && self.pays(b, np0, saved);
                 if keep {
                     self.reds.push((i, r0, np));
+                    self.rkind.push(rk);
                     self.rrest.push((self.rterm.len() as u32, rest));
                     for x in at + (got - rest) as usize..at + got as usize {
                         self.rterm.push(self.tmp[x]);
@@ -693,7 +833,7 @@ extend Slp {
                     }
                 } else {
                     for x in at..at + (got - rest) as usize {
-                        self.use_lane(self.tmp[x], -1);
+                        self.use_lane(self.tmp[x], -(self.tuse[x] as i32));
                     }
                     self.rpk.truncate(r0 as usize);
                     self.rpneg.truncate(r0 as usize);
@@ -702,6 +842,7 @@ extend Slp {
             }
             self.tmp.truncate(at);
             self.tsign.truncate(at);
+            self.tuse.truncate(at);
         }
     }
 
@@ -746,6 +887,22 @@ extend Slp {
         return red_base_op(x.op) == red_base_op(r.op) && x.ty == r.ty && self.uses[v as usize] == 1;
     }
 
+    // Whether value `v` is an inner min/max select of kind `rk` and type `ty` in block `k`, used only by
+    // `parent` and `parent`'s `icmp`.
+    const fn inner_mm(self: &Self, b: &Body, v: Value, k: u32, parent: u32, rk: u8, ty: u8) bool {
+        if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || self.iblk[v as usize] != k || self.iown[v as usize] != NONE {
+            return false;
+        }
+        let (vk, _, _) = minmax_of(b, v);
+        if vk != rk || b.insts[v as usize].ty != ty {
+            return false;
+        }
+        let ps = b.insts[parent as usize];
+        let pc = b.insts[ps.a as usize];
+        let pu = (pc.a == v) as u32 + (pc.b == v) as u32 + (ps.b == v) as u32 + (ps.c == v) as u32;
+        return self.uses[v as usize] == pu;
+    }
+
     // The parameters of block `k` whose arguments on an edge into it are loads from consecutive
     // addresses, packed.
     fn edge_seeds(self: &mut Self, b: &Body, k: u32) {
@@ -761,7 +918,11 @@ extend Slp {
                 let ty = b.params[p as usize];
                 let n = self.lane_count(ty);
                 let x = b.edge_arg(e, q);
-                if self.pown[p as usize] != NONE || n == 0 || !plain_load(b, x, ty) {
+                if self.pown[p as usize] != NONE || n == 0 || na < VBYTES / type_bytes(ty, self.ptr) || !plain_load(
+                    b,
+                    x,
+                    ty,
+                ) {
                     continue;
                 }
                 let (root, off) = address(b, b.insts[x as usize]);
@@ -818,6 +979,31 @@ extend Slp {
     fn store_seeds_pass(self: &mut Self, b: &Body, k: u32, batch: bool) u32 {
         let bk = b.blocks[k as usize];
         let end = bk.start + bk.len - 1;
+        // Count unclaimed non-volatile stores by byte width (1, 2, 4, 8): a group of width `eb` needs at
+        // least `VBYTES / eb` stores in the block (`fit`).
+        let mut sc1: u32 = 0;
+        let mut sc2: u32 = 0;
+        let mut sc4: u32 = 0;
+        let mut sc8: u32 = 0;
+        for i in bk.start..end {
+            let t = b.insts[i as usize];
+            if t.op != O_STORE || (t.aux & MEM_VOLATILE) != 0 || self.sclaim[i as usize] {
+                continue;
+            }
+            let ty = b.type_of(t.b);
+            if ty == T_I8 {
+                sc1 += 1;
+            } else if ty == T_I16 {
+                sc2 += 1;
+            } else if ty == T_I32 || ty == T_F32 {
+                sc4 += 1;
+            } else if ty == T_I64 || ty == T_F64 {
+                sc8 += 1;
+            }
+        }
+        if sc1 < VBYTES && sc2 < VBYTES / 2 && sc4 < VBYTES / 4 && sc8 < VBYTES / 8 {
+            return 0;
+        }
         let np_b = self.packs.len();
         let nl_b = self.lv.len();
         let ne_b = self.eargs.len();
@@ -833,6 +1019,18 @@ extend Slp {
             let ty = b.type_of(t.b);
             let n = self.lane_count(ty);
             if n == 0 {
+                continue;
+            }
+            let enough = if ty == T_I8 {
+                sc1 >= VBYTES
+            } else if ty == T_I16 {
+                sc2 >= VBYTES / 2
+            } else if ty == T_I32 || ty == T_F32 {
+                sc4 >= VBYTES / 4
+            } else {
+                sc8 >= VBYTES / 8
+            };
+            if !enough {
                 continue;
             }
             let (root, off) = address(b, t);
@@ -953,7 +1151,11 @@ extend Slp {
             for _ in 0..n {
                 self.tmp.push(VNONE);
             }
-            let all = (1u64 << n as u64) - 1;
+            let all = if n >= 64 {
+                ~0u64
+            } else {
+                (1u64 << n as u64) - 1
+            };
             let mut set: u64 = 0;
             let mut v = i;
             for _ in 0..2 * n {
@@ -1269,7 +1471,7 @@ extend Slp {
             self.packs.index_mut(p as usize).c = pc;
             return p;
         }
-        if top_op == O_BITCAST {
+        if top_op == O_BITCAST || top_op >= O_SEXT && top_op <= O_UITOFP {
             let src_ty = b.type_of(b.insts[tpl as usize].a);
             for q in 0..n {
                 self.tmp.push(b.insts[self.tmp[(at + q) as usize] as usize].a);
@@ -1574,7 +1776,7 @@ extend Slp {
             }
             return PK_OP;
         }
-        if is_int(ty) && (op == O_SHL || op == O_LSHR || op == O_ASHR && ty == T_I32) {
+        if is_int(ty) && ty != T_I8 && (op == O_SHL || op == O_LSHR || op == O_ASHR && (ty == T_I16 || ty == T_I32)) {
             let k0 = const_bits(b, t0.b);
             if k0.is_none() || k0.unwrap() >= type_bits(ty, self.ptr) as u64 {
                 return 0;
@@ -1602,13 +1804,53 @@ extend Slp {
             }
             return PK_OP;
         }
-        let int_op = op == O_ADD || op == O_SUB || op == O_AND || op == O_OR || op == O_XOR || op == O_NEG || op == O_NOT || op == O_MUL && type_bytes(
-            ty,
-            self.ptr,
-        ) < 8;
+        if op >= O_SEXT && op <= O_UITOFP {
+            let st = b.type_of(t0.a);
+            if !self.conv_ok(op, st, ty, n) {
+                return 0;
+            }
+            for q in 1..n {
+                if b.type_of(b.insts[self.tmp[(at + q) as usize] as usize].a) != st {
+                    return 0;
+                }
+            }
+            return PK_OP;
+        }
+        let int_op = op == O_ADD || op == O_SUB || op == O_AND || op == O_OR || op == O_XOR || op == O_NEG || op == O_NOT || op == O_MUL && (ty == T_I16 || ty == T_I32);
         let float_op = op >= O_FADD && op <= O_FNEG || op == O_FSQRT || op == O_FMA;
         // A secret mark on each lane: one on the vector (the constant-time check derives the same secrets).
         return ast::pick(is_int(ty) && int_op || is_float(ty) && float_op || op == O_SECRET, PK_OP, 0u8);
+    }
+
+    // Whether vector conversion `op` of `n` lanes from `st` to `ty` has direct hardware support within `self.vb`.
+    const fn conv_ok(self: &Self, op: u8, st: u8, ty: u8, n: u32) bool {
+        if !(st == T_I8 || st == T_I16 || st == T_I32 || st == T_I64 || st == T_F32 || st == T_F64) {
+            return false;
+        }
+        let sb = type_bytes(st, self.ptr);
+        let tb = type_bytes(ty, self.ptr);
+        if n * sb < 8 || n * sb > self.vb || n * tb < 8 || n * tb > self.vb {
+            return false;
+        }
+        if op == O_SEXT || op == O_ZEXT {
+            return is_int(st) && is_int(ty) && tb == 2 * sb;
+        }
+        if op == O_TRUNC {
+            return is_int(st) && is_int(ty) && sb == 2 * tb;
+        }
+        if op == O_FPEXT {
+            return st == T_F32 && ty == T_F64;
+        }
+        if op == O_FPTRUNC {
+            return st == T_F64 && ty == T_F32;
+        }
+        if op == O_SITOFP || op == O_UITOFP {
+            return st == T_I32 && (ty == T_F32 || ty == T_F64) || st == T_I64 && (ty == T_F64 || ty == T_F32 && self.vb == 64);
+        }
+        if op == O_FPTOSI || op == O_FPTOUI {
+            return (st == T_F32 || st == T_F64) && ty == T_I32 || st == T_F64 && ty == T_I64 && self.vb == 64;
+        }
+        return false;
     }
 
     // Score how well operand `x` at lane offset `dq` aligns with anchor operand `a` for commutative
@@ -1803,8 +2045,8 @@ extend Slp {
                 let extra = ast::pick(pk.kind == PK_ALTOP, ast::pick(is_int(pk.ty), 2i64, 1i64), 0i64);
                 gain += ((real - 1) * op_w - extra) * self.wgt[self.iblk[pk.tpl as usize] as usize] as i64;
             } else if pk.kind == PK_GATHER && !self.consts(b, pk) {
-                let gc = if pk.n == 2 && pk.ty == T_F64 {
-                    2i64
+                let gc = if is_float(pk.ty) && pk.n <= 8 {
+                    pk.n as i64
                 } else {
                     pk.n as i64 + 1 + GATHER_COST as i64
                 };
@@ -2228,23 +2470,34 @@ extend Slp {
                 v = self.make(b, Inst { op: O_SPLAT, ty: vt, aux: 0, a: l0, b: VNONE, c: VNONE }, k, at, false);
             } else {
                 let size = type_bytes(pk.ty, self.ptr);
-                if pk.n == 2 && pk.ty == T_F64 {
-                    let x0 = self.lv[pk.lane as usize];
-                    let x1 = self.lv[(pk.lane + 1) as usize];
-                    let s0 = self.make(b, Inst { op: O_SPLAT, ty: vt, aux: 0, a: x0, b: VNONE, c: VNONE }, k, at, false);
-                    v = self.make(b, Inst { op: O_VINSERT, ty: vt, aux: 1, a: s0, b: x1, c: VNONE }, k, at, false);
+                let zop = ast::pick(is_float(pk.ty), O_FCONST, O_ICONST);
+                if pk.n <= 8 {
+                    let mut x0 = self.lv[pk.lane as usize];
+                    if x0 == VNONE {
+                        x0 = self.make(b, Inst { op: zop, ty: pk.ty, aux: 0, a: 0, b: 0, c: VNONE }, k, at, false);
+                    }
+                    v = self.make(b, Inst { op: O_SPLAT, ty: vt, aux: 0, a: x0, b: VNONE, c: VNONE }, k, at, false);
+                    for q in 1..pk.n {
+                        let mut x = self.lv[(pk.lane + q) as usize];
+                        if x == VNONE {
+                            x = self.make(b, Inst { op: zop, ty: pk.ty, aux: 0, a: 0, b: 0, c: VNONE }, k, at, false);
+                        }
+                        if x != x0 {
+                            v = self.make(
+                                b,
+                                Inst { op: O_VINSERT, ty: vt, aux: q as u16, a: v, b: x, c: VNONE },
+                                k,
+                                at,
+                                false,
+                            );
+                        }
+                    }
                 } else {
                     let sa = self.slot(b, k, at, pk.n * size);
                     for q in 0..pk.n {
                         let mut x = self.lv[(pk.lane + q) as usize];
                         if x == VNONE {
-                            x = self.make(
-                                b,
-                                Inst { op: O_ICONST, ty: pk.ty, aux: 0, a: 0, b: 0, c: VNONE },
-                                k,
-                                at,
-                                false,
-                            );
+                            x = self.make(b, Inst { op: zop, ty: pk.ty, aux: 0, a: 0, b: 0, c: VNONE }, k, at, false);
                         }
                         let _ = self.make(
                             b,
@@ -2295,7 +2548,11 @@ extend Slp {
             return v;
         }
         let vt = b.type_of(v);
-        let all = (1u64 << n as u64) - 1;
+        let all = if n >= 64 {
+            ~0u64
+        } else {
+            (1u64 << n as u64) - 1
+        };
         if nmask == all {
             let nop = ast::pick(is_float(ty), O_FNEG, O_NEG);
             return self.make(b, Inst { op: nop, ty: vt, aux: 0, a: v, b: VNONE, c: VNONE }, k, at, true);
@@ -2465,18 +2722,21 @@ const fn perm_back(n: u32, s: u32, j: u32) u32 {
 }
 
 // Whether a vector of `n` lanes of `eb` bytes moves its lanes in registers as lane k from lane
-// `perm_lane(n, s, k)` does: of 16 bytes, the lanes reversed within each 8 bytes, the 8-byte halves
-// swapped, or both (`lv::lane_perm`), or a half's lanes twice each (`O_VZIPLO`, `O_VZIPHI`); of 8, 16 or
-// 32 bytes, rotated (`lv::lane_slide`).
+// `perm_lane(n, s, k)` does: of 16/32/64 bytes, XOR swaps/reverses (`lv::lane_perm`) or a half's lanes
+// twice each (`O_VZIPLO`, `O_VZIPHI`); of 8, 16, 32 or 64 bytes, rotated (`lv::lane_slide`).
 const fn perm_ok(n: u32, eb: u32, s: u32) bool {
+    let nb = n * eb;
     if s >= n && s < 2 * n {
-        return s != n && (n * eb == 8 || n * eb == 16 || n * eb == 32);
+        return s != n && (nb == 8 || nb == 16 || nb == 32 || nb == 64);
     }
     if s == 2 * n || s == 2 * n + 1 {
-        return n * eb == 16;
+        return nb == 16 || nb == 32 || nb == 64;
     }
-    if n * eb != 16 || s == 0 || s >= n {
+    if nb != 16 && nb != 32 && nb != 64 || s == 0 || s >= n {
         return false;
+    }
+    if nb != 16 {
+        return s == 1 || s == n - 1 || (s & s - 1) == 0 && s * eb >= 8;
     }
     let m = 8 / eb;
     let rev = m > 1 && (s & m - 1) == m - 1;
@@ -2489,12 +2749,16 @@ const fn perm_cost(pk: Pack) u64 {
     if pk.b >= pk.n {
         return 1;
     }
-    let m = 8 / (16 / pk.n);
+    let eb = type_bytes(pk.ty, 8);
+    if pk.n * eb != 16 {
+        return 1;
+    }
+    let m = 8 / eb;
     return ((pk.b & m - 1) != 0) as u64 + ((pk.b & ~(m - 1)) != 0) as u64;
 }
 
 const fn unary(op: u8) bool {
-    return op == O_NEG || op == O_NOT || op == O_FNEG || op == O_FSQRT || op == O_SECRET || op == O_BITCAST;
+    return op == O_NEG || op == O_NOT || op == O_FNEG || op == O_FSQRT || op == O_SECRET || op == O_BITCAST || op >= O_SEXT && op <= O_UITOFP;
 }
 
 const fn slp_comm_op(op: u8, assoc: bool) bool {
@@ -2512,14 +2776,45 @@ const fn red_base_op(op: u8) u8 {
 }
 
 @always_inline
-const fn red_op_ok(op: u8, ty: u8, ptr: u32, assoc: bool, ct: bool) bool {
+const fn red_op_ok(op: u8, ty: u8, _ptr: u32, assoc: bool, ct: bool) bool {
     if is_int(ty) {
-        return op == O_ADD || op == O_SUB || !ct && (op == O_AND || op == O_OR || op == O_XOR || op == O_MUL && type_bytes(
-            ty,
-            ptr,
-        ) < 8);
+        return op == O_ADD || op == O_SUB || !ct && (op == O_AND || op == O_OR || op == O_XOR || op == O_MUL && (ty == T_I16 || ty == T_I32));
     }
     return is_float(ty) && assoc && (op == O_FADD || op == O_FSUB || !ct && op == O_FMUL);
+}
+
+const fn red_minmax_ok(ty: u8, vb: u32, ct: bool) bool {
+    return !ct && (ty == T_I8 || ty == T_I16 || ty == T_I32 || ty == T_I64 && vb == 64);
+}
+
+// Recognize integer `min`/`max` select: `O_SELECT(O_ICMP(cc, a, b), x, y)` where `{a, b} == {x, y}` and `a != b`.
+const fn minmax_of(b: &Body, i: u32) (u8, Value, Value) {
+    let t = b.insts[i as usize];
+    if t.op != O_SELECT || !is_int(t.ty) || t.ty == T_I128 || t.a == VNONE || (t.a & (VPARAM | VFLAG)) != 0 || t.b == t.c {
+        return (RK_OP, VNONE, VNONE);
+    }
+    let c = b.insts[t.a as usize];
+    if c.op != O_ICMP {
+        return (RK_OP, VNONE, VNONE);
+    }
+    let (same, swapped) = if c.aux == C_SLT || c.aux == C_SLE {
+        (RK_SMIN, RK_SMAX)
+    } else if c.aux == C_SGT || c.aux == C_SGE {
+        (RK_SMAX, RK_SMIN)
+    } else if c.aux == C_ULT || c.aux == C_ULE {
+        (RK_UMIN, RK_UMAX)
+    } else if c.aux == C_UGT || c.aux == C_UGE {
+        (RK_UMAX, RK_UMIN)
+    } else {
+        return (RK_OP, VNONE, VNONE);
+    };
+    if c.a == t.b && c.b == t.c {
+        return (same, t.b, t.c);
+    }
+    if c.a == t.c && c.b == t.b {
+        return (swapped, t.c, t.b);
+    }
+    return (RK_OP, VNONE, VNONE);
 }
 
 const fn red_simd_code(op: u8) u16 {

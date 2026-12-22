@@ -1149,7 +1149,7 @@ extend Isel {
         let clobbers_k1 = switch ms.kind {
             m::MS_K1_CMP | m::MS_VCMP | m::MS_VOP_MASK | m::MS_VOP_IDIOM | m::MS_VOP_CHOOSE | m::MS_VCONV => true,
             m::MS_VSEL => (ms.aux & 4) != 0,
-            m::MS_VOP_MASKED_MEM => (ms.aux & 0xFF) <= 1 && (ms.aux >> 9 & 1) == 0 || (ms.aux & 0xFF) == 4,
+            m::MS_VOP_MASKED_MEM => (ms.aux & 0xFF) <= 1 && (ms.aux >> 9 & 1) == 0 || (ms.aux & 0xFF) == 4 || (ms.aux & 0xFF) == 7,
             _ => false,
         };
         if clobbers_k1 {
@@ -8940,7 +8940,59 @@ extend Isel {
                 self.use_vreg(ops[1]),
                 mask_r,
                 fb_r,
-                m::MIF_FP | m::MIF_VOLATILE | m::MIF_EARLY_CLOB,
+                m::MIF_FP | m::MIF_VOLATILE | m::MIF_EARLY_CLOB | m::MIF_WFLAGS,
+            );
+            return;
+        }
+        if xsimd::scatter_reg_of(cfg.cpu, b, t) {
+            let ms = m::MirSimd {
+                kind: m::MS_VOP_MASKED_MEM,
+                ty: T_NONE,
+                src_ty: tys[1],
+                src_ty2: tys[3],
+                aux: 7,
+                clob: xsimd::CLOB_V1 | xsimd::CLOB_G2,
+                imm0: 0,
+                imm1: 0,
+                w_lo: 0,
+                w_len: 0,
+            };
+            self.emit_simd(
+                mf,
+                ms,
+                type_bytes(tys[3], 8) as u8,
+                m::NO_REG,
+                self.use_vreg(ops[0]),
+                self.use_vreg(ops[1]),
+                self.use_vreg(ops[2]),
+                self.use_vreg(ops[3]),
+                m::MIF_FP | m::MIF_VOLATILE | m::MIF_EARLY_CLOB | m::MIF_WFLAGS,
+            );
+            return;
+        }
+        if xsimd::compress_expand_reg_of(cfg.cpu, b, t) {
+            let ms = m::MirSimd {
+                kind: m::MS_VOP_IDIOM,
+                ty: ty,
+                src_ty: ty,
+                src_ty2: T_NONE,
+                aux: c as u32 | 9u32 << 16,
+                clob: xsimd::CLOB_V3 | xsimd::CLOB_G2,
+                imm0: 0,
+                imm1: 0,
+                w_lo: 0,
+                w_len: 0,
+            };
+            self.emit_simd(
+                mf,
+                ms,
+                type_bytes(ty, 8) as u8,
+                self.inst_vreg[i as usize],
+                self.use_vreg(ops[1]),
+                self.use_vreg(ops[2]),
+                self.use_vreg(ops[0]),
+                m::NO_REG,
+                m::MIF_FP | m::MIF_EARLY_CLOB | m::MIF_WFLAGS,
             );
             return;
         }

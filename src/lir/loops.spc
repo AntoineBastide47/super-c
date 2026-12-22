@@ -5406,9 +5406,23 @@ extend LoopOpt {
                 }
             }
         }
-        // The interleaving of a group's vectors, past 32 bytes, would move each lane.
+        // The interleaving of a group's vectors, past 32 bytes, would move each lane; stride-3 uses 16B 3-vector shuffles.
         if self.vgroups && self.vbytes > 32 {
             self.vbytes = 32;
+        }
+        if self.vbytes > 16 {
+            for x in 0..self.vacc.len() {
+                let t = b.insts[self.vacc[x] as usize];
+                let ty = if t.op == O_STORE {
+                    b.type_of(t.b)
+                } else {
+                    t.ty
+                };
+                if self.stride(b, t.a) == 3 * type_bytes(ty, ptr) {
+                    self.vbytes = 16;
+                    break;
+                }
+            }
         }
         // An overlapping last vector iteration runs each element's work again: a map's alone.
         self.vtail = !one && self.vred.len() == 0 && self.vlmp.len() == 0 && self.vfop.len() == 0 && self.vpsp.len() == 0 && self.vmdp.len() == 0 && !self.vexit && !self.vrev && self.vqk == 1 && !self.vstrided && !self.vgroups && self.vgat.len() == 0;
@@ -5634,11 +5648,21 @@ extend LoopOpt {
                 t.ty
             };
             if t.op == O_LOAD && self.vgat.contains(&i) {
-                v += 2 * lanes;
+                let eb = type_bytes(ty, ptr);
+                v += if self.vmax >= 32 && (eb == 4 || eb == 8) {
+                    lanes.min(4)
+                } else {
+                    2 * lanes
+                };
             } else if (t.op == O_LOAD || t.op == O_STORE) && self.kind(b, self.latch, t.a) == VK_RADDR {
                 v += 2;
             } else if t.op == O_STORE && self.vgat.contains(&i) {
-                v += 3 * lanes;
+                let eb = type_bytes(ty, ptr);
+                v += if self.vmax == 64 && (eb == 4 || eb == 8) {
+                    lanes.min(4)
+                } else {
+                    3 * lanes
+                };
             } else if t.op == O_LOAD && self.stride(b, t.a) != type_bytes(ty, ptr) {
                 // The group's vectors once for the loads through its address, then each load's unzips.
                 let n = self.stride(b, t.a) / type_bytes(ty, ptr);
@@ -6053,6 +6077,7 @@ extend LoopOpt {
             b.type_of(t.a),
             t.ty,
             ptr,
+            self.vmax,
         ) && self.lane_size(b.type_of(t.a), ptr) && self.lane_size(t.ty, ptr) {
             return self.lane_operands(b, u, t, true);
         }
@@ -6107,7 +6132,7 @@ extend LoopOpt {
                 let s = step / eb;
                 // Strided: a store's group of 2 or 4 elements; a load's of up to 16 (`vunzip` levels); a group
                 // of 3 through permutations of three vectors where the target makes them (`vperm3`).
-                let three = s == 3 && self.vperm3 != 0 && !self.vrev && self.vmax <= 16;
+                let three = s == 3 && self.vperm3 != 0 && !self.vrev;
                 if step != eb && !self.vone && !(step % eb == 0 && (s == 2 || s == 4 || three || op == O_LOAD && (s == 8 || s == 16))) {
                     return 0;
                 }
@@ -6306,7 +6331,7 @@ extend LoopOpt {
         }
         let lo = self.vmin.min(n);
         let hi = self.vsz.max(n);
-        if self.vops == 0 || hi > 8 * lo || hi > 2 * lo && self.vmax > 32 {
+        if self.vops == 0 || hi > 8 * lo {
             return false;
         }
         self.vmin = lo;
@@ -8685,7 +8710,10 @@ extend LoopOpt {
         // Whether the guard checks ranges or alignments: a block of their own, after the count's branch.
         let mut checks = self.vca.len() != 0 || self.vblk.len() != 0 || self.vmdp.len() != 0;
         for k in 0..self.lcl.len() {
-            checks = checks || self.lcl[k] >= ub.start && self.lcl[k] < ub.start + ub.len;
+            let s = self.lcl[k];
+            if s >= ub.start && s < ub.start + ub.len && !self.lcl_masked(type_bytes(b.insts[s as usize].ty, 8)) {
+                checks = true;
+            }
         }
         // Fuse an interleaved reduction's `nv = 1` vector tail into the same pass so the folded
         // vector accumulator flows directly into the 1-vector tail and only one horizontal reduction
@@ -8850,7 +8878,9 @@ extend LoopOpt {
         // A side's load's first element aligned to a vector's bytes (`lcl`): each copy's block holds the
         // elements its lanes read.
         for k in 0..self.lcl.len() {
-            if self.lcl[k] < ub.start || self.lcl[k] >= ub.start + ub.len {
+            if self.lcl[k] < ub.start || self.lcl[k] >= ub.start + ub.len || self.lcl_masked(
+                type_bytes(b.insts[self.lcl[k] as usize].ty, 8),
+            ) {
                 continue;
             }
             let it = self.vblkt;
@@ -10106,25 +10136,42 @@ extend LoopOpt {
                         NONE
                     };
                     if sl != NONE {
-                        // A side's load: the copy's aligned block when a lane picks the side, else the
-                        // slot's (whose lanes the select drops).
                         let l = b.locs[i as usize];
                         let eb2 = type_bytes(t.ty, 8);
                         let vb = self.vlanes * eb2;
-                        if self.vdummy == NONE {
-                            self.vdummy = b.slots.len() as u32;
-                            b.slots.push(Slot { size: 64, align_log2: 6, owned_mask: 0 });
-                        }
-                        let m = self.int_mask(b, u, c, self.lclc[sl as usize], self.lclw[sl as usize], l);
-                        let mt = mask_int(self.vlanes);
-                        let z = self.vconst(b, mt, 0, l);
-                        let any = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_NE, a: m, b: z, c: 0 }, l);
+                        let mut m = self.int_mask(b, u, c, self.lclc[sl as usize], self.lclw[sl as usize], l);
                         let off = (((t.c as i32) as i64 + (c * vb) as i64) as i32) as u32;
                         let pa = self.vi(
                             b,
                             Inst { op: O_PTRADD, ty: T_PTR, aux: 0, a: self.vval(b, u, c, t.a), b: VNONE, c: off },
                             l,
                         );
+                        if self.lcl_masked(eb2) {
+                            if self.vtr != VNONE {
+                                let mt = mask_int(self.vlanes);
+                                let tm = self.tail_lanes(b, 1, true, l);
+                                m = self.vi(b, Inst { op: O_AND, ty: mt, aux: 0, a: m, b: tm, c: 0 }, l);
+                            }
+                            let fb = self.vsplat_const(b, nt.ty, 0, l);
+                            let sv = [pa, m, fb];
+                            let at3 = b.pool_list(sv[0..3]);
+                            let code = (core::OP_SIMD + core::SIMD_LOAD_MASKED_PTR as u32) as u16;
+                            self.vmap[at] = self.vi(
+                                b,
+                                Inst { op: O_VOP, ty: nt.ty, aux: code, a: at3, b: 3, c: VNONE },
+                                l,
+                            );
+                            continue;
+                        }
+                        // A side's load: the copy's aligned block when a lane picks the side, else the
+                        // slot's (whose lanes the select drops).
+                        if self.vdummy == NONE {
+                            self.vdummy = b.slots.len() as u32;
+                            b.slots.push(Slot { size: 64, align_log2: 6, owned_mask: 0 });
+                        }
+                        let mt = mask_int(self.vlanes);
+                        let z = self.vconst(b, mt, 0, l);
+                        let any = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_NE, a: m, b: z, c: 0 }, l);
                         let da = self.vi(
                             b,
                             Inst { op: O_SLOTADDR, ty: T_PTR, aux: 0, a: self.vdummy, b: VNONE, c: VNONE },
@@ -12842,11 +12889,10 @@ extend LoopOpt {
                     e,
                     u,
                     t,
-                ) || self.side_counted(b, h, p, t)) || t.op != O_LOAD && (cf_pure(b, t) || (t.op == O_ADDO || t.op == O_SUBO) && !self.flag_used(
+                ) || self.side_counted(b, h, p, t) || kind != 4 && self.lcl_masked(type_bytes(t.ty, 8))) || t.op != O_LOAD && (cf_pure(
                     b,
-                    blk,
-                    i,
-                ))) {
+                    t,
+                ) || (t.op == O_ADDO || t.op == O_SUBO) && !self.flag_used(b, blk, i))) {
                     let _ = self.no("a conditional side does what it may not do in every iteration", t.op);
                     return NONE;
                 }
@@ -13001,6 +13047,16 @@ extend LoopOpt {
                     self.lcw.push(kind == 1 || kind == 4 && ntrue);
                     self.lcc2.push(ast::pick(kind == 4, self.um(b, h, nc), VNONE));
                     self.lcw2.push(npol);
+                } else if (kind == 1 || kind == 2) && t.op == O_LOAD && !self.every_iteration(b, e, u, t0) && !self.side_counted(
+                    b,
+                    h,
+                    p,
+                    t0,
+                ) {
+                    self.lcl.push(v);
+                    self.lclc.push(self.um(b, h, te.a));
+                    self.lclw.push(kind == 1);
+                    self.lkeep = true;
                 }
             }
         }
@@ -13416,7 +13472,9 @@ extend LoopOpt {
                         }
                     } else if t.op == O_LOAD {
                         if !(self.every_iteration(b, e, ev_u, t) || self.side_counted(b, h, p, t)) {
-                            return NONE;
+                            if has_exit || self.split_addr(b, t.a) != VNONE {
+                                return NONE;
+                            }
                         }
                     } else if !(cf_pure(b, t) || (t.op == O_ADDO || t.op == O_SUBO) && !self.flag_used(b, blk, i)) {
                         return NONE;
@@ -13599,6 +13657,16 @@ extend LoopOpt {
                     self.lcw.push(true);
                     self.lcc2.push(VNONE);
                     self.lcw2.push(false);
+                } else if !uncond[k] && t.op == O_LOAD && !(self.every_iteration(b, e, ev_u, t0) || self.side_counted(
+                    b,
+                    h,
+                    p,
+                    t0,
+                )) {
+                    self.lcl.push(v);
+                    self.lclc.push(bmask[k]);
+                    self.lclw.push(true);
+                    self.lkeep = true;
                 }
             }
             // Record outgoing edge masks.
@@ -14976,24 +15044,77 @@ extend LoopOpt {
         self.vxbr = NONE;
     }
 
-    // Copy `c` of gathered load or scattered store `t` of body `u`, lane by lane in order: each lane's
-    // index out of the index vector, its address, then a scalar load into its lane (the first a splat), or
-    // the value's lane stored.
+    // Whether conditional load `lcl` of lane width `eb` uses hardware fault-suppressing `SIMD_LOAD_MASKED_PTR`.
+    const fn lcl_masked(self: &Self, eb: u32) bool {
+        return self.vpred || self.vmax >= 32 && (eb == 4 || eb == 8);
+    }
+
+    // Copy `c` of gathered load or scattered store `t` of body `u`: emits hardware `SIMD_GATHER_UNCHECKED`
+    // (AVX2/AVX-512) or unchecked `SIMD_SCATTER` (AVX-512) when supported, else scalar lane-by-lane.
     fn vgather(self: &mut Self, b: &mut Body, u: u32, c: u32, t: Inst, l: u32) Value {
         let ga = b.insts[t.a as usize];
-        let iv = self.vval(b, u, c, ga.b);
         let it = b.type_of(ga.b);
-        let xv = if t.op == O_STORE {
-            self.vval(b, u, c, t.b)
-        } else {
-            VNONE
-        };
         let st = if t.op == O_STORE {
             b.type_of(t.b)
         } else {
             t.ty
         };
+        let eb = type_bytes(st, 8);
+        let nb = self.vlanes * eb;
         let vt = vec_type(st, self.vlanes);
+        let hw_ok = (t.op == O_LOAD && self.vmax >= 32 || t.op == O_STORE && self.vmax == 64) && (eb == 4 || eb == 8) && nb >= 16 && nb <= self.vmax && scale_of(
+            ga,
+        ) == eb;
+        if hw_ok {
+            let mut idx_v = VNONE;
+            if (ga.b & (VPARAM | VFLAG)) == 0 && self.in_body(b, u, ga.b) && b.insts[ga.b as usize].op == O_ZEXT && b.type_of(
+                b.insts[ga.b as usize].a,
+            ) == T_I32 && self.vlanes * 4 <= self.vmax {
+                idx_v = self.vval(b, u, c, b.insts[ga.b as usize].a);
+            } else if type_bytes(it, 8) == 8 && self.vlanes * 8 <= self.vmax {
+                idx_v = self.vval(b, u, c, ga.b);
+            }
+            if idx_v != VNONE {
+                let mut bp = ga.a;
+                let off = (ga.c as i32) as i64 + (t.c as i32) as i64;
+                if off != 0 {
+                    bp = self.vi(
+                        b,
+                        Inst { op: O_PTRADD, ty: T_PTR, aux: 0, a: bp, b: VNONE, c: (off as i32) as u32 },
+                        l,
+                    );
+                }
+                let sl = b.slots.len() as u32;
+                b.slots.push(Slot { size: 8, align_log2: 3, owned_mask: 0 });
+                let sa = self.vi(b, Inst { op: O_SLOTADDR, ty: T_PTR, aux: 0, a: sl, b: VNONE, c: VNONE }, l);
+                let _ = self.vi(b, Inst { op: O_STORE, ty: T_NONE, aux: 3, a: sa, b: bp, c: 0 }, l);
+                let mt = mask_int(self.vlanes);
+                let m = if self.vtr != VNONE {
+                    self.tail_lanes(b, 1, true, l)
+                } else {
+                    self.vconst(b, mt, trunc_bits(~0u64, self.vlanes), l)
+                };
+                if t.op == O_LOAD {
+                    let fb = self.vsplat_const(b, vt, 0, l);
+                    let ops = [sa, idx_v, m, fb];
+                    let at4 = b.pool_list(ops[0..4]);
+                    let code = (core::OP_SIMD + core::SIMD_GATHER_UNCHECKED as u32) as u16;
+                    return self.vi(b, Inst { op: O_VOP, ty: vt, aux: code, a: at4, b: 4, c: VNONE }, l);
+                }
+                let xv = self.vval(b, u, c, t.b);
+                let ops = [sa, idx_v, m, xv];
+                let at4 = b.pool_list(ops[0..4]);
+                let code = (core::OP_SIMD + core::SIMD_SCATTER as u32) as u16 | VOP_UNCHECKED;
+                let _ = self.vi(b, Inst { op: O_VOP, ty: T_NONE, aux: code, a: at4, b: 4, c: VNONE }, l);
+                return VNONE;
+            }
+        }
+        let iv = self.vval(b, u, c, ga.b);
+        let xv = if t.op == O_STORE {
+            self.vval(b, u, c, t.b)
+        } else {
+            VNONE
+        };
         let mut v = VNONE;
         for k in 0..self.vlanes {
             let ik = self.vi(b, Inst { op: O_VEXTRACT, ty: it, aux: k as u16, a: iv, b: VNONE, c: VNONE }, l);
@@ -27243,14 +27364,14 @@ const fn mul_split(k: u64) (u32, u32, u8) {
 // vectors in registers do (`Package.vops`), in steps of twice or half the width (`vconv`): an integer to
 // a float of its width and back, an integer to 2, 4 or 8 times its width and back, a narrower integer to
 // a float, a float to a narrower integer (clamped) and f32 to an 8-byte one, f32 to f64 and back.
-const fn vconv_ok(op: u8, from: u8, to: u8, ptr: u32) bool {
+const fn vconv_ok(op: u8, from: u8, to: u8, ptr: u32, vmax: u32) bool {
     let fb = type_bytes(from, ptr);
     let tb = type_bytes(to, ptr);
     let fi = is_int(from);
     let ti = is_int(to);
     return (op == O_SEXT || op == O_ZEXT) && fi && ti && (tb == 2 * fb || tb == 4 * fb || tb == 8 * fb) || op == O_TRUNC && fi && ti && (fb == 2 * tb || fb == 4 * tb || fb == 8 * tb) || (op == O_SITOFP || op == O_UITOFP) && fi && is_float(
         to,
-    ) && (fb == tb || tb == 2 * fb || tb == 4 * fb || tb == 8 * fb) || (op == O_FPTOSI || op == O_FPTOUI) && is_float(
+    ) && (fb == tb || tb == 2 * fb || tb == 4 * fb || tb == 8 * fb || from == T_I64 && to == T_F32 && vmax == 64) || (op == O_FPTOSI || op == O_FPTOUI) && is_float(
         from,
     ) && ti && (fb >= tb || from == T_F32 && tb == 8) || op == O_FPEXT && from == T_F32 && to == T_F64 || op == O_FPTRUNC && from == T_F64 && to == T_F32;
 }

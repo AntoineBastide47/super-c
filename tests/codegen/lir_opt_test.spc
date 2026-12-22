@@ -10938,8 +10938,13 @@ b2:
         4,
     );
     let t = text_of(&a, "g");
-    // The entry's arguments gather into the vector (two inserts there), the loop's lanes none.
-    assert(count_of(&t, "vinsert") == 2 && t.contains(": v2i64, ") && !t.contains("b1(v8: i64"), t.as_str());
+    // The entry's arguments gather into the vector (splat + insert there), the loop's lanes none.
+    assert(
+        count_of(&t, "vinsert") == 1 && t.contains("splat.v2i64") && t.contains(": v2i64, ") && !t.contains(
+            "b1(v8: i64",
+        ),
+        t.as_str(),
+    );
     let x: []u64 = [3, 5, 9];
     let mut e = leval::Eval::new(&b);
     let r = e.run(b.find_symbol("g"), x);
@@ -30779,4 +30784,128 @@ b0(v0: i64, v1: i64, v2: i64, v3: i8):
     let txt = text_of(&after, "bsearch_step");
     assert(!txt.as_str().contains("store"), txt.as_str());
     assert(!txt.as_str().contains("load."), txt.as_str());
+}
+
+// Vector `exact_reciprocal`, vector `fast_math` (identities, reciprocal division, reassociation, vector
+// `SIMD_FMA` contraction), and general non-constant `O_FSUB` FMA contraction (`a*b - c`, `c - a*b`,
+// existing `fneg` unwrapping, and multi-use `fmul` preservation).
+@test
+fn fast_math_and_exact_reciprocal_handle_vectors_and_general_fsub_fma() {
+    let src = M"(lir ptr 8
+sym @v_exact_div fn global
+sym @v_fmath fn global
+sym @fsub_scalar fn global
+sym @fsub_multi fn global
+sym @fsub_vec fn global
+sym @drive fn global
+fn @v_exact_div
+  sig (ptr, ptr) -> void
+b0(v0: ptr, v1: ptr):
+  v2 = load.v4f32 v0 align 2
+  v3 = fconst.f32 0x40000000
+  v4 = splat.v4f32 v3
+  v5 = fdiv.v4f32 v2, v4
+  store v5, v1 align 2
+  ret
+fn @v_fmath
+  sig (ptr, ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr, v3: ptr):
+  v4 = load.v4f32 v0 align 2
+  v5 = load.v4f32 v1 align 2
+  v6 = load.v4f32 v2 align 2
+  v7 = fconst.f32 0x00000000
+  v8 = splat.v4f32 v7
+  v9 = fconst.f32 0x3f800000
+  v10 = splat.v4f32 v9
+  v11 = fconst.f32 0x40400000
+  v12 = splat.v4f32 v11
+  v13 = fadd.v4f32 v4, v8
+  v14 = fmul.v4f32 v13, v10
+  v15 = fdiv.v4f32 v14, v12
+  v16 = fmul.v4f32 v15, v5
+  v17 = fadd.v4f32 v16, v6
+  store v17, v3 align 2
+  ret
+fn @fsub_scalar
+  sig (f64, f64, f64) -> f64
+b0(v0: f64, v1: f64, v2: f64):
+  v3 = fmul.f64 v0, v1
+  v4 = fsub.f64 v3, v2
+  v5 = fmul.f64 v4, v1
+  v6 = fsub.f64 v0, v5
+  v7 = fneg.f64 v2
+  v8 = fmul.f64 v6, v0
+  v9 = fsub.f64 v8, v7
+  ret v9
+fn @fsub_multi
+  sig (f64, f64, f64) -> f64
+b0(v0: f64, v1: f64, v2: f64):
+  v3 = fmul.f64 v0, v1
+  v4 = fsub.f64 v3, v2
+  v5 = fadd.f64 v4, v3
+  ret v5
+fn @fsub_vec
+  sig (ptr, ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr, v3: ptr):
+  v4 = load.v4f32 v0 align 2
+  v5 = load.v4f32 v1 align 2
+  v6 = load.v4f32 v2 align 2
+  v7 = fmul.v4f32 v4, v5
+  v8 = fsub.v4f32 v7, v6
+  v9 = fmul.v4f32 v8, v5
+  v10 = fsub.v4f32 v4, v9
+  store v10, v3 align 2
+  ret
+fn @drive
+  sig (f64, f64, f64) -> i64
+  slot s0 size 16 align 4
+  slot s1 size 16 align 4
+  slot s2 size 16 align 4
+  slot s3 size 16 align 4
+b0(v0: f64, v1: f64, v2: f64):
+  v3 = slotaddr s0
+  v4 = slotaddr s1
+  v5 = slotaddr s2
+  v6 = slotaddr s3
+  v7 = fptrunc.f32 v0
+  v8 = fptrunc.f32 v1
+  v9 = fptrunc.f32 v2
+  v10 = splat.v4f32 v7
+  v11 = splat.v4f32 v8
+  v12 = splat.v4f32 v9
+  store v10, v3 align 2
+  store v11, v4 align 2
+  store v12, v5 align 2
+  call @v_exact_div(v3, v6) : (ptr, ptr) -> void
+  v13 = load.i32 v6 align 2
+  call @fsub_vec(v3, v4, v5, v6) : (ptr, ptr, ptr, ptr) -> void
+  v14 = load.i32 v6 align 2
+  v15 = call.f64 @fsub_scalar(v0, v1, v2) : (f64, f64, f64) -> f64
+  v16 = call.f64 @fsub_multi(v0, v1, v2) : (f64, f64, f64) -> f64
+  v17 = fadd.f64 v15, v16
+  v18 = bitcast.i64 v17
+  v19 = zext.i64 v13
+  v20 = zext.i64 v14
+  v21 = xor.i64 v18, v19
+  v22 = xor.i64 v21, v20
+  ret v22
+)";
+    let (_, exact_a) = optimized_fm(src, 0, false);
+    let te = text_of(&exact_a, "v_exact_div");
+    assert(te.contains("fmul.v4f32") && !te.contains("fdiv.v4f32"), te.as_str());
+    let all = FM_ASSOC | FM_RECIP | FM_FINITE | FM_NSZ | FM_CONTRACT;
+    let (before, after) = optimized_fm(src, all, true);
+    let tv = text_of(&after, "v_fmath");
+    assert(tv.contains("vop.fma.v4f32") && !tv.contains("fdiv.v4f32") && !tv.contains("fadd.v4f32"), tv.as_str());
+    let ts = text_of(&after, "fsub_scalar");
+    assert(count_of(&ts, "fma.f64") == 3 && !ts.contains("fsub.f64") && count_of(&ts, "fneg.f64") == 2, ts.as_str());
+    let tm = text_of(&after, "fsub_multi");
+    assert(tm.contains("fmul.f64") && tm.contains("fsub.f64"), tm.as_str());
+    let tfv = text_of(&after, "fsub_vec");
+    assert(count_of(&tfv, "vop.fma.v4f32") == 2 && !tfv.contains("fsub.v4f32"), tfv.as_str());
+    // Exact binary fractions: FMA and separate mul/sub produce bit-identical results.
+    let args: [u64; 3] = [0x4004000000000000u64, 0x3ff8000000000000u64, 0x3fe0000000000000u64];
+    let mut ev = leval::Eval::new(&before);
+    let want = ev.run(before.find_symbol("drive"), args[0..3]).value;
+    same_result(&before, &after, "drive", args[0..3], want);
 }
