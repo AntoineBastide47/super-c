@@ -1824,6 +1824,11 @@ extend Code {
         self.vex_rm_raw(pfx, mm, op, w, l, dst, src1, m);
     }
 
+    /// VEX store of vector `src` under `v` to memory `m` (`vpmaskmovd`/`vpmaskmovq` store; does not mark `src` written).
+    pub(package) fn vex_mr(self: &mut Self, pfx: u32, mm: u32, op: u32, w: bool, l: bool, src: u8, v: u8, m: Mem) {
+        self.vex_rm_raw(pfx, mm, op, w, l, src, v, m);
+    }
+
     /// An EVEX.512 instruction on registers, as `vex_rr` on zmm registers (or a mask or general register
     /// where the opcode takes one), unmasked; EVEX.W `w`.
     pub(package) fn evex_rr(self: &mut Self, pfx: u32, mm: u32, op: u32, w: bool, dst: u8, src1: u8, src2: u8) {
@@ -1897,6 +1902,49 @@ extend Code {
         self.evex_r_raw(pfx, mm, op, w, ll, reg, v, rm);
     }
 
+    /// EVEX register-register instruction writing ModRM.rm vector `rm` (`vpmov*` truncates, `vextract*`, `vpcompress*`).
+    pub(package) fn evex_mr_reg(
+        self: &mut Self,
+        pfx: u32,
+        mm: u32,
+        op: u32,
+        w: bool,
+        ll: u32,
+        reg: u8,
+        v: u8,
+        rm: u8,
+        km: u8,
+        z: bool,
+    ) {
+        self.wvec(rm);
+        self.evex_pk(pfx, mm, w, ll, reg, v, inv_bit(rm, 4), inv_bit(rm, 3), km, z);
+        self.byte(op);
+        self.modrm_rr(reg, rm);
+    }
+
+    /// Masked AVX-512 VSIB gather (`is_load`) or scatter (`!is_load`): `EVEX.LL.66.0F38.W op /r` with
+    /// opmask `km` (1..7), base GP `base`, vector index `index` (5th bit in `EVEX.V'`), and `scale` (log2).
+    pub(package) fn evex_vsib_k(
+        self: &mut Self,
+        op: u32,
+        w: bool,
+        ll: u32,
+        reg: u8,
+        base: u8,
+        index: u8,
+        scale: u8,
+        km: u8,
+        is_load: bool,
+    ) {
+        if is_load {
+            self.wvec(reg);
+        }
+        // In EVEX VSIB, V' holds ~index[4] while vvvv must be 1111 (v & 15 == 0).
+        let v_for_vp = index & 16;
+        self.evex_pk(0x66, 2, w, ll, reg, v_for_vp, inv_bit(index, 3), inv_bit(base, 3), km, false);
+        self.byte(op);
+        self.modrm_n(reg, ix(base, index, scale, 0), ast::pick(w, 8i32, 4i32));
+    }
     /// EVEX vector compare/test into opmask register `kreg` (1..7) at length `ll` (0: 128, 1: 256, 2: 512).
     pub(package) fn evex_cmp_k(self: &mut Self, pfx: u32, mm: u32, op: u32, w: bool, ll: u32, kreg: u8, v: u8, rm: u8) {
         self.evex_pk(pfx, mm, w, ll, kreg, v, inv_bit(rm, 4), inv_bit(rm, 3), 0, false);
@@ -2403,7 +2451,7 @@ const fn ev_n(f: u32, vl: u32, w: bool) i32 {
 // ModRM.reg `dg` (an opcode digit), REX.W or VEX.W `w`, on a memory operand when `mem` (`EV_*`). EV_NONE for
 // an operation without one of the same result: comparisons into vectors (EVEX's write mask registers),
 // blends on vector masks, mask extractions, `ptest`, horizontal sums, `vperm2i128`.
-const fn evex_form(pfx: u32, op: u32, dg: u8, w: bool, mem: bool) u32 {
+const fn evex_form(pfx: u32, op: u32, dg: u8, _w: bool, mem: bool) u32 {
     let o = op & 0xFF;
     let map = op >> 8;
     let p66 = pfx == 0x66;
@@ -2557,11 +2605,8 @@ const fn evex_form(pfx: u32, op: u32, dg: u8, w: bool, mem: bool) u32 {
         if o == 0x1A || o == 0x5A {
             return EV_W0 | EV_N16;
         }
-        if o == 0x45 || o == 0x47 {
+        if o == 0x45 || o == 0x46 || o == 0x47 {
             return EV_WW | EV_NDS;
-        }
-        if o == 0x46 && !w {
-            return EV_W0 | EV_NDS;
         }
         // The fused multiply-adds (96..9F, A6..AF, B6..BF): single or double by W; the scalar ones (odd, 9 and
         // up) read one lane.

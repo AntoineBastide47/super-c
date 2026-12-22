@@ -51,7 +51,11 @@ several results,
   terms for integer and float lanes at concrete and symbolic `N` (lane ops, `splat`, slice
   `load`/`store`/`gather`, `load_unaligned`/`store_unaligned`, comparisons, `choose`,
   `min`/`max`/`min_num`/`max_num`, `abs`/`sqrt`/`fma`/`copysign`/rounding, `bitcast`, constant
-  shuffles, `swizzle_or_zero`, bit-to-lane `Mask` ops, and `type_info` type-identity reasoning;
+  shuffles, `swizzle_or_zero`, `swizzle2_or_zero`, widening/pairwise integer ops, interleaved
+  loads/stores, contract-gated `min_finite`/`max_finite`/`cast_in_range`/`narrow_in_range`,
+  conditional postconditions on `std::simd::approx` deterministic subdomains (`min`/`max`/`clamp`,
+  `trunc_to_*`, `swizzle`), bit-to-lane `Mask` ops, and `type_info` type-identity reasoning
+  (proved vector `requires` facts also forward to LIR to erase redundant NaN/saturation/OOB guards;
   unmodeled trapping lane ops fail in contracted bodies), blanket generic `spec fn` dispatch and
   local-only `&mut self` `const fn` interface framing, struct fields, constant
   arrays/views, non-null pointer arithmetic, and congruence closure. Raw memory where the path shows

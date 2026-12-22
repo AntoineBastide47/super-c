@@ -11,6 +11,7 @@ import ast::ast as *;
 import emit::cemit as cbe;
 import emit::mangle as mbe;
 import ir::core as irc;
+import ir::cpu_features as cf;
 import ir::inline as inl;
 import ir::interp as iri;
 import ir::layout as lay;
@@ -4144,6 +4145,9 @@ extend Lower {
         }
         if (ret & AGG) != 0 {
             self.ret_ptr = self.b.param(b0, pl.len() as u32);
+            self.b.seed_ret_flags &= ~(RET_FLOAT_NONNAN | RET_FLOAT_FINITE | RET_FLOAT_NONNEG | RET_FLOAT_NONEG0);
+        } else if !float_like((ret & 0xFF) as u8) {
+            self.b.seed_ret_flags &= ~(RET_FLOAT_NONNAN | RET_FLOAT_FINITE | RET_FLOAT_NONNEG | RET_FLOAT_NONEG0);
         }
         // Channel 2/3 (Item 8): emit proved IEEE-754 float assumptions on entry float parameters.
         for fp in 0..b.float_params.len() {
@@ -4156,7 +4160,7 @@ extend Lower {
             for k in 0..pl.len() {
                 if pl[k] == loc {
                     let pv = self.b.param(b0, k as u32);
-                    if is_float(self.vty(pv)) {
+                    if float_like(self.vty(pv)) {
                         let _ = self.inst(O_ASSUME, T_NONE, AK_FLOAT | ff, pv, VNONE, VNONE);
                     }
                     break;
@@ -4419,6 +4423,272 @@ extend Lower {
     fn new_slot(self: &mut Self, ti: TyI) Value {
         let s = self.b.slot(ast::pick(ti.size == 0, 1u32, ti.size), log2(ti.align) as u8);
         return self.inst(O_SLOTADDR, T_PTR, 0, s, VNONE, VNONE);
+    }
+
+    // Lower `IN_SIMD_LOAD_INTERLEAVED` (`load == true`, writes `[Simd<T, N>; K]` into `dst`) or
+    // `IN_SIMD_STORE_INTERLEAVED` (`load == false`, writes interleaved channels to pointer).
+    // On AArch64 with Neon (`vec_bytes >= 16`): emits direct `ld{2,3,4}` / `st{2,3,4}` per 128-bit chunk.
+    // Elsewhere: emits contiguous vector loads/stores with in-register `O_VSHUFFLE` / `O_VZIPLO` / `O_VZIPHI`.
+    fn simd_interleaved(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, rv: irc::Rvalue, dst: Value, load: bool) bool {
+        let p = self.operand(c, b, b.oper_arg(rv.a as usize));
+        if p == VNONE {
+            return false;
+        }
+        let aty = if load {
+            rv.target
+        } else {
+            Lower::op_ty(b, b.oper_arg((rv.a + 1) as usize))
+        };
+        let mut rm: ModuleId = 0;
+        let mut rt = TYPE_NONE;
+        let ay = Lower::resolved(c, b.module, aty, &mut rm, &mut rt);
+        if ay.kind != TypeKind::TYPE_ARRAY {
+            return self.fail("simd-interleaved");
+        }
+        let k = c.mg.arr_len(rm, &ay) as u32;
+        let mut vm: ModuleId = 0;
+        let mut vty = TYPE_NONE;
+        let vy = Lower::resolved(c, rm, ay.as_data.arr.elem, &mut vm, &mut vty);
+        if vy.kind != TypeKind::TYPE_SIMD || k < 2 || k > 4 {
+            return self.fail("simd-interleaved");
+        }
+        let n = c.mg.arr_len(vm, &vy) as u32;
+        let mut vti = TyI { cls: 0, mty: 0, size: 0, align: 0 };
+        if !self.ty(c, vm, vty, &mut vti) {
+            return false;
+        }
+        let mut ati = TyI { cls: 0, mty: 0, size: 0, align: 0 };
+        if !self.ty(c, b.module, aty, &mut ati) {
+            return false;
+        }
+        let src_arr = if load {
+            VNONE
+        } else {
+            self.operand_addr(c, b, b.oper_arg((rv.a + 1) as usize), ati)
+        };
+        if !load && src_arr == VNONE {
+            return false;
+        }
+        let vb = vti.size;
+        let eb = vb / n;
+        let is_a64_neon = cf::has(c.fs, cf::F_NEON);
+        if is_a64_neon && vb >= 16 && (vb & 15) == 0 {
+            let chunks = vb / 16;
+            let v16 = vec_type(T_I8, 16);
+            let sym = if load {
+                if k == 2 {
+                    switch eb {
+                        1 => "vld2q_u8",
+                        2 => "vld2q_u16",
+                        4 => "vld2q_u32",
+                        _ => "vld2q_u64",
+                    }
+                } else if k == 3 {
+                    switch eb {
+                        1 => "vld3q_u8",
+                        2 => "vld3q_u16",
+                        4 => "vld3q_u32",
+                        _ => "vld3q_u64",
+                    }
+                } else {
+                    switch eb {
+                        1 => "vld4q_u8",
+                        2 => "vld4q_u16",
+                        4 => "vld4q_u32",
+                        _ => "vld4q_u64",
+                    }
+                }
+            } else {
+                if k == 2 {
+                    switch eb {
+                        1 => "vst2q_u8",
+                        2 => "vst2q_u16",
+                        4 => "vst2q_u32",
+                        _ => "vst2q_u64",
+                    }
+                } else if k == 3 {
+                    switch eb {
+                        1 => "vst3q_u8",
+                        2 => "vst3q_u16",
+                        4 => "vst3q_u32",
+                        _ => "vst3q_u64",
+                    }
+                } else {
+                    switch eb {
+                        1 => "vst4q_u8",
+                        2 => "vst4q_u16",
+                        4 => "vst4q_u32",
+                        _ => "vst4q_u64",
+                    }
+                }
+            };
+            if load {
+                let mut lvs = Vector::<(u32, u8)>::with_capacity(k as usize);
+                for ch in 0..k {
+                    lvs.push((ch * 16, v16));
+                }
+                let lt = self.layout(k * 16, 4, &lvs);
+                let atys: []u32 = [T_PTR as u32];
+                let sg = self.b.signature(atys, 1, false, AGG | lt);
+                let fk = self.sym(sym, SK_FUNC);
+                let tmp = if chunks > 1 {
+                    self.new_slot(TyI { cls: VC_MEM, mty: T_NONE, size: k * 16, align: 16 })
+                } else {
+                    dst
+                };
+                for ci in 0..chunks {
+                    let sp = if ci == 0 {
+                        p
+                    } else {
+                        self.inst(O_PTRADD, T_PTR, 0, p, VNONE, ci * k * 16)
+                    };
+                    let all: []Value = [sp, tmp];
+                    let ap = self.b.pool_list(all);
+                    let _ = self.inst(O_CALL, T_NONE, 2, fk, sg, ap);
+                    if chunks > 1 {
+                        for ch in 0..k {
+                            let part = self.inst(O_LOAD, v16, 4, tmp, VNONE, ch * 16);
+                            let _ = self.inst(O_STORE, T_NONE, 4, dst, part, ch * vb + ci * 16);
+                        }
+                    }
+                }
+                return true;
+            } else {
+                let mut atys = Vector::<u32>::with_capacity((k + 1) as usize);
+                atys.push(T_PTR);
+                for _ch in 0..k {
+                    atys.push(v16);
+                }
+                let sg = self.b.signature(atys[0..atys.len()], k + 1, false, T_NONE);
+                let fk = self.sym(sym, SK_FUNC);
+                for ci in 0..chunks {
+                    let dp = if ci == 0 {
+                        p
+                    } else {
+                        self.inst(O_PTRADD, T_PTR, 0, p, VNONE, ci * k * 16)
+                    };
+                    let mut all = Vector::<Value>::with_capacity((k + 1) as usize);
+                    all.push(dp);
+                    for ch in 0..k {
+                        all.push(self.inst(O_LOAD, v16, 0, src_arr, VNONE, ch * vb + ci * 16));
+                    }
+                    let ap = self.b.pool_list(all[0..all.len()]);
+                    let _ = self.inst(O_CALL, T_NONE, (k + 1) as u16, fk, sg, ap);
+                }
+                return true;
+            }
+        }
+        // Portable vectorized lowering: contiguous loads/stores + in-register shuffles.
+        let vt = vti.mty;
+        if vti.cls != VC_SCALAR || !is_vec(vt) {
+            return self.fail("simd-interleaved-vty");
+        }
+        let shuf_op = irc::simd_op_code(irc::SIMD_SHUFFLE) as u16;
+        if load {
+            let mut raw: [Value; 4] = [VNONE; 4];
+            for ch in 0..k {
+                raw[ch as usize] = self.inst(O_LOAD, vt, 0, p, VNONE, ch * vb);
+            }
+            let mut out: [Value; 4] = [VNONE; 4];
+            if k == 2 {
+                out[0] = self.vshuf_stride2(shuf_op, vt, raw[0], raw[1], n, 0);
+                out[1] = self.vshuf_stride2(shuf_op, vt, raw[0], raw[1], n, 1);
+            } else if k == 4 {
+                let e01 = self.vshuf_stride2(shuf_op, vt, raw[0], raw[1], n, 0);
+                let o01 = self.vshuf_stride2(shuf_op, vt, raw[0], raw[1], n, 1);
+                let e23 = self.vshuf_stride2(shuf_op, vt, raw[2], raw[3], n, 0);
+                let o23 = self.vshuf_stride2(shuf_op, vt, raw[2], raw[3], n, 1);
+                out[0] = self.vshuf_stride2(shuf_op, vt, e01, e23, n, 0);
+                out[2] = self.vshuf_stride2(shuf_op, vt, e01, e23, n, 1);
+                out[1] = self.vshuf_stride2(shuf_op, vt, o01, o23, n, 0);
+                out[3] = self.vshuf_stride2(shuf_op, vt, o01, o23, n, 1);
+            } else {
+                for ch in 0..3u32 {
+                    let l1 = self.b.pool.len() as u32;
+                    self.b.pool.push(n);
+                    for i in 0..n {
+                        let pos = 3 * i + ch;
+                        self.b.pool.push(ast::pick(pos < 2 * n, pos, 0u32));
+                    }
+                    let a1: []Value = [raw[0], raw[1]];
+                    let ab = self.vop(shuf_op, vt, a1, l1);
+                    let l2 = self.b.pool.len() as u32;
+                    self.b.pool.push(n);
+                    for i in 0..n {
+                        let pos = 3 * i + ch;
+                        self.b.pool.push(
+                            if pos < 2 * n {
+                                i
+                            } else {
+                                n + (pos - 2 * n)
+                            },
+                        );
+                    }
+                    let a2: []Value = [ab, raw[2]];
+                    out[ch as usize] = self.vop(shuf_op, vt, a2, l2);
+                }
+            }
+            for ch in 0..k {
+                let _ = self.inst(O_STORE, T_NONE, 0, dst, out[ch as usize], ch * vb);
+            }
+            return true;
+        } else {
+            let mut inp: [Value; 4] = [VNONE; 4];
+            for ch in 0..k {
+                inp[ch as usize] = self.inst(O_LOAD, vt, 0, src_arr, VNONE, ch * vb);
+            }
+            let mut out: [Value; 4] = [VNONE; 4];
+            if k == 2 {
+                out[0] = self.inst(O_VZIPLO, vt, 0, inp[0], inp[1], VNONE);
+                out[1] = self.inst(O_VZIPHI, vt, 0, inp[0], inp[1], VNONE);
+            } else if k == 4 {
+                let a0 = self.inst(O_VZIPLO, vt, 0, inp[0], inp[2], VNONE);
+                let a1 = self.inst(O_VZIPHI, vt, 0, inp[0], inp[2], VNONE);
+                let b0 = self.inst(O_VZIPLO, vt, 0, inp[1], inp[3], VNONE);
+                let b1 = self.inst(O_VZIPHI, vt, 0, inp[1], inp[3], VNONE);
+                out[0] = self.inst(O_VZIPLO, vt, 0, a0, b0, VNONE);
+                out[1] = self.inst(O_VZIPHI, vt, 0, a0, b0, VNONE);
+                out[2] = self.inst(O_VZIPLO, vt, 0, a1, b1, VNONE);
+                out[3] = self.inst(O_VZIPHI, vt, 0, a1, b1, VNONE);
+            } else {
+                for ch in 0..3u32 {
+                    let l1 = self.b.pool.len() as u32;
+                    self.b.pool.push(n);
+                    for j in 0..n {
+                        let pos = ch * n + j;
+                        let cidx = pos % 3;
+                        let lane = pos / 3;
+                        self.b.pool.push(ast::pick(cidx < 2, cidx * n + lane, 0u32));
+                    }
+                    let a1: []Value = [inp[0], inp[1]];
+                    let ab = self.vop(shuf_op, vt, a1, l1);
+                    let l2 = self.b.pool.len() as u32;
+                    self.b.pool.push(n);
+                    for j in 0..n {
+                        let pos = ch * n + j;
+                        let cidx = pos % 3;
+                        let lane = pos / 3;
+                        self.b.pool.push(ast::pick(cidx < 2, j, n + lane));
+                    }
+                    let a2: []Value = [ab, inp[2]];
+                    out[ch as usize] = self.vop(shuf_op, vt, a2, l2);
+                }
+            }
+            for ch in 0..k {
+                let _ = self.inst(O_STORE, T_NONE, 0, p, out[ch as usize], ch * vb);
+            }
+            return true;
+        }
+    }
+
+    fn vshuf_stride2(self: &mut Self, shuf_op: u16, vt: u8, a: Value, b: Value, n: u32, off: u32) Value {
+        let lanes = self.b.pool.len() as u32;
+        self.b.pool.push(n);
+        for i in 0..n {
+            self.b.pool.push(2 * i + off);
+        }
+        let args: []Value = [a, b];
+        return self.vop(shuf_op, vt, args, lanes);
     }
 
     // The result memory of results `tys`: its layout in the pool, the offsets in `ret_off`; NONE when
@@ -5540,7 +5810,7 @@ extend Lower {
                     return self.nonnull_copy(v);
                 }
             }
-            if v != VNONE && (rv.pflags & 0x78) != 0 && is_float(self.vty(v)) {
+            if v != VNONE && (rv.pflags & 0x78) != 0 && float_like(self.vty(v)) {
                 let af = (rv.pflags >> 3 & 0xF) as u16;
                 let _ = self.inst(O_ASSUME, T_NONE, AK_FLOAT | af, v, VNONE, VNONE);
             }
@@ -5669,8 +5939,12 @@ extend Lower {
         let fs = Lower::signed(c, b.module, ft);
         let ts = Lower::signed(c, b.module, rv.target);
         if is_vec(from) || is_vec(to) {
+            let unchk = rv.b == irc::CAST_UNCHECKED || (rv.pflags & irc::RVF_NSW) != 0;
+            if is_vec(from) && is_vec(to) && lanes(from) == lanes(to) {
+                return self.vec_convert(v, from, to, fs, ts, unchk);
+            }
             let flags = ast::pick(fs, VOP_SIGNED, 0) | ast::pick(ts, VOP_DSIGNED, 0) | ast::pick(
-                rv.b == irc::CAST_UNCHECKED,
+                unchk,
                 VOP_UNCHECKED,
                 0,
             );
@@ -5680,6 +5954,88 @@ extend Lower {
             return self.int_to(v, to, false);
         }
         return self.convert(v, from, to, fs, ts, rv.b == irc::CAST_UNCHECKED);
+    }
+
+    // Vector `v` of type `from` (signed `fs`) as vector type `to` (signed `ts`, same lane count), using
+    // native LIR vector conversion ops so `wide` and the hardware backends keep them in registers.
+    fn vec_convert(self: &mut Self, v: Value, from: u8, to: u8, fs: bool, ts: bool, unchecked: bool) Value {
+        if from == to {
+            return v;
+        }
+        let fl = lane_type(from);
+        let tl = lane_type(to);
+        let n = lanes(to);
+        if fl == tl {
+            return v;
+        }
+        let fb = type_bytes(fl, 8);
+        let tb = type_bytes(tl, 8);
+        if is_float(fl) && is_float(tl) {
+            return self.inst(ast::pick(tl == T_F64, O_FPEXT, O_FPTRUNC), to, 0, v, VNONE, VNONE);
+        }
+        if is_int(fl) && is_int(tl) {
+            let mut cur = v;
+            let mut w = fb;
+            if fb < tb {
+                let op = ast::pick(fs, O_SEXT, O_ZEXT);
+                while w < tb {
+                    w *= 2;
+                    cur = self.inst(op, vec_type(int_type(w), n), 0, cur, VNONE, VNONE);
+                }
+            } else {
+                while w > tb {
+                    w /= 2;
+                    cur = self.inst(O_TRUNC, vec_type(int_type(w), n), 0, cur, VNONE, VNONE);
+                }
+            }
+            return cur;
+        }
+        if is_int(fl) && is_float(tl) {
+            if fb < 4 {
+                let mut cur = v;
+                let mut w = fb;
+                let op = ast::pick(fs, O_SEXT, O_ZEXT);
+                while w < 4 {
+                    w *= 2;
+                    cur = self.inst(op, vec_type(int_type(w), n), 0, cur, VNONE, VNONE);
+                }
+                return self.inst(O_SITOFP, to, 0, cur, VNONE, VNONE);
+            }
+            return self.inst(ast::pick(fs, O_SITOFP, O_UITOFP), to, 0, v, VNONE, VNONE);
+        }
+        let cv_aux: u16 = ast::pick(unchecked, CV_UNCHECKED, 0u16);
+        let op = ast::pick(ts, O_FPTOSI, O_FPTOUI);
+        if fl == T_F32 && tb == 8 {
+            let ext = self.inst(O_FPEXT, vec_type(T_F64, n), 0, v, VNONE, VNONE);
+            return self.inst(op, to, cv_aux, ext, VNONE, VNONE);
+        }
+        if tb >= 4 {
+            return self.inst(op, to, cv_aux, v, VNONE, VNONE);
+        }
+        let it32 = vec_type(T_I32, n);
+        let mut cur = self.inst(op, it32, cv_aux, v, VNONE, VNONE);
+        if !unchecked {
+            let bits = 8 * tb;
+            let hi = ast::pick(ts, (1u64 << (bits - 1) as u64) - 1, (1u64 << bits as u64) - 1);
+            let hc = self.iconst(T_I32, hi);
+            let hv = self.inst(O_SPLAT, it32, 0, hc, VNONE, VNONE);
+            let mt = mask_type(it32);
+            if ts {
+                let lo = 0u64.wrapping_sub(1u64 << (bits - 1) as u64);
+                let lc = self.iconst(T_I32, lo);
+                let lv = self.inst(O_SPLAT, it32, 0, lc, VNONE, VNONE);
+                let ml = self.inst(O_VCMP, mt, C_SGT, cur, lv, VNONE);
+                cur = self.inst(O_VSEL, it32, 0, ml, cur, lv);
+            }
+            let mh = self.inst(O_VCMP, mt, ast::pick(ts, C_SLT, C_ULT), cur, hv, VNONE);
+            cur = self.inst(O_VSEL, it32, 0, mh, cur, hv);
+        }
+        let mut w: u32 = 4;
+        while w > tb {
+            w /= 2;
+            cur = self.inst(O_TRUNC, vec_type(int_type(w), n), 0, cur, VNONE, VNONE);
+        }
+        return cur;
     }
 
     // Scalar `v` of type `from` (signed `fs`) as type `to` (signed `ts`).
@@ -6415,7 +6771,7 @@ extend Lower {
                 );
             }
             let res = self.arith(op, x, y);
-            if res != VNONE && (rv.pflags & 0x78) != 0 && is_float(self.vty(res)) {
+            if res != VNONE && (rv.pflags & 0x78) != 0 && float_like(self.vty(res)) {
                 let af = (rv.pflags >> 3 & 0xF) as u16;
                 let _ = self.inst(O_ASSUME, T_NONE, AK_FLOAT | af, res, VNONE, VNONE);
             }
@@ -7036,6 +7392,18 @@ extend Lower {
             let tid = rnd::canon_type_id(Lower::p(c), rm, rt);
             return self.iconst(ti.mty, tid);
         }
+        if k == irc::IN_SIMD_NATIVE_LANES {
+            let mut rm = b.module;
+            let mut rt = TYPE_NONE;
+            let ry = Lower::resolved(c, b.module, rv.b, &mut rm, &mut rt);
+            let bt = if ry.kind == TypeKind::TYPE_BUILTIN {
+                ry.builtin()
+            } else {
+                BuiltinType::BT_U32
+            };
+            let nl = cf::native_lanes(c.fs, Lower::p(c).simd_width, cf::simd_elem_bytes(bt, self.pkg.ptr_bytes));
+            return self.iconst(ti.mty, nl);
+        }
         if k == irc::IN_CUSTOM_ATTR || k == irc::IN_CUSTOM_ATTRS || k == irc::IN_ANNOTATED || k == irc::IN_ANNOTATED_FNS {
             let mode: u8 = if k == irc::IN_CUSTOM_ATTR {
                 0
@@ -7305,6 +7673,8 @@ extend Lower {
         }
         if rv.b == 0 {
             signed = Lower::signed(c, b.module, rv.target);
+        } else if rv.c == irc::SIMD_DOT4_ADD && rv.b == 3 {
+            signed = Lower::signed(c, b.module, Lower::op_ty(b, b.oper_arg((rv.a + 1) as usize)));
         }
         let mut lanes = VNONE;
         if (rv.c == irc::SIMD_SWIZZLE || rv.c == irc::SIMD_SHUFFLE) && rv.item.node != irc::IR_NONE {
@@ -7317,23 +7687,53 @@ extend Lower {
         } else if rv.c == irc::SIMD_SWIZZLE || rv.c == irc::SIMD_SHUFFLE {
             return self.fail_v("simd-lanes");
         }
-        // The second lane type: the result's, or for `cast_changed` its cast result operand's.
+        // The second lane type: the result's, or for `cast_changed` its cast result operand's, or for `dot4_add` operand 2.
         let wt = if rv.c == irc::SIMD_CAST_CHANGED && rv.b > 1 {
             Lower::op_ty(b, b.oper_arg((rv.a + 1) as usize))
+        } else if rv.c == irc::SIMD_DOT4_ADD && rv.b == 3 {
+            Lower::op_ty(b, b.oper_arg((rv.a + 2) as usize))
         } else {
             rv.target
         };
         let dsg = wt != TYPE_NONE && Lower::signed(c, b.module, wt);
         let mut rv0 = rv;
+        if rv0.c == irc::SIMD_APPROX_REDUCE_ADD {
+            rv0.c = irc::SIMD_REDUCE_ADD_TREE;
+        } else if rv0.c == irc::SIMD_APPROX_REDUCE_MUL {
+            rv0.c = irc::SIMD_REDUCE_MUL_TREE;
+        }
         if rv0.c == irc::SIMD_ABS && (rv0.pflags & irc::RVF_NSW) != 0 && is_vec(ti.mty) && !is_float(lane_type(ti.mty)) {
             rv0.c = irc::SIMD_WRAP_ABS;
         }
-        let code = (irc::OP_SIMD + rv0.c as u32) as u16 | ast::pick(signed, VOP_SIGNED, 0) | ast::pick(
-            dsg,
-            VOP_DSIGNED,
+        if rv0.c == irc::SIMD_NARROW_CHECKED && (rv0.pflags & irc::RVF_NSW) != 0 && ti.cls == VC_SCALAR && !mem_arg && args.len() == 1 && is_vec(
+            ti.mty,
+        ) && is_vec(self.vty(args[0])) && type_bytes(self.vty(args[0]), 8) / type_bytes(lane_type(self.vty(args[0])), 8) == type_bytes(
+            ti.mty,
+            8,
+        ) / type_bytes(lane_type(ti.mty), 8) {
+            return self.vec_convert(args[0], self.vty(args[0]), ti.mty, signed, dsg, false);
+        }
+        let swz_unchk = rv0.c == irc::SIMD_SWIZZLE_ZERO && (rv0.pflags & irc::RVF_NSW) != 0;
+        let code = irc::simd_op_code(rv0.c) as u16 | ast::pick(signed, VOP_SIGNED, 0) | ast::pick(dsg, VOP_DSIGNED, 0) | ast::pick(
+            swz_unchk,
+            VOP_UNCHECKED,
             0,
         );
         let rt = ast::pick(ti.cls == VC_SCALAR, ti.mty, T_NONE);
+        if swz_unchk && ti.cls == VC_SCALAR && !mem_arg && args.len() == 2 && is_vec(ti.mty) && self.vty(args[0]) == ti.mty && (type_bytes(
+            ti.mty,
+            8,
+        ) <= 16 && lane_type(ti.mty) == T_I8 || type_bytes(ti.mty, 8) == 32 && type_bytes(lane_type(ti.mty), 8) == 4) {
+            return self.vop(code, ti.mty, args[0..2], VNONE);
+        }
+        // `std::simd::approx` truncation on non-Wasm: direct trap-free hardware conversion without
+        // saturation clamps (`fcvtzs`/`fcvtzu`/`vcvttps2dq`). On Wasm32, fall through to try the
+        // `relaxed-simd` entry first and otherwise emit trap-free `trunc_sat`.
+        if rv0.c == irc::SIMD_APPROX_TRUNC && ti.cls == VC_SCALAR && !mem_arg && args.len() == 1 && is_vec(ti.mty) && is_vec(
+            self.vty(args[0]),
+        ) && tgt::isa(Lower::p(c).arch).fn_features {
+            return self.vec_convert(args[0], self.vty(args[0]), ti.mty, true, dsg, true);
+        }
         // A load or store of a whole vector (its bounds checked before): the slice's pointer, then a plain
         // access of no alignment, which the optimizer forwards and hoists like any other.
         let raw = rv.c == irc::SIMD_LOAD_RAW || rv.c == irc::SIMD_STORE_RAW;
@@ -7425,6 +7825,72 @@ extend Lower {
                 tys.push(self.vty(args[i]));
             }
             return self.call_sym(&ename, args[0..args.len()], tys[0..tys.len()], ret);
+        }
+        // Clean trap-free LIR fallbacks for `std::simd::approx` when no `@simd_impl` entry matched
+        // (e.g. narrow vectors, `SC_SIMD_SCALAR=1`, or missing ISA feature).
+        if rv0.c >= irc::SIMD_APPROX_MIN && rv0.c <= irc::SIMD_APPROX_SWIZZLE && ti.cls == VC_SCALAR && !mem_arg {
+            if (rv0.c == irc::SIMD_APPROX_MIN || rv0.c == irc::SIMD_APPROX_MAX) && args.len() == 2 && is_vec(ti.mty) {
+                let cc = ast::pick(rv0.c == irc::SIMD_APPROX_MIN, C_OLT, C_OGT);
+                let m = self.inst(O_VCMP, mask_type(ti.mty), cc, args[0], args[1], VNONE);
+                return self.inst(O_VSEL, ti.mty, 0, m, args[0], args[1]);
+            }
+            if (rv0.c == irc::SIMD_APPROX_MADD || rv0.c == irc::SIMD_APPROX_MSUB) && args.len() == 3 && is_vec(ti.mty) {
+                let p = self.inst(O_FMUL, ti.mty, 0, args[0], args[1], VNONE);
+                let op = ast::pick(rv0.c == irc::SIMD_APPROX_MADD, O_FADD, O_FSUB);
+                return self.inst(op, ti.mty, 0, p, args[2], VNONE);
+            }
+            if (rv0.c == irc::SIMD_APPROX_RCP || rv0.c == irc::SIMD_APPROX_RCP_NR || rv0.c == irc::SIMD_APPROX_RSQRT || rv0.c == irc::SIMD_APPROX_RSQRT_NR) && args.len() == 1 && is_vec(
+                ti.mty,
+            ) {
+                let lt = lane_type(ti.mty);
+                let one_bits: u64 = ast::pick(lt == T_F32, 0x3F800000u64, 0x3FF0000000000000u64);
+                let one = self.fconst(lt, one_bits);
+                let vone = self.inst(O_SPLAT, ti.mty, 0, one, VNONE, VNONE);
+                let denom = if rv0.c == irc::SIMD_APPROX_RSQRT || rv0.c == irc::SIMD_APPROX_RSQRT_NR {
+                    self.inst(O_FSQRT, ti.mty, 0, args[0], VNONE, VNONE)
+                } else {
+                    args[0]
+                };
+                return self.inst(O_FDIV, ti.mty, 0, vone, denom, VNONE);
+            }
+            if rv0.c == irc::SIMD_APPROX_TRUNC && args.len() == 1 && is_vec(ti.mty) && is_vec(self.vty(args[0])) {
+                // Wasm32 fallback: trap-free `trunc_sat`.
+                return self.vec_convert(args[0], self.vty(args[0]), ti.mty, true, dsg, false);
+            }
+            if (rv0.c == irc::SIMD_APPROX_REDUCE_MIN || rv0.c == irc::SIMD_APPROX_REDUCE_MAX) && args.len() == 1 && (ti.mty == T_F32 || ti.mty == T_F64) && is_vec(
+                self.vty(args[0]),
+            ) {
+                let lt = ti.mty;
+                let n = type_bytes(self.vty(args[0]), 8) / type_bytes(lt, 8);
+                let mut cur = Vector::<Value>::with_capacity(n as usize);
+                for k in 0..n {
+                    cur.push(self.inst(O_VEXTRACT, lt, k as u16, args[0], VNONE, VNONE));
+                }
+                let cc = ast::pick(rv0.c == irc::SIMD_APPROX_REDUCE_MIN, C_OLT, C_OGT);
+                let mut h = n / 2;
+                while h > 0 {
+                    for k in 0..h {
+                        let a = cur[k as usize];
+                        let bv = cur[(k + h) as usize];
+                        let cmp = self.inst(O_FCMP, T_I8, cc, a, bv, VNONE);
+                        cur[k as usize] = self.inst(O_SELECT, lt, 0, cmp, a, bv);
+                    }
+                    h /= 2;
+                }
+                return cur[0];
+            }
+            if rv0.c == irc::SIMD_APPROX_SWIZZLE && args.len() == 2 && is_vec(ti.mty) && self.vty(args[0]) == ti.mty {
+                let raw_ok = type_bytes(ti.mty, 8) <= 16 && lane_type(ti.mty) == T_I8 || type_bytes(ti.mty, 8) == 32 && type_bytes(
+                    lane_type(ti.mty),
+                    8,
+                ) == 4;
+                let scode = (irc::OP_SIMD + irc::SIMD_SWIZZLE_ZERO as u32) as u16 | ast::pick(signed, VOP_SIGNED, 0) | ast::pick(
+                    dsg,
+                    VOP_DSIGNED,
+                    0,
+                ) | ast::pick(raw_ok, VOP_UNCHECKED, 0);
+                return self.vop(scode, ti.mty, args[0..2], VNONE);
+            }
         }
         if rv.c == irc::SIMD_COMPRESS_STORE && ti.cls == VC_SCALAR {
             let r = self.compress_chunks(c, args[0..args.len()], code, rt);
@@ -7559,6 +8025,9 @@ extend Lower {
             }
             self.memset0(dst, ti.size);
             return true;
+        }
+        if rv.kind == irc::RV_INTRINSIC && rv.c == irc::IN_SIMD_LOAD_INTERLEAVED {
+            return self.simd_interleaved(c, b, rv, dst, true);
         }
         if rv.kind == irc::RV_INTRINSIC && (rv.c == irc::IN_VOLATILE_LOAD || rv.c == irc::IN_NT_LOAD || rv.c == irc::IN_SIMD_LOAD_NT) {
             let a = self.operand(c, b, b.oper_arg(rv.a as usize));
@@ -8698,6 +9167,9 @@ extend Lower {
             }
             if rv.c == irc::IN_NT_STORE || rv.c == irc::IN_SIMD_STORE_NT {
                 return self.nt_store(c, b, rv);
+            }
+            if rv.c == irc::IN_SIMD_STORE_INTERLEAVED {
+                return self.simd_interleaved(c, b, rv, VNONE, false);
             }
             if rv.c == irc::IN_PREFETCH_READ || rv.c == irc::IN_PREFETCH_WRITE {
                 let a = self.operand(c, b, b.oper_arg(rv.a as usize));

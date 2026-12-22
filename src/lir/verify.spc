@@ -327,7 +327,7 @@ extend Verifier {
         if (b.seed_ret_flags & RET_RANGE) != 0 && (!is_int(rscalar) || b.seed_ret_lo > b.seed_ret_hi) {
             return self.fail_body(name, "retseed range requires an ordered range on an integer return type");
         }
-        if (b.seed_ret_flags & (RET_FLOAT_NONNAN | RET_FLOAT_FINITE | RET_FLOAT_NONNEG | RET_FLOAT_NONEG0)) != 0 && !is_float(
+        if (b.seed_ret_flags & (RET_FLOAT_NONNAN | RET_FLOAT_FINITE | RET_FLOAT_NONNEG | RET_FLOAT_NONEG0)) != 0 && !float_like(
             rscalar,
         ) {
             return self.fail_body(name, "retseed float flags require a float return type");
@@ -882,7 +882,7 @@ extend Verifier {
                     if (es.ret_flags & RET_RANGE) != 0 && !is_int(rscalar) {
                         return self.fail_at(name, b, i as u32, "external summary range disagrees with call return type");
                     }
-                    if (es.ret_flags & (RET_FLOAT_NONNAN | RET_FLOAT_FINITE | RET_FLOAT_NONNEG | RET_FLOAT_NONEG0)) != 0 && !is_float(
+                    if (es.ret_flags & (RET_FLOAT_NONNAN | RET_FLOAT_FINITE | RET_FLOAT_NONNEG | RET_FLOAT_NONEG0)) != 0 && !float_like(
                         rscalar,
                     ) {
                         return self.fail_at(
@@ -931,7 +931,7 @@ extend Verifier {
         // The operations the lowering makes: a lane conversion, a float remainder, a shift by one count,
         // or a SIMD operation. No result: one that writes memory, through operand 0 or at its last.
         let code = (t.aux & VOP_CODE) as u32;
-        let simd = code >= core::OP_SIMD && code < core::OP_CMP_LANES;
+        let simd = core::op_simd_code(code) >= 0;
         let float_rem = code == core::OP_REM && t.b == 2 && is_vec(t.ty) && is_float(lane_type(t.ty));
         let known = simd || float_rem || code == core::OP_CAST || code == core::OP_SHL_SCALAR || code == core::OP_SHR_SCALAR;
         return known && (t.ty != T_NONE || simd && t.b != 0);
@@ -1613,10 +1613,6 @@ const fn sig_valid(b: &Body, s: u32, ptr: u32) bool {
 // An integer or integer vector type.
 const fn int_like(t: u8) bool {
     return is_int(t) || is_vec(t) && is_int(lane_type(t));
-}
-
-const fn float_like(t: u8) bool {
-    return is_float(t) || is_vec(t) && is_float(lane_type(t));
 }
 
 // An integer constant's immediate fits its type.

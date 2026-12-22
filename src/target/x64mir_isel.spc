@@ -1147,9 +1147,9 @@ extend Isel {
         fl: u16,
     ) {
         let clobbers_k1 = switch ms.kind {
-            m::MS_K1_CMP | m::MS_VCMP | m::MS_VOP_MASK | m::MS_VOP_IDIOM => true,
+            m::MS_K1_CMP | m::MS_VCMP | m::MS_VOP_MASK | m::MS_VOP_IDIOM | m::MS_VOP_CHOOSE | m::MS_VCONV => true,
             m::MS_VSEL => (ms.aux & 4) != 0,
-            m::MS_VOP_MASKED_MEM => (ms.aux & 0xFF) <= 1 && (ms.aux >> 9 & 1) == 0,
+            m::MS_VOP_MASKED_MEM => (ms.aux & 0xFF) <= 1 && (ms.aux >> 9 & 1) == 0 || (ms.aux & 0xFF) == 4,
             _ => false,
         };
         if clobbers_k1 {
@@ -8005,6 +8005,32 @@ extend Isel {
                     return;
                 }
             }
+            if vec_in_reg(cfg.cpu, ty) && nb > 16 && (fl && (lt == T_F64 || t.aux == 0 || cfg.cpu.sse41) || !fl && (eb == 2 || cfg.cpu.sse41)) {
+                let ms = m::MirSimd {
+                    kind: m::MS_VINSERT,
+                    ty: ty,
+                    src_ty: lt,
+                    src_ty2: T_NONE,
+                    aux: t.aux,
+                    clob: xsimd::CLOB_V2,
+                    imm0: 0,
+                    imm1: 0,
+                    w_lo: 0,
+                    w_len: 0,
+                };
+                self.emit_simd(
+                    mf,
+                    ms,
+                    nb as u8,
+                    self.inst_vreg[i as usize],
+                    self.use_vreg(t.a),
+                    self.use_vreg(t.b),
+                    m::NO_REG,
+                    m::NO_REG,
+                    m::MIF_FP | m::MIF_EARLY_CLOB,
+                );
+                return;
+            }
             let od = self.vec_dst_slot(cr, cfg, i, ty);
             self.store_vec_to_mem(cfg, mf, t.a, ty, MemOp { base: m::MEM_RSP, idx: m::NO_REG, scale: 0, disp: od }, 0);
             self.store_scalar_lane(self.use_vreg(t.b), od, t.aux, lt, false);
@@ -8142,6 +8168,32 @@ extend Isel {
             );
             return;
         }
+        if vec_in_reg(cfg.cpu, vt) && nb > 16 && (fl || eb >= 2 || cfg.cpu.sse41) {
+            let ms = m::MirSimd {
+                kind: m::MS_VEXTRACT,
+                ty: lt,
+                src_ty: vt,
+                src_ty2: T_NONE,
+                aux: t.aux,
+                clob: xsimd::CLOB_V2,
+                imm0: 0,
+                imm1: 0,
+                w_lo: 0,
+                w_len: 0,
+            };
+            self.emit_simd(
+                mf,
+                ms,
+                eb as u8,
+                self.inst_vreg[i as usize],
+                self.use_vreg(t.a),
+                m::NO_REG,
+                m::NO_REG,
+                m::NO_REG,
+                m::MIF_FP | m::MIF_EARLY_CLOB,
+            );
+            return;
+        }
         let oa = self.vec_to_slot(cr, cfg, mf, t.a, vt);
         let disp = oa + (t.aux as u32 * eb) as i32;
         if fl {
@@ -8194,7 +8246,7 @@ extend Isel {
             );
             return;
         }
-        if (t.op == O_VZIPLO || t.op == O_VZIPHI) && vec_in_reg(cfg.cpu, ty) && nb <= 32 {
+        if (t.op == O_VZIPLO || t.op == O_VZIPHI) && vec_in_reg(cfg.cpu, ty) {
             let sse_tied = !cfg.avx && nb <= 16;
             let ms = m::MirSimd {
                 kind: m::MS_VZIP,
@@ -8202,7 +8254,7 @@ extend Isel {
                 src_ty: ty,
                 src_ty2: T_NONE,
                 aux: (t.op == O_VZIPHI) as u32,
-                clob: ast::pick(sse_tied, 0u64, xsimd::CLOB_V1),
+                clob: ast::pick(nb == 64, xsimd::CLOB_V2, ast::pick(sse_tied, 0u64, xsimd::CLOB_V1)),
                 imm0: 0,
                 imm1: 0,
                 w_lo: 0,
@@ -8284,7 +8336,7 @@ extend Isel {
                 src_ty: ft,
                 src_ty2: T_NONE,
                 aux: t.op as u32 | t.aux as u32 << 8 | is_lm as u32 << 24,
-                clob: xsimd::CLOB_V1 | xsimd::CLOB_G1,
+                clob: xsimd::CLOB_V3 | xsimd::CLOB_G1,
                 imm0: 0,
                 imm1: 0,
                 w_lo: 0,
@@ -8573,14 +8625,15 @@ extend Isel {
         let rule = core::simd_op(c).rule;
         let ty = t.ty;
 
-        if c == core::SIMD_BSWAP && t.b == 1 && is_vec(ty) && type_bytes(ty, 8) == 16 && vec_in_reg(cfg.cpu, ty) {
+        if c == core::SIMD_BSWAP && t.b == 1 && is_vec(ty) && type_bytes(ty, 8) >= 16 && vec_in_reg(cfg.cpu, ty) {
+            let nb = type_bytes(ty, 8);
             let ms = m::MirSimd {
                 kind: m::MS_VOP_IDIOM,
                 ty: ty,
                 src_ty: tys[0],
                 src_ty2: T_NONE,
                 aux: c as u32 | 1u32 << 16,
-                clob: xsimd::CLOB_V1,
+                clob: xsimd::CLOB_V2,
                 imm0: 0,
                 imm1: 0,
                 w_lo: 0,
@@ -8589,7 +8642,7 @@ extend Isel {
             self.emit_simd(
                 mf,
                 ms,
-                16,
+                nb as u8,
                 self.inst_vreg[i as usize],
                 self.use_vreg(ops[0]),
                 m::NO_REG,
@@ -8614,7 +8667,7 @@ extend Isel {
                     src_ty: ty,
                     src_ty2: T_NONE,
                     aux: (pp.arg == lv::PZIP_HI) as u32,
-                    clob: xsimd::CLOB_V1,
+                    clob: ast::pick(nb == 64, xsimd::CLOB_V2, xsimd::CLOB_V1),
                     imm0: 0,
                     imm1: 0,
                     w_lo: 0,
@@ -8667,21 +8720,37 @@ extend Isel {
             let mut s1 = m::NO_REG;
             let mut s2 = m::NO_REG;
             let mut clob: u64 = 0;
-            let need_pshufb1 = pp.kind == lv::PK_DUP && !(eb == 4 || eb == 8 || eb == 2 && nb == 16) || pp.kind == lv::PK_REV && eb < 2 || pp.kind == lv::PK_TBL1 && !(nb == 16 && eb == 4) || pp.kind == lv::PK_ZIP && pp.src == pp.src2;
+            let need_pshufb1 = pp.kind == lv::PK_DUP && nb < 32 && !(eb == 4 || eb == 8 || eb == 2 && nb == 16) || pp.kind == lv::PK_REV && eb < 2 || pp.kind == lv::PK_TBL1 && nb < 32 && !(nb == 16 && eb == 4) || pp.kind == lv::PK_ZIP && pp.src == pp.src2;
             let need_pshufb2 = pp.kind == lv::PK_TBL2 || pp.kind == lv::PK_ZIP && pp.src != pp.src2;
-            if pp.kind == lv::PK_ROT {
+            if pp.kind == lv::PK_DUP && nb >= 32 {
+                clob = xsimd::CLOB_V1;
+            } else if pp.kind == lv::PK_ROT {
                 s1 = if pp.src2 != pp.src {
                     self.use_vreg(ops[pp.src2 as usize])
                 } else {
                     m::NO_REG
                 };
                 clob = xsimd::CLOB_V2;
-            } else if pp.kind == lv::PK_TBL1 && nb == 16 && eb == 4 {
+            } else if pp.kind == lv::PK_TBL1 && (nb == 16 && eb == 4 || nb == 32 && eb == 8) {
                 let mut imm: u32 = 0;
                 for m_i in 0..4u32 {
                     imm |= b.pool[(t.c + 1 + m_i) as usize] % n << 2 * m_i;
                 }
                 imm0 = imm;
+            } else if pp.kind == lv::PK_TBL1 && nb >= 32 {
+                let mut w: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+                for m_i in 0..n {
+                    let j = (b.pool[(t.c + 1 + m_i) as usize] % n) as u64;
+                    let at = m_i * eb;
+                    w[(at / 8) as usize] |= j << (at % 8 * 8) as u64;
+                }
+                w_lo = mf.imm_pool.len() as u32;
+                let nw = (nb / 8) as usize;
+                for wi in 0..nw {
+                    let _ = mf.push_imm(w[wi] as i64);
+                }
+                w_len = nw as u16;
+                clob = xsimd::CLOB_V1;
             } else if need_pshufb1 {
                 let mut w: [u64; 2] = [0x8080808080808080, 0x8080808080808080];
                 for m_i in 0..n {
@@ -8754,7 +8823,7 @@ extend Isel {
         }
         if c == core::SIMD_SWIZZLE_ZERO && t.b == 2 && is_vec(ty) {
             if xsimd::tbl_reg_of(cfg.cpu, b, t) && vec_in_reg(cfg.cpu, ty) {
-                let sm = small_bytes(b, ops[1]);
+                let sm = (t.aux & VOP_UNCHECKED) != 0 || small_bytes(b, ops[1]);
                 let ms = m::MirSimd {
                     kind: m::MS_VOP_IDIOM,
                     ty: ty,
@@ -8837,17 +8906,30 @@ extend Isel {
             return;
         }
         if xsimd::gather_reg_of(cfg.cpu, b, t) {
+            let mut km: u64 = 0;
+            let all_ones = lv::const_of(b, ops[2], &mut km) && trunc_bits(km, lanes(ty)) == trunc_bits(~0u64, lanes(ty));
+            let zfb = all_ones || zero_vec(b, ops[3]);
             let ms = m::MirSimd {
                 kind: m::MS_VOP_MASKED_MEM,
                 ty: ty,
                 src_ty: tys[1],
                 src_ty2: T_NONE,
-                aux: 4,
-                clob: xsimd::CLOB_V2 | xsimd::CLOB_G2,
+                aux: 4u32 | all_ones as u32 << 8 | zfb as u32 << 9,
+                clob: xsimd::CLOB_V3 | xsimd::CLOB_G2,
                 imm0: 0,
                 imm1: 0,
                 w_lo: 0,
                 w_len: 0,
+            };
+            let mask_r = if cfg.cpu.vector != 64 && all_ones {
+                m::NO_REG
+            } else {
+                self.use_vreg(ops[2])
+            };
+            let fb_r = if zfb {
+                m::NO_REG
+            } else {
+                self.use_vreg(ops[3])
             };
             self.emit_simd(
                 mf,
@@ -8856,8 +8938,8 @@ extend Isel {
                 self.inst_vreg[i as usize],
                 self.use_vreg(ops[0]),
                 self.use_vreg(ops[1]),
-                m::NO_REG,
-                m::NO_REG,
+                mask_r,
+                fb_r,
                 m::MIF_FP | m::MIF_VOLATILE | m::MIF_EARLY_CLOB,
             );
             return;
@@ -8920,6 +9002,38 @@ extend Isel {
                     ast::pick(store, m::NO_REG, self.inst_vreg[i as usize]),
                     self.use_vreg(ops[0]),
                     s1_m,
+                    fb,
+                    m::NO_REG,
+                    m::MIF_FP | m::MIF_VOLATILE | m::MIF_EARLY_CLOB,
+                );
+                return;
+            }
+            if xsimd::avx2_masked_reg_of(cfg.cpu, b, t) {
+                let zfb = !store && zero_vec(b, ops[2]);
+                let ms = m::MirSimd {
+                    kind: m::MS_VOP_MASKED_MEM,
+                    ty: ast::pick(store, T_NONE, ty),
+                    src_ty: vt,
+                    src_ty2: T_NONE,
+                    aux: ast::pick(store, 6u32, 5u32) | zfb as u32 << 8,
+                    clob: xsimd::CLOB_V2,
+                    imm0: 0,
+                    imm1: 0,
+                    w_lo: 0,
+                    w_len: 0,
+                };
+                let fb = if zfb {
+                    m::NO_REG
+                } else {
+                    self.use_vreg(ops[2])
+                };
+                self.emit_simd(
+                    mf,
+                    ms,
+                    type_bytes(vt, 8) as u8,
+                    ast::pick(store, m::NO_REG, self.inst_vreg[i as usize]),
+                    self.use_vreg(ops[0]),
+                    self.use_vreg(ops[1]),
                     fb,
                     m::NO_REG,
                     m::MIF_FP | m::MIF_VOLATILE | m::MIF_EARLY_CLOB,
@@ -9165,13 +9279,14 @@ extend Isel {
             return;
         }
         if rule == core::SR_HALF || rule == core::SR_CONCAT {
+            let need_s = c == core::SIMD_CONCAT && !cfg.avx && type_bytes(ty, 8) == 16;
             let ms = m::MirSimd {
                 kind: m::MS_VOP_HALF,
                 ty: ty,
                 src_ty: tys[0],
                 src_ty2: T_NONE,
                 aux: c,
-                clob: 0,
+                clob: ast::pick(need_s, xsimd::CLOB_V1, 0u64),
                 imm0: 0,
                 imm1: 0,
                 w_lo: 0,
@@ -9190,7 +9305,7 @@ extend Isel {
                 s1,
                 m::NO_REG,
                 m::NO_REG,
-                m::MIF_FP,
+                m::MIF_FP | ast::pick(need_s, m::MIF_EARLY_CLOB, 0u16),
             );
             return;
         }

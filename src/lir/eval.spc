@@ -1700,10 +1700,11 @@ extend Eval {
             }
             return true;
         }
-        if code < core::OP_SIMD || code >= core::OP_CMP_LANES {
+        let sc = core::op_simd_code(code);
+        if sc < 0 {
             return self.stop(EV_ERROR, "a vector operation the lowering does not make");
         }
-        let c = (code - core::OP_SIMD) as u8;
+        let c = sc as u8;
         let rule = core::simd_op(c).rule;
         if rule == core::SR_LOAD || rule == core::SR_STORE {
             return self.vmem(t, c, &w, &ty, dst);
@@ -1717,7 +1718,55 @@ extend Eval {
         if rule == core::SR_INDEX || rule == core::SR_RT_INDEX || rule == core::SR_MASKED {
             return self.vrearrange(b, t, c, &w, &ty, dst);
         }
+        if rule == core::SR_WIDEN_HALF || rule == core::SR_DOT4 {
+            return self.vwiden(t, c, sg, dsg, &w, &ty, dst);
+        }
         return self.vlanes(t, c, sg, dsg, &w, &ty, dst);
+    }
+
+    const fn vwiden(self: &mut Self, t: Inst, c: u8, sg: bool, dsg: bool, w: &[u32; 4], ty: &[u8; 4], dst: u32) bool {
+        let rlt = lane_type(t.ty);
+        let rn = lanes(t.ty);
+        let rlb = type_bits(rlt, 8);
+        if c == core::SIMD_DOT4_ADD {
+            let ab = type_bits(lane_type(ty[1]), 8);
+            let bb = type_bits(lane_type(ty[2]), 8);
+            for i in 0..rn {
+                let mut acc = get_lane(&self.vals, w[0], i, rlb);
+                for k in 0..4u32 {
+                    let av = lane_val(get_lane(&self.vals, w[1], 4 * i + k, ab), ab, sg) as u64;
+                    let bv = lane_val(get_lane(&self.vals, w[2], 4 * i + k, bb), bb, dsg) as u64;
+                    acc = acc.wrapping_add(av.wrapping_mul(bv));
+                }
+                set_lane(&mut self.vals, dst, i, rlb, acc);
+            }
+            return true;
+        }
+        let lb = type_bits(lane_type(ty[0]), 8);
+        let off = ast::pick(c == core::SIMD_WIDEN_ADD_HI || c == core::SIMD_WIDEN_MUL_HI, rn, 0u32);
+        for i in 0..rn {
+            let res: u64 = if c == core::SIMD_WIDEN_ADD_LO || c == core::SIMD_WIDEN_ADD_HI {
+                let a = lane_val(get_lane(&self.vals, w[0], off + i, lb), lb, sg) as u64;
+                let bv = lane_val(get_lane(&self.vals, w[1], off + i, lb), lb, sg) as u64;
+                a.wrapping_add(bv)
+            } else if c == core::SIMD_WIDEN_MUL_LO || c == core::SIMD_WIDEN_MUL_HI {
+                let a = lane_val(get_lane(&self.vals, w[0], off + i, lb), lb, sg) as u64;
+                let bv = lane_val(get_lane(&self.vals, w[1], off + i, lb), lb, sg) as u64;
+                a.wrapping_mul(bv)
+            } else if c == core::SIMD_PAIRWISE_ADD_WIDEN {
+                let a0 = lane_val(get_lane(&self.vals, w[0], 2 * i, lb), lb, sg) as u64;
+                let a1 = lane_val(get_lane(&self.vals, w[0], 2 * i + 1, lb), lb, sg) as u64;
+                a0.wrapping_add(a1)
+            } else {
+                let a0 = lane_val(get_lane(&self.vals, w[0], 2 * i, lb), lb, sg) as u64;
+                let b0 = lane_val(get_lane(&self.vals, w[1], 2 * i, lb), lb, sg) as u64;
+                let a1 = lane_val(get_lane(&self.vals, w[0], 2 * i + 1, lb), lb, sg) as u64;
+                let b1 = lane_val(get_lane(&self.vals, w[1], 2 * i + 1, lb), lb, sg) as u64;
+                a0.wrapping_mul(b0).wrapping_add(a1.wrapping_mul(b1))
+            };
+            set_lane(&mut self.vals, dst, i, rlb, res);
+        }
+        return true;
     }
 
     // A conversion of each lane of the vector at word `w` (type `from`) to the result's lane type.
@@ -3242,30 +3291,34 @@ extend Eval {
             }
             return true;
         }
+        let swz2 = c == core::SIMD_SWIZZLE2_ZERO || c == core::SIMD_SWIZZLE2_OOB;
+        let oob = c == core::SIMD_SWIZZLE_OOB || c == core::SIMD_SWIZZLE2_OOB;
+        let iop = ast::pick(swz2, 2usize, 1usize);
         let cnt = if rule == core::SR_INDEX {
             b.pool[t.c as usize]
         } else {
-            lanes(ty[1])
+            lanes(ty[iop])
         };
         let ib = if rule == core::SR_RT_INDEX {
-            type_bits(lane_type(ty[1]), 8)
+            type_bits(lane_type(ty[iop]), 8)
         } else {
             0
         };
+        let lim: u64 = ast::pick(swz2, 2 * n as u64, n);
         let mut bits: u64 = 0;
         for i in 0..cnt {
             let k = if rule == core::SR_INDEX {
                 b.pool[(t.c + 1 + i) as usize] as u64
             } else {
-                get_lane(&self.vals, w[1], i, ib)
+                get_lane(&self.vals, w[iop], i, ib)
             };
-            if c == core::SIMD_SWIZZLE_OOB {
-                bits = bits | ast::pick(k >= n as u64, 1u64, 0) << i as u64;
+            if oob {
+                bits = bits | ast::pick(k >= lim, 1u64, 0) << i as u64;
                 continue;
             }
             let x = if k < n as u64 {
                 get_lane(&self.vals, w[0], k as u32, lb)
-            } else if c == core::SIMD_SHUFFLE && k < 2 * n as u64 {
+            } else if (c == core::SIMD_SHUFFLE || c == core::SIMD_SWIZZLE2_ZERO) && k < 2 * n as u64 {
                 get_lane(&self.vals, w[1], (k - n as u64) as u32, lb)
             } else if c == core::SIMD_SHUFFLE {
                 // Of three vectors (`lir::loops`' groups of every third element).
@@ -3275,7 +3328,7 @@ extend Eval {
             };
             set_lane(&mut self.vals, dst, i, lb, x);
         }
-        if c == core::SIMD_SWIZZLE_OOB {
+        if oob {
             self.put(dst, bits);
         }
         return true;

@@ -35,7 +35,48 @@ pub(package) const F_DOTPROD: usize = 5;
 pub(package) const F_SVE: usize = 14;
 pub(package) const F_SVE2: usize = 15;
 pub(package) const F_AVX: usize = 23;
+pub(package) const F_AVX2: usize = 24;
 pub(package) const F_AVX512F: usize = 31;
+
+/// The native SIMD register width in bits for features `fs` and preferred width `width` (`--simd-width`):
+/// 512 on AVX-512 when `width >= 512`, 256 on AVX2 (and default AVX-512), 128 otherwise.
+pub(package) const fn native_bits(fs: CpuFeatureSet, width: u32) u32 {
+    if has(fs, F_AVX512F) && width >= 512 {
+        return 512;
+    }
+    if has(fs, F_AVX2) || has(fs, F_AVX512F) {
+        return 256;
+    }
+    return 128;
+}
+
+/// Element size in bytes of a `SimdElement` builtin type (`ptr_bytes` is 4 or 8).
+pub(package) const fn simd_elem_bytes(bt: ast::BuiltinType, ptr_bytes: u32) u32 {
+    return switch bt {
+        ast::BuiltinType::BT_I8 | ast::BuiltinType::BT_U8 => 1,
+        ast::BuiltinType::BT_I16 | ast::BuiltinType::BT_U16 => 2,
+        ast::BuiltinType::BT_I32 | ast::BuiltinType::BT_U32 | ast::BuiltinType::BT_F32 => 4,
+        ast::BuiltinType::BT_I64 | ast::BuiltinType::BT_U64 | ast::BuiltinType::BT_F64 => 8,
+        ast::BuiltinType::BT_ISIZE | ast::BuiltinType::BT_USIZE => ptr_bytes,
+        _ => 4,
+    };
+}
+
+/// The native lane count for an element of `elem_bytes` bytes (`1, 2, 4, 8`) under `fs` and `width`:
+/// `native_bits(fs, width) / (8 * elem_bytes)`, clamped to `[2, 64]`.
+pub(package) const fn native_lanes(fs: CpuFeatureSet, width: u32, elem_bytes: u32) u32 {
+    if elem_bytes == 0 {
+        return 2;
+    }
+    let n = native_bits(fs, width) / (8 * elem_bytes);
+    if n < 2 {
+        return 2;
+    }
+    if n > 64 {
+        return 64;
+    }
+    return n;
+}
 
 const NONE: CpuFeatureSet = CpuFeatureSet { w: [0, 0] };
 const NEON: CpuFeatureSet = CpuFeatureSet { w: [8, 0] };

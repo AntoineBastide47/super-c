@@ -2273,7 +2273,7 @@ extend Gen {
                 t.ty,
             ) || self.dot_reg(t) || (t.op == O_VCMP || t.op == O_VEXTRACT) && in_vreg(self.cr.vt(t.a)) || t.op == O_VOP && self.vop_reg(
                 t,
-            ) || self.conv_reg(t) || (t.op == O_LSHR || t.op == O_ASHR || t.op == O_MULHS || t.op == O_MULHU) && is_vec(
+            ) || self.conv_reg(t) || (t.op == O_MUL || t.op == O_LSHR || t.op == O_ASHR || t.op == O_MULHS || t.op == O_MULHU) && is_vec(
                 t.ty,
             ) && in_vreg(t.ty) || t.op == O_BITCAST && in_vreg(t.ty) && in_vreg(self.cr.vt(t.a));
             // An intrinsic's template reads its arguments and writes its result in v registers when the call
@@ -14664,15 +14664,16 @@ const fn movi_imm(k: u64) u32 {
 // sum, or a minimum or maximum of lanes below 8 bytes (of 8-byte ones, a sum of two).
 const fn reduce_in_reg(c: u8, vt: u8, ty: u8) bool {
     let lt = lane_type(vt);
-    if in_vreg(vt) && is_float(lt) && ty == lt && c == core::SIMD_REDUCE_ADD_TREE {
-        return type_bytes(vt, 8) / type_bytes(lt, 8) <= 4;
+    if in_vreg(vt) && is_float(lt) && ty == lt {
+        let fl_op = c == core::SIMD_REDUCE_ADD_TREE || c == core::SIMD_REDUCE_MUL_TREE || c == core::SIMD_REDUCE_MIN_NUM || c == core::SIMD_REDUCE_MAX_NUM || c == core::SIMD_REDUCE_MINIMUM || c == core::SIMD_REDUCE_MAXIMUM;
+        return fl_op && type_bytes(vt, 8) / type_bytes(lt, 8) <= 4;
     }
     if !in_vreg(vt) || is_float(lt) || type_bytes(ty, 8) != type_bytes(lt, 8) {
         return false;
     }
     let eb = type_bytes(lt, 8);
     let n = type_bytes(vt, 8) / eb;
-    return c == core::SIMD_REDUCE_AND || c == core::SIMD_REDUCE_OR || c == core::SIMD_REDUCE_XOR || (c == core::SIMD_REDUCE_ADD || c == core::SIMD_REDUCE_MIN || c == core::SIMD_REDUCE_MAX) && !(eb == 8 && (c != core::SIMD_REDUCE_ADD || n != 2));
+    return c == core::SIMD_REDUCE_AND || c == core::SIMD_REDUCE_OR || c == core::SIMD_REDUCE_XOR || (c == core::SIMD_REDUCE_ADD || c == core::SIMD_REDUCE_MIN || c == core::SIMD_REDUCE_MAX) && !(eb == 8 && n != 2);
 }
 
 // Whether an LDP or STP of two q registers reaches offset `off`: a multiple of 16 within its signed 7-bit
@@ -15189,7 +15190,7 @@ const fn neon_of_simd(c: u8, lt: u8, sg: bool, num: bool, un: &mut bool, fma: &m
     if c == core::SIMD_WRAP_MUL && eb < 8 {
         return a::v3op(false, a::V3_MUL, s, 0, 0, 0);
     }
-    if (c == core::SIMD_SAT_ADD || c == core::SIMD_SAT_SUB) && eb < 8 {
+    if c == core::SIMD_SAT_ADD || c == core::SIMD_SAT_SUB {
         // UQADD, SQADD, UQSUB or SQSUB.
         let opc: u32 = ast::pick(c == core::SIMD_SAT_ADD, 0x01, 0x05);
         return a::v3(false, !sg, s, opc, 0, 0, 0);
@@ -16474,6 +16475,10 @@ extend Gen {
             self.neon_reg(w, i, t.a, y, VNONE, nb);
             return true;
         }
+        if op == O_MUL && in_vreg(t.ty) && lt == T_I64 && nb == 16 {
+            self.mul64_reg(i, t.a, t.b);
+            return true;
+        }
         if (op == O_LSHR || op == O_ASHR) && in_vreg(t.ty) {
             // USHL or SSHL by the negated amounts.
             let s = vsize(type_bytes(lt, 8));
@@ -16628,16 +16633,63 @@ extend Gen {
         return conv_reg_of(self.cr.b(), t);
     }
 
-    // A vector conversion of LIR (O_SEXT .. O_UITOFP on vectors): one NEON instruction in v registers
-    // (`neon_conv`); other vector conversions are lowered in `codegen::vscalar`.
+    // 64-bit lane multiply of `i64x2` vectors `va` and `vb` into `i` via 32-bit partial products.
+    fn mul64_reg(self: &mut Self, i: u32, va: Value, vb: Value) {
+        let rx = (self.vec_use(va, V0 + 30) - V0) as u32;
+        let ry = (self.vec_use(vb, V0 + 31) - V0) as u32;
+        let al = (self.tmp(true) - V0) as u32;
+        let bl = (self.tmp(true) - V0) as u32;
+        let hi = (self.tmp(true) - V0) as u32;
+        let rd = (self.vec_def(i) - V0) as u32;
+        // al = a.lo, bl = b.lo, hi = a.hi * b.lo + b.hi * a.lo, rd = umull(a.lo, b.lo) + (hi << 32).
+        self.emit(a::v2op(false, 0x12, 2, al, rx));
+        self.emit(a::v2op(false, 0x12, 2, bl, ry));
+        self.emit(0x0F208400 | rx << 5 | hi);
+        self.emit(a::v3op(false, a::V3_MUL, 2, hi, hi, bl));
+        self.emit(0x0F208400 | ry << 5 | rd);
+        self.emit(a::v3op(false, 0x12, 2, hi, rd, al));
+        self.emit(0x2EA0C000 | bl << 16 | al << 5 | rd);
+        self.emit(a::v2op(false, 0x33, 2, hi, hi));
+        self.emit(a::v3op(true, a::V3_ADD, 3, rd, rd, hi));
+    }
+
+    // A vector conversion of LIR (O_SEXT .. O_UITOFP on vectors): one NEON instruction (`neon_conv`)
+    // or a two-instruction NEON sequence (`i32/u32 <-> f64`, `f32 -> i64/u64`) in v registers.
     fn vec_convert(self: &mut Self, i: u32, t: Inst) {
         let op = t.op;
         let fl = lane_type(self.cr.vt(t.a));
         let tl = lane_type(t.ty);
-        // The forms between widths read or write the low 8 bytes (Q = 0).
-        let same = type_bytes(fl, 8) == type_bytes(tl, 8);
-        let nb = ast::pick(same, type_bytes(t.ty, 8), 8u32);
-        self.neon_reg(neon_conv(op, fl, tl), i, t.a, VNONE, VNONE, nb);
+        let w = neon_conv(op, fl, tl);
+        if w != NONE {
+            // The forms between widths read or write the low 8 bytes (Q = 0).
+            let same = type_bytes(fl, 8) == type_bytes(tl, 8);
+            let nb = ast::pick(same, type_bytes(t.ty, 8), 8u32);
+            self.neon_reg(w, i, t.a, VNONE, VNONE, nb);
+            return;
+        }
+        let rx = (self.vec_use(t.a, V0 + 30) - V0) as u32;
+        let rd = (self.vec_def(i) - V0) as u32;
+        if (op == O_SITOFP || op == O_UITOFP) && fl == T_I32 && tl == T_F64 {
+            // SXTL/UXTL.2D then SCVTF/UCVTF.2D.
+            let ext = neon_conv(ast::pick(op == O_SITOFP, O_SEXT, O_ZEXT), T_I32, T_I64);
+            let cvt = neon_conv(op, T_I64, T_F64) | 1u32 << 30;
+            self.emit(ext | rx << 5 | rd);
+            self.emit(cvt | rd << 5 | rd);
+        } else if (op == O_FPTOSI || op == O_FPTOUI) && fl == T_F64 && tl == T_I32 {
+            // FCVTZS/FCVTZU.2D then SQXTN/UQXTN.2S (or XTN.2S when unchecked).
+            let cvt = neon_conv(op, T_F64, T_I64) | 1u32 << 30;
+            self.emit(cvt | rx << 5 | rd);
+            let nar = if t.aux == CV_UNCHECKED {
+                a::v2op(false, 0x12, 2, rd, rd)
+            } else {
+                a::v2op(false, ast::pick(op == O_FPTOSI, 0x14u32, 0x34), 2, rd, rd)
+            };
+            self.emit(nar);
+        } else {
+            // FCVTL.2D then FCVTZS/FCVTZU.2D (`f32x2 -> i64x2/u64x2`).
+            self.emit(neon_conv(O_FPEXT, T_F32, T_F64) | rx << 5 | rd);
+            self.emit(neon_conv(op, T_F64, T_I64) | 1u32 << 30 | rd << 5 | rd);
+        }
     }
 
     // A portable vector operation (`O_VOP`), kept by `keeps_vop` for NEON/SVE emission.
@@ -16733,10 +16785,46 @@ extend Gen {
             }
             return;
         }
-        if c == core::SIMD_ABS_DIFF && in_vreg(t.ty) && in_vreg(vt) && eb < 8 {
-            // UABD or SABD.
-            self.neon_reg(a::on(!sg, 0x20000000) | 0x0E207400 | vsize(eb) << 22, i, ops[0], ops[1], VNONE, nb);
+        if c == core::SIMD_ABS_DIFF && in_vreg(t.ty) && in_vreg(vt) && (eb < 8 || nb == 16) {
+            if eb < 8 {
+                // UABD or SABD.
+                self.neon_reg(a::on(!sg, 0x20000000) | 0x0E207400 | vsize(eb) << 22, i, ops[0], ops[1], VNONE, nb);
+                return;
+            }
+            let rx = (self.vec_use(ops[0], V0 + 30) - V0) as u32;
+            let ry = (self.vec_use(ops[1], V0 + 31) - V0) as u32;
+            let m = (self.tmp(true) - V0) as u32;
+            let d1 = (self.tmp(true) - V0) as u32;
+            let d2 = (self.tmp(true) - V0) as u32;
+            let rd = (self.def_step(i) - V0) as u32;
+            self.emit(a::v3op(true, ast::pick(sg, 0x06u32, 0x26), 3, m, rx, ry));
+            self.emit(a::v3op(true, a::V3_SUB, 3, d1, rx, ry));
+            self.emit(a::v2op(true, a::V2_NEG, 3, d2, d1));
+            self.emit(0x6E601C00 | d2 << 16 | d1 << 5 | m);
+            if rd != m {
+                self.emit(a::vmov(true, rd, m));
+            }
             return;
+        }
+        if !fl && eb == 8 && nb == 16 && in_vreg(t.ty) {
+            if c == core::SIMD_WRAP_MUL {
+                self.mul64_reg(i, ops[0], ops[1]);
+                return;
+            }
+            if c == core::SIMD_MIN || c == core::SIMD_MAX {
+                let rx = (self.vec_use(ops[0], V0 + 30) - V0) as u32;
+                let ry = (self.vec_use(ops[1], V0 + 31) - V0) as u32;
+                let m = (self.tmp(true) - V0) as u32;
+                let rd = (self.def_step(i) - V0) as u32;
+                self.emit(a::v3op(true, ast::pick(sg, 0x06u32, 0x26), 3, m, rx, ry));
+                let pick_t = ast::pick(c == core::SIMD_MAX, rx, ry);
+                let pick_f = ast::pick(c == core::SIMD_MAX, ry, rx);
+                self.emit(0x6E601C00 | pick_f << 16 | pick_t << 5 | m);
+                if rd != m {
+                    self.emit(a::vmov(true, rd, m));
+                }
+                return;
+            }
         }
         if (c == core::SIMD_POPCNT || c == core::SIMD_CLZ || c == core::SIMD_BSWAP) && in_vreg(t.ty) && vt == t.ty && bits_in_reg(
             c,
@@ -16784,6 +16872,13 @@ extend Gen {
                 return;
             }
             let _ = self.def_from(i, ops[0], rx);
+            return;
+        }
+        if rule == core::SR_CONCAT && nb == 8 && type_bytes(t.ty, 8) == 16 {
+            let rx = (self.vec_use(ops[0], V0 + 30) - V0) as u32;
+            let ry = (self.vec_use(ops[1], V0 + 31) - V0) as u32;
+            let rd = (self.def_step(i) - V0) as u32;
+            self.emit(0x4EC03800 | ry << 16 | rx << 5 | rd);
             return;
         }
         let mask = rule == core::SR_MASK || rule == core::SR_CHANGED;
@@ -16871,6 +16966,74 @@ extend Gen {
         let nb = type_bytes(vt, 8);
         let mut mc: u64 = 0;
         let known = self.cr.const_of(ops[1], &mut mc);
+        let full: u64 = if n >= 64 {
+            ~0u64
+        } else {
+            (1u64 << n as u64) - 1
+        };
+        if known {
+            mc &= full;
+            if mc == 0 {
+                if !store {
+                    let rv = self.vec_use(ops[2], V0 + 31);
+                    let rd = self.vec_def(i);
+                    if rd != rv {
+                        self.emit(a::vmov(nb == 16, rd - V0, rv - V0));
+                    }
+                }
+                return;
+            }
+            if mc == full {
+                let p = self.reg(ops[0]);
+                let rd = if store {
+                    self.vec_use(ops[2], V0 + 31)
+                } else {
+                    self.vec_def(i)
+                };
+                self.mem(ast::pick(nb == 16, a::M_VQ, a::M_VD), !store, rd, p, 0);
+                return;
+            }
+            let ones = mc.count_ones() as u32;
+            let pb = ones * eb;
+            if mc == (1u64 << ones as u64) - 1 && (pb == 4 || pb == 8 || pb == 12) {
+                let p = self.reg(ops[0]);
+                let rv = self.vec_use(ops[2], V0 + 31);
+                let rd = if store {
+                    rv
+                } else {
+                    let r = self.vec_def(i);
+                    if r != rv {
+                        self.emit(a::vmov(nb == 16, r - V0, rv - V0));
+                    }
+                    r
+                };
+                if pb == 4 {
+                    if store {
+                        self.mem(a::M_VS, false, rd, p, 0);
+                    } else {
+                        self.emit(0x0D408000 | p as u32 << 5 | (rd - V0) as u32);
+                    }
+                    return;
+                }
+                if store {
+                    self.mem(a::M_VD, false, rd, p, 0);
+                } else {
+                    self.emit(0x0D408400 | p as u32 << 5 | (rd - V0) as u32);
+                }
+                if pb == 12 {
+                    let x = self.tmp(false);
+                    let im32: u32 = (2 << 1 | 1) << 2;
+                    if store {
+                        self.emit(0x0E003C00 | im32 << 16 | (rd - V0) as u32 << 5 | x as u32);
+                        self.mem(a::M_W, false, x, p, 8);
+                    } else {
+                        self.mem(a::M_W, true, x, p, 8);
+                        self.emit(0x4E001C00 | im32 << 16 | x as u32 << 5 | (rd - V0) as u32);
+                    }
+                }
+                return;
+            }
+        }
         let act = if known {
             NOREG
         } else {
@@ -17028,16 +17191,55 @@ extend Gen {
         }
         let s = (self.vec_use(v, V0 + 31) - V0) as u32;
         if is_float(lt) {
-            // The sum by halves: of four lanes the high pair (EXT into v30) plus the low one (FADD .2S),
-            // then the two lanes' pairwise sum (FADDP), as of two.
-            let mut p = s;
-            if n == 4 {
-                self.emit(0x6E000000 | s << 16 | 8 << 11 | s << 5 | 30);
-                self.emit(0x0E20D400 | 30 << 16 | s << 5 | 30);
-                p = 30;
-            }
             let rd = (self.def(i) - V0) as u32;
-            self.emit(0x7E30D800 | (eb == 8) as u32 << 22 | p << 5 | rd);
+            if c == core::SIMD_REDUCE_ADD_TREE || c == core::SIMD_REDUCE_MUL_TREE {
+                let mut p = s;
+                if n == 4 {
+                    self.emit(0x6E000000 | s << 16 | 8 << 11 | s << 5 | 30);
+                    if c == core::SIMD_REDUCE_ADD_TREE {
+                        self.emit(0x0E20D400 | 30 << 16 | s << 5 | 30);
+                    } else {
+                        self.emit(a::v3op(false, a::V3_FMUL, 0, 30, s, 30));
+                    }
+                    p = 30;
+                }
+                if c == core::SIMD_REDUCE_ADD_TREE {
+                    self.emit(0x7E30D800 | (eb == 8) as u32 << 22 | p << 5 | rd);
+                } else {
+                    self.emit(0x6E000000 | p << 16 | eb << 11 | p << 5 | 31);
+                    self.emit(a::fp2(eb == 8, a::FP_MUL, rd, p, 31));
+                }
+                return true;
+            }
+            let num = c == core::SIMD_REDUCE_MIN_NUM || c == core::SIMD_REDUCE_MAX_NUM;
+            let min = c == core::SIMD_REDUCE_MIN_NUM || c == core::SIMD_REDUCE_MINIMUM;
+            let mut src = s;
+            if num {
+                // Quiet sNaNs before FMINNMV/FMAXNMV/FMINNMP/FMAXNMP.
+                self.emit(a::v3op(nb == 16, 0x1E, (eb == 8) as u32, 30, s, s));
+                src = 30;
+            }
+            let base: u32 = if n == 4 {
+                ast::pick(num, ast::pick(min, 0x6EB0C800u32, 0x6E30C800), ast::pick(min, 0x6EB0F800u32, 0x6E30F800))
+            } else {
+                ast::pick(num, ast::pick(min, 0x7EB0C800u32, 0x7E30C800), ast::pick(min, 0x7EB0F800u32, 0x7E30F800)) | (eb == 8) as u32 << 22
+            };
+            self.emit(base | src << 5 | rd);
+            return true;
+        }
+        if n == 2 && eb == 8 && c != core::SIMD_REDUCE_ADD {
+            let rd = self.def(i);
+            let t1 = self.tmp(false);
+            self.emit(0x4E083C00 | s << 5 | rd as u32);
+            self.emit(0x4E183C00 | s << 5 | t1 as u32);
+            self.emit(a::addsub_reg(true, 1, true, a::ZR, rd, t1, 0, 0));
+            let cc = if c == core::SIMD_REDUCE_MAX {
+                ast::pick(sg, a::GT, a::HI)
+            } else {
+                ast::pick(sg, a::LT, a::LO)
+            };
+            self.emit(a::csel(true, 0, 0, rd, rd, t1, cc));
+            self.cr.va.index_mut(i as usize).clean = true;
             return true;
         }
         if n == 2 && eb == 8 {
@@ -17353,11 +17555,15 @@ const fn can_mul_const(sf: bool, m: u64) bool {
 }
 
 const fn conv_reg_of(b: &Body, t: Inst) bool {
-    return is_vec(t.ty) && t.op >= O_SEXT && t.op <= O_UITOFP && in_vreg(t.ty) && in_vreg(b.type_of(t.a)) && neon_conv(
-        t.op,
-        lane_type(b.type_of(t.a)),
-        lane_type(t.ty),
-    ) != NONE;
+    if !is_vec(t.ty) || t.op < O_SEXT || t.op > O_UITOFP || !in_vreg(t.ty) || !in_vreg(b.type_of(t.a)) {
+        return false;
+    }
+    let fl = lane_type(b.type_of(t.a));
+    let tl = lane_type(t.ty);
+    if neon_conv(t.op, fl, tl) != NONE {
+        return true;
+    }
+    return (t.op == O_SITOFP || t.op == O_UITOFP) && fl == T_I32 && tl == T_F64 || (t.op == O_FPTOSI || t.op == O_FPTOUI) && (fl == T_F64 && tl == T_I32 || fl == T_F32 && tl == T_I64);
 }
 
 const fn tbl_swizzle_of(b: &Body, t: Inst) bool {
@@ -17395,6 +17601,9 @@ const fn vop_reg_of(b: &Body, t: Inst) bool {
     if rule == core::SR_HALF {
         return type_bytes(t0, 8) == 16 && type_bytes(t.ty, 8) == 8;
     }
+    if rule == core::SR_CONCAT {
+        return t.b == 2 && type_bytes(t0, 8) == 8 && type_bytes(t.ty, 8) == 16 && b.type_of(b.pool[(t.a + 1) as usize]) == t0;
+    }
     if c == core::SIMD_GATHER_UNCHECKED {
         return Gen::gather_reg(b, t);
     }
@@ -17402,7 +17611,10 @@ const fn vop_reg_of(b: &Body, t: Inst) bool {
         return Gen::masked_reg(b, t);
     }
     if c == core::SIMD_ABS_DIFF {
-        return in_vreg(t.ty) && in_vreg(t0) && type_bytes(lane_type(t0), 8) < 8;
+        return in_vreg(t.ty) && in_vreg(t0) && (type_bytes(lane_type(t0), 8) < 8 || type_bytes(t0, 8) == 16);
+    }
+    if !is_float(lane_type(t0)) && type_bytes(lane_type(t0), 8) == 8 && type_bytes(t.ty, 8) == 16 && in_vreg(t.ty) && (c == core::SIMD_WRAP_MUL || c == core::SIMD_MIN || c == core::SIMD_MAX) {
+        return true;
     }
     if c == core::SIMD_POPCNT || c == core::SIMD_CLZ || c == core::SIMD_BSWAP {
         return in_vreg(t.ty) && t0 == t.ty && bits_in_reg(c, type_bytes(lane_type(t0), 8));

@@ -995,6 +995,18 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
             ws(s, i);
             return parse_list(s, i, k - t::K::L2B + 2, 1, &mut v[at]);
         },
+        t::K::L2H | t::K::L3H | t::K::L4H => {
+            ws(s, i);
+            return parse_list(s, i, k - t::K::L2H + 2, 3, &mut v[at]);
+        },
+        t::K::L2S | t::K::L3S | t::K::L4S => {
+            ws(s, i);
+            return parse_list(s, i, k - t::K::L2S + 2, 5, &mut v[at]);
+        },
+        t::K::L2D | t::K::L3D | t::K::L4D => {
+            ws(s, i);
+            return parse_list(s, i, k - t::K::L2D + 2, 7, &mut v[at]);
+        },
         t::K::T1B | t::K::T2B | t::K::T3B | t::K::T4B => {
             ws(s, i);
             return parse_list(s, i, k - t::K::T1B + 1, 1, &mut v[at]);
@@ -2008,18 +2020,24 @@ fn print_kind(r: t::Row, q: u32, x: bool, k: u8, v: &t::Vals, at: usize, has_sp:
             };
             o.format_into("{{ v{}.{} }}[{}]", a, el, v[at + 1]);
         },
-        t::K::L2B | t::K::L3B | t::K::L4B | t::K::T1B | t::K::T2B | t::K::T3B | t::K::T4B => {
-            let n = if k >= t::K::T1B {
-                k - t::K::T1B + 1
+        t::K::L2B | t::K::L3B | t::K::L4B | t::K::L2H | t::K::L3H | t::K::L4H | t::K::L2S | t::K::L3S | t::K::L4S | t::K::L2D | t::K::L3D | t::K::L4D | t::K::T1B | t::K::T2B | t::K::T3B | t::K::T4B => {
+            let (n, suf) = if k >= t::K::L2D {
+                (k - t::K::L2D + 2, "2d")
+            } else if k >= t::K::L2S {
+                (k - t::K::L2S + 2, "4s")
+            } else if k >= t::K::L2H {
+                (k - t::K::L2H + 2, "8h")
+            } else if k >= t::K::T1B {
+                (k - t::K::T1B + 1, "16b")
             } else {
-                k - t::K::L2B + 2
+                (k - t::K::L2B + 2, "16b")
             };
             o.push_str("{ ");
             for q in 0..n {
                 if q > 0 {
                     o.push_str(", ");
                 }
-                o.format_into("v{}.16b", (a + q as i64) % 32);
+                o.format_into("v{}.{}", (a + q as i64) % 32, suf);
             }
             o.push_str(" }");
         },

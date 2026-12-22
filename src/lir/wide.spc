@@ -516,9 +516,11 @@ extend Wide {
             self.at[i as usize] = first;
             return true;
         }
-        if op == O_FPEXT && wd && lane_type(ft) == T_F32 && (ws || fb == self.rb) {
-            // f32 lanes to f64 ones: each register of them, its low and high halves (`low_half`,
-            // `high_half`) extended, two parts.
+        if (op == O_FPEXT && lane_type(ft) == T_F32 || (op == O_SITOFP || op == O_UITOFP) && lane_type(ft) == T_I32 && lane_type(
+            t.ty,
+        ) == T_F64) && wd && (ws || fb == self.rb) {
+            // 4-byte lanes to f64 ones: each register of them, its low and high halves (`low_half`,
+            // `high_half`) converted, two parts.
             let mut src = Vector::<Value>::new();
             if ws {
                 self.parts_of(b, out, i, t.a);
@@ -526,17 +528,41 @@ extend Wide {
             } else {
                 src.push(self.whole(b, out, i, t.a));
             }
-            let ht = vec_type(T_F32, self.rb / 8);
+            let ht = vec_type(lane_type(ft), self.rb / 8);
             let pt = vec_type(T_F64, self.rb / 8);
             for k in 0..src.len() {
                 for c in [core::SIMD_LOW_HALF, core::SIMD_HIGH_HALF] {
                     let one = out.pool_list([src[k]]);
                     let code = (core::OP_SIMD + c as u32) as u16;
                     let h = rb::bin_aux(b, out, i, O_VOP, ht, code, one, 1);
-                    self.parts.push(rb::un(b, out, i, O_FPEXT, pt, h));
+                    self.parts.push(rb::un(b, out, i, op, pt, h));
                 }
             }
             self.at[i as usize] = first;
+            return true;
+        }
+        if (op == O_FPTRUNC || (op == O_FPTOSI || op == O_FPTOUI) && lane_type(ft) == T_F64 && lane_type(t.ty) == T_I32) && ws && (wd || tb == self.rb) {
+            self.parts_of(b, out, i, t.a);
+            let mut cur = Vector::<Value>::with_capacity(self.tmp.len());
+            cur.extend_copy(&self.tmp);
+            let tl = lane_type(t.ty);
+            let ht = vec_type(tl, self.rb / 8);
+            let pt = ast::pick(wd, self.part_type(t.ty), t.ty);
+            let cat = (core::OP_SIMD + core::SIMD_CONCAT as u32) as u16;
+            for k in 0..cur.len() / 2 {
+                let lo = rb::un_aux(b, out, i, op, ht, t.aux, cur[2 * k]);
+                let hi = rb::un_aux(b, out, i, op, ht, t.aux, cur[2 * k + 1]);
+                let pair = out.pool_list([lo, hi]);
+                let p = rb::bin_aux(b, out, i, O_VOP, pt, cat, pair, 2);
+                if wd {
+                    self.parts.push(p);
+                } else {
+                    self.val[i as usize] = p;
+                }
+            }
+            if wd {
+                self.at[i as usize] = first;
+            }
             return true;
         }
         if op == O_TRUNC && ws && (wd || tb == self.rb) && (fb == 2 * tb || fb == 4 * tb) {

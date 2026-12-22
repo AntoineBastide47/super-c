@@ -7927,7 +7927,30 @@ extend Gen {
             self.vget(t.a);
             self.sop(0x5E);
         } else if op == O_SITOFP || op == O_UITOFP {
-            if te == 8 {
+            if te == 8 && fe == 8 {
+                // Exact 64-bit integer to f64 via 32-bit magic-exponent split (single rounding).
+                let x = self.vlocal(t.a);
+                // hi = ((x >> 32) ^ (sg ? 0x80000000 : 0)) | 0x4530000000000000 - bias.
+                self.c.local(w::LOCAL_GET, x);
+                self.c.i32_const(32);
+                self.sop(V_SHL[3] + 2);
+                if sg {
+                    self.vconst(0x0000000080000000, 0x0000000080000000);
+                    self.sop(0x51);
+                }
+                self.vconst(0x4530000000000000, 0x4530000000000000);
+                self.sop(0x50);
+                let bias: u64 = ast::pick(sg, 0x4530000080100000u64, 0x4530000000100000);
+                self.vconst(bias, bias);
+                self.sop(0xF1); // f64x2.sub
+                // lo = (x & 0xFFFFFFFF) | 0x4330000000000000.
+                self.c.local(w::LOCAL_GET, x);
+                self.vconst(0x00000000FFFFFFFF, 0x00000000FFFFFFFF);
+                self.sop(0x4E);
+                self.vconst(0x4330000000000000, 0x4330000000000000);
+                self.sop(0x50);
+                self.sop(0xF0); // f64x2.add
+            } else if te == 8 {
                 self.vget(t.a);
                 self.sop(ast::pick(sg, 0xFEu32, 0xFF));
             } else {
@@ -7965,12 +7988,12 @@ extend Gen {
     }
 
     const fn vop_form(self: &Self, t: Inst) bool {
-        return vop_form_of(self.b(), t);
+        return vop_form_of(self.p().cpu_of(self.b()), self.b(), t);
     }
 
-    // Masked pointer access `t` of `mask_v128` into instruction `i`, no lane tested: every lane by
-    // `v128.load` or `v128.store`; else per active lane `v128.load<bits>_lane` onto the fallback vector,
-    // or `v128.store<bits>_lane`.
+    // Masked pointer access `t` of `mask_v128` into instruction `i`: constant full mask uses `v128.load`/`store`;
+    // constant contiguous 4/8/12-byte prefixes use `load/store64_lane` & `32_lane`; general constant or dynamic
+    // masks use per-lane `v128.load/store<bits>_lane` (guarded by `if` when dynamic).
     fn vmask_reg(self: &mut Self, i: u32, t: Inst) {
         let b = self.b();
         let store = (t.aux & VOP_CODE) as u32 == core::OP_SIMD + core::SIMD_STORE_MASKED_PTR as u32;
@@ -7978,48 +8001,153 @@ extend Gen {
         let vt = self.vt(vv);
         let n = lanes(vt);
         let eb = type_bytes(lane_type(vt), 4);
+        let nb = type_bytes(vt, 4);
         let lane = log2u(eb);
+        let mv = b.pool[t.a as usize + 1];
         let mut km: u64 = 0;
-        let _ = self.const_of(b.pool[t.a as usize + 1], &mut km);
-        km = trunc_to(km, n);
-        let every = km == trunc_to(~0u64, n);
+        let known = self.const_of(mv, &mut km);
+        let full = trunc_to(~0u64, n);
         let p = self.tmp(w::I32);
         self.get(b.pool[t.a as usize]);
         self.c.local(w::LOCAL_SET, p);
+        if known {
+            km = trunc_to(km, n);
+            let every = km == full;
+            let ones = km.count_ones() as u32;
+            let pb = ones * eb;
+            let prefix = km != 0 && !every && km == (1u64 << ones as u64) - 1 && (pb == 4 || pb == 8 || pb == 12);
+            if store {
+                if km == 0 {
+                    return;
+                }
+                let l = self.vlocal(vv);
+                if every && nb == 16 {
+                    self.c.local(w::LOCAL_GET, p);
+                    self.c.local(w::LOCAL_GET, l);
+                    self.sop(w::V128_STORE);
+                    self.c.memarg(0, 0);
+                    return;
+                }
+                if every && nb == 8 || prefix && (pb == 8 || pb == 12) {
+                    self.c.local(w::LOCAL_GET, p);
+                    self.c.local(w::LOCAL_GET, l);
+                    self.sop(0x58 + 3);
+                    self.c.memarg(0, 0);
+                    self.c.byte(0);
+                    if prefix && pb == 12 {
+                        self.c.local(w::LOCAL_GET, p);
+                        self.c.local(w::LOCAL_GET, l);
+                        self.sop(0x58 + 2);
+                        self.c.memarg(0, 8);
+                        self.c.byte(2);
+                    }
+                    return;
+                }
+                if prefix && pb == 4 {
+                    self.c.local(w::LOCAL_GET, p);
+                    self.c.local(w::LOCAL_GET, l);
+                    self.sop(0x58 + 2);
+                    self.c.memarg(0, 0);
+                    self.c.byte(0);
+                    return;
+                }
+                for k in 0..n {
+                    if (km >> k as u64 & 1) == 0 {
+                        continue;
+                    }
+                    self.c.local(w::LOCAL_GET, p);
+                    self.c.local(w::LOCAL_GET, l);
+                    self.sop(0x58 + lane);
+                    self.c.memarg(0, k * eb);
+                    self.c.byte(k as u8);
+                }
+                return;
+            }
+            self.vpre(i);
+            if km == 0 {
+                self.vget(vv);
+            } else if every && nb == 16 {
+                self.c.local(w::LOCAL_GET, p);
+                self.sop(w::V128_LOAD);
+                self.c.memarg(0, 0);
+            } else if every && nb == 8 || prefix && (pb == 8 || pb == 12) {
+                if prefix && pb == 12 {
+                    self.c.local(w::LOCAL_GET, p);
+                }
+                self.c.local(w::LOCAL_GET, p);
+                self.vget(vv);
+                self.sop(0x54 + 3);
+                self.c.memarg(0, 0);
+                self.c.byte(0);
+                if prefix && pb == 12 {
+                    self.sop(0x54 + 2);
+                    self.c.memarg(0, 8);
+                    self.c.byte(2);
+                }
+            } else if prefix && pb == 4 {
+                self.c.local(w::LOCAL_GET, p);
+                self.vget(vv);
+                self.sop(0x54 + 2);
+                self.c.memarg(0, 0);
+                self.c.byte(0);
+            } else {
+                for _ in 0..ones {
+                    self.c.local(w::LOCAL_GET, p);
+                }
+                self.vget(vv);
+                for k in 0..n {
+                    if (km >> k as u64 & 1) != 0 {
+                        self.sop(0x54 + lane);
+                        self.c.memarg(0, k * eb);
+                        self.c.byte(k as u8);
+                    }
+                }
+            }
+            self.vpost(i);
+            return;
+        }
+        let m = self.tmp(w::I32);
+        self.get(mv);
+        if self.vt(mv) == T_I64 {
+            self.c.op(w::I32_WRAP_I64);
+        }
+        self.c.local(w::LOCAL_SET, m);
         if store {
             let l = self.vlocal(vv);
             for k in 0..n {
-                if (km >> k as u64 & 1) == 0 || every && k != 0 {
-                    continue;
-                }
+                self.c.local(w::LOCAL_GET, m);
+                self.c.i32_const((1u32 << k) as i32);
+                self.c.op(w::I32_AND);
+                self.c.op(w::IF);
+                self.c.op(w::BLOCK_EMPTY);
                 self.c.local(w::LOCAL_GET, p);
                 self.c.local(w::LOCAL_GET, l);
-                self.sop(ast::pick(every, w::V128_STORE, 0x58 + lane));
+                self.sop(0x58 + lane);
                 self.c.memarg(0, k * eb);
-                if !every {
-                    self.c.byte(k as u8);
-                }
+                self.c.byte(k as u8);
+                self.c.op(w::END);
             }
             return;
         }
         self.vpre(i);
-        if every {
+        let acc = self.tmp(w::V128);
+        self.vget(vv);
+        self.c.local(w::LOCAL_SET, acc);
+        for k in 0..n {
+            self.c.local(w::LOCAL_GET, m);
+            self.c.i32_const((1u32 << k) as i32);
+            self.c.op(w::I32_AND);
+            self.c.op(w::IF);
+            self.c.op(w::BLOCK_EMPTY);
             self.c.local(w::LOCAL_GET, p);
-            self.sop(w::V128_LOAD);
-            self.c.memarg(0, 0);
-        } else {
-            for _ in 0..km.count_ones() {
-                self.c.local(w::LOCAL_GET, p);
-            }
-            self.vget(vv);
-            for k in 0..n {
-                if (km >> k as u64 & 1) != 0 {
-                    self.sop(0x54 + lane);
-                    self.c.memarg(0, k * eb);
-                    self.c.byte(k as u8);
-                }
-            }
+            self.c.local(w::LOCAL_GET, acc);
+            self.sop(0x54 + lane);
+            self.c.memarg(0, k * eb);
+            self.c.byte(k as u8);
+            self.c.local(w::LOCAL_SET, acc);
+            self.c.op(w::END);
         }
+        self.c.local(w::LOCAL_GET, acc);
         self.vpost(i);
     }
 
@@ -8119,6 +8247,38 @@ extend Gen {
             }
         } else if rule == core::SR_BITCAST {
             self.vget(a);
+        } else if rule == core::SR_HALF {
+            if c == core::SIMD_LOW_HALF {
+                self.vget(a);
+            } else {
+                let hb = type_bytes(t.ty, 4);
+                let mut idx: [u8; 16] = [0; 16];
+                for j in 0..16u32 {
+                    idx[j as usize] = ast::pick(j < hb, hb + j, 0) as u8;
+                }
+                self.vget_one(a);
+                self.shuffle(&idx);
+            }
+        } else if rule == core::SR_CONCAT {
+            let hb = type_bytes(self.vt(a), 4);
+            let mut idx: [u8; 16] = [0; 16];
+            for j in 0..16u32 {
+                idx[j as usize] = if j < hb {
+                    j as u8
+                } else if j < 2 * hb {
+                    (16 + j - hb) as u8
+                } else {
+                    0
+                };
+            }
+            self.vget(a);
+            self.vget(b.pool[t.a as usize + 1]);
+            self.shuffle(&idx);
+        } else if c == core::SIMD_FMA {
+            self.vget(a);
+            self.vget(b.pool[t.a as usize + 1]);
+            self.vget(b.pool[t.a as usize + 2]);
+            self.sop(ast::pick(lt == T_F64, 0x107u32, 0x105));
         } else if c == core::SIMD_BSWAP {
             // Byte j of a lane from byte eb - 1 - j.
             let eb = type_bytes(lt, 4);
@@ -8130,7 +8290,7 @@ extend Gen {
             self.shuffle(&idx);
         } else if c == core::SIMD_POPCNT {
             // Per byte, then sums of pairs up to the lane: `i16x8.extadd_pairwise_i8x16_u`,
-            // `i32x4.extadd_pairwise_i16x8_u`.
+            // `i32x4.extadd_pairwise_i16x8_u`, and low+high 32-bit halves for 64-bit lanes.
             let eb = type_bytes(lt, 4);
             self.vget(a);
             self.sop(w::I8X16_POPCNT);
@@ -8139,6 +8299,16 @@ extend Gen {
             }
             if eb >= 4 {
                 self.sop(w::I32X4_EXTADD_PAIRWISE_I16X8_U);
+            }
+            if eb == 8 {
+                let x = self.tmp(w::V128);
+                self.c.local(w::LOCAL_TEE, x);
+                self.vconst(0x00000000FFFFFFFF, 0x00000000FFFFFFFF);
+                self.sop(0x4E);
+                self.c.local(w::LOCAL_GET, x);
+                self.c.i32_const(32);
+                self.sop(V_SHL[3] + 2);
+                self.sop(V_ADD[3]);
             }
         } else {
             let y = if t.b == 2 {
@@ -8172,6 +8342,22 @@ extend Gen {
             } else {
                 self.int_minmax(x, z, lt, sg, c == core::SIMD_MAX);
             }
+            return;
+        }
+        if !is_float(lt) && c == core::SIMD_WRAP_MUL && k == 0 {
+            let x = self.vlocal(a);
+            let z = self.vlocal(y);
+            self.c.local(w::LOCAL_GET, x);
+            self.c.local(w::LOCAL_GET, z);
+            self.sop(V_EXTMUL[0] + 2);
+            self.c.local(w::LOCAL_GET, x);
+            self.c.local(w::LOCAL_GET, z);
+            self.sop(V_EXTMUL[0] + 3);
+            let mut idx: [u8; 16] = [0; 16];
+            for j in 0..16u32 {
+                idx[j as usize] = (2 * j) as u8;
+            }
+            self.shuffle(&idx);
             return;
         }
         self.vget(a);
@@ -8498,7 +8684,7 @@ pub(package) const fn keeps_vop(cpu: Cpu, b: &Body, _i: u32, t: Inst) bool {
         return false;
     }
     if t.op == O_VOP {
-        return vop_form_of(b, t);
+        return vop_form_of(cpu, b, t);
     }
     return conv_form_of(b, t);
 }
@@ -8522,7 +8708,7 @@ const fn conv_form_of(b: &Body, t: Inst) bool {
         return false;
     }
     if op == O_SITOFP || op == O_UITOFP {
-        return te == 4 && fe <= 4 || te == 8 && fe == 4;
+        return te == 4 && fe <= 4 || te == 8 && (fe == 4 || fe == 8);
     }
     if op == O_FPTOSI || op == O_FPTOUI {
         return te == 4 && (fe == 4 || fe == 8);
@@ -8550,19 +8736,15 @@ const fn cast_inst_of(b: &Body, t: Inst) Inst {
 }
 
 const fn mask_v128_of(b: &Body, t: Inst) bool {
-    let mut km: u64 = 0;
-    if t.b != 3 || t.c != VNONE || !lv::const_of(b, b.pool[t.a as usize + 1], &mut km) {
+    if t.b != 3 || t.c != VNONE {
         return false;
     }
     let vt = b.type_of(b.pool[t.a as usize + 2]);
-    if !vfit(vt) || type_bytes(vt, 4) != 16 {
-        return false;
-    }
-    km = trunc_to(km, lanes(vt));
-    return km == trunc_to(~0u64, lanes(vt)) || km.count_ones() <= 4;
+    let nb = type_bytes(vt, 4);
+    return vfit(vt) && (nb == 16 || nb == 8);
 }
 
-const fn vop_form_of(b: &Body, t: Inst) bool {
+const fn vop_form_of(cpu: Cpu, b: &Body, t: Inst) bool {
     let code = (t.aux & VOP_CODE) as u32;
     if t.b == 0 {
         return false;
@@ -8605,6 +8787,15 @@ const fn vop_form_of(b: &Body, t: Inst) bool {
     if rule == core::SR_BITCAST {
         return vfit(t.ty) && type_bytes(t.ty, 4) == type_bytes(t0, 4);
     }
+    if rule == core::SR_HALF {
+        return t.b == 1 && vfit(t.ty) && type_bytes(t0, 4) == 2 * type_bytes(t.ty, 4);
+    }
+    if rule == core::SR_CONCAT {
+        return t.b == 2 && vfit(t.ty) && b.type_of(b.pool[t.a as usize + 1]) == t0 && type_bytes(t.ty, 4) == 2 * type_bytes(
+            t0,
+            4,
+        );
+    }
     let lt = lane_type(t0);
     let fl = is_float(lt);
     if rule == core::SR_REDUCE {
@@ -8613,15 +8804,17 @@ const fn vop_form_of(b: &Body, t: Inst) bool {
         let any = c == core::SIMD_REDUCE_ADD || c == core::SIMD_REDUCE_ADD_ORD || c >= core::SIMD_REDUCE_AND && c <= core::SIMD_REDUCE_XOR || c == core::SIMD_REDUCE_MIN || c == core::SIMD_REDUCE_MAX;
         return t.ty == lt && t.b == 1 && (tree || !fl && (any || mul && lt != T_I8));
     }
-    if rule != core::SR_VEC && c != core::SIMD_ABS_DIFF || t.ty != t0 || t.b == 2 && b.type_of(b.pool[t.a as usize + 1]) != t0 || t.b > 2 {
+    if rule != core::SR_VEC && c != core::SIMD_ABS_DIFF || t.ty != t0 || t.b >= 2 && b.type_of(b.pool[t.a as usize + 1]) != t0 || t.b > 3 || t.b == 3 && (c != core::SIMD_FMA || b.type_of(
+        b.pool[t.a as usize + 2],
+    ) != t0) {
         return false;
     }
     if fl {
-        return c == core::SIMD_MIN || c == core::SIMD_MAX || c == core::SIMD_MINIMUM || c == core::SIMD_MAXIMUM || c == core::SIMD_ABS || c >= core::SIMD_SQRT && c <= core::SIMD_ROUND_EVEN;
+        return c == core::SIMD_MIN || c == core::SIMD_MAX || c == core::SIMD_MINIMUM || c == core::SIMD_MAXIMUM || c == core::SIMD_ABS || c >= core::SIMD_SQRT && c <= core::SIMD_ROUND_EVEN || c == core::SIMD_FMA && cpu.relaxed;
     }
     let eb = type_bytes(lt, 4);
-    if t.b == 1 && (c == core::SIMD_POPCNT && eb <= 4 || c == core::SIMD_BSWAP && eb > 1) {
+    if t.b == 1 && (c == core::SIMD_POPCNT && eb <= 8 || c == core::SIMD_BSWAP && eb > 1) {
         return true;
     }
-    return c == core::SIMD_WRAP_ADD || c == core::SIMD_WRAP_SUB || c == core::SIMD_WRAP_NEG || c == core::SIMD_WRAP_MUL && eb > 1 || c == core::SIMD_MIN || c == core::SIMD_MAX || c == core::SIMD_WRAP_ABS || c == core::SIMD_ABS && (t.aux & VOP_SIGNED) == 0 || (c == core::SIMD_SAT_ADD || c == core::SIMD_SAT_SUB) && eb <= 2 || c == core::SIMD_ABS_DIFF && eb <= 4;
+    return c == core::SIMD_WRAP_ADD || c == core::SIMD_WRAP_SUB || c == core::SIMD_WRAP_NEG || c == core::SIMD_WRAP_MUL || c == core::SIMD_MIN || c == core::SIMD_MAX || c == core::SIMD_WRAP_ABS || c == core::SIMD_ABS && (t.aux & VOP_SIGNED) == 0 || (c == core::SIMD_SAT_ADD || c == core::SIMD_SAT_SUB) && eb <= 2 || c == core::SIMD_ABS_DIFF && eb <= 8;
 }

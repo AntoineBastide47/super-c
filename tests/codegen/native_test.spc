@@ -26682,15 +26682,15 @@ b0(v0: ptr, v1: ptr):
     }
     assert_eq(gathers[0], 0);
     assert_eq(gathers[1], 3);
-    // arm64: lane 0 of a masked access loads and stores at the pointer itself (LD1 and ST1 of one 4-byte
-    // lane), with no general register between.
+    // arm64: lane 0 of a masked load uses LD1 of one 4-byte lane at the pointer itself, and a
+    // contiguous prefix masked store (8/12 bytes) uses STR d at offset 0, with no general register between.
     let mut a64 = Vector::<u8>::new();
     assert(
         object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut a64),
         "the arm64 object",
     );
     assert(elf_text_count(&a64, 0xFFFFFC00, 0x0D408000) != 0, "LD1 of lane 0");
-    assert(elf_text_count(&a64, 0xFFFFFC00, 0x0D008000) != 0, "ST1 of lane 0");
+    assert(elf_text_count(&a64, 0xFFFFFC00, 0xFD000000) != 0, "STR d of prefix lanes");
     if !cli::has_cc() {
         return; // a C driver links it
     }

@@ -12692,7 +12692,7 @@ pub(package) const fn classify_perm(b: &Body, t: Inst) PermPlan {
     let n = lanes(t.ty);
     let nb = type_bytes(t.ty, 8);
     let eb = type_bytes(lane_type(t.ty), 8);
-    if n < 2 || nb != 8 && nb != 16 && nb != 32 || b.pool[t.c as usize] != n {
+    if n < 2 || nb != 8 && nb != 16 && nb != 32 && nb != 64 || b.pool[t.c as usize] != n {
         return none;
     }
     for o in 0..t.b {
@@ -12779,7 +12779,7 @@ pub(package) const fn classify_perm(b: &Body, t: Inst) PermPlan {
             return PermPlan { kind: PK_ROT, src: s0 as u8, src2: s1 as u8, arg: l0 * eb };
         }
     }
-    if nb == 8 || nb == 16 {
+    if nb == 8 || nb == 16 || nb == 32 || nb == 64 {
         let half = n / 2;
         let z1 = b.pool[(t.c + 2) as usize] / n;
         let mut zlo = true;
@@ -12814,7 +12814,9 @@ pub(package) const fn classify_perm(b: &Body, t: Inst) PermPlan {
         if same_op {
             return PermPlan { kind: PK_TBL1, src: s0 as u8, src2: 0, arg: 0 };
         }
-        return PermPlan { kind: PK_TBL2, src: 0, src2: 0, arg: 0 };
+        if nb == 8 || nb == 16 {
+            return PermPlan { kind: PK_TBL2, src: 0, src2: 0, arg: 0 };
+        }
     }
     return none;
 }

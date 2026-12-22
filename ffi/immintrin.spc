@@ -383,6 +383,14 @@ extern "C" "immintrin.h" {
     @unsafe(safe)
     pub fn _mm256_fmadd_ps(a: __m256, b: __m256, c: __m256) __m256;
     @arch(x86_64)
+    @target_feature([cpu::Feature::Fma])
+    @unsafe(safe)
+    pub fn _mm256_fmsub_pd(a: __m256d, b: __m256d, c: __m256d) __m256d;
+    @arch(x86_64)
+    @target_feature([cpu::Feature::Fma])
+    @unsafe(safe)
+    pub fn _mm256_fmsub_ps(a: __m256, b: __m256, c: __m256) __m256;
+    @arch(x86_64)
     @target_feature([cpu::Feature::Avx])
     @reads(p, 32)
     pub fn _mm256_loadu_pd(p: *const f64) __m256d;
@@ -733,6 +741,10 @@ extern "C" "immintrin.h" {
     @unsafe(safe)
     pub fn _mm256_popcnt_epi8(a: __m256i) __m256i;
     @arch(x86_64)
+    @target_feature([cpu::Feature::Avx])
+    @unsafe(safe)
+    pub fn _mm256_rcp_ps(a: __m256) __m256;
+    @arch(x86_64)
     @target_feature([cpu::Feature::Avx512vl])
     @unsafe(safe)
     pub fn _mm256_rolv_epi32(a: __m256i, b: __m256i) __m256i;
@@ -754,6 +766,10 @@ extern "C" "immintrin.h" {
     @arch(x86_64)
     @target_feature([cpu::Feature::Avx])
     pub fn _mm256_round_ps(a: __m256, b: i32) __m256;
+    @arch(x86_64)
+    @target_feature([cpu::Feature::Avx])
+    @unsafe(safe)
+    pub fn _mm256_rsqrt_ps(a: __m256) __m256;
     @arch(x86_64)
     @target_feature([cpu::Feature::Avx2])
     @unsafe(safe)
@@ -1374,6 +1390,14 @@ extern "C" "immintrin.h" {
     pub fn _mm512_fmadd_ps(a: __m512, b: __m512, c: __m512) __m512;
     @arch(x86_64)
     @target_feature([cpu::Feature::Avx512f])
+    @unsafe(safe)
+    pub fn _mm512_fmsub_pd(a: __m512d, b: __m512d, c: __m512d) __m512d;
+    @arch(x86_64)
+    @target_feature([cpu::Feature::Avx512f])
+    @unsafe(safe)
+    pub fn _mm512_fmsub_ps(a: __m512, b: __m512, c: __m512) __m512;
+    @arch(x86_64)
+    @target_feature([cpu::Feature::Avx512f])
     pub fn _mm512_insertf64x4(a: __m512d, b: __m256d, c: i32) __m512d;
     @arch(x86_64)
     @target_feature([cpu::Feature::Avx512f])
@@ -1715,6 +1739,14 @@ extern "C" "immintrin.h" {
     @arch(x86_64)
     @target_feature([cpu::Feature::Avx512f])
     @unsafe(safe)
+    pub fn _mm512_rcp14_pd(a: __m512d) __m512d;
+    @arch(x86_64)
+    @target_feature([cpu::Feature::Avx512f])
+    @unsafe(safe)
+    pub fn _mm512_rcp14_ps(a: __m512) __m512;
+    @arch(x86_64)
+    @target_feature([cpu::Feature::Avx512f])
+    @unsafe(safe)
     pub fn _mm512_rolv_epi32(a: __m512i, b: __m512i) __m512i;
     @arch(x86_64)
     @target_feature([cpu::Feature::Avx512f])
@@ -1734,6 +1766,14 @@ extern "C" "immintrin.h" {
     @arch(x86_64)
     @target_feature([cpu::Feature::Avx512f])
     pub fn _mm512_roundscale_ps(a: __m512, b: i32) __m512;
+    @arch(x86_64)
+    @target_feature([cpu::Feature::Avx512f])
+    @unsafe(safe)
+    pub fn _mm512_rsqrt14_pd(a: __m512d) __m512d;
+    @arch(x86_64)
+    @target_feature([cpu::Feature::Avx512f])
+    @unsafe(safe)
+    pub fn _mm512_rsqrt14_ps(a: __m512) __m512;
     @arch(x86_64)
     @target_feature([cpu::Feature::Avx512f])
     @unsafe(safe)
@@ -2264,6 +2304,14 @@ extern "C" "immintrin.h" {
     @unsafe(safe)
     pub fn _mm_fmadd_ps(a: __m128, b: __m128, c: __m128) __m128;
     @arch(x86_64)
+    @target_feature([cpu::Feature::Fma])
+    @unsafe(safe)
+    pub fn _mm_fmsub_pd(a: __m128d, b: __m128d, c: __m128d) __m128d;
+    @arch(x86_64)
+    @target_feature([cpu::Feature::Fma])
+    @unsafe(safe)
+    pub fn _mm_fmsub_ps(a: __m128, b: __m128, c: __m128) __m128;
+    @arch(x86_64)
     @target_feature([cpu::Feature::Gfni])
     pub fn _mm_gf2p8affine_epi64_epi8(a: __m128i, b: __m128i, c: i32) __m128i;
     @arch(x86_64)
@@ -2653,6 +2701,10 @@ extern "C" "immintrin.h" {
     @unsafe(safe)
     pub fn _mm_popcnt_epi8(a: __m128i) __m128i;
     @arch(x86_64)
+    @target_feature([cpu::Feature::Sse2])
+    @unsafe(safe)
+    pub fn _mm_rcp_ps(a: __m128) __m128;
+    @arch(x86_64)
     @target_feature([cpu::Feature::Avx512vl])
     @unsafe(safe)
     pub fn _mm_rolv_epi32(a: __m128i, b: __m128i) __m128i;
@@ -2674,6 +2726,10 @@ extern "C" "immintrin.h" {
     @arch(x86_64)
     @target_feature([cpu::Feature::Sse41])
     pub fn _mm_round_ps(a: __m128, b: i32) __m128;
+    @arch(x86_64)
+    @target_feature([cpu::Feature::Sse2])
+    @unsafe(safe)
+    pub fn _mm_rsqrt_ps(a: __m128) __m128;
     @arch(x86_64)
     @target_feature([cpu::Feature::Sse2])
     @unsafe(safe)

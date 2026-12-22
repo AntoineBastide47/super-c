@@ -27,6 +27,7 @@ import ast::ast as *;
 import lexer::token as tok;
 import lexer::token_type as tt;
 import ir::core as ir;
+import ir::cpu_features as cf;
 import ir::lower as irl;
 import ir::interp as iri;
 import atomic;
@@ -20399,7 +20400,7 @@ extend Prover {
                     continue;
                 }
                 let rv = cb.rvalue(st.rvalue);
-                if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT) {
+                if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT || rv.c == ir::IN_SIMD_STORE_INTERLEAVED) {
                     return FP_ALL, NONE;
                 }
                 let pl = cb.place(st.place);
@@ -25185,7 +25186,7 @@ extend Prover {
                     continue;
                 }
                 let rv = cb.rvalue(st.rvalue);
-                if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT) {
+                if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT || rv.c == ir::IN_SIMD_STORE_INTERLEAVED) {
                     return NONE;
                 }
                 let pl = cb.place(st.place);
@@ -25353,7 +25354,7 @@ extend Prover {
                     continue;
                 }
                 let rv = cb.rvalue(st.rvalue);
-                if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT) {
+                if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT || rv.c == ir::IN_SIMD_STORE_INTERLEAVED) {
                     return NONE;
                 }
                 let pl = cb.place(st.place);
@@ -29565,21 +29566,7 @@ extend Prover {
         let sfd = host_fd(sf);
         let v = self.tm.fconv(T_FTOI, x, w, sg, sfd);
         if rv.b == ir::CAST_UNCHECKED as u32 {
-            // Not NaN, and lo <= trunc(x) <= hi: x below hi + 1, a power of two, and above lo - 1 (-1, or
-            // -(2^(w-1) + 1)); at least lo where lo - 1 is no float, since then no float lies between them.
-            let nn = self.tm.fcmp(T_FEQ, x, x, sfd);
-            let top = self.float_pow2(w as i64 - sg as i64, false, false, sf);
-            let below = self.tm.fcmp(T_FLT, x, top, sfd);
-            let k = pick(sg, w as i64 - 1, 0i64);
-            let above = if sg && k > pick(sf == 32, 23i64, 52i64) {
-                let lo = self.float_pow2(k, false, true, sf);
-                self.tm.fcmp(T_FLE, lo, x, sfd)
-            } else {
-                let lo1 = self.float_pow2(k, sg, true, sf);
-                self.tm.fcmp(T_FLT, lo1, x, sfd)
-            };
-            let r0 = self.tm.and(nn, below);
-            let fits = self.tm.and(r0, above);
+            let fits = self.float_fits_int(x, sf, w, sg);
             if ovf != OVF_EXACT && ovf != OVF_PATH {
                 self.oblige(
                     pc,
@@ -29593,6 +29580,25 @@ extend Prover {
             pc.push(fits);
         }
         return v;
+    }
+
+    // Whether float `x` (width `sf`) is not NaN and its truncation toward zero fits in integer `(w, sg)`:
+    // below `hi + 1` (a power of two) and above `lo - 1` (or at least `lo` where `lo - 1` is no float).
+    fn float_fits_int(self: &mut Self, x: u32, sf: u16, w: u16, sg: bool) u32 {
+        let sfd = host_fd(sf);
+        let nn = self.tm.fcmp(T_FEQ, x, x, sfd);
+        let top = self.float_pow2(w as i64 - sg as i64, false, false, sf);
+        let below = self.tm.fcmp(T_FLT, x, top, sfd);
+        let k = pick(sg, w as i64 - 1, 0i64);
+        let above = if sg && k > pick(sf == 32, 23i64, 52i64) {
+            let lo = self.float_pow2(k, false, true, sf);
+            self.tm.fcmp(T_FLE, lo, x, sfd)
+        } else {
+            let lo1 = self.float_pow2(k, sg, true, sf);
+            self.tm.fcmp(T_FLT, lo1, x, sfd)
+        };
+        let r0 = self.tm.and(nn, below);
+        return self.tm.and(r0, above);
     }
 
     // The float `2^k`, plus 1 when `one` (k at most the fraction width), negated when `neg`, of width `fw`.
@@ -29798,6 +29804,8 @@ extend Prover {
                 let fw = self.float_w(cm, rv.target);
                 if fw != 0 && x != NONE {
                     self.note_float_facts(ir::FACT_FLOAT_RV, rid, pc, x, fw);
+                } else if x != NONE {
+                    self.note_simd_float_facts(cm, rv.target, ir::FACT_FLOAT_RV, rid, pc, x);
                 }
             }
             return x;
@@ -30656,33 +30664,29 @@ extend Prover {
             let x = self.operand(cb, cm, state, rv.a, all);
             return self.ptr_addr(x);
         }
-        if rv.kind == ir::RV_CAST && rv.b == ir::CAST_NUMERIC as u32 {
+        if rv.kind == ir::RV_CAST && (rv.b == ir::CAST_NUMERIC as u32 || rv.b == ir::CAST_UNCHECKED as u32) {
             let x = self.operand(cb, cm, state, rv.a, all);
             let xs = self.tm.at(x);
-            let (is_ss, _sm, _set, sn, sw, ssg) = self.simd_info(cm, cb.operand(rv.a).ty);
-            let (is_ds, _dm, _det, dn, dw, dsg) = self.simd_info(cm, rv.target);
-            if is_ss && is_ds && sn == dn && sw > W_BOOL && !exact_w(sw) && sw != W_OTHER && dw > W_BOOL && !exact_w(dw) && dw != W_OTHER {
-                if sn > 0 {
-                    let mut lanes = Vector::<u32>::with_capacity(sn as usize);
-                    for i in 0..sn {
-                        let li = self.simd_lane(x, i, sw, ssg);
-                        let wv = self.widened(li, dw, dsg);
-                        lanes.push(
-                            if wv != NONE {
-                                wv
-                            } else {
-                                self.tm.unary(T_CAST, li, dw, dsg)
-                            },
-                        );
-                    }
-                    return self.tm.pool(T_AGG, &lanes, Num::zero());
-                }
-                let mut xs = self.take_u32();
-                xs.push(x);
-                let extra = sw as u64 | pick(ssg, 1u64 << 15, 0u64);
-                let r = self.tm.call(SIMD_SYM_BASE | SS_CAST << 16 | extra, &xs, W_OTHER, false);
-                self.put_u32(xs);
-                return r;
+            let own = !all && cb as *const ir::CoreBody == self.b;
+            let sc = self.simd_cast_val(
+                cm,
+                pc,
+                x,
+                cb.operand(rv.a).ty,
+                cm,
+                rv.target,
+                rv.b == ir::CAST_UNCHECKED as u32,
+                rid,
+                own,
+                ovf,
+                key,
+                sp,
+            );
+            if sc != NONE {
+                return sc;
+            }
+            if rv.b == ir::CAST_UNCHECKED as u32 {
+                return self.tm.var(w, sg);
             }
             // A boolean as an integer: 1 where it holds, else 0.
             if self.tm.is_bool(x) && w > W_BOOL && w != W_OTHER {
@@ -30768,6 +30772,16 @@ extend Prover {
                 return self.tm.int(wide(tid as i64), 64, false);
             }
         }
+        if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_SIMD_NATIVE_LANES && rv.b as TypeId != TYPE_NONE {
+            let (rm, rt) = self.resolve(cm, rv.b as TypeId);
+            let ry = *self.ast_of(rm).type_at(rt);
+            if ry.kind == TypeKind::TYPE_BUILTIN {
+                let fs = self.pkg().fn_set(cb.owner.module, cb.owner.node);
+                let pb = lay::target_for(self.pkg().arch).ptr as u32;
+                let nl = cf::native_lanes(fs, self.pkg().simd_width, cf::simd_elem_bytes(ry.builtin(), pb));
+                return self.tm.int(wide(nl), self.pw, false);
+            }
+        }
         if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_ALIGNOF {
             return self.align_term(cm, rv.b as TypeId);
         }
@@ -30790,6 +30804,59 @@ extend Prover {
         // `likely(c)` and `unlikely(c)` are `c`.
         if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_LIKELY || rv.c == ir::IN_UNLIKELY) && rv.b == 1 {
             return self.operand(cb, cm, state, cb.oper_arg(rv.a as usize), all);
+        }
+        if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_SIMD_LOAD_INTERLEAVED && rv.b == 1 {
+            let (am, art) = self.resolve(cm, rv.target);
+            if art != TYPE_NONE {
+                let ay = *self.ast_of(am).type_at(art);
+                if ay.kind == TypeKind::TYPE_ARRAY && !ay.arr_sym() {
+                    let k = ay.as_data.arr.len;
+                    let vty = ay.as_data.arr.elem;
+                    let (is_rs, rsm, rset, rn, rlw, rlsg) = self.simd_info(am, vty);
+                    if k >= 2 && k <= 4 && is_rs && rn > 0 {
+                        let ptr = self.operand(cb, cm, state, cb.oper_arg(rv.a as usize), all);
+                        let es = self.size_term(rsm, rset);
+                        let (ss, si) = self.src_bytes(cb, state, ptr, es);
+                        let wi = if ss != NONE {
+                            self.key_int(si)
+                        } else {
+                            NONE
+                        };
+                        if wi != NONE {
+                            let tot = self.tm.int(wide(k * rn), W_INT, true);
+                            let hi = self.tm.arith(T_ADD, wi, tot, W_INT, true);
+                            let lo_ok = self.tm.cmp(T_LE, self.tm.int(Num::zero(), W_INT, true), wi);
+                            let inside = self.tm.and(lo_ok, self.tm.cmp(T_LE, hi, self.seq_len(ss)));
+                            let ok = if self.def_walk {
+                                self.rd_conds.push(inside);
+                                true
+                            } else {
+                                self.holds_within(pc, inside, FACT_STEPS)
+                            };
+                            if ok {
+                                let wix = self.tm.at(wi);
+                                let mut chs = Vector::<u32>::with_capacity(k as usize);
+                                for ch in 0..k {
+                                    let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+                                    for i in 0..rn {
+                                        let off = i * k + ch;
+                                        let ix = if off == 0 {
+                                            wi
+                                        } else if wix.op == T_INT {
+                                            self.tm.int(self.tm.num(&wix) + wide(off), W_INT, true)
+                                        } else {
+                                            self.tm.arith(T_ADD, wi, self.tm.int(wide(off), W_INT, true), W_INT, true)
+                                        };
+                                        lanes.push(self.seq_at(ss, ix, rlw, rlsg));
+                                    }
+                                    chs.push(self.tm.pool(T_AGG, &lanes, Num::zero()));
+                                }
+                                return self.tm.pool(T_AGG, &chs, Num::zero());
+                            }
+                        }
+                    }
+                }
+            }
         }
         // A safepoint's report: 0, the path that goes on. Its cancellation, 1, unwinds as a panic does, which
         // the check at the safepoint covers (`statement`).
@@ -30902,6 +30969,174 @@ extend Prover {
         let et = y.as_data.arr.elem;
         let (ew, esg) = self.ty_of(rm, et);
         return true, rm, et, n, ew, esg;
+    }
+
+    // Lane-wise vector cast `Simd<T, N> -> Simd<U, N>` (integer and float lanes). For float -> int,
+    // records `FACT_ARITH_NSW | rid` when every lane is proved not NaN and in the destination range.
+    fn simd_cast_val(
+        self: &mut Self,
+        cm: ModuleId,
+        pc: &mut Vector<u32>,
+        x: u32,
+        xty: TypeId,
+        rm: ModuleId,
+        rty: TypeId,
+        unchecked: bool,
+        rid: u32,
+        own: bool,
+        ovf: u8,
+        key: u64,
+        sp: tok::Span,
+    ) u32 {
+        let (is_ss, sm, set, sn, sw, ssg) = self.simd_info(cm, xty);
+        let (is_ds, dm, det, dn, dw, dsg) = self.simd_info(rm, rty);
+        if !is_ss || !is_ds || sn != dn {
+            return NONE;
+        }
+        let sf = self.float_w(sm, set);
+        let df = self.float_w(dm, det);
+        if sf == 0 && df == 0 && sw > W_BOOL && !exact_w(sw) && sw != W_OTHER && dw > W_BOOL && !exact_w(dw) && dw != W_OTHER {
+            if sn > 0 {
+                let mut lanes = Vector::<u32>::with_capacity(sn as usize);
+                for i in 0..sn {
+                    let li = self.simd_lane(x, i, sw, ssg);
+                    let wv = self.widened(li, dw, dsg);
+                    lanes.push(
+                        if wv != NONE {
+                            wv
+                        } else {
+                            self.tm.unary(T_CAST, li, dw, dsg)
+                        },
+                    );
+                }
+                return self.tm.pool(T_AGG, &lanes, Num::zero());
+            }
+            let mut xs = self.take_u32();
+            xs.push(x);
+            let extra = sw as u64 | pick(ssg, 1u64 << 15, 0u64);
+            let r = self.tm.call(SIMD_SYM_BASE | SS_CAST << 16 | extra, &xs, W_OTHER, false);
+            self.put_u32(xs);
+            return r;
+        }
+        if sn == 0 {
+            return NONE;
+        }
+        if sf != 0 && df != 0 {
+            let mut lanes = Vector::<u32>::with_capacity(sn as usize);
+            let fd = host_fd(df) | host_fd(sf) << 32;
+            for i in 0..sn {
+                let li = self.simd_lane(x, i, sf, false);
+                lanes.push(self.tm.fconv(T_FCVT, li, df, false, fd));
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        if sf == 0 && df != 0 && sw > W_BOOL && !exact_w(sw) && sw <= 64 {
+            let mut lanes = Vector::<u32>::with_capacity(sn as usize);
+            let dfd = host_fd(df);
+            for i in 0..sn {
+                let li = self.simd_lane(x, i, sw, ssg);
+                lanes.push(self.tm.fconv(T_ITOF, li, df, false, dfd));
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        if sf != 0 && df == 0 && dw > W_BOOL && !exact_w(dw) && dw <= 64 {
+            let mut lanes = Vector::<u32>::with_capacity(sn as usize);
+            let sfd = host_fd(sf);
+            let check_facts = !unchecked && own && self.facts_on && !self.facts_only && !self.cost_on && !self.in_ghost && self.chain_depth == 0 && rid < ir::FACT_VAL_MASK;
+            let mut all_ok = check_facts;
+            for i in 0..sn {
+                let li = self.simd_lane(x, i, sf, false);
+                lanes.push(self.tm.fconv(T_FTOI, li, dw, dsg, sfd));
+                if unchecked {
+                    let fits = self.float_fits_int(li, sf, dw, dsg);
+                    if ovf != OVF_EXACT && ovf != OVF_PATH {
+                        self.oblige(
+                            pc,
+                            fits,
+                            key,
+                            sp,
+                            format(
+                                "cannot prove that this lane is not NaN and that its truncation fits the integer type",
+                            ),
+                            String::from_str("unchecked float-to-int cast of NaN or out-of-range lane is undefined"),
+                        );
+                    }
+                    pc.push(fits);
+                } else if all_ok {
+                    let fits = self.float_fits_int(li, sf, dw, dsg);
+                    if !self.fact_holds(pc, fits, FACT_STEPS, false) {
+                        all_ok = false;
+                    }
+                }
+            }
+            if check_facts {
+                self.note_proved(true, ir::FACT_ARITH_NSW | rid, all_ok);
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        return NONE;
+    }
+
+    // Per-lane changed mask of `Simd::cast_changed` (`SIMD_CAST_CHANGED`) for source `x` (`xty`) cast to `dty`.
+    fn simd_cast_changed_val(self: &mut Self, cm: ModuleId, x: u32, xty: TypeId, dm0: ModuleId, dty: TypeId) u32 {
+        let (is_ss, sm, set, sn, sw, ssg) = self.simd_info(cm, xty);
+        let (is_ds, dm, det, dn, dw, dsg) = self.simd_info(dm0, dty);
+        if !is_ss || !is_ds || sn == 0 || sn != dn {
+            return NONE;
+        }
+        let sf = self.float_w(sm, set);
+        let df = self.float_w(dm, det);
+        if sf == 0 && df == 0 && sw > W_BOOL && !exact_w(sw) && sw != W_OTHER && dw > W_BOOL && !exact_w(dw) && dw != W_OTHER {
+            let (dlo, dhi) = Terms::range(dw, dsg);
+            let lo_t = self.tm.int(dlo, W_INT, true);
+            let hi_t = self.tm.int(dhi, W_INT, true);
+            let mut lanes = Vector::<u32>::with_capacity(sn as usize);
+            for i in 0..sn {
+                let ai = self.simd_lane(x, i, sw, ssg);
+                let aw = self.widened(ai, W_INT, true);
+                let ax = if aw != NONE {
+                    aw
+                } else {
+                    self.tm.unary(T_CAST, ai, W_INT, true)
+                };
+                let ok = self.tm.and(self.tm.cmp(T_LE, lo_t, ax), self.tm.cmp(T_LE, ax, hi_t));
+                lanes.push(self.tm.not(ok));
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        if sf != 0 && df == 0 && dw > W_BOOL && !exact_w(dw) && dw <= 64 {
+            let sfd = host_fd(sf);
+            let mut lanes = Vector::<u32>::with_capacity(sn as usize);
+            for i in 0..sn {
+                let ai = self.simd_lane(x, i, sf, false);
+                let ait = self.tm.at(ai);
+                let ok = if ait.op == T_FRINT && (self.tm.k0(&ait) >> 32) as u16 == FR_TRUNC {
+                    self.float_fits_int(ait.a, sf, dw, dsg)
+                } else {
+                    let fits = self.float_fits_int(ai, sf, dw, dsg);
+                    let tr = self.tm.frint(ai, FR_TRUNC, sf, sfd);
+                    self.tm.and(fits, self.tm.fcmp(T_FEQ, tr, ai, sfd))
+                };
+                lanes.push(self.tm.not(ok));
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        if sf != 0 && df != 0 {
+            let sfd = host_fd(sf);
+            let fwd = host_fd(df) | sfd << 32;
+            let bwd = sfd | host_fd(df) << 32;
+            let mut lanes = Vector::<u32>::with_capacity(sn as usize);
+            for i in 0..sn {
+                let ai = self.simd_lane(x, i, sf, false);
+                let nn = self.tm.fcmp(T_FEQ, ai, ai, sfd);
+                let d = self.tm.fconv(T_FCVT, ai, df, false, fwd);
+                let back = self.tm.fconv(T_FCVT, d, sf, false, bwd);
+                let ok = self.tm.and(nn, self.tm.fcmp(T_FEQ, back, ai, sfd));
+                lanes.push(self.tm.not(ok));
+            }
+            return self.tm.pool(T_AGG, &lanes, Num::zero());
+        }
+        return NONE;
     }
 
     // Exact IEEE-754 `min_num`/`max_num` (`!prop_nan`) or `minimum`/`maximum` (`prop_nan`) on one float lane.
@@ -32495,7 +32730,76 @@ extend Prover {
         return self.tm.pool(T_AGG, &lanes, Num::zero());
     }
 
-    // Lane-permutation `RV_SIMD` operations (`swizzle_or_zero`, `swizzle`, `shuffle`, halves, `concat`).
+    // `simd::swizzle2_or_zero(a, b, idx)` / `SIMD_SWIZZLE2_ZERO` lane lookup.
+    fn simd_swizzle2_zero_val(
+        self: &mut Self,
+        cm: ModuleId,
+        pc: &mut Vector<u32>,
+        a_arg: u32,
+        b_arg: u32,
+        v_ty: TypeId,
+        i_arg: u32,
+        i_ty: TypeId,
+        r_ty: TypeId,
+    ) u32 {
+        let (is_rs, _rsm, _rset, rn, rlw, rlsg) = self.simd_info(cm, r_ty);
+        if !is_rs || rn == 0 {
+            return NONE;
+        }
+        let (is_s, _sm, _set, sn, slw, slsg) = self.simd_info(cm, v_ty);
+        let (is_i, _im, _iet, in_n, ilw, ilsg) = self.simd_info(cm, i_ty);
+        if !is_s || !is_i || sn == 0 || in_n != rn || ilw <= W_BOOL || exact_w(ilw) || ilw == W_OTHER || slw != rlw || slsg != rlsg {
+            return NONE;
+        }
+        let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+        let z = if rlw > W_BOOL && !exact_w(rlw) && rlw != W_OTHER {
+            self.tm.int(Num::zero(), rlw, rlsg)
+        } else {
+            NONE
+        };
+        let lim = 2 * sn;
+        for k in 0..rn {
+            let ix = self.simd_lane(i_arg, k, ilw, ilsg);
+            let ixt = self.tm.at(ix);
+            if ixt.op == T_INT {
+                let iv = self.tm.num(&ixt);
+                if !iv.is_negative() && iv < wide(sn) {
+                    lanes.push(self.simd_lane(a_arg, iv.to_i64() as u32, rlw, rlsg));
+                } else if !iv.is_negative() && iv < wide(lim) {
+                    lanes.push(self.simd_lane(b_arg, iv.to_i64() as u32 - sn, rlw, rlsg));
+                } else if z != NONE {
+                    lanes.push(z);
+                } else {
+                    lanes.push(self.tm.var(rlw, rlsg));
+                }
+            } else {
+                let r = self.tm.var(rlw, rlsg);
+                let mut dis = if z != NONE {
+                    let oob = self.tm.or(
+                        self.tm.cmp(T_LT, ix, self.tm.int(Num::zero(), ilw, ilsg)),
+                        self.tm.cmp(T_LE, self.tm.int(wide(lim), ilw, ilsg), ix),
+                    );
+                    self.tm.and(oob, self.tm.cmp(T_EQ, r, z))
+                } else {
+                    self.tm.boolean(false)
+                };
+                for j in 0..lim {
+                    let eq = self.tm.cmp(T_EQ, ix, self.tm.int(wide(j), ilw, ilsg));
+                    let vj = if j < sn {
+                        self.simd_lane(a_arg, j, rlw, rlsg)
+                    } else {
+                        self.simd_lane(b_arg, j - sn, rlw, rlsg)
+                    };
+                    dis = self.tm.or(dis, self.tm.and(eq, self.tm.cmp(T_EQ, r, vj)));
+                }
+                self.derive(pc, dis, r);
+                lanes.push(r);
+            }
+        }
+        return self.tm.pool(T_AGG, &lanes, Num::zero());
+    }
+
+    // Lane-permutation `RV_SIMD` operations (`swizzle_or_zero`, `swizzle2_or_zero`, `swizzle`, `shuffle`, halves, `concat`).
     fn simd_swizzle_rv(
         self: &mut Self,
         cb: &ir::CoreBody,
@@ -32512,6 +32816,9 @@ extend Prover {
         let c = rv.c;
         if c == ir::SIMD_SWIZZLE_ZERO && args.len() == 2 {
             return self.simd_swizzle_zero_val(cm, pc, args[0], atys[0], args[1], atys[1], rv.target);
+        }
+        if c == ir::SIMD_SWIZZLE2_ZERO && args.len() == 3 {
+            return self.simd_swizzle2_zero_val(cm, pc, args[0], args[1], atys[0], args[2], atys[2], rv.target);
         }
         if (c == ir::SIMD_SWIZZLE || c == ir::SIMD_SHUFFLE) && rv.item.node != ir::IR_NONE {
             let (is_s, _sm, _set, sn, slw, slsg) = self.simd_info(cm, atys[0]);
@@ -33441,6 +33748,14 @@ extend Prover {
             }
             return self.tm.pool(T_AGG, &lanes, Num::zero());
         }
+        if c == ir::SIMD_CAST_CHANGED && args.len() == 2 {
+            let cr = self.simd_cast_changed_val(cm, args[0], atys[0], cm, atys[1]);
+            return if cr != NONE {
+                cr
+            } else {
+                self.tm.var(rw, rsg)
+            };
+        }
         if c == ir::SIMD_NARROW_CHECKED && args.len() == 1 {
             let (is_s, sm, set, n, lw, lsg) = self.simd_info(cm, atys[0]);
             if !is_s || !r_int || n != rn || lw <= W_BOOL || exact_w(lw) || lw == W_OTHER || self.float_w(sm, set) != 0 {
@@ -33448,15 +33763,26 @@ extend Prover {
                 return self.tm.var(rw, rsg);
             }
             let (dlo, dhi) = Terms::range(rlw, rlsg);
-            let lo_t = self.tm.int(dlo, lw, lsg);
-            let hi_t = self.tm.int(dhi, lw, lsg);
+            let lo_t = self.tm.int(dlo, W_INT, true);
+            let hi_t = self.tm.int(dhi, W_INT, true);
             let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+            let mut all_ok = true;
             for i in 0..rn {
                 let ai = self.simd_lane(args[0], i, lw, lsg);
-                let c1 = self.tm.cmp(T_LE, lo_t, ai);
-                let c2 = self.tm.cmp(T_LE, ai, hi_t);
-                let _ = self.simd_check_lane(pc, self.tm.and(c1, c2), key, sp);
+                let aw = self.widened(ai, W_INT, true);
+                let ax = if aw != NONE {
+                    aw
+                } else {
+                    self.tm.unary(T_CAST, ai, W_INT, true)
+                };
+                let c1 = self.tm.cmp(T_LE, lo_t, ax);
+                let c2 = self.tm.cmp(T_LE, ax, hi_t);
+                let ok = self.simd_check_lane(pc, self.tm.and(c1, c2), key, sp);
+                all_ok = all_ok && ok;
                 lanes.push(self.tm.unary(T_CAST, ai, rlw, rlsg));
+            }
+            if own && self.facts_on && !self.facts_only && !self.cost_on && !self.in_ghost && self.chain_depth == 0 && rid < ir::FACT_VAL_MASK {
+                self.note_proved(true, ir::FACT_ARITH_NSW | rid, all_ok);
             }
             return self.tm.pool(T_AGG, &lanes, Num::zero());
         }
@@ -33476,13 +33802,138 @@ extend Prover {
                 self.tm.var(rw, rsg)
             };
         }
-        if c == ir::SIMD_SWIZZLE_ZERO || c == ir::SIMD_SWIZZLE || c == ir::SIMD_SHUFFLE || c == ir::SIMD_LOW_HALF || c == ir::SIMD_HIGH_HALF || c == ir::SIMD_CONCAT {
+        if c == ir::SIMD_SWIZZLE_ZERO || c == ir::SIMD_SWIZZLE2_ZERO || c == ir::SIMD_SWIZZLE || c == ir::SIMD_SHUFFLE || c == ir::SIMD_LOW_HALF || c == ir::SIMD_HIGH_HALF || c == ir::SIMD_CONCAT {
+            if c == ir::SIMD_SWIZZLE_ZERO && args.len() == 2 && own && self.facts_on && !self.facts_only && !self.cost_on && !self.in_ghost && self.chain_depth == 0 && rid < ir::FACT_VAL_MASK {
+                let (is_s, _sm, _set, sn, _slw, _slsg) = self.simd_info(cm, atys[0]);
+                let (is_i, _im, _iet, in_n, ilw, ilsg) = self.simd_info(cm, atys[1]);
+                if is_s && is_i && sn > 0 && in_n == rn && ilw > W_BOOL && !exact_w(ilw) && ilw != W_OTHER {
+                    let mut all_ok = true;
+                    let lim_t = self.tm.int(wide(sn), ilw, ilsg);
+                    let z_t = self.tm.int(Num::zero(), ilw, ilsg);
+                    for k in 0..rn {
+                        let ix = self.simd_lane(args[1], k, ilw, ilsg);
+                        let ixt = self.tm.at(ix);
+                        let ok = if ixt.op == T_INT {
+                            let iv = self.tm.num(&ixt);
+                            !iv.is_negative() && iv < wide(sn)
+                        } else {
+                            let lt = self.tm.cmp(T_LT, ix, lim_t);
+                            let cond = if ilsg {
+                                self.tm.and(self.tm.cmp(T_LE, z_t, ix), lt)
+                            } else {
+                                lt
+                            };
+                            self.fact_holds(pc, cond, FACT_STEPS, false)
+                        };
+                        if !ok {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    self.note_proved(true, ir::FACT_ARITH_NSW | rid, all_ok);
+                }
+            }
             let sr = self.simd_swizzle_rv(cb, cm, pc, rv, &args, &atys, is_rs, rn, rlw, rlsg);
             return if sr != NONE {
                 sr
             } else {
                 self.tm.var(rw, rsg)
             };
+        }
+        if c >= ir::SIMD_WIDEN_ADD_LO && c <= ir::SIMD_PAIRWISE_DOT && is_rs && rn > 0 && rlw > W_BOOL && !exact_w(rlw) && rlw != W_OTHER {
+            let (is_s, _sm, _set, sn, slw, slsg) = self.simd_info(cm, atys[0]);
+            if is_s && sn == 2 * rn && slw > W_BOOL && !exact_w(slw) && slw != W_OTHER {
+                let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+                let off = pick(c == ir::SIMD_WIDEN_ADD_HI || c == ir::SIMD_WIDEN_MUL_HI, rn, 0u32);
+                for k in 0..rn {
+                    let v = if c == ir::SIMD_WIDEN_ADD_LO || c == ir::SIMD_WIDEN_ADD_HI {
+                        let a = self.tm.unary(T_CAST, self.simd_lane(args[0], off + k, slw, slsg), rlw, rlsg);
+                        let bv = self.tm.unary(T_CAST, self.simd_lane(args[1], off + k, slw, slsg), rlw, rlsg);
+                        self.tm.arith(T_ADD, a, bv, rlw, rlsg)
+                    } else if c == ir::SIMD_WIDEN_MUL_LO || c == ir::SIMD_WIDEN_MUL_HI {
+                        let a = self.tm.unary(T_CAST, self.simd_lane(args[0], off + k, slw, slsg), rlw, rlsg);
+                        let bv = self.tm.unary(T_CAST, self.simd_lane(args[1], off + k, slw, slsg), rlw, rlsg);
+                        self.tm.arith(T_MUL, a, bv, rlw, rlsg)
+                    } else if c == ir::SIMD_PAIRWISE_ADD_WIDEN {
+                        let a0 = self.tm.unary(T_CAST, self.simd_lane(args[0], 2 * k, slw, slsg), rlw, rlsg);
+                        let a1 = self.tm.unary(T_CAST, self.simd_lane(args[0], 2 * k + 1, slw, slsg), rlw, rlsg);
+                        self.tm.arith(T_ADD, a0, a1, rlw, rlsg)
+                    } else {
+                        let a0 = self.tm.unary(T_CAST, self.simd_lane(args[0], 2 * k, slw, slsg), rlw, rlsg);
+                        let b0 = self.tm.unary(T_CAST, self.simd_lane(args[1], 2 * k, slw, slsg), rlw, rlsg);
+                        let a1 = self.tm.unary(T_CAST, self.simd_lane(args[0], 2 * k + 1, slw, slsg), rlw, rlsg);
+                        let b1 = self.tm.unary(T_CAST, self.simd_lane(args[1], 2 * k + 1, slw, slsg), rlw, rlsg);
+                        let p0 = self.tm.arith(T_MUL, a0, b0, rlw, rlsg);
+                        let p1 = self.tm.arith(T_MUL, a1, b1, rlw, rlsg);
+                        let (r, _ok) = self.simd_checked_lane(
+                            self.tm.arith(T_ADD, p0, p1, rlw, rlsg),
+                            pc,
+                            OVF_KEEP,
+                            key,
+                            sp,
+                        );
+                        r
+                    };
+                    lanes.push(v);
+                }
+                return self.tm.pool(T_AGG, &lanes, Num::zero());
+            }
+        }
+        if c == ir::SIMD_DOT4_ADD && args.len() == 3 && is_rs && rn > 0 && rlw == 32 && rlsg {
+            let (is_a, _am, _aet, an, alw, alsg) = self.simd_info(cm, atys[1]);
+            let (is_b, _bm, _bet, bn, blw, blsg) = self.simd_info(cm, atys[2]);
+            if is_a && is_b && an == 4 * rn && bn == an && alw == 8 && blw == 8 {
+                let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+                for k in 0..rn {
+                    let mut acc = self.simd_lane(args[0], k, rlw, rlsg);
+                    for j in 0..4u32 {
+                        let av = self.tm.unary(T_CAST, self.simd_lane(args[1], 4 * k + j, alw, alsg), rlw, rlsg);
+                        let bv = self.tm.unary(T_CAST, self.simd_lane(args[2], 4 * k + j, blw, blsg), rlw, rlsg);
+                        let p = self.tm.arith(T_MUL, av, bv, rlw, rlsg);
+                        let (nacc, _ok) = self.simd_checked_lane(
+                            self.tm.arith(T_ADD, acc, p, rlw, rlsg),
+                            pc,
+                            OVF_KEEP,
+                            key,
+                            sp,
+                        );
+                        acc = nacc;
+                    }
+                    lanes.push(acc);
+                }
+                return self.tm.pool(T_AGG, &lanes, Num::zero());
+            }
+        }
+        // `std::simd::approx`: conditional postconditions on deterministic subdomains; unconstrained outside.
+        if (c == ir::SIMD_APPROX_MIN || c == ir::SIMD_APPROX_MAX) && args.len() == 2 && is_rs && rn > 0 && rfw != 0 {
+            return self.simd_approx_minmax_val(pc, c == ir::SIMD_APPROX_MIN, args[0], args[1], rn, rfw);
+        }
+        if c == ir::SIMD_APPROX_TRUNC && args.len() == 1 && is_rs && rn > 0 && r_int {
+            let (is_s, sm, set, sn, _slw, _slsg) = self.simd_info(cm, atys[0]);
+            let sfw = if is_s {
+                self.float_w(sm, set)
+            } else {
+                0u16
+            };
+            if is_s && sn == rn && sfw != 0 {
+                let sfd = host_fd(sfw);
+                let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+                for k in 0..rn {
+                    let ai = self.simd_lane(args[0], k, sfw, false);
+                    let fits = self.float_fits_int(ai, sfw, rlw, rlsg);
+                    let exact = self.tm.fconv(T_FTOI, ai, rlw, rlsg, sfd);
+                    let r = self.tm.var(rlw, rlsg);
+                    self.derive(pc, self.imp(fits, self.tm.cmp(T_EQ, r, exact)), r);
+                    lanes.push(r);
+                }
+                return self.tm.pool(T_AGG, &lanes, Num::zero());
+            }
+        }
+        if c == ir::SIMD_APPROX_SWIZZLE && args.len() == 2 && is_rs && rn > 0 {
+            let sw = self.simd_approx_swizzle_val(cm, pc, args[0], atys[0], args[1], atys[1], rn);
+            if sw != NONE {
+                return sw;
+            }
         }
         if c == ir::SIMD_LOAD || c == ir::SIMD_STORE || c == ir::SIMD_LOAD_RAW || c == ir::SIMD_STORE_RAW {
             let mr = self.simd_mem_rv(cb, cm, state, pc, rv, &args, &atys, all, rw, rsg);
@@ -33685,7 +34136,7 @@ extend Prover {
         }
 
         let rv = cb.rvalue(s.rvalue);
-        if !all && rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT) {
+        if !all && rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT || rv.c == ir::IN_SIMD_STORE_INTERLEAVED) {
             self.mem_event(cb, cm, state);
         }
         // A borrow whose references end with a call: open until that call returns (`chain_close`).
@@ -35984,6 +36435,83 @@ extend Prover {
     // The value of call `t` of a C library function an IEEE 754 operation defines: `sqrt`, `fabs`,
     // `copysign`, `fma`, `round`, `floor`, `ceil` and `trunc`, of `f32` (an `f` suffix) or `f64`, or of the
     // Pure helper methods on `Simd<T, N>` and `Mask<N>` in `std::simd` (`splat`, `from_array`,
+    fn simd_approx_minmax_val(self: &mut Self, pc: &mut Vector<u32>, is_min: bool, a: u32, b: u32, rn: u32, rfw: u16) u32 {
+        let fd = host_fd(rfw);
+        let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+        for k in 0..rn {
+            let ai = self.simd_lane(a, k, rfw, false);
+            let bi = self.simd_lane(b, k, rfw, false);
+            let na = self.tm.not(self.float_class(FC_NAN, ai, rfw, fd));
+            let nb = self.tm.not(self.float_class(FC_NAN, bi, rfw, fd));
+            let za = self.float_class(FC_ZERO, ai, rfw, fd);
+            let zb = self.float_class(FC_ZERO, bi, rfw, fd);
+            let both_z = self.tm.and(za, zb);
+            let n_both_z = self.tm.not(both_z);
+            let ok_exact = self.tm.and(self.tm.and(na, nb), n_both_z);
+            let cmp = if is_min {
+                self.tm.fcmp(T_FLT, ai, bi, fd)
+            } else {
+                self.tm.fcmp(T_FLT, bi, ai, fd)
+            };
+            let r = self.tm.var(rfw, false);
+            self.derive(pc, self.imp(self.tm.and(ok_exact, cmp), self.tm.cmp(T_EQ, r, ai)), r);
+            self.derive(pc, self.imp(self.tm.and(ok_exact, self.tm.not(cmp)), self.tm.cmp(T_EQ, r, bi)), r);
+            let fa = self.float_class(FC_FINITE, ai, rfw, fd);
+            let fb = self.float_class(FC_FINITE, bi, rfw, fd);
+            let both_fin = self.tm.and(fa, fb);
+            self.derive(pc, self.imp(both_fin, self.float_class(FC_FINITE, r, rfw, fd)), r);
+            if is_min {
+                self.derive(pc, self.imp(both_fin, self.tm.fcmp(T_FLE, r, ai, fd)), r);
+                self.derive(pc, self.imp(both_fin, self.tm.fcmp(T_FLE, r, bi, fd)), r);
+            } else {
+                self.derive(pc, self.imp(both_fin, self.tm.fcmp(T_FLE, ai, r, fd)), r);
+                self.derive(pc, self.imp(both_fin, self.tm.fcmp(T_FLE, bi, r, fd)), r);
+            }
+            lanes.push(r);
+        }
+        return self.tm.pool(T_AGG, &lanes, Num::zero());
+    }
+
+    fn simd_approx_swizzle_val(
+        self: &mut Self,
+        cm: ModuleId,
+        pc: &mut Vector<u32>,
+        v0: u32,
+        t0: TypeId,
+        v1: u32,
+        t1: TypeId,
+        rn: u32,
+    ) u32 {
+        let (is_s, _sm, _set, sn, slw, slsg) = self.simd_info(cm, t0);
+        let (is_i, _im, _iet, in_n, ilw, ilsg) = self.simd_info(cm, t1);
+        if !is_s || !is_i || sn == 0 || in_n != rn || ilw <= W_BOOL || exact_w(ilw) || ilw == W_OTHER {
+            return NONE;
+        }
+        let mut src = Vector::<u32>::with_capacity(sn as usize);
+        for j in 0..sn {
+            src.push(self.simd_lane(v0, j, slw, slsg));
+        }
+        let mut lanes = Vector::<u32>::with_capacity(rn as usize);
+        for k in 0..rn {
+            let ix = self.simd_lane(v1, k, ilw, ilsg);
+            let ixt = self.tm.at(ix);
+            if ixt.op == T_INT {
+                let iv = self.tm.num(&ixt);
+                if !iv.is_negative() && iv < wide(sn) {
+                    lanes.push(src[iv.to_i64() as usize]);
+                    continue;
+                }
+            }
+            let r = self.tm.var(slw, slsg);
+            for j in 0..sn {
+                let eq = self.tm.cmp(T_EQ, ix, self.tm.int(wide(j), ilw, ilsg));
+                self.derive(pc, self.imp(eq, self.tm.cmp(T_EQ, r, src[j as usize])), r);
+            }
+            lanes.push(r);
+        }
+        return self.tm.pool(T_AGG, &lanes, Num::zero());
+    }
+
     // `to_array`, `low_half`, `high_half`, `widen`): modeled directly as `T_AGG` of lanes.
     fn simd_call(
         self: &mut Self,
@@ -35996,10 +36524,11 @@ extend Prover {
         in_chain: bool,
     ) u32 {
         let d = t.callee;
-        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || t.args_len == 0 || t.args_len > 2 || t.dests_len != 1 {
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || t.args_len == 0 || t.args_len > 3 || t.dests_len != 1 {
             return NONE;
         }
-        if self.wsimd.node == NODE_NONE || d.module != self.wsimd.mid {
+        let is_approx_mod = self.pkg().modules.at(d.module as usize).path.as_str() == "std::simd::approx";
+        if !is_approx_mod && (self.wsimd.node == NODE_NONE || d.module != self.wsimd.mid) {
             return NONE;
         }
         let a = self.ast_of(d.module);
@@ -36010,6 +36539,43 @@ extend Prover {
         let sp_name = a.at_const(a.ext_name(d.node)).span;
         let name = self.pkg().source_of(d.module as usize).slice(sp_name.start as usize, sp_name.end as usize);
         let rty = cb.place(cb.dest_arg(t.dests_start as usize)).ty;
+        if is_approx_mod {
+            if c != NODE_NONE {
+                return NONE;
+            }
+            if t.args_len == 2 && name == "swizzle" {
+                let (is_rs, _rm, _ret, rn, _rlw, _rlsg) = self.simd_info(cm, rty);
+                if is_rs && rn > 0 {
+                    let o0 = cb.oper_arg(t.args_start as usize);
+                    let o1 = cb.oper_arg((t.args_start + 1) as usize);
+                    let v0 = self.operand(cb, cm, state, o0, all);
+                    let v1 = self.operand(cb, cm, state, o1, all);
+                    return self.simd_approx_swizzle_val(cm, pc, v0, cb.operand(o0).ty, v1, cb.operand(o1).ty, rn);
+                }
+            }
+            if t.args_len == 3 && name == "clamp" {
+                let (is_rs, rm, ret, rn, _rlw, _rlsg) = self.simd_info(cm, rty);
+                let rfw = if is_rs {
+                    self.float_w(rm, ret)
+                } else {
+                    0u16
+                };
+                if is_rs && rn > 0 && rfw != 0 {
+                    let o0 = cb.oper_arg(t.args_start as usize);
+                    let o1 = cb.oper_arg((t.args_start + 1) as usize);
+                    let o2 = cb.oper_arg((t.args_start + 2) as usize);
+                    let vx = self.operand(cb, cm, state, o0, all);
+                    let vlo = self.operand(cb, cm, state, o1, all);
+                    let vhi = self.operand(cb, cm, state, o2, all);
+                    let mn = self.simd_approx_minmax_val(pc, true, vx, vhi, rn, rfw);
+                    return self.simd_approx_minmax_val(pc, false, mn, vlo, rn, rfw);
+                }
+            }
+            return NONE;
+        }
+        if t.args_len > 2 {
+            return NONE;
+        }
         if c == NODE_NONE {
             if t.args_len == 2 && name == "swizzle_or_zero" {
                 let o0 = cb.oper_arg(t.args_start as usize);
@@ -36139,6 +36705,24 @@ extend Prover {
                     lanes.push(self.tm.unary(T_CAST, ai, rlw, rlsg));
                 }
                 return self.tm.pool(T_AGG, &lanes, Num::zero());
+            }
+            return NONE;
+        }
+        if name == "cast_checked" && self.is_tuple_ty(cm, rty) {
+            let (m1, t1) = self.resolve(cm, rty);
+            let it = *self.ast_of(m1).instance(self.ast_of(m1).type_at(t1).as_data.inst);
+            if it.n == 2 {
+                let v = self.operand(cb, cm, state, oid, all);
+                let xty = cb.operand(oid).ty;
+                let dty = it.args[0];
+                let cv = self.simd_cast_val(cm, pc, v, xty, m1, dty, false, NONE, false, OVF_KEEP, 0, t.span);
+                let ch = self.simd_cast_changed_val(cm, v, xty, m1, dty);
+                if cv != NONE && ch != NONE {
+                    let mut pair = Vector::<u32>::with_capacity(2);
+                    pair.push(cv);
+                    pair.push(ch);
+                    return self.tm.pool(T_AGG, &pair, Num::zero());
+                }
             }
             return NONE;
         }
@@ -43693,6 +44277,68 @@ extend Prover {
         self.note_check(true, tag | ir::FF_NONEG0 << 24 | idx, pc, no_neg0);
     }
 
+    // Record proved IEEE-754 float facts across every lane of a float vector (`Simd<f32/f64, N>`).
+    fn note_simd_float_facts(self: &mut Self, cm: ModuleId, ty: TypeId, tag: u32, idx: u32, pc: &Vector<u32>, x: u32) {
+        if self.facts_only || idx >= 0x00FFFFFF || x == NONE {
+            return;
+        }
+        let (is_s, sm, set, sn, _lw, _lsg) = self.simd_info(cm, ty);
+        if !is_s || sn == 0 || sn > 64 {
+            return;
+        }
+        let fw = self.float_w(sm, set);
+        if fw != 32 && fw != 64 {
+            return;
+        }
+        let fd = host_fd(fw);
+        let mut all_finite = true;
+        for i in 0..sn {
+            let li = self.simd_lane(x, i, fw, false);
+            let f = self.float_class(FC_FINITE, li, fw, fd);
+            if !self.fact_holds(pc, f, FACT_STEPS, false) {
+                all_finite = false;
+                break;
+            }
+        }
+        self.note_proved(true, tag | ir::FF_FINITE << 24 | idx, all_finite);
+        let mut all_nonnan = all_finite;
+        if !all_nonnan {
+            all_nonnan = true;
+            for i in 0..sn {
+                let li = self.simd_lane(x, i, fw, false);
+                let f = self.tm.not(self.float_class(FC_NAN, li, fw, fd));
+                if !self.fact_holds(pc, f, FACT_STEPS, false) {
+                    all_nonnan = false;
+                    break;
+                }
+            }
+        }
+        self.note_proved(true, tag | ir::FF_NONNAN << 24 | idx, all_nonnan);
+        let zero = self.tm.int(Num::zero(), fw, false);
+        let mut all_nonneg = true;
+        for i in 0..sn {
+            let li = self.simd_lane(x, i, fw, false);
+            let f = self.tm.fcmp(T_FLE, zero, li, fd);
+            if !self.fact_holds(pc, f, FACT_STEPS, false) {
+                all_nonneg = false;
+                break;
+            }
+        }
+        self.note_proved(true, tag | ir::FF_NONNEG << 24 | idx, all_nonneg);
+        let (sb, _mg) = Terms::fsign_num(fw);
+        let neg0 = self.tm.int(sb, fw, false);
+        let mut all_noneg0 = true;
+        for i in 0..sn {
+            let li = self.simd_lane(x, i, fw, false);
+            let f = self.tm.cmp(T_NE, li, neg0);
+            if !self.fact_holds(pc, f, FACT_STEPS, false) {
+                all_noneg0 = false;
+                break;
+            }
+        }
+        self.note_proved(true, tag | ir::FF_NONEG0 << 24 | idx, all_noneg0);
+    }
+
     fn note_proved(self: &mut Self, own: bool, rid: u32, ok: bool) {
         if !own || !self.facts_on || self.cost_on || self.in_ghost || self.chain_depth != 0 || self.chk_dead.contains_key(
             &rid,
@@ -47786,7 +48432,7 @@ extend Prover {
                 }
                 let pl = b.place(st.place);
                 let simd_w = rv.kind == ir::RV_SIMD && (ir::simd_op(rv.c).effect == ir::SM_WRITE || ir::simd_op(rv.c).effect == ir::SM_WRITE_LANES);
-                let plain = !(rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT) || simd_w);
+                let plain = !(rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT || rv.c == ir::IN_SIMD_STORE_INTERLEAVED) || simd_w);
                 if pl.proj_len != 0 && b.proj(pl.proj_start).kind == ir::PJ_DEREF && prefs.contains(
                     &ref_origin(b, &ldef, pl.base),
                 ) && !self.has_deref(b, &pl, 1) && plain {
@@ -49370,7 +50016,7 @@ extend Prover {
                         let simd_w = rv.kind == ir::RV_SIMD && (ir::simd_op(rv.c).effect == ir::SM_WRITE || ir::simd_op(
                             rv.c,
                         ).effect == ir::SM_WRITE_LANES);
-                        if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT) || simd_w {
+                        if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT || rv.c == ir::IN_SIMD_STORE_INTERLEAVED) || simd_w {
                             only_slice_writes = false;
                             break;
                         }
@@ -49844,6 +50490,15 @@ extend Prover {
                 let fw = self.float_w(b.module, b.local(l).ty);
                 if fw != 0 && l < 0x00FFFFFF && path.state[l as usize] != NONE {
                     self.note_float_facts(ir::FACT_FLOAT_LOCAL, l, &path.pc, path.state[l as usize], fw);
+                } else if l < 0x00FFFFFF && path.state[l as usize] != NONE {
+                    self.note_simd_float_facts(
+                        b.module,
+                        b.local(l).ty,
+                        ir::FACT_FLOAT_LOCAL,
+                        l,
+                        &path.pc,
+                        path.state[l as usize],
+                    );
                 }
             }
         }
@@ -50127,6 +50782,11 @@ extend Prover {
                     let rv = self.local_val(b, b.module, &mut path.state, 0);
                     if rv != NONE {
                         self.note_float_facts(ir::FACT_FLOAT_LOCAL, 0, &path.pc, rv, rfw);
+                    }
+                } else {
+                    let rv = self.local_val(b, b.module, &mut path.state, 0);
+                    if rv != NONE {
+                        self.note_simd_float_facts(b.module, b.local(0).ty, ir::FACT_FLOAT_LOCAL, 0, &path.pc, rv);
                     }
                 }
             }
@@ -51216,7 +51876,11 @@ extend Prover {
                         }
                     }
                 } else if np_cond != NONE {
-                    self.note_check(true, fid, &path.pc, np_cond);
+                    if self.body_ref().quants.len() != 0 && self.wsimd.node != NODE_NONE && d.module == self.wsimd.mid {
+                        self.note_proved(true, fid, self.fact_holds(&path.pc, np_cond, FACT_STEPS, false));
+                    } else {
+                        self.note_check(true, fid, &path.pc, np_cond);
+                    }
                 }
             }
             self.mem = null;

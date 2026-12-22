@@ -26233,12 +26233,12 @@ const fn branch_skips_only_zero(b: &Body, cond: Value, enter_true: bool, n_val: 
 
 // Pure SIMD `O_VOP` check (no memory effects or traps).
 const fn vop_pure(t: Inst) bool {
-    let code = (t.aux & VOP_CODE) as u32;
-    if code < core::OP_SIMD {
+    let sc = core::op_simd_code(t.aux & VOP_CODE);
+    if sc < 0 {
         return false;
     }
-    let s = (code - core::OP_SIMD) as u8;
-    return s <= core::SIMD_CONCAT || s >= core::SIMD_SWIZZLE && s <= core::SIMD_DOT;
+    let s = sc as u8;
+    return s <= core::SIMD_CONCAT || s >= core::SIMD_SWIZZLE && s <= core::SIMD_DOT || s >= core::SIMD_SWIZZLE2_ZERO && s <= core::SIMD_APPROX_SWIZZLE;
 }
 
 // Local stack slot index reached from pointer `v` through `O_PTRADD` chains, else NONE.

@@ -8779,6 +8779,66 @@ extend CEmit {
                 self.sput(d);
                 return ok;
             }
+            if rv0.kind == ir::RV_INTRINSIC && (rv0.c == ir::IN_SIMD_LOAD_INTERLEAVED || rv0.c == ir::IN_SIMD_STORE_INTERLEAVED) {
+                let load = rv0.c == ir::IN_SIMD_LOAD_INTERLEAVED;
+                let p = b.oper_arg(rv0.a as usize);
+                let aty = if load {
+                    rv0.target
+                } else {
+                    self.operand_ty(b, b.oper_arg((rv0.a + 1) as usize))
+                };
+                let mut rm = b.module;
+                let mut rt = aty;
+                let _ = self.mg.resolve(b.module, aty, &mut rm, &mut rt);
+                let ay = *self.p().module_ast_const(rm).type_at(rt);
+                let k = self.mg.arr_len(rm, &ay) as u64;
+                let mut vm = rm;
+                let mut vt = ay.as_data.arr.elem;
+                let _ = self.mg.resolve(rm, ay.as_data.arr.elem, &mut vm, &mut vt);
+                let vy = *self.p().module_ast_const(vm).type_at(vt);
+                let n = self.mg.arr_len(vm, &vy) as u64;
+                let et = vy.as_data.arr.elem;
+                let tot = k * n;
+                o.push_str("  { ");
+                let mut ok = true;
+                if !load {
+                    let v = b.oper_arg((rv0.a + 1) as usize);
+                    ok = ok && self.ty_c(b.module, aty, "__sc_ilv", o);
+                    o.push_str(" = ");
+                    ok = ok && self.emit_operand(b, v, o);
+                    o.push_str("; ");
+                }
+                let mut es = self.sget();
+                ok = ok && self.ty_c(vm, et, "", &mut es);
+                o.format_into("{} __sc_is[{}]; {} __sc_id[{}]; ", es.as_str(), tot, es.as_str(), tot);
+                self.sput(es);
+                if load {
+                    let mut d = self.sget();
+                    ok = ok && self.emit_place(b, s.place, &mut d);
+                    o.push_str("memcpy(__sc_is, (const void *)(");
+                    ok = ok && self.emit_operand(b, p, o);
+                    o.format_into(
+                        "), sizeof(__sc_is)); for (size_t __i = 0; __i < {}; __i++) for (size_t __c = 0; __c < {}; __c++) __sc_id[__c * {} + __i] = __sc_is[__i * {} + __c]; memcpy(&{}, __sc_id, sizeof(__sc_id)); }}\n",
+                        n,
+                        k,
+                        n,
+                        k,
+                        d.as_str(),
+                    );
+                    self.sput(d);
+                } else {
+                    o.format_into(
+                        "memcpy(__sc_is, &__sc_ilv, sizeof(__sc_is)); for (size_t __i = 0; __i < {}; __i++) for (size_t __c = 0; __c < {}; __c++) __sc_id[__i * {} + __c] = __sc_is[__c * {} + __i]; memcpy((void *)(",
+                        n,
+                        k,
+                        k,
+                        n,
+                    );
+                    ok = ok && self.emit_operand(b, p, o);
+                    o.push_str("), __sc_id, sizeof(__sc_id)); }\n");
+                }
+                return ok;
+            }
             if rv0.kind == ir::RV_INTRINSIC && (rv0.c == ir::IN_PREFETCH_READ || rv0.c == ir::IN_PREFETCH_WRITE) {
                 o.push_str("  __builtin_prefetch((const void *)(");
                 let ok = self.emit_operand(b, b.oper_arg(rv0.a as usize), o);
@@ -9362,7 +9422,7 @@ extend CEmit {
     // failure bit per lane and traps once, at the lowest failing lane (`__sc_panic_lane`); a mask
     // result collects its lane bits.
     fn emit_vec_store(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement, rv: &ir::Rvalue) bool {
-        if rv.kind == ir::RV_SIMD && rv.c >= ir::SIMD_SWIZZLE {
+        if rv.kind == ir::RV_SIMD && ir::simd_op(rv.c).rule >= ir::SR_INDEX {
             return self.emit_vec_ops(o, b, s, rv);
         }
         let mut ops: [u32; 3] = [ir::IR_NONE; 3];
@@ -9560,7 +9620,13 @@ extend CEmit {
         for i in 0..rv.b {
             ok = ok && self.emit_operand(b, b.oper_arg((rv.a + i) as usize), &mut sp[i as usize]);
         }
-        let vk = pick(op.rule == ir::SR_MASKED || op.rule >= ir::SR_MLOAD, op.arity as u32 - 1, 0u32);
+        let vk = if op.rule == ir::SR_MASKED || op.rule == ir::SR_MLOAD || op.rule == ir::SR_MSTORE {
+            op.arity as u32 - 1
+        } else if op.rule == ir::SR_DOT4 {
+            1u32
+        } else {
+            0u32
+        };
         let mut n: i64 = 0;
         let mut bt = BuiltinType::BT_VOID;
         ok = ok && self.vec_ty(b, b.operand(b.oper_arg((rv.a + vk) as usize)).ty, &mut n, &mut bt);
@@ -9611,8 +9677,8 @@ extend CEmit {
         let a = sp[0].as_str();
         let x = sp[1].as_str();
         let lp = "  for (uint32_t __sc_i = 0; __sc_i < ";
-        if op.rule == ir::SR_INDEX || op.rule == ir::SR_RT_INDEX || op.rule == ir::SR_MASKED || op.rule == ir::SR_MLOAD {
-            if c != ir::SIMD_SWIZZLE_OOB {
+        if op.rule == ir::SR_INDEX || op.rule == ir::SR_RT_INDEX || op.rule == ir::SR_MASKED || op.rule == ir::SR_MLOAD || op.rule == ir::SR_WIDEN_HALF || op.rule == ir::SR_DOT4 {
+            if c != ir::SIMD_SWIZZLE_OOB && c != ir::SIMD_SWIZZLE2_OOB {
                 o.push_str("  ");
                 ok = self.ty_c(b.module, rv.target, " __sc_r;\n", o);
             }
@@ -9649,28 +9715,49 @@ extend CEmit {
                 }
             },
             ir::SR_RT_INDEX => {
-                if c == ir::SIMD_SWIZZLE_OOB {
+                let swz2 = c == ir::SIMD_SWIZZLE2_ZERO || c == ir::SIMD_SWIZZLE2_OOB;
+                let y = sp[2].as_str();
+                let ix = pick(swz2, y, x);
+                let lim = pick(swz2, 2 * n, n);
+                if c == ir::SIMD_SWIZZLE_OOB || c == ir::SIMD_SWIZZLE2_OOB {
                     o.format_into(
                         "  uint64_t __sc_m = 0;\n{}{}; __sc_i++) __sc_m |= (uint64_t)({}.l[__sc_i] >= {}) << __sc_i;\n",
                         lp,
                         rn,
-                        x,
-                        n,
+                        ix,
+                        lim,
                     );
                     o.format_into("  {} = __sc_m;\n", d.as_str());
                     o.push_str("  }\n");
                     self.sput(d);
                     return ok;
                 }
-                o.format_into(
-                    "{}{}; __sc_i++) __sc_r.l[__sc_i] = {}.l[__sc_i] < {} ? {}.l[{}.l[__sc_i]] : 0;\n",
-                    lp,
-                    rn,
-                    x,
-                    n,
-                    a,
-                    x,
-                );
+                if swz2 {
+                    o.format_into(
+                        "{}{}; __sc_i++) __sc_r.l[__sc_i] = {}.l[__sc_i] < {} ? {}.l[{}.l[__sc_i]] : {}.l[__sc_i] < {} ? {}.l[{}.l[__sc_i] - {}] : 0;\n",
+                        lp,
+                        rn,
+                        ix,
+                        n,
+                        a,
+                        ix,
+                        ix,
+                        lim,
+                        x,
+                        ix,
+                        n,
+                    );
+                } else {
+                    o.format_into(
+                        "{}{}; __sc_i++) __sc_r.l[__sc_i] = {}.l[__sc_i] < {} ? {}.l[{}.l[__sc_i]] : 0;\n",
+                        lp,
+                        rn,
+                        x,
+                        n,
+                        a,
+                        x,
+                    );
+                }
             },
             ir::SR_MASKED => {
                 // compress: the active lanes from position 0 over `fill`; expand: each active lane takes
@@ -9696,6 +9783,100 @@ extend CEmit {
                         f,
                     );
                 }
+            },
+            ir::SR_WIDEN_HALF => {
+                let ut = if rbt == BuiltinType::BT_I16 || rbt == BuiltinType::BT_U16 {
+                    "uint16_t"
+                } else if rbt == BuiltinType::BT_I32 || rbt == BuiltinType::BT_U32 {
+                    "uint32_t"
+                } else {
+                    "uint64_t"
+                };
+                let wt = if rbt == BuiltinType::BT_I16 {
+                    "int16_t"
+                } else if rbt == BuiltinType::BT_I32 {
+                    "int32_t"
+                } else if rbt == BuiltinType::BT_I64 {
+                    "int64_t"
+                } else {
+                    ut
+                };
+                if c == ir::SIMD_WIDEN_ADD_LO || c == ir::SIMD_WIDEN_ADD_HI {
+                    let off = pick(c == ir::SIMD_WIDEN_ADD_HI, rn, 0i64);
+                    o.format_into(
+                        "{}{}; __sc_i++) __sc_r.l[__sc_i] = ({})(({})({}){}.l[{} + __sc_i] + ({})({}){}.l[{} + __sc_i]);\n",
+                        lp,
+                        rn,
+                        wt,
+                        ut,
+                        wt,
+                        a,
+                        off,
+                        ut,
+                        wt,
+                        x,
+                        off,
+                    );
+                } else if c == ir::SIMD_WIDEN_MUL_LO || c == ir::SIMD_WIDEN_MUL_HI {
+                    let off = pick(c == ir::SIMD_WIDEN_MUL_HI, rn, 0i64);
+                    o.format_into(
+                        "{}{}; __sc_i++) __sc_r.l[__sc_i] = ({})(({})({}){}.l[{} + __sc_i] * ({})({}){}.l[{} + __sc_i]);\n",
+                        lp,
+                        rn,
+                        wt,
+                        ut,
+                        wt,
+                        a,
+                        off,
+                        ut,
+                        wt,
+                        x,
+                        off,
+                    );
+                } else if c == ir::SIMD_PAIRWISE_ADD_WIDEN {
+                    o.format_into(
+                        "{}{}; __sc_i++) __sc_r.l[__sc_i] = ({})(({})({}){}.l[2 * __sc_i] + ({})({}){}.l[2 * __sc_i + 1]);\n",
+                        lp,
+                        rn,
+                        wt,
+                        ut,
+                        wt,
+                        a,
+                        ut,
+                        wt,
+                        a,
+                    );
+                } else {
+                    o.format_into(
+                        "{}{}; __sc_i++) __sc_r.l[__sc_i] = ({})(({})({}){}.l[2 * __sc_i] * ({})({}){}.l[2 * __sc_i] + ({})({}){}.l[2 * __sc_i + 1] * ({})({}){}.l[2 * __sc_i + 1]);\n",
+                        lp,
+                        rn,
+                        wt,
+                        ut,
+                        wt,
+                        a,
+                        ut,
+                        wt,
+                        x,
+                        ut,
+                        wt,
+                        a,
+                        ut,
+                        wt,
+                        x,
+                    );
+                }
+            },
+            ir::SR_DOT4 => {
+                let y = sp[2].as_str();
+                o.format_into(
+                    "{}{}; __sc_i++) {{ uint32_t __sc_s = (uint32_t){}.l[__sc_i]; for (uint32_t __sc_k = 0; __sc_k < 4; __sc_k++) __sc_s += (uint32_t)((int32_t){}.l[4 * __sc_i + __sc_k] * (int32_t){}.l[4 * __sc_i + __sc_k]); __sc_r.l[__sc_i] = (int32_t)__sc_s; }}\n",
+                    lp,
+                    rn,
+                    a,
+                    x,
+                    y,
+                );
             },
             ir::SR_REDUCE | ir::SR_DOT => {
                 ok = ok && self.emit_vec_reduce(o, c, &sp, n, bt, rbt, &d);
@@ -9852,9 +10033,9 @@ extend CEmit {
             o.format_into(") __sc_b = __sc_i; }}\n  {} = __sc_b;\n", d);
             return true;
         }
-        if c == ir::SIMD_REDUCE_ADD_TREE || c == ir::SIMD_REDUCE_MUL_TREE {
+        if c == ir::SIMD_REDUCE_ADD_TREE || c == ir::SIMD_REDUCE_MUL_TREE || c == ir::SIMD_APPROX_REDUCE_ADD || c == ir::SIMD_APPROX_REDUCE_MUL {
             // Halves: lane i of the lower half with lane i of the upper, until one lane.
-            let opc = mbe::if_s(c == ir::SIMD_REDUCE_ADD_TREE, "+", "*");
+            let opc = mbe::if_s(c == ir::SIMD_REDUCE_ADD_TREE || c == ir::SIMD_APPROX_REDUCE_ADD, "+", "*");
             o.format_into(
                 "  {} __sc_t[{}];\n{}0; __sc_i < {}; __sc_i++) __sc_t[__sc_i] = {}.l[__sc_i];\n",
                 t,
@@ -9867,6 +10048,25 @@ extend CEmit {
                 "  for (uint32_t __sc_h = {}; __sc_h != 0; __sc_h /= 2) for (uint32_t __sc_i = 0; __sc_i < __sc_h; __sc_i++) __sc_t[__sc_i] = __sc_t[__sc_i] {} __sc_t[__sc_i + __sc_h];\n",
                 n / 2,
                 opc,
+            );
+            o.format_into("  {} = __sc_t[0];\n", d);
+            return true;
+        }
+        if c == ir::SIMD_APPROX_REDUCE_MIN || c == ir::SIMD_APPROX_REDUCE_MAX {
+            let cmp = mbe::if_s(c == ir::SIMD_APPROX_REDUCE_MIN, "<", ">");
+            o.format_into(
+                "  {} __sc_t[{}];\n{}0; __sc_i < {}; __sc_i++) __sc_t[__sc_i] = {}.l[__sc_i];\n",
+                t,
+                n,
+                lp,
+                n,
+                v,
+            );
+            o.format_into(
+                "  for (uint32_t __sc_h = {}; __sc_h != 0; __sc_h /= 2) for (uint32_t __sc_i = 0; __sc_i < __sc_h; __sc_i++) {{ {} __sc_a = __sc_t[__sc_i], __sc_b = __sc_t[__sc_i + __sc_h]; __sc_t[__sc_i] = __sc_a {} __sc_b ? __sc_a : __sc_b; }}\n",
+                n / 2,
+                t,
+                cmp,
             );
             o.format_into("  {} = __sc_t[0];\n", d);
             return true;
@@ -10494,45 +10694,98 @@ extend CEmit {
             return false;
         }
         let rule = ir::simd_op(c).rule;
-        if rule != ir::SR_VEC && rule != ir::SR_LANES && rule != ir::SR_REDUCE {
+        let swz2 = c == ir::SIMD_SWIZZLE2_ZERO;
+        let aswz = c == ir::SIMD_APPROX_SWIZZLE;
+        let wh = rule == ir::SR_WIDEN_HALF;
+        let d4 = rule == ir::SR_DOT4;
+        if rule != ir::SR_VEC && rule != ir::SR_LANES && rule != ir::SR_REDUCE && !swz2 && !aswz && !wh && !d4 {
             return false;
         }
         let mut n: i64 = 0;
         let mut bt = BuiltinType::BT_VOID;
-        if !self.vec_ty(b, b.operand(b.oper_arg(rv.a as usize)).ty, &mut n, &mut bt) {
+        let vk = pick(d4, 1u32, 0u32);
+        if !self.vec_ty(b, b.operand(b.oper_arg((rv.a + vk) as usize)).ty, &mut n, &mut bt) {
             return false;
         }
-        for i in 1..rv.b {
-            let mut n2: i64 = 0;
-            let mut bt2 = BuiltinType::BT_VOID;
-            if !self.vec_ty(b, b.operand(b.oper_arg((rv.a + i) as usize)).ty, &mut n2, &mut bt2) || n2 != n || bt2 != bt {
+        let mut r = bt;
+        if aswz {
+            if rv.b != 2 {
                 return false;
             }
-        }
-        let mut r = bt;
-        if rule != ir::SR_VEC {
-            let mut rm = b.module;
-            let mut rt = rv.target;
-            self.rty(b, rv.target, &mut rm, &mut rt);
-            let ry = *self.p().module_ast_const(rm).type_at(rt);
-            if ry.kind == TypeKind::TYPE_BUILTIN {
-                r = ry.builtin();
-            } else {
-                let mut rn: i64 = 0;
-                if !self.vec_ty(b, rv.target, &mut rn, &mut r) {
+            let mut n1: i64 = 0;
+            let mut bt1 = BuiltinType::BT_VOID;
+            let mut rn: i64 = 0;
+            let mut rbt = BuiltinType::BT_VOID;
+            if !self.vec_ty(b, b.operand(b.oper_arg((rv.a + 1) as usize)).ty, &mut n1, &mut bt1) || n1 != n || !self.vec_ty(
+                b,
+                rv.target,
+                &mut rn,
+                &mut rbt,
+            ) || rn != n || rbt != bt {
+                return false;
+            }
+            r = bt1;
+        } else if swz2 {
+            if rv.b != 3 {
+                return false;
+            }
+            let mut n1: i64 = 0;
+            let mut bt1 = BuiltinType::BT_VOID;
+            let mut n2: i64 = 0;
+            let mut bt2 = BuiltinType::BT_VOID;
+            let mut rn: i64 = 0;
+            let mut rbt = BuiltinType::BT_VOID;
+            if !self.vec_ty(b, b.operand(b.oper_arg((rv.a + 1) as usize)).ty, &mut n1, &mut bt1) || n1 != n || bt1 != bt || !self.vec_ty(
+                b,
+                b.operand(b.oper_arg((rv.a + 2) as usize)).ty,
+                &mut n2,
+                &mut bt2,
+            ) || n2 != n || !self.vec_ty(b, rv.target, &mut rn, &mut rbt) || rn != n || rbt != bt {
+                return false;
+            }
+            r = bt2;
+        } else if d4 {
+            if rv.b != 3 {
+                return false;
+            }
+            let mut n2: i64 = 0;
+            let mut bt2 = BuiltinType::BT_VOID;
+            if !self.vec_ty(b, b.operand(b.oper_arg((rv.a + 2) as usize)).ty, &mut n2, &mut bt2) || n2 != n {
+                return false;
+            }
+            r = bt2;
+        } else {
+            for i in 1..rv.b {
+                let mut n2: i64 = 0;
+                let mut bt2 = BuiltinType::BT_VOID;
+                if !self.vec_ty(b, b.operand(b.oper_arg((rv.a + i) as usize)).ty, &mut n2, &mut bt2) || n2 != n || bt2 != bt {
                     return false;
                 }
             }
+            if rule != ir::SR_VEC {
+                let mut rm = b.module;
+                let mut rt = rv.target;
+                self.rty(b, rv.target, &mut rm, &mut rt);
+                let ry = *self.p().module_ast_const(rm).type_at(rt);
+                if ry.kind == TypeKind::TYPE_BUILTIN {
+                    r = ry.builtin();
+                } else {
+                    let mut rn: i64 = 0;
+                    if !self.vec_ty(b, rv.target, &mut rn, &mut r) {
+                        return false;
+                    }
+                }
+            }
         }
-        if vec_simd_tpl(c, bt, r).contains("__sc_f0") {
+        if !swz2 && !aswz && !wh && !d4 && vec_simd_tpl(c, bt, r).contains("__sc_f0") {
             return false;
         }
         let fl = bt == BuiltinType::BT_F32 || bt == BuiltinType::BT_F64;
-        let op = ir::OP_SIMD + pick(c == ir::SIMD_ABS && !fl, ir::SIMD_WRAP_ABS, c) as u32;
+        let op = ir::simd_op_code(pick(c == ir::SIMD_ABS && !fl, ir::SIMD_WRAP_ABS, c));
         let pl = self.vplan_quiet(op, bt, r, n);
         if pl.form == sp::PF_NATIVE {
             *chunks = 1;
-        } else if pl.form == sp::PF_SPLIT && rule != ir::SR_REDUCE && pl.chunks >= 2 {
+        } else if pl.form == sp::PF_SPLIT && rule != ir::SR_REDUCE && !swz2 && !aswz && pl.chunks >= 2 {
             *chunks = pl.chunks;
         } else {
             return false;
@@ -10561,7 +10814,7 @@ extend CEmit {
     /// The symbol of the `@simd_impl` entry that computes vector operation `c` over `n` lanes of `t` whole,
     /// result lanes `r`, under the current features (`ventry`), into `out`; false when none does.
     pub(package) fn lir_entry(self: &mut Self, c: u8, t: BuiltinType, r: BuiltinType, n: u64, out: &mut String) bool {
-        let e = self.ventry(ir::OP_SIMD + c as u32, t, r, n);
+        let e = self.ventry(ir::simd_op_code(c), t, r, n);
         return self.simd_on && e >= 0 && self.lir_entry_sym(e as u32, out);
     }
 
@@ -11092,17 +11345,21 @@ extend CEmit {
         }
         // A dot product has no combining operation, and compress and expand move lanes across the whole
         // vector: one call over all the lanes, as a run-time index.
-        let whole = rule == ir::SR_RT_INDEX || rule == ir::SR_DOT || rule == ir::SR_MASKED;
+        let whole = rule == ir::SR_RT_INDEX || rule == ir::SR_DOT || rule == ir::SR_MASKED || rule == ir::SR_WIDEN_HALF || rule == ir::SR_DOT4;
         if !whole && rule != ir::SR_REDUCE || rule == ir::SR_RT_INDEX && rn != n {
             return false;
         }
-        // A run-time index's key names the index lanes' type.
+        // A run-time index's key names the index lanes' type; dot4_add names operand 2's lane type.
         let mut r = pick(rule == ir::SR_RT_INDEX, bt, rbt);
         if rule == ir::SR_RT_INDEX {
             let mut xn: i64 = 0;
-            let _ = self.vec_ty(b, b.operand(b.oper_arg((rv.a + 1) as usize)).ty, &mut xn, &mut r);
+            let iop = pick(rv.b == 3, 2u32, 1u32);
+            let _ = self.vec_ty(b, b.operand(b.oper_arg((rv.a + iop) as usize)).ty, &mut xn, &mut r);
+        } else if rule == ir::SR_DOT4 {
+            let mut xn: i64 = 0;
+            let _ = self.vec_ty(b, b.operand(b.oper_arg((rv.a + 2) as usize)).ty, &mut xn, &mut r);
         }
-        let pl = self.vplan(ir::OP_SIMD + c as u32, bt, r, n);
+        let pl = self.vplan(ir::simd_op_code(c), bt, r, n);
         if pl.form == sp::PF_SCALAR || whole && pl.form != sp::PF_NATIVE {
             return false;
         }
@@ -11116,6 +11373,10 @@ extend CEmit {
                 return false;
             }
             call.format_into(")({}), {}, {})", sp[0].as_str(), sp[1].as_str(), sp[2].as_str());
+        } else if whole && rv.b == 1 {
+            call.format_into("{})", sp[0].as_str());
+        } else if whole && rv.b == 3 {
+            call.format_into("{}, {}, {})", sp[0].as_str(), sp[1].as_str(), sp[2].as_str());
         } else if whole {
             call.format_into("{}, {})", sp[0].as_str(), sp[1].as_str());
         } else if pl.form == sp::PF_NATIVE {
@@ -17416,7 +17677,7 @@ extend CEmit {
         }
         if !cf::is_empty(p.fn_features(d.module, d.node)) || unsafe (*(p.inl_store as *const inl::InlineStore)).vec_body(
             d,
-        ) == null {
+        ) == null && !inl::has_native_lanes(b) {
             return;
         }
         let tmask = self.body_tier_mask(d, 0);
@@ -18951,6 +19212,25 @@ extend CEmit {
                 }
                 let tid = rnd::canon_type_id(self.p(), rm, rt);
                 dst.push_u64(tid);
+                dst.push_str("ULL");
+                return true;
+            }
+            if k == ir::IN_SIMD_NATIVE_LANES as u32 {
+                if rv.b == TYPE_NONE {
+                    return self.fail("simd-native-lanes");
+                }
+                let mut rm = b.module;
+                let mut rt = rv.b;
+                self.rty(b, rv.b, &mut rm, &mut rt);
+                let ry = *self.p().module_ast_const(rm).type_at(rt);
+                let bt = if ry.kind == TypeKind::TYPE_BUILTIN {
+                    ry.builtin()
+                } else {
+                    BuiltinType::BT_U32
+                };
+                let pb = lay::target_for(self.p().arch).ptr as u32;
+                let nl = cf::native_lanes(self.fs, self.p().simd_width, cf::simd_elem_bytes(bt, pb));
+                dst.push_u64(nl);
                 dst.push_str("ULL");
                 return true;
             }
@@ -21993,6 +22273,13 @@ const fn vec_simd_tpl(c: u8, bt: BuiltinType, rbt: BuiltinType) str<'static> {
             ir::SIMD_IS_SIGN_NEG => "__sc_m |= (uint64_t)(signbit($a) != 0) << __sc_i;",
             ir::SIMD_IOTA => "$d = ($T)__sc_i;",
             ir::SIMD_CHOOSE => "$d = (($a >> __sc_i) & 1) ? $b : $c;",
+            ir::SIMD_APPROX_MIN => "$d = $a < $b ? $a : $b;",
+            ir::SIMD_APPROX_MAX => "$d = $a > $b ? $a : $b;",
+            ir::SIMD_APPROX_MADD => "$d = $a * $b + $c;",
+            ir::SIMD_APPROX_MSUB => "$d = $a * $b - $c;",
+            ir::SIMD_APPROX_RCP | ir::SIMD_APPROX_RCP_NR => "$d = ($T)1.0 / $a;",
+            ir::SIMD_APPROX_RSQRT | ir::SIMD_APPROX_RSQRT_NR => "$d = ($T)1.0 / sqrt$F($a);",
+            ir::SIMD_APPROX_TRUNC => "$d = __sc_f2i_$N($a);",
             _ => "",
         };
     }

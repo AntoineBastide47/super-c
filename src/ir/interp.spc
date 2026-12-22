@@ -15,6 +15,7 @@ import module::loader as loader;
 import build_system::manifest as bman;
 import graph::items as gitems;
 import ir::core as ir;
+import ir::cpu_features as cf;
 import ir::ctfe_vm as vm;
 import ir::contracts as ir_ct;
 import ir::lower as irl;
@@ -1082,6 +1083,7 @@ pub(package) struct Interp {
     /// checked type of an item the reader cannot see (`gitems::visible`) is refused, whatever a
     /// worker has done with it. ITEM_NONE (every stage after the type check) sees everything.
     pub(package) cur_item: loader::ItemId,
+    pub(package) cur_fn: DefId,
     pub(package) reach: *mut gitems::Reach,
     pub(package) elock_sem: psy::Semaphore,
     pub(package) elock_state: UnsafeCell<u64>,
@@ -1213,6 +1215,7 @@ pub(package) fn interp_new(pkg: *const loader::Package) Interp {
         pa_bc_owner: DefId { module: 0, node: NODE_NONE },
         pa_bc_prog: None,
         cur_item: loader::ITEM_NONE,
+        cur_fn: DefId { module: 0, node: NODE_NONE },
         edge_item: loader::ITEM_NONE,
         edge_last: u64::MAX,
         elock_sem: psy::Semaphore::new(0),
@@ -7436,6 +7439,13 @@ extend Interp {
             if self.failed {
                 return none();
             }
+            if rv.c >= ir::SIMD_APPROX_MIN && rv.c <= ir::SIMD_APPROX_SWIZZLE {
+                self.it_trap(
+                    IT_TRAP_UNSUPPORTED,
+                    "std::simd::approx operations are not allowed in compile-time evaluation",
+                );
+                return self.bail();
+            }
             if rv.c >= ir::SIMD_SWIZZLE {
                 return self.vec_lanes(b, &rv, &x);
             }
@@ -7838,6 +7848,98 @@ extend Interp {
                 self.vec_tag(id, b.module, rv.target);
                 return IVal { kind: IV_OBJ, tm: b.module, ty: rv.target, i: id, f: 0.0 };
             }
+            if rv.c == ir::IN_SIMD_LOAD_INTERLEAVED || rv.c == ir::IN_SIMD_STORE_INTERLEAVED {
+                let p = self.operand(b, env, b.oper_arg(rv.a as usize));
+                let load = rv.c == ir::IN_SIMD_LOAD_INTERLEAVED;
+                let v0 = if load {
+                    none()
+                } else {
+                    self.operand(b, env, b.oper_arg((rv.a + 1) as usize))
+                };
+                if self.failed {
+                    return none();
+                }
+                let aty = if load {
+                    rv.target
+                } else {
+                    b.operand(b.oper_arg((rv.a + 1) as usize)).ty
+                };
+                let mut am: ModuleId = 0;
+                let mut art = TYPE_NONE;
+                if aty == TYPE_NONE || !self.rty(b.module, aty, &mut am, &mut art) {
+                    return self.bail();
+                }
+                let ay = *self.p().module_ast_const(am).type_at(art);
+                if ay.kind != TypeKind::TYPE_ARRAY {
+                    return self.bail();
+                }
+                let k = self.arr_count(am, &ay, 0, NODE_NONE, 0, null, null) as u64;
+                let vty = ay.as_data.arr.elem;
+                let mut n: u64 = 0;
+                let mut em: ModuleId = 0;
+                let mut et = TYPE_NONE;
+                let mut bt = BuiltinType::BT_VOID;
+                if k < 2 || k > 4 || !self.vshape(am, vty, &mut n, &mut em, &mut et, &mut bt) {
+                    return self.bail();
+                }
+                if load {
+                    let arr_id = self.obj_new(k);
+                    if arr_id == 0 {
+                        return none();
+                    }
+                    let mut vids: [u32; 4] = [0; 4];
+                    for ch in 0..k {
+                        let vid = self.obj_new(n);
+                        if vid == 0 {
+                            return none();
+                        }
+                        self.vec_tag(vid, am, vty);
+                        vids[ch as usize] = vid;
+                    }
+                    for i in 0..n {
+                        for ch in 0..k {
+                            let mut obj: u32 = 0;
+                            let mut slot: u32 = 0;
+                            let mut cur = none();
+                            if !self.ptr_elem(b, p, (i * k + ch) as i64, et, &mut obj, &mut slot, &mut cur) {
+                                return none();
+                            }
+                            let mut l = cur;
+                            l.tm = em;
+                            l.ty = et;
+                            self.obj_mut(vids[ch as usize]).slots.set(i as usize, l);
+                        }
+                    }
+                    for ch in 0..k {
+                        self.obj_mut(arr_id).slots.set(
+                            ch as usize,
+                            IVal { kind: IV_OBJ, tm: am, ty: vty, i: vids[ch as usize], f: 0.0 },
+                        );
+                    }
+                    return IVal { kind: IV_OBJ, tm: b.module, ty: self.vty(b, rv.target), i: arr_id, f: 0.0 };
+                } else {
+                    if v0.kind != IV_OBJ || v0.i == 0 || self.obj_mut(v0.i as u32).slots.len() < k as usize {
+                        return self.bail();
+                    }
+                    let mut chv: [IVal; 4] = [none(); 4];
+                    for ch in 0..k {
+                        chv[ch as usize] = self.obj_mut(v0.i as u32).slots[ch as usize];
+                    }
+                    for i in 0..n {
+                        for ch in 0..k {
+                            let mut obj: u32 = 0;
+                            let mut slot: u32 = 0;
+                            let mut cur = none();
+                            if !self.ptr_elem(b, p, (i * k + ch) as i64, et, &mut obj, &mut slot, &mut cur) {
+                                return none();
+                            }
+                            let vl = self.vlane(chv[ch as usize], i, em, et);
+                            self.obj_mut(obj).slots.set(slot as usize, vl);
+                        }
+                    }
+                    return iv_unit();
+                }
+            }
             if rv.c == ir::IN_BOUNDS || rv.c == ir::IN_BOUNDS_PROVEN {
                 // PROVEN keeps the identical check here: CTFE catches a false proof as a trap
                 let iv = self.operand(b, env, b.oper_arg(rv.a as usize));
@@ -7953,6 +8055,27 @@ extend Interp {
                 }
                 let h = rnd::canon_type_id(self.p(), tm2, tt2);
                 return iv_int(0, Ast::builtin(BuiltinType::BT_U64), h as i64);
+            }
+            if rv.c == ir::IN_SIMD_NATIVE_LANES {
+                let mut tm2: ModuleId = 0;
+                let mut tt2 = TYPE_NONE;
+                let mut bt = BuiltinType::BT_VOID;
+                if !self.rty(b.module, rv.b, &mut tm2, &mut tt2) || !self.bt_of(tm2, tt2, &mut bt) {
+                    return self.bail();
+                }
+                let mut fs = self.p().features;
+                if b.owner.node != NODE_NONE && self.p().module_ast_const(b.owner.module).at_const(b.owner.node).kind == NodeKind::NODE_FUNCTION {
+                    fs = cf::join(fs, self.p().fn_set(b.owner.module, b.owner.node));
+                }
+                if self.cur_fn.node != NODE_NONE && self.p().module_ast_const(self.cur_fn.module).at_const(
+                    self.cur_fn.node,
+                ).kind == NodeKind::NODE_FUNCTION {
+                    fs = cf::join(fs, self.p().fn_set(self.cur_fn.module, self.cur_fn.node));
+                }
+                fs = cf::close(fs);
+                let pb = lay::target_for(self.p().arch).ptr as u32;
+                let n = cf::native_lanes(fs, self.p().simd_width, cf::simd_elem_bytes(bt, pb));
+                return iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), n);
             }
             if rv.c == ir::IN_CUSTOM_ATTR || rv.c == ir::IN_CUSTOM_ATTRS || rv.c == ir::IN_ANNOTATED || rv.c == ir::IN_ANNOTATED_FNS {
                 if rv.c == ir::IN_ANNOTATED || rv.c == ir::IN_ANNOTATED_FNS {
@@ -8853,7 +8976,13 @@ extend Interp {
         let tm = b.module;
         let tt = self.vty(b, rv.target);
         let op = ir::simd_op(c);
-        let vk = pick(op.rule == ir::SR_MASKED || op.rule >= ir::SR_MLOAD, op.arity as u32 - 1, 0u32);
+        let vk = if op.rule == ir::SR_MASKED || op.rule == ir::SR_MLOAD || op.rule == ir::SR_MSTORE {
+            op.arity as u32 - 1
+        } else if op.rule == ir::SR_DOT4 {
+            1u32
+        } else {
+            0u32
+        };
         let mut n: u64 = 0;
         let mut em: ModuleId = 0;
         let mut et = TYPE_NONE;
@@ -8872,10 +9001,12 @@ extend Interp {
         }
         let mut bits: u64 = 0;
         let mut id: u32 = 0;
-        if (op.rule == ir::SR_INDEX || op.rule == ir::SR_MASKED || c == ir::SIMD_SWIZZLE_ZERO || op.rule == ir::SR_MLOAD) && !rvec {
+        let oob = c == ir::SIMD_SWIZZLE_OOB || c == ir::SIMD_SWIZZLE2_OOB;
+        let swz2 = c == ir::SIMD_SWIZZLE2_ZERO || c == ir::SIMD_SWIZZLE2_OOB;
+        if (op.rule == ir::SR_INDEX || op.rule == ir::SR_MASKED || op.rule == ir::SR_WIDEN_HALF || op.rule == ir::SR_DOT4 || c == ir::SIMD_SWIZZLE_ZERO || c == ir::SIMD_SWIZZLE2_ZERO || op.rule == ir::SR_MLOAD) && !rvec {
             return self.bail(); // a vector result that is not a valid vector
         }
-        if rvec && c != ir::SIMD_SWIZZLE_OOB {
+        if rvec && !oob {
             id = self.obj_new(rn);
             if id == 0 {
                 return none();
@@ -8890,9 +9021,10 @@ extend Interp {
             let mut im: ModuleId = 0;
             let mut it = TYPE_NONE;
             let mut ib = BuiltinType::BT_VOID;
+            let iop = pick(swz2, 2u32, 1u32);
             if op.rule == ir::SR_RT_INDEX && !self.vshape(
                 tm,
-                Interp::vop_ty(b, rv, 1),
+                Interp::vop_ty(b, rv, iop),
                 &mut cnt,
                 &mut im,
                 &mut it,
@@ -8900,26 +9032,27 @@ extend Interp {
             ) {
                 return self.bail();
             }
+            let lim = pick(swz2, 2 * n, n);
             for i in 0..cnt {
                 let k = if op.rule == ir::SR_INDEX {
                     ir::aux_lane(b, rv.item.node, i) as u64
                 } else {
-                    self.vlane(x[1], i, tm, TYPE_NONE).i as u64
+                    self.vlane(x[iop as usize], i, tm, TYPE_NONE).i as u64
                 };
-                if c == ir::SIMD_SWIZZLE_OOB {
-                    bits = bits | pick(k >= n, 1u64, 0u64) << i;
+                if oob {
+                    bits = bits | pick(k >= lim, 1u64, 0u64) << i;
                     continue;
                 }
                 let l = if k < n {
                     self.vlane(x[0], k, em, et)
-                } else if c == ir::SIMD_SHUFFLE {
+                } else if c == ir::SIMD_SHUFFLE || c == ir::SIMD_SWIZZLE2_ZERO && k < 2 * n {
                     self.vlane(x[1], k - n, em, et)
                 } else {
                     pick(fl, iv_float(em, et, 0.0), iv_int(em, et, 0))
                 };
                 self.obj_mut(id).slots.set(i as usize, l);
             }
-            if c == ir::SIMD_SWIZZLE_OOB {
+            if oob {
                 return iv_int(tm, tt, bits as i64);
             }
         } else if op.rule == ir::SR_MASKED {
@@ -8937,6 +9070,49 @@ extend Interp {
                     self.obj_mut(id).slots.set(to as usize, vl);
                     k += 1;
                 }
+            }
+        } else if op.rule == ir::SR_WIDEN_HALF {
+            let pw = self.pw();
+            let off = pick(c == ir::SIMD_WIDEN_ADD_HI || c == ir::SIMD_WIDEN_MUL_HI, rn, 0u64);
+            for i in 0..rn {
+                let res = if c == ir::SIMD_WIDEN_ADD_LO || c == ir::SIMD_WIDEN_ADD_HI {
+                    let a = self.vlane(x[0], off + i, em, et).i;
+                    let bv = self.vlane(x[1], off + i, em, et).i;
+                    wrap_to(rbt, a.wrapping_add(bv), pw)
+                } else if c == ir::SIMD_WIDEN_MUL_LO || c == ir::SIMD_WIDEN_MUL_HI {
+                    let a = self.vlane(x[0], off + i, em, et).i;
+                    let bv = self.vlane(x[1], off + i, em, et).i;
+                    wrap_to(rbt, a.wrapping_mul(bv), pw)
+                } else if c == ir::SIMD_PAIRWISE_ADD_WIDEN {
+                    let a0 = self.vlane(x[0], 2 * i, em, et).i;
+                    let a1 = self.vlane(x[0], 2 * i + 1, em, et).i;
+                    wrap_to(rbt, a0.wrapping_add(a1), pw)
+                } else {
+                    let a0 = self.vlane(x[0], 2 * i, em, et).i;
+                    let b0 = self.vlane(x[1], 2 * i, em, et).i;
+                    let a1 = self.vlane(x[0], 2 * i + 1, em, et).i;
+                    let b1 = self.vlane(x[1], 2 * i + 1, em, et).i;
+                    wrap_to(rbt, a0.wrapping_mul(b0).wrapping_add(a1.wrapping_mul(b1)), pw)
+                };
+                self.obj_mut(id).slots.set(i as usize, iv_int(rem, ret, res));
+            }
+        } else if op.rule == ir::SR_DOT4 {
+            let pw = self.pw();
+            let mut n2: u64 = 0;
+            let mut em2: ModuleId = 0;
+            let mut et2 = TYPE_NONE;
+            let mut bt2 = BuiltinType::BT_VOID;
+            if !self.vshape(tm, Interp::vop_ty(b, rv, 2), &mut n2, &mut em2, &mut et2, &mut bt2) {
+                return self.bail();
+            }
+            for i in 0..rn {
+                let mut acc = self.vlane(x[0], i, rem, ret).i;
+                for k in 0..4u64 {
+                    let av = self.vlane(x[1], 4 * i + k, em, et).i;
+                    let bv = self.vlane(x[2], 4 * i + k, em2, et2).i;
+                    acc = acc.wrapping_add(av.wrapping_mul(bv));
+                }
+                self.obj_mut(id).slots.set(i as usize, iv_int(rem, ret, wrap_to(rbt, acc, pw)));
             }
         } else {
             return self.vec_mem(b, rv, x, n, em, et, x[(op.arity - 2) as usize].i as u64, id);
@@ -11622,6 +11798,19 @@ extend Interp {
             return FX_MAYBE;
         }
         let fd = a.ext(fn_id).function;
+        if fd.is_intrinsic() {
+            switch a.attr_ref(fn_id, AttrKind::ATTR_INTRINSIC) {
+                Some(at) => {
+                    let src = self.p().source_of(m as usize);
+                    let k = ir::simd_intrinsic(src.slice(at.str_span.start as usize, at.str_span.end as usize));
+                    let c = (k & 255) as u8;
+                    if k >> 8 == ir::SI_SIMD && c >= ir::SIMD_APPROX_MIN && c <= ir::SIMD_APPROX_SWIZZLE {
+                        return self.fx_disq(m, fn_id, fn_id, "calls a std::simd::approx operation", deep);
+                    }
+                },
+                None => {},
+            }
+        }
         if fd.body == NODE_NONE {
             return FX_MAYBE; // externs are classified at their call sites; bodyless may re-dispatch
         }

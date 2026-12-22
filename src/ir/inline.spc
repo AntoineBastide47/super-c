@@ -117,6 +117,16 @@ const fn size_within(b: &ir::CoreBody, k: usize) bool {
     return ns <= MAX_CALLEE_STMTS * k && nb <= MAX_CALLEE_BLOCKS * k && nl <= MAX_CALLEE_LOCALS * k;
 }
 
+pub(package) const fn has_native_lanes(b: &ir::CoreBody) bool {
+    for i in 0..b.rvalues_len() {
+        let rv = b.rvalue(i as u32);
+        if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_SIMD_NATIVE_LANES {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Whether a local of `b` (package `pkg`) is a vector: vector code, where the inliner reaches further
 /// (`CalleeInfo.vec_only`).
 pub(package) fn holds_vector(b: &ir::CoreBody, pkg: &loader::Package) bool {
@@ -127,7 +137,7 @@ pub(package) fn holds_vector(b: &ir::CoreBody, pkg: &loader::Package) bool {
             return true;
         }
     }
-    return false;
+    return has_native_lanes(b);
 }
 
 // Whether block `k` of `b` reaches itself through the successors of the blocks' terminators (switch targets
@@ -3625,6 +3635,23 @@ fn splice(
         }
         bt.blocks.push(ir::BasicBlock { stmt_start: kb.stmt_start + s0, stmt_len: kb.stmt_len, term: tm, sealed: true });
         blk_origin.push(orec);
+    }
+    // A `CP_NO_PANIC` callee's panic calls became `TM_UNREACHABLE`: fold any 2-way switch whose one arm
+    // directly terminates in `TM_UNREACHABLE` to an unconditional jump to the live arm.
+    if t.proved == ir::CP_NO_PANIC {
+        let b_end = bt.blocks.len();
+        for bi in b0 as usize..b_end {
+            let tm = bt.blocks[bi].term;
+            if tm.kind == ir::TM_SWITCH && tm.sw_len == 1 {
+                let t_arm = (bt.switch_pool[tm.sw_start as usize] & 0xFFFFFFFFu64) as u32;
+                let t_def = tm.t0;
+                if t_arm as usize >= b0 as usize && t_arm as usize < b_end && bt.blocks[t_arm as usize].term.kind == ir::TM_UNREACHABLE {
+                    bt.blocks[bi].term = ir::goto_term(t_def, tm.span);
+                } else if t_def as usize >= b0 as usize && t_def as usize < b_end && bt.blocks[t_def as usize].term.kind == ir::TM_UNREACHABLE {
+                    bt.blocks[bi].term = ir::goto_term(t_arm, tm.span);
+                }
+            }
+        }
     }
     // prelude: the parameters that read no argument in place take the call's argument operands
     // (original read order), each with the call's own implicit adjustment (autoref/deref) reproduced

@@ -471,6 +471,29 @@ pub(package) const SIMD_GATHER_PTR: u8 = 92; // ([*const T; N], m, fallback)
 pub(package) const SIMD_SCATTER_PTR: u8 = 93; // ([*mut T; N], m, v)
 pub(package) const SIMD_LOAD_MASKED_PTR: u8 = 94; // (pointer, m, fallback)
 pub(package) const SIMD_STORE_MASKED_PTR: u8 = 95; // (pointer, m, v)
+pub(package) const SIMD_SWIZZLE2_ZERO: u8 = 96; // (a, b, idx): lane i is (a ++ b)[idx[i]], or 0 past 2 * N
+pub(package) const SIMD_SWIZZLE2_OOB: u8 = 97; // (a, b, idx): the lanes whose index is at least 2 * N
+pub(package) const SIMD_WIDEN_ADD_LO: u8 = 98; // (a, b): low half widening sum into Simd<W, N / 2>
+pub(package) const SIMD_WIDEN_ADD_HI: u8 = 99; // (a, b): high half widening sum into Simd<W, N / 2>
+pub(package) const SIMD_WIDEN_MUL_LO: u8 = 100; // (a, b): low half widening product into Simd<W, N / 2>
+pub(package) const SIMD_WIDEN_MUL_HI: u8 = 101; // (a, b): high half widening product into Simd<W, N / 2>
+pub(package) const SIMD_PAIRWISE_ADD_WIDEN: u8 = 102; // (a): (a[2i] as W) + (a[2i + 1] as W) into Simd<W, N / 2>
+pub(package) const SIMD_PAIRWISE_DOT: u8 = 103; // (a, b): (a[2i]*b[2i] + a[2i+1]*b[2i+1]) mod 2^W into Simd<W, N / 2>
+pub(package) const SIMD_DOT4_ADD: u8 = 104; // (acc, a, b): acc[i] + sum_{k=0..4} a[4i+k]*b[4i+k] mod 2^32 into Simd<i32, N / 4>
+pub(package) const SIMD_APPROX_MIN: u8 = 105; // (a, b): fast lane-wise float minimum (NaN/+-0 engine-defined)
+pub(package) const SIMD_APPROX_MAX: u8 = 106; // (a, b): fast lane-wise float maximum (NaN/+-0 engine-defined)
+pub(package) const SIMD_APPROX_MADD: u8 = 107; // (a, b, c): fused or unfused a * b + c
+pub(package) const SIMD_APPROX_MSUB: u8 = 108; // (a, b, c): fused or unfused a * b - c
+pub(package) const SIMD_APPROX_RCP: u8 = 109; // (a): fast reciprocal estimate (~1/a)
+pub(package) const SIMD_APPROX_RCP_NR: u8 = 110; // (a): reciprocal estimate + 1 Newton-Raphson step
+pub(package) const SIMD_APPROX_RSQRT: u8 = 111; // (a): fast reciprocal square root estimate (~1/sqrt(a))
+pub(package) const SIMD_APPROX_RSQRT_NR: u8 = 112; // (a): reciprocal square root estimate + 1 Newton-Raphson step
+pub(package) const SIMD_APPROX_TRUNC: u8 = 113; // (a): trap-free float-to-int truncation (OOB/NaN target-defined)
+pub(package) const SIMD_APPROX_REDUCE_MIN: u8 = 114; // (a): fast horizontal float minimum
+pub(package) const SIMD_APPROX_REDUCE_MAX: u8 = 115; // (a): fast horizontal float maximum
+pub(package) const SIMD_APPROX_REDUCE_ADD: u8 = 116; // (a): unordered horizontal float sum
+pub(package) const SIMD_APPROX_REDUCE_MUL: u8 = 117; // (a): unordered horizontal float product
+pub(package) const SIMD_APPROX_SWIZZLE: u8 = 118; // (v, idx): raw dynamic byte/lane lookup (OOB target-defined)
 
 /// SimdOp.rule: how the operands and the result relate (V is operand 0's vector type, N its lanes).
 pub(package) const SR_VEC: u8 = 0; // every operand and the result are V
@@ -491,6 +514,8 @@ pub(package) const SR_REDUCE: u8 = 14; // (V) -> the element (bool for an overfl
 pub(package) const SR_DOT: u8 = 15; // (V, V) -> a scalar of the same kind, at least as wide as the element
 pub(package) const SR_MLOAD: u8 = 16; // the elements' place, [start or index vector,] [Mask<N>,] V -> V
 pub(package) const SR_MSTORE: u8 = 17; // the elements' place, start or index vector, Mask<N>, V -> unit (usize)
+pub(package) const SR_WIDEN_HALF: u8 = 18; // (V) or (V, V) -> Simd<W, N / 2>, W same signedness and twice the width
+pub(package) const SR_DOT4: u8 = 19; // (Simd<i32, N / 4>, Simd<A, N>, Simd<B, N>) -> Simd<i32, N / 4>, A/B 8-bit ints
 
 /// SimdOp.elem: the lane types the operation accepts (operand 0's lanes, or the result's for SR_ANY).
 pub(package) const SE_ANY: u8 = 0;
@@ -525,8 +550,11 @@ const fn mop(name: str<'static>, arity: u8, rule: u8, effect: u8) SimdOp {
     return SimdOp { name: name, arity: arity, rule: rule, elem: SE_ANY, effect: effect };
 }
 
+/// The number of original RV_SIMD codes before OP_CMP_LANES (fixed for bootstrap compatibility).
+pub(package) const SIMD_BASE_CODES: usize = 96;
+
 /// The number of RV_SIMD codes.
-pub(package) const SIMD_CODES: usize = 96;
+pub(package) const SIMD_CODES: usize = 119;
 
 pub(package) const SIMD_OPS: [SimdOp; SIMD_CODES] = [
     sop("iota", 0, SR_ANY, SE_ANY),
@@ -625,6 +653,29 @@ pub(package) const SIMD_OPS: [SimdOp; SIMD_CODES] = [
     mop("scatter_ptr", 3, SR_MSTORE, SM_WRITE_LANES),
     mop("load_masked_ptr", 3, SR_MLOAD, SM_READ_LANES),
     mop("store_masked_ptr", 3, SR_MSTORE, SM_WRITE_LANES),
+    sop("swizzle2_or_zero", 3, SR_RT_INDEX, SE_ANY),
+    sop("swizzle2_oob", 3, SR_RT_INDEX, SE_ANY),
+    sop("widen_add_lo", 2, SR_WIDEN_HALF, SE_INT),
+    sop("widen_add_hi", 2, SR_WIDEN_HALF, SE_INT),
+    sop("widen_mul_lo", 2, SR_WIDEN_HALF, SE_INT),
+    sop("widen_mul_hi", 2, SR_WIDEN_HALF, SE_INT),
+    sop("pairwise_add_widen", 1, SR_WIDEN_HALF, SE_INT),
+    sop("pairwise_dot", 2, SR_WIDEN_HALF, SE_INT),
+    sop("dot4_add", 3, SR_DOT4, SE_INT),
+    sop("approx_min", 2, SR_VEC, SE_FLOAT),
+    sop("approx_max", 2, SR_VEC, SE_FLOAT),
+    sop("approx_mul_add", 3, SR_VEC, SE_FLOAT),
+    sop("approx_mul_sub", 3, SR_VEC, SE_FLOAT),
+    sop("approx_rcp", 1, SR_VEC, SE_FLOAT),
+    sop("approx_rcp_nr", 1, SR_VEC, SE_FLOAT),
+    sop("approx_rsqrt", 1, SR_VEC, SE_FLOAT),
+    sop("approx_rsqrt_nr", 1, SR_VEC, SE_FLOAT),
+    sop("approx_trunc", 1, SR_LANES, SE_FLOAT),
+    sop("approx_reduce_min", 1, SR_REDUCE, SE_FLOAT),
+    sop("approx_reduce_max", 1, SR_REDUCE, SE_FLOAT),
+    sop("approx_reduce_add", 1, SR_REDUCE, SE_FLOAT),
+    sop("approx_reduce_mul", 1, SR_REDUCE, SE_FLOAT),
+    sop("approx_swizzle", 2, SR_RT_INDEX, SE_ANY),
 ];
 
 /// The SIMD_OPS row of code `c`.
@@ -673,6 +724,16 @@ pub(package) const fn simd_intrinsic(name: str) u32 {
     }
     if name == "simd.load_nt" || name == "simd.store_nt" {
         return SI_HINT << 8 | pick(name == "simd.load_nt", IN_SIMD_LOAD_NT, IN_SIMD_STORE_NT) as u32;
+    }
+    if name == "simd.load_interleaved_raw" || name == "simd.store_interleaved_raw" {
+        return SI_HINT << 8 | pick(
+            name == "simd.load_interleaved_raw",
+            IN_SIMD_LOAD_INTERLEAVED,
+            IN_SIMD_STORE_INTERLEAVED,
+        ) as u32;
+    }
+    if name == "simd.native_lanes" {
+        return SI_HINT << 8 | IN_SIMD_NATIVE_LANES as u32;
     }
     if name == "mem.sfence" {
         return SI_HINT << 8 | IN_SFENCE as u32;
@@ -740,7 +801,7 @@ pub(package) const OP_NEG: u32 = 10;
 pub(package) const OP_NOT: u32 = 11;
 pub(package) const OP_CAST: u32 = 12;
 pub(package) const OP_SIMD: u32 = 13;
-pub(package) const OP_CMP_LANES: u32 = OP_SIMD + SIMD_CODES as u32; // eq, ne, lt, le, gt, ge
+pub(package) const OP_CMP_LANES: u32 = OP_SIMD + SIMD_BASE_CODES as u32; // eq, ne, lt, le, gt, ge
 pub(package) const OP_CHOOSE_LANES: u32 = OP_CMP_LANES + 6;
 pub(package) const OP_LANES_TO_MASK: u32 = OP_CHOOSE_LANES + 1;
 pub(package) const OP_MASK_TO_LANES: u32 = OP_CHOOSE_LANES + 2;
@@ -748,7 +809,27 @@ pub(package) const OP_ANY_LANES: u32 = OP_CHOOSE_LANES + 3;
 pub(package) const OP_ALL_LANES: u32 = OP_CHOOSE_LANES + 4;
 pub(package) const OP_SHL_SCALAR: u32 = OP_CHOOSE_LANES + 5;
 pub(package) const OP_SHR_SCALAR: u32 = OP_CHOOSE_LANES + 6;
-pub(package) const OP_COUNT: u32 = OP_CHOOSE_LANES + 7;
+pub(package) const OP_EXT_SIMD: u32 = OP_CHOOSE_LANES + 7; // extended RV_SIMD codes (SIMD_BASE_CODES..)
+pub(package) const OP_COUNT: u32 = OP_EXT_SIMD + (SIMD_CODES - SIMD_BASE_CODES) as u32;
+
+/// The `OP_*` / `std::simd::Op` discriminant of RV_SIMD code `c`.
+pub(package) const fn simd_op_code(c: u8) u32 {
+    if c as usize < SIMD_BASE_CODES {
+        return OP_SIMD + c as u32;
+    }
+    return OP_EXT_SIMD + (c as usize - SIMD_BASE_CODES) as u32;
+}
+
+/// The RV_SIMD code (`0..SIMD_CODES`) of `OP_*` code `op`, or -1 when `op` is not an RV_SIMD op.
+pub(package) const fn op_simd_code(op: u32) i32 {
+    if op >= OP_SIMD && op < OP_CMP_LANES {
+        return (op - OP_SIMD) as i32;
+    }
+    if op >= OP_EXT_SIMD && op < OP_COUNT {
+        return (SIMD_BASE_CODES as u32 + (op - OP_EXT_SIMD)) as i32;
+    }
+    return -1;
+}
 
 const OP_NAMES: [str<'static>; 13] = [
     "add",
@@ -788,8 +869,9 @@ pub(package) const fn op_name(op: u32) str<'static> {
     if op < OP_SIMD {
         return ops[op as usize];
     }
-    if op < OP_CMP_LANES {
-        return simd_op((op - OP_SIMD) as u8).name;
+    let sc = op_simd_code(op);
+    if sc >= 0 {
+        return simd_op(sc as u8).name;
     }
     return pl[(op - OP_CMP_LANES) as usize];
 }
@@ -958,11 +1040,18 @@ pub(package) const IN_ANNOTATED: u8 = 41;
 /// IN_ANNOTATED_FNS: `Reflect::annotated_fns::<A, F>()`: returns `Slice<'static, AnnotatedFn<A, F>>`
 /// (`target`) across all loaded modules for attribute type `b`.
 pub(package) const IN_ANNOTATED_FNS: u8 = 42;
+/// IN_SIMD_LOAD_INTERLEAVED(p) / IN_SIMD_STORE_INTERLEAVED(p, v): interleaved K-way SIMD load/store
+/// (`[Simd<T, N>; K]`, K in 2..=4) via element pointer `p`.
+pub(package) const IN_SIMD_LOAD_INTERLEAVED: u8 = 43;
+pub(package) const IN_SIMD_STORE_INTERLEAVED: u8 = 44;
+/// IN_SIMD_NATIVE_LANES: `simd::native_lanes::<T>()`: native lane count of element type `T` (`b`)
+/// under the enclosing function's effective `CpuFeatureSet` and `Package.simd_width`.
+pub(package) const IN_SIMD_NATIVE_LANES: u8 = 45;
 
 /// True for the intrinsics whose `b` is a type, not an operand count: the measuring, describing and
 /// naming intrinsics, `dangling`, and custom-attribute queries.
 pub(package) const fn type_payload(c: u8) bool {
-    return c == IN_SIZEOF || c == IN_ALIGNOF || c == IN_TYPE_INFO || c == IN_DANGLING || c == IN_TYPE_NAME || c == IN_TYPE_ID || c == IN_CUSTOM_ATTR || c == IN_CUSTOM_ATTRS || c == IN_ANNOTATED || c == IN_ANNOTATED_FNS;
+    return c == IN_SIZEOF || c == IN_ALIGNOF || c == IN_TYPE_INFO || c == IN_DANGLING || c == IN_TYPE_NAME || c == IN_TYPE_ID || c == IN_SIMD_NATIVE_LANES || c == IN_CUSTOM_ATTR || c == IN_CUSTOM_ATTRS || c == IN_ANNOTATED || c == IN_ANNOTATED_FNS;
 }
 
 /// The `item.module` of a check the prover proved (`prove::check_kept`), made its PROVEN twin before

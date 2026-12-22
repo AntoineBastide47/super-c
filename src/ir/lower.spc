@@ -7000,11 +7000,12 @@ extend Lowerer {
             }
         }
         if target.node != NODE_NONE && self.is_intrinsic_fn(target) {
-            if self.intrinsic_code(target) == (ir::SI_HINT << 8 | ir::IN_TYPE_ID as u32) && self.body.targ_pool.len() > ts as usize {
+            let ic = self.intrinsic_code(target);
+            if (ic == (ir::SI_HINT << 8 | ir::IN_TYPE_ID as u32) || ic == (ir::SI_HINT << 8 | ir::IN_SIMD_NATIVE_LANES as u32)) && self.body.targ_pool.len() > ts as usize {
                 let tt = self.body.targ_pool[ts as usize];
                 self.body.targ_pool.truncate(ts as usize);
                 self.avput(argv);
-                return self.copy_op(self.rv_temp(ir::rv(ir::RV_INTRINSIC, ir::IR_NONE, tt, ir::IN_TYPE_ID, ty), sp));
+                return self.copy_op(self.rv_temp(ir::rv(ir::RV_INTRINSIC, ir::IR_NONE, tt, (ic & 0xFF) as u8, ty), sp));
             }
             self.body.targ_pool.truncate(ts as usize);
             let r = self.lower_intrinsic(target, &mut argv, ty, sp);
@@ -7645,7 +7646,7 @@ extend Lowerer {
             g.item.node = ir::CHECK_VEC;
             ops.set(0, self.copy_op(s));
             ops.set(1, self.copy_op(self.rv_temp(g, sp)));
-        } else if ir::simd_op(c).rule >= ir::SR_MLOAD {
+        } else if ir::simd_op(c).rule == ir::SR_MLOAD || ir::simd_op(c).rule == ir::SR_MSTORE {
             // The masked and gather forms check their active lanes themselves; the slice is a place.
             ops.set(0, self.copy_op(self.op_place(ops[0], sp)));
         }

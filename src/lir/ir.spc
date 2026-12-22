@@ -59,6 +59,10 @@ pub(package) const fn is_float(t: u8) bool {
     return t == T_F32 || t == T_F64;
 }
 
+pub(package) const fn float_like(t: u8) bool {
+    return is_float(t) || is_vec(t) && is_float(lane_type(t));
+}
+
 /// The lane count of vector type `t`.
 pub(package) const fn lanes(t: u8) u32 {
     return 1u32 << (t & 7) as u32;

@@ -143,22 +143,24 @@ pub(package) const fn plan(
 // Whether lane `i` of operation `op`'s result reads lane `i` of its vector operands only: its chunks
 // are independent.
 const fn lane_wise(op: u32) bool {
-    if op < ir::OP_SIMD || op >= ir::OP_CMP_LANES {
+    let sc = ir::op_simd_code(op);
+    if sc < 0 {
         return op != ir::OP_ANY_LANES && op != ir::OP_ALL_LANES;
     }
-    let c = (op - ir::OP_SIMD) as u8;
+    let c = sc as u8;
     let r = ir::simd_op(c).rule;
-    return r == ir::SR_VEC || r == ir::SR_MASK || r == ir::SR_CHOOSE || r == ir::SR_LANES || r == ir::SR_CHANGED || r == ir::SR_LOAD || r == ir::SR_STORE || c == ir::SIMD_LOAD_MASKED || c == ir::SIMD_STORE_MASKED;
+    return r == ir::SR_VEC || r == ir::SR_MASK || r == ir::SR_CHOOSE || r == ir::SR_LANES || r == ir::SR_CHANGED || r == ir::SR_LOAD || r == ir::SR_STORE || c == ir::SIMD_LOAD_MASKED || c == ir::SIMD_STORE_MASKED || c == ir::SIMD_PAIRWISE_ADD_WIDEN || c == ir::SIMD_PAIRWISE_DOT || c == ir::SIMD_DOT4_ADD;
 }
 
 // The lane-wise operation that combines two chunks of reduction `op` by its definition: the float
 // tree reductions add or multiply the upper half onto the lower half, and the wrapping and bitwise
 // integer reductions and the integer extremes are order-free. OP_COUNT for every other operation.
 const fn combine_op(op: u32) u32 {
-    if op < ir::OP_SIMD || op >= ir::OP_CMP_LANES {
+    let sc = ir::op_simd_code(op);
+    if sc < 0 {
         return ir::OP_COUNT;
     }
-    let c = (op - ir::OP_SIMD) as u8;
+    let c = sc as u8;
     let k = if c == ir::SIMD_REDUCE_ADD_TREE {
         ir::OP_ADD
     } else if c == ir::SIMD_REDUCE_MUL_TREE {

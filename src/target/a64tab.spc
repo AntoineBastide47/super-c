@@ -281,7 +281,16 @@ extend K {
     pub(package) const ZHD: u8 = 205;
     pub(package) const ZHN: u8 = 206;
     pub(package) const ZHM: u8 = 208;
-    pub(package) const COUNT: u8 = 209;
+    pub(package) const L2H: u8 = 209; // { Vt.8h, .. }: 2, 3 or 4 registers from Rt at 0
+    pub(package) const L3H: u8 = 210;
+    pub(package) const L4H: u8 = 211;
+    pub(package) const L2S: u8 = 212; // { Vt.4s, .. }: 2, 3 or 4 registers from Rt at 0
+    pub(package) const L3S: u8 = 213;
+    pub(package) const L4S: u8 = 214;
+    pub(package) const L2D: u8 = 215; // { Vt.2d, .. }: 2, 3 or 4 registers from Rt at 0
+    pub(package) const L3D: u8 = 216;
+    pub(package) const L4D: u8 = 217;
+    pub(package) const COUNT: u8 = 218;
 }
 
 // Register kinds 1 to 64: a class (`(k - 1) / 4`) and a field (`(k - 1) % 4`: bits 0, 5, 10, 16).
@@ -328,7 +337,7 @@ pub(package) const fn kind_at(ops: u64, i: u32) u8 {
 
 // ---- The table ----
 
-pub(package) const ROWS: [Row; 716] = [
+pub(package) const ROWS: [Row; 738] = [
     // Add and subtract, immediate.
     rf("mov", 0x11000000, Q::SF, QWX, k2(K::RDS, K::RNS), FL_SPMOV),
     r("cmp", 0x7100001F, Q::SF, QWX, k2(K::RNS, K::AIMM)),
@@ -784,6 +793,8 @@ pub(package) const ROWS: [Row; 716] = [
     r("fminnm", 0x0EA0C400, Q::VF, QVF_ALL, k3(K::VD, K::VN, K::VM)),
     r("fmax", 0x0E20F400, Q::VF, QVF_ALL, k3(K::VD, K::VN, K::VM)),
     r("fmin", 0x0EA0F400, Q::VF, QVF_ALL, k3(K::VD, K::VN, K::VM)),
+    r("frecps", 0x0E20FC00, Q::VF, QVF_ALL, k3(K::VD, K::VN, K::VM)),
+    r("frsqrts", 0x0EA0FC00, Q::VF, QVF_ALL, k3(K::VD, K::VN, K::VM)),
     r("fcmeq", 0x0E20E400, Q::VF, QVF_ALL, k3(K::VD, K::VN, K::VM)),
     r("fcmge", 0x2E20E400, Q::VF, QVF_ALL, k3(K::VD, K::VN, K::VM)),
     r("fcmgt", 0x2EA0E400, Q::VF, QVF_ALL, k3(K::VD, K::VN, K::VM)),
@@ -798,6 +809,8 @@ pub(package) const ROWS: [Row; 716] = [
     r("fabs", 0x0EA0F800, Q::VF, QVF_ALL, k2(K::VD, K::VN)),
     r("fneg", 0x2EA0F800, Q::VF, QVF_ALL, k2(K::VD, K::VN)),
     r("fsqrt", 0x2EA1F800, Q::VF, QVF_ALL, k2(K::VD, K::VN)),
+    r("frecpe", 0x0EA1D800, Q::VF, QVF_ALL, k2(K::VD, K::VN)),
+    r("frsqrte", 0x2EA1D800, Q::VF, QVF_ALL, k2(K::VD, K::VN)),
     r("frintn", 0x0E218800, Q::VF, QVF_ALL, k2(K::VD, K::VN)),
     r("frintm", 0x0E219800, Q::VF, QVF_ALL, k2(K::VD, K::VN)),
     r("frintp", 0x0EA18800, Q::VF, QVF_ALL, k2(K::VD, K::VN)),
@@ -953,11 +966,29 @@ pub(package) const ROWS: [Row; 716] = [
     r("st1", 0x4C006000, Q::NONE, 0, k2(K::L3B, K::M0)),
     r("st1", 0x4C002000, Q::NONE, 0, k2(K::L4B, K::M0)),
     r("ld2", 0x4C408000, Q::NONE, 0, k2(K::L2B, K::M0)),
+    r("ld2", 0x4C408400, Q::NONE, 0, k2(K::L2H, K::M0)),
+    r("ld2", 0x4C408800, Q::NONE, 0, k2(K::L2S, K::M0)),
+    r("ld2", 0x4C408C00, Q::NONE, 0, k2(K::L2D, K::M0)),
     r("ld3", 0x4C404000, Q::NONE, 0, k2(K::L3B, K::M0)),
+    r("ld3", 0x4C404400, Q::NONE, 0, k2(K::L3H, K::M0)),
+    r("ld3", 0x4C404800, Q::NONE, 0, k2(K::L3S, K::M0)),
+    r("ld3", 0x4C404C00, Q::NONE, 0, k2(K::L3D, K::M0)),
     r("ld4", 0x4C400000, Q::NONE, 0, k2(K::L4B, K::M0)),
+    r("ld4", 0x4C400400, Q::NONE, 0, k2(K::L4H, K::M0)),
+    r("ld4", 0x4C400800, Q::NONE, 0, k2(K::L4S, K::M0)),
+    r("ld4", 0x4C400C00, Q::NONE, 0, k2(K::L4D, K::M0)),
     r("st2", 0x4C008000, Q::NONE, 0, k2(K::L2B, K::M0)),
+    r("st2", 0x4C008400, Q::NONE, 0, k2(K::L2H, K::M0)),
+    r("st2", 0x4C008800, Q::NONE, 0, k2(K::L2S, K::M0)),
+    r("st2", 0x4C008C00, Q::NONE, 0, k2(K::L2D, K::M0)),
     r("st3", 0x4C004000, Q::NONE, 0, k2(K::L3B, K::M0)),
+    r("st3", 0x4C004400, Q::NONE, 0, k2(K::L3H, K::M0)),
+    r("st3", 0x4C004800, Q::NONE, 0, k2(K::L3S, K::M0)),
+    r("st3", 0x4C004C00, Q::NONE, 0, k2(K::L3D, K::M0)),
     r("st4", 0x4C000000, Q::NONE, 0, k2(K::L4B, K::M0)),
+    r("st4", 0x4C000400, Q::NONE, 0, k2(K::L4H, K::M0)),
+    r("st4", 0x4C000800, Q::NONE, 0, k2(K::L4S, K::M0)),
+    r("st4", 0x4C000C00, Q::NONE, 0, k2(K::L4D, K::M0)),
     r("ld1", 0x0D400000, Q::NONE, 0, k2(K::LNB, K::M0)),
     r("ld1", 0x0D404000, Q::NONE, 0, k2(K::LNH, K::M0)),
     r("ld1", 0x0D408000, Q::NONE, 0, k2(K::LNS, K::M0)),
@@ -1267,7 +1298,12 @@ const fn field_spec(k: u8) FieldSpec {
         K::IMM16 => fs(5, 16, FM_U, 0),
         K::UDF16 => fs(0, 16, FM_U, 0),
         K::FPIMM => fs(13, 8, FM_U, 0),
-        K::RTB | K::FELEM | K::ZL1 | K::V1QD | K::L2B | K::L3B | K::L4B => fs(0, 5, FM_U, 0),
+        K::RTB | K::FELEM | K::ZL1 | K::V1QD | K::L2B | K::L3B | K::L4B | K::L2H | K::L3H | K::L4H | K::L2S | K::L3S | K::L4S | K::L2D | K::L3D | K::L4D => fs(
+            0,
+            5,
+            FM_U,
+            0,
+        ),
         K::M0 | K::MZA | K::XLR | K::PAT | K::T1B | K::T2B | K::T3B | K::T4B => fs(5, 5, FM_U, 0),
         K::BARRIER | K::ISB => fs(8, 4, FM_U, 0),
         K::PG | K::PGZ | K::PGM => fs(10, 3, FM_U, 0),

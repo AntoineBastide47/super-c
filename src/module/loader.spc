@@ -9300,6 +9300,18 @@ extend Package {
                     self.modules[id as usize].backend = true;
                 }
             }
+            let ef = join2(std_dir, format("simd/backend/{}_ext.spc", bn).as_str());
+            if dutil::file_mtime(&ef) != 0 {
+                let eid = self.load_module(
+                    format("std::simd::backend::{}_ext", bn).as_str(),
+                    &ef,
+                    self.bootstrap,
+                    target,
+                );
+                if eid >= 0 {
+                    self.modules[eid as usize].backend = true;
+                }
+            }
             // The run-time choice of the copies reads the CPU detector (`sc_cpu_words`); a target's own
             // run-time level the kernel's HWCAP bits (`Target.run_time_hwcap`).
             let hwcap = switch tgt::target_of(target, self.arch) {

@@ -9,7 +9,7 @@ The operating system enters through std, gated by `@platform(...)` on the `OSES`
 | Runtime | `std/rt/base.spc` | traps, the scheduler hooks, the allocation tracker, crash reports |
 | Own C library | `std/rt/libc.spc`, `std/rt/libm.spc` | a target with `own_libc` (wasm32) links these in place of a system C library |
 | Compiler routines | `std/rt/builtins.spc` | 128-bit division, conversions and multiplication where the C library lacks them |
-| SIMD | `std/simd/backend/` | the vector operations of an instruction set (`Isa.simd_backend` names the file) |
+| SIMD | `std/simd/backend/` | the vector operations of an instruction set (`Isa.simd_backend` names `<arch>.spc`; companion `<arch>_ext.spc` loads alongside it) |
 
 The runtime embeds a per-thread 64 KiB slab allocator (`std/rt/base.spc`, backed by 4 MiB arenas on
 macOS, Linux, and Windows; wasm stays on `c_malloc`/`c_free`). Every `sc_lk_*` allocation entry routes

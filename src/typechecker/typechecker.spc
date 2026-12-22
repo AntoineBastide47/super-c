@@ -8283,9 +8283,12 @@ extend<'a> TypeChecker<'a> {
             k += 1;
         }
         self.eng_read(true);
+        let prev_fn = self.cir_mut().cur_fn;
+        self.cir_mut().cur_fn = DefId { module: self.cur_module(), node: self.icx.current_fn };
         self.cir_mut().err_refused = false;
         let cval = self.mod_ast_ref(c.module).at_const(c.node).as_data.const_def.value;
         let v = self.cir_mut().eval_typed(c.module, cval, c.module, &pn[0], &am[0], &ea[0], k as u8);
+        self.cir_mut().cur_fn = prev_fn;
         self.ev_err = self.ev_err || self.cir_mut().err_refused;
         self.eng_read(false);
         return v;
@@ -8475,6 +8478,43 @@ extend<'a> TypeChecker<'a> {
                 return true;
             }
             return false;
+        }
+        if node.kind == NodeKind::NODE_CALL && node.as_data.call.args.len == 0 {
+            let cid = node.as_data.call.callee;
+            let cn = *self.mod_ast_ref(m).at_const(cid);
+            if cn.kind == NodeKind::NODE_GENERIC_SPECIALIZATION && cn.as_data.specialization.types.len == 1 {
+                let fd = self.mod_ast_ref(m).resolution_def(cn.as_data.specialization.expression);
+                if fd.node != NODE_NONE && self.mod_ast_ref(fd.module).at_const(fd.node).kind == NodeKind::NODE_FUNCTION {
+                    if let Some(at) = self.tc_attr_ref(fd.module, fd.node, AttrKind::ATTR_INTRINSIC) {
+                        if diag::span_str(self.mod_src(fd.module), at.str_span.start, at.str_span.end) == "simd.native_lanes" {
+                            let tn = self.mod_ast_ref(m).list(cn.as_data.specialization.types)[0];
+                            let rt = if m == self.cur_module() {
+                                self.resolve_type(tn)
+                            } else {
+                                self.mod_ast_ref(m).type_of(tn)
+                            };
+                            if rt != TYPE_NONE && rt != TYPE_ERROR {
+                                let ry = *self.mod_ast_ref(m).type_at(rt);
+                                if ry.kind == TypeKind::TYPE_BUILTIN {
+                                    let fs = if self.icx.current_fn != NODE_NONE {
+                                        self.pkg().fn_set(self.cur_module(), self.icx.current_fn)
+                                    } else {
+                                        self.pkg().features
+                                    };
+                                    let pb = pick(self.tc_ptr32(), 4u32, 8u32);
+                                    let nl = cf::native_lanes(
+                                        fs,
+                                        self.pkg().simd_width,
+                                        cf::simd_elem_bytes(ry.builtin(), pb),
+                                    );
+                                    self.tc_lin_join(BuiltinType::BT_USIZE, id);
+                                    return self.tc_lin_add(out, i128::from_i64(nl));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         // Any other leaf with no parameter in it (a cast, a call, a variant) is the evaluator's business.
         if self.cir() != null {
@@ -38080,7 +38120,11 @@ extend TypeChecker {
             );
             return false;
         }
-        if kind == AttrKind::ATTR_SIMD_IMPL && cf::has(fs, cf::F_RELAXED_SIMD) {
+        let is_approx_op = {
+            let sc = ir::op_simd_code((*v) as u32);
+            sc >= ir::SIMD_APPROX_MIN as i32 && sc <= ir::SIMD_APPROX_SWIZZLE as i32
+        };
+        if kind == AttrKind::ATTR_SIMD_IMPL && cf::has(fs, cf::F_RELAXED_SIMD) && !is_approx_op {
             self.errors.emit_span(
                 dc::SIMD_IMPL_ENTRY_CANNOT_NEED_RELAXED_SIMD,
                 sp,
@@ -38316,6 +38360,13 @@ extend TypeChecker {
     // scalar type (BT_BOOL for a mask, BT_VOID for none; the index lanes' type for a run-time
     // index). Reports the expected signature otherwise.
     fn tc_simd_shape(self: &mut Self, owner: NodeId, op: u32, key: &mut u64) bool {
+        if op >= ir::OP_COUNT {
+            if self.pkg().bootstrap {
+                *key = 0;
+                return true;
+            }
+            return false;
+        }
         let fnd = self.ast_ref().ext(owner).function;
         let mut p: [SigTy; 4] = [[0] = SigTy {}];
         let np = fnd.params.len;
@@ -38327,8 +38378,9 @@ extend TypeChecker {
         } else {
             self.tc_sig_ty(TYPE_NONE)
         };
-        let sr = if op >= ir::OP_SIMD && op < ir::OP_CMP_LANES {
-            ir::simd_op((op - ir::OP_SIMD) as u8).rule
+        let sc = ir::op_simd_code(op);
+        let sr = if sc >= 0 {
+            ir::simd_op(sc as u8).rule
         } else {
             255u8
         };
@@ -38342,7 +38394,7 @@ extend TypeChecker {
             } else if op < ir::OP_SIMD {
                 1u8
             } else {
-                ir::simd_op((op - ir::OP_SIMD) as u8).arity
+                ir::simd_op(sc as u8).arity
             };
             ok = ok && np == n as u32 && v.k == SG_VEC;
             for i in 0..np.min(4) {
@@ -38364,7 +38416,7 @@ extend TypeChecker {
             let n: u32 = if op == ir::OP_CAST {
                 1
             } else {
-                ir::simd_op((op - ir::OP_SIMD) as u8).arity
+                ir::simd_op(sc as u8).arity
             };
             ok = ok && np == n && v.k == SG_VEC && (n == 1 || p[1].same(&v)) && r.k == SG_VEC && r.n == v.n;
             want = pick(n == 1, "(Simd<T, N>) Simd<U, N>", "(Simd<T, N>, Simd<T, N>) Simd<U, N>");
@@ -38457,16 +38509,44 @@ extend TypeChecker {
             ok = ok && np == 2 && v.k == SG_VEC && p[0].k == SG_PTR && p[0].mutp && p[0].bt == v.bt && r.k == SG_UNIT;
             want = "(*mut T, Simd<T, N>), the N elements at the pointer";
         } else if sr == ir::SR_RT_INDEX {
-            let m = op == ir::OP_SIMD + ir::SIMD_SWIZZLE_OOB as u32;
-            ok = ok && np == 2 && v.k == SG_VEC && p[1].k == SG_VEC && p[1].n == v.n && pick(
+            let two = sc == ir::SIMD_SWIZZLE2_ZERO as i32 || sc == ir::SIMD_SWIZZLE2_OOB as i32;
+            let m = sc == ir::SIMD_SWIZZLE_OOB as i32 || sc == ir::SIMD_SWIZZLE2_OOB as i32;
+            let ix = pick(two, p[2], p[1]);
+            ok = ok && np == pick(two, 3u32, 2u32) && v.k == SG_VEC && (!two || p[1].same(&v)) && ix.k == SG_VEC && ix.n == v.n && pick(
                 m,
                 r.k == SG_MASK && r.n == v.n,
                 r.same(&v),
             );
-            want = pick(m, "(Simd<T, N>, Simd<U, N>) Mask<N>", "(Simd<T, N>, Simd<U, N>) Simd<T, N>");
+            want = if two {
+                pick(
+                    m,
+                    "(Simd<T, N>, Simd<T, N>, Simd<U, N>) Mask<N>",
+                    "(Simd<T, N>, Simd<T, N>, Simd<U, N>) Simd<T, N>",
+                )
+            } else {
+                pick(m, "(Simd<T, N>, Simd<U, N>) Mask<N>", "(Simd<T, N>, Simd<U, N>) Simd<T, N>")
+            };
+        } else if sr == ir::SR_WIDEN_HALF {
+            let n = ir::simd_op(sc as u8).arity as u32;
+            ok = ok && np == n && v.k == SG_VEC && (n == 1 || p[1].same(&v)) && r.k == SG_VEC && r.n * 2 == v.n && bt_bytes(
+                r.bt,
+            ) == 2 * bt_bytes(v.bt) && !bt_is_float(r.bt) && bt_is_unsigned(r.bt) == bt_is_unsigned(v.bt);
+            want = pick(
+                n == 1,
+                "(Simd<T, N>) Simd<W, N / 2>, W twice T's width",
+                "(Simd<T, N>, Simd<T, N>) Simd<W, N / 2>, W twice T's width",
+            );
+        } else if sr == ir::SR_DOT4 {
+            v = p[1];
+            ok = ok && np == 3 && p[0].k == SG_VEC && p[0].bt == BuiltinType::BT_I32 && v.k == SG_VEC && bt_bytes(v.bt) == 1 && !bt_is_float(
+                v.bt,
+            ) && p[2].k == SG_VEC && p[2].n == v.n && bt_bytes(p[2].bt) == 1 && !bt_is_float(p[2].bt) && p[0].n * 4 == v.n && r.same(
+                &p[0],
+            );
+            want = "(Simd<i32, N / 4>, Simd<A, N>, Simd<B, N>) Simd<i32, N / 4>, A and B 8-bit ints";
         } else if sr == ir::SR_REDUCE || sr == ir::SR_DOT {
             let n = pick(sr == ir::SR_DOT, 2u32, 1u32);
-            let c = (op - ir::OP_SIMD) as u8;
+            let c = sc as u8;
             let rt = if c == ir::SIMD_REDUCE_ADD_OVF || c == ir::SIMD_REDUCE_MUL_OVF {
                 BuiltinType::BT_BOOL
             } else if c >= ir::SIMD_ARG_MIN && c <= ir::SIMD_ARG_MAX_NUM {
@@ -38496,8 +38576,8 @@ extend TypeChecker {
             ok = false;
         }
         // The lane class the operation takes.
-        let cls = if op >= ir::OP_SIMD && op < ir::OP_CMP_LANES {
-            ir::simd_op((op - ir::OP_SIMD) as u8).elem
+        let cls = if sc >= 0 {
+            ir::simd_op(sc as u8).elem
         } else if op >= ir::OP_AND && op <= ir::OP_SHR || op == ir::OP_NOT || op == ir::OP_SHL_SCALAR || op == ir::OP_SHR_SCALAR {
             ir::SE_INT
         } else if op == ir::OP_NEG {
@@ -38535,7 +38615,11 @@ extend TypeChecker {
             }
             return false;
         }
-        let rb = if sr == ir::SR_RT_INDEX || sr == ir::SR_CHANGED || op == ir::OP_SIMD + ir::SIMD_GATHER as u32 || op == ir::OP_SIMD + ir::SIMD_SCATTER as u32 {
+        let rb = if sr == ir::SR_RT_INDEX {
+            p[(np - 1) as usize].bt // the index lanes' type: the result is the source's lanes or a mask
+        } else if sr == ir::SR_DOT4 {
+            p[2].bt // the second 8-bit operand's type (acc and result are always i32)
+        } else if sr == ir::SR_CHANGED || op == ir::OP_SIMD + ir::SIMD_GATHER as u32 || op == ir::OP_SIMD + ir::SIMD_SCATTER as u32 {
             p[1].bt // the index lanes' or the cast result's type: the result is the source's lanes or a mask
         } else if r.k == SG_VEC || r.k == SG_SCALAR {
             r.bt
@@ -42128,8 +42212,11 @@ extend TypeChecker {
     /// answers with the item's visibility (a callee it may not see is a refusal, never a value).
     fn ev(self: &mut Self, m: ModuleId, id: NodeId) iri::IVal {
         self.eng_read(true);
+        let prev_fn = self.cir_mut().cur_fn;
+        self.cir_mut().cur_fn = DefId { module: self.cur_module(), node: self.icx.current_fn };
         self.cir_mut().err_refused = false;
         let v = self.cir_mut().eval(m, id);
+        self.cir_mut().cur_fn = prev_fn;
         self.ev_err = self.ev_err || self.cir_mut().err_refused;
         self.eng_read(false);
         return v;
@@ -42137,8 +42224,11 @@ extend TypeChecker {
 
     fn ev_static(self: &mut Self, m: ModuleId, id: NodeId) iri::StaticRes {
         self.eng_read(true);
+        let prev_fn = self.cir_mut().cur_fn;
+        self.cir_mut().cur_fn = DefId { module: self.cur_module(), node: self.icx.current_fn };
         self.cir_mut().err_refused = false;
         let r = self.cir_mut().eval_static(m, id);
+        self.cir_mut().cur_fn = prev_fn;
         self.ev_err = self.ev_err || self.cir_mut().err_refused;
         self.eng_read(false);
         return r;

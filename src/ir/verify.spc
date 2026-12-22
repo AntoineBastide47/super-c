@@ -213,10 +213,10 @@ fn vec_types(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue) str<'static> {
     // operand 0 (the result for `iota` and the loads).
     let vt = if op.rule == ir::SR_ANY || op.rule == ir::SR_LOAD {
         r.target
-    } else if op.rule == ir::SR_STORE || op.rule == ir::SR_MASKED || op.rule >= ir::SR_MLOAD {
+    } else if op.rule == ir::SR_STORE || op.rule == ir::SR_MASKED || op.rule == ir::SR_MLOAD || op.rule == ir::SR_MSTORE {
         tys[(op.arity - 1) as usize]
     } else {
-        tys[pick(op.rule == ir::SR_CHOOSE, 1usize, 0usize)]
+        tys[pick(op.rule == ir::SR_CHOOSE || op.rule == ir::SR_DOT4, 1usize, 0usize)]
     };
     let v = *da.type_at(vt);
     if v.kind != TypeKind::TYPE_SIMD {
@@ -324,13 +324,18 @@ fn lane_rules(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue, tys: &[TypeId; 4], v: 
             return true;
         },
         ir::SR_RT_INDEX => {
-            let mask = r.c == ir::SIMD_SWIZZLE_OOB;
+            let two = r.c == ir::SIMD_SWIZZLE2_ZERO || r.c == ir::SIMD_SWIZZLE2_OOB;
+            let mask = r.c == ir::SIMD_SWIZZLE_OOB || r.c == ir::SIMD_SWIZZLE2_OOB;
+            let it = pick(two, *da.type_at(tys[2]), t1);
             let kind_ok = pick(
                 mask,
                 res.kind == TypeKind::TYPE_MASK,
                 res.kind == TypeKind::TYPE_SIMD && res.as_data.arr.elem == v.as_data.arr.elem,
             );
-            return kind_ok && t1.kind == TypeKind::TYPE_SIMD && lane_class(da, &t1) != 1 && lane_class(da, &t1) != 3 && res.as_data.arr.len == t1.as_data.arr.len;
+            return kind_ok && (!two || tys[1] == tys[0]) && it.kind == TypeKind::TYPE_SIMD && lane_class(da, &it) != 1 && lane_class(
+                da,
+                &it,
+            ) != 3 && res.as_data.arr.len == it.as_data.arr.len;
         },
         ir::SR_MASKED => {
             return mask_of(da, tys[0], v) && tys[1] == vt && r.target == vt;
@@ -344,6 +349,26 @@ fn lane_rules(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue, tys: &[TypeId; 4], v: 
                 v.as_data.arr.elem
             };
             return r.target == want;
+        },
+        ir::SR_WIDEN_HALF => {
+            let rn = pick(res.kind == TypeKind::TYPE_SIMD, da.lanes(res), 0u64);
+            let vb = lane_bits(da, v);
+            let rb = pick(res.kind == TypeKind::TYPE_SIMD, lane_bits(da, res), 0u64);
+            let k0 = lane_class(da, v);
+            let kr = pick(res.kind == TypeKind::TYPE_SIMD, lane_class(da, res), 0u8);
+            let open = vn == 0 || rn == 0 || vb == 0 || rb == 0 || k0 == 0 || kr == 0;
+            return (op.arity == 1 || tys[1] == tys[0]) && res.kind == TypeKind::TYPE_SIMD && (open || rn * 2 == vn && rb == 2 * vb && k0 == kr && k0 != 3);
+        },
+        ir::SR_DOT4 => {
+            let t0 = *da.type_at(tys[0]);
+            let t2 = *da.type_at(tys[2]);
+            let rn = pick(res.kind == TypeKind::TYPE_SIMD, da.lanes(res), 0u64);
+            let b1 = lane_bits(da, v);
+            let b2 = pick(t2.kind == TypeKind::TYPE_SIMD, lane_bits(da, &t2), 0u64);
+            let open = vn == 0 || rn == 0 || b1 == 0 || b2 == 0;
+            return t0.kind == TypeKind::TYPE_SIMD && t2.kind == TypeKind::TYPE_SIMD && res.kind == TypeKind::TYPE_SIMD && r.target == tys[0] && (open || rn * 4 == vn && b1 == 8 && b2 == 8 && da.lanes(
+                &t2,
+            ) == vn && lane_class(da, &t2) != 3);
         },
         ir::SR_DOT => {
             // A scalar of the lanes' kind, at least as wide.

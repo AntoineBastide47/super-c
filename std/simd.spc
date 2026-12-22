@@ -358,6 +358,15 @@ extend<T: SimdInt, const N: usize> Simd<T, N> {
         static_assert(sizeof(U) < sizeof(T), "narrow_wrapping: U must be a narrower integer type than T");
         return self.cast::<U>();
     }
+
+    /// Each lane narrowed to `U` without runtime range checks; the caller proves every lane fits in `U`.
+    pub const fn narrow_in_range<U: SimdInt>(self: Self) Simd<U, N>
+        requires self.cast_checked::<U>().1.none()
+        panics if false
+    {
+        static_assert(sizeof(U) < sizeof(T), "narrow_in_range: U must be a narrower integer type than T");
+        return self.cast::<U>();
+    }
 }
 
 extend<T: SimdSigned, const N: usize> Simd<T, N> {
@@ -387,6 +396,31 @@ extend<T: SimdFloat, const N: usize> Simd<T, N> {
     /// `-0.0`.
     @intrinsic("simd.max")
     pub const fn max_num(self: Self, other: Self) Self;
+
+    /// IEEE 754-2019 minimumNumber of finite lanes; the caller proves every lane is finite.
+    pub const fn min_finite(self: Self, other: Self) Self
+        requires self.is_finite().all() && other.is_finite().all()
+        panics if false
+    {
+        return self.min_num(other);
+    }
+
+    /// IEEE 754-2019 maximumNumber of finite lanes; the caller proves every lane is finite.
+    pub const fn max_finite(self: Self, other: Self) Self
+        requires self.is_finite().all() && other.is_finite().all()
+        panics if false
+    {
+        return self.max_num(other);
+    }
+
+    /// Each lane truncated toward zero into `U` without saturation or NaN guards; the caller proves
+    /// every lane is not NaN and its truncation fits in `U`.
+    pub const fn cast_in_range<U: SimdInt>(self: Self) Simd<U, N>
+        requires self.trunc().cast_checked::<U>().1.none()
+        panics if false
+    {
+        return self.cast::<U>();
+    }
 
     /// IEEE 754-2019 minimum of each pair: a NaN lane gives NaN, and `-0.0` is below `+0.0`.
     @intrinsic("simd.minimum")
@@ -719,11 +753,10 @@ pub const fn greater_than<T: SimdElement, const N: usize>(a: Simd<T, N>, b: Simd
 pub const fn greater_equal<T: SimdElement, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Mask<N>;
 
 /// `v.clamp(lo, hi)`.
-pub const fn clamp<T: SimdElement, const N: usize>(v: Simd<T, N>, lo: Simd<T, N>, hi: Simd<T, N>) Simd<T, N> {
-    if lo.less_equal(hi) as u64 != ~0u64 >> (64 - N) as u64 {
-        panic("Simd::clamp: a lane has lo > hi or a NaN bound");
-    }
-    return lo.lane_max(v.lane_min(hi));
+pub const fn clamp<T: SimdElement, const N: usize>(v: Simd<T, N>, lo: Simd<T, N>, hi: Simd<T, N>) Simd<T, N>
+    panics if !lo.less_equal(hi).all()
+{
+    return v.clamp(lo, hi);
 }
 
 /// `a.wrapping_add(b)`.
@@ -897,6 +930,29 @@ pub const fn to_bits<T: SimdFloat, const N: usize>(a: Simd<T, N>) Simd<T::Bits, 
 @intrinsic("simd.bitcast")
 pub const fn from_bits<T: SimdFloat, const N: usize>(bits: Simd<T::Bits, N>) Simd<T, N>;
 
+/// Compile-time native lane count for element type `T` under the enclosing function's effective
+/// CPU features and the build's `--simd-width`: `16 / sizeof(T)` on 128-bit baselines
+/// (SSE2..SSE4.2, Neon, Wasm128), `32 / sizeof(T)` on AVX2 and default AVX-512, and `64 / sizeof(T)`
+/// on AVX-512 under `--simd-width=512`. Under `--simd-dispatch`, each run-time copy specializes
+/// `native_lanes::<T>()` to its own level.
+@intrinsic("simd.native_lanes")
+pub const fn native_lanes<T: SimdElement>() usize;
+
+/// Opt-in zero-token run-time width dispatch for 128/256/512-bit kernels over element type `T`.
+/// Calls `f512` when `native_lanes::<T>() * sizeof(T) >= 64`, `f256` when `>= 32`, else `f128`.
+/// Under `--simd-dispatch`, the compiler multiversions this function across the build's levels so
+/// each level folds to a single direct call with zero in-loop dispatch overhead.
+pub fn dispatch_width<T: SimdElement, R, F128: fn() R, F256: fn() R, F512: fn() R>(f128: F128, f256: F256, f512: F512) R {
+    let w = native_lanes::<T>() * sizeof(T);
+    if w >= 64 {
+        return f512();
+    }
+    if w >= 32 {
+        return f256();
+    }
+    return f128();
+}
+
 /// The lanes `0, 1, ..., N - 1` (every lane type holds `N - 1`).
 @intrinsic("simd.iota")
 pub const fn iota<T: SimdElement, const N: usize>() Simd<T, N>;
@@ -966,6 +1022,66 @@ pub const fn sfence()
     panics if false
 {
     unsafe intrin_simd_sfence();
+}
+
+@intrinsic("simd.load_interleaved_raw")
+unsafe const fn load_interleaved_raw<T: SimdElement, const N: usize, const K: usize>(p: *const T) [Simd<T, N>; K];
+
+@intrinsic("simd.store_interleaved_raw")
+unsafe const fn store_interleaved_raw<T: SimdElement, const N: usize, const K: usize>(p: *mut T, v: [Simd<T, N>; K]);
+
+/// Deinterleaving load of `2` channels of `N` lanes from `s` starting at `start`: result `[c][i]` is
+/// `s[start + 2 * i + c]`. Panics unless `start <= s.len()` and `2 * N <= s.len() - start`.
+pub const fn load_interleaved2<T: SimdElement, const N: usize>(s: []T, start: usize) [Simd<T, N>; 2] {
+    if !(start <= s.len() && 2 * N <= s.len() - start) {
+        panic("simd::load_interleaved2: slice range out of bounds");
+    }
+    return unsafe load_interleaved_raw::<T, N, 2>(s.as_ptr() + start);
+}
+
+/// Interleaving store of `2` channels of `N` lanes into `s` starting at `start`: writes `v[c][i]` to
+/// `s[start + 2 * i + c]`. Panics unless `start <= s.len()` and `2 * N <= s.len() - start`.
+pub const fn store_interleaved2<T: SimdElement, const N: usize>(s: []mut T, start: usize, v: [Simd<T, N>; 2]) {
+    if !(start <= s.len() && 2 * N <= s.len() - start) {
+        panic("simd::store_interleaved2: slice range out of bounds");
+    }
+    unsafe store_interleaved_raw::<T, N, 2>(s.as_mut_ptr() + start, v);
+}
+
+/// Deinterleaving load of `3` channels of `N` lanes from `s` starting at `start`: result `[c][i]` is
+/// `s[start + 3 * i + c]`. Panics unless `start <= s.len()` and `3 * N <= s.len() - start`.
+pub const fn load_interleaved3<T: SimdElement, const N: usize>(s: []T, start: usize) [Simd<T, N>; 3] {
+    if !(start <= s.len() && 3 * N <= s.len() - start) {
+        panic("simd::load_interleaved3: slice range out of bounds");
+    }
+    return unsafe load_interleaved_raw::<T, N, 3>(s.as_ptr() + start);
+}
+
+/// Interleaving store of `3` channels of `N` lanes into `s` starting at `start`: writes `v[c][i]` to
+/// `s[start + 3 * i + c]`. Panics unless `start <= s.len()` and `3 * N <= s.len() - start`.
+pub const fn store_interleaved3<T: SimdElement, const N: usize>(s: []mut T, start: usize, v: [Simd<T, N>; 3]) {
+    if !(start <= s.len() && 3 * N <= s.len() - start) {
+        panic("simd::store_interleaved3: slice range out of bounds");
+    }
+    unsafe store_interleaved_raw::<T, N, 3>(s.as_mut_ptr() + start, v);
+}
+
+/// Deinterleaving load of `4` channels of `N` lanes from `s` starting at `start`: result `[c][i]` is
+/// `s[start + 4 * i + c]`. Panics unless `start <= s.len()` and `4 * N <= s.len() - start`.
+pub const fn load_interleaved4<T: SimdElement, const N: usize>(s: []T, start: usize) [Simd<T, N>; 4] {
+    if !(start <= s.len() && 4 * N <= s.len() - start) {
+        panic("simd::load_interleaved4: slice range out of bounds");
+    }
+    return unsafe load_interleaved_raw::<T, N, 4>(s.as_ptr() + start);
+}
+
+/// Interleaving store of `4` channels of `N` lanes into `s` starting at `start`: writes `v[c][i]` to
+/// `s[start + 4 * i + c]`. Panics unless `start <= s.len()` and `4 * N <= s.len() - start`.
+pub const fn store_interleaved4<T: SimdElement, const N: usize>(s: []mut T, start: usize, v: [Simd<T, N>; 4]) {
+    if !(start <= s.len() && 4 * N <= s.len() - start) {
+        panic("simd::store_interleaved4: slice range out of bounds");
+    }
+    unsafe store_interleaved_raw::<T, N, 4>(s.as_mut_ptr() + start, v);
 }
 
 /// The `cols` bytes of each of `rows` rows (one to four, `stride` bytes apart from `src`) by column into
@@ -1070,6 +1186,67 @@ const fn swizzle_zero<T: SimdElement, U: SimdInt, const N: usize, const M: usize
 
 @intrinsic("simd.swizzle_oob")
 const fn swizzle_oob<T: SimdElement, U: SimdInt, const N: usize, const M: usize>(v: Simd<T, N>, idx: Simd<U, M>) Mask<M>;
+
+/// Lane `i` is `a[idx[i]]` for `idx[i] < N`, `b[idx[i] - N]` for `idx[i] < 2 * N`, else zero.
+pub const fn swizzle2_or_zero<T: SimdElement, U: SimdInt, const N: usize, const M: usize>(
+    a: Simd<T, N>,
+    b: Simd<T, N>,
+    idx: Simd<U, M>,
+) Simd<T, M>
+    panics if false
+{
+    static_assert(type_info::<U>().kind == type_info::<u8>().kind, "swizzle2_or_zero: the indexes must be unsigned");
+    return swizzle2_zero(a, b, idx);
+}
+
+/// `swizzle2_or_zero(a, b, idx)` with a mask of the out-of-range lanes (`idx[i] >= 2 * N`).
+pub const fn swizzle2_checked<T: SimdElement, U: SimdInt, const N: usize, const M: usize>(
+    a: Simd<T, N>,
+    b: Simd<T, N>,
+    idx: Simd<U, M>,
+) (Simd<T, M>, Mask<M>)
+    panics if false
+{
+    static_assert(type_info::<U>().kind == type_info::<u8>().kind, "swizzle2_checked: the indexes must be unsigned");
+    return (swizzle2_zero(a, b, idx), swizzle2_oob(a, b, idx));
+}
+
+@intrinsic("simd.swizzle2_or_zero")
+const fn swizzle2_zero<T: SimdElement, U: SimdInt, const N: usize, const M: usize>(
+    a: Simd<T, N>,
+    b: Simd<T, N>,
+    idx: Simd<U, M>,
+) Simd<T, M>;
+
+@intrinsic("simd.swizzle2_oob")
+const fn swizzle2_oob<T: SimdElement, U: SimdInt, const N: usize, const M: usize>(
+    a: Simd<T, N>,
+    b: Simd<T, N>,
+    idx: Simd<U, M>,
+) Mask<M>;
+
+/// Lane `i` is `a[i + K]` for `i + K < N`, else `b[i + K - N]`.
+pub const fn slide<const K: usize, T: SimdElement, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Simd<T, N>
+    requires K <= N
+    ensures |r| true
+{
+    static_assert(K <= N, "slide: K must be at most N");
+    return shuffle(a, b, slide_list::<N>(K));
+}
+
+const fn slide_list<const N: usize>(k: usize) [usize; N]
+    requires N >= 2 && N <= 64 && k <= N
+    ensures |a| forall i in 0..N { a[i] == k + i }
+    panics if false
+{
+    let mut a = [0usize; N];
+    for i in 0..N
+        invariant forall j in 0..i { a[j] == k + j }
+    {
+        a[i] = k + i;
+    }
+    return a;
+}
 
 /// Lane `i` is `v[N - 1 - i]`.
 pub const fn reverse<T: SimdElement, const N: usize>(v: Simd<T, N>) Simd<T, N>
@@ -1334,6 +1511,86 @@ pub const fn dot<A: SimdElement, T: SimdElement, const N: usize>(a: Simd<T, N>, 
 
 @intrinsic("simd.dot")
 const fn dot_lanes<A: SimdElement, T: SimdElement, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) A;
+
+// Widening and pairwise integer operations.
+
+/// Lane-wise widening sum: `(lo, hi)` where `lo[i] = (a[i] as W) + (b[i] as W)` and
+/// `hi[i] = (a[N / 2 + i] as W) + (b[N / 2 + i] as W)`. `W` has `T`'s signedness and twice its width (`N >= 4`).
+pub const fn widening_add<W: SimdInt, T: SimdInt, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) (
+    Simd<W, {N / 2}>,
+    Simd<W, {N / 2}>
+)
+    panics if false
+{
+    static_assert(N >= 4 && sizeof(W) == 2 * sizeof(T) && type_info::<W>().kind == type_info::<T>().kind, "widening_add: W must be an integer type of T's signedness with twice the width, and N >= 4");
+    return (widen_add_lo::<W>(a, b), widen_add_hi::<W>(a, b));
+}
+
+/// Lane-wise widening product: `(lo, hi)` where `lo[i] = (a[i] as W) * (b[i] as W)` and
+/// `hi[i] = (a[N / 2 + i] as W) * (b[N / 2 + i] as W)`. `W` has `T`'s signedness and twice its width (`N >= 4`).
+pub const fn widening_mul<W: SimdInt, T: SimdInt, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) (
+    Simd<W, {N / 2}>,
+    Simd<W, {N / 2}>
+)
+    panics if false
+{
+    static_assert(N >= 4 && sizeof(W) == 2 * sizeof(T) && type_info::<W>().kind == type_info::<T>().kind, "widening_mul: W must be an integer type of T's signedness with twice the width, and N >= 4");
+    return (widen_mul_lo::<W>(a, b), widen_mul_hi::<W>(a, b));
+}
+
+/// Pairwise widening sum: lane `i` is `(a[2 * i] as W) + (a[2 * i + 1] as W)`.
+/// `W` has `T`'s signedness and twice its width (`N >= 4`).
+pub const fn pairwise_add_widen<W: SimdInt, T: SimdInt, const N: usize>(a: Simd<T, N>) Simd<W, {N / 2}>
+    panics if false
+{
+    static_assert(N >= 4 && sizeof(W) == 2 * sizeof(T) && type_info::<W>().kind == type_info::<T>().kind, "pairwise_add_widen: W must be an integer type of T's signedness with twice the width, and N >= 4");
+    return pairwise_add_widen_lanes::<W>(a);
+}
+
+/// Pairwise widening multiply-add: lane `i` is `(a[2 * i] as W) * (b[2 * i] as W) + (a[2 * i + 1] as W) * (b[2 * i + 1] as W)`
+/// modulo `2^bits(W)`. `W` has `T`'s signedness and twice its width (`N >= 4`).
+pub const fn pairwise_dot<W: SimdInt, T: SimdInt, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Simd<W, {N / 2}>
+    panics if false
+{
+    static_assert(N >= 4 && sizeof(W) == 2 * sizeof(T) && type_info::<W>().kind == type_info::<T>().kind, "pairwise_dot: W must be an integer type of T's signedness with twice the width, and N >= 4");
+    return pairwise_dot_lanes::<W>(a, b);
+}
+
+/// Four-way byte dot-product accumulate: lane `i` is `acc[i] + sum_{k=0..4} (a[4 * i + k] as i32) * (b[4 * i + k] as i32)`
+/// modulo `2^32`. `A` and `B` are 8-bit integer types (`i8` or `u8`) and `N >= 8`.
+pub const fn dot4_add<A: SimdInt, B: SimdInt, const N: usize>(acc: Simd<i32, {N / 4}>, a: Simd<A, N>, b: Simd<B, N>) Simd<
+    i32,
+    {N / 4}
+>
+    panics if false
+{
+    static_assert(N >= 8 && sizeof(A) == 1 && sizeof(B) == 1, "dot4_add: A and B must be 8-bit integer types (i8 or u8), and N >= 8");
+    return dot4_add_lanes(acc, a, b);
+}
+
+@intrinsic("simd.widen_add_lo")
+const fn widen_add_lo<W: SimdInt, T: SimdInt, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Simd<W, {N / 2}>;
+
+@intrinsic("simd.widen_add_hi")
+const fn widen_add_hi<W: SimdInt, T: SimdInt, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Simd<W, {N / 2}>;
+
+@intrinsic("simd.widen_mul_lo")
+const fn widen_mul_lo<W: SimdInt, T: SimdInt, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Simd<W, {N / 2}>;
+
+@intrinsic("simd.widen_mul_hi")
+const fn widen_mul_hi<W: SimdInt, T: SimdInt, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Simd<W, {N / 2}>;
+
+@intrinsic("simd.pairwise_add_widen")
+const fn pairwise_add_widen_lanes<W: SimdInt, T: SimdInt, const N: usize>(a: Simd<T, N>) Simd<W, {N / 2}>;
+
+@intrinsic("simd.pairwise_dot")
+const fn pairwise_dot_lanes<W: SimdInt, T: SimdInt, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Simd<W, {N / 2}>;
+
+@intrinsic("simd.dot4_add")
+const fn dot4_add_lanes<A: SimdInt, B: SimdInt, const N: usize>(acc: Simd<i32, {N / 4}>, a: Simd<A, N>, b: Simd<B, N>) Simd<
+    i32,
+    {N / 4}
+>;
 
 // Masked and partial memory. An inactive lane never touches its element; every active lane is checked
 // before the first access, and a failing one traps at the lowest. `I` is `u32` or `u64`.
@@ -1786,4 +2043,27 @@ pub enum Op {
     AllLanes,
     ShlScalar,
     ShrScalar,
+    Swizzle2OrZero,
+    Swizzle2Oob,
+    WidenAddLo,
+    WidenAddHi,
+    WidenMulLo,
+    WidenMulHi,
+    PairwiseAddWiden,
+    PairwiseDot,
+    Dot4Add,
+    ApproxMin,
+    ApproxMax,
+    ApproxMulAdd,
+    ApproxMulSub,
+    ApproxRcp,
+    ApproxRcpNr,
+    ApproxRsqrt,
+    ApproxRsqrtNr,
+    ApproxTrunc,
+    ApproxReduceMin,
+    ApproxReduceMax,
+    ApproxReduceAdd,
+    ApproxReduceMul,
+    ApproxSwizzle,
 }

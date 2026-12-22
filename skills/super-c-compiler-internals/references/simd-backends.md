@@ -49,15 +49,18 @@ Source of truth: `src/ir/cpu_features.spc`, `src/emit/simd_plan.spc`, `std/simd/
   up to `COPY_MAX` (384 insns) per scalar level (`CPU_SCALAR`: x86-64-v3 POPCNT/LZCNT/BMI1/BMI2/MOVBE/FMA;
   arm64 LSE/RCPC/CSSC) when instruction savings meet `COPY_GAIN` (8).
 
-## Backend Table (`std/simd/backend/<arch>.spc`)
+## Backend Table (`std/simd/backend/<arch>.spc` and `<arch>_ext.spc`)
 
-- Loaded lazily by `loader::load_prelude` only when the build has features and a non-prelude module
-  names vectors or calls the SIMD-accelerated slice routines (`.sort`, `.is_sorted`, `.sort_stable`,
-  `.sort_stable_in`, `.sort_stable_in_place`, `.select_nth_unstable`), recorded in
-  `Ast.names_vectors` (`Package::names_vectors` skips prelude modules), so non-vector, non-sorting
-  programs pay nothing. Emits no unit of its own.
+- Loaded lazily by `loader::load_prelude` (loading `<arch>.spc` and its companion `<arch>_ext.spc`
+  when present) only when the build has features and a non-prelude module names vectors or calls
+  the SIMD-accelerated slice routines (`.sort`, `.is_sorted`, `.sort_stable`, `.sort_stable_in`,
+  `.sort_stable_in_place`, `.select_nth_unstable`), recorded in `Ast.names_vectors`
+  (`Package::names_vectors` skips prelude modules), so non-vector, non-sorting programs pay
+  nothing. Emits no unit of its own.
 - `build_simd_table` collects `@simd_impl` entries sorted by `(key, -feature_count, decl)` and
-  rejects duplicate `(key, feature_set)` entries. Key encodes `(op, lane_ty, res_ty, lanes)`.
+  rejects duplicate `(key, feature_set)` entries. Key encodes `(op, lane_ty, res_ty, lanes)`. On
+  wasm32, `RelaxedSimd` on `@simd_impl` is permitted only for `SIMD_APPROX_*` ops
+  (`src/typechecker/typechecker.spc`).
 
 ## Lowering Planner (`src/emit/simd_plan.spc`)
 
@@ -83,8 +86,12 @@ Source of truth: `src/ir/cpu_features.spc`, `src/emit/simd_plan.spc`, `std/simd/
   `__sc_t/__sc_si_<name>.h`; unused entries are never written. Constant swizzles/shuffles use
   `__builtin_shufflevector`. Without backend entries, `vec_fusion` fuses consecutive lane loops.
 - **Native LIR (`src/lir/lower.spc`):** uses the same chunk splitting; float `min_num`/`max_num`
-  lower to whole-vector LIR ops so `lir::opt` drops redundant NaN checks; checked gathers emit a
-  single vectorized bounds compare before `SIMD_GATHER_UNCHECKED`.
+  lower to whole-vector LIR ops so `lir::opt` drops redundant NaN checks; prover vector `requires`
+  facts propagate via `FKNOWN_KEY` (`VOP_NUMBER`, `CV_UNCHECKED`, `VOP_UNCHECKED`, `CP_NO_PANIC`)
+  to erase NaN, saturation, `clamp`, and `swizzle_or_zero` OOB guards; `SIMD_APPROX_*` ops lower
+  through `@simd_impl` entries or trap-free LIR fallbacks (non-CTFE; `--emit-c` uses UB-free
+  `__sc_f2i_*` for `SIMD_APPROX_TRUNC`); checked gathers emit a single vectorized bounds compare
+  before `SIMD_GATHER_UNCHECKED`.
 
 ## New Instruction Sets and Architecture Decisions
 
@@ -111,5 +118,5 @@ Order for an accepted ISA `A`:
 ## Tests
 
 `tests/simd/`: `target_feature_test.spc` (enums vs tables, diagnostics), `simd_plan_test.spc`,
-`simd_entry_test.spc` (every entry vs scalar loop), `simd_x86_test.spc`, `simd_aarch64_test.spc`,
-`simd_wasm_test.spc`, and `multiversion_test.spc`.
+`simd_entry_test.spc` (every entry vs scalar loop), `simd_gaps_test.spc`, `simd_x86_test.spc`,
+`simd_aarch64_test.spc`, `simd_wasm_test.spc`, and `multiversion_test.spc`.

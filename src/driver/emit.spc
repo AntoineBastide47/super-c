@@ -1372,7 +1372,7 @@ pub(package) fn build_simd_table(p: &mut loader::Package, n: usize) String {
                 continue;
             }
             let v = a.attr_value_of(k as u32);
-            if v.ok {
+            if v.ok && v.v != 0 {
                 p.simd_table.push(
                     cf::SimdEntry {
                         key: v.v,

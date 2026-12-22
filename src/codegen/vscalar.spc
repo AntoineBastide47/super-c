@@ -442,7 +442,7 @@ extend Lowerer {
             }
             return self.load_at(o, vt, dsa, 0);
         }
-        let c = (code - core::OP_SIMD) as u8;
+        let c = core::op_simd_code(code) as u8;
         let rule = core::simd_op(c).rule;
         if rule == core::SR_LOAD || rule == core::SR_STORE {
             return self.vmem(o, t, c, &ops, &tys);
@@ -456,7 +456,57 @@ extend Lowerer {
         if rule == core::SR_INDEX || rule == core::SR_RT_INDEX || rule == core::SR_MASKED {
             return self.vrearrange(b, o, t, c, &ops, &tys);
         }
+        if rule == core::SR_WIDEN_HALF || rule == core::SR_DOT4 {
+            return self.vwiden(o, t, c, sg, dsg, &ops, &tys);
+        }
         return self.vlanes(p, o, t, c, sg, dsg, &ops, &tys);
+    }
+
+    fn vwiden(self: &Self, o: &mut Body, t: Inst, c: u8, sg: bool, dsg: bool, ops: &[Value; 4], tys: &[u8; 4]) Value {
+        let rt = t.ty;
+        let rlt = lane_type(rt);
+        let rn = lanes(rt);
+        let dsa = self.slot_addr(o, type_bytes(rt, self.ptr), type_align(rt, self.ptr));
+        let ssa = self.vec_slots(o, ops, tys);
+        if c == core::SIMD_DOT4_ADD {
+            let alt = lane_type(tys[1]);
+            let blt = lane_type(tys[2]);
+            for k in 0..rn {
+                let mut acc = self.ld_lane(o, ssa[0], k, rlt);
+                for j in 0..4u32 {
+                    let a = self.int_to(o, self.ld_lane(o, ssa[1], 4 * k + j, alt), alt, rlt, sg);
+                    let bv = self.int_to(o, self.ld_lane(o, ssa[2], 4 * k + j, blt), blt, rlt, dsg);
+                    acc = self.bin(o, O_ADD, rlt, 0, acc, self.bin(o, O_MUL, rlt, 0, a, bv));
+                }
+                self.st_lane(o, dsa, k, rlt, acc);
+            }
+            return self.load_at(o, rt, dsa, 0);
+        }
+        let lt = lane_type(tys[0]);
+        let off = ast::pick(c == core::SIMD_WIDEN_ADD_HI || c == core::SIMD_WIDEN_MUL_HI, rn, 0u32);
+        for k in 0..rn {
+            let r = if c == core::SIMD_WIDEN_ADD_LO || c == core::SIMD_WIDEN_ADD_HI {
+                let a = self.int_to(o, self.ld_lane(o, ssa[0], off + k, lt), lt, rlt, sg);
+                let bv = self.int_to(o, self.ld_lane(o, ssa[1], off + k, lt), lt, rlt, sg);
+                self.bin(o, O_ADD, rlt, 0, a, bv)
+            } else if c == core::SIMD_WIDEN_MUL_LO || c == core::SIMD_WIDEN_MUL_HI {
+                let a = self.int_to(o, self.ld_lane(o, ssa[0], off + k, lt), lt, rlt, sg);
+                let bv = self.int_to(o, self.ld_lane(o, ssa[1], off + k, lt), lt, rlt, sg);
+                self.bin(o, O_MUL, rlt, 0, a, bv)
+            } else if c == core::SIMD_PAIRWISE_ADD_WIDEN {
+                let a0 = self.int_to(o, self.ld_lane(o, ssa[0], 2 * k, lt), lt, rlt, sg);
+                let a1 = self.int_to(o, self.ld_lane(o, ssa[0], 2 * k + 1, lt), lt, rlt, sg);
+                self.bin(o, O_ADD, rlt, 0, a0, a1)
+            } else {
+                let a0 = self.int_to(o, self.ld_lane(o, ssa[0], 2 * k, lt), lt, rlt, sg);
+                let b0 = self.int_to(o, self.ld_lane(o, ssa[1], 2 * k, lt), lt, rlt, sg);
+                let a1 = self.int_to(o, self.ld_lane(o, ssa[0], 2 * k + 1, lt), lt, rlt, sg);
+                let b1 = self.int_to(o, self.ld_lane(o, ssa[1], 2 * k + 1, lt), lt, rlt, sg);
+                self.bin(o, O_ADD, rlt, 0, self.bin(o, O_MUL, rlt, 0, a0, b0), self.bin(o, O_MUL, rlt, 0, a1, b1))
+            };
+            self.st_lane(o, dsa, k, rlt, r);
+        }
+        return self.load_at(o, rt, dsa, 0);
     }
 
     fn vlanes(
@@ -1456,18 +1506,22 @@ extend Lowerer {
             }
             return self.load_at(o, vt, dsa, 0);
         }
+        let swz2 = c == core::SIMD_SWIZZLE2_ZERO || c == core::SIMD_SWIZZLE2_OOB;
+        let oob = c == core::SIMD_SWIZZLE_OOB || c == core::SIMD_SWIZZLE2_OOB;
+        let iop = ast::pick(swz2, 2usize, 1usize);
         let cnt = if rule == core::SR_INDEX {
             b.pool[t.c as usize]
         } else {
-            lanes(tys[1])
+            lanes(tys[iop])
         };
-        if c == core::SIMD_SWIZZLE_OOB {
-            let ilt = lane_type(tys[1]);
-            let isa = self.vec_slot(o, ops[1], tys[1]);
+        if oob {
+            let ilt = lane_type(tys[iop]);
+            let isa = self.vec_slot(o, ops[iop], tys[iop]);
+            let lim = ast::pick(swz2, 2 * n, n);
             let mut mk = self.iconst(o, T_I64, 0);
             for k in 0..cnt {
                 let ix = self.int_to(o, self.ld_lane(o, isa, k, ilt), ilt, T_I64, false);
-                mk = self.or_mask_bit(o, mk, self.icmp(o, C_UGE, ix, self.iconst(o, T_I64, n)), k);
+                mk = self.or_mask_bit(o, mk, self.icmp(o, C_UGE, ix, self.iconst(o, T_I64, lim)), k);
             }
             return self.int_to(o, mk, T_I64, t.ty, false);
         }
@@ -1488,13 +1542,28 @@ extend Lowerer {
             }
             return self.load_at(o, t.ty, dsa, 0);
         }
-        let ilt = lane_type(tys[1]);
+        let ilt = lane_type(tys[iop]);
         let zpt = self.iconst(o, self.pt, 0);
         for k in 0..cnt {
-            let ix64 = self.int_to(o, self.ld_lane(o, ssa[1], k, ilt), ilt, T_I64, false);
-            let ok = self.icmp(o, C_ULT, ix64, self.iconst(o, T_I64, n));
-            let idx = self.sel(o, self.pt, ok, self.int_to(o, ix64, T_I64, self.pt, false), zpt);
-            let v = self.sel(o, lt, ok, self.load_at(o, lt, self.ptr_idx(o, ssa[0], idx, eb), 0), zero);
+            let ix64 = self.int_to(o, self.ld_lane(o, ssa[iop], k, ilt), ilt, T_I64, false);
+            let ok0 = self.icmp(o, C_ULT, ix64, self.iconst(o, T_I64, n));
+            let idx0 = self.sel(o, self.pt, ok0, self.int_to(o, ix64, T_I64, self.pt, false), zpt);
+            let v0 = self.load_at(o, lt, self.ptr_idx(o, ssa[0], idx0, eb), 0);
+            let v = if swz2 {
+                let ok1 = self.icmp(o, C_ULT, ix64, self.iconst(o, T_I64, 2 * n));
+                let sub = self.bin(o, O_SUB, T_I64, 0, ix64, self.iconst(o, T_I64, n));
+                let idx1 = self.sel(
+                    o,
+                    self.pt,
+                    ok1,
+                    self.sel(o, self.pt, ok0, zpt, self.int_to(o, sub, T_I64, self.pt, false)),
+                    zpt,
+                );
+                let v1 = self.load_at(o, lt, self.ptr_idx(o, ssa[1], idx1, eb), 0);
+                self.sel(o, lt, ok0, v0, self.sel(o, lt, ok1, v1, zero))
+            } else {
+                self.sel(o, lt, ok0, v0, zero)
+            };
             self.st_lane(o, dsa, k, lt, v);
         }
         return self.load_at(o, t.ty, dsa, 0);

@@ -18,30 +18,37 @@ Prelude compiler types declared in `std/simd.spc` (`Simd<T, N>`, `Mask<N>`).
 
 - **Construction/indexing:** `[1.0, 2.0, 3.0, 4.0]` (with expected vector type), `Simd::splat`,
   `from_array`/`to_array`, `v[i]` (place; OOB const index is compile error, dynamic traps),
-  `get`/`set`, `extract::<I>()`/`replace::<I>()`, `Simd::<T, N>::LANES`.
+  `get`/`set`, `extract::<I>()`/`replace::<I>()`, `Simd::<T, N>::LANES`, `simd::native_lanes<T>()`
+  (compile-time lane count for the effective target features and `simd_width`), and opt-in
+  runtime width dispatch `simd::dispatch_width`.
 - **Operators:** `+ - * / %`, unary `-`, `& | ^ ~`, `<< >>` apply scalar rules per lane (trapping
   ops trap once at the lowest failing lane: `lane <i>: <msg>`). Binary ops accept a lane scalar on
   either side (`v * 3.0`, `3.0 * v`). Lane bounds: `SimdInt`, `SimdSigned`, `SimdFloat` (`std`-only).
 - **Lane methods (also free functions in `std::simd`):**
   - `SimdInt`: `wrapping_{add,sub,mul,neg,shl,shr}`, `checked_{add,sub,mul}` -> `(Simd, Mask)`,
     `saturating_{add,sub}`, `min`/`max`, `leading_zeros`/`trailing_zeros`/`count_ones`,
-    `rotate_{left,right}`, `reverse_bits`, `swap_bytes`, `abs_diff`, signed `wrapping_abs`.
+    `rotate_{left,right}`, `reverse_bits`, `swap_bytes`, `abs_diff`, signed `wrapping_abs`,
+    `widening_{add,mul}` -> `(Simd<W, N/2>, Simd<W, N/2>)`, `pairwise_add_widen`, `pairwise_dot`,
+    `dot4_add` -> `Simd<i32, N/4>`.
   - `SimdSigned`: `abs`.
   - `SimdFloat`: `copysign`, `sqrt`, `ceil`, `floor`, `trunc`, `round_even`, `fma`,
     `min_num`/`max_num` (IEEE minimumNumber/maximumNumber; `-0.0`/`+0.0`), `minimum`/`maximum`
-    (propagates NaN), `is_{nan,infinite,finite,normal,subnormal,sign_negative}`,
-    `to_bits`/`from_bits`.
+    (propagates NaN), contract-gated `min_finite`/`max_finite`,
+    `is_{nan,infinite,finite,normal,subnormal,sign_negative}`, `to_bits`/`from_bits`.
   - All lanes: `equal`/`not_equal`/`less_than`/`less_equal`/`greater_than`/`greater_equal` ->
     `Mask<N>`, `clamp` (panics if `lo > hi` or NaN), `m.choose(t, f)` / `simd::choose`, `iota`.
-  - Conversions (methods only): `cast`, `cast_checked`, `widen`, `narrow`, `narrow_saturating`,
-    `narrow_wrapping`, `bitcast::<U, M>`, `low_half`/`high_half`, `simd::concat`.
+  - Conversions (methods only): `cast`, `cast_checked`, contract-gated `cast_in_range`, `widen`,
+    `narrow`, `narrow_saturating`, `narrow_wrapping`, contract-gated `narrow_in_range`,
+    `bitcast::<U, M>`, `low_half`/`high_half`, `simd::concat`.
 - **Contiguous memory:** `simd::load(s, start)` / `simd::store(s, start, v)` check `N` lanes
-  once (`start <= len && N <= len - start`; BCE eliminates constant-`N` loop checks). Unsafe raw
+  once (`start <= len && N <= len - start`; BCE eliminates constant-`N` loop checks);
+  `load_interleaved{2,3,4}` / `store_interleaved{2,3,4}` check `K * N` lanes once. Unsafe raw
   forms: `load_unaligned`/`store_unaligned`, `load_aligned`/`store_aligned`, and non-temporal
   streaming `load_nt`/`store_nt` with `simd::sfence()` (CTFE-evaluable; lower to `MEM_NONTEMPORAL`
   and `mem.sfence` in LIR).
 - **Rearrangement:** constant-index `swizzle(v, idx)` / `shuffle(a, b, idx)` (checked at compile
-  time, no function values), dynamic `swizzle_or_zero`/`swizzle_checked`, `reverse`,
+  time, no function values), `simd::slide<const K: usize>(a, b)`, dynamic `swizzle_or_zero`/
+  `swizzle_checked`, `swizzle2_or_zero`/`swizzle2_checked` (2-vector byte LUT), `reverse`,
   `rotate_lanes_{left,right}`, `interleave_{low,high}`, `deinterleave_{even,odd}`, `zip`/`unzip`,
   `unsafe interleave_rows4`, `compress`, `expand`.
 - **Reductions:** integer `reduce_{add,mul}` (mod 2^W), `reduce_{add,mul}_checked` (`Option<T>`),
@@ -58,6 +65,20 @@ Prelude compiler types declared in `std/simd.spc` (`Simd<T, N>`, `Mask<N>`).
 - **Masks (`Mask<N>`):** `splat`, `from_array`/`to_array`, `get`/`set` (no `m[i]`, not a bool
   condition), `& | ^ ! ~ == !=`, `any`/`all`/`none`/`count`/`first_set`/`last_set`,
   `to_bits`/`from_bits`/`from_bits_truncate`.
+
+## Approximate SIMD (`std::simd::approx`)
+
+Opt-in raw-hardware and approximate free functions (`std/simd/approx.spc`, free functions only;
+never `const fn`, rejected in CTFE and `lint --const`, never used in `src/` or `std/simd/math/`).
+Every function is safe, trap-free, and UB-free (including under `--emit-c`), while edge-case
+results (NaNs, signed zeros, out-of-range conversions, OOB swizzles, FMA contraction, reciprocal
+precision, horizontal association order) follow the target ISA:
+
+- `min`, `max`, `clamp`, `mul_add`, `mul_sub`
+- `rcp`, `rcp_nr`, `rsqrt`, `rsqrt_nr`, `div`
+- `trunc_to_i32`, `trunc_to_u32`, `trunc_to_i64`, `trunc_to_u64`
+- `reduce_min`, `reduce_max`, `reduce_add`, `reduce_mul`
+- `narrow`, `swizzle`
 
 ## Vector Math (`std::simd::math`)
 
@@ -100,8 +121,8 @@ CPU features select instructions only; lane results and traps never change.
   (`F: FnPtr`) in a `static mut D: detect::Dispatch` with release/acquire atomics. Each table
   row's feature must imply all features its function requires (lint checked).
 - **Arch-specific modules (no CTFE value):** `std::simd::aarch64` (`std/simd/aarch64.spc`),
-  `std::simd::x86` (`std/simd/x86.spc`), and `std::simd::wasm` (`std/simd/wasm.spc`, sole home of
-  `RelaxedSimd`).
+  `std::simd::x86` (`std/simd/x86.spc`), and `std::simd::wasm` (`std/simd/wasm.spc`; `RelaxedSimd`
+  also appears on `SIMD_APPROX_*` `@simd_impl` entries in `std/simd/backend/wasm_ext.spc`).
 - **Backends & planner:** for `x86_64` backend edits, use `scripts/x86gen/gen.py` (never
   hand-edit `std/simd/backend/x86_64.spc` or `ffi/immintrin.spc`). Compiler backend internals live
   in `super-c-compiler-internals`

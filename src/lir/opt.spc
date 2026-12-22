@@ -36449,13 +36449,13 @@ const fn droppable(t: Inst) bool {
         return (t.aux & MEM_VOLATILE) == 0;
     }
     if t.op == O_VOP {
-        let code = (t.aux & VOP_CODE) as u32;
-        if code < core::OP_SIMD {
+        let sc = core::op_simd_code(t.aux & VOP_CODE);
+        if sc < 0 {
             return false;
         }
-        let s = (code - core::OP_SIMD) as u8;
-        // Pure SIMD lane, shuffle, and reduction ops have no memory effects or traps.
-        return s <= core::SIMD_CONCAT || s >= core::SIMD_SWIZZLE && s <= core::SIMD_DOT;
+        let s = sc as u8;
+        // Pure SIMD lane, shuffle, widening, and reduction ops have no memory effects or traps.
+        return s <= core::SIMD_CONCAT || s >= core::SIMD_SWIZZLE && s <= core::SIMD_DOT || s >= core::SIMD_SWIZZLE2_ZERO && s <= core::SIMD_APPROX_SWIZZLE;
     }
     return false;
 }
@@ -40157,8 +40157,8 @@ fn fold_data(pk: &Package, b: &mut Body, i: u32) bool {
 // Whether vector operation `t` reads the slice at `v`, its first operand and no other, and writes no byte
 // of it: a checked load or store, or a masked, partial or gather access of a slice.
 const fn header_read(b: &Body, t: Inst, v: Value) bool {
-    let code = (t.aux & VOP_CODE) as u32;
-    if code < core::OP_SIMD || code >= core::OP_CMP_LANES || t.b == 0 || b.pool[t.a as usize] != v {
+    let sc = core::op_simd_code(t.aux & VOP_CODE);
+    if sc < 0 || t.b == 0 || b.pool[t.a as usize] != v {
         return false;
     }
     for q in 1..t.b {
@@ -40166,7 +40166,7 @@ const fn header_read(b: &Body, t: Inst, v: Value) bool {
             return false;
         }
     }
-    let c = (code - core::OP_SIMD) as u8;
+    let c = sc as u8;
     let rule = core::simd_op(c).rule;
     return rule == core::SR_LOAD && c != core::SIMD_LOAD_RAW || rule == core::SR_STORE && c != core::SIMD_STORE_RAW || (rule == core::SR_MLOAD || rule == core::SR_MSTORE) && c < core::SIMD_GATHER_PTR;
 }
