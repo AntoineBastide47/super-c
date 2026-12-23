@@ -84,3 +84,5 @@ cancellation point, as a negative-test defect window, or as a bounded poll inter
 - Let socket `TIME_WAIT` drain between echo-lane runs so ephemeral ports do not exhaust.
 - Enable `RT_STATS` on both base and candidate builds for scheduler A/B runs, and escape deep
   tail-recursive helpers with `bench::black_box`.
+- `bench/scheduler_bench.spc` (`super-c bench --filter=sched_`) isolates M:N scheduler spawn/join,
+  yield, ping-pong, fanout/fanin, work-stealing, channel, and semaphore throughput.

@@ -2766,6 +2766,12 @@ extend<A: Allocator> String<A> as Hash {
     }
 }
 
+extend<A: Allocator> str as Equivalent<String<A>> {
+    pub const fn equivalent(self: &str, key: &String<A>) bool {
+        return *self == key.as_str();
+    }
+}
+
 extend<A: Allocator> String<A> as Ord {
     /// The bytes' lexicographic order (`seq_less`).
     spec fn less(self: &String<A>, other: &String<A>) bool {

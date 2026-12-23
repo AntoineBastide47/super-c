@@ -30909,3 +30909,291 @@ b0(v0: f64, v1: f64, v2: f64):
     let want = ev.run(before.find_symbol("drive"), args[0..3]).value;
     same_result(&before, &after, "drive", args[0..3], want);
 }
+
+@test
+fn consumer_aware_mask_lowering_opt() {
+    let src = M"(lir ptr 8
+sym @m_any fn global
+fn @m_any
+  sig (ptr, ptr) -> i32
+b0(v0: ptr, v1: ptr):
+  v2 = load.v16i8 v0 align 0
+  v3 = load.v16i8 v1 align 0
+  v4 = vop.eq.i16 (v2, v3)
+  v5 = iconst.i16 0
+  v6 = icmp.ne v4, v5
+  v7 = zext.i32 v6
+  ret v7
+
+sym @m_all16 fn global
+fn @m_all16
+  sig (ptr, ptr) -> i32
+b0(v0: ptr, v1: ptr):
+  v2 = load.v16i8 v0 align 0
+  v3 = load.v16i8 v1 align 0
+  v4 = vop.eq.i16 (v2, v3)
+  v5 = iconst.i16 65535
+  v6 = icmp.eq v4, v5
+  v7 = zext.i32 v6
+  ret v7
+
+sym @m_first16 fn global
+fn @m_first16
+  sig (ptr, ptr) -> i32
+b0(v0: ptr, v1: ptr):
+  v2 = load.v16i8 v0 align 0
+  v3 = load.v16i8 v1 align 0
+  v4 = vop.eq.i16 (v2, v3)
+  v5 = iconst.i16 0
+  v6 = icmp.eq v4, v5
+  br v6, b1, b2
+b1:
+  v7 = iconst.i32 -1
+  ret v7
+b2:
+  v8 = zext.i64 v4
+  v9 = ctz.nz.i64 v8
+  v10 = trunc.i32 v9
+  ret v10
+
+sym @m_last16 fn global
+fn @m_last16
+  sig (ptr, ptr) -> i32
+b0(v0: ptr, v1: ptr):
+  v2 = load.v16i8 v0 align 0
+  v3 = load.v16i8 v1 align 0
+  v4 = vop.eq.i16 (v2, v3)
+  v5 = iconst.i16 0
+  v6 = icmp.eq v4, v5
+  br v6, b1, b2
+b1:
+  v7 = iconst.i32 -1
+  ret v7
+b2:
+  v8 = zext.i64 v4
+  v9 = clz.i64 v8
+  v10 = iconst.i64 63
+  v11 = sub.i64 v10, v9
+  v12 = trunc.i32 v11
+  ret v12
+
+sym @m_bits16 fn global
+fn @m_bits16
+  sig (ptr, ptr) -> i32
+b0(v0: ptr, v1: ptr):
+  v2 = load.v16i8 v0 align 0
+  v3 = load.v16i8 v1 align 0
+  v4 = vop.eq.i16 (v2, v3)
+  v5 = zext.i32 v4
+  ret v5
+)";
+    let (_, after) = optimized(src);
+    let t_any = text_of(&after, "m_any");
+    assert(t_any.contains("vop.reduce_or.i8") && !t_any.contains("vop.eq.i16"), t_any.as_str());
+    let t_all = text_of(&after, "m_all16");
+    assert(t_all.contains("vop.reduce_and.i8") && !t_all.contains("vop.eq.i16"), t_all.as_str());
+    let t_first = text_of(&after, "m_first16");
+    assert(
+        t_first.contains("lshr.v8i16") && t_first.contains("trunc.v8i8") && !t_first.contains("vop.eq.i16"),
+        t_first.as_str(),
+    );
+    let t_last = text_of(&after, "m_last16");
+    assert(
+        t_last.contains("lshr.v8i16") && t_last.contains("trunc.v8i8") && !t_last.contains("vop.eq.i16"),
+        t_last.as_str(),
+    );
+    // 16x i8 general bitmask stays vop.eq.i16 (not widened to 32-byte v16i16 sum).
+    let t_bits = text_of(&after, "m_bits16");
+    assert(t_bits.contains("vop.eq.i16") && !t_bits.contains("sext.v16i16"), t_bits.as_str());
+}
+
+@test
+fn combine_loads_dynamic_and_add() {
+    let src = M"(lir ptr 8
+
+sym @cl_dyn_le4 fn global
+fn @cl_dyn_le4
+  sig (ptr, i64) -> i32
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 1
+  v3 = iconst.i64 2
+  v4 = iconst.i64 3
+  v5 = add.i64 v1, v2
+  v6 = add.i64 v1, v3
+  v7 = add.i64 v1, v4
+  v8 = ptradd v0, v1 * 1
+  v9 = ptradd v0, v5 * 1
+  v10 = ptradd v0, v6 * 1
+  v11 = ptradd v0, v7 * 1
+  v12 = load.i8 v8 align 0
+  v13 = load.i8 v9 align 0
+  v14 = load.i8 v10 align 0
+  v15 = load.i8 v11 align 0
+  v16 = zext.i32 v12
+  v17 = zext.i32 v13
+  v18 = zext.i32 v14
+  v19 = zext.i32 v15
+  v20 = iconst.i32 8
+  v21 = iconst.i32 16
+  v22 = iconst.i32 24
+  v23 = shl.i32 v17, v20
+  v24 = shl.i32 v18, v21
+  v25 = shl.i32 v19, v22
+  v26 = or.i32 v16, v23
+  v27 = or.i32 v26, v24
+  v28 = or.i32 v27, v25
+  ret v28
+
+sym @cl_dyn_be4_add fn global
+fn @cl_dyn_be4_add
+  sig (ptr, i64) -> i32
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 1
+  v3 = iconst.i64 2
+  v4 = iconst.i64 3
+  v5 = add.i64 v1, v2
+  v6 = add.i64 v1, v3
+  v7 = add.i64 v1, v4
+  v8 = ptradd v0, v1 * 1
+  v9 = ptradd v0, v5 * 1
+  v10 = ptradd v0, v6 * 1
+  v11 = ptradd v0, v7 * 1
+  v12 = load.i8 v8 align 0
+  v13 = load.i8 v9 align 0
+  v14 = load.i8 v10 align 0
+  v15 = load.i8 v11 align 0
+  v16 = zext.i32 v12
+  v17 = zext.i32 v13
+  v18 = zext.i32 v14
+  v19 = zext.i32 v15
+  v20 = iconst.i32 24
+  v21 = iconst.i32 16
+  v22 = iconst.i32 8
+  v23 = shl.i32 v16, v20
+  v24 = shl.i32 v17, v21
+  v25 = shl.i32 v18, v22
+  v26 = add.i32 v23, v24
+  v27 = add.i32 v26, v25
+  v28 = add.i32 v27, v19
+  ret v28
+
+sym @cl_half_dyn_add fn global
+fn @cl_half_dyn_add
+  sig (ptr, i64) -> i32
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 2
+  v3 = add.i64 v1, v2
+  v4 = ptradd v0, v1 * 1
+  v5 = ptradd v0, v3 * 1
+  v6 = load.i16 v4 align 1
+  v7 = load.i16 v5 align 1
+  v8 = zext.i32 v6
+  v9 = zext.i32 v7
+  v10 = iconst.i32 16
+  v11 = shl.i32 v9, v10
+  v12 = add.i32 v8, v11
+  ret v12
+
+sym @cl_neg_zext32 fn global
+fn @cl_neg_zext32
+  sig (ptr, i32) -> i16
+b0(v0: ptr, v1: i32):
+  v2 = iconst.i32 1
+  v3 = add.i32 v1, v2
+  v4 = zext.i64 v1
+  v5 = zext.i64 v3
+  v6 = ptradd v0, v4 * 1
+  v7 = ptradd v0, v5 * 1
+  v8 = load.i8 v6 align 0
+  v9 = load.i8 v7 align 0
+  v10 = zext.i16 v8
+  v11 = zext.i16 v9
+  v12 = iconst.i16 8
+  v13 = shl.i16 v11, v12
+  v14 = or.i16 v10, v13
+  ret v14
+
+sym @cl_neg_dup_lane fn global
+fn @cl_neg_dup_lane
+  sig (ptr) -> i16
+b0(v0: ptr):
+  v1 = load.i8 v0 align 0
+  v2 = zext.i16 v1
+  v3 = add.i16 v2, v2
+  ret v3
+)";
+    let (before, after) = optimized(src);
+    let t_le = text_of(&after, "cl_dyn_le4");
+    assert(t_le.contains("load.i32") && !t_le.contains("load.i8") && !t_le.contains("or.i32"), t_le.as_str());
+    let t_be = text_of(&after, "cl_dyn_be4_add");
+    assert(t_be.contains("load.i32") && t_be.contains("bswap.i32") && !t_be.contains("load.i8"), t_be.as_str());
+    let t_half = text_of(&after, "cl_half_dyn_add");
+    assert(t_half.contains("load.i32") && !t_half.contains("load.i16") && !t_half.contains("add.i32"), t_half.as_str());
+    // 32-bit index add before zext can wrap across 2^32; must not combine.
+    let t_z32 = text_of(&after, "cl_neg_zext32");
+    assert(t_z32.contains("load.i8") && !t_z32.contains("load.i16"), t_z32.as_str());
+    // Duplicate lane `b0 + b0` overlaps and carries; must not combine.
+    let t_dup = text_of(&after, "cl_neg_dup_lane");
+    assert(t_dup.contains("load.i8") && !t_dup.contains("load.i16"), t_dup.as_str());
+    let _ = before;
+}
+
+// `fold_mask_bitscans` packs `vop.eq` masks feeding `while m != 0 { ctz(m); m &= m - 1; }` loops into
+// single-bit-per-nibble `i64` masks (`0x1111111111111111`) when `!pk.cmp_bits`.
+@test
+fn mask_clear_lsb_loop_folds_to_packed_nibbles() {
+    let src = M"(lir ptr 8
+sym @ga data global
+sym @gb data global
+data @ga size 16 align 0 bytes 0102030405060708090a0b0c0d0e0f10
+data @gb size 16 align 0 bytes 01000300000600000000000000000010
+sym @sum_eq16 fn global
+fn @sum_eq16
+  sig () -> i64
+b0:
+  v0 = symaddr @ga
+  v1 = symaddr @gb
+  v2 = load.v16i8 v0 align 0
+  v3 = load.v16i8 v1 align 0
+  v4 = vop.eq.i16 (v2, v3)
+  v5 = zext.i64 v4
+  v6 = iconst.i64 0
+  jmp b1(v5, v6)
+b1(v7: i64, v8: i64):
+  v9 = iconst.i64 0
+  v10 = icmp.ne v7, v9
+  br v10, b2, b3
+b2:
+  v11 = ctz.nz.i64 v7
+  v12 = add.i64 v8, v11
+  v13 = iconst.i64 1
+  v14 = sub.i64 v7, v13
+  v15 = and.i64 v7, v14
+  jmp b1(v15, v12)
+b3:
+  ret v8
+)";
+    let mut err = String::new();
+    let pb = lparse::parse(src, &mut err).unwrap();
+    let mut pa = lparse::parse(src, &mut err).unwrap();
+    pa.cmp_bits = false;
+    let none = Vector::<bool>::new();
+    let bu = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 0,
+        interleave: 0,
+        fin: 0,
+    };
+    lrun::optimize(&mut pa, &none, lopt::Config { inline: il::SPEED, loops: bu });
+    verified(&pa);
+    let t = text_of(&pa, "sum_eq16");
+    assert(!t.contains("vop.eq") && t.contains("1229782938247303441") && t.contains("lshr.i64"), t.as_str());
+    let empty: [u64; 0] = [];
+    // Matching lanes: 0, 2, 5, 15 -> sum = 22.
+    same_result(&pb, &pa, "sum_eq16", empty[0..0], 22);
+}

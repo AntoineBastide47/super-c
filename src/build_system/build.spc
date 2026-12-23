@@ -3200,10 +3200,310 @@ fn bench_run_root(found: &Vector<String>, prefix: str, build_id: str, flags: str
     out.push_str("    return __run.end();\n}\n");
 }
 
+// Read a small UTF-8 file (up to 64 MiB) into `out`; false on open/read error or overflow.
+fn read_bench_file(path: str, out: &mut String) bool {
+    let rf = fs::open(path, fs::OpenOptions { read: true });
+    if rf.is_err() {
+        return false;
+    }
+    let mut f = rf.unwrap();
+    let mut buf = Array::<u8, 8192>::new();
+    let max_bytes: usize = 64 * 1024 * 1024;
+    for _ in 0..8193 {
+        switch f.read(buf.as_mut_slice()[0..8192]) {
+            Ok(n) => {
+                if n == 0 {
+                    return true;
+                }
+                if out.len() + n > max_bytes {
+                    return false;
+                }
+                for i in 0..n {
+                    out.push_byte(buf[i]);
+                }
+            },
+            Err(_) => {
+                return false;
+            },
+        }
+    }
+    return false;
+}
+
+// Extract the raw string value of `"key":"..."` in `obj` (first match; empty if absent).
+fn json_find_str<'a>(obj: str<'a>, key: str) str<'a> {
+    let mut pat = String::with_capacity(key.len() + 4);
+    pat.push_byte(b'"');
+    pat.push_str(key);
+    pat.push_str("\":\"");
+    let pos = obj.find(&pat);
+    if pos < 0 {
+        return "";
+    }
+    let start = pos as usize + pat.len();
+    let mut i = start;
+    while i < obj.len() {
+        let c = obj[i];
+        if c == b'\\' && i + 1 < obj.len() {
+            i += 2;
+            continue;
+        }
+        if c == b'"' {
+            return obj.slice(start, i);
+        }
+        i += 1;
+    }
+    return "";
+}
+
+// Extract a JSON number for `"key":<num>` inside `obj`.
+fn json_find_num(obj: str, key: str) (bool, f64) {
+    let mut pat = String::with_capacity(key.len() + 3);
+    pat.push_byte(b'"');
+    pat.push_str(key);
+    pat.push_str("\":");
+    let pos = obj.find(&pat);
+    if pos < 0 {
+        return false, 0.0;
+    }
+    let mut i = pos as usize + pat.len();
+    while i < obj.len() && (obj[i] == b' ' || obj[i] == b'\t') {
+        i += 1;
+    }
+    let start = i;
+    while i < obj.len() {
+        let c = obj[i];
+        let ok_ch = c >= b'0' && c <= b'9' || c == b'-' || c == b'+' || c == b'.' || c == b'e' || c == b'E';
+        if !ok_ch {
+            break;
+        }
+        i += 1;
+    }
+    if i == start {
+        return false, 0.0;
+    }
+    return switch obj.slice(start, i).parse_f64() {
+        Some(v) => (true, v),
+        None => (false, 0.0),
+    };
+}
+
+// Extract `"outer":{...,"inner":<num>,...}` inside `obj`.
+fn json_find_nested_num(obj: str, outer: str, inner: str) (bool, f64) {
+    let mut pat = String::with_capacity(outer.len() + 4);
+    pat.push_byte(b'"');
+    pat.push_str(outer);
+    pat.push_str("\":{");
+    let pos = obj.find(&pat);
+    if pos < 0 {
+        return false, 0.0;
+    }
+    let start = pos as usize + pat.len() - 1;
+    let mut depth: i32 = 0;
+    let mut i = start;
+    while i < obj.len() {
+        let c = obj[i];
+        if c == b'{' {
+            depth += 1;
+        } else if c == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return json_find_num(obj.slice(start, i + 1), inner);
+            }
+        }
+        i += 1;
+    }
+    return false, 0.0;
+}
+
+struct BenchMetric {
+    pub name: String,
+    pub wall_ms: f64,
+    pub mcyc: f64,
+}
+
+// Parse either `std::testing::bench` v1 JSONL records or a `transpile_bench` v3 JSON document.
+fn parse_bench_records(text: str, out: &mut Vector<BenchMetric>) {
+    if text.contains("\"v\":3") {
+        let lane = json_find_str(text, "lane");
+        let mpos = text.find("\"modes\":[");
+        if mpos < 0 {
+            return;
+        }
+        let mut i = mpos as usize + 9;
+        while i < text.len() {
+            while i < text.len() && text[i] != b'{' && text[i] != b']' {
+                i += 1;
+            }
+            if i >= text.len() || text[i] == b']' {
+                break;
+            }
+            let obj_start = i;
+            let mut depth: i32 = 0;
+            let mut in_str = false;
+            while i < text.len() {
+                let c = text[i];
+                if in_str {
+                    if c == b'\\' && i + 1 < text.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if c == b'"' {
+                        in_str = false;
+                    }
+                } else if c == b'"' {
+                    in_str = true;
+                } else if c == b'{' {
+                    depth += 1;
+                } else if c == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            let obj = text.slice(obj_start, i);
+            let (ok_j, jv) = json_find_num(obj, "jobs");
+            let (ok_w, wv) = json_find_nested_num(obj, "wall_ms", "median");
+            let (ok_m, mv) = json_find_nested_num(obj, "mcyc", "median");
+            if ok_j && ok_w {
+                let mut nm = String::from_str(
+                    if lane.len() != 0 {
+                        lane
+                    } else {
+                        "bench"
+                    },
+                );
+                nm.format_into(" (jobs={})", jv as i64);
+                out.push(
+                    BenchMetric {
+                        name: nm,
+                        wall_ms: wv,
+                        mcyc: if ok_m {
+                            mv
+                        } else {
+                            -1.0
+                        },
+                    },
+                );
+            }
+        }
+        return;
+    }
+    let mut start: usize = 0;
+    while start < text.len() {
+        let mut end = start;
+        while end < text.len() && text[end] != b'\n' {
+            end += 1;
+        }
+        let line = text.slice(start, end);
+        start = if end < text.len() {
+            end + 1
+        } else {
+            text.len()
+        };
+        let nm = json_find_str(line, "name");
+        if nm.len() == 0 {
+            continue;
+        }
+        let (ok_w, wv) = json_find_nested_num(line, "ms", "median");
+        if !ok_w {
+            continue;
+        }
+        let (ok_m, mv) = json_find_num(line, "mcyc_per_round");
+        out.push(
+            BenchMetric {
+                name: String::from_str(nm),
+                wall_ms: wv,
+                mcyc: if ok_m {
+                    mv
+                } else {
+                    -1.0
+                },
+            },
+        );
+    }
+}
+
+// Print per-benchmark delta table comparing `cur_text` against `base_text`.
+fn print_bench_against(against_path: str, base_text: str, cur_text: str) {
+    let mut base = Vector::<BenchMetric>::new();
+    let mut cur = Vector::<BenchMetric>::new();
+    parse_bench_records(base_text, &mut base);
+    parse_bench_records(cur_text, &mut cur);
+    println("\ncomparison against {}:", against_path);
+    unsafe stdio::printf(
+        "  %-34s %10s %10s %10s %9s %10s\n".ptr() as *const char,
+        "benchmark".ptr() as *const char,
+        "base ms".ptr() as *const char,
+        "cur ms".ptr() as *const char,
+        "delta ms".ptr() as *const char,
+        "delta %".ptr() as *const char,
+        "mcyc %".ptr() as *const char,
+    );
+    let mut matched: usize = 0;
+    for ci in 0..cur.len() {
+        let cm = cur.at(ci);
+        let mut bi = base.len();
+        for k in 0..base.len() {
+            if base.at(k).name.as_str() == cm.name.as_str() {
+                bi = k;
+                break;
+            }
+        }
+        if bi >= base.len() {
+            continue;
+        }
+        matched += 1;
+        let bm = base.at(bi);
+        let diff = cm.wall_ms - bm.wall_ms;
+        let pct = if bm.wall_ms != 0.0 {
+            diff / bm.wall_ms * 100.0
+        } else {
+            0.0
+        };
+        if bm.mcyc > 0.0 && cm.mcyc > 0.0 {
+            let mpct = (cm.mcyc - bm.mcyc) / bm.mcyc * 100.0;
+            unsafe stdio::printf(
+                "  %-34.*s %10.3f %10.3f %+10.3f %+8.2f%% %+9.2f%%\n".ptr() as *const char,
+                cm.name.len() as i32,
+                cm.name.as_str().ptr() as *const char,
+                bm.wall_ms,
+                cm.wall_ms,
+                diff,
+                pct,
+                mpct,
+            );
+        } else {
+            unsafe stdio::printf(
+                "  %-34.*s %10.3f %10.3f %+10.3f %+8.2f%% %10s\n".ptr() as *const char,
+                cm.name.len() as i32,
+                cm.name.as_str().ptr() as *const char,
+                bm.wall_ms,
+                cm.wall_ms,
+                diff,
+                pct,
+                "n/a".ptr() as *const char,
+            );
+        }
+    }
+    if matched == 0 {
+        println("  (no matching benchmarks found in baseline)");
+    }
+}
+
 /// `super-c bench`: discover `@bench` functions under <bench-dir> (default bench/), build a runner
 /// for them under the bench profile (by default) into <out-dir>/bench-bin and run it (skipped when
 /// `no_run`). A non-empty `filter` builds and runs only the benchmarks whose name contains it.
-pub(package) fn manifest_bench(m: &mf::Manifest, profile: str, no_run: bool, filter: str, cx: &BuildCtx) i32 {
+/// When `against` is non-empty, compare the run's JSON/JSONL metrics against that baseline file.
+pub(package) fn manifest_bench(m: &mf::Manifest, profile: str, no_run: bool, filter: str, against: str, cx: &BuildCtx) i32 {
+    let mut base_text = String::new();
+    if against.len() != 0 && !read_bench_file(against, &mut base_text) {
+        eprintln("bench: cannot read baseline '{}'", against);
+        return 1;
+    }
     let mut nolint = *cx;
     nolint.lint = false;
     if !is_dir(&m.bench_dir) {
@@ -3299,8 +3599,50 @@ pub(package) fn manifest_bench(m: &mf::Manifest, profile: str, no_run: bool, fil
     }
     let mut ra = Vector::<String>::new();
     ra.push(bin.clone());
-    // A built binary: argv exec, never through a shell.
-    return exec_args(&ra, "");
+    if against.len() == 0 {
+        // A built binary: argv exec, never through a shell.
+        return exec_args(&ra, "");
+    }
+    let is_v3 = base_text.as_str().contains("\"v\":3");
+    let env_key = if is_v3 {
+        "SC_BENCH_OUT"
+    } else {
+        "SC_BENCH_LOG"
+    };
+    let tmp_log = loader::join2(&m.out_dir, "bench-against-cur.json");
+    let _ = fs::unlink(&tmp_log);
+    let prev_env = env::get(env_key).unwrap_or(None);
+    let _ = unsafe env::set(env_key, &tmp_log);
+    let run_rc = exec_args(&ra, "");
+    switch &prev_env {
+        Some(pv) => {
+            let _ = unsafe env::set(env_key, pv.as_str());
+        },
+        None => {
+            let _ = unsafe env::unset(env_key);
+        },
+    }
+    let mut cur_text = String::new();
+    let got_cur = read_bench_file(&tmp_log, &mut cur_text);
+    let _ = fs::unlink(&tmp_log);
+    if run_rc != 0 {
+        return run_rc;
+    }
+    if !got_cur || cur_text.len() == 0 {
+        eprintln("bench: no benchmark JSON output produced to compare against '{}'", against);
+        return 1;
+    }
+    // Preserve caller's original SC_BENCH_LOG if it was also set.
+    if !is_v3 {
+        if let Some(user_log) = &prev_env {
+            let rf = fs::open(user_log.as_str(), fs::OpenOptions { write: true, create: true, append: true });
+            if let Ok(mut uf) = rf {
+                let _ = uf.write_all(str_bytes(&cur_text));
+            }
+        }
+    }
+    print_bench_against(against, &base_text, &cur_text);
+    return 0;
 }
 
 /// `super-c lint`, `build` or `run` of a project whose manifest lists analyzers or hooks (`[tools]`): build a

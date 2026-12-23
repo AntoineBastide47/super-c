@@ -13,6 +13,7 @@ Workflow:
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import os
 import re
@@ -487,6 +488,140 @@ def build_comparison_report(before: dict[str, Any], after: dict[str, Any]) -> st
     return "\n".join(sections)
 
 
+_HEX_ADDR_RE = re.compile(r"\b0x[0-9a-fA-F]{6,}\b")
+_OBJDUMP_HDR_RE = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:\s*$")
+_OBJDUMP_INSN_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s+(.*)$")
+_OTOOL_INSN_RE = re.compile(r"^[0-9a-fA-F]+\t(.*)$")
+
+
+def normalize_insn(line: str) -> str:
+    s = line.strip()
+    # Collapse tabs/spaces and mask absolute virtual addresses (>= 6 hex digits) so shifted
+    # code layouts do not swamp real instruction differences.
+    s = re.sub(r"\s+", " ", s)
+    s = _HEX_ADDR_RE.sub("<addr>", s)
+    return s
+
+
+def disassemble_binary(bin_path: Path) -> dict[str, list[str]]:
+    if not bin_path.exists():
+        raise RuntimeError(f"cannot disassemble missing binary: {bin_path}")
+    use_otool = sys.platform == "darwin" and shutil.which("otool") is not None
+    if use_otool:
+        cmd = ["otool", "-tvV", str(bin_path)]
+    elif shutil.which("objdump") is not None:
+        cmd = ["objdump", "-d", "--no-show-raw-insn", str(bin_path)]
+    else:
+        raise RuntimeError("neither 'otool' nor 'objdump' is available in PATH for --diff-asm")
+
+    res = subprocess.run(cmd, text=True, capture_output=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"{cmd[0]} failed on {bin_path}: {res.stderr.strip()}")
+
+    funcs: dict[str, list[str]] = {}
+    cur: str | None = None
+    for raw in res.stdout.splitlines():
+        if use_otool:
+            m = _OTOOL_INSN_RE.match(raw)
+            if m:
+                if cur is not None:
+                    funcs[cur].append(normalize_insn(m.group(1)))
+            elif raw.endswith(":") and not raw.startswith((" ", "\t")) and not raw.endswith("):"):
+                name = raw[:-1].strip()
+                if name and not name.startswith("/"):
+                    cur = name
+                    funcs.setdefault(cur, [])
+        else:
+            mh = _OBJDUMP_HDR_RE.match(raw)
+            if mh:
+                cur = mh.group(1)
+                funcs.setdefault(cur, [])
+            else:
+                mi = _OBJDUMP_INSN_RE.match(raw)
+                if mi and cur is not None:
+                    ins = mi.group(1).strip()
+                    if ins:
+                        funcs[cur].append(normalize_insn(ins))
+    return funcs
+
+
+def build_asm_diff_report(
+    before_bin: Path,
+    after_bin: Path,
+    symbol_filters: list[str] | None = None,
+    max_symbols: int = 10,
+    max_diff_lines: int = 160,
+) -> str:
+    b_funcs = disassemble_binary(before_bin)
+    a_funcs = disassemble_binary(after_bin)
+    common = sorted(set(b_funcs.keys()) & set(a_funcs.keys()))
+
+    if symbol_filters:
+        selected = [s for s in common if any(f in s for f in symbol_filters)]
+    else:
+        changed: list[tuple[int, int, str]] = []
+        for sym in common:
+            bl = b_funcs[sym]
+            al = a_funcs[sym]
+            if bl != al:
+                changed.append((abs(len(al) - len(bl)), max(len(bl), len(al)), sym))
+        changed.sort(reverse=True)
+        selected = [sym for _, _, sym in changed[:max_symbols]]
+
+    lines: list[str] = [
+        "## Hot Function Assembly Diff",
+        "",
+        f"- **Before binary:** `{before_bin}`",
+        f"- **After binary:** `{after_bin}`",
+    ]
+    if not selected:
+        lines.append("")
+        lines.append("_No assembly differences found in matching symbols._")
+        lines.append("")
+        return "\n".join(lines)
+
+    summary_rows: list[list[str]] = []
+    diffs: list[str] = []
+    for sym in selected:
+        bl = b_funcs[sym]
+        al = a_funcs[sym]
+        d_str, p_str = fmt_int_delta(len(bl), len(al))
+        summary_rows.append([f"`{sym}`", f"{len(bl):,}", f"{len(al):,}", d_str, p_str])
+        ud = list(
+            difflib.unified_diff(
+                bl,
+                al,
+                fromfile=f"before:{sym}",
+                tofile=f"after:{sym}",
+                n=2,
+                lineterm="",
+            )
+        )
+        if ud:
+            diffs.append(f"### `{sym}` ({len(bl)} -> {len(al)} insns, {d_str} / {p_str})")
+            diffs.append("")
+            diffs.append("```diff")
+            if len(ud) > max_diff_lines:
+                diffs.extend(ud[:max_diff_lines])
+                diffs.append(f"... ({len(ud) - max_diff_lines} more diff lines truncated)")
+            else:
+                diffs.extend(ud)
+            diffs.append("```")
+            diffs.append("")
+
+    lines.append("")
+    lines.append(
+        render_md_table(
+            ["Symbol", "Insns B", "Insns A", "Delta", "Delta %"],
+            summary_rows,
+            {1, 2, 3, 4},
+        )
+    )
+    lines.append("")
+    lines.extend(diffs)
+    return "\n".join(lines)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Run before (git stash) vs after (unstashed) Super-C self-compile bench and compare stats."
@@ -516,8 +651,45 @@ def main() -> int:
         metavar=("BEFORE_FILE", "AFTER_FILE"),
         help="Skip running benchmarks; only generate the comparison table from two .json or .txt files",
     )
+    parser.add_argument(
+        "--diff-asm",
+        action="store_true",
+        help="Disassemble and diff matching hot functions between BEFORE and AFTER bench binaries (otool/objdump)",
+    )
+    parser.add_argument(
+        "--diff-asm-symbols",
+        default=None,
+        help="Comma-separated symbol substrings to focus on with --diff-asm (default: top changed symbols)",
+    )
+    parser.add_argument(
+        "--diff-asm-bin",
+        default="build/bench-bin",
+        help="Binary path relative to repo to snapshot for --diff-asm (default: build/bench-bin)",
+    )
+    parser.add_argument(
+        "--diff-asm-only",
+        nargs=2,
+        metavar=("BEFORE_BIN", "AFTER_BIN"),
+        help="Skip running benchmarks; disassemble and diff two binaries directly",
+    )
     parser.add_argument("extra_bench_args", nargs="*", help="Extra arguments forwarded to `super-c bench`")
     args = parser.parse_args()
+
+    sym_filters = (
+        [s.strip() for s in args.diff_asm_symbols.split(",") if s.strip()]
+        if args.diff_asm_symbols
+        else None
+    )
+
+    if args.diff_asm_only:
+        print(
+            build_asm_diff_report(
+                Path(args.diff_asm_only[0]).resolve(),
+                Path(args.diff_asm_only[1]).resolve(),
+                symbol_filters=sym_filters,
+            )
+        )
+        return 0
 
     if args.compare_only:
         before = load_record(Path(args.compare_only[0]))
@@ -545,7 +717,10 @@ def main() -> int:
     before_txt = out_dir / "before.txt"
     after_json = out_dir / "after.json"
     after_txt = out_dir / "after.txt"
+    before_bin = out_dir / "before.bin"
+    after_bin = out_dir / "after.bin"
     report_md = out_dir / "comparison.md"
+    asm_src_bin = repo / args.diff_asm_bin
 
     head_sha = git_output(repo, "rev-parse", "--short", "HEAD")
     print(f"Repo:     {repo} (HEAD {head_sha})")
@@ -586,6 +761,8 @@ def main() -> int:
                 no_warmup=args.no_warmup,
                 extra_args=args.extra_bench_args,
             )
+            if args.diff_asm and asm_src_bin.exists():
+                shutil.copy2(asm_src_bin, before_bin)
         finally:
             if stash_active:
                 print("\n==> Restoring stashed working tree changes for AFTER run...", flush=True)
@@ -618,11 +795,15 @@ def main() -> int:
         no_warmup=args.no_warmup,
         extra_args=args.extra_bench_args,
     )
+    if args.diff_asm and asm_src_bin.exists():
+        shutil.copy2(asm_src_bin, after_bin)
 
     after_source = after_json if after_json.exists() else after_txt
     before = load_record(before_source)
     after = load_record(after_source)
     report = build_comparison_report(before, after)
+    if args.diff_asm and before_bin.exists() and after_bin.exists():
+        report = report + "\n" + build_asm_diff_report(before_bin, after_bin, symbol_filters=sym_filters)
     report_md.write_text(report, encoding="utf-8")
 
     print("\n" + report)

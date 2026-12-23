@@ -9599,13 +9599,16 @@ extend Lower {
     }
 
     // Resolve a 1- or 2-level struct field fact (`f_idx`, `sub_idx`) into a `FieldAt` with cumulative offset.
+    // Bit 31 set encodes a named field's declaration `NodeId` (`FieldAt.node`); clear encodes `FieldAt.idx`.
     fn resolve_field_fact_at(self: &mut Self, c: &mut cbe::CEmit, flds: &Vector<FieldAt>, f_idx: u32, sub_idx: u32) (
         bool,
         FieldAt
     ) {
         let mut f_ix = flds.len();
+        let f_by_node = (f_idx & 0x80000000u32) != 0;
+        let f_key = f_idx & 0x7FFFFFFFu32;
         for q in 0..flds.len() {
-            if flds[q].idx == f_idx {
+            if f_by_node && flds[q].node == f_key || !f_by_node && flds[q].idx == f_idx {
                 f_ix = q;
                 break;
             }
@@ -9613,8 +9616,16 @@ extend Lower {
         if f_ix >= flds.len() {
             return false, FIELD_NONE;
         }
-        let fa = flds[f_ix];
+        let mut fa = flds[f_ix];
         if sub_idx == irc::IR_NONE {
+            if fa.mty == T_NONE && fa.t != TYPE_NONE {
+                let err0 = self.err;
+                let mut ti = TyI { cls: 0 };
+                if self.ty(c, fa.m, fa.t, &mut ti) && ti.cls == VC_SCALAR {
+                    fa.mty = ti.mty;
+                }
+                self.err = err0;
+            }
             return true, fa;
         }
         let mut sub_flds = self.take_fields();
@@ -9622,11 +9633,21 @@ extend Lower {
         let mut res = FIELD_NONE;
         let mut found = false;
         if ok {
+            let s_by_node = (sub_idx & 0x80000000u32) != 0;
+            let s_key = sub_idx & 0x7FFFFFFFu32;
             for q in 0..sub_flds.len() {
-                if sub_flds[q].idx == sub_idx {
+                if s_by_node && sub_flds[q].node == s_key || !s_by_node && sub_flds[q].idx == sub_idx {
                     res = sub_flds[q];
                     res.off += fa.off;
                     res.packed = res.packed || fa.packed;
+                    if res.mty == T_NONE && res.t != TYPE_NONE {
+                        let err0 = self.err;
+                        let mut ti = TyI { cls: 0 };
+                        if self.ty(c, res.m, res.t, &mut ti) && ti.cls == VC_SCALAR {
+                            res.mty = ti.mty;
+                        }
+                        self.err = err0;
+                    }
                     found = true;
                     break;
                 }
@@ -9639,15 +9660,19 @@ extend Lower {
     // Lower proved struct invariant field facts (`b.field_facts`) into zero-instruction `Body.field_ranges`
     // and `Body.field_rels` metadata (falling back to entry `O_ASSUME` only for `FFK_FIELD_REM_ZERO`).
     fn emit_field_facts(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, b0: u32, pl: &Vector<u32>) {
-        let mut flds = Vector::<FieldAt>::new();
+        let mut flds = self.take_fields();
         let mut last_param: u32 = NONE;
         let mut last_pk: usize = pl.len();
+        let mut last_rm: ModuleId = 0;
+        let mut last_rt: TypeId = TYPE_NONE;
         let mut last_ok = false;
         for fi in 0..b.field_facts.len() {
             let ff = b.field_facts[fi];
             if ff.param != last_param {
                 last_param = ff.param;
                 last_pk = pl.len();
+                last_rm = 0;
+                last_rt = TYPE_NONE;
                 last_ok = false;
                 for k in 0..pl.len() {
                     if pl[k] == ff.param {
@@ -9666,6 +9691,8 @@ extend Lower {
                             let _ = Lower::resolved(c, rm, sty, &mut rm, &mut rt);
                         }
                         flds.truncate(0);
+                        last_rm = rm;
+                        last_rt = rt;
                         last_ok = self.fields_of(c, rm, rt, &mut flds);
                     }
                 }
@@ -9830,6 +9857,43 @@ extend Lower {
                         self.b.field_ranges.push(hi);
                     }
                 }
+            } else if ff.kind == irc::FFK_FIELD_LE_DIV_TPARAM && is_int(fa1.mty) && !Lower::signed(c, fa1.m, fa1.t) && last_rt != TYPE_NONE {
+                let (grm, grt) = self.grounded(c, last_rm, last_rt);
+                let gy = *Lower::ast(c, grm).type_at(grt);
+                if gy.kind == TypeKind::TYPE_INSTANCE {
+                    let it = *Lower::ast(c, grm).instance(gy.as_data.inst);
+                    if ff.f2 as usize < it.n as usize {
+                        let targ = it.args[ff.f2 as usize];
+                        let err0 = self.err;
+                        let mut ti = TyI { cls: 0 };
+                        let ok_t = self.ty(c, grm, targ, &mut ti);
+                        self.err = err0;
+                        if ok_t && ti.cls != VC_ZST && ti.size != 0 {
+                            let umax = mask_of(type_bits(fa1.mty, self.pkg.ptr_bytes));
+                            let hi = (ff.val & umax) / ti.size as u64;
+                            if hi < umax {
+                                let nhead = pk as u64 << 40 | fa1.off as u64 << 8 | fa1.mty as u64 << 1;
+                                let mut merged = false;
+                                for x in 0..self.b.field_ranges.len() / 3 {
+                                    if self.b.field_ranges[3 * x] == nhead {
+                                        let ohi = self.b.field_ranges[3 * x + 2];
+                                        let nhi = ohi.min(hi);
+                                        if self.b.field_ranges[3 * x + 1] <= nhi {
+                                            self.b.field_ranges[3 * x + 2] = nhi;
+                                        }
+                                        merged = true;
+                                        break;
+                                    }
+                                }
+                                if !merged {
+                                    self.b.field_ranges.push(nhead);
+                                    self.b.field_ranges.push(0);
+                                    self.b.field_ranges.push(hi);
+                                }
+                            }
+                        }
+                    }
+                }
             } else if ff.kind == irc::FFK_FIELD_REM_ZERO && is_int(fa1.mty) && ff.val > 1 {
                 let base = self.b.param(b0, pk);
                 let v1 = self.load_tagged(fa1.mty, base, fa1.off, fa1.packed, tbaa_of(fa1.mty));
@@ -9841,6 +9905,7 @@ extend Lower {
                 let _ = self.inst(O_ASSUME, T_NONE, AK_COND, cmp, VNONE, VNONE);
             }
         }
+        self.give_fields(flds);
     }
 
     fn ret(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, t: irc::Terminator) bool {

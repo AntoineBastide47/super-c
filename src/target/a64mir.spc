@@ -2517,6 +2517,7 @@ fn pass1_segment(
                 continue;
             }
             v31_zero = true;
+            kill_vcopy_reg(&mut vcopy_of, &mut vcopy_w, 31);
             continue;
         }
         if (mi.wr & vbit(31)) != 0 {

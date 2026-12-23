@@ -841,6 +841,18 @@ pub(package) fn skip_tail_ensures(b: &mut CoreBody, conv: &CoreBody)
     }
 }
 
+// Encode a `PJ_FIELD` projection: positional index in low 31 bits, or field decl `NodeId` with bit 31 set
+// when `data == IR_NONE` (named struct fields in Core IR carry their `NodeId` in `sub`).
+const fn inv_field_key(p: Projection) u32 {
+    if p.data != IR_NONE {
+        return p.data;
+    }
+    if p.sub != NODE_NONE {
+        return p.sub | 0x80000000u32;
+    }
+    return IR_NONE;
+}
+
 // Resolve operand `x` in invariant body `ib` (at block `blk`) to a 1- or 2-level field path of `self`
 // (param local `ib.returns`), returning `(true, f1, sub1)` where `sub1 == IR_NONE` for a direct field.
 const fn inv_self_field(ib: &CoreBody, blk: BlockId, x: OperandId, ia: &Ast) (bool, u32, u32) {
@@ -860,13 +872,20 @@ const fn inv_self_field(ib: &CoreBody, blk: BlockId, x: OperandId, ia: &Ast) (bo
     if rem == 1 {
         let p0 = ib.proj(pl.proj_start + start);
         if p0.kind == PJ_FIELD {
-            return true, p0.data, IR_NONE;
+            let k0 = inv_field_key(p0);
+            if k0 != IR_NONE {
+                return true, k0, IR_NONE;
+            }
         }
     } else if rem == 2 {
         let p0 = ib.proj(pl.proj_start + start);
         let p1 = ib.proj(pl.proj_start + start + 1);
         if p0.kind == PJ_FIELD && p1.kind == PJ_FIELD {
-            return true, p0.data, p1.data;
+            let k0 = inv_field_key(p0);
+            let k1 = inv_field_key(p1);
+            if k0 != IR_NONE && k1 != IR_NONE {
+                return true, k0, k1;
+            }
         }
     }
     return false, 0, IR_NONE;
@@ -915,28 +934,45 @@ const fn inv_self_rem(ib: &CoreBody, blk: BlockId, x: OperandId, ia: &Ast) (bool
     return false, 0, IR_NONE, 0;
 }
 
-// Whether block `blk` unconditionally sets return local 0 to constant `false` and returns (following
-// at most 8 `TM_GOTO` / `TM_DROP` hops without overwriting local 0 with anything else).
-const fn returns_bool_false(ib: &CoreBody, blk: BlockId) bool {
+// Whether block `blk` unconditionally returns constant `false` when `sw_loc` (the local just tested
+// by a `TM_SWITCH` whose default arm enters `blk`, or `IR_NONE`) is `false` (`0`), following at most
+// 16 `TM_GOTO` / `TM_DROP` hops and nested short-circuit `&&` switches.
+const fn returns_bool_false(ib: &CoreBody, blk: BlockId, sw_loc: u32) bool {
     let mut cur = blk;
-    let mut set_false = false;
-    for _ in 0..8 {
+    let mut set_false = sw_loc == 0;
+    let mut false_loc: u32 = sw_loc;
+    for _ in 0..16 {
         if cur as usize >= ib.blocks_len() {
             return false;
         }
         let bk = ib.block(cur);
         for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
             let st = ib.stmt(j);
-            if st.kind == ST_ASSIGN && ib.place(st.place).base == 0 && ib.place(st.place).proj_len == 0 {
-                let rv = ib.rvalue(st.rvalue);
-                if rv.kind == RV_USE {
-                    let o = ib.operand(rv.a);
-                    if o.kind == OP_CONST && ib.constant(o.data).kind == CK_BOOL && ib.constant(o.data).val == 0 {
-                        set_false = true;
-                        continue;
-                    }
+            if st.kind != ST_ASSIGN || ib.place(st.place).proj_len != 0 {
+                continue;
+            }
+            let base = ib.place(st.place).base;
+            let rv = ib.rvalue(st.rvalue);
+            let mut is_f = false;
+            if rv.kind == RV_USE {
+                let o = ib.operand(rv.a);
+                if o.kind == OP_CONST && ib.constant(o.data).kind == CK_BOOL && ib.constant(o.data).val == 0 {
+                    is_f = true;
+                } else if (o.kind == OP_COPY || o.kind == OP_MOVE) && ib.place(o.data).proj_len == 0 && false_loc != IR_NONE && ib.place(
+                    o.data,
+                ).base == false_loc {
+                    is_f = true;
                 }
-                return false;
+            }
+            if base == 0 {
+                if !is_f {
+                    return false;
+                }
+                set_false = true;
+            } else if is_f {
+                false_loc = base;
+            } else if base == false_loc {
+                false_loc = IR_NONE;
             }
         }
         if bk.term.kind == TM_RETURN {
@@ -945,6 +981,13 @@ const fn returns_bool_false(ib: &CoreBody, blk: BlockId) bool {
         if bk.term.kind == TM_GOTO || bk.term.kind == TM_DROP {
             cur = bk.term.t0;
             continue;
+        }
+        if bk.term.kind == TM_SWITCH && bk.term.sw_len == 1 && (ib.switch_pair(bk.term.sw_start as usize) >> 32) as u32 == 1 && false_loc != IR_NONE {
+            let co = ib.operand(bk.term.a);
+            if (co.kind == OP_COPY || co.kind == OP_MOVE) && ib.place(co.data).proj_len == 0 && ib.place(co.data).base == false_loc {
+                cur = bk.term.t0;
+                continue;
+            }
         }
         return false;
     }
@@ -1082,46 +1125,464 @@ fn note_inv_cmp(out: &mut Vector<FieldFact>, ib: &CoreBody, blk: BlockId, x: Ope
     }
 }
 
+/// Recognize a 0-arg `spec fn` body of the form `if sizeof(G) == 0 { ... } else { C / sizeof(G) }`
+/// (with optional `as int`/`as nat` cast), returning `(true, C, gp_decl)` where `gp_decl` is the
+/// `TYPE_GENERIC` parameter node of `G`. `stat_consts` supplies `(local_idx, val)` pairs for
+/// `LS_STATIC_REF` immutable `const` locals (such as `isize::MAX`).
+pub(package) fn spec_fn_const_div_sizeof(cb: &CoreBody, ca: &Ast, stat_consts: Slice<(u32, u64)>) (bool, u64, NodeId) {
+    if cb.args != 0 || cb.returns != 1 || cb.blocks_len() < 3 {
+        return false, 0, NODE_NONE;
+    }
+    let nl = cb.locals_len();
+    if nl == 0 || nl > 128 {
+        return false, 0, NODE_NONE;
+    }
+    // Per-local symbolic tag across the linear entry -> switch -> non-zero-branch path.
+    // 0 = none, 1 = sizeof(gp), 2 = const(val), 3 = sizeof(gp) == 0, 4 = sizeof(gp) != 0, 5 = const / sizeof(gp)
+    let mut lk = [0u8; 128];
+    let mut lv = [0u64; 128];
+    let mut lgp = [NODE_NONE; 128];
+    for si in 0..stat_consts.len() {
+        let (sl, sv) = stat_consts[si];
+        if sl as usize < nl {
+            lk[sl as usize] = 2;
+            lv[sl as usize] = sv;
+        }
+    }
+    let mut cur = cb.entry;
+    let mut cond_gp: NodeId = NODE_NONE;
+    let mut nz_blk: BlockId = IR_NONE;
+    for _step in 0..8 {
+        if cur as usize >= cb.blocks_len() {
+            return false, 0, NODE_NONE;
+        }
+        let bk = cb.block(cur);
+        for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+            let st = cb.stmt(j);
+            if st.kind != ST_ASSIGN {
+                continue;
+            }
+            let dp = cb.place(st.place);
+            if dp.proj_len != 0 || dp.base as usize >= nl {
+                continue;
+            }
+            let dl = dp.base as usize;
+            lk[dl] = 0;
+            lv[dl] = 0;
+            lgp[dl] = NODE_NONE;
+            let rv = cb.rvalue(st.rvalue);
+            if rv.kind == RV_INTRINSIC && rv.c == IN_SIZEOF && rv.b != TYPE_NONE {
+                let ty = *ca.type_at(rv.b);
+                if ty.kind == TypeKind::TYPE_GENERIC && ty.as_data.decl != NODE_NONE {
+                    lk[dl] = 1;
+                    lgp[dl] = ty.as_data.decl;
+                }
+            } else if rv.kind == RV_USE || rv.kind == RV_CAST {
+                let so = cb.operand(rv.a);
+                if so.kind == OP_CONST && cb.constant(so.data).kind == CK_INT {
+                    let cv = cb.constant(so.data).val as u64;
+                    if rv.kind == RV_USE || cv == 0 || is_math_int(ca, rv.target) || !is_math_int(ca, rv.target) && cv as i64 >= 0 {
+                        lk[dl] = 2;
+                        lv[dl] = cv;
+                    }
+                } else if (so.kind == OP_COPY || so.kind == OP_MOVE) && cb.place(so.data).proj_len == 0 {
+                    let sl = cb.place(so.data).base as usize;
+                    if sl < nl && (rv.kind == RV_USE || is_math_int(ca, rv.target)) {
+                        lk[dl] = lk[sl];
+                        lv[dl] = lv[sl];
+                        lgp[dl] = lgp[sl];
+                    }
+                }
+            } else if rv.kind == RV_BINARY && (rv.c == tt::TokenType::EqualEqual as u8 || rv.c == tt::TokenType::BangEqual as u8) {
+                let mut gp = NODE_NONE;
+                let mut is_z = false;
+                let oa = cb.operand(rv.a);
+                let ob = cb.operand(rv.b);
+                if (oa.kind == OP_COPY || oa.kind == OP_MOVE) && cb.place(oa.data).proj_len == 0 && cb.place(oa.data).base as usize < nl && lk[cb.place(
+                    oa.data,
+                ).base as usize] == 1 {
+                    gp = lgp[cb.place(oa.data).base as usize];
+                    let (okz, cz, _) = resolve_const_int(cb, cur, rv.b, ca);
+                    is_z = okz && cz == 0 || (ob.kind == OP_COPY || ob.kind == OP_MOVE) && cb.place(ob.data).proj_len == 0 && cb.place(
+                        ob.data,
+                    ).base as usize < nl && lk[cb.place(ob.data).base as usize] == 2 && lv[cb.place(ob.data).base as usize] == 0;
+                } else if (ob.kind == OP_COPY || ob.kind == OP_MOVE) && cb.place(ob.data).proj_len == 0 && cb.place(
+                    ob.data,
+                ).base as usize < nl && lk[cb.place(ob.data).base as usize] == 1 {
+                    gp = lgp[cb.place(ob.data).base as usize];
+                    let (okz, cz, _) = resolve_const_int(cb, cur, rv.a, ca);
+                    is_z = okz && cz == 0 || (oa.kind == OP_COPY || oa.kind == OP_MOVE) && cb.place(oa.data).proj_len == 0 && cb.place(
+                        oa.data,
+                    ).base as usize < nl && lk[cb.place(oa.data).base as usize] == 2 && lv[cb.place(oa.data).base as usize] == 0;
+                }
+                if gp != NODE_NONE && is_z {
+                    lk[dl] = ast::pick(rv.c == tt::TokenType::EqualEqual as u8, 3u8, 4u8);
+                    lgp[dl] = gp;
+                }
+            }
+        }
+        if bk.term.kind == TM_GOTO || bk.term.kind == TM_DROP || bk.term.kind == TM_ASSERT {
+            cur = bk.term.t0;
+            continue;
+        }
+        if bk.term.kind == TM_SWITCH && bk.term.sw_len == 1 && (cb.switch_pair(bk.term.sw_start as usize) >> 32) as u32 == 1 {
+            let co = cb.operand(bk.term.a);
+            if (co.kind == OP_COPY || co.kind == OP_MOVE) && cb.place(co.data).proj_len == 0 {
+                let cl = cb.place(co.data).base as usize;
+                if cl < nl && (lk[cl] == 3 || lk[cl] == 4) {
+                    cond_gp = lgp[cl];
+                    let t_arm = (cb.switch_pair(bk.term.sw_start as usize) & 0xFFFFFFFFu64) as BlockId;
+                    nz_blk = ast::pick(lk[cl] == 3, bk.term.t0, t_arm);
+                }
+            }
+        }
+        break;
+    }
+    if cond_gp == NODE_NONE || nz_blk == IR_NONE {
+        return false, 0, NODE_NONE;
+    }
+    cur = nz_blk;
+    for _step in 0..8 {
+        if cur as usize >= cb.blocks_len() {
+            return false, 0, NODE_NONE;
+        }
+        let bk = cb.block(cur);
+        for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+            let st = cb.stmt(j);
+            if st.kind != ST_ASSIGN {
+                continue;
+            }
+            let dp = cb.place(st.place);
+            if dp.proj_len != 0 || dp.base as usize >= nl {
+                continue;
+            }
+            let dl = dp.base as usize;
+            lk[dl] = 0;
+            lv[dl] = 0;
+            lgp[dl] = NODE_NONE;
+            let rv = cb.rvalue(st.rvalue);
+            if rv.kind == RV_INTRINSIC && rv.c == IN_SIZEOF && rv.b != TYPE_NONE {
+                let ty = *ca.type_at(rv.b);
+                if ty.kind == TypeKind::TYPE_GENERIC && ty.as_data.decl != NODE_NONE {
+                    lk[dl] = 1;
+                    lgp[dl] = ty.as_data.decl;
+                }
+            } else if rv.kind == RV_USE || rv.kind == RV_CAST {
+                let so = cb.operand(rv.a);
+                if so.kind == OP_CONST && cb.constant(so.data).kind == CK_INT {
+                    let cv = cb.constant(so.data).val as u64;
+                    if rv.kind == RV_USE || cv == 0 || is_math_int(ca, rv.target) || cv as i64 >= 0 {
+                        lk[dl] = 2;
+                        lv[dl] = cv;
+                    }
+                } else if (so.kind == OP_COPY || so.kind == OP_MOVE) && cb.place(so.data).proj_len == 0 {
+                    let sl = cb.place(so.data).base as usize;
+                    if sl < nl && (rv.kind == RV_USE || is_math_int(ca, rv.target) || lk[sl] == 2 && lv[sl] as i64 >= 0) {
+                        lk[dl] = lk[sl];
+                        lv[dl] = lv[sl];
+                        lgp[dl] = lgp[sl];
+                    }
+                }
+            } else if rv.kind == RV_BINARY && rv.c == tt::TokenType::Slash as u8 {
+                let mut ok_num = false;
+                let mut num: u64 = 0;
+                let oa = cb.operand(rv.a);
+                let (okc, cv, _) = resolve_const_int(cb, cur, rv.a, ca);
+                if okc && cv > 0 {
+                    ok_num = true;
+                    num = cv;
+                } else if (oa.kind == OP_COPY || oa.kind == OP_MOVE) && cb.place(oa.data).proj_len == 0 {
+                    let al = cb.place(oa.data).base as usize;
+                    if al < nl && lk[al] == 2 && lv[al] > 0 {
+                        ok_num = true;
+                        num = lv[al];
+                    }
+                }
+                let ob = cb.operand(rv.b);
+                if ok_num && (ob.kind == OP_COPY || ob.kind == OP_MOVE) && cb.place(ob.data).proj_len == 0 {
+                    let bl = cb.place(ob.data).base as usize;
+                    if bl < nl && lk[bl] == 1 && lgp[bl] == cond_gp {
+                        lk[dl] = 5;
+                        lv[dl] = num;
+                        lgp[dl] = cond_gp;
+                    }
+                }
+            }
+        }
+        if bk.term.kind == TM_RETURN {
+            if lk[0] == 5 && lv[0] > 0 && lgp[0] == cond_gp {
+                return true, lv[0], cond_gp;
+            }
+            return false, 0, NODE_NONE;
+        }
+        if bk.term.kind == TM_GOTO || bk.term.kind == TM_DROP || bk.term.kind == TM_ASSERT {
+            cur = bk.term.t0;
+            continue;
+        }
+        return false, 0, NODE_NONE;
+    }
+    return false, 0, NODE_NONE;
+}
+
 /// Extract pure field facts from a proved struct `invariant` body `ib` into `out` (with `param == 0`).
-pub(package) fn extract_struct_inv(out: &mut Vector<FieldFact>, ib: &CoreBody, ia: &Ast) {
+/// `div_fns` carries `(callee_node, num, callee_gidx)` entries for 0-arg `spec fn` helpers proved by
+/// `spec_fn_const_div_sizeof` in the same module.
+pub(package) fn extract_struct_inv(
+    out: &mut Vector<FieldFact>,
+    ib: &CoreBody,
+    ia: &Ast,
+    div_fns: Slice<(NodeId, u64, u32)>,
+) {
     if ib.blocks_len() == 0 || ib.args == 0 {
         return;
     }
-    // Walk top-level entry comparison(s) in `ib` (`return f1 <op> f2`, or `&&` chain).
+    let nl = ib.locals_len();
+    let mut loc_f1 = Vector::<u32>::with_capacity(nl);
+    let mut loc_sub1 = Vector::<u32>::with_capacity(nl);
+    let mut loc_div_tp = Vector::<u32>::with_capacity(nl);
+    let mut loc_div_val = Vector::<u64>::with_capacity(nl);
+    for _ in 0..nl {
+        loc_f1.push(IR_NONE);
+        loc_sub1.push(IR_NONE);
+        loc_div_tp.push(IR_NONE);
+        loc_div_val.push(0);
+    }
+    let mut sgps = [NODE_NONE; 8];
+    let mut nsgp: u32 = 0;
+    let self_ty = ib.local(ib.returns).ty;
+    if self_ty != TYPE_NONE {
+        let mut sy = *ia.type_at(self_ty);
+        if sy.kind == TypeKind::TYPE_REFERENCE && sy.as_data.elem != TYPE_NONE {
+            sy = *ia.type_at(sy.as_data.elem);
+        }
+        if sy.kind == TypeKind::TYPE_INSTANCE {
+            let sit = *ia.instance(sy.as_data.inst);
+            for gi in 0..sit.n as usize {
+                if gi >= 8 {
+                    break;
+                }
+                if sit.args[gi] != TYPE_NONE {
+                    let ay = *ia.type_at(sit.args[gi]);
+                    if ay.kind == TypeKind::TYPE_GENERIC {
+                        sgps[gi] = ay.as_data.decl;
+                    }
+                }
+                nsgp = (gi + 1) as u32;
+            }
+        }
+    }
+
+    // Walk top-level entry comparison(s) in `ib` (`return f1 <op> f2`, or `&&` chain across pure calls).
     let mut cur = ib.entry;
-    for _step in 0..24 {
+    for _step in 0..64 {
         if cur as usize >= ib.blocks_len() {
             break;
         }
         let bk = ib.block(cur);
-        let is_and_sw = bk.term.kind == TM_SWITCH && bk.term.sw_len == 1 && (ib.switch_pair(bk.term.sw_start as usize) >> 32) as u32 == 1 && returns_bool_false(
-            ib,
-            bk.term.t0,
-        );
+        let sw_loc = if bk.term.kind == TM_SWITCH && bk.term.sw_len == 1 && (ib.switch_pair(bk.term.sw_start as usize) >> 32) as u32 == 1 {
+            let co = ib.operand(bk.term.a);
+            if (co.kind == OP_COPY || co.kind == OP_MOVE) && ib.place(co.data).proj_len == 0 {
+                ib.place(co.data).base
+            } else {
+                IR_NONE
+            }
+        } else {
+            IR_NONE
+        };
+        let is_and_sw = sw_loc != IR_NONE && returns_bool_false(ib, bk.term.t0, sw_loc);
+        // Resolve the local whose `RV_BINARY` comparison feeds `TM_RETURN` (local 0), `is_and_sw`
+        // (`sw_loc`), or a `TM_GOTO`/`TM_DROP` into a join block where `dst == false` unconditionally
+        // returns `false` (RHS of a nested `(a && b) && c` conjunct).
+        let mut cmp_loc: u32 = if bk.term.kind == TM_RETURN {
+            0
+        } else if is_and_sw {
+            sw_loc
+        } else if (bk.term.kind == TM_GOTO || bk.term.kind == TM_DROP) && bk.stmt_len != 0 {
+            let last_st = ib.stmt(bk.stmt_start + bk.stmt_len - 1);
+            if last_st.kind == ST_ASSIGN && ib.place(last_st.place).proj_len == 0 {
+                let dl = ib.place(last_st.place).base;
+                ast::pick(returns_bool_false(ib, bk.term.t0, dl), dl, IR_NONE)
+            } else {
+                IR_NONE
+            }
+        } else {
+            IR_NONE
+        };
+        if cmp_loc != IR_NONE && bk.stmt_len != 0 {
+            let mut j = bk.stmt_start + bk.stmt_len;
+            while j > bk.stmt_start {
+                j -= 1;
+                let st = ib.stmt(j);
+                if st.kind != ST_ASSIGN {
+                    continue;
+                }
+                let pl = ib.place(st.place);
+                if pl.proj_len != 0 || pl.base != cmp_loc {
+                    continue;
+                }
+                let r = ib.rvalue(st.rvalue);
+                if r.kind == RV_USE {
+                    let so = ib.operand(r.a);
+                    if (so.kind == OP_COPY || so.kind == OP_MOVE) && ib.place(so.data).proj_len == 0 {
+                        cmp_loc = ib.place(so.data).base;
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
         for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
             let st = ib.stmt(j);
             if st.kind != ST_ASSIGN {
                 continue;
             }
+            let pl = ib.place(st.place);
             let r = ib.rvalue(st.rvalue);
+            if pl.proj_len == 0 && pl.base >= ib.returns + ib.args && pl.base as usize < nl {
+                let dl = pl.base as usize;
+                loc_f1[dl] = IR_NONE;
+                loc_sub1[dl] = IR_NONE;
+                loc_div_tp[dl] = IR_NONE;
+                loc_div_val[dl] = 0;
+                if r.kind == RV_USE || r.kind == RV_CAST && is_math_int(ia, r.target) {
+                    let (fx, f1, sub1) = inv_self_field(ib, cur, r.a, ia);
+                    if fx {
+                        loc_f1[dl] = f1;
+                        loc_sub1[dl] = sub1;
+                    } else {
+                        let so = ib.operand(r.a);
+                        if (so.kind == OP_COPY || so.kind == OP_MOVE) && ib.place(so.data).proj_len == 0 {
+                            let sl = ib.place(so.data).base as usize;
+                            if sl < nl {
+                                loc_f1[dl] = loc_f1[sl];
+                                loc_sub1[dl] = loc_sub1[sl];
+                                loc_div_tp[dl] = loc_div_tp[sl];
+                                loc_div_val[dl] = loc_div_val[sl];
+                            }
+                        }
+                    }
+                }
+            }
             if r.kind != RV_BINARY {
                 continue;
             }
             let op = r.c;
             let is_cmp = op == tt::TokenType::EqualEqual as u8 || op == tt::TokenType::BangEqual as u8 || op == tt::TokenType::LessThan as u8 || op == tt::TokenType::LessThanEqual as u8 || op == tt::TokenType::GreaterThan as u8 || op == tt::TokenType::GreaterThanEqual as u8;
-            if is_cmp && (bk.term.kind == TM_RETURN || is_and_sw) {
-                // Check if this assignment feeds the return local or a verified short-circuit `&&` switch.
-                let pl = ib.place(st.place);
-                let feeds_ret = bk.term.kind == TM_RETURN && pl.proj_len == 0 && pl.base == 0;
-                let feeds_and = is_and_sw && ib.operand(bk.term.a).kind != OP_CONST && ib.place(
-                    ib.operand(bk.term.a).data,
-                ).base == pl.base;
-                if feeds_ret || feeds_and {
-                    note_inv_cmp(out, ib, cur, r.a, r.b, op, ia);
+            if is_cmp && cmp_loc != IR_NONE && pl.proj_len == 0 && pl.base == cmp_loc {
+                let before = out.len();
+                note_inv_cmp(out, ib, cur, r.a, r.b, op, ia);
+                if out.len() == before && out.len() < 16 {
+                    // Also match cross-block `self.f <= Self::max_len()` (where `self.f as int` was
+                    // computed in a predecessor block before the `TM_CALL`).
+                    let (mut fx, mut f1, mut sub1) = inv_self_field(ib, cur, r.a, ia);
+                    if !fx {
+                        let oa = ib.operand(r.a);
+                        if (oa.kind == OP_COPY || oa.kind == OP_MOVE) && ib.place(oa.data).proj_len == 0 {
+                            let al = ib.place(oa.data).base as usize;
+                            if al < nl && loc_f1[al] != IR_NONE {
+                                fx = true;
+                                f1 = loc_f1[al];
+                                sub1 = loc_sub1[al];
+                            }
+                        }
+                    }
+                    let (mut fy, mut f2, mut sub2) = inv_self_field(ib, cur, r.b, ia);
+                    if !fy {
+                        let ob = ib.operand(r.b);
+                        if (ob.kind == OP_COPY || ob.kind == OP_MOVE) && ib.place(ob.data).proj_len == 0 {
+                            let bl = ib.place(ob.data).base as usize;
+                            if bl < nl && loc_f1[bl] != IR_NONE {
+                                fy = true;
+                                f2 = loc_f1[bl];
+                                sub2 = loc_sub1[bl];
+                            }
+                        }
+                    }
+                    if fx && op == tt::TokenType::LessThanEqual as u8 {
+                        let ob = ib.operand(r.b);
+                        if (ob.kind == OP_COPY || ob.kind == OP_MOVE) && ib.place(ob.data).proj_len == 0 {
+                            let bl = ib.place(ob.data).base as usize;
+                            if bl < nl && loc_div_tp[bl] != IR_NONE {
+                                out.push(
+                                    FieldFact {
+                                        param: 0,
+                                        f1: f1,
+                                        sub1: sub1,
+                                        f2: loc_div_tp[bl],
+                                        sub2: IR_NONE,
+                                        op: tt::TokenType::LessThanEqual as u8,
+                                        kind: FFK_FIELD_LE_DIV_TPARAM,
+                                        val: loc_div_val[bl],
+                                    },
+                                );
+                            }
+                        }
+                    } else if fy && op == tt::TokenType::GreaterThanEqual as u8 {
+                        let oa = ib.operand(r.a);
+                        if (oa.kind == OP_COPY || oa.kind == OP_MOVE) && ib.place(oa.data).proj_len == 0 {
+                            let al = ib.place(oa.data).base as usize;
+                            if al < nl && loc_div_tp[al] != IR_NONE {
+                                out.push(
+                                    FieldFact {
+                                        param: 0,
+                                        f1: f2,
+                                        sub1: sub2,
+                                        f2: loc_div_tp[al],
+                                        sub2: IR_NONE,
+                                        op: tt::TokenType::LessThanEqual as u8,
+                                        kind: FFK_FIELD_LE_DIV_TPARAM,
+                                        val: loc_div_val[al],
+                                    },
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
-        if bk.term.kind == TM_GOTO {
+        if bk.term.kind == TM_CALL && bk.term.dests_len == 1 {
+            let dp = ib.place(ib.dest_arg(bk.term.dests_start as usize));
+            if dp.proj_len == 0 && dp.base as usize < nl {
+                let dl = dp.base as usize;
+                loc_f1[dl] = IR_NONE;
+                loc_sub1[dl] = IR_NONE;
+                loc_div_tp[dl] = IR_NONE;
+                loc_div_val[dl] = 0;
+                if bk.term.callee.module == ib.module && bk.term.callee.node != NODE_NONE && bk.term.args_len == 0 {
+                    for di in 0..div_fns.len() {
+                        let (fn_id, num, cgidx) = div_fns[di];
+                        if fn_id == bk.term.callee.node {
+                            let mut targ: TypeId = TYPE_NONE;
+                            if cgidx < bk.term.targs_len {
+                                targ = ib.targ_pool[(bk.term.targs_start + cgidx) as usize];
+                            } else if bk.term.recv != TYPE_NONE {
+                                let ry = *ia.type_at(bk.term.recv);
+                                if ry.kind == TypeKind::TYPE_INSTANCE {
+                                    let rit = *ia.instance(ry.as_data.inst);
+                                    if cgidx < rit.n as u32 {
+                                        targ = rit.args[cgidx as usize];
+                                    }
+                                }
+                            }
+                            if targ != TYPE_NONE {
+                                let ty = *ia.type_at(targ);
+                                if ty.kind == TypeKind::TYPE_GENERIC {
+                                    for gi in 0..nsgp {
+                                        if sgps[gi as usize] == ty.as_data.decl {
+                                            loc_div_tp[dl] = gi;
+                                            loc_div_val[dl] = num;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            cur = bk.term.t0;
+        } else if bk.term.kind == TM_GOTO || bk.term.kind == TM_DROP || bk.term.kind == TM_ASSERT {
             cur = bk.term.t0;
         } else if is_and_sw {
             let t_arm = (ib.switch_pair(bk.term.sw_start as usize) & 0xFFFFFFFFu64) as u32;

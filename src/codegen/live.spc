@@ -2510,6 +2510,34 @@ extend Live {
                     self.pfold[i] = true;
                 }
             }
+            // Narrowing shift `O_TRUNC(O_LSHR(x, k))` into an 8-byte vector (`SHRN`, ARM64).
+            if (self.fold_ops & FOLD_VSHIMM_ALL) != 0 {
+                self.scan_ops([O_TRUNC]);
+                for q in 0..self.scan.len() {
+                    let i = self.scan[q] as usize;
+                    let t = b.insts[i];
+                    if self.pfold[i] || !is_vec(t.ty) || type_bytes(t.ty, 8) != 8 {
+                        continue;
+                    }
+                    let tl = lane_type(t.ty);
+                    if !is_int(tl) || !is_inst(t.a) || self.count[t.a as usize] != 1 || self.pfold[t.a as usize] {
+                        continue;
+                    }
+                    let sh = b.insts[t.a as usize];
+                    if sh.op != O_LSHR || !is_vec(sh.ty) {
+                        continue;
+                    }
+                    let fl = lane_type(sh.ty);
+                    let tb = type_bytes(tl, 8);
+                    if !is_int(fl) || type_bytes(fl, 8) != 2 * tb {
+                        continue;
+                    }
+                    let k = self.vshimm(b, sh);
+                    if k != NONE && k >= 1 && k <= tb * 8 {
+                        self.pfold[t.a as usize] = true;
+                    }
+                }
+            }
         }
         // `FOLD_LANE_MUL`: float vector splats (of a folded lane extract or a scalar float) whose uses are
         // all 8- or 16-byte float `O_FMUL` or `SIMD_FMA` fold into indexed `fmul`/`fmla ...[k]`.

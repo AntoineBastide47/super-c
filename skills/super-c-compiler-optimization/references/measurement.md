@@ -20,18 +20,24 @@ super-c build
    `3` all-core rounds for `self_compile` (`3` serial rounds for `self_transpile`). Override with
    `SC_BENCH_JOBS=max|<N>`, `SC_BENCH_ROUNDS=<N>`, `SC_BENCH_NO_WARMUP=1`, and `SC_BENCH_NO_FRESH=1`;
    write the v3 per-phase JSON record via `SC_BENCH_OUT=<path>` (generic `@bench` JSONL via
-   `SC_BENCH_LOG=<path>`; canonical list: [environment.md](../../super-c-binary/references/environment.md)).
+   `SC_BENCH_LOG=<path>`; pass `--against=<baseline>` to `super-c bench` to print inline deltas
+   against a saved JSON/JSONL file; canonical list:
+   [environment.md](../../super-c-binary/references/environment.md)).
 7. For one-command before/after comparisons of uncommitted edits (stashes to `HEAD`, runs
    `super-c bench --filter=self_compile` with `SC_BENCH_OUT`, restores the stash via `try/finally`,
    re-runs, and prints + saves a full corpus/summary/per-phase Markdown table), use
    `python3 scripts/bench_ab.py` (add `--fast` for `--jobs=max --rounds=2 --no-fresh`,
-   `--repo <worktree>` for worktrees, `--reuse-before <file>` to skip re-running baseline, or
-   `--compare-only <before> <after>` to reformat saved outputs).
+   `--repo <worktree>` for worktrees, `--reuse-before <file>` to skip re-running baseline,
+   `--compare-only <before> <after>` to reformat saved outputs, or `--diff-asm` /
+   `--diff-asm-only <before-bin> <after-bin>` with `--diff-asm-symbols=<pat>` to diff disassembled
+   functions).
 8. Check byte identity locally between steps using the protocol in `super-c-self-hosting`
    ([fixpoint-verification.md](../../super-c-self-hosting/references/fixpoint-verification.md)).
 
 On macOS, cycle counts come from `proc_pid_rusage` (`std/testing/bench_sys.spc`) and include
-kernel time across threads.
+kernel time across threads. On Linux, `sc_bs_instructions()` in `std/testing/bench_sys.spc` reads
+retired hardware instructions via `perf_event_open` (`PERF_COUNT_HW_INSTRUCTIONS`), returning `-1`
+when hardware counters are unavailable or restricted.
 
 ### What to report
 

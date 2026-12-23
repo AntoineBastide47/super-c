@@ -706,3 +706,66 @@ fn narrow_e2e_batch() {
         s_i256,
     );
 }
+
+const E2E_VEC_MAX_LEN_BATCH: str<'static> = M"(
+pub struct Unit {}
+
+@noinline
+pub fn e2e_vec_u64_cap(v: &Vector<u64>) bool {
+    return v.capacity() <= isize::MAX as usize / 8;
+}
+
+@noinline
+pub fn e2e_vec_zst_cap(v: &Vector<Unit>) usize {
+    return v.capacity();
+}
+
+@noinline
+pub fn e2e_str_sso_len(s: &String) usize {
+    return s.len();
+}
+
+@noinline
+pub fn e2e_box_u64_new(x: u64) Box<u64> {
+    return Box::<u64>::new(x);
+}
+
+pub fn main() i32 {
+    let mut v = Vector::<u64>::new();
+    v.push(42);
+    let mut vz = Vector::<Unit>::new();
+    vz.push(Unit {});
+    let mut s = String::new();
+    s.push_byte('h');
+    s.push_byte('i');
+    let b = e2e_box_u64_new(7);
+    if e2e_vec_u64_cap(&v) && e2e_vec_zst_cap(&vz) > 0 && e2e_str_sso_len(&s) == 2 && *b == 7 {
+        return 0;
+    }
+    return 1;
+}
+)";
+
+@test
+fn vector_max_len_and_alloc_idx_e2e() {
+    let out = same_and_printed("vector_max_len_and_alloc_idx_e2e", E2E_VEC_MAX_LEN_BATCH, "e2e_");
+    let s_u64 = printed(&out, "e2e_vec_u64_cap");
+    let s_zst = printed(&out, "e2e_vec_zst_cap");
+    let s_str = printed(&out, "e2e_str_sso_len");
+    let s_box = printed(&out, "e2e_box_u64_new");
+
+    // Non-ZST Vector<u64>: invariant `self.cap <= Vector::max_len()` emits `frange` and folds the check.
+    assert(s_u64.find("frange p0 +16 i64 u 0 1152921504606846975") >= 0, s_u64);
+    assert(s_u64.find("frel p0+8 p0+16 i64 u 3") >= 0, s_u64);
+    assert(s_u64.find("icmp.") < 0 && s_u64.find("iconst.i8 1") >= 0, s_u64);
+
+    // ZST Vector<Unit>: `sizeof(Unit) == 0` must NOT emit a non-ZST `frange` (cap can be usize::MAX).
+    assert(s_zst.find("frange ") < 0, s_zst);
+    assert(s_zst.find("frel p0+8 p0+16 i64 u 3") >= 0, s_zst);
+
+    // String SSO: no bogus `frange` on `cap` word.
+    assert(s_str.find("frange ") < 0, s_str);
+
+    // Compile-time-constant small allocation takes the pre-indexed slab allocator fast path.
+    assert(s_box.find("@sc_lk_malloc_idx") >= 0, s_box);
+}

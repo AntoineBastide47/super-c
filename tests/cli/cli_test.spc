@@ -5137,15 +5137,19 @@ fn main() i32 {
     let r = p.compile("main.spc");
     assert(r.ok());
     assert(
-        p.gen_fn_has("__std/map__inst.c", "Table__u64__u64__slot__DefaultHash", "Table__u64__u64__slot__DefaultHash"),
+        p.gen_fn_has(
+            "__std/map__inst.c",
+            "Table__u64__u64__slot_h__DefaultHash",
+            "Table__u64__u64__slot_h__DefaultHash",
+        ),
         "the std-typed probe is emitted",
     );
     assert(
-        !p.gen_fn_has("__std/map__inst.c", "Table__u64__u64__slot__DefaultHash", "__sc_spc"),
+        !p.gen_fn_has("__std/map__inst.c", "Table__u64__u64__slot_h__DefaultHash", "__sc_spc"),
         "a std-typed probe loop has no tick",
     );
     assert(
-        p.gen_fn_has("__std/map__inst.c", "Table__main__Key__u64__slot__DefaultHash", "__sc_spc"),
+        p.gen_fn_has("__std/map__inst.c", "Table__main__Key__u64__slot_h__DefaultHash", "__sc_spc"),
         "a user-keyed probe loop ticks",
     );
     assert(
@@ -11816,6 +11820,18 @@ pub fn wasm_loop(b: &mut bench::Bencher) {
     let none = cli::superc_in(root, "bench --profile=debug --filter=zzz");
     assert_eq(none.exit, 1);
     assert(none.out_shows("bench: no benchmark name contains 'zzz'"), "a filter that selects nothing is an error");
+    p.mkfile(
+        "base.jsonl",
+        "{\"v\":1,\"name\":\"micro::mul_loop\",\"ms\":{\"min\":0.01,\"median\":0.02,\"p95\":0.03,\"sd\":0.001},\"mcyc_per_round\":0.10}\n",
+    );
+    let ag = cli::superc_in(root, "bench --profile=debug --filter=mul --against=base.jsonl");
+    assert(ag.ok(), "bench --against compares against a valid baseline");
+    assert(ag.out_shows("comparison against base.jsonl:"), "comparison header printed");
+    assert(ag.out_shows("micro::mul_loop"), "matched benchmark row printed");
+    assert(ag.out_shows("%"), "percentage delta printed");
+    let bad_ag = cli::superc_in(root, "bench --profile=debug --filter=mul --against=missing.json");
+    assert_eq(bad_ag.exit, 1);
+    assert(bad_ag.out_shows("cannot read baseline"), "missing baseline fails cleanly");
 
     if PLATFORM == Platform::MacOS || PLATFORM == Platform::Linux || PLATFORM == Platform::Windows {
         p.mkfile(

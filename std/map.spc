@@ -1437,18 +1437,521 @@ lemma view_place<K: Eq, V>(u: Seq<u8>, k: Seq<K>, v: Seq<V>, n: usize, r: usize,
     }
 }
 
+// Mirror bytes at `c..c+16` equal `0..16` for any non-empty table, allowing branchless 16-byte SIMD
+// group loads from any slot `i < c`.
+const GROUP_WIDTH: usize = 16;
+
+@always_inline
+const fn used_bytes(cap: usize) usize {
+    return if cap == 0 {
+        0
+    } else {
+        cap + GROUP_WIDTH
+    };
+}
+
+// Tiered load-factor predicate: 3/4 while `cap < 64` (16 -> 11, 32 -> 23), 7/8 once `cap >= 64`
+// (64 -> 55, 128 -> 111, ...), matching SwissTable density without hurting tiny tables.
+spec fn fits_load_s(want: int, cap: int) bool {
+    return cap >= 16 && if cap < 64 {
+        want * 4 < cap * 3
+    } else {
+        want * 8 < cap * 7
+    };
+}
+
+@always_inline
+const fn fits_load(want: usize, cap: usize) bool
+    requires cap <= ~(0 as usize) / 8 && want <= ~(0 as usize) / 8
+    ensures |r| r == fits_load_s(want as int, cap as int)
+{
+    if cap < 16 {
+        return false;
+    }
+    if cap < 64 {
+        return want * 4 < cap * 3;
+    }
+    return want * 8 < cap * 7;
+}
+
+@opaque
+spec fn mirrored_s(u: Seq<u8>, c: usize) bool {
+    return c == 0 || c >= GROUP_WIDTH && u.len() >= c as int + GROUP_WIDTH as int && forall j in 0..GROUP_WIDTH {
+        u[c as int + j as int] == u[j as int]
+    };
+}
+
+// Control sequence after writing `b` to slot `i` and mirroring to `c + i` when `i < 16`.
+spec fn used_upd(u: Seq<u8>, c: usize, i: usize, b: u8) Seq<u8>
+    requires c >= GROUP_WIDTH && i < c && u.len() >= c as int + GROUP_WIDTH as int
+{
+    return if i < GROUP_WIDTH {
+        u.update(i as int, b).update(c as int + i as int, b)
+    } else {
+        u.update(i as int, b)
+    };
+}
+
+// An empty or all-zero control array satisfies `mirrored_s`.
+lemma mirrored_zero(u: Seq<u8>, c: usize)
+    requires c == 0 || c >= GROUP_WIDTH && c <= ~(0 as usize) - GROUP_WIDTH && u.len() >= c as int + GROUP_WIDTH as int && forall x in 0..c + GROUP_WIDTH {
+        u[x as int] == 0
+    }
+    ensures mirrored_s(u, c)
+{
+    if c > 0 {
+        for j in 0..GROUP_WIDTH
+            invariant forall x in 0..j { u[c as int + x as int] == u[x as int] }
+        {
+            assert u[(c + j) as int] == 0 && u[j as int] == 0 by {};
+        }
+    }
+}
+
+// Writing slot `i` and its mirror byte preserves `mirrored_s`.
+lemma mirrored_set(u: Seq<u8>, c: usize, i: usize, b: u8)
+    requires c >= GROUP_WIDTH && i < c && mirrored_s(u, c)
+    ensures mirrored_s(used_upd(u, c, i, b), c)
+{}
+
+// `used_upd` agrees with a single `update` on `0..c`.
+lemma used_upd_prefix(u: Seq<u8>, c: usize, i: usize, b: u8)
+    requires c >= GROUP_WIDTH && i < c && u.len() >= c as int + GROUP_WIDTH as int
+    ensures used_upd(u, c, i, b).len() == u.len()
+    ensures forall x in 0..c { used_upd(u, c, i, b)[x as int] == u.update(i as int, b)[x as int] }
+{}
+
+// Two consecutive `used_upd` writes agree with two `update` writes on `0..c`.
+lemma used_upd2_prefix(u: Seq<u8>, c: usize, i: usize, b1: u8, j: usize, b2: u8)
+    requires c >= GROUP_WIDTH && i < c && j < c && u.len() >= c as int + GROUP_WIDTH as int
+    ensures forall x in 0..c {
+        used_upd(used_upd(u, c, i, b1), c, j, b2)[x as int] == u.update(i as int, b1).update(j as int, b2)[x as int]
+    }
+{}
+
+// Masking any index by `c - 1` for power-of-two `c` stays below `c`.
+lemma pow2_mask_lt(x: usize, c: usize)
+    requires c > 0 && (c & c - 1) == 0
+    ensures (x & c - 1) < c
+{}
+
+// Wrapping `i + q` by `c - 1` for `i < c` and `q <= 16` equals either `i + q` or `i + q - c`.
+lemma pow2_wrap(i: usize, q: usize, c: usize)
+    requires c >= GROUP_WIDTH && c <= ~(0 as usize) - GROUP_WIDTH && (c & c - 1) == 0 && i < c && q <= GROUP_WIDTH
+    ensures (i + q & c - 1) < c
+    ensures (i + q & c - 1) == if i + q < c {
+        i + q
+    } else {
+        i + q - c
+    }
+{}
+
+// Advancing a wrapped slot by 1 matches incrementing `q`.
+lemma pow2_wrap_step(i: usize, q: usize, c: usize)
+    requires c >= GROUP_WIDTH && c <= ~(0 as usize) - GROUP_WIDTH && (c & c - 1) == 0 && i < c && q < GROUP_WIDTH
+    ensures nx(i + q & c - 1, c) == (i + q + 1 & c - 1)
+{
+    pow2_wrap(i, q, c);
+    pow2_wrap(i, q + 1, c);
+}
+
+// A mirrored control byte at `i + q` matches the wrapped slot `i + q & c - 1`.
+lemma mirror_byte(u: Seq<u8>, c: usize, i: usize, q: usize)
+    requires c >= GROUP_WIDTH && c <= ~(0 as usize) - GROUP_WIDTH && (c & c - 1) == 0 && mirrored_s(u, c) && i < c && q < GROUP_WIDTH
+    ensures (i + q & c - 1) < c && u[(i + q & c - 1) as int] == u[(i + q) as int]
+{
+    pow2_wrap(i, q, c);
+    if i + q >= c {
+        let j = i + q - c;
+        assert j < GROUP_WIDTH && c as int + j as int == (i + q) as int by {};
+    }
+}
+
+// One bit below `off` is zero when `(m & (1 << off) - 1) == 0`.
+lemma low_bit_zero(m: u64, off: usize, q: usize)
+    requires off < 16 && q < off && (m & (1u64 << off as u64) - 1u64) == 0u64
+    ensures (m >> q as u64 & 1u64) == 0u64
+{}
+
+// Bitvector facts for a 16-bit non-zero mask using `trailing_zeros`.
+lemma ctz_u16_bound(m: u64)
+    requires m != 0 && m <= 0xFFFFu64
+    ensures m.trailing_zeros() < 16 && (m >> m.trailing_zeros() as u64 & 1u64) != 0u64
+    ensures forall q in 0..m.trailing_zeros() { (m >> q as u64 & 1u64) == 0u64 }
+{
+    let off = m.trailing_zeros();
+    if off >= 16 {
+        assert m >> off as u64 == 0u64 by {};
+    }
+    for q in 0..off
+        invariant forall x in 0..q { (m >> x as u64 & 1u64) == 0u64 }
+    {
+        low_bit_zero(m, off, q);
+    }
+}
+
+// Clearing the lowest set bit preserves the 16-bit upper bound.
+lemma lsb_clear_bound(m: u64)
+    requires m != 0 && m <= 0xFFFFu64
+    ensures (m & m - 1) <= 0xFFFFu64
+{}
+
+// One bit position of `clear_lsb_step`.
+lemma clear_lsb_bit(eb0: u64, m: u64, off: usize, q: usize)
+    requires m != 0 && m <= 0xFFFFu64 && (m & ~eb0) == 0u64 && off < 16 && q < 16
+    requires (m >> off as u64 & 1u64) == 1u64 && (m & (1u64 << off as u64) - 1u64) == 0u64
+    ensures ((eb0 & ~(m & m - 1)) >> q as u64 & 1u64) != 0u64 == (((eb0 & ~m) >> q as u64 & 1u64) != 0u64 || q == off)
+{}
+
+// Once `m == 0`, `eb0 & ~m` equals `eb0`.
+lemma mask_all_cleared(eb0: u64, m: u64)
+    requires m == 0u64
+    ensures (eb0 & ~m) == eb0
+{}
+
+// Initially no bits are in `eb0 & ~eb0`.
+lemma mask_init_empty(eb0: u64)
+    ensures (eb0 & ~eb0) == 0u64
+    ensures forall q in 0..16usize { ((eb0 & ~eb0) >> q as u64 & 1u64) == 0u64 }
+{
+    for q in 0..16usize
+        invariant forall x in 0..q { ((eb0 & ~eb0) >> x as u64 & 1u64) == 0u64 }
+    {
+        assert ((eb0 & ~eb0) >> q as u64 & 1u64) == 0u64 by {};
+    }
+}
+
+// Bitvector step for clearing the lowest set bit of a 16-bit submask `m` of `eb0`.
+lemma clear_lsb_step(eb0: u64, m: u64)
+    requires m != 0 && m <= 0xFFFFu64 && (m & ~eb0) == 0u64
+    ensures m.trailing_zeros() < 16 && (eb0 >> m.trailing_zeros() as u64 & 1u64) != 0u64
+    ensures (m & m - 1) <= 0xFFFFu64 && (m & m - 1 & ~eb0) == 0u64
+    ensures forall q in 0..16usize {
+        ((eb0 & ~(m & m - 1)) >> q as u64 & 1u64) != 0u64 == (((eb0 & ~m) >> q as u64 & 1u64) != 0u64 || q == m.trailing_zeros())
+    }
+{
+    let off = m.trailing_zeros();
+    ctz_u16_bound(m);
+    assert (eb0 >> off as u64 & 1u64) != 0u64 by {};
+    assert (m & m - 1) <= 0xFFFFu64 && (m & m - 1 & ~eb0) == 0u64 by {};
+    for q in 0..16usize
+        invariant forall x in 0..q {
+            ((eb0 & ~(m & m - 1)) >> x as u64 & 1u64) != 0u64 == (((eb0 & ~m) >> x as u64 & 1u64) != 0u64 || x == off)
+        }
+    {
+        clear_lsb_bit(eb0, m, off, q);
+    }
+}
+
+// Bitvector bound for `leading_zeros` of a non-zero 16-bit mask.
+lemma clz_u16_bound(nz: u64)
+    requires nz != 0 && nz <= 0xFFFFu64
+    ensures nz.leading_zeros() >= 48 && nz.leading_zeros() < 64
+{
+    let lz = nz.leading_zeros();
+    if lz < 48 {
+        assert nz >> (63 - lz) as u64 == 0u64 by {};
+    }
+}
+
+// `x & 0xFFFF` is bounded by `0xFFFF` and matches `x` on bits `0..16`.
+lemma mask16_bits(x: u64)
+    ensures (x & 0xFFFFu64) <= 0xFFFFu64
+    ensures forall q in 0..16usize { ((x & 0xFFFFu64) >> q as u64 & 1u64) == (x >> q as u64 & 1u64) }
+{
+    assert (x & 0xFFFFu64) <= 0xFFFFu64 by {};
+    for q in 0..16usize
+        invariant forall y in 0..q { ((x & 0xFFFFu64) >> y as u64 & 1u64) == (x >> y as u64 & 1u64) }
+    {
+        assert ((x & 0xFFFFu64) >> q as u64 & 1u64) == (x >> q as u64 & 1u64) by {};
+    }
+}
+
+// A zero 16-bit mask has every bit in `0..16` clear.
+lemma mask16_zero(x: u64)
+    requires (x & 0xFFFFu64) == 0u64
+    ensures forall q in 0..16usize { (x >> q as u64 & 1u64) == 0u64 }
+{
+    for q in 0..16usize
+        invariant forall y in 0..q { (x >> y as u64 & 1u64) == 0u64 }
+    {
+        assert ((x & 0xFFFFu64) >> q as u64 & 1u64) == (x >> q as u64 & 1u64) by {};
+    }
+}
+
+// Single-slot advancement of `misses_s`.
+lemma misses_step<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, key: &K, cur: usize)
+    requires c > 0 && c as int <= u.len() && c as int <= k.len() && cur < c
+    requires misses_s(u, k, c, h, key, cur) && u[cur as int] != 0 && !K::equiv(&k[cur as int], key)
+    ensures misses_s(u, k, c, h, key, nx(cur, c))
+{}
+
+// Congruence step for `bits16_eq_lanes`.
+lemma bit_lane_eq(bits: u64, u: Seq<u8>, i: usize, b: u8, q: usize, k: usize)
+    requires q == k && i as int + k as int < u.len()
+    requires (bits >> k as u64 & 1u64) != 0u64 == (u[i as int + k as int] == b)
+    ensures (bits >> q as u64 & 1u64) != 0u64 == (u[i as int + q as int] == b)
+{}
+
+// Lift concrete 16-lane `Mask<16>::to_bits()` equalities of `load_unaligned(used + i).equal(splat(b))` to a `forall`.
+lemma bits16_eq_lanes(bits: u64, u: Seq<u8>, i: usize, b: u8)
+    requires i as int + 16 <= u.len()
+    requires (bits >> 0u64 & 1u64) != 0u64 == (u[i as int] == b) && (bits >> 1u64 & 1u64) != 0u64 == (u[i as int + 1] == b)
+    requires (bits >> 2u64 & 1u64) != 0u64 == (u[i as int + 2] == b) && (bits >> 3u64 & 1u64) != 0u64 == (u[i as int + 3] == b)
+    requires (bits >> 4u64 & 1u64) != 0u64 == (u[i as int + 4] == b) && (bits >> 5u64 & 1u64) != 0u64 == (u[i as int + 5] == b)
+    requires (bits >> 6u64 & 1u64) != 0u64 == (u[i as int + 6] == b) && (bits >> 7u64 & 1u64) != 0u64 == (u[i as int + 7] == b)
+    requires (bits >> 8u64 & 1u64) != 0u64 == (u[i as int + 8] == b) && (bits >> 9u64 & 1u64) != 0u64 == (u[i as int + 9] == b)
+    requires (bits >> 10u64 & 1u64) != 0u64 == (u[i as int + 10] == b) && (bits >> 11u64 & 1u64) != 0u64 == (u[i as int + 11] == b)
+    requires (bits >> 12u64 & 1u64) != 0u64 == (u[i as int + 12] == b) && (bits >> 13u64 & 1u64) != 0u64 == (u[i as int + 13] == b)
+    requires (bits >> 14u64 & 1u64) != 0u64 == (u[i as int + 14] == b) && (bits >> 15u64 & 1u64) != 0u64 == (u[i as int + 15] == b)
+    ensures forall q in 0..16usize { (bits >> q as u64 & 1u64) != 0u64 == (u[i as int + q as int] == b) }
+{
+    for q in 0..16usize
+        invariant forall x in 0..q { (bits >> x as u64 & 1u64) != 0u64 == (u[i as int + x as int] == b) }
+    {
+        if q == 0 {
+            bit_lane_eq(bits, u, i, b, q, 0);
+        } else if q == 1 {
+            bit_lane_eq(bits, u, i, b, q, 1);
+        } else if q == 2 {
+            bit_lane_eq(bits, u, i, b, q, 2);
+        } else if q == 3 {
+            bit_lane_eq(bits, u, i, b, q, 3);
+        } else if q == 4 {
+            bit_lane_eq(bits, u, i, b, q, 4);
+        } else if q == 5 {
+            bit_lane_eq(bits, u, i, b, q, 5);
+        } else if q == 6 {
+            bit_lane_eq(bits, u, i, b, q, 6);
+        } else if q == 7 {
+            bit_lane_eq(bits, u, i, b, q, 7);
+        } else if q == 8 {
+            bit_lane_eq(bits, u, i, b, q, 8);
+        } else if q == 9 {
+            bit_lane_eq(bits, u, i, b, q, 9);
+        } else if q == 10 {
+            bit_lane_eq(bits, u, i, b, q, 10);
+        } else if q == 11 {
+            bit_lane_eq(bits, u, i, b, q, 11);
+        } else if q == 12 {
+            bit_lane_eq(bits, u, i, b, q, 12);
+        } else if q == 13 {
+            bit_lane_eq(bits, u, i, b, q, 13);
+        } else if q == 14 {
+            bit_lane_eq(bits, u, i, b, q, 14);
+        } else {
+            bit_lane_eq(bits, u, i, b, q, 15);
+        }
+    }
+}
+
+// Connect SIMD `eq`/`empty` group bitmasks to `probe_tag_group`'s postcondition.
+lemma group_misses_facts<K: Eq>(
+    u: Seq<u8>,
+    k: Seq<K>,
+    c: usize,
+    tag: u8,
+    key: &K,
+    i: usize,
+    len: usize,
+    eb0: u64,
+    zb: u64,
+)
+    requires c >= GROUP_WIDTH && c <= ~(0 as usize) - GROUP_WIDTH && (c & c - 1) == 0 && i < c && len <= GROUP_WIDTH
+    requires c as int + GROUP_WIDTH as int <= u.len() && c as int <= k.len()
+    requires forall q in 0..16usize { (eb0 >> q as u64 & 1u64) != 0u64 == (u[i as int + q as int] == tag) }
+    requires forall q in 0..16usize { (zb >> q as u64 & 1u64) != 0u64 == (u[i as int + q as int] == 0u8) }
+    requires forall q in 0..16usize { (eb0 >> q as u64 & 1u64) != 0u64 ==> !K::equiv(&k[(i + q & c - 1) as int], key) }
+    requires forall q in 0..len { (zb >> q as u64 & 1u64) == 0u64 }
+    ensures forall q in 0..len {
+        u[i as int + q as int] != 0 && (u[i as int + q as int] == tag ==> !K::equiv(&k[(i + q & c - 1) as int], key))
+    }
+{}
+
+// Connect SIMD `empty` group bitmask to `probe_empty_group`'s postcondition.
+lemma group_nonempty_facts(u: Seq<u8>, c: usize, i: usize, len: usize, zb: u64)
+    requires c >= GROUP_WIDTH && c <= ~(0 as usize) - GROUP_WIDTH && i < c && len <= GROUP_WIDTH
+    requires c as int + GROUP_WIDTH as int <= u.len()
+    requires forall q in 0..16usize { (zb >> q as u64 & 1u64) != 0u64 == (u[i as int + q as int] == 0u8) }
+    requires forall q in 0..len { (zb >> q as u64 & 1u64) == 0u64 }
+    ensures forall q in 0..len { u[i as int + q as int] != 0 }
+{}
+
+// Prefix-equality step for `slot_copy`.
+lemma slot_copy_used(u0: Seq<u8>, u1: Seq<u8>, us: Seq<u8>, c: usize, i: usize, tag: u8)
+    requires c as int <= u0.len() && c as int <= u1.len() && c as int <= us.len() && i < c && tag == us[i as int]
+    requires forall y in 0..c {
+        u0[y as int] == if y < i {
+            us[y as int]
+        } else {
+            0u8
+        }
+    }
+    requires forall y in 0..c { u1[y as int] == u0.update(i as int, tag)[y as int] }
+    ensures forall y in 0..c {
+        u1[y as int] == if y < i + 1 {
+            us[y as int]
+        } else {
+            0u8
+        }
+    }
+{}
+
+// Two control arrays that agree on `0..n` produce identical `view_s`.
+lemma view_ext<K: Eq, V>(u1: Seq<u8>, u2: Seq<u8>, k: Seq<K>, v: Seq<V>, n: usize)
+    requires n as int <= u1.len() && n as int <= u2.len() && n as int <= k.len() && n as int <= v.len()
+    requires forall x in 0..n { u1[x as int] == u2[x as int] }
+    ensures view_s(u1, k, v, n) == view_s(u2, k, v, n)
+    decreases n
+{
+    if n == 0 {
+        view_zero(u1, k, v);
+        view_zero(u2, k, v);
+    } else {
+        view_ext(u1, u2, k, v, n - 1);
+        if u1[(n - 1) as int] != 0 {
+            view_in(u1, k, v, n);
+            view_in(u2, k, v, n);
+        } else {
+            view_out(u1, k, v, n);
+            view_out(u2, k, v, n);
+        }
+    }
+}
+
+// Helper for `state_ext`: one row of `apart_row`.
+lemma apart_row_ext<K: Eq>(u1: Seq<u8>, u2: Seq<u8>, k: Seq<K>, c: usize, i: usize)
+    requires c as int <= u1.len() && c as int <= u2.len() && c as int <= k.len() && i < c
+    requires forall x in 0..c { u1[x as int] == u2[x as int] }
+    ensures apart_row(u1, k, c, i) == apart_row(u2, k, c, i)
+{}
+
+// Helper for `pending_ext`: one `run_to` predicate.
+lemma run_to_ext(u1: Seq<u8>, u2: Seq<u8>, c: usize, j: usize, p: usize)
+    requires c as int <= u1.len() && c as int <= u2.len() && p < c
+    requires forall x in 0..c { u1[x as int] == u2[x as int] }
+    ensures run_to(u1, c, j, p) == run_to(u2, c, j, p)
+{}
+
+// Prefix-extensionality for table invariants when writing only mirror bytes `c..c+16`.
+lemma state_ext<K: Hash + Eq, S: BuildHasher>(u1: Seq<u8>, u2: Seq<u8>, k: Seq<K>, c: usize, h: &S)
+    requires c as int <= u1.len() && c as int <= u2.len() && c as int <= k.len()
+    requires forall x in 0..c { u1[x as int] == u2[x as int] }
+    ensures distinct_s(u1, k, c) == distinct_s(u2, k, c)
+    ensures probed_s(u1, k, c, h) == probed_s(u2, k, c, h)
+    ensures tagged_s(u1, k, c, h) == tagged_s(u2, k, c, h)
+{
+    for i in 0..c
+        invariant forall y in 0..i { apart_row(u1, k, c, y) == apart_row(u2, k, c, y) }
+    {
+        apart_row_ext(u1, u2, k, c, i);
+    }
+}
+
+lemma pending_ext<K: Hash + Eq, S: BuildHasher>(u1: Seq<u8>, u2: Seq<u8>, k: Seq<K>, c: usize, h: &S, j: usize)
+    requires c as int <= u1.len() && c as int <= u2.len() && c as int <= k.len()
+    requires forall x in 0..c { u1[x as int] == u2[x as int] }
+    ensures pending_s(u1, k, c, h, j) == pending_s(u2, k, c, h, j)
+{
+    for p in 0..c
+        invariant forall y in 0..p { run_to(u1, c, j, y) == run_to(u2, c, j, y) }
+    {
+        run_to_ext(u1, u2, c, j, p);
+    }
+}
+
+lemma aside_ext<K: Hash + Eq, S: BuildHasher>(u1: Seq<u8>, u2: Seq<u8>, k: Seq<K>, c: usize, h: &S, j: usize, e: usize)
+    requires c as int <= u1.len() && c as int <= u2.len() && c as int <= k.len()
+    requires forall x in 0..c { u1[x as int] == u2[x as int] }
+    ensures aside_s(u1, k, c, h, j, e) == aside_s(u2, k, c, h, j, e)
+{}
+
+lemma misses_ext<K: Hash + Eq, S: BuildHasher>(u1: Seq<u8>, u2: Seq<u8>, k: Seq<K>, c: usize, h: &S, key: &K, r: usize)
+    requires c as int <= u1.len() && c as int <= u2.len() && c as int <= k.len()
+    requires forall x in 0..c { u1[x as int] == u2[x as int] }
+    ensures misses_s(u1, k, c, h, key, r) == misses_s(u2, k, c, h, key, r)
+{}
+
+// Advance `misses_s` across `len` (`<= 16`) consecutive non-empty slots starting at `i` when every
+// slot in `i..i+len` matching `tag_s(h, key)` is already known not equivalent to `key`.
+lemma misses_advance<K: Hash + Eq, S: BuildHasher>(
+    u: Seq<u8>,
+    k: Seq<K>,
+    c: usize,
+    h: &S,
+    key: &K,
+    i: usize,
+    len: usize,
+)
+    requires c >= GROUP_WIDTH && c <= ~(0 as usize) - GROUP_WIDTH && (c & c - 1) == 0 && mirrored_s(u, c) && c as int <= k.len() && i < c && len <= GROUP_WIDTH
+    requires tagged_s(u, k, c, h) && misses_s(u, k, c, h, key, i)
+    requires forall q in 0..len {
+        u[i as int + q as int] != 0 && (u[i as int + q as int] == tag_s(h, key) ==> !K::equiv(
+            &k[(i + q & c - 1) as int],
+            key,
+        ))
+    }
+    ensures (i + len & c - 1) < c && misses_s(u, k, c, h, key, i + len & c - 1)
+{
+    pow2_wrap(i, 0, c);
+    for q in 0..len
+        invariant (i + q & c - 1) < c && misses_s(u, k, c, h, key, i + q & c - 1)
+    {
+        mirror_byte(u, c, i, q);
+        let cur = i + q & c - 1;
+        if u[cur as int] != tag_s(h, key) {
+            tag_miss(u, k, c, h, key, cur);
+        }
+        pow2_wrap_step(i, q, c);
+        pow2_wrap(i, q + 1, c);
+    }
+    pow2_wrap(i, len, c);
+}
+
+// Advance `misses_s` across `len` (`<= 16`) consecutive non-empty slots when `key` is absent.
+lemma misses_advance_absent<K: Hash + Eq, S: BuildHasher>(
+    u: Seq<u8>,
+    k: Seq<K>,
+    c: usize,
+    h: &S,
+    key: &K,
+    i: usize,
+    len: usize,
+)
+    requires c >= GROUP_WIDTH && c <= ~(0 as usize) - GROUP_WIDTH && (c & c - 1) == 0 && mirrored_s(u, c) && c as int <= k.len() && i < c && len <= GROUP_WIDTH
+    requires absent_s(u, k, c, key) && misses_s(u, k, c, h, key, i)
+    requires forall q in 0..len { u[i as int + q as int] != 0 }
+    ensures (i + len & c - 1) < c && misses_s(u, k, c, h, key, i + len & c - 1)
+{
+    pow2_wrap(i, 0, c);
+    for q in 0..len
+        invariant (i + q & c - 1) < c && misses_s(u, k, c, h, key, i + q & c - 1)
+    {
+        mirror_byte(u, c, i, q);
+        let cur = i + q & c - 1;
+        misses_step(u, k, c, h, key, cur);
+        pow2_wrap_step(i, q, c);
+        pow2_wrap(i, q + 1, c);
+    }
+    pow2_wrap(i, len, c);
+}
+
 /// An open-addressing hash map from K to V through allocator A, hashed by S. Iteration order is slot
 /// order, not insertion order.
 pub struct Map<K: Hash + Eq, V, A: Allocator = Global, S: BuildHasher = DefaultHash>
     invariant owns_array::<K, A>(self.tab.keys, self.tab.cap) && owns_array::<V, A>(self.tab.vals, self.tab.cap) && owns_array::<
         u8,
         A
-    >(self.tab.used, self.tab.cap)
-    invariant self.tab.cap == 0 || (self.tab.cap & self.tab.cap - 1) == 0 && slots_fit::<K, V>(self.tab.cap)
+    >(self.tab.used, used_bytes(self.tab.cap))
+    invariant self.tab.cap == 0 || self.tab.cap >= GROUP_WIDTH && (self.tab.cap & self.tab.cap - 1) == 0 && slots_fit::<
+        K,
+        V
+    >(self.tab.cap)
     invariant self.tab.cap == 0 && self.tab.len == 0 || self.tab.len < self.tab.cap
-    invariant block(self.tab.used).len() >= self.tab.cap as int && block(self.tab.keys).len() >= self.tab.cap as int && block(
+    invariant block(self.tab.used).len() >= used_bytes(self.tab.cap) as int && block(self.tab.keys).len() >= self.tab.cap as int && block(
         self.tab.vals,
     ).len() >= self.tab.cap as int
+    invariant mirrored_s(block(self.tab.used), self.tab.cap)
     invariant self.tab.len as int == used_count(block(self.tab.used), self.tab.cap)
     invariant self.tab.distinct() && self.tab.probed(&self.hasher) && self.tab.tagged(&self.hasher)
 {
@@ -1465,14 +1968,15 @@ unsafe extend<K: Hash + Eq + Send, V: Send, A: Allocator + Send, S: BuildHasher 
 
 unsafe extend<K: Hash + Eq + Sync, V: Sync, A: Allocator + Sync, S: BuildHasher + Sync> Map<K, V, A, S> as Sync {}
 
-// The fewest slots, a power of two from 8, that hold `want` entries under the 0.75 load factor.
+// The fewest slots, a power of two from 16, that hold `want` entries under the tiered load factor
+// (3/4 while cap < 64, 7/8 for cap >= 64).
 const fn reserve_cap(want: usize) usize
-    requires want <= usize::MAX / 8
-    ensures |r| r >= 8 && (r & r - 1) == 0 && want as int * 4 < r as int * 3
+    requires want <= usize::MAX / 32
+    ensures |r| r >= GROUP_WIDTH && (r & r - 1) == 0 && fits_load_s(want as int, r as int)
 {
-    let mut newcap: usize = 8;
-    while want * 4 >= newcap * 3
-        invariant newcap >= 8 && (newcap & newcap - 1) == 0 && newcap as int * 3 <= want as int * 8 + 24
+    let mut newcap: usize = GROUP_WIDTH;
+    while !fits_load(want, newcap)
+        invariant newcap >= GROUP_WIDTH && (newcap & newcap - 1) == 0 && newcap as int * 3 <= want as int * 8 + 48
     {
         pow2_twice(newcap);
         newcap = newcap * 2;
@@ -1648,11 +2152,11 @@ lemma pow2_twice(n: usize)
     ensures (n * 2 & n * 2 - 1) == 0
 {}
 
-// Whether a table of `n` slots of `K` and `V` fits: no array larger than `isize::MAX` bytes, and four times
-// the slots a `usize` (the load factor's arithmetic, `needs_grow`).
+// Whether a table of `n` slots of `K` and `V` fits: no array larger than `isize::MAX` bytes, `n + 16`
+// fits for the control mirror tail, and `8 * n` fits in `usize` (the 7/8 load factor arithmetic).
 const fn slots_fit<K, V>(n: usize) bool {
     let lim = isize::MAX as usize;
-    return n <= ~(0 as usize) / 4 && (sizeof(K) == 0 || n <= lim / sizeof(K)) && (sizeof(V) == 0 || n <= lim / sizeof(V));
+    return n <= ~(0 as usize) / 8 && n <= lim - GROUP_WIDTH && (sizeof(K) == 0 || n <= lim / sizeof(K)) && (sizeof(V) == 0 || n <= lim / sizeof(V));
 }
 
 // A map's slots: parallel arrays of `cap` keys, values and occupancy bytes; slot i holds an entry when
@@ -1671,11 +2175,36 @@ struct Table<K, V> {
 }
 
 extend<K, V> Table<K, V> {
-    // The shape every table keeps: the capacity, and arrays of `cap` slots.
+    // The shape every table keeps: the capacity (>= 16 when non-empty), arrays of `cap` slots, and
+    // `cap + 16` control bytes whose tail mirrors slots `0..16`.
     spec fn well(self: &Table<K, V>) bool {
-        return (self.cap == 0 || (self.cap & self.cap - 1) == 0 && slots_fit::<K, V>(self.cap)) && block(self.used).len() >= self.cap as int && block(
-            self.keys,
-        ).len() >= self.cap as int && block(self.vals).len() >= self.cap as int;
+        return (self.cap == 0 || self.cap >= GROUP_WIDTH && (self.cap & self.cap - 1) == 0 && slots_fit::<K, V>(
+            self.cap,
+        ) && block(self.used).len() >= self.cap as int + GROUP_WIDTH as int) && block(self.used).len() >= used_bytes(
+            self.cap,
+        ) as int && mirrored_s(block(self.used), self.cap) && block(self.keys).len() >= self.cap as int && block(
+            self.vals,
+        ).len() >= self.cap as int;
+    }
+
+    // Write `b` into `used[i]` and mirror it into `used[cap + i]` when `i < 16`.
+    @always_inline
+    const fn set_used(self: &mut Table<K, V>, i: usize, b: u8)
+        requires self.well() && i < self.cap
+        ensures self.well() && self.cap == old(self.cap) && self.len == old(self.len) && self.keys == old(self.keys) && self.vals == old(self.vals) && self.used == old(self.used)
+        ensures block(self.keys) == old(block(self.keys)) && block(self.vals) == old(block(self.vals))
+        ensures block(self.used) == used_upd(old(block(self.used)), self.cap, i, b)
+        ensures forall x in 0..self.cap {
+            block(self.used)[x as int] == old(block(self.used)).update(i as int, b)[x as int]
+        }
+    {
+        ghost let u0 = block(self.used);
+        mirrored_set(u0, self.cap, i, b);
+        used_upd_prefix(u0, self.cap, i, b);
+        unsafe self.used[i] = b;
+        if i < GROUP_WIDTH {
+            unsafe self.used[self.cap + i] = b;
+        }
     }
 }
 
@@ -1709,13 +2238,93 @@ extend<K: Hash + Eq, V> Table<K, V> {
         return view_s(block(self.used), block(self.keys), block(self.vals), self.cap);
     }
 
-    // The slot a key occupies, or the first empty slot on its probe sequence, using a precomputed
-    // 64-bit hash and its 7-bit control tag. Requires cap > 0.
-    // Checking the 1-byte tag in `used[i]` before reading `keys[i]` rejects 127/128 probe collisions
-    // inside a single cache line of control bytes without touching the key array.
+    // Probe one 16-slot group starting at `i` for `key` (with precomputed `tag`). Returns `(true, idx)`
+    // if found, else `(false, off)` where `off < 16` is the first empty lane or `16` if the group is full.
     @always_inline
+    const fn probe_tag_group(self: &Table<K, V>, key: &K, i: usize, tag: u8) (bool, usize)
+        requires self.well() && self.cap >= GROUP_WIDTH && i < self.cap && tag != 0
+        ensures block(self.vals) == old(block(self.vals))
+        ensures |r| r.0 ==> r.1 < self.cap && block(self.used)[r.1 as int] != 0 && K::equiv(
+            &block(self.keys)[r.1 as int],
+            key,
+        )
+        ensures |r| !r.0 ==> r.1 <= GROUP_WIDTH && (r.1 < GROUP_WIDTH ==> block(self.used)[i as int + r.1 as int] == 0) && forall q in 0..r.1 {
+            block(self.used)[i as int + q as int] != 0 && (block(self.used)[i as int + q as int] == tag ==> !K::equiv(
+                &block(self.keys)[(i + q & self.cap - 1) as int],
+                key,
+            ))
+        }
+    {
+        let mask = self.cap - 1;
+        let tag_vec = Simd::<u8, 16>::splat(tag);
+        assert i as int + GROUP_WIDTH as int <= block(self.used).len() by {};
+        let grp = unsafe load_unaligned::<u8, 16>(self.used + i);
+        let eq = grp.equal(tag_vec);
+        let eb0 = eq.to_bits();
+        bits16_eq_lanes(eb0, block(self.used), i, tag);
+        mask_init_empty(eb0);
+        let mut m = eb0;
+        while m != 0
+            invariant (m & ~eb0) == 0u64 && m <= 0xFFFFu64
+            invariant forall q in 0..16usize {
+                ((eb0 & ~m) >> q as u64 & 1u64) != 0u64 ==> !K::equiv(&block(self.keys)[(i + q & mask) as int], key)
+            }
+        {
+            let off = m.trailing_zeros();
+            clear_lsb_step(eb0, m);
+            mirror_byte(block(self.used), self.cap, i, off);
+            let idx = i + off & mask;
+            if unsafe self.keys[idx] == *key {
+                return true, idx;
+            }
+            m = m & m - 1;
+        }
+        mask_all_cleared(eb0, m);
+        let zero_vec = Simd::<u8, 16>::splat(0);
+        let empty = grp.equal(zero_vec);
+        let zb = empty.to_bits();
+        bits16_eq_lanes(zb, block(self.used), i, 0u8);
+        if zb != 0 {
+            let off = zb.trailing_zeros();
+            ctz_u16_bound(zb);
+            group_misses_facts(block(self.used), block(self.keys), self.cap, tag, key, i, off, eb0, zb);
+            return false, off;
+        }
+        mask16_zero(zb);
+        group_misses_facts(block(self.used), block(self.keys), self.cap, tag, key, i, GROUP_WIDTH, eb0, zb);
+        return false, GROUP_WIDTH;
+    }
+
+    // Probe one 16-slot group starting at `i` for an empty slot; returns `0..16` or `16` if full.
+    @always_inline
+    const fn probe_empty_group(self: &Table<K, V>, i: usize) usize
+        requires self.well() && self.cap >= GROUP_WIDTH && i < self.cap
+        ensures block(self.vals) == old(block(self.vals))
+        ensures |off| off <= GROUP_WIDTH && (off < GROUP_WIDTH ==> block(self.used)[i as int + off as int] == 0) && forall q in 0..off {
+            block(self.used)[i as int + q as int] != 0
+        }
+    {
+        let zero_vec = Simd::<u8, 16>::splat(0);
+        assert i as int + GROUP_WIDTH as int <= block(self.used).len() by {};
+        let grp = unsafe load_unaligned::<u8, 16>(self.used + i);
+        let empty = grp.equal(zero_vec);
+        let zb = empty.to_bits();
+        bits16_eq_lanes(zb, block(self.used), i, 0u8);
+        if zb != 0 {
+            let off = zb.trailing_zeros();
+            ctz_u16_bound(zb);
+            group_nonempty_facts(block(self.used), self.cap, i, off, zb);
+            return off;
+        }
+        mask16_zero(zb);
+        group_nonempty_facts(block(self.used), self.cap, i, GROUP_WIDTH, zb);
+        return GROUP_WIDTH;
+    }
+
+    // The slot a key occupies, or the first empty slot on its probe sequence, using 16-byte SIMD
+    // control-byte groups and a precomputed 64-bit hash + 7-bit control tag. Requires cap >= 16.
     const fn slot_h<S: BuildHasher>(self: &Table<K, V>, hasher: &S, key: &K, hash: u64, tag: u8) usize
-        requires self.well() && self.cap > 0 && self.tagged(hasher)
+        requires self.well() && self.cap >= GROUP_WIDTH && self.tagged(hasher)
         requires hash == hasher.hashed(key.hash_chunks()) && tag == tag_of(hash)
         ensures block(self.vals) == old(block(self.vals))
         ensures |r| r < self.cap && (block(self.used)[r as int] != 0 && K::equiv(&block(self.keys)[r as int], key) || block(
@@ -1723,52 +2332,97 @@ extend<K: Hash + Eq, V> Table<K, V> {
         )[r as int] == 0 && self.run_misses(hasher, key, r))
     {
         let mask = self.cap - 1;
+        pow2_mask_lt(hash as usize, self.cap);
         let h = hash as usize & mask;
         let mut i = h;
-        let up = self.used;
-        while unsafe up[i] != 0
+        loop
             invariant i < self.cap && h == home_s(hasher, key, self.cap) && self.run_misses(hasher, key, i)
         {
-            if unsafe up[i] == tag {
-                if unsafe self.keys[i] == *key {
-                    return i;
-                }
-            } else {
-                tag_miss(block(self.used), block(self.keys), self.cap, hasher, key, i);
+            let (found, res) = self.probe_tag_group(key, i, tag);
+            if found {
+                return res;
             }
-            pow2_next(i, self.cap);
-            i = i + 1 & mask;
+            if res < GROUP_WIDTH {
+                mirror_byte(block(self.used), self.cap, i, res);
+                misses_advance(block(self.used), block(self.keys), self.cap, hasher, key, i, res);
+                return i + res & mask;
+            }
+            misses_advance(block(self.used), block(self.keys), self.cap, hasher, key, i, GROUP_WIDTH);
+            i = i + GROUP_WIDTH & mask;
         }
-        return i;
+    }
+
+    // Borrowed-key lookup probe (`Equivalent<K>`): same 16-byte SIMD control scan as `slot_h`.
+    const fn slot_h_by<Q: Hash + Equivalent<K>, S: BuildHasher>(self: &Table<K, V>, key: &Q, hash: u64, tag: u8) usize
+        requires self.well() && self.cap >= GROUP_WIDTH
+        ensures |r| r < self.cap
+    {
+        let mask = self.cap - 1;
+        pow2_mask_lt(hash as usize, self.cap);
+        let mut i = hash as usize & mask;
+        let up = self.used;
+        let tag_vec = Simd::<u8, 16>::splat(tag);
+        loop
+            invariant i < self.cap
+        {
+            let grp = unsafe load_unaligned::<u8, 16>(up + i);
+            let mut m = grp.equal(tag_vec).to_bits();
+            while m != 0
+                invariant m <= 0xFFFFu64
+            {
+                let off = m.trailing_zeros();
+                ctz_u16_bound(m);
+                pow2_wrap(i, off, self.cap);
+                let idx = i + off & mask;
+                if key.equivalent(&unsafe self.keys[idx]) {
+                    return idx;
+                }
+                lsb_clear_bound(m);
+                m = m & m - 1;
+            }
+            let zb = grp.equal(Simd::<u8, 16>::splat(0)).to_bits();
+            if zb != 0 {
+                let off = zb.trailing_zeros();
+                ctz_u16_bound(zb);
+                pow2_wrap(i, off, self.cap);
+                return i + off & mask;
+            }
+            pow2_wrap(i, GROUP_WIDTH, self.cap);
+            i = i + GROUP_WIDTH & mask;
+        }
     }
 
     // The first empty slot on `key`'s probe sequence when `key` is known absent (rehash / remove).
-    // Scans only the 1-byte `used` array, never loading `keys`.
-    @always_inline
+    // Scans 16 control bytes per iteration without loading `keys`.
     const fn slot_empty<S: BuildHasher>(self: &Table<K, V>, hasher: &S, key: &K, hash: u64) usize
-        requires self.well() && self.cap > 0 && hash == hasher.hashed(key.hash_chunks())
+        requires self.well() && self.cap >= GROUP_WIDTH && hash == hasher.hashed(key.hash_chunks())
         requires absent_s(block(self.used), block(self.keys), self.cap, key)
         ensures block(self.vals) == old(block(self.vals))
         ensures |r| r < self.cap && block(self.used)[r as int] == 0 && self.run_misses(hasher, key, r)
     {
         let mask = self.cap - 1;
+        pow2_mask_lt(hash as usize, self.cap);
         let h = hash as usize & mask;
         let mut i = h;
-        let up = self.used;
-        while unsafe up[i] != 0
+        loop
             invariant i < self.cap && h == home_s(hasher, key, self.cap) && self.run_misses(hasher, key, i)
         {
-            pow2_next(i, self.cap);
-            i = i + 1 & mask;
+            let off = self.probe_empty_group(i);
+            if off < GROUP_WIDTH {
+                mirror_byte(block(self.used), self.cap, i, off);
+                misses_advance_absent(block(self.used), block(self.keys), self.cap, hasher, key, i, off);
+                return i + off & mask;
+            }
+            misses_advance_absent(block(self.used), block(self.keys), self.cap, hasher, key, i, GROUP_WIDTH);
+            i = i + GROUP_WIDTH & mask;
         }
-        return i;
     }
 
-    // The slot a key occupies, or the first empty slot on its probe sequence. Requires cap > 0.
-    // cap is always a power of two (grow doubles from 8), so the bucket modulo is a bit-mask.
+    // The slot a key occupies, or the first empty slot on its probe sequence. Requires cap >= 16.
+    // cap is always a power of two (grow doubles from 16), so the bucket modulo is a bit-mask.
     @always_inline
     const fn slot<S: BuildHasher>(self: &Table<K, V>, hasher: &S, key: &K) usize
-        requires self.well() && self.cap > 0 && self.tagged(hasher)
+        requires self.well() && self.cap >= GROUP_WIDTH && self.tagged(hasher)
         ensures block(self.vals) == old(block(self.vals))
         ensures |r| r < self.cap && (block(self.used)[r as int] != 0 && K::equiv(&block(self.keys)[r as int], key) || block(
             self.used,
@@ -1779,16 +2433,20 @@ extend<K: Hash + Eq, V> Table<K, V> {
     }
 }
 
-// A table of `n` slots, no slot used: the keys, the values and the occupancy bytes, all 0. No array is
-// larger than `isize::MAX` bytes; zero-sized values occupy none (the aligned sentinel, no allocator call).
+// A table of `n` slots, no slot used: the keys, the values and `n + 16` occupancy bytes (with 16 mirror
+// bytes at the tail), all 0. No array is larger than `isize::MAX` bytes; zero-sized values occupy none
+// (the aligned sentinel, no allocator call).
 // Three separate arrays by REQUIREMENT, not oversight: the compile-time evaluator's abstract heap types each
 // allocation by its element: a single block carved with byte-offset interior pointers is not evaluable,
 // and Map folds at compile time are a language feature.
 const fn new_table<K, V, A: Allocator>(a: &mut A, n: usize) Table<K, V>
-    requires n > 0 && (n & n - 1) == 0
+    requires n >= GROUP_WIDTH && (n & n - 1) == 0
     panics if !slots_fit::<K, V>(n)
-    ensures |r| owns_array::<K, A>(r.keys, n) && owns_array::<V, A>(r.vals, n) && owns_array::<u8, A>(r.used, n)
-    ensures |r| r.well() && r.cap == n && r.len == 0 && forall x in 0..n { block(r.used)[x as int] == 0 }
+    ensures |r| owns_array::<K, A>(r.keys, n) && owns_array::<V, A>(r.vals, n) && owns_array::<u8, A>(
+        r.used,
+        used_bytes(n),
+    )
+    ensures |r| r.well() && r.cap == n && r.len == 0 && forall x in 0..n + GROUP_WIDTH { block(r.used)[x as int] == 0 }
 {
     if unlikely(!slots_fit::<K, V>(n)) {
         panic("Map: capacity overflow");
@@ -1803,9 +2461,12 @@ const fn new_table<K, V, A: Allocator>(a: &mut A, n: usize) Table<K, V>
     } else {
         (unsafe a.alloc(array_bytes::<V>(n), alignof(V))) as *mut V
     };
-    let used = (unsafe a.alloc(n, 1)) as *mut u8;
-    unsafe memset(used, 0, n);
-    return Table::<K, V> { keys: keys, vals: vals, used: used, len: 0, cap: n };
+    let ub = n + GROUP_WIDTH;
+    let used = (unsafe a.alloc(ub, 1)) as *mut u8;
+    let t = Table::<K, V> { keys: keys, vals: vals, used: used, len: 0, cap: n };
+    unsafe memset(t.used, 0, ub);
+    mirrored_zero(block(t.used), n);
+    return t;
 }
 
 // Drop every entry of table `t` (no-ops for types that are not Free); its slots stay as they are.
@@ -1836,23 +2497,27 @@ fn drop_entries<K, V>(t: &Table<K, V>)
 const fn emptied<K, V>(t: Table<K, V>) Table<K, V>
     requires t.well()
     ensures |r| r.well() && r.cap == t.cap && r.len == 0 && r.keys == t.keys && r.vals == t.vals && r.used == t.used
-    ensures |r| forall x in 0..r.cap { block(r.used)[x as int] == 0 }
+    ensures |r| forall x in 0..used_bytes(r.cap) { block(r.used)[x as int] == 0 }
 {
-    unsafe memset(t.used, 0, t.cap);
+    if t.cap > 0 {
+        unsafe memset(t.used, 0, t.cap + GROUP_WIDTH);
+    }
+    mirrored_zero(block(t.used), t.cap);
     return Table::<K, V> { keys: t.keys, vals: t.vals, used: t.used, len: 0, cap: t.cap };
 }
 
 // Free the arrays of table `t`, whose entries another table holds now.
 const fn free_table<K, V, A: Allocator>(a: &mut A, t: Table<K, V>)
+    requires t.cap == 0 || t.cap <= ~(0 as usize) - GROUP_WIDTH
     requires owns_array::<K, A>(t.keys, t.cap) && owns_array::<V, A>(t.vals, t.cap) && owns_array::<u8, A>(
         t.used,
-        t.cap,
+        used_bytes(t.cap),
     )
 {
     if t.cap > 0 {
         free_array::<K, A>(a, t.keys, t.cap);
         free_array::<V, A>(a, t.vals, t.cap);
-        free_array::<u8, A>(a, t.used, t.cap);
+        free_array::<u8, A>(a, t.used, t.cap + GROUP_WIDTH);
     }
 }
 
@@ -1871,6 +2536,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
         ensures |r| r.view() == Dict::<K, V>::empty() && r.tab.cap == 0 && r.tab.len == 0 && r.hasher == hasher
     {
         let t = Table::<K, V> { keys: null, vals: null, used: null, len: 0, cap: 0 };
+        mirrored_zero(block(t.used), 0);
         none_used(block(t.used), block(t.keys), 0, &hasher);
         tagged_none(block(t.used), block(t.keys), 0, &hasher);
         count_none(block(t.used));
@@ -1940,7 +2606,10 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
         if self.tab.cap == 0 {
             return 0;
         }
-        return (self.tab.cap * 3 - 1) / 4;
+        if self.tab.cap < 64 {
+            return (self.tab.cap * 3 - 1) / 4;
+        }
+        return (self.tab.cap * 7 - 1) / 8;
     }
 
     /// The hash builder.
@@ -1979,18 +2648,18 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
         return self.needs_grow() && !slots_fit::<K, V>(self.grown());
     }
 
-    // True when one more entry passes the 0.75 load factor.
+    // True when one more entry passes the tiered load factor (3/4 below 64 slots, 7/8 from 64 up).
     @always_inline
     const fn needs_grow(self: &Map<K, V, A, S>) bool
-        ensures |r| r == (self.tab.cap == 0 || (self.tab.len as int + 1) * 4 >= self.tab.cap as int * 3)
+        ensures |r| r == !fits_load_s(self.tab.len as int + 1, self.tab.cap as int)
     {
-        return self.tab.cap == 0 || (self.tab.len + 1) * 4 >= self.tab.cap * 3;
+        return self.tab.cap == 0 || !fits_load(self.tab.len + 1, self.tab.cap);
     }
 
-    // Reallocate to `newcap` slots (a power of two, at least 8) and rehash every occupied entry into it.
+    // Reallocate to `newcap` slots (a power of two, at least 16) and rehash every occupied entry into it.
     @noinline
     const fn rehash_to(self: &mut Map<K, V, A, S>, newcap: usize)
-        requires newcap > 0 && (newcap & newcap - 1) == 0 && self.tab.len < newcap
+        requires newcap >= GROUP_WIDTH && (newcap & newcap - 1) == 0 && self.tab.len < newcap
         panics if !slots_fit::<K, V>(newcap)
         ensures self.tab.cap == newcap && self.tab.len == old(self.tab.len) && self.tab.view() == old(self.tab.view())
     {
@@ -2007,12 +2676,12 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
             block(t.keys),
             t.cap,
         ) && tagged_s(block(t.used), block(t.keys), t.cap, h)
-        requires n > 0 && (n & n - 1) == 0 && t.len < n
+        requires n >= GROUP_WIDTH && (n & n - 1) == 0 && t.len < n
         panics if !slots_fit::<K, V>(n)
         ensures |r| r.well() && r.cap == n && r.len == t.len && r.len < r.cap
         ensures |r| owns_array::<K, A>(r.keys, r.cap) && owns_array::<V, A>(r.vals, r.cap) && owns_array::<u8, A>(
             r.used,
-            r.cap,
+            used_bytes(r.cap),
         )
         ensures |r| r.len as int == used_count(block(r.used), r.cap)
         ensures |r| distinct_s(block(r.used), block(r.keys), r.cap) && probed_s(block(r.used), block(r.keys), r.cap, h) && tagged_s(
@@ -2030,10 +2699,10 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
 
     // Put table `nt`, which holds the map's entries, in the map, and free the old table's arrays.
     const fn install(self: &mut Map<K, V, A, S>, nt: Table<K, V>)
-        requires nt.well() && nt.cap > 0 && (nt.cap & nt.cap - 1) == 0 && nt.len < nt.cap && nt.len == self.tab.len
+        requires nt.well() && nt.cap >= GROUP_WIDTH && (nt.cap & nt.cap - 1) == 0 && nt.len < nt.cap && nt.len == self.tab.len
         requires owns_array::<K, A>(nt.keys, nt.cap) && owns_array::<V, A>(nt.vals, nt.cap) && owns_array::<u8, A>(
             nt.used,
-            nt.cap,
+            used_bytes(nt.cap),
         )
         requires nt.len as int == used_count(block(nt.used), nt.cap)
         requires distinct_s(block(nt.used), block(nt.keys), nt.cap) && probed_s(
@@ -2057,17 +2726,17 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
             block(t.keys),
             t.cap,
         ) && tagged_s(block(t.used), block(t.keys), t.cap, h)
-        requires nt.well() && nt.cap > 0 && nt.len == 0 && t.len < nt.cap && forall x in 0..nt.cap {
+        requires nt.well() && nt.cap >= GROUP_WIDTH && nt.len == 0 && t.len < nt.cap && forall x in 0..nt.cap {
             block(nt.used)[x as int] == 0
         }
         requires owns_array::<K, A>(nt.keys, nt.cap) && owns_array::<V, A>(nt.vals, nt.cap) && owns_array::<u8, A>(
             nt.used,
-            nt.cap,
+            used_bytes(nt.cap),
         )
         ensures nt.well() && nt.cap == old(nt.cap) && nt.keys == old(nt.keys) && nt.vals == old(nt.vals) && nt.used == old(nt.used)
         ensures owns_array::<K, A>(nt.keys, nt.cap) && owns_array::<V, A>(nt.vals, nt.cap) && owns_array::<u8, A>(
             nt.used,
-            nt.cap,
+            used_bytes(nt.cap),
         )
         ensures distinct_s(block(nt.used), block(nt.keys), nt.cap) && probed_s(
             block(nt.used),
@@ -2154,27 +2823,30 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
         count_in(u, i + 1);
         unsafe nt.keys[j] = unsafe t.keys[i];
         unsafe nt.vals[j] = unsafe t.vals[i];
-        unsafe nt.used[j] = tag;
+        nt.set_used(j, tag);
+        count_same(block(nt.used), nu.update(j as int, tag), nt.cap);
+        view_ext(block(nt.used), nu.update(j as int, tag), block(nt.keys), block(nt.vals), nt.cap);
+        state_ext(block(nt.used), nu.update(j as int, tag), block(nt.keys), nt.cap, h);
         nt.len = nt.len + 1;
     }
 
-    // The capacity `grow` takes: double the table, from 8.
+    // The capacity `grow` takes: double the table, from 16.
     const fn grown(self: &Map<K, V, A, S>) usize {
-        return if self.tab.cap < 4 {
-            8
+        return if self.tab.cap < GROUP_WIDTH {
+            GROUP_WIDTH
         } else {
             self.tab.cap * 2
         };
     }
 
-    // Double the table (from 8).
+    // Double the table (from 16).
     @cold
     @noinline
     const fn grow(self: &mut Map<K, V, A, S>)
         panics if !slots_fit::<K, V>(self.grown())
         ensures self.tab.cap == old(self.grown()) && self.tab.len == old(self.tab.len) && self.tab.view() == old(self.tab.view())
     {
-        if self.tab.cap >= 4 {
+        if self.tab.cap >= GROUP_WIDTH {
             pow2_twice(self.tab.cap);
         }
         self.rehash_to(self.grown());
@@ -2183,11 +2855,11 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     /// Room for `additional` more entries without a growth: one rehash at most. Panics when the slot
     /// count overflows.
     pub fn reserve(self: &mut Map<K, V, A, S>, additional: usize) {
-        if unlikely(self.tab.len > ~(0 as usize) / 8 || additional > ~(0 as usize) / 8 - self.tab.len) {
+        if unlikely(self.tab.len > ~(0 as usize) / 32 || additional > ~(0 as usize) / 32 - self.tab.len) {
             panic("Map: capacity overflow");
         }
         let want = self.tab.len + additional;
-        if self.tab.cap != 0 && want * 4 < self.tab.cap * 3 {
+        if self.tab.cap != 0 && fits_load(want, self.tab.cap) {
             return;
         }
         let newcap = reserve_cap(want);
@@ -2230,6 +2902,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     {
         let t = self.tab;
         self.tab = Table::<K, V> { keys: null, vals: null, used: null, len: 0, cap: 0 };
+        mirrored_zero(block(self.tab.used), 0);
         none_used(block(self.tab.used), block(self.tab.keys), 0, &self.hasher);
         tagged_none(block(self.tab.used), block(self.tab.keys), 0, &self.hasher);
         count_none(block(self.tab.used));
@@ -2263,11 +2936,11 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
         }
     }
 
-    // Grow past a 0.75 load factor: room for one more entry.
+    // Grow past the tiered load factor: room for one more entry.
     @always_inline
     const fn make_room(self: &mut Map<K, V, A, S>)
         panics if self.grow_fails()
-        ensures (self.tab.len as int + 1) * 4 < self.tab.cap as int * 3 && self.view() == old(self.view())
+        ensures fits_load_s(self.tab.len as int + 1, self.tab.cap as int) && self.view() == old(self.view())
     {
         if unlikely(self.needs_grow()) {
             self.grow();
@@ -2298,17 +2971,27 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     const fn put_new(self: &mut Map<K, V, A, S>, i: usize, tag: u8, key: K, value: V)
         requires i < self.tab.cap && block(self.tab.used)[i as int] == 0 && tag == tag_s(&self.hasher, &key)
         requires self.tab.run_misses(&self.hasher, &key, i)
-        requires (self.tab.len as int + 1) * 4 < self.tab.cap as int * 3
+        requires fits_load_s(self.tab.len as int + 1, self.tab.cap as int)
         ensures self.view() == old(self.view()).insert(key, value)
     {
-        absent_of(block(self.tab.used), block(self.tab.keys), self.tab.cap, &self.hasher, &key, i);
-        count_upd(block(self.tab.used), self.tab.cap, i, tag);
-        view_place(block(self.tab.used), block(self.tab.keys), block(self.tab.vals), self.tab.cap, i, tag, key, value);
-        place(block(self.tab.used), block(self.tab.keys), self.tab.cap, &self.hasher, key, i, tag);
-        tagged_place(block(self.tab.used), block(self.tab.keys), self.tab.cap, &self.hasher, key, i, tag);
+        ghost let u0 = block(self.tab.used);
+        absent_of(u0, block(self.tab.keys), self.tab.cap, &self.hasher, &key, i);
+        count_upd(u0, self.tab.cap, i, tag);
+        view_place(u0, block(self.tab.keys), block(self.tab.vals), self.tab.cap, i, tag, key, value);
+        place(u0, block(self.tab.keys), self.tab.cap, &self.hasher, key, i, tag);
+        tagged_place(u0, block(self.tab.keys), self.tab.cap, &self.hasher, key, i, tag);
         unsafe self.tab.keys[i] = key;
         unsafe self.tab.vals[i] = value;
-        unsafe self.tab.used[i] = tag;
+        self.tab.set_used(i, tag);
+        count_same(block(self.tab.used), u0.update(i as int, tag), self.tab.cap);
+        view_ext(
+            block(self.tab.used),
+            u0.update(i as int, tag),
+            block(self.tab.keys),
+            block(self.tab.vals),
+            self.tab.cap,
+        );
+        state_ext(block(self.tab.used), u0.update(i as int, tag), block(self.tab.keys), self.tab.cap, &self.hasher);
         self.tab.len = self.tab.len + 1;
     }
 
@@ -2383,6 +3066,79 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
         return self.find(key) < self.tab.cap;
     }
 
+    // The slot of an entry matching borrowed key `key` (`Equivalent<K>`), or `self.tab.cap` if absent.
+    @always_inline
+    const fn find_by<Q: Hash + Equivalent<K>>(self: &Map<K, V, A, S>, key: &Q) usize
+        ensures |r| r <= self.tab.cap
+        ensures |r| r < self.tab.cap ==> block(self.tab.used)[r as int] != 0
+    {
+        if unlikely(self.tab.cap == 0) {
+            return 0;
+        }
+        let hash = self.hasher.hash_one(key);
+        let tag = tag_of(hash);
+        let i = self.tab.slot_h_by::<Q, S>(key, hash, tag);
+        if unsafe self.tab.used[i] == 0 {
+            return self.tab.cap;
+        }
+        return i;
+    }
+
+    /// Borrow the value for a borrowed key `key` (`Q: Equivalent<K>`), or `None`.
+    @always_inline
+    pub const fn get_by<Q: Hash + Equivalent<K>>(self: &Map<K, V, A, S>, key: &Q) Option<&V> {
+        let i = self.find_by(key);
+        if i == self.tab.cap {
+            return None;
+        }
+        return Some(&unsafe self.tab.vals[i]);
+    }
+
+    /// Borrow the stored key and value for a borrowed key `key` (`Q: Equivalent<K>`), or `None`.
+    pub const fn get_key_value_by<Q: Hash + Equivalent<K>>(self: &Map<K, V, A, S>, key: &Q) Option<(&K, &V)> {
+        let i = self.find_by(key);
+        if i == self.tab.cap {
+            return None;
+        }
+        return Some((&unsafe self.tab.keys[i], &unsafe self.tab.vals[i]));
+    }
+
+    /// Mutably borrow the value for a borrowed key `key` (`Q: Equivalent<K>`), or `None`.
+    @always_inline
+    pub const fn get_mut_by<Q: Hash + Equivalent<K>>(self: &mut Map<K, V, A, S>, key: &Q) Option<&mut V> {
+        let i = self.find_by(key);
+        if i == self.tab.cap {
+            return None;
+        }
+        return Some(&mut unsafe self.tab.vals[i]);
+    }
+
+    /// True when an entry matches borrowed key `key` (`Q: Equivalent<K>`).
+    @always_inline
+    pub const fn contains_key_by<Q: Hash + Equivalent<K>>(self: &Map<K, V, A, S>, key: &Q) bool {
+        return self.find_by(key) < self.tab.cap;
+    }
+
+    /// Remove the entry matching borrowed key `key` (`Q: Equivalent<K>`), returning its value.
+    pub const fn remove_by<Q: Hash + Equivalent<K>>(self: &mut Map<K, V, A, S>, key: &Q) Option<V> {
+        return switch self.remove_entry_by(key) {
+            Some((_, v)) => Some(v),
+            None => None,
+        };
+    }
+
+    /// Remove the entry matching borrowed key `key` (`Q: Equivalent<K>`), returning its key and value.
+    pub const fn remove_entry_by<Q: Hash + Equivalent<K>>(self: &mut Map<K, V, A, S>, key: &Q) Option<(K, V)> {
+        let i = self.find_by(key);
+        if i == self.tab.cap {
+            return None;
+        }
+        let k = unsafe self.tab.keys[i];
+        let v = unsafe self.tab.vals[i];
+        self.vacate(i);
+        return Some((k, v));
+    }
+
     // Empty slot `i` (its key and value already moved out or freed) and re-place the rest of its probe
     // cluster, so no lookup is cut short (backward-shift deletion: no tombstones). Each re-placed entry
     // lands at or after `i` within the cluster.
@@ -2450,6 +3206,16 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
             ghost let k0 = block(t.keys);
             let r = Map::<K, V, A, S>::shift_one(t, h, j);
             aside_step(u0, k0, c, h, j, e, r, tag_s(h, &k0[j as int]));
+            used_upd2_prefix(u0, c, j, 0, r, tag_s(h, &k0[j as int]));
+            aside_ext(
+                u0.update(j as int, 0).update(r as int, tag_s(h, &k0[j as int])),
+                block(t.used),
+                block(t.keys),
+                c,
+                h,
+                nx(j, c),
+                e,
+            );
             pow2_next(j, c);
             j = j + 1 & mask;
         }
@@ -2497,7 +3263,12 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
         view_clear(u0, k0, block(t.vals), c, i);
         count_upd(u0, c, i, 0);
         count_bounds(u0.update(i as int, 0), c);
-        unsafe t.used[i] = 0;
+        t.set_used(i, 0);
+        count_same(block(t.used), u0.update(i as int, 0), c);
+        view_ext(block(t.used), u0.update(i as int, 0), block(t.keys), block(t.vals), c);
+        state_ext(block(t.used), u0.update(i as int, 0), block(t.keys), c, h);
+        pending_ext(block(t.used), u0.update(i as int, 0), block(t.keys), c, h, nx(i, c));
+        aside_ext(block(t.used), u0.update(i as int, 0), block(t.keys), c, h, nx(i, c), e);
         t.len = t.len - 1;
     }
 
@@ -2528,8 +3299,10 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
             &old(block(t.keys))[j as int],
             r,
         )
-        ensures |r| block(t.used) == old(block(t.used)).update(j as int, 0).update(
-            r as int,
+        ensures |r| block(t.used) == used_upd(
+            used_upd(old(block(t.used)), t.cap, j, 0),
+            t.cap,
+            r,
             tag_s(h, &old(block(t.keys))[j as int]),
         ) && block(t.keys) == old(block(t.keys)).update(r as int, old(block(t.keys))[j as int])
     {
@@ -2546,12 +3319,17 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
         count_upd(u0, c, j, 0);
         let k = unsafe t.keys[j];
         let v = unsafe t.vals[j];
-        unsafe t.used[j] = 0;
+        t.set_used(j, 0);
         ghost let u1 = block(t.used);
         let hash = h.hash_one(&k);
         let tag = tag_of(hash);
         let r = t.slot_empty(h, &k, hash);
+        misses_ext(u1, u0.update(j as int, 0), k0, c, h, &k, r);
         assert u1[r as int] == 0 && misses_s(u1, k0, c, h, &k, r) by {};
+        pending_ext(u1, u0.update(j as int, 0), k0, c, h, nx(j, c));
+        state_ext(u1, u0.update(j as int, 0), k0, c, h);
+        view_ext(u1, u0.update(j as int, 0), k0, v0, c);
+        count_same(u1, u0.update(j as int, 0), c);
         pending_place(u1, k0, c, h, nx(j, c), k, r, tag);
         place_distinct(u1, k0, c, k, r, tag);
         tagged_place(u1, k0, c, h, k, r, tag);
@@ -2560,7 +3338,11 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
         dict_back(d, k, v);
         unsafe t.keys[r] = k;
         unsafe t.vals[r] = v;
-        unsafe t.used[r] = tag;
+        t.set_used(r, tag);
+        count_same(block(t.used), u1.update(r as int, tag), c);
+        view_ext(block(t.used), u1.update(r as int, tag), block(t.keys), block(t.vals), c);
+        state_ext(block(t.used), u1.update(r as int, tag), block(t.keys), c, h);
+        pending_ext(block(t.used), u1.update(r as int, tag), block(t.keys), c, h, nx(j, c));
         return r;
     }
 
@@ -2712,6 +3494,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
         // that never ends leaves an empty map.
         let t = self.tab;
         self.tab = Table::<K, V> { keys: null, vals: null, used: null, len: 0, cap: 0 };
+        mirrored_zero(block(self.tab.used), 0);
         none_used(block(self.tab.used), block(self.tab.keys), 0, &self.hasher);
         tagged_none(block(self.tab.used), block(self.tab.keys), 0, &self.hasher);
         count_none(block(self.tab.used));
@@ -2842,9 +3625,11 @@ extend<K: Hash + Eq + Clone, V: Clone, A: Allocator, S: BuildHasher> Map<K, V, A
                     key,
                     val,
                 );
+                ghost let u_prev = block(nt.used);
                 unsafe nt.keys[i] = key;
                 unsafe nt.vals[i] = val;
-                unsafe nt.used[i] = tag;
+                nt.set_used(i, tag);
+                slot_copy_used(u_prev, block(nt.used), block(self.tab.used), c, i, tag);
             }
         }
         nt.len = self.tab.len;
@@ -2991,7 +3776,7 @@ pub struct VacantEntry<'a, K: Hash + Eq, V, A: Allocator, S: BuildHasher>
     invariant self.slot < self.map.tab.cap && self.map.tab.well() && block(self.map.tab.used)[self.slot as int] == 0
     invariant self.tag == tag_s(&self.map.hasher, &self.key)
     invariant self.map.tab.run_misses(&self.map.hasher, &self.key, self.slot)
-    invariant (self.map.tab.len as int + 1) * 4 < self.map.tab.cap as int * 3
+    invariant fits_load_s(self.map.tab.len as int + 1, self.map.tab.cap as int)
 {
     map: &'a mut Map<K, V, A, S>,
     key: K,
@@ -3200,7 +3985,7 @@ pub struct MapDrain<'a, K: Hash + Eq, V, A: Allocator, S: BuildHasher>
     invariant owns_array::<K, A>(self.tab.keys, self.tab.cap) && owns_array::<V, A>(self.tab.vals, self.tab.cap) && owns_array::<
         u8,
         A
-    >(self.tab.used, self.tab.cap)
+    >(self.tab.used, used_bytes(self.tab.cap))
 {
     map: &'a mut Map<K, V, A, S>, // empty while the drain lives
     tab: Table<K, V>, // the map's slots: the entries not taken yet
@@ -3270,7 +4055,8 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     }
 }
 
-// The cursor steps shared by the iterators: the next occupied slot from the front or the back.
+// The cursor steps shared by the iterators: the next occupied slot from the front or the back,
+// skipping empty 16-slot groups in one SIMD compare.
 const fn map_step_front(used: *const u8, idx: &mut usize, cap: usize) Option<usize>
     ensures |r| old(*idx) >= cap ==> r.is_none() && *idx == old(*idx)
     ensures |r| old(*idx) < cap ==> *idx > old(*idx) && *idx <= cap && (r.is_none() ==> *idx == cap)
@@ -3279,6 +4065,21 @@ const fn map_step_front(used: *const u8, idx: &mut usize, cap: usize) Option<usi
         None => true,
     }
 {
+    let zero = Simd::<u8, 16>::splat(0);
+    while *idx < cap && cap - *idx >= GROUP_WIDTH
+        invariant *idx >= old(*idx) && (*idx <= cap || *idx == old(*idx))
+    {
+        let grp = unsafe load_unaligned::<u8, 16>(used + *idx);
+        let nz = grp.not_equal(zero).to_bits();
+        if nz != 0 {
+            let off = nz.trailing_zeros();
+            ctz_u16_bound(nz);
+            let i = *idx + off;
+            *idx = i + 1;
+            return Some(i);
+        }
+        *idx = *idx + GROUP_WIDTH;
+    }
     while *idx < cap
         invariant *idx >= old(*idx) && (*idx <= cap || *idx == old(*idx))
     {
@@ -3299,6 +4100,22 @@ const fn map_step_back(used: *const u8, idx: usize, cap: &mut usize) Option<usiz
         None => true,
     }
 {
+    let zero = Simd::<u8, 16>::splat(0);
+    while *cap > idx && *cap - idx >= GROUP_WIDTH
+        invariant *cap <= old(*cap) && (*cap >= idx || *cap == old(*cap))
+    {
+        let base = *cap - GROUP_WIDTH;
+        let grp = unsafe load_unaligned::<u8, 16>(used + base);
+        let nz = grp.not_equal(zero).to_bits();
+        if nz != 0 {
+            let lz = nz.leading_zeros();
+            clz_u16_bound(nz);
+            let i = base + (63 - lz);
+            *cap = i;
+            return Some(i);
+        }
+        *cap = base;
+    }
     while *cap > idx
         invariant *cap <= old(*cap) && (*cap >= idx || *cap == old(*cap))
     {
@@ -3518,9 +4335,11 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> MapDrain<K, V, A, S> as It
         for i in self.idx..self.tab.cap {
             if unsafe self.tab.used[i] != 0 {
                 self.idx = i + 1;
-                count_upd(block(self.tab.used), self.tab.cap, i, 0);
-                count_bounds(block(self.tab.used).update(i as int, 0), self.tab.cap);
-                unsafe self.tab.used[i] = 0;
+                ghost let u0 = block(self.tab.used);
+                count_upd(u0, self.tab.cap, i, 0);
+                count_bounds(u0.update(i as int, 0), self.tab.cap);
+                self.tab.set_used(i, 0);
+                count_same(block(self.tab.used), u0.update(i as int, 0), self.tab.cap);
                 self.tab.len = self.tab.len - 1;
                 return Some((unsafe self.tab.keys[i], unsafe self.tab.vals[i]));
             }

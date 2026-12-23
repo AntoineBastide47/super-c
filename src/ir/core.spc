@@ -1127,6 +1127,7 @@ pub(package) const FFK_FIELD_CMP_FIELD: u8 = 1; // param.f1 <op> param.f2
 pub(package) const FFK_FIELD_CMP_CONST: u8 = 2; // param.f1 <op> val
 pub(package) const FFK_FIELD_REM_ZERO: u8 = 3; // param.f1 % val == 0
 pub(package) const FFK_FIELD_NONNULL: u8 = 4; // param.f1 != null
+pub(package) const FFK_FIELD_LE_DIV_TPARAM: u8 = 5; // param.f1 <= val / sizeof(T_param[f2]) when sizeof != 0
 
 /// A pure relational/range/nonnull/divisibility fact extracted from a parameter's proved struct
 /// `invariant` method for LIR lowering (`Body.field_ranges`/`field_rels` or `O_ASSUME`).

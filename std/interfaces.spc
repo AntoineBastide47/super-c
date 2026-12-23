@@ -516,6 +516,22 @@ pub interface Hash: Eq {
     }
 }
 
+/// Borrowed-key equivalence for `Map`, `Set`, and `SmallMap` lookups (`get_by`, `contains_key_by`,
+/// `remove_by`, etc.): allows querying with a borrowed key `Q` (such as `str` for `String` or `[]T`
+/// for `Vector<T>`) without allocating an owned `K`. Every conformance used with `Hash` tables must
+/// guarantee that whenever `q.equivalent(k)` holds, `q` and `k` produce identical hash streams and
+/// `q.equivalent(a) && a == b` implies `q.equivalent(b)`.
+pub interface Equivalent<K> {
+    /// True when `self` matches stored key `key`.
+    fn equivalent(self: &Self, key: &K) bool;
+}
+
+extend<T: Eq> T as Equivalent<T> {
+    pub fn equivalent(self: &T, key: &T) bool {
+        return self.eq(key);
+    }
+}
+
 // The C library's promises, which no proof checks: `malloc` and `realloc` give null or a block of
 // `size` bytes (C17 7.22.3), aligned for any fundamental type (at least `MALLOC_ALIGN`); a size of 0 may
 // give null.
@@ -630,6 +646,10 @@ pub const fn alloc_size(n: usize) usize
 // or `_aligned_malloc` on Windows), records them, and releases them with the matching call.
 extern "C" {
     @trusted
+    fn sc_lk_malloc_idx(size: usize, idx: usize) *mut void
+        requires size != 0 && size <= 1024 && idx == size + 15 >> 4
+        ensures |r| r == null || (r as usize & MALLOC_ALIGN - 1) == 0;
+    @trusted
     fn sc_lk_aligned_alloc(size: usize, align: usize) *mut void
         requires size != 0 && align >= sizeof(usize) && (align & align - 1) == 0
         ensures |r| r == null || (r as usize & align - 1) == 0;
@@ -675,6 +695,8 @@ extend Global as Allocator {
         };
         let p = if align > MALLOC_ALIGN {
             sc_lk_aligned_alloc(n, align)
+        } else if n <= 1024 {
+            sc_lk_malloc_idx(n, n + 15 >> 4)
         } else {
             malloc(n)
         };

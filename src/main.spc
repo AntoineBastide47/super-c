@@ -3071,6 +3071,7 @@ OPTIONS:
     --force                vendor: replace an existing vendor/<name>
     --filter=S             test, bench: run only tests or benchmarks whose name contains S (the
                            test and bench subcommands also build only the files that hold them)
+    --against=FILE         bench: compare results against a baseline JSON/JSONL file and print deltas
     --test-shard=K/N       run shard K of N (one-based, balanced by the durations file)
     --test-jobs=N          bound the test process pool (default: one per core)
     --test-timeout=S       fail a test that runs longer than S seconds (default 90, 0: none)
@@ -3184,6 +3185,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     let mut lir_pic = false; // lir --pic: emit position-independent code
     let mut bench_norun = false; // bench --no-run: build the bench binary only
     let mut bench_filter: str = ""; // bench --filter=S: build and run only benchmarks whose name contains S
+    let mut bench_against: str = ""; // bench --against=FILE: compare results against a baseline JSON/JSONL file
     let mut extra = Vector::<usize>::new(); // argv indices of extra `fmt`/`lint` paths
     let mut topts = TestOpts {
         enabled: false,
@@ -3408,6 +3410,8 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     bench_norun = true;
                 } else if arg.starts_with("--filter=") {
                     bench_filter = arg[9..];
+                } else if arg.starts_with("--against=") && arg.len() > 10 {
+                    bench_against = arg[10..];
                 } else {
                     let common = co.common_flag(arg);
                     if !common && !bo.build_flag(&mut co, arg) {
@@ -4156,7 +4160,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 topts.enabled = true;
                 rc = bsys::manifest_test(&man, bo.profile, &cx, &topts);
             } else if mode == Mode::MODE_BENCH {
-                rc = bsys::manifest_bench(&man, bo.profile, bench_norun, bench_filter, &cx);
+                rc = bsys::manifest_bench(&man, bo.profile, bench_norun, bench_filter, bench_against, &cx);
             } else if mode == Mode::MODE_COMMAND {
                 rc = bsys::manifest_run(&man, file, bo.profile, &cx);
             } else if mode == Mode::MODE_RUN {

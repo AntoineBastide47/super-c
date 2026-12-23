@@ -5169,8 +5169,13 @@ extend Interp {
         } else {
             TYPE_NONE
         };
-        if self.span_is(fm, nm, "malloc") {
-            if nargs != 1 || args.at(0).kind != IV_INT || args.at(0).i < 0 {
+        if self.span_is(fm, nm, "malloc") || self.span_is(fm, nm, "sc_lk_malloc_idx") {
+            let want: usize = if self.span_is(fm, nm, "malloc") {
+                1
+            } else {
+                2
+            };
+            if nargs != want || args.at(0).kind != IV_INT || args.at(0).i < 0 {
                 return self.fail();
             }
             if !self.heap_new(args.at(0).i as u64, b.module, rt, &mut out) {
@@ -12202,27 +12207,27 @@ extend Interp {
     // Does the intercept model this extern name? Heap/trap/Int<N>/bit-count/wrapping names, then libm by
     // (suffix-stripped) name probe.
     const fn intercept_name(self: &Self, fm: ModuleId, nm: tok::Span) bool {
-        if self.span_is(fm, nm, "malloc") || self.span_is(fm, nm, "realloc") || self.span_is(fm, nm, "free") || self.span_is(
+        if self.span_is(fm, nm, "malloc") || self.span_is(fm, nm, "sc_lk_malloc_idx") || self.span_is(fm, nm, "realloc") || self.span_is(
             fm,
             nm,
-            "sc_lk_free_sized",
-        ) || self.span_is(fm, nm, "memset") || self.span_is(fm, nm, "memcpy") || self.span_is(fm, nm, "memmove") || self.span_is(
+            "free",
+        ) || self.span_is(fm, nm, "sc_lk_free_sized") || self.span_is(fm, nm, "memset") || self.span_is(
             fm,
             nm,
-            "memcmp",
-        ) || self.span_is(fm, nm, "abort") || self.span_is(fm, nm, "__sc_panic_str") || self.span_is(
+            "memcpy",
+        ) || self.span_is(fm, nm, "memmove") || self.span_is(fm, nm, "memcmp") || self.span_is(fm, nm, "abort") || self.span_is(
             fm,
             nm,
-            "__sc_panic_str2",
-        ) || self.span_is(fm, nm, "__sc_panic") || self.span_is(fm, nm, "sc_int_overflow") || self.span_is(
+            "__sc_panic_str",
+        ) || self.span_is(fm, nm, "__sc_panic_str2") || self.span_is(fm, nm, "__sc_panic") || self.span_is(
             fm,
             nm,
-            "sc_int_div_zero",
-        ) || self.span_is(fm, nm, "sc_int_div_overflow") || self.span_is(fm, nm, "sc_has_i128") || self.span_is(
+            "sc_int_overflow",
+        ) || self.span_is(fm, nm, "sc_int_div_zero") || self.span_is(fm, nm, "sc_int_div_overflow") || self.span_is(
             fm,
             nm,
-            "sc_has_f16",
-        ) || self.bits_name(fm, nm) || self.wrap_name(fm, nm) {
+            "sc_has_i128",
+        ) || self.span_is(fm, nm, "sc_has_f16") || self.bits_name(fm, nm) || self.wrap_name(fm, nm) {
             return true;
         }
         let mut f32suf = false;

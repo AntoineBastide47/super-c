@@ -35744,3 +35744,227 @@ b0(v0: ptr, v1: ptr, v2: ptr, v3: i32):
     assert(holds(&obj, rmadd[0..3]), "wasm emits f32x4.relaxed_madd");
     assert(holds(&obj, swiz[0..2]), "wasm emits i8x16.swizzle for compress/expand");
 }
+
+@test
+fn consumer_aware_mask_lowering_arm64_and_wasm() {
+    let lir = M"(lir ptr 8
+sym @m_any fn global
+fn @m_any
+  sig (ptr, ptr) -> i32
+b0(v0: ptr, v1: ptr):
+  v2 = load.v16i8 v0 align 0
+  v3 = load.v16i8 v1 align 0
+  v4 = vcmp.eq.v16i8 v2, v3
+  v5 = vop.reduce_or.i8 (v4)
+  v6 = iconst.i8 0
+  v7 = icmp.ne v5, v6
+  v8 = zext.i32 v7
+  ret v8
+
+sym @m_all16 fn global
+fn @m_all16
+  sig (ptr, ptr) -> i32
+b0(v0: ptr, v1: ptr):
+  v2 = load.v16i8 v0 align 0
+  v3 = load.v16i8 v1 align 0
+  v4 = vcmp.eq.v16i8 v2, v3
+  v5 = vop.reduce_and.i8 (v4)
+  v6 = iconst.i8 0
+  v7 = icmp.ne v5, v6
+  v8 = zext.i32 v7
+  ret v8
+
+sym @m_all4 fn global
+fn @m_all4
+  sig (ptr, ptr) -> i32
+b0(v0: ptr, v1: ptr):
+  v2 = load.v4i32 v0 align 0
+  v3 = load.v4i32 v1 align 0
+  v4 = vcmp.eq.v4i32 v2, v3
+  v5 = vop.reduce_and.i32 (v4)
+  v6 = iconst.i32 0
+  v7 = icmp.ne v5, v6
+  v8 = zext.i32 v7
+  ret v8
+
+sym @m_first16 fn global
+fn @m_first16
+  sig (ptr, ptr) -> i32
+b0(v0: ptr, v1: ptr):
+  v2 = load.v16i8 v0 align 0
+  v3 = load.v16i8 v1 align 0
+  v4 = vcmp.eq.v16i8 v2, v3
+  v5 = bitcast.v8i16 v4
+  v6 = iconst.i16 4
+  v7 = splat.v8i16 v6
+  v8 = lshr.v8i16 v5, v7
+  v9 = trunc.v8i8 v8
+  v10 = bitcast.i64 v9
+  v11 = iconst.i64 0
+  v12 = icmp.eq v10, v11
+  br v12, b1, b2
+b1:
+  v13 = iconst.i32 -1
+  ret v13
+b2:
+  v14 = ctz.nz.i64 v10
+  v15 = iconst.i64 2
+  v16 = lshr.i64 v14, v15
+  v17 = trunc.i32 v16
+  ret v17
+
+sym @m_last16 fn global
+fn @m_last16
+  sig (ptr, ptr) -> i32
+b0(v0: ptr, v1: ptr):
+  v2 = load.v16i8 v0 align 0
+  v3 = load.v16i8 v1 align 0
+  v4 = vcmp.eq.v16i8 v2, v3
+  v5 = bitcast.v8i16 v4
+  v6 = iconst.i16 4
+  v7 = splat.v8i16 v6
+  v8 = lshr.v8i16 v5, v7
+  v9 = trunc.v8i8 v8
+  v10 = bitcast.i64 v9
+  v11 = iconst.i64 0
+  v12 = icmp.eq v10, v11
+  br v12, b1, b2
+b1:
+  v13 = iconst.i32 -1
+  ret v13
+b2:
+  v14 = clz.i64 v10
+  v15 = iconst.i64 2
+  v16 = lshr.i64 v14, v15
+  v17 = iconst.i64 15
+  v18 = sub.i64 v17, v16
+  v19 = trunc.i32 v18
+  ret v19
+
+sym @m_bits16 fn global
+fn @m_bits16
+  sig (ptr, ptr) -> i32
+b0(v0: ptr, v1: ptr):
+  v2 = load.v16i8 v0 align 0
+  v3 = load.v16i8 v1 align 0
+  v4 = vop.eq.i16 (v2, v3)
+  v5 = zext.i32 v4
+  ret v5
+)";
+    let a64_os = tgt::axis_index("linux", false);
+    let a64_isa = tgt::axis_index("aarch64", true);
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, a64_os, a64_isa, 0, &mut obj), "arm64 mask object emits");
+    // UMAXP.4S for m_any, UMINV.16B and UMINV.4S for m_all16/m_all4, SHRN.8B #4 for m_first16/m_last16,
+    // and 3x ADDP.16B + UMOV.H for m_bits16.
+    assert(a64_words(&obj, 0xFFE0FC00, 0x6EA0A400) >= 1, "arm64 emits UMAXP.4S for mask.any()");
+    assert(a64_words(&obj, 0xFFFFFC00, 0x6E31A800) >= 1, "arm64 emits UMINV.16B for mask16.all()");
+    assert(a64_words(&obj, 0xFFFFFC00, 0x6EB1A800) >= 1, "arm64 emits UMINV.4S for mask4.all()");
+    assert(a64_words(&obj, 0xFFFFFC00, 0x0F0C8400) >= 2, "arm64 emits SHRN.8B #4 for first_set/last_set");
+    assert(a64_words(&obj, 0xFFE0FC00, 0x4E20BC00) >= 3, "arm64 emits 3x ADDP.16B for 16-lane mask_bits");
+    assert(a64_words(&obj, 0xFFFFFC00, 0x0E023C00) >= 1, "arm64 emits UMOV.H for 16-lane mask_bits");
+
+    // Wasm32: i8x16.all_true (FD 63) and i32x4.all_true (FD A3 01).
+    let wasm_os = tgt::axis_index("wasm", false);
+    let wasm_isa = tgt::axis_index("wasm32", true);
+    let lir_w = format("lir ptr 4\n{}", lir.slice(10, lir.len()));
+    obj.truncate(0);
+    assert(object_of(&lir_w, wasm_os, wasm_isa, 0, &mut obj), "wasm mask object emits");
+    let all8: [u8; 2] = [0xFD, 0x63];
+    let all32: [u8; 3] = [0xFD, 0xA3, 0x01];
+    assert(holds(&obj, all8[0..2]), "wasm emits i8x16.all_true");
+    assert(holds(&obj, all32[0..3]), "wasm emits i32x4.all_true");
+
+    if !cli::has_cc() {
+        return;
+    }
+    let drv = M"(#include <stdint.h>
+#include <string.h>
+int32_t m_any(const void *, const void *);
+int32_t m_all16(const void *, const void *);
+int32_t m_all4(const void *, const void *);
+int32_t m_first16(const void *, const void *);
+int32_t m_last16(const void *, const void *);
+int32_t m_bits16(const void *, const void *);
+int main(void) {
+  uint8_t a[16], b[16];
+  for (int i = 0; i < 16; i++) { a[i] = (uint8_t)(i + 1); b[i] = (uint8_t)(i + 100); }
+  if (m_any(a, b) != 0 || m_all16(a, b) != 0 || m_all4(a, b) != 0) return 1;
+  if (m_first16(a, b) != -1 || m_last16(a, b) != -1 || m_bits16(a, b) != 0) return 2;
+  for (int k = 0; k < 16; k++) {
+    for (int i = 0; i < 16; i++) b[i] = (uint8_t)(a[i] ^ 1);
+    b[k] = a[k];
+    if (m_any(a, b) != 1 || m_all16(a, b) != 0) return 3;
+    if (m_first16(a, b) != k || m_last16(a, b) != k || m_bits16(a, b) != (1 << k)) return 4;
+  }
+  for (int i = 0; i < 16; i++) b[i] = a[i];
+  if (m_any(a, b) != 1 || m_all16(a, b) != 1 || m_all4(a, b) != 1) return 5;
+  if (m_first16(a, b) != 0 || m_last16(a, b) != 15 || m_bits16(a, b) != 65535) return 6;
+  b[3] ^= 1; b[11] ^= 1;
+  if (m_all16(a, b) != 0 || m_all4(a, b) != 0) return 7;
+  if (m_bits16(a, b) != (65535 ^ (1 << 3) ^ (1 << 11))) return 8;
+  for (int i = 0; i < 16; i++) b[i] = (uint8_t)(a[i] ^ 1);
+  b[4] = a[4]; b[13] = a[13];
+  if (m_first16(a, b) != 4 || m_last16(a, b) != 13 || m_bits16(a, b) != ((1 << 4) | (1 << 13))) return 9;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+}
+
+// Regression test for a64mir `movi.2d v31, #0` killing `vcopy_of[31]`: a spilled 128-bit vector
+// reloaded into paired stores (`stp q30, q31` -> `vcopy_of[31] = 30`) immediately followed by a
+// 32-byte zero fill (`movi.2d v31, #0; stp q31, q31`) must keep the zeroed slot all-zero.
+@test
+fn a64mir_movi_v31_zero_kills_vcopy_of_v31() {
+    if !cli::has_cc() {
+        return;
+    }
+    let lir = M"(lir ptr 8
+sym @clobber fn global
+sym @check_slots fn global
+fn @check_slots
+  sig (i32) -> i32
+  slot s0 size 64 align 4
+  slot s1 size 64 align 4
+  slot s2 size 32 align 4
+b0(v0: i32):
+  v1 = splat.v4i32 v0
+  v2 = call.i32 @clobber(v0) : (i32) -> i32
+  v3 = call.i32 @clobber(v2) : (i32) -> i32
+  v4 = slotaddr s0
+  v5 = slotaddr s1
+  v6 = slotaddr s2
+  store v1, v4+0 align 4
+  store v1, v4+16 align 4
+  store v1, v4+32 align 4
+  store v1, v4+48 align 4
+  store v1, v5+0 align 4
+  store v1, v5+16 align 4
+  store v1, v5+32 align 4
+  store v1, v5+48 align 4
+  v7 = iconst.i8 0
+  v8 = iconst.i64 32
+  memset v6, v7, v8
+  v9 = load.i32 v4+0 align 2
+  v10 = load.i32 v5+48 align 2
+  v11 = load.i32 v6+0 align 2
+  v12 = load.i32 v6+28 align 2
+  v13 = call.i32 @clobber(v3) : (i32) -> i32
+  store v1, v4+0 align 4
+  v14 = add.i32 v11, v12
+  v15 = xor.i32 v9, v10
+  v16 = add.i32 v14, v15
+  v17 = add.i32 v16, v13
+  ret v17
+)";
+    let drv = M"(#include <stdint.h>
+int32_t clobber(int32_t x) { return x ^ 0; }
+int32_t check_slots(int32_t);
+int main(void) {
+  int32_t r = check_slots(-1);
+  return r == -1 ? 0 : 1;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+}

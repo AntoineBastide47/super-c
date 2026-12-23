@@ -2639,8 +2639,9 @@ extend Opt {
             } else {
                 false
             };
+            let mb = self.fold_mask_bitscans(pk, b);
             let fc = self.fold_switch_chains(pk, b);
-            return self.dedup_tails(pk, b) || fc || d || s || w || r;
+            return self.dedup_tails(pk, b) || fc || mb || d || s || w || r;
         }
         // Promotion, once the walk forwarded the parameters an inlined body's entry takes (a slot's
         // address among them); it keeps the blocks and their edges' targets, so the graph and the
@@ -2701,8 +2702,9 @@ extend Opt {
             let w = self.rewalk(pk, b);
             let s = self.settle(pk, b);
             let d = self.dse_slots(pk, b);
+            let mb = self.fold_mask_bitscans(pk, b);
             let fc = self.fold_switch_chains(pk, b);
-            return self.dedup_tails(pk, b) || fc || d || s || w || r;
+            return self.dedup_tails(pk, b) || fc || mb || d || s || w || r;
         }
         let nb = replace(&mut self.pbody, Body::empty());
         self.pbody = replace(b, nb);
@@ -2720,6 +2722,7 @@ extend Opt {
         let _ = self.rewalk(pk, b);
         let _ = self.settle(pk, b);
         let _ = self.dse_slots(pk, b);
+        let _ = self.fold_mask_bitscans(pk, b);
         let _ = self.fold_switch_chains(pk, b);
         let _ = self.dedup_tails(pk, b);
         return true;
@@ -15101,7 +15104,7 @@ extend Opt {
                 let t = b.insts[v as usize];
                 let op = t.op;
                 if op == O_LOAD {
-                    if (t.aux & (MEM_BOOL | MEM_RANGE)) == 0 && ((t.a & VPARAM) == 0 || b.refs.len() == 0 || t.c != 8 && t.c != 4) && b.field_ranges.len() == 0 {
+                    if (t.aux & (MEM_BOOL | MEM_RANGE)) == 0 && ((t.a & VPARAM) == 0 || b.refs.len() == 0 || t.c != 8 && t.c != 4) && (b.field_ranges.len() == 0 || !(v as usize < self.frz.len() && self.frz[v as usize] || self.efload_dirty.len() != 0 && v as usize < self.entry_fload.len() && self.entry_fload[v as usize] != 0)) {
                         return None;
                     }
                 } else if op == O_CALL {
@@ -15556,7 +15559,7 @@ extend Opt {
         if t.op == O_SEXT && is_int(t.ty) {
             let ft = b.type_of(t.a);
             if is_int(ft) && ft != T_I128 && ft != T_PTR {
-                let try_ub = self.ub_has(UB_PLAIN_KEY | NN_KEY | UP_KEY | UP2_KEY | SLO_KEY | SHI_KEY | SHV_KEY) || b.ranges.len() != 0 || b.field_ranges.len() != 0 || (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && {
+                let try_ub = self.ub_has(UB_PLAIN_KEY | NN_KEY | UP_KEY | UP2_KEY | SLO_KEY | SHI_KEY | SHV_KEY) || b.ranges.len() != 0 || b.field_ranges.len() != 0 && (self.efload_dirty.len() != 0 || self.frz.len() != 0) || (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && {
                     let aop = b.insts[t.a as usize].op;
                     aop == O_AND || aop == O_LSHR || aop == O_ZEXT || aop == O_UREM || aop == O_UDIV || aop == O_LOAD || aop == O_ICMP || aop == O_FCMP || aop == O_CALL || aop == O_SELECT || aop >= O_CLZ && aop <= O_POPCNT
                 };
@@ -23586,6 +23589,9 @@ extend Opt {
                 if (vm & VP_SOP) != 0 {
                     switch pop {
                         ir::O_ADD | ir::O_SUB => {
+                            if pop == ir::O_ADD && self.combine_loads(pk, b, k, i) {
+                                return true;
+                            }
                             if in_loop {
                                 self.invariant_sum(b, k, i);
                             } else if self.wide_trunc(b, k, i) {
@@ -23720,7 +23726,12 @@ extend Opt {
                             }
                         },
                         ir::O_ICMP => {
-                            if self.srem_cmp(pk, b, k, i) || self.masked_eq_cmp(pk, b, k, i) {
+                            if self.srem_cmp(pk, b, k, i) || self.masked_eq_cmp(pk, b, k, i) || self.mask_icmp(
+                                pk,
+                                b,
+                                k,
+                                i,
+                            ) {
                                 return true;
                             }
                         },
@@ -24515,6 +24526,571 @@ extend Opt {
         return n != 0;
     }
 
+    // Pure fast-fail check mirroring `counted_mask` so `mask_icmp` skips non-mask comparisons in O(1)
+    // without scanning the body for uses.
+    fn may_be_counted_mask(b: &Body, v: Value, depth: u32) bool {
+        let mut x = v;
+        for _ in 0..6 {
+            if (x & (VPARAM | VFLAG)) == 0 && x != VNONE && (b.insts[x as usize].op == O_ZEXT || b.insts[x as usize].op == O_TRUNC) {
+                x = b.insts[x as usize].a;
+            }
+        }
+        if x == VNONE || (x & (VPARAM | VFLAG)) != 0 {
+            return false;
+        }
+        let t = b.insts[x as usize];
+        if t.op == O_VOP {
+            return mask_cmp_of(b, t).is_some() || bits_mask(b, x) != VNONE;
+        }
+        if depth == 0 {
+            return false;
+        }
+        if t.op == O_NOT {
+            return Opt::may_be_counted_mask(b, t.a, depth - 1);
+        }
+        if t.op != O_AND && t.op != O_OR && t.op != O_XOR {
+            return false;
+        }
+        if !Opt::may_be_counted_mask(b, t.a, depth - 1) {
+            return false;
+        }
+        return int_bits(b, t.b).is_some() || Opt::may_be_counted_mask(b, t.b, depth - 1);
+    }
+
+    // Whether instruction `i` is the sole reader of mask value `v` (through its `zext`/`trunc` chain).
+    fn mask_single_use(self: &mut Self, b: &Body, v: Value, i: u32) bool {
+        let mut chain: [Value; 7] = [VNONE; 7];
+        let mut n: usize = 0;
+        let mut x = v;
+        for _ in 0..6 {
+            if (x & (VPARAM | VFLAG)) == 0 && x != VNONE && (b.insts[x as usize].op == O_ZEXT || b.insts[x as usize].op == O_TRUNC) {
+                chain[n] = x;
+                n += 1;
+                x = b.insts[x as usize].a;
+            }
+        }
+        if x == VNONE || (x & (VPARAM | VFLAG)) != 0 {
+            return false;
+        }
+        chain[n] = x;
+        n += 1;
+        for j in 0..b.insts.len() as u32 {
+            if j == i || chain[0..n].contains(&j) {
+                continue;
+            }
+            lv::uses_edges(b, b.insts[j as usize], &mut self.uses);
+            for q in 0..self.uses.len() {
+                if chain[0..n].contains(&self.uses[q]) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Equality test `i` of block `k` comparing a lane-mask bitmask with 0 (`mask.any()`/`none()`) or with
+    // all lane bits set (`mask.all()` on `!pk.mask_bits`): replace with `SIMD_REDUCE_OR` / `SIMD_REDUCE_AND`
+    // on the underlying lane mask so backends emit `UMAXP`/`UMINV`/`PTEST`/`any_true`/`all_true`.
+    fn mask_icmp(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
+        let t = b.insts[i as usize];
+        if t.op != O_ICMP || t.aux != C_EQ && t.aux != C_NE || !is_int(b.type_of(t.a)) {
+            return false;
+        }
+        let kc = int_bits(b, t.b);
+        if kc.is_none() {
+            return false;
+        }
+        let kv = kc.unwrap();
+        let is_zero = kv == 0;
+        if !is_zero && (pk.mask_bits || (kv & kv.wrapping_add(1)) != 0) {
+            return false;
+        }
+        if !Opt::may_be_counted_mask(b, t.a, COUNT_DEPTH) {
+            return false;
+        }
+        if !self.mask_single_use(b, t.a, i) {
+            return false;
+        }
+        let mk = self.counted_mask(b, k, i, t.a, COUNT_DEPTH);
+        if mk == VNONE {
+            return false;
+        }
+        let mt = b.type_of(mk);
+        let nb = type_bytes(mt, 8);
+        let vmax = pk.cpu_of(b).vector.max(16);
+        if nb > vmax || nb > 32 {
+            return false;
+        }
+        let lt = lane_type(mt);
+        if is_zero {
+            let rc = (core::OP_SIMD + core::SIMD_REDUCE_OR as u32) as u16;
+            let at = b.pool_list([mk]);
+            let r = self.before(b, k, i, Inst { op: O_VOP, ty: lt, aux: rc, a: at, b: 1, c: VNONE });
+            let z = self.constant(b, lt, 0);
+            b.insts[i as usize] = Inst { op: O_ICMP, ty: t.ty, aux: t.aux, a: r, b: z, c: VNONE };
+            return true;
+        }
+        if kv != mask_of(lanes(mt)) {
+            return false;
+        }
+        let rc = (core::OP_SIMD + core::SIMD_REDUCE_AND as u32) as u16;
+        let at = b.pool_list([mk]);
+        let r = self.before(b, k, i, Inst { op: O_VOP, ty: lt, aux: rc, a: at, b: 1, c: VNONE });
+        let z = self.constant(b, lt, 0);
+        b.insts[i as usize] = Inst { op: O_ICMP, ty: t.ty, aux: opposite(t.aux), a: r, b: z, c: VNONE };
+        return true;
+    }
+
+    // On targets without single-instruction movemask (`!pk.cmp_bits`), lower 8- or 16-byte lane-mask
+    // bitmasks whose consumers are exclusively `== 0`/`!= 0`, non-zero `ctz`, `clz` (`Mask::first_set`,
+    // `Mask::last_set`), and optional `m & (m - 1)` LSB-clearing loops via packed 64-bit lanes
+    // (`SHRN.8B #4` for 16x`i8`, `XTN` for wider 16-byte lanes, direct `bitcast` for 8-byte lanes;
+    // masked to 1 bit per lane when `m & (m - 1)` is present) + shifted `ctz`/`clz`.
+    fn fold_mask_bitscans(self: &mut Self, pk: &Package, b: &mut Body) bool {
+        if pk.cmp_bits {
+            return false;
+        }
+        let mut has_scan = false;
+        let mut has_mask = false;
+        for j in 0..b.insts.len() as u32 {
+            let u = b.insts[j as usize];
+            if u.op == O_CTZ || u.op == O_CLZ {
+                has_scan = true;
+            } else if u.op == O_VOP && (mask_cmp_of(b, u).is_some() || bits_mask(b, j) != VNONE) {
+                has_mask = true;
+            }
+            if has_scan && has_mask {
+                break;
+            }
+        }
+        if !has_scan || !has_mask {
+            return false;
+        }
+        self.tables(pk, b, K_GRAPH);
+        self.fresh(b);
+        let ni = b.insts.len();
+        let mut changed = false;
+        for m in 0..ni as u32 {
+            if self.blk_of[m as usize] == NONE {
+                continue;
+            }
+            let mc = mask_cmp(b, m);
+            let mut raw_mk = VNONE;
+            if mc.is_none() {
+                let bm = bits_mask(b, m);
+                if bm == VNONE {
+                    continue;
+                }
+                raw_mk = bm;
+                for _ in 0..3 {
+                    if is_op(b, raw_mk, O_SEXT) {
+                        raw_mk = b.insts[raw_mk as usize].a;
+                    }
+                }
+            }
+            let mt = if mc.is_some() {
+                mask_type(b.type_of(mc.unwrap().1))
+            } else {
+                b.type_of(raw_mk)
+            };
+            let nb = type_bytes(mt, 8);
+            let n = lanes(mt);
+            let eb = type_bytes(lane_type(mt), 8);
+            if nb != 8 && nb != 16 || n != 2 && n != 4 && n != 8 && n != 16 {
+                continue;
+            }
+            // Collect the value closure rooted at `m` (`zext`/`trunc`, `T_I64` `x & (x - 1)` clear-LSB
+            // steps, and closed `T_I64` block params) and check all readers of the closure.
+            let mut vals: [Value; 32] = [VNONE; 32];
+            let mut val_src: [Value; 32] = [VNONE; 32];
+            let mut val_kind: [u8; 32] = [0; 32]; // 0 = root, 1 = cast, 2 = clear_lsb, 3 = param
+            let mut nvals: usize = 1;
+            vals[0] = m;
+            let mut subs: [u32; 16] = [0; 16];
+            let mut sub_and: [u32; 16] = [0; 16];
+            let mut nsubs: usize = 0;
+            let mut param_blks: [u32; 16] = [0; 16];
+            let mut param_slots: [u32; 16] = [0; 16];
+            let mut nparams: usize = 0;
+            let mut expanded = true;
+            let mut ok = true;
+            let mut need_lsb = false;
+            let mut has_clz = false;
+            let mut scans: [u32; 32] = [0; 32];
+            let mut nscans: usize = 0;
+            let mut cmps: [u32; 32] = [0; 32];
+            let mut cmp_vals: [Value; 32] = [VNONE; 32];
+            let mut ncmps: usize = 0;
+            for _ in 0..24 {
+                if !expanded || !ok {
+                    break;
+                }
+                expanded = false;
+                nscans = 0;
+                ncmps = 0;
+                for j in 0..ni as u32 {
+                    if vals[0..nvals].contains(&j) || subs[0..nsubs].contains(&j) {
+                        continue;
+                    }
+                    let u = b.insts[j as usize];
+                    lv::uses_edges(b, u, &mut self.uses);
+                    let mut reads = false;
+                    for q in 0..self.uses.len() {
+                        if vals[0..nvals].contains(&self.uses[q]) {
+                            reads = true;
+                            break;
+                        }
+                    }
+                    if !reads {
+                        continue;
+                    }
+                    if u.op == O_JMP || u.op == O_BR || u.op == O_SWITCH {
+                        if u.op == O_BR && vals[0..nvals].contains(&u.a) || u.op == O_SWITCH && vals[0..nvals].contains(
+                            &u.a,
+                        ) {
+                            ok = false;
+                            break;
+                        }
+                        let nec = edge_count(u);
+                        let mut added_p = false;
+                        for ei in 0..nec {
+                            let ed = edge_of(b, u, ei);
+                            let tb = b.pool[ed as usize];
+                            let na = b.edge_nargs(ed);
+                            for q in 0..na {
+                                let av = b.edge_arg(ed, q);
+                                if !vals[0..nvals].contains(&av) {
+                                    continue;
+                                }
+                                let pv = VPARAM | b.blocks[tb as usize].param_start + q;
+                                if b.params[(pv & ~VPARAM) as usize] != T_I64 {
+                                    ok = false;
+                                    break;
+                                }
+                                if !vals[0..nvals].contains(&pv) {
+                                    if nvals >= 32 || nparams >= 16 {
+                                        ok = false;
+                                        break;
+                                    }
+                                    vals[nvals] = pv;
+                                    val_src[nvals] = VNONE;
+                                    val_kind[nvals] = 3;
+                                    nvals += 1;
+                                    param_blks[nparams] = tb;
+                                    param_slots[nparams] = q;
+                                    nparams += 1;
+                                    added_p = true;
+                                }
+                            }
+                            if !ok {
+                                break;
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                        if added_p {
+                            expanded = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if u.op == O_ZEXT || u.op == O_TRUNC && type_bits(u.ty, pk.ptr_bytes) >= n {
+                        if nvals >= 32 {
+                            ok = false;
+                            break;
+                        }
+                        vals[nvals] = j;
+                        val_src[nvals] = u.a;
+                        val_kind[nvals] = 1;
+                        nvals += 1;
+                        expanded = true;
+                        break;
+                    }
+                    if u.op == O_ICMP && (u.aux == C_EQ || u.aux == C_NE) {
+                        let a_in = vals[0..nvals].contains(&u.a);
+                        let other = ast::pick(a_in, u.b, u.a);
+                        if !vals[0..nvals].contains(&other) && int_bits(b, other) == Some(0) && ncmps < 32 {
+                            cmps[ncmps] = j;
+                            cmp_vals[ncmps] = ast::pick(a_in, u.a, u.b);
+                            ncmps += 1;
+                            continue;
+                        }
+                    }
+                    if u.op == O_CTZ && (u.aux & CNT_NONZERO) != 0 && is_int(u.ty) && u.ty != T_I128 && vals[0..nvals].contains(
+                        &u.a,
+                    ) && nscans < 32 {
+                        scans[nscans] = j;
+                        nscans += 1;
+                        continue;
+                    }
+                    if u.op == O_CLZ && is_int(u.ty) && u.ty != T_I128 && vals[0..nvals].contains(&u.a) && nscans < 32 {
+                        has_clz = true;
+                        scans[nscans] = j;
+                        nscans += 1;
+                        continue;
+                    }
+                    // `x & (x - 1)` clear-LSB step on `T_I64` (requires `u` to be the sole `sub(x, 1)` or
+                    // `add(x, -1)` paired with an `and(x, u)`).
+                    if u.ty == T_I64 && (u.op == O_SUB && int_bits(b, u.b) == Some(1) && vals[0..nvals].contains(&u.a) || u.op == O_ADD && vals[0..nvals].contains(
+                        &u.a,
+                    ) && int_bits(b, u.b) == Some(u64::MAX)) {
+                        let x = u.a;
+                        let mut sole_and: u32 = NONE;
+                        let mut sub_ok = true;
+                        for r in 0..ni as u32 {
+                            let ru = b.insts[r as usize];
+                            lv::uses_edges(b, ru, &mut self.uses);
+                            let mut uses_sub = false;
+                            for q in 0..self.uses.len() {
+                                if self.uses[q] == j {
+                                    uses_sub = true;
+                                    break;
+                                }
+                            }
+                            if !uses_sub {
+                                continue;
+                            }
+                            if sole_and == NONE && ru.op == O_AND && ru.ty == T_I64 && (ru.a == x && ru.b == j || ru.b == x && ru.a == j) {
+                                sole_and = r;
+                            } else {
+                                sub_ok = false;
+                                break;
+                            }
+                        }
+                        if sub_ok && sole_and != NONE && !vals[0..nvals].contains(&sole_and) && nsubs < 16 && nvals < 32 {
+                            subs[nsubs] = j;
+                            sub_and[nsubs] = sole_and;
+                            nsubs += 1;
+                            vals[nvals] = sole_and;
+                            val_src[nvals] = x;
+                            val_kind[nvals] = 2;
+                            nvals += 1;
+                            need_lsb = true;
+                            expanded = true;
+                            break;
+                        }
+                    }
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok || expanded || nscans == 0 || need_lsb && has_clz {
+                continue;
+            }
+            // Verify every collected block param receives ONLY values from `vals` on all incoming edges.
+            for pi in 0..nparams {
+                let tb = param_blks[pi];
+                let slot = param_slots[pi];
+                for j in 0..ni as u32 {
+                    let u = b.insts[j as usize];
+                    if u.op != O_JMP && u.op != O_BR && u.op != O_SWITCH {
+                        continue;
+                    }
+                    let nec = edge_count(u);
+                    for ei in 0..nec {
+                        let ed = edge_of(b, u, ei);
+                        if b.pool[ed as usize] == tb {
+                            let av = b.edge_arg(ed, slot);
+                            if !vals[0..nvals].contains(&av) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let mk_blk = self.blk_of[m as usize];
+            let mk = if mc.is_some() {
+                let (c, p, q) = mc.unwrap();
+                self.before(b, mk_blk, m, Inst { op: O_VCMP, ty: mt, aux: c, a: p, b: q, c: VNONE })
+            } else {
+                raw_mk
+            };
+            // Pack lane mask `mk` into 64 bits (`64 / n` bits per lane).
+            let packed = if nb == 8 {
+                mk
+            } else if eb == 1 {
+                let v8h = vec_type(T_I16, 8);
+                let v8b = vec_type(T_I8, 8);
+                let bc = self.before(b, mk_blk, m, Inst { op: O_BITCAST, ty: v8h, aux: 0, a: mk, b: VNONE, c: VNONE });
+                let c4 = self.before(b, mk_blk, m, iconst(T_I16, 4));
+                let s4 = self.before(b, mk_blk, m, Inst { op: O_SPLAT, ty: v8h, aux: 0, a: c4, b: VNONE, c: VNONE });
+                let sh = self.before(b, mk_blk, m, Inst { op: O_LSHR, ty: v8h, aux: 0, a: bc, b: s4, c: VNONE });
+                self.before(b, mk_blk, m, Inst { op: O_TRUNC, ty: v8b, aux: 0, a: sh, b: VNONE, c: VNONE })
+            } else {
+                let nt = vec_type(int_type(eb / 2), n);
+                self.before(b, mk_blk, m, Inst { op: O_TRUNC, ty: nt, aux: 0, a: mk, b: VNONE, c: VNONE })
+            };
+            let raw64 = self.before(
+                b,
+                mk_blk,
+                m,
+                Inst { op: O_BITCAST, ty: T_I64, aux: 0, a: packed, b: VNONE, c: VNONE },
+            );
+            let bits64 = if need_lsb {
+                let lsb_mask = if n == 16 {
+                    0x1111111111111111u64
+                } else if n == 8 {
+                    0x0101010101010101u64
+                } else if n == 4 {
+                    0x0001000100010001u64
+                } else {
+                    0x0000000100000001u64
+                };
+                let lmc = self.before(b, mk_blk, m, iconst(T_I64, lsb_mask));
+                self.before(b, mk_blk, m, Inst { op: O_AND, ty: T_I64, aux: 0, a: raw64, b: lmc, c: VNONE })
+            } else {
+                raw64
+            };
+            // Map each value in `vals` to its `T_I64` packed-mask replacement (ordered by discovery).
+            let mut val_rep: [Value; 32] = [VNONE; 32];
+            for vi in 0..nvals {
+                let k = val_kind[vi];
+                if k == 0 {
+                    val_rep[vi] = bits64;
+                } else if k == 1 {
+                    let src = val_src[vi];
+                    let mut rep = bits64;
+                    for si in 0..vi {
+                        if vals[si] == src {
+                            rep = val_rep[si];
+                            break;
+                        }
+                    }
+                    val_rep[vi] = rep;
+                } else {
+                    val_rep[vi] = vals[vi];
+                }
+            }
+            let z64 = self.before(b, mk_blk, m, iconst(T_I64, 0));
+            let shift = (64 / n).trailing_zeros() as u64;
+            let shc = self.before(b, mk_blk, m, iconst(T_I64, shift));
+            // Rewrite `sub`/`and` operands to point to the `T_I64` mapped values and drop nowrap flags.
+            for si in 0..nsubs {
+                let sj = subs[si];
+                let aj = sub_and[si];
+                let mut x = b.insts[sj as usize].a;
+                for vi in 0..nvals {
+                    if vals[vi] == x {
+                        x = val_rep[vi];
+                        break;
+                    }
+                }
+                let su = b.insts[sj as usize];
+                b.insts[sj as usize] = Inst { op: su.op, ty: T_I64, aux: 0, a: x, b: su.b, c: VNONE };
+                let au = b.insts[aj as usize];
+                let na = ast::pick(au.a == sj, sj, x);
+                let nb2 = ast::pick(au.b == sj, sj, x);
+                b.insts[aj as usize] = Inst { op: O_AND, ty: T_I64, aux: 0, a: na, b: nb2, c: VNONE };
+            }
+            // Rewrite edge arguments targeting collected block params to their `T_I64` replacements.
+            for pi in 0..nparams {
+                let tb = param_blks[pi];
+                let slot = param_slots[pi];
+                for j in 0..ni as u32 {
+                    let u = b.insts[j as usize];
+                    if u.op != O_JMP && u.op != O_BR && u.op != O_SWITCH {
+                        continue;
+                    }
+                    let nec = edge_count(u);
+                    for ei in 0..nec {
+                        let ed = edge_of(b, u, ei);
+                        if b.pool[ed as usize] == tb {
+                            let av = b.edge_arg(ed, slot);
+                            for vi in 0..nvals {
+                                if vals[vi] == av {
+                                    b.pool[(ed + 2 + slot) as usize] = val_rep[vi];
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for ci in 0..ncmps {
+                let u = cmps[ci];
+                let ui = b.insts[u as usize];
+                let mut cv = cmp_vals[ci];
+                for vi in 0..nvals {
+                    if vals[vi] == cv {
+                        cv = val_rep[vi];
+                        break;
+                    }
+                }
+                b.insts[u as usize] = Inst { op: O_ICMP, ty: ui.ty, aux: ui.aux, a: cv, b: z64, c: VNONE };
+            }
+            for si in 0..nscans {
+                let u = scans[si];
+                let ui = b.insts[u as usize];
+                let ub = self.blk_of[u as usize];
+                let mut sv = ui.a;
+                for vi in 0..nvals {
+                    if vals[vi] == sv {
+                        sv = val_rep[vi];
+                        break;
+                    }
+                }
+                let c64 = self.before(b, ub, u, Inst { op: ui.op, ty: T_I64, aux: ui.aux, a: sv, b: VNONE, c: VNONE });
+                if ui.op == O_CTZ {
+                    if ui.ty == T_I64 {
+                        b.insts[u as usize] = Inst { op: O_LSHR, ty: T_I64, aux: 0, a: c64, b: shc, c: VNONE };
+                    } else {
+                        let r64 = self.before(
+                            b,
+                            ub,
+                            u,
+                            Inst { op: O_LSHR, ty: T_I64, aux: 0, a: c64, b: shc, c: VNONE },
+                        );
+                        b.insts[u as usize] = Inst { op: O_TRUNC, ty: ui.ty, aux: 0, a: r64, b: VNONE, c: VNONE };
+                    }
+                } else {
+                    let bias = type_bits(ui.ty, pk.ptr_bytes) - n;
+                    if ui.ty == T_I64 && bias == 0 {
+                        b.insts[u as usize] = Inst { op: O_LSHR, ty: T_I64, aux: 0, a: c64, b: shc, c: VNONE };
+                    } else if ui.ty == T_I64 {
+                        let shv = self.before(
+                            b,
+                            ub,
+                            u,
+                            Inst { op: O_LSHR, ty: T_I64, aux: 0, a: c64, b: shc, c: VNONE },
+                        );
+                        let bv = self.before(b, ub, u, iconst(T_I64, bias));
+                        b.insts[u as usize] = Inst { op: O_ADD, ty: T_I64, aux: 0, a: shv, b: bv, c: VNONE };
+                    } else {
+                        let shv = self.before(
+                            b,
+                            ub,
+                            u,
+                            Inst { op: O_LSHR, ty: T_I64, aux: 0, a: c64, b: shc, c: VNONE },
+                        );
+                        let res64 = if bias == 0 {
+                            shv
+                        } else {
+                            let bv = self.before(b, ub, u, iconst(T_I64, bias));
+                            self.before(b, ub, u, Inst { op: O_ADD, ty: T_I64, aux: 0, a: shv, b: bv, c: VNONE })
+                        };
+                        b.insts[u as usize] = Inst { op: O_TRUNC, ty: ui.ty, aux: 0, a: res64, b: VNONE, c: VNONE };
+                    }
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            self.rebuild(pk, b);
+        }
+        return changed;
+    }
+
     // Mask bits `t` (instruction `i` of block `k`) of a lane-wise comparison (`mask_cmp`), on a target that
     // makes a comparison's bits in no shorter operation (`Package.cmp_bits`): the comparison's lane mask
     // (`O_VCMP`), widened until each lane holds its bit (`mask_width`; at most 64 bytes), ANDed with each
@@ -24536,7 +25112,7 @@ extend Opt {
         while 8 * w < n && w < 8 {
             w *= 2;
         }
-        if 8 * w < n || n * w > 64 || n * w % 8 != 0 || type_bits(t.ty, 8) < n {
+        if 8 * w < n || n * w > 64 || n * w % 8 != 0 || type_bits(t.ty, 8) < n || type_bytes(tp, 8) == 16 && n * w > 16 {
             return false;
         }
         let wt = vec_type(int_type(w), n);
@@ -25721,19 +26297,118 @@ extend Opt {
         return true;
     }
 
-    // `or` `i` of block `k` that assembles a little-endian word from its bytes (`b0 | b1 << 8 | ...`, each
-    // the zero extension of a byte load, of consecutive bytes from one address): one load of the word,
-    // unaligned, when the byte loads are in the block and nothing between the first and `i` writes; a
-    // big-endian word (`b0 << 24 | ... | b3`) the load's bytes reversed (`Package.bswap`). Every native
-    // target is little-endian. Whether it did.
+    // Decompose a load address `(ptr, disp)` into `(base, didx, dscale, total_off, dyn_ptr)` by peeling
+    // up to 4 `O_PTRADD` layers (`a + b * scale + c`) where `b` is absent, a constant, a dynamic value,
+    // or pointer-width `O_ADD`/`O_SUB` of a dynamic value and a constant. `dyn_ptr` records an existing
+    // `O_PTRADD(base, didx * dscale + 0)` when directly observed, else `VNONE`.
+    const fn load_addr_key(self: &Self, pk: &Package, b: &Body, ptr: Value, disp: i64) (Value, Value, u16, i64, Value) {
+        let mut base = self.val(ptr);
+        let mut didx = VNONE;
+        let mut dscale: u16 = 0;
+        let mut off = disp;
+        let mut dyn_ptr = VNONE;
+        let pb = pk.ptr_bytes;
+        for _ in 0..4 {
+            if (base & (VPARAM | VFLAG)) != 0 || base == VNONE {
+                break;
+            }
+            let p = b.insts[base as usize];
+            if p.op != O_PTRADD {
+                break;
+            }
+            let pc: i64 = p.c as i32;
+            if p.b == VNONE {
+                if pc < -0x40000000 || pc > 0x3FFFFFFF {
+                    break;
+                }
+                off += pc;
+                base = self.val(p.a);
+                continue;
+            }
+            let sc = scale_of(p);
+            if sc == 0 {
+                if pc < -0x40000000 || pc > 0x3FFFFFFF {
+                    break;
+                }
+                off += pc;
+                base = self.val(p.a);
+                continue;
+            }
+            let idx = self.val(p.b);
+            if let Some(c) = int_bits(b, idx) {
+                let cv = c as i64;
+                if cv < -0x100000 || cv > 0x100000 || pc < -0x40000000 || pc > 0x3FFFFFFF {
+                    break;
+                }
+                off += cv * sc as i64 + pc;
+                base = self.val(p.a);
+                continue;
+            }
+            if didx != VNONE || pc < -0x40000000 || pc > 0x3FFFFFFF {
+                break;
+            }
+            if (idx & (VPARAM | VFLAG)) == 0 && idx != VNONE {
+                let ai = b.insts[idx as usize];
+                if (ai.op == O_ADD || ai.op == O_SUB) && is_int(ai.ty) && type_bytes(ai.ty, pb) == pb {
+                    if let Some(c) = int_bits(b, ai.b) {
+                        let cv = c as i64;
+                        if cv >= -0x100000 && cv <= 0x100000 {
+                            didx = self.val(ai.a);
+                            dscale = sc as u16;
+                            off += ast::pick(ai.op == O_ADD, cv, -cv) * sc as i64 + pc;
+                            base = self.val(p.a);
+                            continue;
+                        }
+                    } else {
+                        if ai.op == O_ADD {
+                            if let Some(c) = int_bits(b, ai.a) {
+                                let cv = c as i64;
+                                if cv >= -0x100000 && cv <= 0x100000 {
+                                    didx = self.val(ai.b);
+                                    dscale = sc as u16;
+                                    off += cv * sc as i64 + pc;
+                                    base = self.val(p.a);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if p.c == 0 {
+                dyn_ptr = base;
+            }
+            didx = idx;
+            dscale = sc as u16;
+            off += pc;
+            base = self.val(p.a);
+        }
+        return base, didx, dscale, off, dyn_ptr;
+    }
+
+    // `or` or `add` `i` of block `k` that assembles a little-endian word from its bytes (`b0 | b1 << 8 | ...`
+    // or `b0 + (b1 << 8) + ...`, each the zero extension of a byte load, of consecutive bytes from one
+    // base+optional dynamic index): one load of the word, unaligned, when the byte loads are in the block
+    // and nothing between the first and `i` writes; a big-endian word (`b0 << 24 | ... | b3`) the load's
+    // bytes reversed (`Package.bswap`). Every native target is little-endian. Whether it did.
     fn combine_loads(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         let n = type_bytes(t.ty, pk.ptr_bytes);
-        if t.op != O_OR || !is_int(t.ty) || n != 2 && n != 4 && n != 8 {
+        if t.op != O_OR && t.op != O_ADD || !is_int(t.ty) || n != 2 && n != 4 && n != 8 {
             return false;
         }
-        // Two adjacent half-width loads (`zext(load(p)) | (zext(load(p + n/2)) << 4*n)`): one wide load.
-        if n == 4 || n == 8 {
+        let ra = self.val(t.a);
+        let rb = self.val(t.b);
+        if (ra & (VPARAM | VFLAG)) != 0 || (rb & (VPARAM | VFLAG)) != 0 || ra == VNONE || rb == VNONE {
+            return false;
+        }
+        let opa = b.insts[ra as usize].op;
+        let opb = b.insts[rb as usize].op;
+        if opa != O_SHL && opa != O_ZEXT && opa != O_OR && opa != O_ADD || opb != O_SHL && opb != O_ZEXT && opb != O_OR && opb != O_ADD {
+            return false;
+        }
+        // Two adjacent half-width loads (`zext(load(p)) |/+ (zext(load(p + n/2)) << 4*n)`): one wide load.
+        if (n == 4 || n == 8) && (opa == O_ZEXT && opb == O_SHL || opb == O_ZEXT && opa == O_SHL) {
             let hty = ast::pick(n == 8, T_I32, T_I16);
             let hsh = (n * 4) as u64;
             let hb = (n / 2) as i64;
@@ -25763,7 +26438,12 @@ extend Opt {
                 }
                 let l0 = b.insts[lv0 as usize];
                 let l1 = b.insts[lv1 as usize];
-                if l0.op != O_LOAD || l1.op != O_LOAD || l0.ty != hty || l1.ty != hty || ((l0.aux | l1.aux) & (MEM_VOLATILE | MEM_BLOCK)) != 0 || l0.a != l1.a || (l1.c as i32) as i64 != (l0.c as i32) as i64 + hb {
+                if l0.op != O_LOAD || l1.op != O_LOAD || l0.ty != hty || l1.ty != hty || ((l0.aux | l1.aux) & (MEM_VOLATILE | MEM_BLOCK)) != 0 {
+                    continue;
+                }
+                let (b0, d0, s0, o0, dp0) = self.load_addr_key(pk, b, l0.a, l0.c as i32);
+                let (b1, d1, s1, o1, dp1) = self.load_addr_key(pk, b, l1.a, l1.c as i32);
+                if b0 != b1 || d0 != d1 || s0 != s1 || o1 != o0 + hb || o0 < -0x80000000 || o0 > 0x7FFFFFFF {
                     continue;
                 }
                 let first = ast::pick(lv0 < lv1, lv0, lv1);
@@ -25776,7 +26456,16 @@ extend Opt {
                 }
                 if clean {
                     let al = (l0.aux & 15).min(n.trailing_zeros() as u16);
-                    b.insts[i as usize] = Inst { op: O_LOAD, ty: t.ty, aux: al, a: l0.a, b: VNONE, c: l0.c };
+                    let addr = if d0 == VNONE {
+                        b0
+                    } else if dp0 != VNONE {
+                        dp0
+                    } else if dp1 != VNONE {
+                        dp1
+                    } else {
+                        self.before(b, k, i, Inst { op: O_PTRADD, ty: T_PTR, aux: s0, a: b0, b: d0, c: 0 })
+                    };
+                    b.insts[i as usize] = Inst { op: O_LOAD, ty: t.ty, aux: al, a: addr, b: VNONE, c: o0 as u32 };
                     return true;
                 }
             }
@@ -25787,6 +26476,9 @@ extend Opt {
         let mut sp: usize = 2;
         let mut seen: u32 = 0;
         let mut base = VNONE;
+        let mut didx = VNONE;
+        let mut dscale: u16 = 0;
+        let mut dyn_ptr = VNONE;
         let mut boff: i64 = 0;
         let mut roff: i64 = 0;
         let mut fwd = true;
@@ -25803,7 +26495,7 @@ extend Opt {
                 return false;
             }
             let x = b.insts[v as usize];
-            if x.op == O_OR && x.ty == t.ty {
+            if (x.op == O_OR || x.op == O_ADD) && x.ty == t.ty {
                 if sp + 2 > 16 {
                     return false;
                 }
@@ -25831,18 +26523,24 @@ extend Opt {
             }
             let l = b.insts[lv as usize];
             let j = sh / 8;
-            if l.op != O_LOAD || l.ty != T_I8 || (l.aux & MEM_VOLATILE) != 0 || sh % 8 != 0 || j >= n as u64 || (seen >> j as u32 & 1) != 0 || self.blk_of[lv as usize] != k || self.moved[lv as usize] {
+            if l.op != O_LOAD || l.ty != T_I8 || (l.aux & (MEM_VOLATILE | MEM_BLOCK)) != 0 || sh % 8 != 0 || j >= n as u64 || (seen >> j as u32 & 1) != 0 || self.blk_of[lv as usize] != k || self.moved[lv as usize] {
                 return false;
             }
             seen |= 1u32 << j as u32;
-            let o = (l.c as i32) as i64 - j as i64;
-            let ro = (l.c as i32) as i64 + j as i64 - (n - 1) as i64;
+            let (lb, ld_idx, ld_sc, loff, ldp) = self.load_addr_key(pk, b, l.a, l.c as i32);
+            let o = loff - j as i64;
+            let ro = loff + j as i64 - (n - 1) as i64;
             if base == VNONE {
-                base = l.a;
+                base = lb;
+                didx = ld_idx;
+                dscale = ld_sc;
+                dyn_ptr = ldp;
                 boff = o;
                 roff = ro;
-            } else if l.a != base {
+            } else if lb != base || ld_idx != didx || ld_sc != dscale {
                 return false;
+            } else if dyn_ptr == VNONE && ldp != VNONE {
+                dyn_ptr = ldp;
             }
             fwd = fwd && o == boff;
             rev = rev && ro == roff;
@@ -25862,7 +26560,14 @@ extend Opt {
                 return false;
             }
         }
-        let ld = Inst { op: O_LOAD, ty: t.ty, aux: 0, a: base, b: VNONE, c: off as u32 };
+        let addr = if didx == VNONE {
+            base
+        } else if dyn_ptr != VNONE {
+            dyn_ptr
+        } else {
+            self.before(b, k, i, Inst { op: O_PTRADD, ty: T_PTR, aux: dscale, a: base, b: didx, c: 0 })
+        };
+        let ld = Inst { op: O_LOAD, ty: t.ty, aux: 0, a: addr, b: VNONE, c: off as u32 };
         if fwd {
             b.insts[i as usize] = ld;
             return true;
@@ -27235,7 +27940,7 @@ extend Opt {
         let mut sz: u64 = 0;
         let mut al: u64 = 16;
         let mut zero = false;
-        if (nm == "malloc" || nm == "sc_lk_malloc") && t.aux == 1 {
+        if (nm == "malloc" || nm == "sc_lk_malloc") && t.aux == 1 || nm == "sc_lk_malloc_idx" && t.aux == 2 {
             if let Some(n) = int_bits(b, b.pool[t.c as usize]) {
                 sz = n;
             }
@@ -27567,7 +28272,7 @@ extend Opt {
         } else {
             raw
         };
-        if (nm == "malloc" || nm == "sc_lk_malloc") && t.aux == 1 {
+        if (nm == "malloc" || nm == "sc_lk_malloc") && t.aux == 1 || nm == "sc_lk_malloc_idx" && t.aux == 2 {
             return b.pool[t.c as usize];
         }
         if (nm == "realloc" || nm == "sc_lk_realloc") && t.aux == 2 && int_bits(b, b.pool[t.c as usize]) == Some(0u64) {
@@ -44410,20 +45115,21 @@ fn drop_params(b: &mut Body, mask: u64, cs: &Vector<Inst>) {
         b.rels = rls;
     }
     if b.field_ranges.len() != 0 {
-        let mut frs = Vector::<u64>::with_capacity(b.field_ranges.len());
+        let mut w: usize = 0;
         for x in 0..b.field_ranges.len() / 3 {
             let head = b.field_ranges[3 * x];
             let q = head >> 40;
             if q >= 64 || (mask >> q & 1) == 0 {
-                frs.push(below(q) << 40 | head & 0xFFFFFFFFFFu64);
-                frs.push(b.field_ranges[3 * x + 1]);
-                frs.push(b.field_ranges[3 * x + 2]);
+                b.field_ranges[w] = below(q) << 40 | head & 0xFFFFFFFFFFu64;
+                b.field_ranges[w + 1] = b.field_ranges[3 * x + 1];
+                b.field_ranges[w + 2] = b.field_ranges[3 * x + 2];
+                w += 3;
             }
         }
-        b.field_ranges = frs;
+        b.field_ranges.truncate(w);
     }
     if b.field_rels.len() != 0 {
-        let mut frls = Vector::<u64>::with_capacity(b.field_rels.len());
+        let mut w: usize = 0;
         for x in 0..b.field_rels.len() / 2 {
             let w0 = b.field_rels[2 * x];
             let w1 = b.field_rels[2 * x + 1];
@@ -44436,11 +45142,12 @@ fn drop_params(b: &mut Body, mask: u64, cs: &Vector<Inst>) {
             if (r1 || q1 >= 64 || (mask >> q1 & 1) == 0) && (r2 || q2 >= 64 || (mask >> q2 & 1) == 0) {
                 let nq1 = ast::pick(r1, FREL_RET, below(q1));
                 let nq2 = ast::pick(r2, FREL_RET, below(q2));
-                frls.push(w0 & ~(FREL_K_MASK << FREL_K_SHIFT) | nq1 << FREL_K_SHIFT);
-                frls.push(w1 & ~(FREL_K_MASK << FREL_K_SHIFT) | nq2 << FREL_K_SHIFT);
+                b.field_rels[w] = w0 & ~(FREL_K_MASK << FREL_K_SHIFT) | nq1 << FREL_K_SHIFT;
+                b.field_rels[w + 1] = w1 & ~(FREL_K_MASK << FREL_K_SHIFT) | nq2 << FREL_K_SHIFT;
+                w += 2;
             }
         }
-        b.field_rels = frls;
+        b.field_rels.truncate(w);
     }
 }
 
@@ -44699,20 +45406,21 @@ fn strip_dead_params(b: &mut Body, mask: u64) {
         b.rels = rls;
     }
     if b.field_ranges.len() != 0 {
-        let mut frs = Vector::<u64>::with_capacity(b.field_ranges.len());
+        let mut w: usize = 0;
         for x in 0..b.field_ranges.len() / 3 {
             let head = b.field_ranges[3 * x];
             let q = head >> 40;
             if q >= 64 || (mask >> q & 1) == 0 {
-                frs.push(below(q) << 40 | head & 0xFFFFFFFFFFu64);
-                frs.push(b.field_ranges[3 * x + 1]);
-                frs.push(b.field_ranges[3 * x + 2]);
+                b.field_ranges[w] = below(q) << 40 | head & 0xFFFFFFFFFFu64;
+                b.field_ranges[w + 1] = b.field_ranges[3 * x + 1];
+                b.field_ranges[w + 2] = b.field_ranges[3 * x + 2];
+                w += 3;
             }
         }
-        b.field_ranges = frs;
+        b.field_ranges.truncate(w);
     }
     if b.field_rels.len() != 0 {
-        let mut frls = Vector::<u64>::with_capacity(b.field_rels.len());
+        let mut w: usize = 0;
         for x in 0..b.field_rels.len() / 2 {
             let w0 = b.field_rels[2 * x];
             let w1 = b.field_rels[2 * x + 1];
@@ -44725,11 +45433,12 @@ fn strip_dead_params(b: &mut Body, mask: u64) {
             if (r1 || q1 >= 64 || (mask >> q1 & 1) == 0) && (r2 || q2 >= 64 || (mask >> q2 & 1) == 0) {
                 let nq1 = ast::pick(r1, FREL_RET, below(q1));
                 let nq2 = ast::pick(r2, FREL_RET, below(q2));
-                frls.push(w0 & ~(FREL_K_MASK << FREL_K_SHIFT) | nq1 << FREL_K_SHIFT);
-                frls.push(w1 & ~(FREL_K_MASK << FREL_K_SHIFT) | nq2 << FREL_K_SHIFT);
+                b.field_rels[w] = w0 & ~(FREL_K_MASK << FREL_K_SHIFT) | nq1 << FREL_K_SHIFT;
+                b.field_rels[w + 1] = w1 & ~(FREL_K_MASK << FREL_K_SHIFT) | nq2 << FREL_K_SHIFT;
+                w += 2;
             }
         }
-        b.field_rels = frls;
+        b.field_rels.truncate(w);
     }
 }
 

@@ -4499,7 +4499,7 @@ extend Gen {
         let b = self.cr.b();
         self.cr.lv.fold_max = 16;
         self.cr.lv.three = true;
-        self.cr.lv.fold_ops = lv::FOLD_CMP | lv::FOLD_TST | lv::FOLD_MADD | lv::FOLD_UBFX | lv::FOLD_ROT | lv::FOLD_ROT_NARROW | lv::FOLD_CCMP | lv::FOLD_SHAMT | lv::FOLD_SHAMT_EXT | lv::FOLD_CSEL | lv::FOLD_MULL | lv::FOLD_SHOP | lv::FOLD_FCMP | lv::FOLD_NOT | lv::FOLD_XBFX | lv::FOLD_BFI | lv::FOLD_XIDX | lv::FOLD_VMLA | lv::FOLD_VWADD | lv::FOLD_VSHIMM_ALL | lv::FOLD_TRUNC | lv::FOLD_TRUNC_ONCE | lv::FOLD_ADC | lv::FOLD_PAIR | lv::FOLD_LANE | lv::FOLD_LANE0 | lv::FOLD_LANE_MUL | lv::FOLD_ZSHL | lv::FOLD_LANE_PAIR | lv::FOLD_XUSE | lv::FOLD_VIEW | lv::FOLD_FJOIN | lv::FOLD_LD3 | lv::FOLD_PRED | lv::FOLD_RMW | lv::FOLD_ANY_BITS;
+        self.cr.lv.fold_ops = lv::FOLD_CMP | lv::FOLD_TST | lv::FOLD_MADD | lv::FOLD_UBFX | lv::FOLD_ROT | lv::FOLD_ROT_NARROW | lv::FOLD_CCMP | lv::FOLD_SHAMT | lv::FOLD_SHAMT_EXT | lv::FOLD_CSEL | lv::FOLD_MULL | lv::FOLD_SHOP | lv::FOLD_FCMP | lv::FOLD_NOT | lv::FOLD_XBFX | lv::FOLD_BFI | lv::FOLD_XIDX | lv::FOLD_VMLA | lv::FOLD_VWADD | lv::FOLD_VSHIMM_ALL | lv::FOLD_TRUNC | lv::FOLD_TRUNC_ONCE | lv::FOLD_ADC | lv::FOLD_PAIR | lv::FOLD_LANE | lv::FOLD_LANE0 | lv::FOLD_LANE_MUL | lv::FOLD_ZSHL | lv::FOLD_LANE_PAIR | lv::FOLD_XUSE | lv::FOLD_VIEW | lv::FOLD_FJOIN | lv::FOLD_LD3 | lv::FOLD_PRED | lv::FOLD_RMW | lv::FOLD_ANY | lv::FOLD_ANY_BITS;
         self.cr.lv.rmw_sym_inc = true;
         self.cr.lv.pred_all = self.cpu().vpred;
         self.cr.lv.ext_args = self.apple;
@@ -16208,14 +16208,11 @@ extend Gen {
         self.lane_bits(w, eb, q);
         self.emit(a::v3op(q, a::V3_AND, 0, mv, mv, wv));
         if n == 16 {
-            // EXT w, m, m, #8; ADDV of each half's bytes.
-            self.emit(0x6E004000 | mv << 16 | mv << 5 | wv);
-            self.emit(0x0E31B800 | mv << 5 | mv);
-            self.emit(0x0E31B800 | wv << 5 | wv);
-            let hi = self.tmp(false);
-            self.emit(a::fmov_gv(false, false, mk, mv));
-            self.emit(a::fmov_gv(false, false, hi, wv));
-            self.emit(a::logic_reg(true, 1, false, mk, mk, hi, 0, 8));
+            // Three pairwise byte adds collapse lanes 0..7 into byte 0 and 8..15 into byte 1; UMOV.H reads both.
+            self.emit(0x4E20BC00 | mv << 16 | mv << 5 | mv);
+            self.emit(0x4E20BC00 | mv << 16 | mv << 5 | mv);
+            self.emit(0x4E20BC00 | mv << 16 | mv << 5 | mv);
+            self.emit(0x0E023C00 | mv << 5 | mk as u32);
             return;
         }
         if n == 2 && eb == 8 {
@@ -16659,6 +16656,15 @@ extend Gen {
         let op = t.op;
         let fl = lane_type(self.cr.vt(t.a));
         let tl = lane_type(t.ty);
+        if op == O_TRUNC && (t.a & (VPARAM | VFLAG)) == 0 && self.cr.lv.pfold[t.a as usize] && self.cr.b().insts[t.a as usize].op == O_LSHR {
+            let sh = self.cr.b().insts[t.a as usize];
+            let k = self.cr.lv.vshimm(self.cr.b(), sh);
+            let tb = type_bytes(tl, 8);
+            let rx = (self.vec_use(sh.a, V0 + 30) - V0) as u32;
+            let rd = (self.vec_def(i) - V0) as u32;
+            self.emit(0x0F008400u32 | tb * 16 - k << 16 | rx << 5 | rd);
+            return;
+        }
         let w = neon_conv(op, fl, tl);
         if w != NONE {
             // The forms between widths read or write the low 8 bytes (Q = 0).
@@ -17329,9 +17335,14 @@ extend Gen {
     // has no 2S form), is their unsigned maximum: one UMAXV into v31 (v30), then FMOV.
     fn reduce_bits(self: &mut Self, i: u32, c: u8, v: Value, eb: u32, nb: u32) {
         let s = (self.vec_use(v, V0 + 31) - V0) as u32;
-        if c == core::SIMD_REDUCE_OR && eb <= 4 && nb / eb > 2 && lane_mask(self.cr.b(), v, lv::MASK_DEPTH) {
+        if (c == core::SIMD_REDUCE_OR || c == core::SIMD_REDUCE_AND) && eb <= 4 && nb / eb > 2 && lane_mask(
+            self.cr.b(),
+            v,
+            lv::MASK_DEPTH,
+        ) {
             let tv: u32 = ast::pick(s == 31, 30, 31);
-            self.emit(0x2E30A800 | (nb == 16) as u32 << 30 | eb.trailing_zeros() as u32 << 22 | s << 5 | tv);
+            let base: u32 = ast::pick(c == core::SIMD_REDUCE_OR, 0x2E30A800, 0x2E31A800);
+            self.emit(base | (nb == 16) as u32 << 30 | eb.trailing_zeros() as u32 << 22 | s << 5 | tv);
             let rd = self.def(i) as u32;
             self.emit(a::fmov_gv(false, false, rd, tv));
             // FMOV from the lane's S register clears the bits above it.

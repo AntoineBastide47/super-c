@@ -21123,7 +21123,61 @@ fn extract_kept_struct_invs(
             let ib = &keep.kept.at(iku).body;
             if p.modules.at(ib.module as usize).has_ast {
                 let ia = p.module_ast_const(ib.module);
-                ir_ct::extract_struct_inv(&mut facts, ib, ia);
+                let mut div_fns = Vector::<(NodeId, u64, u32)>::new();
+                for bi in 0..ib.blocks_len() {
+                    let tm = ib.block(bi as u32).term;
+                    if tm.kind != irc::TM_CALL || tm.args_len != 0 || tm.dests_len != 1 || tm.callee.module != ib.module || tm.callee.node == NODE_NONE {
+                        continue;
+                    }
+                    let mut seen = false;
+                    for di in 0..div_fns.len() {
+                        if div_fns[di].0 == tm.callee.node {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if seen {
+                        continue;
+                    }
+                    if let Some(cik) = keep.ix.get(&skey_mix(0, tm.callee.module as u64 << 32 | tm.callee.node as u64)) {
+                        let ciku = (*cik) as usize;
+                        if ciku < keep.kept.len() {
+                            let cb = &keep.kept.at(ciku).body;
+                            let mut stat_consts = Vector::<(u32, u64)>::new();
+                            if p.cir != null {
+                                for li in 0..cb.locals_len() {
+                                    let ld = cb.local(li as u32);
+                                    if ld.storage == irc::LS_STATIC_REF && ld.item.node != NODE_NONE && ld.item.module as usize < p.modules.len() && p.modules.at(
+                                        ld.item.module as usize,
+                                    ).has_ast {
+                                        let cn = p.module_ast_const(ld.item.module).at_const(ld.item.node);
+                                        if cn.kind == NodeKind::NODE_CONST && !cn.as_const_def().is_static_mut && !cn.as_const_def().is_extern {
+                                            let cv = unsafe (*(p.cir as *mut iri::Interp)).eval_const_in(
+                                                ld.item.module,
+                                                ld.item.node,
+                                            );
+                                            if cv.kind == iri::IV_INT && cv.i > 0 {
+                                                stat_consts.push((li as u32, cv.i as u64));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let (ok, num, gp) = ir_ct::spec_fn_const_div_sizeof(cb, ia, &stat_consts);
+                            if ok {
+                                let mut egps = [NODE_NONE; 8];
+                                let neg = ia.fn_enclosing_generics(tm.callee.node, &mut egps);
+                                for gi in 0..neg {
+                                    if egps[gi as usize] == gp {
+                                        div_fns.push((tm.callee.node, num, gi));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ir_ct::extract_struct_inv(&mut facts, ib, ia, &div_fns);
             }
             inv_cache.insert(iku, facts);
         }
@@ -22697,7 +22751,7 @@ pub(package) fn run_package(
     }
     skip_kept_contracts(p, &mut irkeep, p.pat_checks_run());
     if tstat {
-        let (mut nr, mut nrl, mut nnn, mut nfr, mut nfrl) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        let (mut nr, mut nrl, mut nnn, mut nfr, mut nfrl, mut nff) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
         for k in 0..irkeep.kept.len() {
             let b = &irkeep.kept.at(k).body;
             nr += (b.entry_ranges.len() / 3) as u32;
@@ -22705,14 +22759,16 @@ pub(package) fn run_package(
             nnn += b.entry_nonnull.count_ones() as u32;
             nfr += (b.entry_field_ranges.len() / 3) as u32;
             nfrl += b.entry_field_rels.len() as u32;
+            nff += b.field_facts.len() as u32;
         }
         eprint(
-            "contract bridge: {} ranges, {} rels, {} nonnull, {} field_ranges, {} field_rels\n",
+            "contract bridge: {} ranges, {} rels, {} nonnull, {} field_ranges, {} field_rels, {} field_facts\n",
             nr,
             nrl,
             nnn,
             nfr,
             nfrl,
+            nff,
         );
     }
     if cirf != null {

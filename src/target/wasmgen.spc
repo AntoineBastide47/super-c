@@ -8624,6 +8624,19 @@ extend Gen {
             self.put(i);
             return;
         }
+        if c == core::SIMD_REDUCE_AND && type_bytes(self.vt(a), 4) == 16 && self.truth_only(i) && lane_mask(
+            self.b(),
+            a,
+            lv::MASK_DEPTH,
+        ) {
+            self.vget(a);
+            self.sop(0x63 + 0x20 * k as u32);
+            if lt == T_I64 {
+                self.c.op(w::I64_EXTEND_I32_U);
+            }
+            self.put(i);
+            return;
+        }
         let pair = (c == core::SIMD_REDUCE_MIN || c == core::SIMD_REDUCE_MAX) && k == 3;
         let acc = self.tmp(w::V128);
         let s = self.tmp(w::V128);

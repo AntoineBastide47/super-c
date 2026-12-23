@@ -156,6 +156,33 @@ pub unsafe fn sc_bs_cycles_scope() i32 {
     return PERF_SCOPE;
 }
 
+/// Cumulative retired user/kernel instructions of the process, or -1 when unavailable.
+@platform(windows | wasm | macos | ios)
+pub unsafe fn sc_bs_instructions() i64 {
+    return -1;
+}
+
+/// Cumulative retired instructions via Linux `perf_event_open` (`PERF_COUNT_HW_INSTRUCTIONS`),
+/// or -1 when PMU counters are unavailable (containers, `perf_event_paranoid`, or no hardware PMU).
+@platform(linux | android)
+pub unsafe fn sc_bs_instructions() i64 {
+    if PERF_INSN_STATE < 0 {
+        PERF_INSN_STATE = perf_open_insn();
+    }
+    if PERF_INSN_STATE == 0 {
+        return -1;
+    }
+    let mut total: i64 = 0;
+    for i in 0..PERF_INSN_NFD {
+        let mut v: i64 = 0;
+        if unistd::read(PERF_INSN_FDS[i as usize], (&mut v) as *mut i64, 8) != 8 {
+            return -1;
+        }
+        total = total.wrapping_add(v);
+    }
+    return total;
+}
+
 // ---- Linux perf events ------------------------------------------------------------------------------------
 
 // At most this many perf events, one per thread alive at the first call.
@@ -168,6 +195,13 @@ static mut PERF_NFD: i32 = 0;
 // The scope `perf_open` decided, -1 before it ran.
 @platform(linux | android)
 static mut PERF_SCOPE: i32 = -1;
+@platform(linux | android)
+static mut PERF_INSN_FDS: [i32; 256] = [0; 256];
+@platform(linux | android)
+static mut PERF_INSN_NFD: i32 = 0;
+// Instruction counter state: -1 uninitialized, 0 unavailable, 1 open.
+@platform(linux | android)
+static mut PERF_INSN_STATE: i32 = -1;
 
 // `struct perf_event_attr` up to PERF_ATTR_SIZE_VER0, the first version of the kernel's ABI, which every
 // kernel accepts with `size` set to it. The header's struct cannot be declared: it has bit-fields, and
@@ -200,6 +234,7 @@ const PERF_EXCLUDE_HV: u64 = 1 << 6;
 extern "C" "linux/perf_event.h" {
     const PERF_TYPE_HARDWARE: u32 = 0;
     const PERF_COUNT_HW_CPU_CYCLES: u64 = 0;
+    const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
     const PERF_ATTR_SIZE_VER0: u32 = 64;
 }
 
@@ -235,20 +270,15 @@ extern "C" "dirent.h" {
     }
 }
 
-// One cycle event for thread `tid`: its descriptor, or -1 with errno set.
+// One hardware perf event (`config`) for thread `tid`: its descriptor, or -1 with errno set.
 @platform(linux | android)
-fn perf_open_one(tid: i32, exclude_kernel: bool) i32 {
+fn perf_open_one(tid: i32, config: u64, exclude_kernel: bool) i32 {
     static_assert(sizeof(PerfAttr) == PERF_ATTR_SIZE_VER0 as usize, "PerfAttr has the version-0 size");
     let mut flags = PERF_INHERIT | PERF_EXCLUDE_HV;
     if exclude_kernel {
         flags = flags | PERF_EXCLUDE_KERNEL;
     }
-    let mut pe = PerfAttr {
-        kind: PERF_TYPE_HARDWARE,
-        size: PERF_ATTR_SIZE_VER0,
-        config: PERF_COUNT_HW_CPU_CYCLES,
-        flags: flags,
-    };
+    let mut pe = PerfAttr { kind: PERF_TYPE_HARDWARE, size: PERF_ATTR_SIZE_VER0, config: config, flags: flags };
     return (unsafe syscall(SYS_perf_event_open, (&mut pe) as *mut PerfAttr, tid, -1i32, -1i32, 0 as stdlib::c_ulong)) as i32;
 }
 
@@ -258,6 +288,63 @@ fn perf_close_all() {
         unsafe unistd::close(PERF_FDS[i as usize]);
     }
     unsafe PERF_NFD = 0;
+}
+
+@platform(linux | android)
+fn perf_close_insn() {
+    for i in 0..unsafe PERF_INSN_NFD {
+        unsafe unistd::close(PERF_INSN_FDS[i as usize]);
+    }
+    unsafe PERF_INSN_NFD = 0;
+}
+
+// Open one retired-instruction event per thread of the process: 1 on success, 0 when unavailable.
+@platform(linux | android)
+fn perf_open_insn() i32 {
+    let path = "/proc/self/task".ptr() as *const char;
+    let mut kernel = true;
+    let mut d = unsafe filesystem::opendir(path);
+    if d == null {
+        return 0;
+    }
+    loop {
+        let e = (unsafe filesystem::readdir(d)) as *const dirent;
+        if e == null {
+            break;
+        }
+        let tid = task_id(unsafe &(*e).d_name);
+        if tid < 0 {
+            continue;
+        }
+        if unsafe PERF_INSN_NFD >= PERF_MAX_EVENTS {
+            break;
+        }
+        let fd = perf_open_one(tid as i32, PERF_COUNT_HW_INSTRUCTIONS, !kernel);
+        let err = errno::errno();
+        if fd < 0 && kernel && (err == EACCES || err == EPERM) {
+            kernel = false;
+            perf_close_insn();
+            unsafe filesystem::closedir(d);
+            d = unsafe filesystem::opendir(path);
+            if d == null {
+                return 0;
+            }
+            continue;
+        }
+        if fd < 0 {
+            perf_close_insn();
+            unsafe filesystem::closedir(d);
+            return 0;
+        }
+        unsafe PERF_INSN_FDS[PERF_INSN_NFD as usize] = fd;
+        unsafe PERF_INSN_NFD += 1;
+    }
+    unsafe filesystem::closedir(d);
+    return if unsafe PERF_INSN_NFD == 0 {
+        0
+    } else {
+        1
+    };
 }
 
 // The thread id a `/proc/self/task` entry names, -1 for "." and "..".
@@ -299,7 +386,7 @@ fn perf_open() i32 {
             all_existing = false;
             break;
         }
-        let fd = perf_open_one(tid as i32, !kernel);
+        let fd = perf_open_one(tid as i32, PERF_COUNT_HW_CPU_CYCLES, !kernel);
         let err = errno::errno();
         if fd < 0 && kernel && (err == EACCES || err == EPERM) {
             // perf_event_paranoid >= 2: user-space cycles only, for every event.

@@ -2010,6 +2010,17 @@ unsafe fn lk_malloc(n: usize) *mut void {
     return lk_malloc_slow(n, return_address());
 }
 
+// Fast small-allocation entry for callers with a known direct-table index `idx == (n + 15) >> 4`
+// (`1 <= n <= SLAB_DIRECT_MAX`): skips the size-tier branch and bucket index arithmetic on the hot path.
+@export("sc_lk_malloc_idx")
+@noinline
+unsafe fn lk_malloc_idx(n: usize, idx: usize) *mut void {
+    if likely(lk_fast()) {
+        return slab_alloc_idx_fast(n, idx);
+    }
+    return lk_malloc_slow(n, return_address());
+}
+
 @export("sc_lk_calloc")
 @noinline
 unsafe fn lk_calloc(count: usize, n: usize) *mut void {
@@ -2436,8 +2447,8 @@ fn lk_size_check(p: *mut void, n: usize, site: *mut void) {
 // - Cross-thread frees batch up to `REMOTE_BATCH_MAX` (32) blocks per slab in the freeing thread's heap and
 //   flush the entire batch with one atomic CAS onto `slab.remote_free` (or `owner.delayed_free` when full).
 // - Arenas hold 64 slabs (4 MiB) with a 4-slot MRU arena cache per thread (16 MiB) before `SLAB_RADIX`.
-// - Empty slabs stay warm up to `HEAP_EMPTY_MAX` (1 MiB) per thread (plus `HEAP_MED_MAX` = 1 MiB medium
-//   spans) and `GLOBAL_WARM_MAX` (8 MiB) globally; excess empty slabs and `sc_lk_trim` decommit immediately.
+// - Empty slabs stay warm up to `clamp(peak_slabs / 8, 16, 64)` (1–4 MiB) per thread (plus `HEAP_MED_MAX`
+//   = 1 MiB medium spans) and `GLOBAL_WARM_MAX` (16 MiB) globally; excess empty slabs and `sc_lk_trim` decommit immediately.
 const SLAB_SHIFT: usize = 16;
 const SLAB_SIZE: usize = 65536;
 const SLAB_MASK: usize = 65535;
@@ -2461,11 +2472,13 @@ const ARENA_SENTINEL: usize = 0usize.wrapping_sub(ARENA_SIZE);
 @platform(macos | ios | linux | android | windows)
 const SLAB_FULL_FLAG: u32 = 0x80000000;
 @platform(macos | ios | linux | android | windows)
-const HEAP_EMPTY_MAX: usize = 16; // 1 MiB warm empty slabs per thread
+const HEAP_EMPTY_MIN: usize = 16; // 1 MiB minimum warm empty slabs per thread
+@platform(macos | ios | linux | android | windows)
+const HEAP_EMPTY_MAX: usize = 64; // 4 MiB maximum warm empty slabs per thread
 @platform(macos | ios | linux | android | windows)
 const HEAP_MED_MAX: usize = 16; // 1 MiB warm medium 64 KiB spans per thread
 @platform(macos | ios | linux | android | windows)
-const GLOBAL_WARM_MAX: usize = 128; // 8 MiB warm empty slabs process-wide
+const GLOBAL_WARM_MAX: usize = 256; // 16 MiB warm empty slabs process-wide
 @platform(macos | ios | linux | android | windows)
 const SLAB_TRANSFER_BATCH: usize = 8; // slabs moved per global warm lock acquisition
 @platform(macos | ios | linux | android | windows)
@@ -2692,7 +2705,8 @@ struct ScHeap {
     pub empty_head: *mut ScSlab,
     pub empty_n: usize,
     pub next_retired: *mut ScHeap,
-    pub pad_mid: u64,
+    pub live_slabs: u32,
+    pub peak_slabs: u32,
     pub active: [*mut ScSlab; 42],
     pub full: [*mut ScSlab; 42],
     pub pad_line: [u64; 13],
@@ -3410,6 +3424,37 @@ fn slab_med_release_global(p: *mut void, warm_ok: bool) {
     slab_med_release_batch(p, warm_ok);
 }
 
+@platform(macos | ios | linux | android | windows)
+@always_inline
+fn heap_slab_inc(heap: *mut ScHeap) {
+    let lv = (unsafe (*heap).live_slabs).wrapping_add(1);
+    unsafe (*heap).live_slabs = lv;
+    if lv > unsafe (*heap).peak_slabs {
+        unsafe (*heap).peak_slabs = lv;
+    }
+}
+
+@platform(macos | ios | linux | android | windows)
+@always_inline
+fn heap_slab_dec(heap: *mut ScHeap) {
+    let lv = unsafe (*heap).live_slabs;
+    if lv > 0 {
+        unsafe (*heap).live_slabs = lv - 1;
+    }
+}
+
+@platform(macos | ios | linux | android | windows)
+@always_inline
+fn heap_empty_cap(heap: *mut ScHeap) usize {
+    let mut cap = (unsafe (*heap).peak_slabs) as usize >> 3;
+    if cap < HEAP_EMPTY_MIN {
+        cap = HEAP_EMPTY_MIN;
+    } else if cap > HEAP_EMPTY_MAX {
+        cap = HEAP_EMPTY_MAX;
+    }
+    return cap;
+}
+
 // Initialize a freshly acquired or warm empty slab `s` for size class `k` owned by `heap`.
 @platform(macos | ios | linux | android | windows)
 fn slab_init_class(s: *mut ScSlab, heap: *mut ScHeap, k: usize) {
@@ -3431,6 +3476,7 @@ fn slab_init_class(s: *mut ScSlab, heap: *mut ScHeap, k: usize) {
         atomic_store_usize(&mut (*s).remote_free, RS_NORMAL, RELEASE);
         atomic_store_usize(&mut (*s).owner_raw, heap as usize, RELEASE);
     }
+    heap_slab_inc(heap);
     slab_arena_cache_add(heap, (unsafe (*(*s).arena).base) as usize);
 }
 
@@ -3606,13 +3652,14 @@ fn slab_local_free_cold(heap: *mut ScHeap, s: *mut ScSlab, u0: u32) {
         return;
     }
     // `u == 0`: zero live blocks and zero in-flight remote frees exist in `s`.
+    heap_slab_dec(heap);
     unsafe atomic_store_usize(&mut (*s).owner_raw, 0, RELEASE);
     unsafe (*s).state = SLAB_EMPTY;
     unsafe (*s).next = unsafe (*heap).empty_head;
     unsafe (*s).prev = null;
     unsafe (*heap).empty_head = s;
     let en = unsafe (*heap).empty_n + 1;
-    if likely(en <= HEAP_EMPTY_MAX) {
+    if likely(en <= heap_empty_cap(heap)) {
         unsafe (*heap).empty_n = en;
         return;
     }
@@ -3746,6 +3793,8 @@ fn slab_heap_init() *mut ScHeap {
         (*h).med_n = 0;
         (*h).empty_head = null;
         (*h).empty_n = 0;
+        (*h).live_slabs = 0;
+        (*h).peak_slabs = 0;
     }
     if !lk_key_set(h) {
         slab_lock(unsafe &mut SLAB_HEAP_LOCK);
@@ -3844,6 +3893,8 @@ fn slab_heap_exit(v: *mut void) {
     let e = unsafe (*h).empty_head;
     unsafe (*h).empty_head = null;
     unsafe (*h).empty_n = 0;
+    unsafe (*h).live_slabs = 0;
+    unsafe (*h).peak_slabs = 0;
     if e != null {
         slab_return_global_batch(e);
     }
@@ -4086,6 +4137,7 @@ fn slab_alloc_class_slow(k: usize, n: usize, align: usize) *mut void {
             unsafe atomic_store_usize(&mut (*ab).remote_free, RS_NORMAL, RELEASE);
             unsafe (*ab).state = SLAB_ACTIVE;
             slab_unlock(unsafe &mut SLAB_ABANDONED_LOCK);
+            heap_slab_inc(heap);
             slab_arena_cache_add(heap, (unsafe (*(*ab).arena).base) as usize);
             slab_active_push(heap, k, ab);
             return slab_take_from(ab);
@@ -4114,14 +4166,13 @@ fn slab_alloc_direct_slow(n: usize) *mut void {
     return slab_alloc_class_slow(slab_class(n), n, 16);
 }
 
-// Fast path for `n <= 1024`: direct 65-entry table lookup (`(n + 15) >> 4`), no `n == 0` check, no `bsr`/`clz`,
-// and no null-slab check (`EMPTY_SLAB` sentinel falls straight through to `slab_alloc_direct_slow`).
+// Fast path for a precomputed direct-table bucket index `idx == (n + 15) >> 4` (`n <= 1024`).
 @platform(macos | ios | linux | android | windows)
 @always_inline
-fn slab_alloc_direct_fast(n: usize) *mut void {
+fn slab_alloc_idx_fast(n: usize, idx: usize) *mut void {
     let heap = slab_heap_get();
     if likely(heap != null) {
-        let s = unsafe (*heap).direct[n.wrapping_add(15) >> 4];
+        let s = unsafe (*heap).direct[idx];
         let p = unsafe (*s).local_free;
         if likely(p != null) {
             unsafe (*s).local_free = unsafe *(p as *mut *mut void);
@@ -4138,6 +4189,20 @@ fn slab_alloc_direct_fast(n: usize) *mut void {
         }
     }
     return slab_alloc_direct_slow(n);
+}
+
+@platform(wasm)
+@always_inline
+fn slab_alloc_idx_fast(n: usize, _idx: usize) *mut void {
+    return unsafe c_malloc(n);
+}
+
+// Fast path for `n <= 1024`: direct 65-entry table lookup (`(n + 15) >> 4`), no `n == 0` check, no `bsr`/`clz`,
+// and no null-slab check (`EMPTY_SLAB` sentinel falls straight through to `slab_alloc_direct_slow`).
+@platform(macos | ios | linux | android | windows)
+@always_inline
+fn slab_alloc_direct_fast(n: usize) *mut void {
+    return slab_alloc_idx_fast(n, n.wrapping_add(15) >> 4);
 }
 
 @platform(wasm)
@@ -4503,6 +4568,7 @@ fn slab_trim() {
                 if (unsafe atomic_load_usize(&(*s).remote_free, RELAXED) & ~RS_MASK) != 0 {
                     let _ = slab_drain_remote(s);
                     if unsafe (*s).used == 0 {
+                        heap_slab_dec(heap);
                         slab_active_remove(heap, k, s);
                         unsafe atomic_store_usize(&mut (*s).owner_raw, 0, RELEASE);
                         slab_decommit_now(s);
@@ -4520,6 +4586,7 @@ fn slab_trim() {
         let mut e = unsafe (*heap).empty_head;
         unsafe (*heap).empty_head = null;
         unsafe (*heap).empty_n = 0;
+        unsafe (*heap).peak_slabs = unsafe (*heap).live_slabs;
         while e != null {
             let next = unsafe (*e).next;
             slab_decommit_now(e);

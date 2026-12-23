@@ -32101,6 +32101,13 @@ extend Prover {
         for j in 0..conds.len() {
             self.anchor(acc, conds[j]);
         }
+        let one = self.tm.int(Num::one(), w, sg);
+        for i in 0..mn {
+            let mi = self.simd_lane(x, i, W_BOOL, false);
+            let sh = self.tm.arith(T_SHR, acc, self.tm.int(wide(i), w, sg), w, sg);
+            let bit = self.tm.cmp(T_NE, self.tm.arith(T_BAND, sh, one, w, sg), zero);
+            self.anchor(acc, self.tm.cmp(T_EQ, bit, mi));
+        }
         if mn < w as u32 {
             let max_v = Num::one().shl(mn as usize) - Num::one();
             self.anchor(acc, self.tm.cmp(T_LE, acc, self.tm.int(max_v, w, sg)));

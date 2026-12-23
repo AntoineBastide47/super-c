@@ -2505,7 +2505,7 @@ const fn icode_of(name0: str) u8 {
         name0
     };
     let c = switch name {
-        "malloc" | "sc_lk_malloc" => Ic::MALLOC,
+        "malloc" | "sc_lk_malloc" | "sc_lk_malloc_idx" => Ic::MALLOC,
         "calloc" | "sc_lk_calloc" => Ic::CALLOC,
         "realloc" | "sc_lk_realloc" => Ic::REALLOC,
         "free" | "sc_lk_free" | "sc_lk_aligned_free" | "sc_lk_free_sized" => Ic::FREE,

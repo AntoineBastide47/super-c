@@ -1108,6 +1108,12 @@ extend<T: Hash, A: Allocator> Vector<T, A> as Hash {
     }
 }
 
+extend<T: Hash + Eq, A: Allocator> Slice<T> as Equivalent<Vector<T, A>> {
+    pub const fn equivalent(self: &Slice<T>, key: &Vector<T, A>) bool {
+        return *self == key.as_slice();
+    }
+}
+
 extend<T: Format, A: Allocator> Vector<T, A> as Format {
     /// `[e0, e1, ...]` with each element rendered through its own `fmt`.
     pub fn fmt(self: &Vector<T, A>) String {

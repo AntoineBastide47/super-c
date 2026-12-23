@@ -92,6 +92,33 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
         };
     }
 
+    /// True when an element matches borrowed key `value` (`Q: Equivalent<T>`).
+    pub const fn contains_by<Q: Hash + Equivalent<T>>(self: &Set<T, A, S>, value: &Q) bool {
+        return self.m.contains_key_by(value);
+    }
+
+    /// Borrow the stored element matching borrowed key `value` (`Q: Equivalent<T>`), or `None`.
+    pub const fn get_by<Q: Hash + Equivalent<T>>(self: &Set<T, A, S>, value: &Q) Option<&T> {
+        return switch self.m.get_key_value_by(value) {
+            Some(kv) => Some(kv._0),
+            None => Option::<&T>::None,
+        };
+    }
+
+    /// Remove the element matching borrowed key `value` (`Q: Equivalent<T>`), freeing it.
+    pub const fn remove_by<Q: Hash + Equivalent<T>>(self: &mut Set<T, A, S>, value: &Q) bool {
+        let removed = self.m.remove_by(value);
+        return removed.is_some();
+    }
+
+    /// Remove and return the stored element matching borrowed key `value` (`Q: Equivalent<T>`).
+    pub fn take_by<Q: Hash + Equivalent<T>>(self: &mut Set<T, A, S>, value: &Q) Option<T> {
+        return switch self.m.remove_entry_by(value) {
+            Some((k, _)) => Some(k),
+            None => Option::<T>::None,
+        };
+    }
+
     /// Free every element; the storage is kept.
     pub fn clear(self: &mut Set<T, A, S>) {
         self.m.clear();
