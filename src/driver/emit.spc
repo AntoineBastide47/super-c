@@ -13860,27 +13860,36 @@ const NAT_RECORD: str = "__sc_native";
 const NAT_KEYS: str = "__sc_native_keys";
 const NAT_IPRA: str = "__sc_native_ipra";
 
-fn nat_ipra_read(path: str) Map<String, u64> {
-    let mut m = Map::<String, u64>::new();
+fn nat_ipra_read(path: str) Map<String, (u64, String)> {
+    let mut m = Map::<String, (u64, String)>::new();
     let rt = loader::read_file(path).unwrap_or(String::new());
     for line in rt.as_str().split("\n") {
         if line.len() < 18 || line.byte_at(16) != b' ' {
             continue;
         }
         if let Some(v) = parse_hex64(line.slice(0, 16)) {
-            m.insert(String::from_str(line.slice(17, line.len())), v);
+            let rest = line.slice(17, line.len());
+            let tab = rest.find("\t");
+            if tab >= 0 {
+                let mp = String::from_str(rest.slice(0, tab as usize));
+                let nm = String::from_str(rest.slice(tab as usize + 1, rest.len()));
+                m.insert(nm, (v, mp));
+            } else {
+                m.insert(String::from_str(rest), (v, String::new()));
+            }
         }
     }
     return m;
 }
 
-fn nat_ipra_write(path: str, prev: &Map<String, u64>, pk: &lir_ir::Package) {
-    let mut merged = Map::<String, u64>::new();
+fn nat_ipra_write(path: str, prev: &Map<String, (u64, String)>, pk: &lir_ir::Package, mods: &Vector<loader::Module>) {
+    let mut merged = Map::<String, (u64, String)>::new();
     let mut it = prev.keys();
     loop {
         switch it.next() {
             Some(k) => {
-                merged.insert(k.clone(), *prev.get(k).unwrap());
+                let ent = prev.get(k).unwrap();
+                merged.insert(k.clone(), (ent.0, ent.1.clone()));
             },
             None => {
                 break;
@@ -13895,7 +13904,12 @@ fn nat_ipra_write(path: str, prev: &Map<String, u64>, pk: &lir_ir::Package) {
         let m = pk.ipra_clob[s];
         let nm = String::from_str(pk.spell(y.name));
         if m != ~0u64 || y.pkg_internal {
-            merged.insert(nm, m);
+            let mp = if y.unit != lir_ir::NONE && y.unit as usize < mods.len() {
+                mods[y.unit as usize].path.clone()
+            } else {
+                String::new()
+            };
+            merged.insert(nm, (m, mp));
         }
     }
     let mut ks = Vector::<String>::with_capacity(merged.len());
@@ -13913,8 +13927,12 @@ fn nat_ipra_write(path: str, prev: &Map<String, u64>, pk: &lir_ir::Package) {
     ks.sort();
     let mut text = String::new();
     for i in 0..ks.len() {
-        let v = *merged.get(&ks[i]).unwrap();
-        text.format_into("{:016x} {}\n", v, ks[i].as_str());
+        let ent = merged.get(&ks[i]).unwrap();
+        if ent.1.len() != 0 {
+            text.format_into("{:016x} {}\t{}\n", ent.0, ent.1.as_str(), ks[i].as_str());
+        } else {
+            text.format_into("{:016x} {}\n", ent.0, ks[i].as_str());
+        }
     }
     if text.len() != 0 {
         let _ = write_file_atomic(path, &text);
@@ -14435,7 +14453,7 @@ fn native_plan(
     }
     let none = String::new();
     let ipra_path = build_out_path(root, NAT_IPRA, "");
-    let mut ipra_prev = Map::<String, u64>::new();
+    let mut ipra_prev = Map::<String, (u64, String)>::new();
     if use_ipra {
         if tuc_on {
             ipra_prev = nat_ipra_read(&ipra_path);
@@ -14469,7 +14487,7 @@ fn native_plan(
                 if all_saved && l.pkg.syms[s].pkg_internal {
                     let sname = String::from_str(l.pkg.spell(l.pkg.syms[s].name));
                     if let Some(m) = ipra_prev.get(&sname) {
-                        l.pkg.ipra_clob.set(s, *m);
+                        l.pkg.ipra_clob.set(s, m.0);
                     } else {
                         all_saved = false;
                     }
@@ -14603,15 +14621,25 @@ fn native_plan(
             l.pkg.ipra_scc.push(ms << 16 | sub_scc[q] + 1);
         }
         l.pkg.ipra_scc.push(n as u32);
-        // Populate saved IPRA masks for TUC-replayed symbols not owned by any piece in `0..np`.
+        // Populate saved IPRA masks (and owning module index for `ipra_get` / `nat_piece_key`) for
+        // TUC-replayed symbols not owned by any piece in `0..np`.
         if have_prev {
+            let mut mod_by_path = Map::<String, u32>::new();
+            for mi in 0..n {
+                mod_by_path.insert(p.modules[mi].path.clone(), mi as u32);
+            }
             for s in 0..ns {
                 if l.pkg.ipra_owner[s] != lir_ir::NONE || l.pkg.syms[s].kind != lir_ir::SK_FUNC {
                     continue;
                 }
                 let sname = String::from_str(l.pkg.spell(l.pkg.syms[s].name));
                 if let Some(m) = ipra_prev.get(&sname) {
-                    l.pkg.ipra_clob.set(s, *m);
+                    l.pkg.ipra_clob.set(s, m.0);
+                    if l.pkg.syms[s].unit == lir_ir::NONE && m.1.len() != 0 {
+                        if let Some(mi) = mod_by_path.get(&m.1) {
+                            l.pkg.syms.index_mut(s).unit = *mi;
+                        }
+                    }
                 }
             }
         }
@@ -14766,7 +14794,7 @@ fn native_plan(
         let mut ctx = NatJobCtx { tasks: tasks.as_ptr(), syms: &syms };
         sch::run_jobs_workers(&mut g, p.jobs, nat_job_w, &mut ctx, null);
         if tuc_on {
-            nat_ipra_write(&ipra_path, &ipra_prev, &l.pkg);
+            nat_ipra_write(&ipra_path, &ipra_prev, &l.pkg, &p.modules);
         }
     } else if np != 0 {
         let mut tasks = Vector::<NatTask>::with_capacity(np);

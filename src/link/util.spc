@@ -1042,19 +1042,26 @@ extend CallBuckets {
         return place_seq(text, &placed);
     }
 
-    /// Build per-section layout ranks (used by PE COFF), assigning dense ranks `0..ord.len()` per
-    /// bucket and stable input-order ranks `ns + s` to unreferenced sections.
+    /// Build per-section layout ranks (used by PE COFF), assigning dense ranks `(bi << 32) | i` per
+    /// bucket and stable input-order ranks after the ordered sections of each bucket.
     pub(package) fn rank(self: &Self) Vector<u64> {
         let ns = self.bucket.len();
         let nb = self.gs.len();
         let mut out = Vector::<u64>::with_capacity(ns);
         for s in 0..ns {
-            out.push(ns as u64 + s as u64);
+            let b = self.bucket[s];
+            out.push(
+                if b == NONE {
+                    nb as u64 << 32 | s as u64
+                } else {
+                    b as u64 << 32 | 0x80000000u64 | s as u64
+                },
+            );
         }
         for bi in 0..nb {
             let ord = self.gs[bi].sections();
             for i in 0..ord.len() {
-                out[ord[i] as usize] = i as u64;
+                out[ord[i] as usize] = bi as u64 << 32 | i as u64;
             }
         }
         return out;
@@ -1081,13 +1088,14 @@ pub(package) fn place_seq(text: &Vector<bool>, placed: &Vector<u32>) Vector<u32>
 // when a section joins it (LLD's call graph sort's).
 const ORDER_CLUSTER: u64 = 1 << 20;
 const ORDER_DENSITY: u64 = 8;
-// The runs `order` counts a section at most.
-const ORDER_RUNS_MAX: u64 = 1 << 62;
+// The runs `order` counts a section at most (4096x CALL_UNIT prevents exponential static blowup across deep call graphs).
+const ORDER_RUNS_MAX: u64 = 1 << 16;
 
-// Ext-TSP distance thresholds (bytes): 4 KiB L1i hot window, 16 KiB iTLB page, 64 KiB cutoff.
+// Ext-TSP distance thresholds (bytes): 4 KiB L1i hot window, 16 KiB iTLB page, 64 KiB L2i, 256 KiB cluster cutoff.
 const ETSP_NEAR: u64 = 4096;
 const ETSP_MID: u64 = 16384;
-const ETSP_MAX: u64 = 65536;
+const ETSP_FAR: u64 = 65536;
+const ETSP_MAX: u64 = 262144;
 // Maximum neighboring chains re-evaluated per merge, and maximum nodes scanned per chain endpoint.
 const ETSP_NBR_CAP: usize = 64;
 const ETSP_EVAL_CAP: usize = 256;
@@ -1108,13 +1116,18 @@ struct MergeCand {
 extend MergeCand as Copy {}
 
 // Tiered continuous ext-TSP score for a call edge of weight `w` across byte distance `dist`:
-// strong locality within 4 KiB (L1i), decaying smoothly through 16 KiB and 64 KiB, zero past 64 KiB;
+// strong locality within 4 KiB (L1i), decaying smoothly through 16 KiB, 64 KiB, and 256 KiB;
 // backward calls are discounted by 1/2 (Newell & Pupyrev).
 const fn ext_tsp_edge(w: u128, dist: u64, forward: bool) u128 {
     if dist >= ETSP_MAX || w == 0 {
         return 0;
     }
-    let s64 = (ETSP_MAX - dist) as u128 * 256 / ETSP_MAX;
+    let s256 = (ETSP_MAX - dist) as u128 * 64 / ETSP_MAX;
+    let s64 = if dist < ETSP_FAR {
+        (ETSP_FAR - dist) as u128 * 256 / ETSP_FAR
+    } else {
+        0u128
+    };
     let s16 = if dist < ETSP_MID {
         (ETSP_MID - dist) as u128 * 512 / ETSP_MID
     } else {
@@ -1125,7 +1138,7 @@ const fn ext_tsp_edge(w: u128, dist: u64, forward: bool) u128 {
     } else {
         0u128
     };
-    let raw = s4 + s16 + s64;
+    let raw = s4 + s16 + s64 + s256;
     if forward {
         return w * raw;
     }
@@ -1199,9 +1212,15 @@ const fn chains_compatible(wa: u64, ba: u64, wb: u64, bb: u64) bool {
     let ws = w1 + w2;
     let bs = b1 + b2;
     if w1 * b2 >= w2 * b1 {
-        return ws * b1 * ORDER_DENSITY >= w1 * bs;
+        if ws * b1 * ORDER_DENSITY >= w1 * bs {
+            return true;
+        }
+        return bb >= 16384 && w2 >= w1 && ba <= 16384;
     }
-    return ws * b2 * ORDER_DENSITY >= w2 * bs;
+    if ws * b2 * ORDER_DENSITY >= w2 * bs {
+        return true;
+    }
+    return ba >= 16384 && w1 >= w2 && bb <= 16384;
 }
 
 // Evaluate all cross-chain edges between roots `ca` and `cb_id` across exact byte offsets in both

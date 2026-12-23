@@ -14,7 +14,7 @@ import lir::ocache as oc;
 import ast::ast as ast;
 
 /// A caller takes no more callees past CALLER_MAX instructions, but the ones no bigger than their call.
-pub(package) const CALLER_MAX: u32 = 8000;
+pub(package) const CALLER_MAX: u32 = 10000;
 /// Bounded self-inlining (recursive peeling) limits: only tiny slot-free self-recursive bodies up to
 /// `SELF_PEEL_INIT` instructions peel into their own warm self-calls, capped at `SELF_PEEL_CAP`.
 pub(package) const SELF_PEEL_INIT: u32 = 48;
@@ -406,6 +406,33 @@ const fn warm_ops(b: &Body) u32 {
         }
     }
     return ops;
+}
+
+// Whether `b` contains any backward CFG edge (a loop in RPO/body block order).
+const fn has_backedge(b: &Body) bool {
+    for k in 0..b.blocks.len() {
+        let bk = b.blocks[k];
+        if bk.len == 0 {
+            continue;
+        }
+        let t = b.insts[(bk.start + bk.len - 1) as usize];
+        if t.op == O_JMP {
+            if b.edge_target(t.a) <= k as u32 {
+                return true;
+            }
+        } else if t.op == O_BR {
+            if b.edge_target(t.b) <= k as u32 || b.edge_target(t.c) <= k as u32 {
+                return true;
+            }
+        } else if t.op == O_SWITCH {
+            for j in 0..=t.aux as u32 {
+                if b.edge_target(b.switch_edge(t, j)) <= k as u32 {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 // Whether `b` makes no non-trap call (`O_CALL`, `O_CALLIND`) in any non-`BLOCK_RARE` block:
@@ -1243,30 +1270,38 @@ extend Inliner {
                 // A callee no bigger than its call (a field read, a checked index whose failure path is
                 // rare: `IL_CHEAP`, or a small `@always_inline` warm-leaf helper) adds at most a small
                 // fixed cost per call site: CALLER_MAX does not stop it. A failure path takes forwarders alone.
-                let tiny = e.blocks.len() == 1 && e.insts.len() <= 3 || (f & IL_CHEAP) != 0 || always && e.insts.len() <= 128 || bu.warm >= X64_FAST.warm && (bk.flags & BLOCK_RARE) == 0 && e.insts.len() as u32 <= 40 && size < 14000 && warm_leaf(
+                let sole_n = e.insts.len() as u32;
+                let sole_fast = bu.warm >= X64_FAST.warm;
+                let e_sb = slot_bytes(e);
+                let low_frame = e_sb <= 2048 && slot_bytes(c) + e_sb <= 8192;
+                let e_has_loop = has_backedge(e);
+                let tiny = e.blocks.len() == 1 && (e.insts.len() <= 3 || e.insts.len() <= 16 && warm_leaf(pk, e)) || (f & IL_CHEAP) != 0 || always && e.insts.len() <= 128 || bu.warm >= X64_FAST.warm && (bk.flags & BLOCK_RARE) == 0 && (sole_n <= 64 && warm_count(
+                    e,
+                    32,
+                ) <= 32 && !e_has_loop && warm_leaf(pk, e) || size < 14000 && (sole_n <= 120 && warm_count(e, 60) <= 60 && !e_has_loop && warm_leaf(
                     pk,
                     e,
-                );
+                ) || (f & IL_SOLE) != 0 && sole_n <= 180 && low_frame && !c_multi_always && site_of(c, i, false) == 0));
                 // The only reference to a callee internal to its unit or package (`IL_SOLE`): only at the original
                 // call site (`site_of == 0`, not a copy duplicated by inlining its wrapper); either it reads
                 // or writes an aggregate through a slot of the caller (`slot_params`: capped to avoid merging
                 // multi-thousand-instruction pipeline stages into giant quadratic callers), or at `-O2`/`-O3`
                 // on any warm non-slow call site (net neutral on code size because the callee disappears),
                 // or on a warm loop call site with a higher ceiling.
-                let sole_n = e.insts.len() as u32;
-                let sole_fast = bu.warm >= X64_FAST.warm;
-                let e_sb = slot_bytes(e);
-                let low_frame = e_sb <= 1024 && slot_bytes(c) + e_sb <= 2048;
-                let sole_loop = self.in_loop[k] && bu.all >= X64_SPEED.all && (!c_small || ci_sole) && (sole_n <= ast::pick(
+                let loop_bloat = e_has_loop && (self.in_loop[k] && (sole_n > 4000 || sole_n > 1500 && size + sole_n > 6500 || size + sole_n > 15000) || !self.in_loop[k] && (sole_n > 2800 && size + sole_n > 9500 || sole_n > 1000 && size + sole_n > 15000) || sole_n > 1000 && !warm_leaf(
+                    pk,
+                    e,
+                ));
+                let sole_loop = !loop_bloat && self.in_loop[k] && bu.all >= X64_SPEED.all && (!c_small || ci_sole) && (sole_n <= ast::pick(
                     sole_fast,
                     800u32,
                     600u32,
-                ) && size + sole_n <= 3000 || sole_n <= ast::pick(sole_fast, 400u32, 300u32) && size + sole_n <= 6000 || sole_fast && low_frame && (sole_n <= 1000 && size + sole_n <= 4500 || sole_n <= 600 && size + sole_n <= 6500));
-                let sole_gen = (!c_small || c_fwd || ci_sole) && (sole_n <= bu.all && size + sole_n <= 2800 || sole_fast && low_frame && sole_n <= ast::pick(
+                ) && size + sole_n <= 3000 || sole_n <= ast::pick(sole_fast, 400u32, 300u32) && size + sole_n <= 6000 || sole_fast && low_frame && (sole_n <= 4000 && size + sole_n <= 6500 || sole_n <= 1800 && size + sole_n <= 9500 || sole_n <= 1000 && size + sole_n <= 15000));
+                let sole_gen = !loop_bloat && (!c_small || c_fwd || ci_sole) && (sole_n <= bu.all && size + sole_n <= 2800 || sole_fast && low_frame && (sole_n <= ast::pick(
                     bu.all >= FAST.all,
-                    1800u32,
-                    1050u32,
-                ) && size + sole_n <= ast::pick(bu.all >= FAST.all, 5000u32, 3600u32));
+                    3000u32,
+                    1500u32,
+                ) && size + sole_n <= ast::pick(bu.all >= FAST.all, 9500u32, 4800u32) || bu.all >= FAST.all && sole_n <= 1200 && size + sole_n <= 15000));
                 let sole_slot = sole_n <= bu.all * 2 && size + sole_n <= 3000 && slot_params(
                     e,
                     c,
@@ -1338,18 +1373,27 @@ extend Inliner {
                 };
                 let lwarm = bu.warm + bu.warm / 3;
                 let lall = bu.warm + bu.warm / 2;
-                let leaf_ok = !pgo_cold && !slow_site && (bk.flags & BLOCK_RARE) == 0 && bu.all >= X64_SPEED.all && e.insts.len() as u32 <= lall && warm_leaf(
+                let leaf_ok = !pgo_cold && !slow_site && (bk.flags & BLOCK_RARE) == 0 && bu.all >= X64_SPEED.all && (e.insts.len() as u32 <= lall && warm_leaf(
                     pk,
                     e,
                 ) && (self.in_loop[k] && warm_count(e, lwarm) <= lwarm || bu.warm >= FAST.warm && (e.insts.len() as u32 <= 64 && warm_ops(
                     e,
-                ) <= SPEED.warm || (k == 0 || size <= 700) && e.insts.len() as u32 <= 80 && warm_ops(e) <= bu.warm) || bu.warm >= X64_FAST.warm && (k == 0 || size <= 300) && e.insts.len() as u32 <= 56 && warm_ops(
+                ) <= SPEED.warm || (k == 0 || size <= 700) && e.insts.len() as u32 <= 80 && warm_ops(e) <= bu.warm) || bu.warm >= X64_FAST.warm && (e.insts.len() as u32 <= 48 && warm_ops(
                     e,
-                ) <= 28);
+                ) <= SPEED.warm || (k == 0 || size <= 300) && e.insts.len() as u32 <= 56 && warm_ops(e) <= 28)) || self.in_loop[k] && bu.all >= FAST.all && size <= 5000 && !calls_alloc_or_cold(
+                    pk,
+                    e,
+                ) && e.insts.len() as u32 <= 140 && warm_count(e, 80) <= 80);
+                let multi_loop_bloat = !pgo_hot && !always && (f & IL_SOLE) == 0 && e_has_loop && e.insts.len() as u32 > 160 && size > 3000 && !self.in_loop[k] && !warm_leaf(
+                    pk,
+                    e,
+                );
                 let fits_base = if pgo_cold {
                     (f & IL_SHRINK) != 0 && e.insts.len() as u32 <= 6
                 } else if pgo_hot {
                     true
+                } else if multi_loop_bloat {
+                    false
                 } else if cap_large {
                     (f & IL_SHRINK) != 0 || small(e, cb)
                 } else {
@@ -1361,7 +1405,11 @@ extend Inliner {
                 // registers and instructions.
                 if (c.fmath & ~e.fmath) != 0 && (f & IL_FLOAT) != 0 || e.ct && !c.ct || !pk.cpu_of(e).within(
                     pk.cpu_of(c),
-                ) || !warm && (f & IL_FWD) == 0 && !always || cold || size + e.insts.len() as u32 > CALLER_MAX && !tiny || e.blocks[0].param_len as u32 != t.aux as u32 || !fits_base && !always && !sole && !leaf_ok && (pgo_cold || !has_fold_arg(
+                ) || !warm && (f & IL_FWD) == 0 && !always || cold || size + e.insts.len() as u32 > ast::pick(
+                    sole,
+                    15000u32,
+                    CALLER_MAX,
+                ) && !tiny || e.blocks[0].param_len as u32 != t.aux as u32 || !fits_base && !always && !sole && !leaf_ok && (pgo_cold || !has_fold_arg(
                     c,
                     t,
                 ) || !folds_small(

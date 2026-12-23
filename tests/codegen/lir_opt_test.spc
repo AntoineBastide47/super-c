@@ -27016,7 +27016,7 @@ b0(v0: i8, v1: i32, v2: i32):
     same_result(&before, &after, "guard_escaping_select", p0, 34);
     same_result(&before, &after, "guard_escaping_select", p1, 34);
 
-    for nm in ["from_two_loads", "from_select_ptr", "from_diamond_ptr"] {
+    for nm in ["from_two_loads", "from_select_ptr", "from_diamond_ptr", "guard_escaping_select"] {
         let tf = text_of(&after, nm);
         assert(!tf.contains("slotaddr"), tf.as_str());
         assert(!tf.contains("load."), tf.as_str());
@@ -27026,8 +27026,6 @@ b0(v0: i8, v1: i32, v2: i32):
     let tg = text_of(&after, "guard_non_slot");
     assert(tg.contains("select.ptr"), tg.as_str());
     assert_eq(count_of(&tg, "load.i32"), 1);
-    let te = text_of(&after, "guard_escaping_select");
-    assert(te.contains("select.ptr"), te.as_str());
 }
 
 // Static `BLOCK_UNLIKELY` inference without frontend hints: marks `Vector::push`'s growth slow path
@@ -30740,4 +30738,45 @@ b0(v0: i8):
     assert(text_of(&after, "bit1").as_str().contains("or.i8"), text_of(&after, "bit1").as_str());
     assert(text_of(&after, "zero1_ne").as_str().contains("icmp.ugt"), text_of(&after, "zero1_ne").as_str());
     assert(!text_of(&after, "zero1_ne").as_str().contains("and.i8"), text_of(&after, "zero1_ne").as_str());
+}
+
+@test
+fn select_slot_store_and_load_promote_to_ssa() {
+    // A `store`/`load` through `select(cond, &s0, &s1)` on non-escaping local slots (as emitted for
+    // binary-search `if cond { lo = mid } else { hi = mid }`) must split and promote both slots to
+    // SSA registers with zero remaining `load`/`store` instructions.
+    let src = M"(lir ptr 8
+sym @bsearch_step fn global
+fn @bsearch_step
+  sig (i64, i64, i64, i8) -> i64
+  slot s0 size 8 align 3
+  slot s1 size 8 align 3
+b0(v0: i64, v1: i64, v2: i64, v3: i8):
+  v4 = slotaddr s0
+  v5 = slotaddr s1
+  store v0, v4 align 3
+  store v1, v5 align 3
+  v6 = select.ptr v3, v4, v5
+  store v2, v6 align 3
+  v7 = select.ptr v3, v5, v4
+  v8 = load.i64 v7 align 3
+  v9 = load.i64 v4 align 3
+  v10 = load.i64 v5 align 3
+  v11 = add.i64 v9, v10
+  v12 = add.i64 v11, v8
+  ret v12
+)";
+    let (before, after) = optimized(src);
+    for c in 0u64..2 {
+        let a: [u64; 4] = [10, 20, 7, c];
+        let want: u64 = if c != 0 {
+            7 + 20 + 20
+        } else {
+            10 + 7 + 10
+        };
+        same_result(&before, &after, "bsearch_step", a[0..4], want);
+    }
+    let txt = text_of(&after, "bsearch_step");
+    assert(!txt.as_str().contains("store"), txt.as_str());
+    assert(!txt.as_str().contains("load."), txt.as_str());
 }

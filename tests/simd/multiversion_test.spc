@@ -207,7 +207,7 @@ fn vector_functions_choose_their_copy_at_run_time() {
     let p = cli::proj_new();
     p.mkfile(
         "main.spc",
-        "import std::simd;\n\n@noinline\nfn kern(c: []mut f32, a: []f32) {\n    let mut i: usize = 0;\n    while i + 8 <= a.len() {\n        simd::store(c, i, simd::load::<f32, 8>(a, i).fma(simd::load::<f32, 8>(a, i), simd::load::<f32, 8>(c, i)));\n        i += 8;\n    }\n}\n\n@noinline\nfn mul64(c: []mut i64, a: []i64) {\n    simd::store(c, 0, simd::load::<i64, 2>(a, 0).wrapping_mul(simd::load::<i64, 2>(c, 0)));\n}\n\nfn step(c: []mut f32, a: []f32, i: usize) {\n    simd::store(c, i, simd::load::<f32, 8>(a, i).fma(simd::load::<f32, 8>(a, i), simd::load::<f32, 8>(c, i)));\n}\n\n@noinline\nfn outer(c: []mut f32, a: []f32) {\n    let mut i: usize = 0;\n    while i + 8 <= a.len() {\n        step(c, a, i);\n        i += 8;\n    }\n}\n\n@noinline\nfn once(c: []mut f32, a: []f32) {\n    step(c, a, 0);\n}\n\n@noinline\nfn plain(a: i32) i32 {\n    return a * 3;\n}\n\nfn main(args: Vector<str>) i32 {\n    let a: [f32; 8] = [1.0; 8];\n    let mut c: [f32; 8] = [0.0; 8];\n    let x: [i64; 2] = [3; 2];\n    let mut y: [i64; 2] = [5; 2];\n    kern(c, a);\n    mul64(y, x);\n    outer(c, a);\n    once(c, a);\n    return plain(args.len() as i32) - 3;\n}\n",
+        "import std::simd;\n\n@noinline\nfn kern(c: []mut f32, a: []f32) {\n    let mut i: usize = 0;\n    while i + 8 <= a.len() {\n        simd::store(c, i, simd::load::<f32, 8>(a, i).fma(simd::load::<f32, 8>(a, i), simd::load::<f32, 8>(c, i)));\n        i += 8;\n    }\n}\n\n@noinline\nfn mul64(c: []mut i64, a: []i64) {\n    simd::store(c, 0, simd::load::<i64, 2>(a, 0).wrapping_mul(simd::load::<i64, 2>(c, 0)));\n}\n\n@noinline\nfn min32(c: []mut i32, a: []i32) {\n    simd::store(c, 0, simd::load::<i32, 4>(a, 0).min(simd::load::<i32, 4>(c, 0)));\n}\n\n@noinline\nfn sse2_only(c: []mut u8, a: []u8) {\n    simd::store(c, 0, simd::load::<u8, 16>(a, 0) & simd::load::<u8, 16>(c, 0));\n}\n\n@noinline\nfn all3(c: []mut f32, a: []f32, x: []mut i64, y: []i64, p: []mut i32, q: []i32) {\n    simd::store(x, 0, simd::load::<i64, 2>(y, 0).wrapping_mul(simd::load::<i64, 2>(x, 0)));\n    simd::store(c, 0, simd::load::<f32, 8>(a, 0).fma(simd::load::<f32, 8>(a, 0), simd::load::<f32, 8>(c, 0)));\n    simd::store(p, 0, simd::load::<i32, 4>(q, 0).min(simd::load::<i32, 4>(p, 0)));\n}\n\nfn step(c: []mut f32, a: []f32, i: usize) {\n    simd::store(c, i, simd::load::<f32, 8>(a, i).fma(simd::load::<f32, 8>(a, i), simd::load::<f32, 8>(c, i)));\n}\n\n@noinline\nfn outer(c: []mut f32, a: []f32) {\n    let mut i: usize = 0;\n    while i + 8 <= a.len() {\n        step(c, a, i);\n        i += 8;\n    }\n}\n\n@noinline\nfn once(c: []mut f32, a: []f32) {\n    step(c, a, 0);\n}\n\n@noinline\nfn plain(a: i32) i32 {\n    return a * 3;\n}\n\nfn main(args: Vector<str>) i32 {\n    let a: [f32; 8] = [1.0; 8];\n    let mut c: [f32; 8] = [0.0; 8];\n    let x: [i64; 2] = [3; 2];\n    let mut y: [i64; 2] = [5; 2];\n    let p: [i32; 4] = [3; 4];\n    let mut q: [i32; 4] = [5; 4];\n    let b0: [u8; 16] = [1; 16];\n    let mut b1: [u8; 16] = [3; 16];\n    kern(c, a);\n    mul64(y, x);\n    min32(q, p);\n    sse2_only(b1, b0);\n    all3(c, a, y, x, q, p);\n    outer(c, a);\n    once(c, a);\n    return plain(args.len() as i32) - 3;\n}\n",
     );
     let root = p.dir();
     let mut texts = Vector::<String>::new();
@@ -236,27 +236,33 @@ fn vector_functions_choose_their_copy_at_run_time() {
     let v3 = "__attribute__((noinline, target(\"sse3,ssse3,sse4.1,sse4.2,popcnt,cx16,sahf,avx,avx2,fma,bmi,bmi2,f16c,lzcnt,movbe\"))) void main__kern__fs";
     let d = texts[0].as_str();
     assert(
-        d.find("__sc_simd_lvl() >= 3") > 0 && d.find("__sc_simd_lvl() >= 3") < d.find("__sc_simd_lvl() >= 2") && d.find(
-            "__sc_simd_lvl() >= 2",
-        ) < d.find("__sc_simd_lvl() >= 1") && !d.contains(">= 4"),
+        d.contains("unsigned __sl = __sc_simd_lvl();") && d.find("__sl >= 3") > 0 && d.find("__sl >= 3") < d.find(
+            "__sl >= 2",
+        ) && d.find("__sl >= 2") < d.find("__sl >= 1") && !d.contains(">= 4"),
         "default release dispatches v2, v3, v4+ highest first",
     );
     assert(d.contains(v3) && d.contains("__sc_simd_lvl_init(void)"), "the copy and the level");
     assert(d.contains("__sc_si_x86_64__wrapping_mul_i64x2("), "v4+ dispatch calls its simd_impl entry");
     assert(d.find("int32_t main__plain(") > 0 && !d.contains("main__plain__fs"), "no copy without vector code");
+    assert(!d.contains("main__sse2_only__fs"), "baseline-only SSE2 ops skip all clones");
+    assert(d.contains("main__min32__fs"), "SSE4.1 v2 op gets v2 copy");
     assert(d.contains("main__outer__fs"), "the loop's caller has a copy");
     assert(!d.contains("main__once__fs"), "a single call keeps the callee's check");
     let two = texts[1].as_str();
     assert(two.contains(v3), "debug explicit dispatch emits copy");
     assert(
-        two.find("__sc_simd_lvl() >= 2") > 0 && two.find("__sc_simd_lvl() >= 2") < two.find("__sc_simd_lvl() >= 1"),
+        two.contains("unsigned __sl = __sc_simd_lvl();") && two.find("__sl >= 2") > 0 && two.find("__sl >= 2") < two.find(
+            "__sl >= 1",
+        ),
         "the highest first",
     );
     assert(texts[2].contains("main__kern(") && !texts[2].contains("__sc_simd_lvl"), "debug default: off");
     assert(texts[3].contains("main__kern(") && !texts[3].contains("__sc_simd_lvl"), "aarch64: no x86 dispatch");
     let non_nested = texts[4].as_str();
     assert(
-        non_nested.contains("__sc_simd_lvl() >= 2") && non_nested.contains("__sc_simd_lvl() == 1"),
+        non_nested.contains("unsigned __sl = __sc_simd_lvl();") && non_nested.contains("__sl >= 2") && non_nested.contains(
+            "__sl == 1",
+        ),
         "non-nested level uses exact equality check",
     );
     let bad = p.run_raw(format("build \"{}/main.spc\" -o \"{}/app\" --simd-dispatch=x86-64-v9", root, root).as_str());

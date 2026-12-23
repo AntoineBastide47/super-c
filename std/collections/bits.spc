@@ -825,7 +825,7 @@ extend<A: Allocator> BitVec<A> {
             panic("BitVec: capacity overflow");
         }
         let need = words_for(self.len + additional);
-        if need > self.cap {
+        if unlikely(need > self.cap) {
             self.grow(need);
         }
     }

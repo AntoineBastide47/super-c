@@ -18,6 +18,7 @@ import codegen::abi as *;
 import codegen::place as pl;
 import target::aapcs64 as a64;
 import target::sysv as sv;
+import target::wasmabi as wa;
 import ast::ast as ast;
 
 /// Target ABI selectors for `thunks` and `needs_thunks`.
@@ -25,6 +26,7 @@ pub(package) const THUNK_WIN64: u8 = 0;
 pub(package) const THUNK_SYSV: u8 = 1;
 pub(package) const THUNK_AAPCS64: u8 = 2;
 pub(package) const THUNK_APPLE_AAPCS64: u8 = 3;
+pub(package) const THUNK_WASM: u8 = 4;
 
 /// Integer argument register of position `k` (0 to 3): rcx, rdx, r8, r9.
 pub(package) const fn gp_arg(k: u32) u8 {
@@ -421,10 +423,19 @@ fn needs_thunk(p: &Package, s: u32, kind: u8) bool {
         return false;
     }
     let (k, sig) = sig_of(p, s);
-    if k == NONE {
+    if k == NONE || sig == NONE {
         return false;
     }
     let b = body_at(p, k);
+    if kind == THUNK_WASM {
+        let y = p.syms[s as usize];
+        if y.def != NONE && p.bodies[y.def as usize].naked {
+            return false;
+        }
+        let mut sg = wa::WSig::new();
+        wa::classify_mv(b, sig, p.vec_regs, true, &mut sg);
+        return !sg.unknown && sg.ret.kind == wa::P_MULTI;
+    }
     let wide = !pl::preserve_most(p, s, b.pool[sig as usize + 1]);
     if kind == THUNK_WIN64 {
         return pairs_in(b, sig) || wide && (wide_ret(b, sig) || wide_arg(b, sig));

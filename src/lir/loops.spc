@@ -867,6 +867,7 @@ extend LoopOpt {
                     ptr,
                     h,
                     p,
+                    inner,
                     dpre,
                     dpost,
                 ) {
@@ -891,6 +892,44 @@ extend LoopOpt {
             if nt != 0 {
                 self.no_dup = true;
                 return true;
+            }
+            // Also elide dead countdown checks in bounded outer loops (e.g., 2-trip outer loops
+            // enclosing an inner hash-probe loop) so outer loops become eligible for unrolling.
+            let nb_out = b.blocks.len();
+            for h_i in 0..nb_out {
+                if inner[h_i] != h_i as u32 || preh[h_i] == NONE {
+                    continue;
+                }
+                let mut has_child = false;
+                for k_i in 0..nb_out {
+                    if lparent[k_i] == h_i as u32 {
+                        has_child = true;
+                        break;
+                    }
+                }
+                if !has_child {
+                    continue;
+                }
+                let r = lb_at[h_i];
+                let lo = (r >> 32) as u32;
+                let hi = r as u32;
+                if hi <= lo {
+                    continue;
+                }
+                fill(&mut self.inl, nb_out, false);
+                self.inl_at.truncate(0);
+                self.lblocks.truncate(0);
+                for q in lo..hi {
+                    let k = lbs[q as usize];
+                    self.inl[k as usize] = true;
+                    self.inl_at.push(k);
+                    self.lblocks.push(k);
+                }
+                if self.elide_countdown(b, ptr, h_i as u32, preh[h_i], inner, dpre, dpost) {
+                    self.exposed = true;
+                    self.no_dup = true;
+                    return true;
+                }
             }
         }
         let mut nodup_nt: u32 = 0;
@@ -2261,7 +2300,7 @@ extend LoopOpt {
     // and header parameter `tk` starts at constant `C`, steps by `-S` on every reachable non-triggered
     // back-edge, and can never satisfy the check within `M` steps, replace the check branch with a jump
     // to its non-triggered edge.
-    fn elide_countdown(self: &mut Self, b: &mut Body, ptr: u32, h: u32, p: u32, dpre: []u32, dpost: []u32) bool {
+    fn elide_countdown(self: &mut Self, b: &mut Body, ptr: u32, h: u32, p: u32, inner: []u32, dpre: []u32, dpost: []u32) bool {
         let tp = term(b, p);
         if tp.op != O_JMP || b.edge_target(tp.a) != h {
             return false;
@@ -2292,6 +2331,104 @@ extend LoopOpt {
             let iv = VPARAM | hb.param_start + qi;
             let ty = b.params[(hb.param_start + qi) as usize];
             if !is_int(ty) || ty == T_I128 {
+                continue;
+            }
+            let wbits = type_bits(ty, ptr);
+            let wmask = mask_of(wbits);
+            // Bit-clearing induction (`iv_next = iv & (iv - 1)`): terminates in at most `wbits` iterations
+            // regardless of the initial value when a dominating exit branch leaves on `iv == 0` / `iv_next == 0`.
+            let mut is_bitclr = true;
+            let mut bc_next_same = VNONE;
+            for bi in 0..back_edge.len() {
+                let nv = b.edge_arg(back_edge[bi], qi);
+                if (nv & (VPARAM | VFLAG)) != 0 || nv == VNONE {
+                    is_bitclr = false;
+                    break;
+                }
+                let si = b.insts[nv as usize];
+                if si.op != O_AND {
+                    is_bitclr = false;
+                    break;
+                }
+                let other = if si.a == iv {
+                    si.b
+                } else if si.b == iv {
+                    si.a
+                } else {
+                    VNONE
+                };
+                if other == VNONE || (other & (VPARAM | VFLAG)) != 0 {
+                    is_bitclr = false;
+                    break;
+                }
+                let oi = b.insts[other as usize];
+                let is_dec = (oi.op == O_SUB || oi.op == O_SUBO) && oi.a == iv && is_const(b, oi.b) && (raw_const(
+                    b,
+                    oi.b,
+                ) & wmask) == 1 || (oi.op == O_ADD || oi.op == O_ADDO) && (oi.a == iv && is_const(b, oi.b) && (raw_const(
+                    b,
+                    oi.b,
+                ) & wmask) == wmask || oi.b == iv && is_const(b, oi.a) && (raw_const(b, oi.a) & wmask) == wmask);
+                if !is_dec {
+                    is_bitclr = false;
+                    break;
+                }
+                if bi == 0 {
+                    bc_next_same = nv;
+                } else if nv != bc_next_same {
+                    bc_next_same = VNONE;
+                }
+            }
+            if is_bitclr {
+                for j in 0..self.lblocks.len() {
+                    let eb = self.lblocks[j];
+                    if inner[eb as usize] != h {
+                        continue;
+                    }
+                    let (epre, epost) = (dpre[eb as usize], dpost[eb as usize]);
+                    let mut doms_all = true;
+                    for bi in 0..back_src.len() {
+                        let s = back_src[bi] as usize;
+                        if !(epre <= dpre[s] && dpost[s] <= epost) {
+                            doms_all = false;
+                            break;
+                        }
+                    }
+                    if !doms_all {
+                        continue;
+                    }
+                    let te = term(b, eb);
+                    if te.op != O_BR || (te.a & (VPARAM | VFLAG)) != 0 || te.a == VNONE {
+                        continue;
+                    }
+                    let out_taken = !self.inl[b.edge_target(te.b) as usize];
+                    let out_other = !self.inl[b.edge_target(te.c) as usize];
+                    if out_taken == out_other {
+                        continue;
+                    }
+                    let ci = b.insts[te.a as usize];
+                    if ci.op != O_ICMP {
+                        continue;
+                    }
+                    let (x, kv, swap) = if is_const(b, ci.b) {
+                        (ci.a, ci.b, false)
+                    } else if is_const(b, ci.a) {
+                        (ci.b, ci.a, true)
+                    } else {
+                        continue;
+                    };
+                    if x != iv && (x != bc_next_same || bc_next_same == VNONE) {
+                        continue;
+                    }
+                    let cmp_op = ast::pick(swap, mirror(ci.aux), ci.aux);
+                    let kv_val = raw_const(b, kv) & wmask;
+                    if kv_val == 0 && (cmp_op == C_EQ && out_taken || cmp_op == C_NE && !out_taken) {
+                        if best_m == NONE || wbits < best_m {
+                            best_m = wbits;
+                            best_eb = eb;
+                        }
+                    }
+                }
                 continue;
             }
             let init = b.edge_arg(tp.a, qi);
@@ -2335,6 +2472,9 @@ extend LoopOpt {
             let v0 = raw_const(b, init) & mask_of(type_bits(ty, ptr));
             for j in 0..self.lblocks.len() {
                 let eb = self.lblocks[j];
+                if inner[eb as usize] != h {
+                    continue;
+                }
                 let (epre, epost) = (dpre[eb as usize], dpost[eb as usize]);
                 let mut doms_all = true;
                 for bi in 0..back_src.len() {
@@ -2429,6 +2569,9 @@ extend LoopOpt {
             let c_init = raw_const(b, init) & mask;
             for j in 0..self.lblocks.len() {
                 let br_blk = self.lblocks[j];
+                if inner[br_blk as usize] != h {
+                    continue;
+                }
                 let br_t = term(b, br_blk);
                 if br_t.op != O_BR || br_t.b == br_t.c || (br_t.a & (VPARAM | VFLAG)) != 0 || br_t.a == VNONE {
                     continue;
@@ -2444,7 +2587,7 @@ extend LoopOpt {
                 } else {
                     continue;
                 };
-                if (tk_next & (VPARAM | VFLAG)) != 0 || tk_next == VNONE || !self.defined_in(tk_next) || b.type_of(
+                if (tk_next & (VPARAM | VFLAG)) != 0 || tk_next == VNONE || !self.defined_in(tk_next) || inner[self.owner[tk_next as usize] as usize] != h || b.type_of(
                     tk_next,
                 ) != ty {
                     continue;

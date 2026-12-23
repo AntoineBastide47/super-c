@@ -147,8 +147,13 @@ pub(package) struct Gen {
     va_local: u32, // the variadic buffer's pointer (NONE: not variadic)
     sret_local: u32, // the result's prepended pointer (NONE: none)
     res_slot: u32, // the frame offset of an aggregate result passed as one scalar (NONE)
-    res_local: u32, // a wasm local holding a non-escaping single-scalar aggregate result (NONE)
+    res_local: [u32; 4], // wasm locals holding a non-escaping direct/P_MULTI aggregate result (NONE)
+    res_local_dirty: [u8; 4], // written byte mask per `res_local` lane in single-block bodies
+    res_local_n: u8, // active `res_local` count (0 = none)
     res_local_ok: bool, // whether the aggregate result lives in `res_local` instead of `res_slot`
+    leaf_frame: bool, // frame with no calls: red-zone read of $__stack_pointer without global.set
+    shared_epilogue: bool, // multi-return framed body shares one epilogue via an outer block
+    ret_br_at: u32, // byte offset of the last `br 0` targeting the shared epilogue block (NONE)
     v128_dummy: u32, // per-body shared dummy v128 local for single-source `i8x16.shuffle` (NONE)
     col_on: bool, // `assign`: exact CFG multi-block interference coloring active
     col_idx: Vector<u32>, // `assign`: per value index, its multi-block id in `0..col_n` (NONE)
@@ -215,10 +220,69 @@ const fn narrow_mask(t: u8) u32 {
 
 /// Compute per-symbol eligibility for direct wasm multi-value returns (`P_MULTI`) once per package.
 pub(package) fn compute_pkg_mv(pkg: &Package, out: &mut Vector<bool>) {
+    compute_pkg_mv_with(pkg, false, out);
+}
+
+/// Like `compute_pkg_mv`; when `thunks_done` is true (`native::prepare` already redirected every
+/// `O_SYMADDR` and data relocation through `win64::thunks(THUNK_WASM)`), every `place::sc_conv`
+/// function with a `P_MULTI` return uses multi-value returns deterministically across units and
+/// incremental replays.
+pub(package) fn compute_pkg_mv_with(pkg: &Package, thunks_done: bool, out: &mut Vector<bool>) {
     out.truncate(0);
     out.resize_default(pkg.syms.len());
-    let nb = pkg.held_bodies();
     let mut dsg = wa::WSig::new();
+    if thunks_done {
+        for s in 0..pkg.syms.len() {
+            if !pl::sc_conv(pkg, s as u32) {
+                continue;
+            }
+            let y = pkg.syms[s];
+            let cb = if y.def != NONE {
+                let b0 = &pkg.bodies[y.def as usize];
+                if b0.naked || b0.sig == NONE {
+                    continue;
+                }
+                b0
+            } else if y.sig != NONE {
+                let d0 = &pkg.decls[y.sig as usize];
+                if d0.sig == NONE {
+                    continue;
+                }
+                d0
+            } else {
+                continue;
+            };
+            wa::classify_mv(cb, cb.sig, pkg.vec_regs, true, &mut dsg);
+            if dsg.ret.kind == wa::P_MULTI && !dsg.unknown {
+                out[s] = true;
+            }
+        }
+        // A direct-called function from a replayed unit has neither `def` nor `sig` in this package;
+        // classify it from its call-site signature so callers match the defining unit's `P_MULTI` ABI.
+        for bi in 0..pkg.bodies.len() {
+            let cb = &pkg.bodies[bi];
+            for j in 0..cb.insts.len() {
+                let t = cb.insts[j];
+                if t.op != O_CALL || t.b == NONE {
+                    continue;
+                }
+                let ps = cb.syms[t.a as usize] as usize;
+                if out[ps] || !pl::sc_conv(pkg, ps as u32) {
+                    continue;
+                }
+                let y = pkg.syms[ps];
+                if y.def != NONE || y.sig != NONE {
+                    continue;
+                }
+                wa::classify_mv(cb, t.b, pkg.vec_regs, true, &mut dsg);
+                if dsg.ret.kind == wa::P_MULTI && !dsg.unknown {
+                    out[ps] = true;
+                }
+            }
+        }
+        return;
+    }
+    let nb = pkg.held_bodies();
     let mut csg = wa::WSig::new();
     let mut any_mv = false;
     for s in 0..pkg.syms.len() {
@@ -324,8 +388,13 @@ extend Gen {
             va_local: NONE,
             sret_local: NONE,
             res_slot: NONE,
-            res_local: NONE,
+            res_local: [NONE; 4],
+            res_local_dirty: [0; 4],
+            res_local_n: 0,
             res_local_ok: false,
+            leaf_frame: false,
+            shared_epilogue: false,
+            ret_br_at: NONE,
             v128_dummy: NONE,
             col_on: false,
             canary: NONE,
@@ -594,8 +663,13 @@ extend Gen {
         self.end_at.truncate(0);
         self.end_lb.truncate(0);
         self.asm_code = false;
-        self.res_local = NONE;
+        self.res_local = [NONE; 4];
+        self.res_local_dirty = [0; 4];
+        self.res_local_n = 0;
         self.res_local_ok = false;
+        self.leaf_frame = false;
+        self.shared_epilogue = false;
+        self.ret_br_at = NONE;
         self.v128_dummy = NONE;
         self.col_on = false;
         self.ret_end = NONE;
@@ -649,6 +723,35 @@ extend Gen {
         }
         self.budget = WALK_BUDGET;
         self.prologue();
+        if self.fp != NONE && self.cold_entry.len() == 0 && !self.leaf_frame && !self.tail_ok && (self.me.ret.kind != wa::P_MULTI || self.me.mret_n == 1) {
+            let mut n_ret: u32 = 0;
+            let mut has_asm = false;
+            for k in 0..b.insts.len() {
+                let op = b.insts[k].op;
+                if op == O_RET {
+                    n_ret += 1;
+                } else if op == O_ASM {
+                    has_asm = true;
+                    break;
+                }
+            }
+            if !has_asm && n_ret >= 2 {
+                let r = self.me.ret;
+                let bt = if r.kind == wa::P_DIRECT {
+                    wa::wtype(r.ty)
+                } else if r.kind == wa::P_V128 {
+                    w::V128
+                } else if r.kind == wa::P_MULTI {
+                    wa::wtype(self.me.mret_ty[0])
+                } else {
+                    w::BLOCK_EMPTY
+                };
+                self.c.op(w::BLOCK);
+                self.c.byte(bt);
+                self.labels.push(Label { kind: LB_BLOCK, blk: NONE, at: self.c.len() - 1 });
+                self.shared_epilogue = true;
+            }
+        }
         self.body_at = self.c.bytes.len() as u32;
         self.tasks.push(Task { kind: TK_TREE, a: 0, b: 0, x: 0 });
         // Each task emits code once; the tasks a node pushes are bounded by its edges and children.
@@ -658,9 +761,29 @@ extend Gen {
                 return false;
             }
         }
-        // A return that ends the code: the function's end returns the values. One that ends the outermost
-        // loop, which ends the code: the loop gives them (a branch to a loop carries no value), no return.
-        if self.ret_end == self.c.len() {
+        if self.shared_epilogue {
+            if self.ret_end == self.c.len() && self.ret_br_at != NONE && self.ret_br_at + 2 == self.c.len() {
+                let _ = self.c.bytes.pop();
+                let _ = self.c.bytes.pop();
+                if self.c.ctl.len() != 0 && self.c.ctl[self.c.ctl.len() - 1] == self.ret_br_at {
+                    let _ = self.c.ctl.pop();
+                }
+                if self.brs.len() != 0 && (self.brs[self.brs.len() - 1] >> 32) as u32 == self.ret_br_at {
+                    let _ = self.brs.pop();
+                }
+            } else if self.tail_end == self.c.len() {
+                // A final `return_call` / `return_call_indirect` already ends the block.
+            } else {
+                self.c.op(w::UNREACHABLE);
+            }
+            self.end_at.push(self.c.len());
+            self.c.op(w::END);
+            let l = self.labels.pop().unwrap();
+            self.end_lb.push(l);
+            self.epilogue();
+        } else if self.ret_end == self.c.len() {
+            // A return that ends the code: the function's end returns the values. One that ends the outermost
+            // loop, which ends the code: the loop gives them (a branch to a loop carries no value), no return.
             let _ = self.c.bytes.pop();
             if self.c.ctl.len() != 0 && self.c.ctl[self.c.ctl.len() - 1] == self.c.len() {
                 let _ = self.c.ctl.pop();
@@ -1651,8 +1774,17 @@ extend Gen {
     // instead of linear-memory `res_slot`.
     const fn can_res_local(self: &Self) bool {
         let r = self.me.ret;
-        if r.kind != wa::P_DIRECT || !r.leaf || pl::in_mem(r.ty) {
+        let is_dir = r.kind == wa::P_DIRECT && r.leaf && !pl::in_mem(r.ty);
+        let is_mv = r.kind == wa::P_MULTI && r.leaf && self.me.mret_n >= 1 && self.me.mret_n <= 4;
+        if !is_dir && !is_mv {
             return false;
+        }
+        if is_mv {
+            for q in 0..self.me.mret_n as usize {
+                if pl::in_mem(self.me.mret_ty[q]) {
+                    return false;
+                }
+            }
         }
         let b = self.b();
         let rt = b.pool[b.sig as usize + 2];
@@ -1671,11 +1803,40 @@ extend Gen {
                     break;
                 }
             }
-            if !hit {
+            if !hit || t.op == O_RET {
                 continue;
             }
-            if t.op != O_STORE || t.a != rval || t.b == rval || t.c != 0 || self.vt(t.b) != r.ty || self.mem_v(t.b) {
+            if t.op != O_STORE || t.a != rval || t.b == rval || self.mem_v(t.b) {
                 return false;
+            }
+            if is_dir {
+                if t.c != 0 || self.vt(t.b) != r.ty {
+                    return false;
+                }
+            } else {
+                let mut ok = false;
+                let vty = self.vt(t.b);
+                let vsz = type_bytes(vty, 4);
+                let off = t.c as i32;
+                if off >= 0 {
+                    let uoff = off as u32;
+                    for q in 0..self.me.mret_n as usize {
+                        let mty = self.me.mret_ty[q];
+                        let moff = self.me.mret_off[q];
+                        let msz = type_bytes(mty, 4);
+                        if uoff == moff && vsz == msz && wa::wtype(vty) == wa::wtype(mty) {
+                            ok = true;
+                            break;
+                        }
+                        if !is_float(vty) && !pl::in_mem(vty) && !is_float(mty) && uoff >= moff && uoff + vsz <= moff + msz && vsz < msz && (mty == T_I64 || mty == T_I32) {
+                            ok = true;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    return false;
+                }
             }
         }
         return true;
@@ -2407,19 +2568,45 @@ extend Gen {
     fn prologue(self: &mut Self) {
         let b = self.b();
         if self.res_local_ok {
-            self.res_local = self.new_local(wa::wtype(self.me.ret.ty));
+            if self.me.ret.kind == wa::P_DIRECT {
+                self.res_local[0] = self.new_local(wa::wtype(self.me.ret.ty));
+                self.res_local_n = 1;
+            } else {
+                for q in 0..self.me.mret_n as usize {
+                    self.res_local[q] = self.new_local(wa::wtype(self.me.mret_ty[q]));
+                }
+                self.res_local_n = self.me.mret_n;
+            }
         }
         self.frame = self.home_base + self.home_top + 15 & ~15u32;
         let needs_frame = self.frame != 0;
         self.fp = NONE;
         self.osp = NONE;
         self.cold_entry.truncate(0);
+        self.leaf_frame = false;
+        self.shared_epilogue = false;
+        self.ret_br_at = NONE;
         if needs_frame && self.lazy_frame() {
             // The failure paths alone use the frame: each entry into them sets it up (`cold_entry`), and no
             // return restores it.
             self.fp = self.new_local(w::I32);
         } else if needs_frame {
             self.fp = self.new_local(w::I32);
+            let mut leaf = self.canary == NONE && self.falign <= 16;
+            if leaf {
+                for k in 0..b.insts.len() {
+                    let ti = b.insts[k];
+                    let op = ti.op;
+                    let ty = ti.ty;
+                    if op == O_CALL || op == O_CALLIND || op == O_PANIC || op == O_ASM || op == O_FMA || ty == T_I128 && (op == O_MUL || op >= O_SDIV && op <= O_UREM || op == O_FPTOSI || op == O_FPTOUI) || (op == O_SITOFP || op == O_UITOFP) && ti.a != VNONE && b.type_of(
+                        ti.a,
+                    ) == T_I128 {
+                        leaf = false;
+                        break;
+                    }
+                }
+            }
+            self.leaf_frame = leaf;
             if self.falign > 16 {
                 self.osp = self.new_local(w::I32);
                 self.sp_access(false);
@@ -2432,8 +2619,12 @@ extend Gen {
                 self.c.i32_const(-(self.falign as i32));
                 self.c.op(w::I32_AND);
             }
-            self.c.local(w::LOCAL_TEE, self.fp);
-            self.sp_access(true);
+            if leaf {
+                self.c.local(w::LOCAL_SET, self.fp);
+            } else {
+                self.c.local(w::LOCAL_TEE, self.fp);
+                self.sp_access(true);
+            }
         }
         if self.canary != NONE {
             self.c.local(w::LOCAL_GET, self.fp);
@@ -2641,7 +2832,7 @@ extend Gen {
     // Check the canary, then restore the stack pointer before a return: on a mismatch
     // `__stack_chk_fail`, which does not return.
     fn epilogue(self: &mut Self) {
-        if self.fp == NONE || self.cold_entry.len() != 0 {
+        if self.fp == NONE || self.cold_entry.len() != 0 || self.leaf_frame {
             return;
         }
         if self.canary != NONE {
@@ -4904,16 +5095,93 @@ extend Gen {
     fn store(self: &mut Self, t: Inst) bool {
         let off = t.c as i32;
         let vt = self.vt(t.b);
-        if self.res_local != NONE && t.op == O_STORE && off == 0 {
+        if self.res_local_n != 0 && t.op == O_STORE {
             let b = self.b();
             let rval = VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize];
-            if t.a == rval {
-                self.get(t.b);
-                if vt == T_I8 || vt == T_I16 {
-                    self.canon(vt);
+            if t.a == rval && off >= 0 {
+                let uoff = off as u32;
+                if self.me.ret.kind == wa::P_DIRECT {
+                    if uoff == 0 {
+                        self.get(t.b);
+                        if vt == T_I8 || vt == T_I16 {
+                            self.canon(vt);
+                        }
+                        self.c.local(w::LOCAL_SET, self.res_local[0]);
+                        return true;
+                    }
+                } else {
+                    let vsz = type_bytes(vt, 4);
+                    for q in 0..self.res_local_n as usize {
+                        let mty = self.me.mret_ty[q];
+                        let moff = self.me.mret_off[q];
+                        let msz = type_bytes(mty, 4);
+                        if uoff == moff && vsz == msz && wa::wtype(vt) == wa::wtype(mty) {
+                            self.get(t.b);
+                            if vt == T_I8 || vt == T_I16 {
+                                self.canon(vt);
+                            }
+                            self.c.local(w::LOCAL_SET, self.res_local[q]);
+                            self.res_local_dirty[q] = ((1u32 << msz) - 1) as u8;
+                            return true;
+                        }
+                        if !is_float(vt) && !pl::in_mem(vt) && !is_float(mty) && uoff >= moff && uoff + vsz <= moff + msz && vsz < msz && (mty == T_I64 || mty == T_I32) {
+                            let sh = (uoff - moff) * 8;
+                            let rl = self.res_local[q];
+                            let single_blk = b.blocks.len() == 1;
+                            let bbits = ((1u32 << vsz) - 1 << uoff - moff) as u8;
+                            let first_w = single_blk && self.res_local_dirty[q] == 0;
+                            let disj_w = single_blk && (self.res_local_dirty[q] & bbits) == 0;
+                            if single_blk {
+                                self.res_local_dirty[q] |= bbits;
+                            }
+                            if mty == T_I64 {
+                                if !first_w {
+                                    self.c.local(w::LOCAL_GET, rl);
+                                    if !disj_w {
+                                        let mask = (~((1u64 << (vsz * 8) as u64) - 1 << sh as u64)) as i64;
+                                        self.c.i64_const(mask);
+                                        self.c.op(w::I64_AND);
+                                    }
+                                }
+                                self.get(t.b);
+                                if vt == T_I8 || vt == T_I16 {
+                                    self.canon(vt);
+                                }
+                                self.c.op(w::I64_EXTEND_I32_U);
+                                if sh != 0 {
+                                    self.c.i64_const(sh);
+                                    self.c.op(w::I64_SHL);
+                                }
+                                if !first_w {
+                                    self.c.op(w::I64_OR);
+                                }
+                                self.c.local(w::LOCAL_SET, rl);
+                                return true;
+                            }
+                            if !first_w {
+                                self.c.local(w::LOCAL_GET, rl);
+                                if !disj_w {
+                                    let mask = (~((1u32 << vsz * 8) - 1 << sh)) as i32;
+                                    self.c.i32_const(mask);
+                                    self.c.op(w::I32_AND);
+                                }
+                            }
+                            self.get(t.b);
+                            if vt == T_I8 || vt == T_I16 {
+                                self.canon(vt);
+                            }
+                            if sh != 0 {
+                                self.c.i32_const(sh as i32);
+                                self.c.op(w::I32_SHL);
+                            }
+                            if !first_w {
+                                self.c.op(w::I32_OR);
+                            }
+                            self.c.local(w::LOCAL_SET, rl);
+                            return true;
+                        }
+                    }
                 }
-                self.c.local(w::LOCAL_SET, self.res_local);
-                return true;
             }
         }
         let al = if t.op == O_STORE {
@@ -6038,8 +6306,8 @@ extend Gen {
                 self.sx(r.ty);
             }
         } else if r.kind == wa::P_DIRECT {
-            if self.res_local != NONE {
-                self.c.local(w::LOCAL_GET, self.res_local);
+            if self.res_local_n != 0 {
+                self.c.local(w::LOCAL_GET, self.res_local[0]);
             } else {
                 self.c.local(w::LOCAL_GET, self.fp);
                 self.load_op(r.ty, self.res_slot);
@@ -6048,9 +6316,15 @@ extend Gen {
             self.mword(t.a, 0);
             self.mword(t.a, 1);
         } else if r.kind == wa::P_MULTI {
-            for k in 0..self.me.mret_n as usize {
-                self.c.local(w::LOCAL_GET, self.fp);
-                self.load_op(self.me.mret_ty[k], self.res_slot + self.me.mret_off[k]);
+            if self.res_local_n != 0 {
+                for k in 0..self.res_local_n as usize {
+                    self.c.local(w::LOCAL_GET, self.res_local[k]);
+                }
+            } else {
+                for k in 0..self.me.mret_n as usize {
+                    self.c.local(w::LOCAL_GET, self.fp);
+                    self.load_op(self.me.mret_ty[k], self.res_slot + self.me.mret_off[k]);
+                }
             }
         } else if r.kind == wa::P_V128 {
             self.vget(t.a);
@@ -6058,6 +6332,19 @@ extend Gen {
             // A memory value: its bytes to the prepended pointer.
             let h = self.mhome(t.a);
             self.copy_mem(self.sret_local, 0, self.fp, h, type_bytes(self.vt(t.a), 4));
+        }
+        if self.shared_epilogue {
+            let d = self.labels.len() as u32 - 1;
+            self.ret_br_at = if d == 0 {
+                self.c.len()
+            } else {
+                NONE
+            };
+            self.brs.push(self.c.len() as u64 << 32 | d as u64);
+            self.c.op(w::BR);
+            self.c.uleb(d);
+            self.ret_end = self.c.len();
+            return true;
         }
         self.epilogue();
         self.c.op(w::RETURN);
@@ -6344,8 +6631,14 @@ extend Gen {
         let mut can_tail = false;
         if want_tail {
             let same_ret = self.cs.ret.kind == self.me.ret.kind && self.cs.ret.ty == self.me.ret.ty && self.cs.ret.sext == self.me.ret.sext && self.cs.ret.leaf == self.me.ret.leaf && !self.cs.ret.leaf;
+            let mut same_mv = self.cs.ret.kind == wa::P_MULTI && self.me.ret.kind == wa::P_MULTI && self.cs.ret.leaf == self.me.ret.leaf && self.cs.mret_n == self.me.mret_n && (self.cs.ret.leaf && (rt & AGG) != 0 && rt == b.pool[b.sig as usize + 2] || !self.cs.ret.leaf && rt == T_I128);
+            if same_mv {
+                for q in 0..self.cs.mret_n as usize {
+                    same_mv = same_mv && self.cs.mret_ty[q] == self.me.mret_ty[q] && self.cs.mret_off[q] == self.me.mret_off[q];
+                }
+            }
             let fwd_sret = self.cs.sret() && self.me.sret() && (rt & AGG) != 0 && rt == b.pool[b.sig as usize + 2];
-            can_tail = self.tail_ok && at == 0 && !self.cs.variadic && (same_ret && !self.cs.sret() && !self.me.sret() || fwd_sret);
+            can_tail = self.tail_ok && at == 0 && !self.cs.variadic && ((same_ret || same_mv) && !self.cs.sret() && !self.me.sret() || fwd_sret);
             if !can_tail {
                 return self.refuse("tail call in '@tail_call' function cannot lower to wasm return_call");
             }

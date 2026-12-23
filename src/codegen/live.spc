@@ -682,6 +682,8 @@ pub(package) struct Live {
     pub(package) vjcap: Vector<u32>,
     /// Top-down call-register graph soft register avoidance mask (`codegen::reggraph`, 0: none).
     pub(package) avoid: u64,
+    rr_gp: u8, // round-robin cursor for equal-cost caller-saved GP picks (preserves `ldp` pairing)
+    rr_fp: u8, // round-robin cursor for equal-cost caller-saved FP/vector picks
     pub(package) rpo: Vector<u32>, // per block, its reverse postorder number (NONE: unreachable)
     succ: Vector<u32>,
     stack: Vector<u32>,
@@ -929,6 +931,42 @@ extend Live {
         self.layout(b);
         self.late_edges(b);
         self.ranges(b);
+    }
+
+    /// Layout only (for backends such as `x64mir` that run their own register allocator and do not need
+    /// linear-scan live ranges or late-edge stubs). Populates `uses` for slot-use queries when `b` has
+    /// stack slots, and leaves `end` empty so `place::shrink_eval` runs `ranges` lazily only if needed.
+    pub(package) fn layout_only(self: &mut Self, b: &Body) {
+        let nb = b.blocks.len();
+        fill(&mut self.lend, nb, 0);
+        fill(&mut self.pos, nb, NONE);
+        self.layout(b);
+        self.late.truncate(0);
+        self.end.truncate(0);
+        let ni = b.insts.len();
+        let n = ni + b.params.len();
+        fill(&mut self.uses, n, 0);
+        let mut us = replace(&mut self.ru, Vector::<u32>::new());
+        for p in 0..self.order.len() {
+            let bk = b.blocks[self.order[p] as usize];
+            for i in bk.start..bk.start + bk.len {
+                self.uses_at(b, i, &mut us);
+                for u in 0..us.len() {
+                    let v = us[u];
+                    if (v & VFLAG) == 0 {
+                        let x = if (v & VPARAM) != 0 {
+                            ni + (v & ~VPARAM) as usize
+                        } else {
+                            v as usize
+                        };
+                        if x < n {
+                            self.uses[x] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        self.ru = us;
     }
 
     // The edges whose moves wait in a stub past the last block, which then jumps to the target (`late`):
@@ -1511,6 +1549,15 @@ extend Live {
             if (t.op == O_SELECT || t.op == O_BR) && (t.a & (VPARAM | VFLAG)) == 0 {
                 self.cnd[t.a as usize] += 1;
             }
+        }
+        if self.fold_max == 0 && (self.fold_ops & ~(FOLD_ADC | FOLD_PAIR)) == 0 {
+            if (self.fold_ops & FOLD_PAIR) != 0 {
+                self.pair_parts(b);
+            }
+            if (self.fold_ops & FOLD_ADC) != 0 {
+                self.carries(b);
+            }
+            return;
         }
         self.scan_ops([O_ICMP, O_FCMP]);
         for q in 0..self.scan.len() {
@@ -3398,18 +3445,25 @@ extend Live {
         if self.after[0] {
             return FREQ_MAX;
         }
-        return self.after_edges(b, false);
+        return self.after_edges(b, false, false);
     }
 
     /// How often the edges out of the blocks of `after` into the others run, as `after_into`: each takes
     /// the frame down and jumps on.
     pub(package) fn after_out(self: &mut Self, b: &Body) u64 {
-        return self.after_edges(b, true);
+        return self.after_edges(b, true, false);
+    }
+
+    /// Width-aware `after_out`: on x86-64 (`width == 1`), `pre_ra_shrink_split` clones small pure
+    /// warm exit blocks (`O_RET`/`O_UNREACHABLE`/`O_TRAP`) targeted from `after` into `after`, so
+    /// edges into those blocks do not leave the frame.
+    pub(package) fn after_out_for(self: &mut Self, b: &Body, width: u32) u64 {
+        return self.after_edges(b, true, width == 1);
     }
 
     // The frequency of the edges from the blocks outside `after` into its blocks (`leave`: from its blocks
     // into the others).
-    fn after_edges(self: &mut Self, b: &Body, leave: bool) u64 {
+    fn after_edges(self: &mut Self, b: &Body, leave: bool, skip_pure_exit: bool) u64 {
         let mut into: u64 = 0;
         for p in 0..b.blocks.len() {
             if self.rpo[p] == NONE || self.after[p] != leave {
@@ -3426,6 +3480,15 @@ extend Live {
                 let t = b.edge_target(self.fedges[e]);
                 if self.after[t as usize] == leave {
                     continue;
+                }
+                if skip_pure_exit {
+                    let tbk = b.blocks[t as usize];
+                    if tbk.len >= 1 && tbk.len <= 8 {
+                        let ttm = b.insts[(tbk.start + tbk.len - 1) as usize];
+                        if ttm.op == O_RET || ttm.op == O_UNREACHABLE {
+                            continue;
+                        }
+                    }
                 }
                 let mut share = self.freq[p] * self.edge_weight(tm, e, t) / total;
                 // Each loop the edge leaves: at most the nesting depth.
@@ -3463,6 +3526,14 @@ extend Live {
     /// run at most half as often as the entry.
     pub(package) const fn frame_half(self: &Self, into: u64, out: u64) bool {
         return 2 * into + out <= FREQ_ENTRY;
+    }
+
+    /// Width-aware `frame_half`: on x86-64 (`width == 1`, one CSR per push/pop), an early-exit-only
+    /// split (`out == 0`) remains strictly profitable up to 80% entry into framed code (e.g. a 2-branch
+    /// early tail call or range+bitset check), since the framed path executes the same frame once while
+    /// every early exit avoids all prologue/epilogue pushes and stack adjustments.
+    pub(package) const fn frame_half_for(self: &Self, into: u64, out: u64, width: u32) bool {
+        return 2 * into + out <= FREQ_ENTRY || width == 1 && out == 0 && 10 * into <= 9 * FREQ_ENTRY;
     }
 
     /// Whether an instruction of block `k` of `b` after instruction `i`, its terminator's edges included,
@@ -3872,8 +3943,13 @@ extend Live {
                         // load_in_place`): its last read is the slot's too, or the slot keeps bytes of its own
                         // when the value lives past the block.
                         if wide_vec(t.ty) {
-                            let l = self.last[j as usize];
-                            if !cross && self.end[j as usize] == self.pos[k] && l != 0 {
+                            let has_end = j as usize < self.end.len() && j as usize < self.last.len();
+                            let l = if has_end {
+                                self.last[j as usize]
+                            } else {
+                                0
+                            };
+                            if has_end && !cross && self.end[j as usize] == self.pos[k] && l != 0 {
                                 sp.access(t.a, kb, sp.pos[l as usize], false);
                             } else {
                                 sp.escape(t.a);
@@ -4092,7 +4168,7 @@ extend Live {
                 let p = sp.pos[j as usize];
                 if t.op == O_LOAD {
                     sp.note_col(t.a, k as u32, kb, p, true, false, false);
-                    if wide_vec(t.ty) {
+                    if wide_vec(t.ty) && j as usize < self.end.len() && j as usize < self.last.len() {
                         let l = self.last[j as usize];
                         if self.end[j as usize] == self.pos[k] && l != 0 {
                             sp.note_col(t.a, k as u32, kb, sp.pos[l as usize], true, false, false);
@@ -5579,7 +5655,7 @@ extend Live {
     }
 
     // Per value: its block, live range end and use count.
-    fn ranges(self: &mut Self, b: &Body) {
+    pub(package) fn ranges(self: &mut Self, b: &Body) {
         let ni = b.insts.len();
         let nv = ni + b.params.len();
         fill(&mut self.flag_of, ni, NONE);
@@ -5997,7 +6073,7 @@ extend Live {
         out.truncate(0);
         out.resize_default(b.insts.len());
         for k in 0..b.blocks.len() {
-            if self.inner[k] == NONE || self.pos[k] == NONE {
+            if self.inner[k] == NONE || self.pos[k] == NONE || (b.blocks[k].flags & BLOCK_RARE) != 0 {
                 continue;
             }
             let bk = b.blocks[k];
@@ -7283,6 +7359,8 @@ extend Live {
             }
         }
         let mut cused: u64 = 0;
+        self.rr_gp = 0;
+        self.rr_fp = 0;
         self.cs_defer.truncate(0);
         // Whether a rare block's call saves the caller-saved homes around itself (`rare_cost`).
         let rares = self.rcall.len() != 0 && self.rat.len() == np + 1;
@@ -7447,7 +7525,25 @@ extend Live {
                 continue;
             }
             self.hints(b, x as u32, dp, st, own);
-            if (w & WANT_REMAT) != 0 && !bound && all != 0 && (all & (~cs | cused)) == 0 && (any & ~cs) != 0 {
+            // A cold rematerializable constant (`O_SYMADDR`, `O_ICONST`, `O_FCONST`, `O_WCONST`,
+            // `O_SLOTADDR` — single-use `O_SYMADDR` or up to 4 cold non-loop uses) never pins a
+            // callee-saved register across hot loops: rematerialize at its cold use sites instead.
+            if (w & WANT_REMAT) != 0 && !bound && all != 0 && (all & ~cs) == 0 && x < b.insts.len() {
+                let xop = b.insts[x].op;
+                let cold_remat = !in_loop_rd && (xop == O_SYMADDR && self.count[x] == 1 || bare < FREQ_ENTRY / 2 && self.count[x] <= 4 && (xop == O_SYMADDR || xop == O_ICONST || xop == O_FCONST || xop == O_WCONST || xop == O_SLOTADDR));
+                if cold_remat {
+                    if (any & ~cs) != 0 {
+                        let (br, _gain) = self.pick_span(b, dp, st, any & ~cs, sets, cused, pinm);
+                        if br != REG_NONE {
+                            cused |= sets.saved(br);
+                            self.seg_put(b, caps, sets, x, dp, br);
+                        }
+                    }
+                    self.seg_mem[x] = true;
+                    continue;
+                }
+            }
+            if (w & WANT_REMAT) != 0 && !bound && !in_loop_rd && all != 0 && (all & (~cs | cused)) == 0 && (any & ~cs) != 0 {
                 let (br, _gain) = self.pick_span(b, dp, st, any & ~cs, sets, cused, pinm);
                 if br != REG_NONE {
                     cused |= sets.saved(br);
@@ -7503,7 +7599,7 @@ extend Live {
                 // In call-bearing bodies, avoid spending a *fresh* callee-saved register for truly cold
                 // rare-block calls when a caller-saved register is available for the whole live range;
                 // an already-saved CSR (`cused`) costs nothing and saves `save_scratch` spills.
-                let cold_only = self.kc[np] != 0 && (pick_all & (sets.xs | sets.xw | sets.vs)) != 0 && (pick_all & kept_cs & cused) == 0 && rare < FREQ_ENTRY / 4;
+                let cold_only = self.kc[np] != 0 && (pick_all & (sets.xs | sets.xw | sets.vs)) != 0 && (pick_all & kept_cs & cused) == 0 && rare < FREQ_ENTRY / 2;
                 let r = if rare != 0 && !cold_only {
                     self.pick_kept(pick_all, sets, kept_cs, cused, rare, bare >= self.save, pinm)
                 } else {
@@ -9428,6 +9524,15 @@ extend Live {
     // `pay` (it weighs no less than `save`), another callee-saved one; the lowest of each,
     // one no parameter of the signature arrives in (`pinm`) first: that parameter may keep it. REG_NONE
     // for none.
+    const fn pick_rr(m: u64, rr: u8) u8 {
+        let hi = if rr < 63 {
+            m & ~((1u64 << rr as u64 + 1) - 1u64)
+        } else {
+            0u64
+        };
+        return ast::pick(hi != 0, hi.trailing_zeros() as u8, m.trailing_zeros() as u8);
+    }
+
     const fn pick(self: &Self, mask: u64, sets: Sets, cused: u64, pay: bool, pinm: u64) u8 {
         let mut best: u64 = 0;
         for i in 0..self.hq.len() {
@@ -9438,28 +9543,33 @@ extend Live {
         if best != 0 {
             return (best & 0xFF) as u8;
         }
+        let rr = ast::pick(
+            (mask & (sets.xs | sets.xw | sets.xc | sets.xa & 0xFFFFFFFFu64)) != 0,
+            self.rr_gp,
+            self.rr_fp,
+        );
         let s = mask & (sets.xs | sets.vs);
         if (s & ~pinm & ~self.avoid) != 0 {
-            return (s & ~pinm & ~self.avoid).trailing_zeros() as u8;
+            return Live::pick_rr(s & ~pinm & ~self.avoid, rr);
         }
         if (s & ~pinm) != 0 {
-            return (s & ~pinm).trailing_zeros() as u8;
+            return Live::pick_rr(s & ~pinm, rr);
         }
         let wd = mask & sets.xw;
         if (wd & ~pinm & ~self.avoid) != 0 {
-            return (wd & ~pinm & ~self.avoid).trailing_zeros() as u8;
+            return Live::pick_rr(wd & ~pinm & ~self.avoid, rr);
         }
         if (wd & ~pinm) != 0 {
-            return (wd & ~pinm).trailing_zeros() as u8;
+            return Live::pick_rr(wd & ~pinm, rr);
         }
         if ((s | wd) & ~self.avoid) != 0 {
-            return ((s | wd) & ~self.avoid).trailing_zeros() as u8;
+            return Live::pick_rr((s | wd) & ~self.avoid, rr);
         }
         if (s | wd) != 0 {
-            return (s | wd).trailing_zeros() as u8;
+            return Live::pick_rr(s | wd, rr);
         }
         if (mask & sets.vu) != 0 {
-            return (mask & sets.vu).trailing_zeros() as u8;
+            return Live::pick_rr(mask & sets.vu, rr);
         }
         let c = mask & (sets.xc | sets.vc);
         if (c & cused & sets.first) != 0 {
@@ -11247,6 +11357,11 @@ extend Live {
         let ni = b.insts.len();
         let nl = self.lblk.len();
         let bit = 1u64 << r as u64;
+        if ((sets.xs | sets.xw) & bit) != 0 {
+            self.rr_gp = r;
+        } else if ((sets.vs | sets.vu) & bit) != 0 {
+            self.rr_fp = r;
+        }
         let mut a = NONE;
         let mut bb: u32 = 0;
         let track_seg = self.greedy && self.after.len() == 0;
@@ -12795,6 +12910,10 @@ pub(package) const fn remat_inst(p: &Package, b: &Body, v: Value) bool {
         return false;
     }
     let t = b.insts[v as usize];
+    if t.op == O_PTRTOINT && is_inst(t.a) {
+        let s = b.insts[t.a as usize];
+        return s.op == O_SLOTADDR || s.op == O_SYMADDR && !tls_sym(p, b, s.a);
+    }
     return t.op == O_ICONST || t.op == O_FCONST || t.op == O_SLOTADDR || t.op == O_SYMADDR && !tls_sym(p, b, t.a);
 }
 

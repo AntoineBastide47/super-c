@@ -1200,3 +1200,60 @@ fn greedy_ra_large_multiword_bitset_160_vregs_cfg() {
     assert(res.folded > 0);
     assert(res.num_slots < res.spills);
 }
+
+@test
+fn greedy_ra_split_respects_early_clob_and_clob() {
+    // Regression test: C.1a / C.2 live-range splitting must extend a split child's end slot to
+    // `2*inst + 2` when its last use is `RAF_EARLY_CLOB` (or non-rd[0] `RAF_TIED`), so a split
+    // operand never aliases `wr[0]` or `clob` (`xmm3`/`xmm4`) at the early-clobbering instruction.
+    let mut f = gra::RaFunc::new();
+    let mut fps: [u32; 22] = [0; 22];
+    for i in 0usize..22usize {
+        fps[i] = add_vreg(&mut f, true, false);
+    }
+    let out_v = add_vreg(&mut f, true, false);
+
+    // b0: define 22 FP vregs across a call so C.1a / C.2 splitting triggers under SysV pressure.
+    let b0_lo = f.insts.len() as u32;
+    for i in 0usize..22usize {
+        push_def(&mut f, fps[i], gra::RAF_FP);
+    }
+    // Pre-call use of all 22.
+    for i in 0usize..22usize {
+        push_use1(&mut f, fps[i], -1);
+    }
+    // Call clobbering all XMM regs (forces C.1a / C.2 splitting).
+    let mut cl = mk_inst();
+    cl.fl = gra::RAF_CALL | gra::RAF_VOLATILE;
+    cl.clob = 0xFFFF0000u64;
+    f.insts.push(cl);
+    // Post-call uses ending with an `RAF_EARLY_CLOB` instruction that clobbers xmm3|xmm4 (`0x180000`).
+    for i in 0usize..20usize {
+        push_use1(&mut f, fps[i], -1);
+    }
+    let mut ec = mk_inst();
+    ec.wr[0] = out_v;
+    ec.nwr = 1;
+    ec.rd[0] = fps[20];
+    ec.rd[1] = fps[21];
+    ec.nrd = 2;
+    ec.clob = 1u64 << 19 | 1u64 << 20;
+    ec.fl = gra::RAF_FP | gra::RAF_EARLY_CLOB;
+    let ec_idx = f.insts.len();
+    f.insts.push(ec);
+    push_use1(&mut f, out_v, -1);
+    let b0_hi = f.insts.len() as u32;
+
+    f.blocks.push(
+        gra::RaBlock { lo: b0_lo, hi: b0_hi, succ0: gra::NO_REG, succ1: gra::NO_REG, freq: 1, loop_depth: 0, flags: 0 },
+    );
+    let cfg = sysv_cfg();
+    let mut res = gra::RaResult::new();
+    assert(gra::solve(&mut f, &cfg, &mut res));
+    assert(gra::verify_code(&f, &res, &cfg) == 0);
+    let pw = res.inst_wr[ec_idx][0];
+    let p0 = res.inst_rd[ec_idx][0];
+    let p1 = res.inst_rd[ec_idx][1];
+    assert(p0 != pw && p1 != pw, "early-clob read aliased dst");
+    assert(p0 != 19 && p0 != 20 && p1 != 19 && p1 != 20, "early-clob read aliased clobbered scratch");
+}

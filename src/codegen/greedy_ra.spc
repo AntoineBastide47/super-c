@@ -4,7 +4,8 @@
 // rematerialization, spill-to-memory folding, local scratch scavenging, and spill-slot coloring.
 
 pub(package) const NO_REG: u32 = 0xFFFFFFFF;
-pub(package) const VREG_BASE: u32 = 32; // 0..15 GP phys, 16..31 FP phys, >= 32 virtual regs
+pub(package) const VREG_BASE: u32 = 48; // 0..15 GP phys, 16..47 FP phys, >= 48 virtual regs
+pub(package) const PHYS_MASK: u64 = 0x0000FFFFFFFFFFFFu64;
 pub(package) const PHYS_FOLDED: u8 = 0xFE; // operand folded directly to `[rsp + slot]`
 pub(package) const PHYS_NONE: u8 = 0xFF;
 
@@ -20,6 +21,7 @@ pub(package) const RAF_REMAT: u16 = 128; // pure rematerializable def (mov imm /
 pub(package) const RAF_WFLAGS: u16 = 256;
 pub(package) const RAF_RFLAGS: u16 = 512;
 pub(package) const RAF_NO_COALESCE: u16 = 1024; // pure copy that must not coalesce across a shrink-wrap boundary
+pub(package) const RAF_EARLY_CLOB: u16 = 2048; // all reads interfere with wr[0] and clob (early-clobber)
 
 // Post-RA edit kinds (`RaEdit.kind`).
 pub(package) const EDIT_NONE: u8 = 0;
@@ -29,6 +31,7 @@ pub(package) const EDIT_REMAT: u8 = 3; // before inst: rematerialize `vreg` into
 pub(package) const EDIT_COPY: u8 = 4; // before inst: copy `phys2` -> `phys`
 pub(package) const EDIT_FOLD_MEM: u8 = 5; // at inst: rewrite `rd[op_idx]` to `[rsp + slot]`
 pub(package) const EDIT_DEL_COPY: u8 = 6; // delete coalesced copy `inst`
+pub(package) const EDIT_STORE_BEFORE: u8 = 7; // before inst (before RELOAD/REMAT/COPY): store `phys` into `slot`
 
 pub(package) struct RaInst {
     pub(package) rd: [u32; 4],
@@ -67,6 +70,8 @@ pub(package) struct RaFunc {
     pub(package) vreg_remat: Vector<bool>,
     pub(package) vreg_def: Vector<u32>, // defining inst index (NO_REG if multi-def / entry)
     pub(package) vreg_no_csr: Vector<bool>, // optional (len == 0 or nv): forbid callee-saved regs (shrink-wrap warm region)
+    pub(package) vreg_no_upper: Vector<bool>, // optional (len == 0 or nv): forbid upper AVX-512 xmm16..31 (non-EVEX ops)
+    pub(package) vreg_size: Vector<u8>, // optional (len == 0 or nv): spill byte width per vreg (8/16/32/64)
 }
 
 extend RaFunc {
@@ -82,6 +87,8 @@ extend RaFunc {
             vreg_remat: Vector::<bool>::new(),
             vreg_def: Vector::<u32>::new(),
             vreg_no_csr: Vector::<bool>::new(),
+            vreg_no_upper: Vector::<bool>::new(),
+            vreg_size: Vector::<u8>::new(),
         };
     }
 
@@ -96,6 +103,8 @@ extend RaFunc {
         self.vreg_remat.truncate(0);
         self.vreg_def.truncate(0);
         self.vreg_no_csr.truncate(0);
+        self.vreg_no_upper.truncate(0);
+        self.vreg_size.truncate(0);
     }
 }
 
@@ -210,6 +219,12 @@ struct Range {
 
 extend Range as Copy {}
 
+extend Range as Default {
+    const fn default() Self {
+        return Range { off: 0, len: 0 };
+    }
+}
+
 struct PhysSeg {
     start: u32,
     end: u32,
@@ -242,6 +257,7 @@ struct PendingFold {
     is_fp: bool,
     vspill: u32,
     occ_id: u32,
+    orig_vreg: u32,
 }
 
 extend PendingFold as Copy {}
@@ -285,6 +301,8 @@ struct DynVreg {
     split_reload_inst: u32,
     extra_reloads_lo: u32,
     extra_reloads_hi: u32,
+    extra_stores_lo: u32,
+    extra_stores_hi: u32,
     local_edit_inst: u32,
     occ_head: u32,
     hint_reg: [u8; 4],
@@ -318,6 +336,8 @@ const fn empty_dyn_vreg() DynVreg {
         split_reload_inst: NO_REG,
         extra_reloads_lo: 0,
         extra_reloads_hi: 0,
+        extra_stores_lo: 0,
+        extra_stores_hi: 0,
         local_edit_inst: NO_REG,
         occ_head: NO_REG,
         hint_reg: [PHYS_NONE; 4],
@@ -335,19 +355,37 @@ const fn sat_add_u32(a: u32, b: u32) u32 {
 }
 
 const fn edit_phase(kind: u8) u8 {
-    if kind == EDIT_RELOAD || kind == EDIT_REMAT || kind == EDIT_COPY {
+    if kind == EDIT_STORE_BEFORE {
         return 0;
     }
-    if kind == EDIT_FOLD_MEM || kind == EDIT_DEL_COPY {
+    if kind == EDIT_RELOAD || kind == EDIT_REMAT || kind == EDIT_COPY {
         return 1;
     }
-    if kind == EDIT_STORE {
+    if kind == EDIT_FOLD_MEM || kind == EDIT_DEL_COPY {
         return 2;
     }
-    return 3;
+    if kind == EDIT_STORE {
+        return 3;
+    }
+    return 4;
 }
 
-const fn edit_lt(a: RaEdit, b: RaEdit) bool {
+const fn is_remat_def_inst(f: &RaFunc, idx: u32) bool {
+    let inst = f.insts[idx as usize];
+    if (inst.fl & RAF_REMAT) != 0 {
+        return true;
+    }
+    if inst.nwr == 1 && inst.wr[0] >= VREG_BASE && inst.wr[0] != NO_REG {
+        let v = (inst.wr[0] - VREG_BASE) as usize;
+        if v < f.nvregs as usize && f.vreg_remat[v] {
+            return true;
+        }
+    }
+    return false;
+}
+
+@always_inline
+const fn edit_lt(a: &RaEdit, b: &RaEdit) bool {
     if a.inst != b.inst {
         return a.inst < b.inst;
     }
@@ -385,6 +423,28 @@ const fn sort_edits(edits: &mut Vector<RaEdit>) {
     if n <= 1 {
         return;
     }
+    let mut sorted = true;
+    for i in 1..n {
+        if edit_lt(&edits[i], &edits[i - 1]) {
+            sorted = false;
+            break;
+        }
+    }
+    if sorted {
+        return;
+    }
+    if n <= 24 {
+        for i in 1..n {
+            let key = edits[i];
+            let mut j = i;
+            while j > 0 && edit_lt(&key, &edits[j - 1]) {
+                edits[j] = edits[j - 1];
+                j -= 1;
+            }
+            edits[j] = key;
+        }
+        return;
+    }
     // Deterministic heapsort.
     let mut start = n / 2;
     while start > 0 {
@@ -396,10 +456,10 @@ const fn sort_edits(edits: &mut Vector<RaEdit>) {
                 break;
             }
             let mut swap_i = root;
-            if edit_lt(edits[swap_i], edits[child]) {
+            if edit_lt(&edits[swap_i], &edits[child]) {
                 swap_i = child;
             }
-            if child + 1 < n && edit_lt(edits[swap_i], edits[child + 1]) {
+            if child + 1 < n && edit_lt(&edits[swap_i], &edits[child + 1]) {
                 swap_i = child + 1;
             }
             if swap_i == root {
@@ -423,10 +483,10 @@ const fn sort_edits(edits: &mut Vector<RaEdit>) {
                 break;
             }
             let mut swap_i = root;
-            if edit_lt(edits[swap_i], edits[child]) {
+            if edit_lt(&edits[swap_i], &edits[child]) {
                 swap_i = child;
             }
-            if child + 1 < end && edit_lt(edits[swap_i], edits[child + 1]) {
+            if child + 1 < end && edit_lt(&edits[swap_i], &edits[child + 1]) {
                 swap_i = child + 1;
             }
             if swap_i == root {
@@ -965,10 +1025,7 @@ fn build_intervals(
 
     seg_pool.truncate(0);
     reg_ranges.truncate(0);
-    reg_ranges.reserve(nregs as usize);
-    for _r in 0..nregs {
-        reg_ranges.push(Range { off: 0, len: 0 });
-    }
+    reg_ranges.resize_default(nregs as usize);
     if ni == 0 || nb == 0 {
         return;
     }
@@ -976,11 +1033,10 @@ fn build_intervals(
     let stride = nb * nwords;
     let mut liveness = Vector::<u64>::new();
     liveness.resize_default(stride * 4);
-    let bu_off: usize = 0;
-    let bd_off: usize = stride;
-    let li_off: usize = stride * 2;
-    let lo_off: usize = stride * 3;
     let lv_s = liveness.as_mut_slice();
+    let (bu_s, lv_r1) = lv_s.split_at_mut(stride);
+    let (bd_s, lv_r2) = lv_r1.split_at_mut(stride);
+    let (li_s, lo_s) = lv_r2.split_at_mut(stride);
     let fi = f.insts.as_slice();
     let has_sk = skip_inst.len() == ni;
     let sk_s = skip_inst.as_slice();
@@ -997,6 +1053,8 @@ fn build_intervals(
             ni
         };
         let base = b * nwords;
+        let bu_b = &mut bu_s[base..base + nwords];
+        let bd_b = &mut bd_s[base..base + nwords];
         for i in lo..hi {
             let inst = fi[i];
             if (inst.fl & RAF_DEAD) != 0 || has_sk && sk_s[i] {
@@ -1007,32 +1065,32 @@ fn build_intervals(
                 if r < nregs {
                     let w = (r >> 6) as usize;
                     let bit = 1u64 << (r & 63);
-                    if (lv_s[bd_off + base + w] & bit) == 0 {
-                        lv_s[bu_off + base + w] |= bit;
+                    if (bd_b[w] & bit) == 0 {
+                        bu_b[w] |= bit;
                     }
                 }
             }
             if inst.fix_rd != 0 {
-                lv_s[bu_off + base] |= inst.fix_rd & 0xFFFFFFFFu64 & ~lv_s[bd_off + base];
+                bu_b[0] |= inst.fix_rd & PHYS_MASK & ~bd_b[0];
             }
             for k in 0..inst.nwr as usize {
                 let r = inst.wr[k];
                 if r < nregs {
                     let w = (r >> 6) as usize;
                     let bit = 1u64 << (r & 63);
-                    lv_s[bd_off + base + w] |= bit;
+                    bd_b[w] |= bit;
                 }
             }
             if inst.fix_wr != 0 {
-                lv_s[bd_off + base] |= inst.fix_wr & 0xFFFFFFFFu64;
+                bd_b[0] |= inst.fix_wr & PHYS_MASK;
             }
             if inst.clob != 0 {
-                lv_s[bd_off + base] |= inst.clob & 0xFFFFFFFFu64;
+                bd_b[0] |= inst.clob & PHYS_MASK;
             }
         }
-        for w in 0..nwords {
-            lv_s[li_off + base + w] = lv_s[bu_off + base + w];
-        }
+    }
+    if stride > 0 {
+        li_s.copy_from_slice(bu_s);
     }
 
     // 2. Exact backward CFG liveness fixpoint (single flat dense u64 buffer).
@@ -1050,27 +1108,34 @@ fn build_intervals(
                 continue;
             }
             let base = b * nwords;
+            let bu_b = &bu_s[base..base + nwords];
+            let bd_b = &bd_s[base..base + nwords];
+            let lo_b = &mut lo_s[base..base + nwords];
             if !has_ex && s0 < nb && s1 < nb {
-                let b0 = li_off + s0 * nwords;
-                let b1 = li_off + s1 * nwords;
+                let b0 = s0 * nwords;
+                let b1 = s1 * nwords;
                 for w in 0..nwords {
-                    let ow = lv_s[b0 + w] | lv_s[b1 + w];
-                    let iw = lv_s[bu_off + base + w] | ow & ~lv_s[bd_off + base + w];
-                    if ow != lv_s[lo_off + base + w] || iw != lv_s[li_off + base + w] {
-                        lv_s[lo_off + base + w] = ow;
-                        lv_s[li_off + base + w] = iw;
-                        changed = true;
+                    let ow = li_s[b0 + w] | li_s[b1 + w];
+                    if ow != lo_b[w] {
+                        lo_b[w] = ow;
+                        let iw = bu_b[w] | ow & ~bd_b[w];
+                        if iw != li_s[base + w] {
+                            li_s[base + w] = iw;
+                            changed = true;
+                        }
                     }
                 }
             } else if !has_ex && s0 < nb {
-                let b0 = li_off + s0 * nwords;
+                let b0 = s0 * nwords;
                 for w in 0..nwords {
-                    let ow = lv_s[b0 + w];
-                    let iw = lv_s[bu_off + base + w] | ow & ~lv_s[bd_off + base + w];
-                    if ow != lv_s[lo_off + base + w] || iw != lv_s[li_off + base + w] {
-                        lv_s[lo_off + base + w] = ow;
-                        lv_s[li_off + base + w] = iw;
-                        changed = true;
+                    let ow = li_s[b0 + w];
+                    if ow != lo_b[w] {
+                        lo_b[w] = ow;
+                        let iw = bu_b[w] | ow & ~bd_b[w];
+                        if iw != li_s[base + w] {
+                            li_s[base + w] = iw;
+                            changed = true;
+                        }
                     }
                 }
             } else {
@@ -1087,22 +1152,24 @@ fn build_intervals(
                 for w in 0..nwords {
                     let mut ow: u64 = 0;
                     if s0 < nb {
-                        ow |= lv_s[li_off + s0 * nwords + w];
+                        ow |= li_s[s0 * nwords + w];
                     }
                     if s1 < nb {
-                        ow |= lv_s[li_off + s1 * nwords + w];
+                        ow |= li_s[s1 * nwords + w];
                     }
                     for ei in ex_lo..ex_hi {
                         let es = f.extra_succs[ei] as usize;
                         if es < nb {
-                            ow |= lv_s[li_off + es * nwords + w];
+                            ow |= li_s[es * nwords + w];
                         }
                     }
-                    let iw = lv_s[bu_off + base + w] | ow & ~lv_s[bd_off + base + w];
-                    if ow != lv_s[lo_off + base + w] || iw != lv_s[li_off + base + w] {
-                        lv_s[lo_off + base + w] = ow;
-                        lv_s[li_off + base + w] = iw;
-                        changed = true;
+                    if ow != lo_b[w] {
+                        lo_b[w] = ow;
+                        let iw = bu_b[w] | ow & ~bd_b[w];
+                        if iw != li_s[base + w] {
+                            li_s[base + w] = iw;
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -1120,7 +1187,7 @@ fn build_intervals(
     let ce_s = cur_end.as_mut_slice();
     let mut touched = Vector::<u32>::new();
     touched.reserve(64);
-    let mut pending_phys: [u32; 32] = [NO_REG; 32];
+    let mut pending_phys: [u32; 48] = [NO_REG; 48];
 
     let mut b = nb;
     while b > 0 {
@@ -1138,10 +1205,11 @@ fn build_intervals(
         let b_start: u32 = blk.lo * 2;
         let b_end: u32 = hi as u32 * 2;
         let base = b * nwords;
+        let lo_b = &lo_s[base..base + nwords];
 
         // Seed live-out registers at block exit.
         for w in 0..nwords {
-            let mut m = lv_s[lo_off + base + w];
+            let mut m = lo_b[w];
             while m != 0 {
                 let tz = m.trailing_zeros() as u32;
                 let r: u32 = (w as u32 << 6) + tz;
@@ -1187,7 +1255,7 @@ fn build_intervals(
             }
 
             // Physical clobbers and `fix_wr` kill/def at `[2*i+1, 2*i+2)`.
-            let mut cm = (inst.clob | inst.fix_wr) & 0xFFFFFFFFu64;
+            let mut cm = (inst.clob | inst.fix_wr) & PHYS_MASK;
             while cm != 0 {
                 let p = cm.trailing_zeros() as u32;
                 let ce = ce_s[p as usize];
@@ -1205,12 +1273,13 @@ fn build_intervals(
             // so `wr[0]` (starting at `2*i + 1`) never collides with a dying `rd[k]` and avoids Stage 4
             // scavenge copies / full-pressure fallback.
             let is_tied = (inst.fl & RAF_TIED) != 0 && inst.nwr >= 1 && inst.nrd >= 1;
+            let is_ec = (inst.fl & RAF_EARLY_CLOB) != 0;
             for k in 0..inst.nrd as usize {
                 let r = inst.rd[k];
                 if r >= nregs {
                     continue;
                 }
-                let need_end = if is_tied && k >= 1 && r != inst.rd[0] && r != inst.wr[0] {
+                let need_end = if is_ec || is_tied && k >= 1 && r != inst.rd[0] && r != inst.wr[0] {
                     after_pos
                 } else {
                     def_pos
@@ -1222,7 +1291,7 @@ fn build_intervals(
                     ce_s[r as usize] = need_end;
                 }
             }
-            let mut rm = inst.fix_rd & 0xFFFFFFFFu64;
+            let mut rm = inst.fix_rd & PHYS_MASK;
             while rm != 0 {
                 let p = rm.trailing_zeros() as u32;
                 if ce_s[p as usize] == 0 {
@@ -1248,8 +1317,8 @@ fn build_intervals(
         // (e.g. >4 ABI call args or return values before `MI_RET`). Skip entirely when no physical
         // register is defined in this block or neither a call nor a block exit exists.
         let is_exit_blk = blk.succ0 == NO_REG && blk.succ1 == NO_REG && (!has_ex_tbl || f.extra_succ_len[b] == 0);
-        if (has_call || is_exit_blk) && (lv_s[bd_off + base] & 0xFFFFFFFFu64) != 0 {
-            for p in 0..32 {
+        if (has_call || is_exit_blk) && (bd_s[base] & PHYS_MASK) != 0 {
+            for p in 0..48 {
                 pending_phys[p] = NO_REG;
             }
             for j in lo..hi {
@@ -1263,7 +1332,7 @@ fn build_intervals(
                         pending_phys[r as usize] = NO_REG;
                     }
                 }
-                let mut cm = inst.clob & 0xFFFFFFFFu64;
+                let mut cm = inst.clob & PHYS_MASK;
                 let consumes_pending = (inst.fl & RAF_CALL) != 0 || is_exit_blk && inst.nwr == 0;
                 while cm != 0 {
                     let p = cm.trailing_zeros() as u32;
@@ -1340,7 +1409,7 @@ fn build_intervals(
 }
 
 const fn add_hint(v: &mut DynVreg, phys: u8, w: u32) {
-    if phys >= 32 {
+    if phys >= 48 {
         return;
     }
     let add_w = if w == 0 {
@@ -1488,6 +1557,7 @@ const fn phys_has_assigned_conflict_multi(
     return false;
 }
 
+@always_inline
 const fn phys_contains_slot(segs: &Vector<PhysSeg>, slot: u32) bool {
     let idx = phys_lower_bound(segs, slot);
     if idx < segs.len() {
@@ -1649,6 +1719,33 @@ const fn compute_weight(raw_cost: u64, total_len: u32) u64 {
     return w64;
 }
 
+@always_inline
+const fn is_phys_free_span(pool: &Vector<Segment>, fixed_r: Range, segs: &Vector<PhysSeg>, start: u32, end: u32) bool {
+    if fixed_r.len > 0 {
+        let mut lo: u32 = 0;
+        let mut hi: u32 = fixed_r.len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if pool[(fixed_r.off + mid) as usize].end <= start {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < fixed_r.len && pool[(fixed_r.off + lo) as usize].start < end {
+            return false;
+        }
+    }
+    let np = segs.len();
+    if np > 0 && segs[np - 1].end > start && segs[0].start < end {
+        let ip = phys_lower_bound(segs, start);
+        if ip < np && segs[ip].start < end {
+            return false;
+        }
+    }
+    return true;
+}
+
 const fn is_phys_free_for(
     pool: &Vector<Segment>,
     fixed_ranges: &Vector<Range>,
@@ -1660,6 +1757,32 @@ const fn is_phys_free_for(
         return false;
     }
     return !phys_has_assigned_conflict(pool, &phys_segs[p as usize], v.range, v.min_pos, v.max_pos);
+}
+
+const fn range_has_free_reg(
+    pool: &Vector<Segment>,
+    fixed_ranges: &Vector<Range>,
+    phys_segs: &Vector<Vector<PhysSeg>>,
+    r: Range,
+    allowed: u64,
+) bool {
+    if r.len == 0 {
+        return false;
+    }
+    let min_pos = pool[r.off as usize].start;
+    let max_pos = pool[(r.off + r.len - 1) as usize].end;
+    let mut m = allowed & PHYS_MASK;
+    while m != 0 {
+        let p = m.trailing_zeros();
+        m &= m - 1;
+        if ranges_overlap(pool, r, fixed_ranges[p]) {
+            continue;
+        }
+        if !phys_has_assigned_conflict(pool, &phys_segs[p], r, min_pos, max_pos) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Check if `r` has at least one candidate reg in `allowed` that is free of fixed conflicts
@@ -1679,7 +1802,7 @@ fn range_can_allocate(
     }
     let min_pos = pool[r.off as usize].start;
     let max_pos = pool[(r.off + r.len - 1) as usize].end;
-    let mut m = allowed & 0xFFFFFFFFu64;
+    let mut m = allowed & PHYS_MASK;
     while m != 0 {
         let p = m.trailing_zeros();
         m &= m - 1;
@@ -1725,7 +1848,7 @@ fn try_evict(
     let mut best_cnt: usize = 0xFFFFFFFF;
     best_confs.truncate(0);
 
-    let mut m = evict_mask & 0xFFFFFFFFu64;
+    let mut m = evict_mask & PHYS_MASK;
     while m != 0 {
         let p = m.trailing_zeros() as u8;
         m &= m - 1;
@@ -1887,6 +2010,7 @@ fn promote_and_color_spills(
     pending_folds: &mut Vector<PendingFold>,
     confs: &mut Vector<u32>,
     has_no_csr: bool,
+    has_no_upper: bool,
     used_csr: u64,
     vspill_color: &mut Vector<u32>,
 ) {
@@ -1940,7 +2064,7 @@ fn promote_and_color_spills(
             continue;
         }
         let v = vregs[vid as usize];
-        if !v.spilled || v.assigned_phys != PHYS_NONE || v.range.len == 0 {
+        if !v.spilled || v.assigned_phys != PHYS_NONE || v.range.len == 0 || v.extra_stores_lo < v.extra_stores_hi || v.extra_reloads_lo < v.extra_reloads_hi {
             continue;
         }
         let rc32: u64 = if v.raw_cost > 0xFFFFFFFFu64 {
@@ -1963,11 +2087,16 @@ fn promote_and_color_spills(
             }
             let sid = v.vspill_id;
             let no_csr = has_no_csr && v.orig_vreg as usize < nv && f.vreg_no_csr[v.orig_vreg as usize];
+            let no_upper = has_no_upper && v.is_fp && v.orig_vreg as usize < nv && f.vreg_no_upper[v.orig_vreg as usize];
             let base_pool = if v.is_fp {
-                cfg.fp_alloc
+                if no_upper {
+                    cfg.fp_alloc & ~0xFFFF00000000u64
+                } else {
+                    cfg.fp_alloc
+                }
             } else {
                 cfg.gp_alloc
-            } & 0xFFFFFFFFu64;
+            } & PHYS_MASK;
             let pool = if no_csr {
                 base_pool & if v.is_fp {
                     cfg.fp_caller
@@ -1991,7 +2120,7 @@ fn promote_and_color_spills(
             let mut chosen: u8 = PHYS_NONE;
             for hi in 0..4usize {
                 let p = v.hint_reg[hi];
-                if p >= 32 || (allowed >> p & 1u64) == 0 {
+                if p >= 48 || (allowed >> p & 1u64) == 0 {
                     continue;
                 }
                 if ranges_overlap(seg_pool, v.range, reg_ranges[p as usize]) {
@@ -2048,7 +2177,7 @@ fn promote_and_color_spills(
             while ch != NO_REG {
                 let next_ch = child_next[ch as usize];
                 let cp = vregs[ch as usize].assigned_phys;
-                if cp < 32 {
+                if cp < 48 {
                     phys_remove(phys_segs, cp, ch);
                 }
                 let mut cur_o = vregs[ch as usize].occ_head;
@@ -2178,15 +2307,32 @@ fn promote_and_color_spills(
     let total_slots = color_members.len();
     out.num_slots = total_slots as u32;
     let mut cur_off: u32 = 0;
+    let has_vsz = f.vreg_size.len() == f.nvregs as usize;
     for c in 0..total_slots {
-        let sz: u8 = if c < n_fp_colors {
+        let mut sz: u8 = if c < n_fp_colors {
             16
         } else {
             8
         };
+        if has_vsz && c < n_fp_colors {
+            for m in 0..color_members[c].len() {
+                let s = color_members[c][m] as usize;
+                let ow = sid_owner[s];
+                let orig = if ow as usize < vregs.len() {
+                    vregs[ow as usize].orig_vreg
+                } else {
+                    ow
+                };
+                if orig < f.nvregs && f.vreg_size[orig as usize] > sz {
+                    sz = f.vreg_size[orig as usize];
+                }
+            }
+        }
+        let align = sz as u32;
+        cur_off = cur_off + align - 1 & ~(align - 1);
         out.slot_size.push(sz);
         out.slot_off.push(cur_off);
-        cur_off += sz;
+        cur_off += align;
     }
     out.spill_bytes = cur_off;
 }
@@ -2214,7 +2360,7 @@ fn enforce_tied_ops(
         }
         let dst_p = out.inst_wr[i][0];
         let src0_p = out.inst_rd[i][0];
-        if dst_p >= 32 || src0_p >= 32 {
+        if dst_p >= 48 || src0_p >= 48 {
             return false;
         }
         if dst_p == src0_p {
@@ -2229,11 +2375,16 @@ fn enforce_tied_ops(
             }
         }
         if collides {
+            let no_upper_t = is_fp && f.vreg_no_upper.len() == f.nvregs as usize && (inst.wr[0] >= VREG_BASE && inst.wr[0] != NO_REG && f.vreg_no_upper[(inst.wr[0] - VREG_BASE) as usize] || inst.rd[0] >= VREG_BASE && inst.rd[0] != NO_REG && f.vreg_no_upper[(inst.rd[0] - VREG_BASE) as usize]);
             let pool = if is_fp {
-                cfg.fp_alloc
+                if no_upper_t {
+                    cfg.fp_alloc & ~0xFFFF00000000u64
+                } else {
+                    cfg.fp_alloc
+                }
             } else {
                 cfg.gp_alloc
-            } & 0xFFFFFFFFu64;
+            } & PHYS_MASK;
             let caller = if is_fp {
                 cfg.fp_caller
             } else {
@@ -2246,12 +2397,12 @@ fn enforce_tied_ops(
             } & pool;
             let mut busy_mask: u64 = 0;
             for k in 0..inst.nrd as usize {
-                if out.inst_rd[i][k] < 32 {
+                if out.inst_rd[i][k] < 48 {
                     busy_mask |= 1u64 << out.inst_rd[i][k];
                 }
             }
             for k in 0..inst.nwr as usize {
-                if out.inst_wr[i][k] < 32 {
+                if out.inst_wr[i][k] < 48 {
                     busy_mask |= 1u64 << out.inst_wr[i][k];
                 }
             }
@@ -2316,6 +2467,362 @@ fn enforce_tied_ops(
     return true;
 }
 
+const fn split_read_end(f: &RaFunc, occs: &Vector<Occ>, tmp_occ_ids: &Vector<u32>, inst_i: u32) u32 {
+    let fl = f.insts[inst_i as usize].fl;
+    if (fl & RAF_EARLY_CLOB) != 0 {
+        return inst_i * 2 + 2;
+    }
+    if (fl & RAF_TIED) != 0 {
+        for oi in 0..tmp_occ_ids.len() {
+            let o = occs[tmp_occ_ids[oi] as usize];
+            if !o.is_wr && o.inst == inst_i && o.op_idx >= 1 {
+                return inst_i * 2 + 2;
+            }
+        }
+    }
+    return inst_i * 2 + 1;
+}
+
+struct PrefixScratch {
+    pref_in: Vector<bool>,
+    pref_leaf: Vector<bool>,
+    pref_keep: Vector<bool>,
+    pref_blk_uses: Vector<u32>,
+    pref_blk_max_u: Vector<u32>,
+    pref_order: Vector<u32>,
+    pref_segs: Vector<Segment>,
+    best_pref_blks: Vector<u32>,
+    best_pref_segs: Vector<Segment>,
+}
+
+fn new_prefix_scratch() PrefixScratch {
+    return PrefixScratch {
+        pref_in: Vector::<bool>::new(),
+        pref_leaf: Vector::<bool>::new(),
+        pref_keep: Vector::<bool>::new(),
+        pref_blk_uses: Vector::<u32>::new(),
+        pref_blk_max_u: Vector::<u32>::new(),
+        pref_order: Vector::<u32>::new(),
+        pref_segs: Vector::<Segment>::new(),
+        best_pref_blks: Vector::<u32>::new(),
+        best_pref_segs: Vector::<Segment>::new(),
+    };
+}
+
+// Step C.2b (outlined so `solve` stays compact and I-cache-hot): dominated multi-block prefix
+// split for a single-def vreg defined outside loops (`blocks[def_blk].loop_depth == 0`).
+// Returns `(did_prefix_split, all_covered)`.
+@noinline
+fn try_prefix_split(
+    f: &RaFunc,
+    blocks: &Vector<RaBlock>,
+    inst_blk: &Vector<u32>,
+    pred_at: &Vector<u32>,
+    preds: &Vector<u32>,
+    has_jtbl_pred: &Vector<bool>,
+    reg_ranges: &Vector<Range>,
+    tmp_occ_ids: &Vector<u32>,
+    tmp_insts: &mut Vector<u32>,
+    occs: &mut Vector<Occ>,
+    seg_pool: &mut Vector<Segment>,
+    phys_segs: &mut Vector<Vector<PhysSeg>>,
+    vregs: &mut Vector<DynVreg>,
+    vspill_range: &mut Vector<Range>,
+    vspill_fp: &mut Vector<bool>,
+    ps: &mut PrefixScratch,
+    vid: u32,
+    def_i: u32,
+    def_blk: u32,
+    n_uses: u32,
+    pre_pool: u64,
+    out: &mut RaResult,
+) (bool, bool) {
+    let nb = blocks.len();
+    let v = vregs[vid as usize];
+    let dblk = blocks[def_blk as usize];
+    if pre_pool == 0 || dblk.hi <= def_i {
+        return (false, false);
+    }
+    for oi in 0..tmp_occ_ids.len() {
+        let o = occs[tmp_occ_ids[oi] as usize];
+        if !o.is_wr && inst_blk[o.inst as usize] == def_blk && o.inst <= def_i {
+            return (false, false);
+        }
+    }
+    if ps.pref_in.len() < nb {
+        ps.pref_in.resize_default(nb);
+        ps.pref_leaf.resize_default(nb);
+        ps.pref_keep.resize_default(nb);
+        ps.pref_blk_uses.resize_default(nb);
+        ps.pref_blk_max_u.resize_default(nb);
+    }
+    tmp_insts.truncate(0);
+    for oi in 0..tmp_occ_ids.len() {
+        let o = occs[tmp_occ_ids[oi] as usize];
+        if !o.is_wr {
+            let ub = inst_blk[o.inst as usize] as usize;
+            if ps.pref_blk_uses[ub] == 0 {
+                tmp_insts.push(ub as u32);
+                ps.pref_blk_max_u[ub] = o.inst;
+            } else if o.inst > ps.pref_blk_max_u[ub] {
+                ps.pref_blk_max_u[ub] = o.inst;
+            }
+            ps.pref_blk_uses[ub] += 1;
+        }
+    }
+
+    let mut best_p: u8 = PHYS_NONE;
+    let mut best_pscore: u64 = 0;
+    let mut best_phint: bool = false;
+    let mut best_puses: u32 = 0;
+    ps.best_pref_blks.truncate(0);
+    ps.best_pref_segs.truncate(0);
+
+    let mut pm = pre_pool & PHYS_MASK;
+    while pm != 0 {
+        let p = pm.trailing_zeros() as u8;
+        pm &= pm - 1;
+        if !is_phys_free_span(seg_pool, reg_ranges[p as usize], &phys_segs[p as usize], def_i * 2 + 1, dblk.hi * 2) {
+            continue;
+        }
+        ps.pref_order.truncate(0);
+        ps.pref_in[def_blk as usize] = true;
+        ps.pref_order.push(def_blk);
+        let mut qi: usize = 0;
+        while qi < ps.pref_order.len() && ps.pref_order.len() < 128 {
+            let u = ps.pref_order[qi] as usize;
+            qi += 1;
+            if ps.pref_leaf[u] {
+                continue;
+            }
+            let succs: [u32; 2] = [blocks[u].succ0, blocks[u].succ1];
+            for si in 0..2usize {
+                let sc = succs[si];
+                if sc == NO_REG || sc == def_blk || ps.pref_order.len() >= 128 {
+                    continue;
+                }
+                let scu = sc as usize;
+                if ps.pref_in[scu] || has_jtbl_pred[scu] || blocks[scu].hi <= blocks[scu].lo {
+                    continue;
+                }
+                if blocks[scu].succ0 == def_blk || blocks[scu].succ1 == def_blk {
+                    continue;
+                }
+                if !range_contains_slot(seg_pool, v.range, blocks[scu].lo * 2) {
+                    continue;
+                }
+                let plo = pred_at[scu] as usize;
+                let phi = pred_at[scu + 1] as usize;
+                if plo == phi {
+                    continue;
+                }
+                let mut all_preds_in = true;
+                for pi in plo..phi {
+                    let pr = preds[pi] as usize;
+                    if !ps.pref_in[pr] || ps.pref_leaf[pr] {
+                        all_preds_in = false;
+                        break;
+                    }
+                }
+                if !all_preds_in {
+                    continue;
+                }
+                let sc_lo = blocks[scu].lo * 2;
+                let sc_hi = blocks[scu].hi * 2;
+                if is_phys_free_span(seg_pool, reg_ranges[p as usize], &phys_segs[p as usize], sc_lo, sc_hi) {
+                    ps.pref_in[scu] = true;
+                    ps.pref_order.push(sc);
+                } else if ps.pref_blk_uses[scu] > 0 {
+                    let lu_end = split_read_end(f, occs, tmp_occ_ids, ps.pref_blk_max_u[scu]);
+                    if lu_end > sc_lo && is_phys_free_span(
+                        seg_pool,
+                        reg_ranges[p as usize],
+                        &phys_segs[p as usize],
+                        sc_lo,
+                        lu_end,
+                    ) {
+                        ps.pref_in[scu] = true;
+                        ps.pref_leaf[scu] = true;
+                        ps.pref_order.push(sc);
+                    }
+                }
+            }
+        }
+
+        let mut other_uses: u32 = 0;
+        let mut tot_uses: u32 = 0;
+        let mut pscore: u64 = 0;
+        let mut ti = ps.pref_order.len();
+        while ti > 0 {
+            ti -= 1;
+            let u = ps.pref_order[ti] as usize;
+            let mut keep = ps.pref_blk_uses[u] > 0 || u as u32 == def_blk;
+            if !keep && !ps.pref_leaf[u] {
+                let s0 = blocks[u].succ0;
+                let s1 = blocks[u].succ1;
+                if s0 != NO_REG && ps.pref_keep[s0 as usize] || s1 != NO_REG && ps.pref_keep[s1 as usize] {
+                    keep = true;
+                }
+            }
+            ps.pref_keep[u] = keep;
+            if keep && ps.pref_blk_uses[u] > 0 {
+                let uc = ps.pref_blk_uses[u];
+                tot_uses += uc;
+                if u as u32 != def_blk {
+                    other_uses += uc;
+                }
+                let blk = blocks[u];
+                let fq: u64 = if blk.freq > 0 {
+                    blk.freq
+                } else {
+                    1u64
+                };
+                pscore = pscore.saturating_add(
+                    fq.saturating_mul((1u64 + 8u64 * blk.loop_depth as u64).saturating_mul(uc)),
+                );
+            }
+        }
+
+        if other_uses > 0 {
+            let mut is_hint = false;
+            for hi in 0..4usize {
+                if v.hint_reg[hi] == p && v.hint_w[hi] > 0 {
+                    is_hint = true;
+                    break;
+                }
+            }
+            if pscore > best_pscore || pscore == best_pscore && is_hint && !best_phint {
+                ps.pref_segs.truncate(0);
+                for pi in 0..ps.pref_order.len() {
+                    let u = ps.pref_order[pi] as usize;
+                    if !ps.pref_keep[u] {
+                        continue;
+                    }
+                    let s0 = blocks[u].succ0;
+                    let s1 = blocks[u].succ1;
+                    let has_kept_succ = !ps.pref_leaf[u] && (s0 != NO_REG && ps.pref_keep[s0 as usize] || s1 != NO_REG && ps.pref_keep[s1 as usize]);
+                    let slo = if u as u32 == def_blk {
+                        def_i * 2 + 1
+                    } else {
+                        blocks[u].lo * 2
+                    };
+                    let shi = if has_kept_succ {
+                        blocks[u].hi * 2
+                    } else {
+                        split_read_end(f, occs, tmp_occ_ids, ps.pref_blk_max_u[u])
+                    };
+                    if shi > slo {
+                        ps.pref_segs.push(Segment { start: slo, end: shi });
+                    }
+                }
+                if ps.pref_segs.len() > 0 {
+                    best_p = p;
+                    best_pscore = pscore;
+                    best_phint = is_hint;
+                    best_puses = tot_uses;
+                    ps.best_pref_blks.truncate(0);
+                    for pi in 0..ps.pref_order.len() {
+                        let u = ps.pref_order[pi];
+                        if ps.pref_keep[u as usize] {
+                            ps.best_pref_blks.push(u);
+                        }
+                    }
+                    ps.best_pref_segs.truncate(0);
+                    for si in 0..ps.pref_segs.len() {
+                        ps.best_pref_segs.push(ps.pref_segs[si]);
+                    }
+                }
+            }
+        }
+
+        for pi in 0..ps.pref_order.len() {
+            let u = ps.pref_order[pi] as usize;
+            ps.pref_in[u] = false;
+            ps.pref_leaf[u] = false;
+            ps.pref_keep[u] = false;
+        }
+    }
+
+    for bi in 0..tmp_insts.len() {
+        let u = tmp_insts[bi] as usize;
+        ps.pref_blk_uses[u] = 0;
+        ps.pref_blk_max_u[u] = 0;
+    }
+
+    if best_p == PHYS_NONE || ps.best_pref_segs.len() == 0 {
+        return (false, false);
+    }
+    let seg_save = seg_pool.len();
+    for si in 0..ps.best_pref_segs.len() {
+        seg_pool.push(ps.best_pref_segs[si]);
+    }
+    let raw_r = Range { off: seg_save as u32, len: ps.best_pref_segs.len() as u32 };
+    let nlen = sort_and_coalesce_range(seg_pool, raw_r);
+    let pre_r = Range { off: seg_save as u32, len: nlen };
+    let mut v_pre = empty_dyn_vreg();
+    v_pre.is_fp = v.is_fp;
+    v_pre.split_count = 3;
+    v_pre.orig_vreg = v.orig_vreg;
+    v_pre.def_inst = def_i;
+    v_pre.range = pre_r;
+    v_pre.min_pos = seg_pool[seg_save].start;
+    v_pre.max_pos = seg_pool[seg_save + nlen as usize - 1].end;
+    v_pre.raw_cost = best_pscore;
+    v_pre.weight = compute_weight(best_pscore, range_total_len(seg_pool, pre_r));
+
+    if !is_phys_free_for(seg_pool, reg_ranges, phys_segs, v_pre, best_p) {
+        seg_pool.truncate(seg_save);
+        return (false, false);
+    }
+    for bi in 0..ps.best_pref_blks.len() {
+        ps.pref_keep[ps.best_pref_blks[bi] as usize] = true;
+    }
+    let all_covered = best_puses == n_uses && v.vspill_id == NO_REG;
+    let vspill = if all_covered {
+        NO_REG
+    } else if v.vspill_id != NO_REG {
+        v.vspill_id
+    } else {
+        let sid = vspill_range.len() as u32;
+        vspill_range.push(v.range);
+        vspill_fp.push(v.is_fp);
+        out.spills += 1;
+        sid
+    };
+    v_pre.vspill_id = vspill;
+    if !all_covered {
+        v_pre.split_store_inst = def_i;
+    }
+    let mut rest_head: u32 = NO_REG;
+    for oi in 0..tmp_occ_ids.len() {
+        let oid = tmp_occ_ids[oi];
+        let o = occs[oid as usize];
+        let in_pre = o.is_wr || ps.pref_keep[inst_blk[o.inst as usize] as usize];
+        if in_pre {
+            occs[oid as usize].next = v_pre.occ_head;
+            v_pre.occ_head = oid;
+        } else {
+            occs[oid as usize].next = rest_head;
+            rest_head = oid;
+        }
+    }
+    for bi in 0..ps.best_pref_blks.len() {
+        ps.pref_keep[ps.best_pref_blks[bi] as usize] = false;
+    }
+    let pre_id = vregs.len() as u32;
+    vregs.push(v_pre);
+    phys_assign(seg_pool, phys_segs, vregs, pre_id, best_p);
+    out.splits += 1;
+    if all_covered {
+        vregs[vid as usize].spilled = true;
+        vregs[vid as usize].occ_head = NO_REG;
+        return (true, true);
+    }
+    vregs[vid as usize].vspill_id = vspill;
+    vregs[vid as usize].occ_head = rest_head;
+    return (true, false);
+}
+
 pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
     out.clear();
     let ni = f.insts.len();
@@ -2370,6 +2877,9 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         }
     }
     let mut split_reloads = Vector::<u32>::new();
+    let mut split_stores = Vector::<u32>::new();
+    let mut hole_stores = Vector::<u32>::new();
+    let mut hole_reloads = Vector::<u32>::new();
     let mut loop_in = Vector::<bool>::new();
     let mut loop_q = Vector::<u32>::new();
     let mut loop_blks = Vector::<u32>::new();
@@ -2378,6 +2888,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
     let mut best_loop_blks = Vector::<u32>::new();
     let mut best_loop_reloads = Vector::<u32>::new();
     let mut best_loop_segs = Vector::<Segment>::new();
+    let mut pref_sc = new_prefix_scratch();
 
     // Stage 1: Exact instruction-index backward CFG liveness & live intervals.
     let mut seg_pool = Vector::<Segment>::new();
@@ -2434,6 +2945,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
 
     // Stage 2: Two-address & copy coalescing + physical-register hinting.
     let has_no_csr = f.vreg_no_csr.len() == nv;
+    let has_no_upper = f.vreg_no_upper.len() == nv && (cfg.fp_alloc & 0xFFFF00000000u64) != 0;
     let mut uf_parent = Vector::<u32>::new();
     let mut vreg_range = Vector::<Range>::new();
     let mut vreg_remat_cur = Vector::<bool>::new();
@@ -2510,6 +3022,9 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             continue;
         }
         if has_no_csr && f.vreg_no_csr[vd as usize] != f.vreg_no_csr[vs as usize] {
+            continue;
+        }
+        if has_no_upper && f.vreg_no_upper[vd as usize] != f.vreg_no_upper[vs as usize] {
             continue;
         }
         // Preserve `vreg_remat` invariant.
@@ -2673,13 +3188,20 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
     // Compute fixed-point integer spill weights and populate deterministic max-heap.
     let mut heap = Vector::<HeapItem>::new();
     heap.reserve(nv);
+    let mut hinted_mask: u64 = 0;
     for v in 0..nv {
         if uf_parent[v] != v as u32 || vregs[v].range.len == 0 || vregs[v].occ_head == NO_REG {
             continue;
         }
+        for hi in 0..4usize {
+            let hp = vregs[v].hint_reg[hi];
+            if hp < 48 {
+                hinted_mask |= 1u64 << hp as u64;
+            }
+        }
         let tlen = range_total_len(&seg_pool, vregs[v].range);
         let eff_cost = if cfg.allow_remat && vregs[v].is_remat {
-            (vregs[v].raw_cost >> 1).max(1)
+            (vregs[v].raw_cost >> 2).max(1)
         } else {
             vregs[v].raw_cost
         };
@@ -2689,8 +3211,8 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
 
     // Stage 3: Priority-Queue RAGreedy Allocation.
     let mut phys_segs = Vector::<Vector<PhysSeg>>::new();
-    phys_segs.reserve(32);
-    for _p in 0..32 {
+    phys_segs.reserve(48);
+    for _p in 0..48 {
         phys_segs.push(Vector::<PhysSeg>::new());
     }
 
@@ -2698,6 +3220,8 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
     let mut vspill_fp = Vector::<bool>::new();
     let mut pending_folds = Vector::<PendingFold>::new();
     let mut used_csr: u64 = 0;
+    let mut rr_gp: u8 = 0;
+    let mut rr_fp: u8 = 16;
 
     let mut confs = Vector::<u32>::new();
     let mut best_confs = Vector::<u32>::new();
@@ -2709,7 +3233,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
     } else {
         1u32
     };
-    let remat_csr_thresh: u64 = (entry_freq as u64 * 3u64).max(cfg.csr_cost);
+    let remat_csr_thresh: u64 = (entry_freq as u64 * 8u64).max(cfg.csr_cost);
 
     // Bound iterations generously to guard against any unexpected cycle.
     let max_ra_steps: usize = (nv + ni + 64) * 32;
@@ -2727,11 +3251,16 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         }
 
         let no_csr = has_no_csr && v.orig_vreg as usize < nv && f.vreg_no_csr[v.orig_vreg as usize];
+        let no_upper = has_no_upper && v.is_fp && v.orig_vreg as usize < nv && f.vreg_no_upper[v.orig_vreg as usize];
         let base_pool = if v.is_fp {
-            cfg.fp_alloc
+            if no_upper {
+                cfg.fp_alloc & ~0xFFFF00000000u64
+            } else {
+                cfg.fp_alloc
+            }
         } else {
             cfg.gp_alloc
-        } & 0xFFFFFFFFu64;
+        } & PHYS_MASK;
         let pool = if no_csr {
             base_pool & if v.is_fp {
                 cfg.fp_caller
@@ -2778,7 +3307,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         }
         for hi in 0..4 {
             let p = v.hint_reg[h_order[hi]];
-            if p >= 32 || (pool >> p & 1u64) == 0 {
+            if p >= 48 || (pool >> p & 1u64) == 0 {
                 continue;
             }
             let is_unused_csr = ((callee & ~used_csr) >> p & 1u64) != 0;
@@ -2791,15 +3320,57 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             }
         }
 
-        // A.2: Free caller-saved register.
+        // A.2: Free caller-saved register: prefer unhinted regs first so short-lived loop temps
+        // do not steal incoming argument / return registers hinted by longer-lived vregs, rotating
+        // within equal-encoding-cost tiers to preserve ILP / pairing.
         if chosen == PHYS_NONE {
-            let mut m = caller;
-            while m != 0 {
-                let p = m.trailing_zeros() as u8;
-                m &= m - 1;
-                if is_phys_free_for(&seg_pool, &reg_ranges, &phys_segs, v, p) {
-                    chosen = p;
+            let rr = if v.is_fp {
+                rr_fp
+            } else {
+                rr_gp
+            };
+            let unh = caller & ~hinted_mask;
+            let hnt = caller & hinted_mask;
+            let tiers: [u64; 4] = if v.is_fp {
+                [unh & 0xFFFF0000u64, unh & 0xFFFF00000000u64, hnt & 0xFFFF0000u64, hnt & 0xFFFF00000000u64]
+            } else {
+                [unh & 0xFFu64, unh & ~0xFFu64, hnt & 0xFFu64, hnt & ~0xFFu64]
+            };
+            for ti in 0..4usize {
+                let tier = tiers[ti];
+                if tier == 0 {
+                    continue;
+                }
+                let hi_m = if rr < 47 {
+                    tier & ~((1u64 << rr as u64 + 1) - 1u64)
+                } else {
+                    0u64
+                };
+                let lo_m = tier & ~hi_m;
+                let halves: [u64; 2] = [hi_m, lo_m];
+                for hi_i in 0..2usize {
+                    let mut m = halves[hi_i];
+                    while m != 0 {
+                        let p = m.trailing_zeros() as u8;
+                        m &= m - 1;
+                        if is_phys_free_for(&seg_pool, &reg_ranges, &phys_segs, v, p) {
+                            chosen = p;
+                            break;
+                        }
+                    }
+                    if chosen != PHYS_NONE {
+                        break;
+                    }
+                }
+                if chosen != PHYS_NONE {
                     break;
+                }
+            }
+            if chosen != PHYS_NONE {
+                if v.is_fp {
+                    rr_fp = chosen;
+                } else {
+                    rr_gp = chosen;
                 }
             }
         }
@@ -2961,8 +3532,8 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             return false;
         }
 
-        // --- Step C: Live-Range Splitting (bounded: up to 3 sequential loop/block splits per vreg, single-def non-remat non-coalesced) ---
-        if cfg.allow_split && v.split_count < 3 && !v.is_remat && !v.has_coalesced && v.def_inst != NO_REG {
+        // --- Step C: Live-Range Splitting (bounded: up to 3 sequential loop/block splits per vreg, single-def non-remat) ---
+        if cfg.allow_split && v.split_count < 3 && !v.is_remat && (!v.has_coalesced || !v.is_fp) && v.def_inst != NO_REG {
             let def_i = v.def_inst;
             let def_blk = inst_blk[def_i as usize];
             // Collect all occurrences of `vid`.
@@ -3032,12 +3603,12 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     if post_uses >= 1 && (pre_uses >= 1 || post_uses >= 2) {
                         let pre_start = def_i * 2 + 1;
                         let pre_end = if pre_uses > 0 {
-                            max_pre * 2 + 1
+                            split_read_end(f, &occs, &tmp_occ_ids, max_pre)
                         } else {
                             def_i * 2 + 2
                         };
                         let post_start = min_post * 2;
-                        let post_end = max_post * 2 + 1;
+                        let post_end = split_read_end(f, &occs, &tmp_occ_ids, max_post);
                         let pre_r = append_single_seg(&mut seg_pool, pre_start, pre_end);
                         let post_r = append_single_seg(&mut seg_pool, post_start, post_end);
                         let check_pool = if csr_allowed {
@@ -3169,7 +3740,11 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                         }
                     }
                 }
-                let check_pool = caller;
+                let check_pool = if crosses_clob_call {
+                    caller
+                } else {
+                    caller | callee & used_csr
+                };
                 let mut best_lscore: u64 = 0;
                 let mut best_lrc: u64 = 0;
                 best_loop_blks.truncate(0);
@@ -3178,11 +3753,13 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
 
                 // Candidate headers: loop blocks `h > 0` with `h != def_blk` and `!has_jtbl_pred[h]`
                 // that have at least one outside pred (lower depth) and one backedge pred (same/deeper depth).
-                if crosses_clob_call && !split_cfg_built {
+                // When `!crosses_clob_call`, only accept loops that have an immediately free register
+                // (`range_has_free_reg`) so we hoist spill loads out of secondary loops without evictions.
+                if check_pool != 0 && !split_cfg_built {
                     build_split_cfg(f, &blocks, &mut pred_at, &mut preds, &mut has_jtbl_pred, &mut loop_in);
                     split_cfg_built = true;
                 }
-                let hdr_hi = if crosses_clob_call {
+                let hdr_hi = if check_pool != 0 {
                     nb
                 } else {
                     1usize
@@ -3368,7 +3945,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                                         if cfq > max_call_freq {
                                             max_call_freq = cfq;
                                         }
-                                        if n_clob_calls > 2 {
+                                        if n_clob_calls > 8 {
                                             bad_loop = true;
                                             break;
                                         }
@@ -3402,7 +3979,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                                             if last_read_end == 0 {
                                                 for oi in 0..tmp_occ_ids.len() {
                                                     if occs[tmp_occ_ids[oi] as usize].inst == pi_idx {
-                                                        last_read_end = pi_idx * 2 + 1;
+                                                        last_read_end = split_read_end(f, &occs, &tmp_occ_ids, pi_idx);
                                                         break;
                                                     }
                                                 }
@@ -3433,7 +4010,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                                             }
                                             if (rinst.fl & RAF_CALL) != 0 && (rinst.clob & call_clob_check) != 0 {
                                                 n_clob_calls += 1;
-                                                if n_clob_calls > 2 {
+                                                if n_clob_calls > 8 {
                                                     bad_loop = true;
                                                     break;
                                                 }
@@ -3460,13 +4037,20 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                                             if reads_v {
                                                 break;
                                             }
-                                            if (rinst.fl & RAF_COPY) != 0 && rinst.nrd == 1 && rinst.rd[0] < VREG_BASE {
+                                            if (rinst.fl & RAF_COPY) != 0 && rinst.nrd == 1 && rinst.rd[0] < VREG_BASE || is_remat_def_inst(
+                                                f,
+                                                ri,
+                                            ) {
                                                 ri += 1;
                                                 continue;
                                             }
                                             break;
                                         }
-                                        if bad_loop || ri >= blk.hi || !range_contains_slot(&seg_pool, v.range, ri * 2) {
+                                        if bad_loop || ri >= blk.hi || is_remat_def_inst(f, ri) || !range_contains_slot(
+                                            &seg_pool,
+                                            v.range,
+                                            ri * 2,
+                                        ) {
                                             bad_loop = true;
                                             break;
                                         }
@@ -3491,16 +4075,21 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                                     let nlen = sort_and_coalesce_range(&mut seg_pool, raw_r);
                                     let hot_r = Range { off: seg_save as u32, len: nlen };
                                     let hot_w = v.weight;
-                                    if range_can_allocate(
-                                        &seg_pool,
-                                        &reg_ranges,
-                                        &phys_segs,
-                                        &vregs,
-                                        hot_r,
-                                        hot_w,
-                                        check_pool,
-                                        &mut confs,
-                                    ) {
+                                    let can_alloc = if crosses_clob_call {
+                                        range_can_allocate(
+                                            &seg_pool,
+                                            &reg_ranges,
+                                            &phys_segs,
+                                            &vregs,
+                                            hot_r,
+                                            hot_w,
+                                            check_pool,
+                                            &mut confs,
+                                        )
+                                    } else {
+                                        range_has_free_reg(&seg_pool, &reg_ranges, &phys_segs, hot_r, check_pool)
+                                    };
+                                    if can_alloc {
                                         best_lscore = l_score;
                                         best_lrc = l_rc;
                                         best_loop_blks.truncate(0);
@@ -3700,9 +4289,10 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     };
                     let score: u64 = freq * (1u64 + 8u64 * blk.loop_depth as u64) * cnt as u64;
                     if score > best_score {
-                        let hot_r = append_single_seg(&mut seg_pool, fu * 2, lu * 2 + 1);
+                        let lu_end = split_read_end(f, &occs, &tmp_occ_ids, lu);
+                        let hot_r = append_single_seg(&mut seg_pool, fu * 2, lu_end);
                         let hot_rc: u64 = freq.saturating_mul((1u64 + 8u64 * blk.loop_depth as u64).saturating_mul(cnt));
-                        let hot_w = compute_weight(hot_rc, lu * 2 + 1 - fu * 2);
+                        let hot_w = compute_weight(hot_rc, lu_end - fu * 2);
                         if range_can_allocate(
                             &seg_pool,
                             &reg_ranges,
@@ -3733,7 +4323,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     };
 
                     let hot_start = best_first * 2;
-                    let hot_end = best_last * 2 + 1;
+                    let hot_end = split_read_end(f, &occs, &tmp_occ_ids, best_last);
                     let hot_r = append_single_seg(&mut seg_pool, hot_start, hot_end);
 
                     let mut v_hot = empty_dyn_vreg();
@@ -3805,11 +4395,51 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                 }
             }
 
+            // C.2b: Outlined dominated multi-block prefix split.
+            let mut did_prefix_split = false;
+            if !did_split && !all_in_def_blk && n_uses >= 1 && blocks[def_blk as usize].loop_depth == 0 {
+                if !split_cfg_built {
+                    build_split_cfg(f, &blocks, &mut pred_at, &mut preds, &mut has_jtbl_pred, &mut loop_in);
+                    split_cfg_built = true;
+                }
+                let (ps_ok, ps_all) = try_prefix_split(
+                    f,
+                    &blocks,
+                    &inst_blk,
+                    &pred_at,
+                    &preds,
+                    &has_jtbl_pred,
+                    &reg_ranges,
+                    &tmp_occ_ids,
+                    &mut tmp_insts,
+                    &mut occs,
+                    &mut seg_pool,
+                    &mut phys_segs,
+                    &mut vregs,
+                    &mut vspill_range,
+                    &mut vspill_fp,
+                    &mut pref_sc,
+                    vid,
+                    def_i,
+                    def_blk,
+                    n_uses,
+                    caller | callee & used_csr,
+                    out,
+                );
+                if ps_ok {
+                    did_prefix_split = true;
+                    v = vregs[vid as usize];
+                    if ps_all {
+                        did_split = true;
+                    }
+                }
+            }
+
             // C.3: Def-block call-free prefix split right before spilling: keep `v` in a free
             // caller-saved or already-used CSR from `def_i` through its last call-free read in
             // `def_blk`, storing once to `vspill` right after `def_i`, and spill only the
             // remaining post-call / other-block reads in Step E.
-            if !did_split && !all_in_def_blk && n_uses >= 1 {
+            if !did_split && !did_prefix_split && !all_in_def_blk && n_uses >= 1 {
                 let dblk = blocks[def_blk as usize];
                 let mut first_call: u32 = dblk.hi;
                 for ci in def_i + 1..dblk.hi {
@@ -3847,7 +4477,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                 }
                 if !read_at_def && (pre_cnt >= 2 || pre_cnt == 1 && has_nonfold) {
                     let pre_start = def_i * 2 + 1;
-                    let pre_end = if (f.insts[max_pre as usize].fl & RAF_TIED) != 0 {
+                    let pre_end = if (f.insts[max_pre as usize].fl & (RAF_TIED | RAF_EARLY_CLOB)) != 0 {
                         max_pre * 2 + 2
                     } else {
                         max_pre * 2 + 1
@@ -3879,6 +4509,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                             let sid = vspill_range.len() as u32;
                             vspill_range.push(v.range);
                             vspill_fp.push(v.is_fp);
+                            vregs[vid as usize].vspill_id = sid;
                             out.spills += 1;
                             sid
                         };
@@ -3922,6 +4553,236 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
 
             if did_split {
                 continue;
+            }
+        }
+
+        // C.4: Multi-def / loop-carried phi / arbitrary-CFG cold-call hole split: when a hot vreg
+        // (loop-used or straight-line multi-use) fails allocation only because it crosses 1..=8
+        // strictly colder clobbering calls, punch holes around those cold calls (`EDIT_STORE_BEFORE`
+        // before each cold call's arg setup, `EDIT_RELOAD` after) so the vreg stays in a
+        // caller-saved register on the hot path with zero hot-path stack ops.
+        if cfg.allow_split && v.split_count == 0 && v.vspill_id == NO_REG && !v.is_remat && caller != 0 {
+            let call_clob_check = if v.is_fp {
+                caller
+            } else {
+                caller & ~(1u64 << 10 | 1u64 << 11)
+            };
+            tmp_occ_ids.truncate(0);
+            let mut cur_o = v.occ_head;
+            let mut max_use_freq: u32 = 0;
+            let mut total_use_freq: u64 = 0;
+            let mut has_loop_use = false;
+            while cur_o != NO_REG {
+                let o = occs[cur_o as usize];
+                tmp_occ_ids.push(cur_o);
+                let ob = blocks[inst_blk[o.inst as usize] as usize];
+                let fq = if ob.freq > 0 {
+                    ob.freq
+                } else {
+                    1u32
+                };
+                if fq > max_use_freq {
+                    max_use_freq = fq;
+                }
+                total_use_freq += fq;
+                if ob.loop_depth > 0 {
+                    has_loop_use = true;
+                }
+                cur_o = o.next;
+            }
+            if has_loop_use && max_use_freq > 1 && call_clob_check != 0 && tmp_occ_ids.len() >= 1 {
+                hole_stores.truncate(0);
+                hole_reloads.truncate(0);
+                let seg_save = seg_pool.len();
+                let mut n_holes: u32 = 0;
+                let mut total_hole_freq: u64 = 0;
+                let mut holes_ok = true;
+                for s_i in 0..v.range.len as usize {
+                    if !holes_ok {
+                        break;
+                    }
+                    let seg = seg_pool[v.range.off as usize + s_i];
+                    let mut seg_s = seg.start;
+                    let mut ci = seg.start / 2;
+                    let ci_hi = ((seg.end + 1) / 2).min(ni as u32);
+                    while ci < ci_hi {
+                        let cinst = f.insts[ci as usize];
+                        let is_clob = (cinst.fl & RAF_DEAD) == 0 && !is_deleted_copy[ci as usize] && (cinst.fl & RAF_CALL) != 0 && (cinst.clob & call_clob_check) != 0 && ci * 2 + 1 >= seg_s && ci * 2 + 1 < seg.end;
+                        if !is_clob {
+                            ci += 1;
+                            continue;
+                        }
+                        let cb = inst_blk[ci as usize];
+                        let blk = blocks[cb as usize];
+                        let cfq = if blk.freq > 0 {
+                            blk.freq
+                        } else {
+                            1u32
+                        };
+                        let cold_ok = if has_loop_use {
+                            cfq < max_use_freq
+                        } else {
+                            cfq * 2 <= max_use_freq
+                        };
+                        if !cold_ok || n_holes >= 8 {
+                            holes_ok = false;
+                            break;
+                        }
+                        // Walk backwards over contiguous pre-call fixed-phys arg setup copies.
+                        let mut scan = ci;
+                        while scan > blk.lo && scan * 2 > seg_s {
+                            let pi_idx = scan - 1;
+                            let pinst = f.insts[pi_idx as usize];
+                            if (pinst.fl & RAF_DEAD) != 0 || is_deleted_copy[pi_idx as usize] || is_remat_def_inst(
+                                f,
+                                pi_idx,
+                            ) {
+                                scan = pi_idx;
+                                continue;
+                            }
+                            let is_arg_setup = pinst.nwr == 1 && pinst.wr[0] < VREG_BASE && (pinst.fl & (RAF_CALL | RAF_BRANCH)) == 0;
+                            if !is_arg_setup {
+                                break;
+                            }
+                            let mut touches_v = false;
+                            for oi in 0..tmp_occ_ids.len() {
+                                if occs[tmp_occ_ids[oi] as usize].inst == pi_idx {
+                                    touches_v = true;
+                                    break;
+                                }
+                            }
+                            if touches_v {
+                                break;
+                            }
+                            scan = pi_idx;
+                        }
+                        if scan * 2 < seg_s || (f.insts[scan as usize].fl & RAF_DEAD) != 0 || is_deleted_copy[scan as usize] {
+                            holes_ok = false;
+                            break;
+                        }
+                        // Advance `ri` past any adjacent cold clobbering calls and fixed-phys return copies.
+                        let mut ri = ci + 1;
+                        while ri < blk.hi && ri * 2 < seg.end {
+                            let rinst = f.insts[ri as usize];
+                            if (rinst.fl & RAF_DEAD) != 0 || is_deleted_copy[ri as usize] || is_remat_def_inst(f, ri) {
+                                ri += 1;
+                                continue;
+                            }
+                            let mut touches_v = false;
+                            for oi in 0..tmp_occ_ids.len() {
+                                if occs[tmp_occ_ids[oi] as usize].inst == ri {
+                                    touches_v = true;
+                                    break;
+                                }
+                            }
+                            if touches_v {
+                                break;
+                            }
+                            if (rinst.fl & RAF_CALL) != 0 && (rinst.clob & call_clob_check) != 0 {
+                                n_holes += 1;
+                                if n_holes > 8 {
+                                    holes_ok = false;
+                                    break;
+                                }
+                                ri += 1;
+                                continue;
+                            }
+                            if (rinst.fl & RAF_COPY) != 0 && rinst.nrd == 1 && rinst.rd[0] < VREG_BASE {
+                                ri += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        if !holes_ok || ri >= blk.hi || ri * 2 >= seg.end || (f.insts[ri as usize].fl & RAF_DEAD) != 0 || is_deleted_copy[ri as usize] {
+                            holes_ok = false;
+                            break;
+                        }
+                        // Verify no occurrence of `v` falls inside `[scan, ri)`.
+                        for oi in 0..tmp_occ_ids.len() {
+                            let oinst = occs[tmp_occ_ids[oi] as usize].inst;
+                            if oinst >= scan && oinst < ri {
+                                holes_ok = false;
+                                break;
+                            }
+                        }
+                        if !holes_ok {
+                            break;
+                        }
+                        n_holes += 1;
+                        total_hole_freq += cfq;
+                        let st_end = scan * 2;
+                        if hole_reloads.len() > 0 && hole_reloads[hole_reloads.len() - 1] == scan && st_end == seg_s {
+                            // Back-to-back cold calls in the same block: extend the previous hole across
+                            // this call instead of reloading and immediately re-storing at `scan`.
+                            hole_reloads[hole_reloads.len() - 1] = ri;
+                        } else {
+                            if st_end > seg_s {
+                                seg_pool.push(Segment { start: seg_s, end: st_end });
+                            }
+                            hole_stores.push(scan | 0x80000000u32);
+                            hole_reloads.push(ri);
+                        }
+                        seg_s = ri * 2;
+                        ci = ri;
+                    }
+                    if !holes_ok {
+                        break;
+                    }
+                    if seg.end > seg_s {
+                        seg_pool.push(Segment { start: seg_s, end: seg.end });
+                    }
+                }
+                if holes_ok && n_holes >= 1 && (has_loop_use || total_hole_freq * 2 < total_use_freq) && seg_pool.len() > seg_save {
+                    let raw_r = Range { off: seg_save as u32, len: (seg_pool.len() - seg_save) as u32 };
+                    let nlen = sort_and_coalesce_range(&mut seg_pool, raw_r);
+                    let hot_r = Range { off: seg_save as u32, len: nlen };
+                    if range_has_free_reg(&seg_pool, &reg_ranges, &phys_segs, hot_r, caller) {
+                        let vspill = if v.vspill_id != NO_REG {
+                            v.vspill_id
+                        } else {
+                            let sid = vspill_range.len() as u32;
+                            vspill_range.push(v.range);
+                            vspill_fp.push(v.is_fp);
+                            vregs[vid as usize].vspill_id = sid;
+                            out.spills += 1;
+                            sid
+                        };
+                        let st_lo = split_stores.len() as u32;
+                        for k in 0..hole_stores.len() {
+                            split_stores.push(hole_stores[k]);
+                        }
+                        let st_hi = split_stores.len() as u32;
+                        let rl_lo = split_reloads.len() as u32;
+                        for k in 0..hole_reloads.len() {
+                            split_reloads.push(hole_reloads[k]);
+                        }
+                        let rl_hi = split_reloads.len() as u32;
+                        let mut v_hot = empty_dyn_vreg();
+                        v_hot.is_fp = v.is_fp;
+                        v_hot.split_count = 3;
+                        v_hot.has_coalesced = v.has_coalesced;
+                        v_hot.orig_vreg = v.orig_vreg;
+                        v_hot.range = hot_r;
+                        v_hot.min_pos = seg_pool[seg_save].start;
+                        v_hot.max_pos = seg_pool[seg_save + nlen as usize - 1].end;
+                        v_hot.vspill_id = vspill;
+                        v_hot.extra_stores_lo = st_lo;
+                        v_hot.extra_stores_hi = st_hi;
+                        v_hot.extra_reloads_lo = rl_lo;
+                        v_hot.extra_reloads_hi = rl_hi;
+                        v_hot.occ_head = v.occ_head;
+                        v_hot.raw_cost = v.raw_cost;
+                        v_hot.weight = compute_weight(v_hot.raw_cost, range_total_len(&seg_pool, hot_r));
+                        let hot_id = vregs.len() as u32;
+                        vregs.push(v_hot);
+                        vregs[vid as usize].spilled = true;
+                        vregs[vid as usize].occ_head = NO_REG;
+                        out.splits += 1;
+                        heap_push(&mut heap, &vregs, hot_id);
+                        continue;
+                    }
+                }
+                seg_pool.truncate(seg_save);
             }
         }
 
@@ -3978,7 +4839,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                         tv.occ_head = oid;
                     }
                 }
-                let r_end = if (f.insts[inst_i as usize].fl & RAF_TIED) != 0 && min_op >= 1 {
+                let r_end = if (f.insts[inst_i as usize].fl & RAF_EARLY_CLOB) != 0 || (f.insts[inst_i as usize].fl & RAF_TIED) != 0 && min_op >= 1 {
                     inst_i * 2 + 2
                 } else {
                     inst_i * 2 + 1
@@ -4069,7 +4930,14 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     if fold_oid != NO_REG {
                         folded_k = inst.fold_idx;
                         pending_folds.push(
-                            PendingFold { inst: inst_i, op_idx: fk, is_fp: v.is_fp, vspill: vspill, occ_id: fold_oid },
+                            PendingFold {
+                                inst: inst_i,
+                                op_idx: fk,
+                                is_fp: v.is_fp,
+                                vspill: vspill,
+                                occ_id: fold_oid,
+                                orig_vreg: v.orig_vreg,
+                            },
                         );
                         out.folded += 1;
                         rd_mask &= ~(1u8 << fk);
@@ -4112,7 +4980,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     tv.is_split_local = true;
                     tv.split_count = 3;
                     tv.orig_vreg = v.orig_vreg;
-                    let rd_end = if (inst.fl & RAF_TIED) != 0 && (rd_mask & ~1u8) != 0 {
+                    let rd_end = if (inst.fl & RAF_EARLY_CLOB) != 0 || (inst.fl & RAF_TIED) != 0 && (rd_mask & ~1u8) != 0 {
                         inst_i * 2 + 2
                     } else {
                         inst_i * 2 + 1
@@ -4184,7 +5052,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                         } else if r0 != NO_REG {
                             let c0 = uf_find(&mut uf_parent, r0 - VREG_BASE);
                             let p0 = vregs[c0 as usize].assigned_phys;
-                            if p0 < 32 {
+                            if p0 < 48 {
                                 add_hint(&mut tv, p0, 100);
                             }
                         }
@@ -4214,6 +5082,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             &mut pending_folds,
             &mut confs,
             has_no_csr,
+            has_no_upper,
             used_csr,
             &mut vspill_color,
         );
@@ -4262,7 +5131,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                 phys2: PHYS_NONE,
                 is_fp: pf.is_fp,
                 slot: slot,
-                vreg: NO_REG,
+                vreg: pf.orig_vreg,
             },
         );
     }
@@ -4295,7 +5164,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     phys2: PHYS_NONE,
                     is_fp: v.is_fp,
                     slot: slot,
-                    vreg: NO_REG,
+                    vreg: v.orig_vreg,
                 },
             );
         }
@@ -4311,9 +5180,34 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     phys2: PHYS_NONE,
                     is_fp: v.is_fp,
                     slot: slot,
-                    vreg: NO_REG,
+                    vreg: v.orig_vreg,
                 },
             );
+        }
+        if v.extra_stores_lo < v.extra_stores_hi {
+            let slot = vspill_color[v.vspill_id as usize];
+            for sk in v.extra_stores_lo..v.extra_stores_hi {
+                let raw_s = split_stores[sk as usize];
+                let is_before = (raw_s & 0x80000000u32) != 0;
+                let sinst = raw_s & 0x7FFFFFFFu32;
+                inst_has_edit[sinst as usize] = true;
+                out.edits.push(
+                    RaEdit {
+                        inst: sinst,
+                        kind: if is_before {
+                            EDIT_STORE_BEFORE
+                        } else {
+                            EDIT_STORE
+                        },
+                        op_idx: 0,
+                        phys: p,
+                        phys2: PHYS_NONE,
+                        is_fp: v.is_fp,
+                        slot: slot,
+                        vreg: v.orig_vreg,
+                    },
+                );
+            }
         }
         if v.extra_reloads_lo < v.extra_reloads_hi {
             let slot = vspill_color[v.vspill_id as usize];
@@ -4329,7 +5223,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                         phys2: PHYS_NONE,
                         is_fp: v.is_fp,
                         slot: slot,
-                        vreg: NO_REG,
+                        vreg: v.orig_vreg,
                     },
                 );
             }
@@ -4346,7 +5240,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     phys2: PHYS_NONE,
                     is_fp: v.is_fp,
                     slot: slot,
-                    vreg: NO_REG,
+                    vreg: v.orig_vreg,
                 },
             );
         } else if v.local_edit_kind == EDIT_STORE {
@@ -4361,7 +5255,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     phys2: PHYS_NONE,
                     is_fp: v.is_fp,
                     slot: slot,
-                    vreg: NO_REG,
+                    vreg: v.orig_vreg,
                 },
             );
         } else if v.local_edit_kind == LOCAL_RELOAD_AND_STORE {
@@ -4376,7 +5270,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     phys2: PHYS_NONE,
                     is_fp: v.is_fp,
                     slot: slot,
-                    vreg: NO_REG,
+                    vreg: v.orig_vreg,
                 },
             );
             out.edits.push(
@@ -4388,7 +5282,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     phys2: PHYS_NONE,
                     is_fp: v.is_fp,
                     slot: slot,
-                    vreg: NO_REG,
+                    vreg: v.orig_vreg,
                 },
             );
         } else if v.local_edit_kind == EDIT_REMAT {
@@ -4417,7 +5311,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         if (inst.fl & RAF_COPY) != 0 && inst.nwr == 1 && inst.nrd == 1 {
             let wp = out.inst_wr[i][0];
             let rp = out.inst_rd[i][0];
-            if wp < 32 && wp == rp {
+            if wp < 48 && wp == rp {
                 is_deleted_copy[i] = true;
                 out.coalesced += 1;
             }
@@ -4456,13 +5350,13 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         }
         for k in 0..inst.nrd as usize {
             let p = out.inst_rd[i][k];
-            if p < 32 {
+            if p < 48 {
                 all_used |= 1u64 << p;
             }
         }
         for k in 0..inst.nwr as usize {
             let p = out.inst_wr[i][k];
-            if p < 32 {
+            if p < 48 {
                 all_used |= 1u64 << p;
                 written_regs |= 1u64 << p;
             }
@@ -4470,13 +5364,13 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
     }
     for i in 0..out.edits.len() {
         let e = out.edits[i];
-        if e.phys < 32 {
+        if e.phys < 48 {
             all_used |= 1u64 << e.phys;
             if e.kind == EDIT_RELOAD || e.kind == EDIT_REMAT || e.kind == EDIT_COPY {
                 written_regs |= 1u64 << e.phys;
             }
         }
-        if e.kind == EDIT_COPY && e.phys2 < 32 {
+        if e.kind == EDIT_COPY && e.phys2 < 48 {
             all_used |= 1u64 << e.phys2;
         }
     }
@@ -4528,43 +5422,48 @@ const fn val_meet(a: u32, b: u32) u32 {
 }
 
 pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
+    return verify_code(f, res, cfg) == 0;
+}
+
+pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
     let ni = f.insts.len();
     if ni == 0 {
-        return res.inst_rd.len() == 0 && res.inst_wr.len() == 0 && res.edits.len() == 0;
+        return if res.inst_rd.len() == 0 && res.inst_wr.len() == 0 && res.edits.len() == 0 {
+            0u32
+        } else {
+            1u32
+        };
     }
     if res.inst_rd.len() != ni || res.inst_wr.len() != ni {
-        return false;
+        return 2;
     }
     let nv = f.nvregs as usize;
     if f.vreg_fp.len() < nv || f.vreg_remat.len() < nv {
-        return false;
+        return 3;
     }
 
     // 1. Verify spill slot layout & non-overlap.
     let nslots = res.num_slots as usize;
     if res.slot_size.len() != nslots || res.slot_off.len() != nslots {
-        return false;
+        return 4;
     }
     for s in 0..nslots {
         let sz = res.slot_size[s];
         let off = res.slot_off[s];
-        if sz != 8 && sz != 16 {
-            return false;
+        if sz != 8 && sz != 16 && sz != 32 && sz != 64 {
+            return 5;
         }
-        if sz == 16 && off % 16 != 0 {
-            return false;
-        }
-        if sz == 8 && off % 8 != 0 {
-            return false;
+        if off % sz as u32 != 0 {
+            return 6;
         }
         if off + sz as u32 > res.spill_bytes {
-            return false;
+            return 7;
         }
         for s2 in s + 1..nslots {
             let off2 = res.slot_off[s2];
             let sz2 = res.slot_size[s2] as u32;
             if off < off2 + sz2 && off2 < off + sz as u32 {
-                return false;
+                return 8;
             }
         }
     }
@@ -4586,10 +5485,10 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
     for ei in 0..ne {
         let e = res.edits[ei];
         if ei > 0 && !edit_order_ok(res.edits[ei - 1], e) {
-            return false;
+            return 10;
         }
         if e.inst as usize >= ni {
-            return false;
+            return 11;
         }
         let ii = e.inst as usize;
         if edit_hi[ii] == 0 {
@@ -4597,36 +5496,37 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
         }
         edit_hi[ii] = (ei + 1) as u32;
 
-        if e.kind == EDIT_RELOAD || e.kind == EDIT_STORE {
-            if e.phys >= 32 || e.phys >= 16 != e.is_fp || e.slot >= res.num_slots {
-                return false;
+        if e.kind == EDIT_RELOAD || e.kind == EDIT_STORE || e.kind == EDIT_STORE_BEFORE {
+            if e.phys >= 48 || e.phys >= 16 != e.is_fp || e.slot >= res.num_slots {
+                return 12;
             }
-            let expected_sz: u8 = if e.is_fp {
-                16
+            let ssz = res.slot_size[e.slot as usize];
+            let ok_sz = if e.is_fp {
+                ssz == 16 || ssz == 32 || ssz == 64
             } else {
-                8
+                ssz == 8
             };
-            if res.slot_size[e.slot as usize] != expected_sz {
-                return false;
+            if !ok_sz {
+                return 13;
             }
         } else if e.kind == EDIT_REMAT {
-            if e.phys >= 32 || e.phys >= 16 != e.is_fp {
-                return false;
+            if e.phys >= 48 || e.phys >= 16 != e.is_fp {
+                return 14;
             }
             if e.vreg as usize >= nv || !f.vreg_remat[e.vreg as usize] || f.vreg_fp[e.vreg as usize] != e.is_fp {
-                return false;
+                return 15;
             }
         } else if e.kind == EDIT_COPY {
-            if e.phys >= 32 || e.phys2 >= 32 || e.phys >= 16 != e.is_fp || e.phys2 >= 16 != e.is_fp {
-                return false;
+            if e.phys >= 48 || e.phys2 >= 48 || e.phys >= 16 != e.is_fp || e.phys2 >= 16 != e.is_fp {
+                return 16;
             }
         } else if e.kind == EDIT_FOLD_MEM {
             let inst = f.insts[ii];
             if e.op_idx >= inst.nrd || e.slot >= res.num_slots {
-                return false;
+                return 17;
             }
             if inst.fold_idx != e.op_idx as i8 || (inst.fl & RAF_TIED) != 0 && e.op_idx == 0 {
-                return false;
+                return 18;
             }
             fold_slot[ii][e.op_idx as usize] = e.slot;
         } else if e.kind == EDIT_DEL_COPY {
@@ -4634,11 +5534,11 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
             let ok_copy = (inst.fl & RAF_COPY) != 0;
             let ok_remat = (inst.fl & RAF_REMAT) != 0 || inst.nwr == 1 && inst.wr[0] >= VREG_BASE && inst.wr[0] != NO_REG && (inst.wr[0] - VREG_BASE) as usize < nv && f.vreg_remat[(inst.wr[0] - VREG_BASE) as usize];
             if !ok_copy && !ok_remat {
-                return false;
+                return 19;
             }
             is_del[ii] = true;
         } else {
-            return false;
+            return 20;
         }
     }
 
@@ -4647,7 +5547,16 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
     has_def.resize_default(nv);
     for i in 0..ni {
         let inst = f.insts[i];
-        if (inst.fl & RAF_DEAD) != 0 || is_del[i] {
+        if (inst.fl & RAF_DEAD) != 0 {
+            continue;
+        }
+        if is_del[i] {
+            if (inst.fl & RAF_COPY) != 0 && inst.nwr >= 1 && inst.wr[0] >= VREG_BASE && inst.wr[0] != NO_REG {
+                let dv = (inst.wr[0] - VREG_BASE) as usize;
+                if dv < nv {
+                    has_def[dv] = true;
+                }
+            }
             continue;
         }
         for k in 0..inst.nrd as usize {
@@ -4658,16 +5567,16 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
             let p = res.inst_rd[i][k];
             if p == PHYS_FOLDED {
                 if fold_slot[i][k] == NO_REG || inst.fold_idx != k as i8 || (inst.fl & RAF_TIED) != 0 && k == 0 {
-                    return false;
+                    return 21;
                 }
             } else {
-                if p >= 32 {
-                    return false;
+                if p >= 48 {
+                    return 22;
                 }
                 if orig >= VREG_BASE {
                     let v = (orig - VREG_BASE) as usize;
                     if v >= nv || p >= 16 != f.vreg_fp[v] {
-                        return false;
+                        return 23;
                     }
                     let pool = if f.vreg_fp[v] {
                         cfg.fp_alloc
@@ -4675,12 +5584,12 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
                         cfg.gp_alloc
                     };
                     if (pool >> p & 1u64) == 0 {
-                        return false;
+                        return 24;
                     }
                 } else {
                     // Fixed physical read must match `orig` unless rewritten by a tied `EDIT_COPY`.
                     if p != orig as u8 && (inst.fl & RAF_TIED) == 0 {
-                        return false;
+                        return 25;
                     }
                 }
             }
@@ -4691,13 +5600,13 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
                 continue;
             }
             let p = res.inst_wr[i][k];
-            if p >= 32 {
-                return false;
+            if p >= 48 {
+                return 26;
             }
             if orig >= VREG_BASE {
                 let v = (orig - VREG_BASE) as usize;
                 if v >= nv || p >= 16 != f.vreg_fp[v] {
-                    return false;
+                    return 27;
                 }
                 let pool = if f.vreg_fp[v] {
                     cfg.fp_alloc
@@ -4705,16 +5614,31 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
                     cfg.gp_alloc
                 };
                 if (pool >> p & 1u64) == 0 {
-                    return false;
+                    return 28;
                 }
                 has_def[v] = true;
             } else if p != orig as u8 {
-                return false;
+                return 29;
             }
         }
         if (inst.fl & RAF_TIED) != 0 && inst.nwr >= 1 && inst.nrd >= 1 {
-            if res.inst_wr[i][0] >= 32 || res.inst_wr[i][0] != res.inst_rd[i][0] {
-                return false;
+            if res.inst_wr[i][0] >= 48 || res.inst_wr[i][0] != res.inst_rd[i][0] {
+                return 30;
+            }
+        }
+        if (inst.fl & RAF_EARLY_CLOB) != 0 {
+            let mut forbid: u64 = inst.clob & PHYS_MASK;
+            for kw in 0..inst.nwr as usize {
+                let pw = res.inst_wr[i][kw];
+                if pw < 48 {
+                    forbid |= 1u64 << pw;
+                }
+            }
+            for kr in 0..inst.nrd as usize {
+                let pr = res.inst_rd[i][kr];
+                if pr < 48 && (forbid >> pr & 1u64) != 0 {
+                    return 33;
+                }
             }
         }
         // Distinct operands read or written simultaneously must occupy distinct registers.
@@ -4722,7 +5646,7 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
             for k2 in k1 + 1..inst.nwr as usize {
                 if inst.wr[k1] != NO_REG && inst.wr[k2] != NO_REG && inst.wr[k1] != inst.wr[k2] {
                     if res.inst_wr[i][k1] == res.inst_wr[i][k2] {
-                        return false;
+                        return 31;
                     }
                 }
             }
@@ -4732,8 +5656,8 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
                 if inst.rd[k1] != NO_REG && inst.rd[k2] != NO_REG && inst.rd[k1] != inst.rd[k2] {
                     let p1 = res.inst_rd[i][k1];
                     let p2 = res.inst_rd[i][k2];
-                    if p1 < 32 && p2 < 32 && p1 == p2 {
-                        return false;
+                    if p1 < 48 && p2 < 48 && p1 == p2 {
+                        return 32;
                     }
                 }
             }
@@ -4751,19 +5675,19 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
         blocks.push(RaBlock { lo: 0, hi: ni as u32, succ0: NO_REG, succ1: NO_REG, freq: 1, loop_depth: 0, flags: 0 });
     }
     let nb = blocks.len();
-    let state_len = 32 + nslots;
+    let state_len = 48 + nslots;
 
     let mut blk_in = Vector::<u32>::new();
     blk_in.reserve(nb * state_len);
     for _i in 0..nb * state_len {
         blk_in.push(VAL_UNVISITED);
     }
-    // Block 0 entry: physical regs 0..31 hold themselves; spill slots are empty.
-    for p in 0usize..32usize {
+    // Block 0 entry: physical regs 0..47 hold themselves; spill slots are empty.
+    for p in 0usize..48usize {
         blk_in[p] = p as u32;
     }
     for s in 0..nslots {
-        blk_in[32 + s] = VAL_EMPTY;
+        blk_in[48 + s] = VAL_EMPTY;
     }
 
     let mut cur = Vector::<u32>::new();
@@ -4798,14 +5722,16 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
                 let elo = edit_lo[i] as usize;
                 let ehi = edit_hi[i] as usize;
 
-                // Apply phase-0 edits before instruction `i`.
+                // Apply phase-0/1 edits before instruction `i` (`EDIT_STORE_BEFORE` strictly before `RELOAD/REMAT/COPY`).
                 for ei in elo..ehi {
                     let e = res.edits[ei];
-                    if edit_phase(e.kind) != 0 {
+                    if edit_phase(e.kind) > 1 {
                         continue;
                     }
-                    if e.kind == EDIT_RELOAD {
-                        cur[e.phys as usize] = cur[32 + e.slot as usize];
+                    if e.kind == EDIT_STORE_BEFORE {
+                        cur[48 + e.slot as usize] = cur[e.phys as usize];
+                    } else if e.kind == EDIT_RELOAD {
+                        cur[e.phys as usize] = cur[48 + e.slot as usize];
                     } else if e.kind == EDIT_REMAT {
                         cur[e.phys as usize] = VREG_BASE + e.vreg;
                     } else if e.kind == EDIT_COPY {
@@ -4817,7 +5743,7 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
                     // Deleted physreg-hinted copy transfers value identity in-place.
                     if (inst.fl & RAF_COPY) != 0 && inst.nwr >= 1 && inst.nrd >= 1 {
                         let wp = res.inst_wr[i][0];
-                        if wp < 32 && inst.wr[0] != inst.rd[0] {
+                        if wp < 48 && inst.wr[0] != inst.rd[0] {
                             cur[wp as usize] = inst.wr[0];
                         }
                     }
@@ -4825,7 +5751,7 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
                 }
 
                 // Apply `clob` and `wr` (checking reads happens in the final pass once fixpoint stabilizes).
-                let mut cm = inst.clob & 0xFFFFFFFFu64;
+                let mut cm = inst.clob & PHYS_MASK;
                 while cm != 0 {
                     let p = cm.trailing_zeros();
                     cur[p] = VAL_EMPTY;
@@ -4837,7 +5763,7 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
                         cur[res.inst_wr[i][k] as usize] = orig;
                     }
                 }
-                let mut fwm = inst.fix_wr & 0xFFFFFFFFu64;
+                let mut fwm = inst.fix_wr & PHYS_MASK;
                 while fwm != 0 {
                     let p = fwm.trailing_zeros();
                     cur[p] = p as u32;
@@ -4848,7 +5774,7 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
                 for ei in elo..ehi {
                     let e = res.edits[ei];
                     if e.kind == EDIT_STORE {
-                        cur[32 + e.slot as usize] = cur[e.phys as usize];
+                        cur[48 + e.slot as usize] = cur[e.phys as usize];
                     }
                 }
             }
@@ -4927,13 +5853,19 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
 
             for ei in elo..ehi {
                 let e = res.edits[ei];
-                if edit_phase(e.kind) != 0 {
+                if edit_phase(e.kind) > 1 {
                     continue;
                 }
-                if e.kind == EDIT_RELOAD {
-                    let sv = cur[32 + e.slot as usize];
+                if e.kind == EDIT_STORE_BEFORE {
+                    let rv = cur[e.phys as usize];
+                    if rv == VAL_EMPTY || rv == VAL_CONFLICT || rv == VAL_UNVISITED {
+                        return 38;
+                    }
+                    cur[48 + e.slot as usize] = rv;
+                } else if e.kind == EDIT_RELOAD {
+                    let sv = cur[48 + e.slot as usize];
                     if sv == VAL_EMPTY || sv == VAL_CONFLICT || sv == VAL_UNVISITED {
-                        return false;
+                        return 33;
                     }
                     cur[e.phys as usize] = sv;
                 } else if e.kind == EDIT_REMAT {
@@ -4947,11 +5879,11 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
                 if (inst.fl & RAF_COPY) != 0 && inst.nwr >= 1 && inst.nrd >= 1 {
                     let wp = res.inst_wr[i][0];
                     let rp = res.inst_rd[i][0];
-                    if wp < 32 && rp < 32 && wp == rp && inst.wr[0] != inst.rd[0] {
+                    if wp < 48 && rp < 48 && wp == rp && inst.wr[0] != inst.rd[0] {
                         let expected = inst.rd[0];
                         let check_src = expected < VREG_BASE || has_def[(expected - VREG_BASE) as usize];
                         if check_src && cur[rp as usize] != expected {
-                            return false;
+                            return 34;
                         }
                         cur[wp as usize] = inst.wr[0];
                     }
@@ -4965,27 +5897,29 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
                 if orig == NO_REG {
                     continue;
                 }
-                let check_val = orig < VREG_BASE || has_def[(orig - VREG_BASE) as usize] || f.vreg_remat[(orig - VREG_BASE) as usize];
+                if orig >= VREG_BASE && !has_def[(orig - VREG_BASE) as usize] && !f.vreg_remat[(orig - VREG_BASE) as usize] {
+                    return 39;
+                }
                 let p = res.inst_rd[i][k];
                 if p == PHYS_FOLDED {
                     let slot = fold_slot[i][k];
-                    if check_val && cur[32 + slot as usize] != orig {
-                        return false;
+                    if cur[48 + slot as usize] != orig {
+                        return 35;
                     }
-                } else if check_val && cur[p as usize] != orig {
-                    return false;
+                } else if cur[p as usize] != orig {
+                    return 36;
                 }
             }
-            let mut frm = inst.fix_rd & 0xFFFFFFFFu64;
+            let mut frm = inst.fix_rd & PHYS_MASK;
             while frm != 0 {
                 let p = frm.trailing_zeros();
                 if cur[p] != p as u32 {
-                    return false;
+                    return 37;
                 }
                 frm &= frm - 1;
             }
 
-            let mut cm = inst.clob & 0xFFFFFFFFu64;
+            let mut cm = inst.clob & PHYS_MASK;
             while cm != 0 {
                 let p = cm.trailing_zeros();
                 cur[p] = VAL_EMPTY;
@@ -4997,7 +5931,7 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
                     cur[res.inst_wr[i][k] as usize] = orig;
                 }
             }
-            let mut fwm = inst.fix_wr & 0xFFFFFFFFu64;
+            let mut fwm = inst.fix_wr & PHYS_MASK;
             while fwm != 0 {
                 let p = fwm.trailing_zeros();
                 cur[p] = p as u32;
@@ -5009,13 +5943,13 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
                 if e.kind == EDIT_STORE {
                     let rv = cur[e.phys as usize];
                     if rv == VAL_EMPTY || rv == VAL_CONFLICT || rv == VAL_UNVISITED {
-                        return false;
+                        return 38;
                     }
-                    cur[32 + e.slot as usize] = rv;
+                    cur[48 + e.slot as usize] = rv;
                 }
             }
         }
     }
 
-    return true;
+    return 0;
 }

@@ -960,10 +960,9 @@ extend<A: Allocator> String<A> {
         ensures self.view() == old(self.view())
     {
         // `capacity - len` cannot wrap, where `len + additional` could.
-        if additional <= self.capacity() - self.len() {
-            return;
+        if unlikely(additional > self.capacity() - self.len()) {
+            self.grow_for(additional);
         }
-        self.grow_for(additional);
     }
 
     // The growth path of `reserve`, out of line so the check above stays small enough to inline into
@@ -993,7 +992,7 @@ extend<A: Allocator> String<A> {
         ensures self.len() == old(self.len()) && self.len() as int + additional as int <= self.capacity() as int
         ensures self.view() == old(self.view())
     {
-        if additional > self.capacity() - self.len() {
+        if unlikely(additional > self.capacity() - self.len()) {
             self.grow_to(self.checked_needed(additional));
         }
     }

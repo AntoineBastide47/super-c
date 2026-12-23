@@ -1603,31 +1603,62 @@ fn code_order(l: &L, b: []u8) Vector<u32> {
     let dwarf = l.sn.find("__DWARF");
     let calls = l.sn.find(ob::CALLS_MACHO);
     let mut text = Vector::<bool>::with_capacity(ns);
-    let mut bucket = Vector::<u32>::with_capacity(ns);
-    let mut bkeys = Vector::<u64>::new();
+    let mut skey = Vector::<u64>::with_capacity(ns);
+    let mut ukeys = Vector::<u64>::new();
+    let mut ss_keys = Vector::<u64>::new();
     for s in 0..ns {
         let sc = l.secs[s];
         let is_text = sc.live && code(sc) && !dropped(l, sc);
         text.push(is_text);
         if !is_text {
-            bucket.push(lu::NONE);
+            skey.push(0);
             continue;
         }
-        let key = sc.seg as u64 << 32 | sc.sect as u64;
-        let mut bi = lu::NONE;
-        for q in 0..bkeys.len() {
-            if bkeys[q] == key {
-                bi = q as u32;
+        let ssk = sc.seg as u64 << 32 | sc.sect as u64;
+        let mut ssi = lu::NONE;
+        for q in 0..ss_keys.len() {
+            if ss_keys[q] == ssk {
+                ssi = q as u32;
                 break;
             }
         }
-        if bi == lu::NONE {
-            bi = bkeys.len() as u32;
-            bkeys.push(key);
+        if ssi == lu::NONE {
+            ssi = ss_keys.len() as u32;
+            ss_keys.push(ssk);
         }
-        bucket.push(bi);
+        let k = ssi as u64 << 32 | sc.file as u64;
+        skey.push(k);
+        ukeys.push(k);
     }
-    let mut cb = lu::CallBuckets::new(ns, bkeys.len(), bucket);
+    ukeys.sort();
+    let mut nb: usize = 0;
+    for i in 0..ukeys.len() {
+        if nb == 0 || ukeys[i] != ukeys[nb - 1] {
+            ukeys[nb] = ukeys[i];
+            nb += 1;
+        }
+    }
+    ukeys.truncate(nb);
+    let mut bucket = Vector::<u32>::with_capacity(ns);
+    for s in 0..ns {
+        if !text[s] {
+            bucket.push(lu::NONE);
+            continue;
+        }
+        let k = skey[s];
+        let mut lo: usize = 0;
+        let mut hi = nb;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if ukeys[mid] < k {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        bucket.push(lo as u32);
+    }
+    let mut cb = lu::CallBuckets::new(ns, nb, bucket);
     let mut has_calls = Vector::<bool>::new();
     for _ in 0..l.files.len() {
         has_calls.push(false);

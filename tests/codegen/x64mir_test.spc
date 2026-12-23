@@ -375,7 +375,7 @@ extend Sim {
         if mi.base == m::MEM_RIP {
             return self.resolve_mir_sym(mf, body_syms, mi.disp);
         }
-        let base_val: u64 = if mi.base == m::MEM_RSP {
+        let base_val: u64 = if mi.base == m::MEM_RSP || mi.base == m::MEM_OUT {
             self.gp[x::RSP as usize]
         } else if mi.base == m::MEM_FB {
             self.fb_addr
@@ -1053,6 +1053,34 @@ extend Sim {
                             return false;
                         }
                     },
+                    m::MI_RMW_MR => {
+                        let addr = self.eff_addr(mf, body_syms, &mi);
+                        let a = self.load_le(addr, mi.sz);
+                        let b = self.get_gp(mi.src0);
+                        if self.err.len() != 0 {
+                            self.depth -= 1;
+                            return false;
+                        }
+                        let (res, wr) = self.exec_alu(mi.sub, mi.sz, a, b);
+                        if self.err.len() != 0 || wr && !self.store_le(addr, mi.sz, res) {
+                            self.depth -= 1;
+                            return false;
+                        }
+                    },
+                    m::MI_RMW_MI => {
+                        let addr = self.eff_addr(mf, body_syms, &mi);
+                        let a = self.load_le(addr, mi.sz);
+                        let b = read_imm(mf, &mi) as u64;
+                        if self.err.len() != 0 {
+                            self.depth -= 1;
+                            return false;
+                        }
+                        let (res, wr) = self.exec_alu(mi.sub, mi.sz, a, b);
+                        if self.err.len() != 0 || wr && !self.store_le(addr, mi.sz, res) {
+                            self.depth -= 1;
+                            return false;
+                        }
+                    },
                     m::MI_CMP_RR => {
                         let a = self.get_gp(mi.src0);
                         let b = self.get_gp(mi.src1);
@@ -1301,6 +1329,27 @@ extend Sim {
                                 } else {
                                     mask_sz(v >> k | v << bits - k, sz)
                                 }
+                            },
+                            m::BIT_BSF => switch sz {
+                                4 => (v as u32).trailing_zeros() as u64,
+                                _ => v.trailing_zeros() as u64,
+                            },
+                            m::BIT_BSR => switch sz {
+                                4 => 31u64 - (v as u32).leading_zeros() as u64,
+                                _ => 63u64 - v.leading_zeros() as u64,
+                            },
+                            m::BIT_CLZ_NZ => switch sz {
+                                4 => (v as u32).leading_zeros() as u64,
+                                _ => v.leading_zeros() as u64,
+                            },
+                            m::BIT_HI8 => v >> 8 & 0xFFu64,
+                            m::BIT_BTC_RI => {
+                                if mi.dst != mi.src0 {
+                                    let _ = self.fail("sim: BIT_BTC_RI requires tied dst == src0");
+                                }
+                                let k = mi.disp as u64 & 63;
+                                self.cf = (v >> k & 1) != 0;
+                                v ^ 1u64 << k
                             },
                             _ => {
                                 let _ = self.fail("sim: unknown MI_BIT sub");
@@ -1932,8 +1981,10 @@ fn compile_fn_mir(p: &Package, sym: u32, win: bool) CompiledFn {
         avx: p.cpu.vector >= 32,
         cpu: p.cpu,
         fb: ast::pick(omit, x::IN, x::RBP),
+        max_align: cr.max_align,
         out_size: out_size,
         tail_ok: false,
+        opt_tail: true,
         verify: true,
     };
 
@@ -1960,9 +2011,19 @@ fn compile_fn_mir(p: &Package, sym: u32, win: bool) CompiledFn {
     let mut calls = Vector::<ob::OCall>::new();
     let mut jt = Vector::<(u32, u32, u32, u32)>::new();
     let mut cjt = Vector::<(u32, u32, u32, u32, u32, u32)>::new();
-    let mut mem_stubs: [u32; 4] = [0; 4];
+    let mut mem_stubs: [u32; 5] = [0; 5];
     let mut noret_rels = Vector::<u32>::new();
-    let mut out = m::MirOut { called: false, has_ind_call: false, stop: NONE, used_csr: 0, warm_csr: 0, spill_top: 0 };
+    let mut out = m::MirOut {
+        called: false,
+        has_ind_call: false,
+        uses_ymm: false,
+        warm_fall: false,
+        stop: NONE,
+        used_csr: 0,
+        warm_csr: 0,
+        spill_top: 0,
+        frame_bytes: 0,
+    };
     assert(
         emit::emit(
             &mf,
@@ -3710,62 +3771,30 @@ b6:
 
     for w in 0..2u32 {
         let win = w != 0;
-        let mut mir_stack: u32 = 0;
-        let mut mir_mov: u32 = 0;
-        let mut leg_stack: u32 = 0;
-        let mut leg_mov: u32 = 0;
+        let mut obj = ob::Obj::new();
+        let mut g = x64gen::Gen::new(&p, &mut obj, win);
+        assert(g.func(sym, false), "x64gen::func failed");
+        let code = obj.secs[0].bytes[0..obj.secs[0].bytes.len()];
+        verify_x64asm_decode(code, "bench_kernel");
 
-        for mode in 0..2u32 {
-            let _guard = if mode == 0 {
-                ScEnvGuard::unset("SC_NO_X64MIR")
-            } else {
-                ScEnvGuard::set("SC_NO_X64MIR", "1")
-            };
-            let mut obj = ob::Obj::new();
-            let mut g = x64gen::Gen::new(&p, &mut obj, win);
-            assert(g.func(sym, false), "x64gen::func failed");
-            let code = obj.secs[0].bytes[0..obj.secs[0].bytes.len()];
-            verify_x64asm_decode(code, "bench_kernel");
-
-            let mut stack_ops: u32 = 0;
-            let mut reg_movs: u32 = 0;
-            let mut at: usize = 0;
-            let mut line = String::new();
-            while at < code.len() {
-                line.clear();
-                let len = xa::disassemble(code, at, &mut line) as usize;
-                assert(len > 0, "disassemble failed");
-                let s = line.as_str();
-                if s.contains("(%rsp)") || s.contains("(%rbp)") {
-                    stack_ops += 1;
-                } else if (s.starts_with("movq %") || s.starts_with("movl %")) && !s.contains("(") && !s.contains("$") {
-                    reg_movs += 1;
-                }
-                at += len;
+        let mut stack_ops: u32 = 0;
+        let mut reg_movs: u32 = 0;
+        let mut at: usize = 0;
+        let mut line = String::new();
+        while at < code.len() {
+            line.clear();
+            let len = xa::disassemble(code, at, &mut line) as usize;
+            assert(len > 0, "disassemble failed");
+            let s = line.as_str();
+            if s.contains("(%rsp)") || s.contains("(%rbp)") {
+                stack_ops += 1;
+            } else if (s.starts_with("movq %") || s.starts_with("movl %")) && !s.contains("(") && !s.contains("$") {
+                reg_movs += 1;
             }
-            if mode == 0 {
-                mir_stack = stack_ops;
-                mir_mov = reg_movs;
-            } else {
-                leg_stack = stack_ops;
-                leg_mov = reg_movs;
-            }
+            at += len;
         }
-        assert(
-            mir_stack < leg_stack,
-            format("expected MIR stack ops ({}) < legacy ({}) for win={}", mir_stack, leg_stack, win).as_str(),
-        );
-        assert(
-            mir_mov <= leg_mov && mir_stack + mir_mov < leg_stack + leg_mov,
-            format(
-                "expected MIR stack+mov ({}+{}) < legacy ({}+{}) for win={}",
-                mir_stack,
-                mir_mov,
-                leg_stack,
-                leg_mov,
-                win,
-            ).as_str(),
-        );
+        assert(stack_ops == 0, format("expected 0 stack ops (got {}) for win={}", stack_ops, win).as_str());
+        assert(reg_movs <= 10, format("expected <= 10 reg-to-reg movs (got {}) for win={}", reg_movs, win).as_str());
     }
 }
 
@@ -5250,7 +5279,7 @@ fn mir_shrink_rejects_after_to_warm_csr_clobber() {
     // Regression for Linux x86-64 hang: on SysV (`win=false`), `shrinkable()` allows an `after`
     // block to jump back to a `warm` block (emitting a `f.leave` CSR-restore stub). Because
     // `greedy_ra` can hold a value in a CSR across `after -> warm -> after`, `x64mir_emit` must
-    // disable shrink-wrapping whenever any `after` block branches back to a `warm` block.
+    // disable shrink-wrapping whenever any `after` block branches back to a non-exit `warm` block.
     let src = M"(lir ptr 8
 sym @ext_fn fn global
 sym @after_to_warm fn global
@@ -5259,14 +5288,20 @@ fn @after_to_warm
 b0(v0: i64, v1: i64, v2: i64):
   v3 = iconst.i64 0
   v4 = icmp.eq v0, v3
-  br v4, b1(v1), b2
+  br v4, b1(v1), b4
 b1(v5: i64):
   v6 = add.i64 v5, v2
-  ret v6
+  v7 = icmp.slt v6, v3
+  br v7, b2, b3
 b2:
-  v7 = call.i64 @ext_fn(v0, v1) : (i64, i64) -> i64
-  v8 = add.i64 v7, v2
-  jmp b1(v8)
+  v8 = sub.i64 v3, v6
+  ret v8
+b3:
+  ret v6
+b4:
+  v9 = call.i64 @ext_fn(v0, v1) : (i64, i64) -> i64
+  v10 = add.i64 v9, v2
+  jmp b1(v10)
 )";
     let mut p = parse_and_verify(src);
     p.tail = true;
@@ -5872,4 +5907,1603 @@ b3:
     for c in 0..3usize {
         let _ = check_mir_both_abis(fb_src, "fb_cache", fb_cases[c][0..6]);
     }
+}
+
+@test
+fn mir_tls_storei_uses_tpoff_and_bit_hi8_never_encodes_rex_high_byte() {
+    // 1. Constant store to local-exec Linux TLS (`SK_TLS`) must emit `fs:` + `R_TPOFF32`, never `R_PC32`.
+    let tls_src = M"(lir ptr 8
+sym @tls_flag tls local
+data @tls_flag size 1 align 1
+sym @set_tls fn global
+fn @set_tls
+  sig () -> void
+b0:
+  v0 = symaddr @tls_flag
+  v1 = iconst.i8 1
+  store v1, v0 align 0
+  ret
+)";
+    let pk = parse_and_verify(tls_src);
+    let sym = pk.find_symbol("set_tls");
+    assert(sym != NONE);
+    let mut obj = ob::Obj::new();
+    let mut gx = x64gen::Gen::new(&pk, &mut obj, false);
+    assert(gx.func(sym, false), "set_tls x64gen failed");
+    let mut saw_tpoff = false;
+    let mut saw_pc32 = false;
+    for r in 0..obj.rels.len() {
+        let rk = obj.rels[r].kind;
+        if rk == x::R_TPOFF32 {
+            saw_tpoff = true;
+        }
+        if rk == x::R_PC32 {
+            saw_pc32 = true;
+        }
+    }
+    assert(saw_tpoff, "TLS constant store must emit R_TPOFF32");
+    assert(!saw_pc32, "TLS constant store must not emit R_PC32");
+    let mut has_fs = false;
+    for b in 0..obj.secs[0].bytes.len() {
+        if obj.secs[0].bytes[b] == 0x64 {
+            has_fs = true;
+        }
+    }
+    assert(has_fs, "TLS constant store must emit fs: prefix (0x64)");
+
+    // 2. `(x >> 8) & 255` (`BIT_HI8`) must never emit `[REX] 0F B6 C4..C7` (which decodes as spl/bpl/sil/dil).
+    let hi8_src = M"(lir ptr 8
+sym @hi8_many fn global
+fn @hi8_many
+  sig (i64, i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: i64):
+  v4 = iconst.i64 8
+  v5 = iconst.i64 255
+  v6 = lshr.i64 v0, v4
+  v7 = and.i64 v6, v5
+  v8 = lshr.i64 v1, v4
+  v9 = and.i64 v8, v5
+  v10 = lshr.i64 v2, v4
+  v11 = and.i64 v10, v5
+  v12 = lshr.i64 v3, v4
+  v13 = and.i64 v12, v5
+  v14 = add.i64 v0, v1
+  v15 = add.i64 v2, v3
+  v16 = add.i64 v7, v9
+  v17 = add.i64 v11, v13
+  v18 = add.i64 v14, v15
+  v19 = add.i64 v16, v17
+  v20 = add.i64 v18, v19
+  ret v20
+)";
+    let hpk = parse_and_verify(hi8_src);
+    let hsym = hpk.find_symbol("hi8_many");
+    for w in 0..2usize {
+        let cf = compile_fn_mir(&hpk, hsym, w == 1);
+        verify_x64asm_decode(&cf.code.b, "hi8_many");
+        let bs = &cf.code.b;
+        for bi in 0..bs.len() {
+            if bi + 3 < bs.len() && (bs[bi] & 0xF0) == 0x40 && bs[bi + 1] == 0x0F && bs[bi + 2] == 0xB6 && (bs[bi + 3] & 0xC0) == 0xC0 {
+                let rm = bs[bi + 3] & 7;
+                assert(rm < 4, "REX + 0F B6 with rm=4..7 reads spl/bpl/sil/dil, not ah/ch/dh/bh");
+            }
+        }
+    }
+    let hargs: [u64; 4] = [0x112233u64, 0x445566u64, 0x778899u64, 0xAABBCCu64];
+    let _ = check_mir_both_abis(hi8_src, "hi8_many", hargs[0..4]);
+}
+
+@test
+fn mir_sse2_unaligned_vec_load_not_folded_into_alu() {
+    // Legacy SSE2 memory-operand vector ALU (`pxor [mem], xmm`) raises #GP on unaligned addresses;
+    // unaligned `load.v16i8` must stay a separate `movdqu` load under SSE2 (`!cfg.avx`), while
+    // 16-byte aligned (`align 4`) loads may fold into `pxor [mem], xmm`.
+    let unaligned_src = M"(lir ptr 8
+sym @xor_unaligned fn global
+fn @xor_unaligned
+  sig (ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = load.v16i8 v0 align 0
+  v4 = load.v16i8 v1 align 0
+  v5 = xor.v16i8 v3, v4
+  store v5, v2 align 0
+  ret
+)";
+    let mut pk = parse_and_verify(unaligned_src);
+    pk.tail = true;
+    pk.omit_fp = true;
+    let sym = pk.find_symbol("xor_unaligned");
+    for w in 0..2usize {
+        let cf = compile_fn_mir(&pk, sym, w == 1);
+        let code = cf.code.b[0..cf.code.b.len()];
+        verify_x64asm_decode(code, "xor_unaligned");
+        let mut at: usize = 0;
+        let mut line = String::new();
+        while at < code.len() {
+            line.clear();
+            let len = xa::disassemble(code, at, &mut line) as usize;
+            assert(len > 0, "disassemble failed");
+            let s = line.as_str();
+            assert(
+                !(s.starts_with("pxor ") && s.contains("(")),
+                format("SSE2 unaligned load folded into pxor memory operand: {}", s).as_str(),
+            );
+            at += len;
+        }
+    }
+}
+
+@test
+fn mir_sys_cpuid_preserves_r11_out_ptr() {
+    // `SYS_CPUID` uses `r11` to preserve callee-saved `rbx` across `cpuid`. When `out_ptr` (`ins.src0`)
+    // is allocated to `r11`, `x64mir_emit` must move it to `r10` BEFORE `mov r11, rbx`, never storing
+    // cpuid results through `(%r11)`.
+    let src = M"(lir ptr 8
+sym @cpuid_many fn global
+fn @cpuid_many
+  sig (i64, i64, i64, i64, i64, i64, i32, i32) -> i64
+  slot s0 size 16 align 2
+b0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i32, v7: i32):
+  v8 = slotaddr s0
+  sys.cpuid v8, v6, v7
+  v9 = load.i32 v8 align 2
+  v10 = zext.i64 v9
+  v11 = add.i64 v0, v1
+  v12 = add.i64 v11, v2
+  v13 = add.i64 v12, v3
+  v14 = add.i64 v13, v4
+  v15 = add.i64 v14, v5
+  v16 = add.i64 v15, v10
+  ret v16
+)";
+    let mut pk = parse_and_verify(src);
+    pk.tail = true;
+    pk.omit_fp = true;
+    let sym = pk.find_symbol("cpuid_many");
+    for w in 0..2usize {
+        let cf = compile_fn_mir(&pk, sym, w == 1);
+        let code = cf.code.b[0..cf.code.b.len()];
+        verify_x64asm_decode(code, "cpuid_many");
+        let mut at: usize = 0;
+        let mut line = String::new();
+        let mut saw_cpuid = false;
+        while at < code.len() {
+            line.clear();
+            let len = xa::disassemble(code, at, &mut line) as usize;
+            assert(len > 0, "disassemble failed");
+            let s = line.as_str();
+            if s == "cpuid" {
+                saw_cpuid = true;
+            }
+            if saw_cpuid {
+                assert(!s.contains("(%r11)"), format("cpuid stored through clobbered r11: {}", s).as_str());
+            }
+            at += len;
+        }
+        assert(saw_cpuid, "cpuid emitted");
+    }
+}
+
+@test
+fn mir_tail_merge_preserves_distinct_mem_cmp_immediates() {
+    // Pass 4a identical edge-stub tail merging must compare `imm_pool[imm_idx]` on memory-immediate
+    // `MI_CMP_RM` (`cmpb $imm, (%reg)`) and `MI_TEST_RM` (`testb $imm, (%reg)`), never merging arms
+    // whose memory-immediate operands differ (reproducer for `IoErrorKind__eq`).
+    let src = M"(lir ptr 8
+sym @enum_eq fn global
+fn @enum_eq
+  sig (i8, i8) -> i8
+  slot s0 size 1 align 1
+b0(v0: i8, v1: i8):
+  v2 = slotaddr s0
+  store v1, v2 align 0
+  v3 = iconst.i8 0
+  v4 = icmp.eq v0, v3
+  br v4, b1, b2
+b1:
+  v5 = load.i8 v2 align 0
+  v6 = icmp.eq v5, v3
+  ret v6
+b2:
+  v7 = iconst.i8 6
+  v8 = icmp.eq v0, v7
+  br v8, b3, b4
+b3:
+  v9 = load.i8 v2 align 0
+  v10 = icmp.eq v9, v7
+  ret v10
+b4:
+  v11 = iconst.i8 8
+  v12 = icmp.eq v0, v11
+  br v12, b5, b6
+b5:
+  v13 = load.i8 v2 align 0
+  v14 = icmp.eq v13, v11
+  ret v14
+b6:
+  v15 = iconst.i8 0
+  ret v15
+)";
+    let pairs: [[u64; 2]; 7] = [[0, 0], [0, 6], [6, 6], [6, 0], [8, 8], [8, 6], [3, 3]];
+    for w in 0..2usize {
+        for p in 0..7usize {
+            let _ = check_mir_vs_eval(src, "enum_eq", pairs[p][0..2], w == 1);
+        }
+    }
+}
+
+@test
+fn mir_pre_ra_copy_prop_phi_copy_chain() {
+    // A chained copy `vd = copy v_phi; vd2 = copy vd` where `v_phi` is a multi-def loop PHI and
+    // `vd2` is used in another block must never leave `vd2` aliased to a dead `vd` or to a clobbered `v_phi`.
+    let src = M"(lir ptr 8
+sym @phi_chain fn global
+fn @phi_chain
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jmp b1(v0, v2)
+b1(v3: i64, v4: i64):
+  v5 = trunc.i32 v3
+  v6 = zext.i64 v5
+  v7 = iconst.i64 1
+  v8 = add.i64 v3, v7
+  v9 = add.i64 v4, v6
+  v10 = icmp.ult v8, v1
+  br v10, b1(v8, v9), b2(v6, v9)
+b2(v11: i64, v12: i64):
+  v13 = add.i64 v11, v12
+  ret v13
+)";
+    let args: [u64; 2] = [5, 12];
+    for w in 0..2usize {
+        let _ = check_mir_vs_eval(src, "phi_chain", args[0..2], w == 1);
+    }
+}
+
+@test
+fn mir_xmm_zero_preserves_nonzero_high_qword_128b_const() {
+    // A 128-bit `MI_FP_MOVI` whose low 64 bits are 0 and high 64 bits are non-zero (e.g.
+    // `[0, 0, 2, 2]` in `simd_sort_small_v2`) must NOT mark `xmm_zero`: a copy from it must not
+    // become `MI_FP_MOVI 0` (`xorps`), and a subsequent all-zero `MI_FP_MOVI` must not be deleted.
+    let mut mf = m::MirFn::new();
+    let cfg = m::MirCfg {
+        sym: 0,
+        win: false,
+        sc_self: false,
+        sc_wide_self: false,
+        pm: false,
+        omit_fp: true,
+        avx: false,
+        cpu: Cpu::none(),
+        fb: x::IN,
+        max_align: 16,
+    };
+    let i_nz = mf.push_imm(0);
+    let _ = mf.push_imm(0x0000000200000002i64);
+    let mut ins0 = m::minit(m::MI_FP_MOVI, 16);
+    ins0.dst = m::FP_BASE;
+    ins0.imm_idx = i_nz;
+    ins0.fl = m::MIF_FP | m::MIF_REMAT;
+    mf.insts.push(ins0);
+    // Keep `xmm6` busy before `ins1` so backward copy retargeting cannot fold `ins0` into `xmm6`.
+    let mut use6 = m::minit(m::MI_FP_STORE, 16);
+    use6.src0 = m::FP_BASE + 6;
+    use6.base = m::MEM_RSP;
+    use6.disp = 16;
+    use6.fl = m::MIF_FP | m::MIF_VOLATILE;
+    mf.insts.push(use6);
+    let mut ins1 = m::minit(m::MI_COPY, 16);
+    ins1.dst = m::FP_BASE + 6;
+    ins1.src0 = m::FP_BASE;
+    ins1.fl = m::MIF_FP;
+    mf.insts.push(ins1);
+    let mut keep = m::minit(m::MI_FP_STORE, 16);
+    keep.src0 = m::FP_BASE;
+    keep.base = m::MEM_RSP;
+    keep.disp = 0;
+    keep.fl = m::MIF_FP | m::MIF_VOLATILE;
+    mf.insts.push(keep);
+    let i_z = mf.push_imm(0);
+    let _ = mf.push_imm(0);
+    let mut ins2 = m::minit(m::MI_FP_MOVI, 16);
+    ins2.dst = m::FP_BASE;
+    ins2.imm_idx = i_z;
+    ins2.fl = m::MIF_FP | m::MIF_REMAT;
+    mf.insts.push(ins2);
+    let mut ret = m::minit(m::MI_RET, 0);
+    ret.src0 = m::FP_BASE + 6;
+    ret.src1 = m::FP_BASE;
+    mf.insts.push(ret);
+    mf.ret_mask = 1u64 << m::FP_BASE | 1u64 << m::FP_BASE + 6;
+    mf.blocks.push(
+        m::MBlock { lo: 0, hi: 6, succ0: m::NONE_BLK, succ1: m::NONE_BLK, lir_blk: 0, freq: 1, loop_depth: 0, flags: 0 },
+    );
+    emit::post_ra_opt(&mut mf, &cfg);
+    assert(
+        mf.insts[2].op == m::MI_COPY && (mf.insts[2].fl & m::MIF_DEAD) == 0,
+        format("128b [0, nz] inst2 op={} fl={} imm={}", mf.insts[2].op, mf.insts[2].fl, mf.insts[2].imm_idx).as_str(),
+    );
+    assert((mf.insts[4].fl & m::MIF_DEAD) == 0, "subsequent all-zero load after [0, nz] was wrongly deleted");
+}
+
+@test
+fn mir_shrink_wrap_warm_fallthrough_emits_inline_prologue() {
+    // When shrink-wrapping places the first framed block immediately after a warm block that falls
+    // through into it (with no warm jump targeting the first framed block), `x64gen::finish` must
+    // still insert the inline prologue (`sub rsp, N`) so the framed epilogue (`add rsp, N`) balances.
+    let src = M"(lir ptr 8
+sym @cold_callee fn global
+sym @sw_fall fn global
+fn @sw_fall
+  sig (i64) -> i64
+  slot s0 size 16 align 3
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = icmp.eq v0, v1
+  br v2, b1, b2
+b1:
+  ret v1
+b2:
+  v3 = slotaddr s0
+  store v0, v3 align 3
+  v4 = call.i64 @cold_callee(v0) : (i64) -> i64
+  v5 = load.i64 v3 align 3
+  v6 = add.i64 v4, v5
+  ret v6
+)";
+    let mut pk = parse_and_verify(src);
+    pk.tail = true;
+    pk.omit_fp = true;
+    let sym = pk.find_symbol("sw_fall");
+    pk.bodies.index_mut(pk.syms[sym as usize].def as usize).blocks.index_mut(2).flags |= BLOCK_RARE;
+    for w in 0..2usize {
+        let mut obj = ob::Obj::new();
+        let mut g = x64gen::Gen::new(&pk, &mut obj, w == 1);
+        assert(g.func(sym, false), format("sw_fall compile failed (win={})", w == 1).as_str());
+        let sec = &obj.secs[ob::S_TEXT as usize];
+        let code = sec.bytes[0..sec.bytes.len()];
+        verify_x64asm_decode(code, "sw_fall");
+        let mut at: usize = 0;
+        let mut line = String::new();
+        let mut saw_sub = false;
+        let mut saw_add = false;
+        while at < code.len() {
+            line.clear();
+            let len = xa::disassemble(code, at, &mut line) as usize;
+            assert(len > 0, "disassemble failed");
+            let s = line.as_str();
+            if s.starts_with("subq $") && s.ends_with(", %rsp") {
+                saw_sub = true;
+            }
+            if s.starts_with("addq $") && s.ends_with(", %rsp") {
+                saw_add = true;
+            }
+            at += len;
+        }
+        assert(saw_sub == saw_add, format("unbalanced rsp sub={} add={} (win={})", saw_sub, saw_add, w == 1).as_str());
+    }
+}
+
+@test
+fn mir_vop_mask_unsigned_cmp_does_not_clobber_sv0() {
+    // `emit_vop_mask` calls `emit_vcmp_reg(..., rd = SV0, rx, ry)`. For unsigned integer compares
+    // (`C_ULT..C_UGE`), `emit_vcmp_reg` must NOT splat the sign-bit flip mask into `SV0` (which
+    // `rd = SV0` immediately overwrites, turning `vpcmpgtd` into `vpcmpgtd %xmm3, %xmm3, %xmm3`).
+    let src = M"(lir ptr 8
+sym @u32_gt_mask fn global
+fn @u32_gt_mask
+  sig (v4i32, v4i32) -> i8
+b0(v0: v4i32, v1: v4i32):
+  v2 = vop.gt.i8 (v0, v1)
+  ret v2
+)";
+    let mut pk = parse_and_verify(src);
+    pk.tail = true;
+    pk.omit_fp = true;
+    pk.cpu.vector = 32;
+    pk.cpu.sse41 = true;
+    let sym = pk.find_symbol("u32_gt_mask");
+    for w in 0..2usize {
+        let mut obj = ob::Obj::new();
+        let mut g = x64gen::Gen::new(&pk, &mut obj, w == 1);
+        assert(g.func(sym, false), format("u32_gt_mask compile failed (win={})", w == 1).as_str());
+        let sec = &obj.secs[ob::S_TEXT as usize];
+        let code = sec.bytes[0..sec.bytes.len()];
+        verify_x64asm_decode(code, "u32_gt_mask");
+        let mut at: usize = 0;
+        let mut line = String::new();
+        let mut saw_cmp = false;
+        while at < code.len() {
+            line.clear();
+            let len = xa::disassemble(code, at, &mut line) as usize;
+            assert(len > 0, "disassemble failed");
+            let s = line.as_str();
+            if s.contains("pcmpgtd") {
+                saw_cmp = true;
+                assert(!s.contains("%xmm3, %xmm3, %xmm3"), format("SV0 clobber in unsigned vcmp: {}", s).as_str());
+            }
+            at += len;
+        }
+        assert(saw_cmp, "expected vpcmpgtd");
+    }
+}
+
+@test
+fn mir_shrink_split_jtbl_propagates_live_params() {
+    // Regression test for `pre_ra_shrink_split` with `MI_JTBL`: a warm-defined parameter (`v0`)
+    // used ONLY inside jump-table case arms in the `after` region must be marked live-in at the
+    // `warm -> after` boundary so its split copy is emitted and `v0_cold` is defined (no `code=39`).
+    let src = M"(lir ptr 8
+sym @leaf_add fn local
+sym @sw_jtbl fn global
+fn @leaf_add
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = add.i64 v0, v1
+  ret v2
+fn @sw_jtbl
+  sig (i64, i32) -> i64
+b0(v0: i64, v1: i32):
+  v2 = iconst.i32 0
+  v3 = icmp.eq v1, v2
+  br v3, b1, b2
+b1:
+  v4 = iconst.i64 0
+  ret v4
+b2:
+  switch v1 [1 -> b3, 2 -> b4, 3 -> b5, 4 -> b6, 5 -> b7, 6 -> b8, 7 -> b9, 8 -> b10] else b11
+b3:
+  v5 = iconst.i64 10
+  v6 = call.i64 @leaf_add(v0, v5) : (i64, i64) -> i64
+  v7 = add.i64 v6, v0
+  ret v7
+b4:
+  v8 = iconst.i64 20
+  v9 = call.i64 @leaf_add(v0, v8) : (i64, i64) -> i64
+  v10 = add.i64 v9, v0
+  ret v10
+b5:
+  v11 = iconst.i64 30
+  v12 = call.i64 @leaf_add(v0, v11) : (i64, i64) -> i64
+  v13 = add.i64 v12, v0
+  ret v13
+b6:
+  v14 = iconst.i64 40
+  v15 = call.i64 @leaf_add(v0, v14) : (i64, i64) -> i64
+  v16 = add.i64 v15, v0
+  ret v16
+b7:
+  v17 = iconst.i64 50
+  v18 = call.i64 @leaf_add(v0, v17) : (i64, i64) -> i64
+  v19 = add.i64 v18, v0
+  ret v19
+b8:
+  v20 = iconst.i64 60
+  v21 = call.i64 @leaf_add(v0, v20) : (i64, i64) -> i64
+  v22 = add.i64 v21, v0
+  ret v22
+b9:
+  v23 = iconst.i64 70
+  v24 = call.i64 @leaf_add(v0, v23) : (i64, i64) -> i64
+  v25 = add.i64 v24, v0
+  ret v25
+b10:
+  v26 = iconst.i64 80
+  v27 = call.i64 @leaf_add(v0, v26) : (i64, i64) -> i64
+  v28 = add.i64 v27, v0
+  ret v28
+b11:
+  v29 = iconst.i64 99
+  ret v29
+)";
+    let cases: [[u64; 2]; 5] = [[123, 0], [123, 1], [123, 5], [123, 8], [123, 99]];
+    for c in 0..5usize {
+        let _ = check_mir_both_abis(src, "sw_jtbl", cases[c][0..2]);
+    }
+    let mut pk = parse_and_verify(src);
+    pk.tail = true;
+    pk.omit_fp = true;
+    let sym = pk.find_symbol("sw_jtbl");
+    for w in 0..2usize {
+        let win = w == 1;
+        let _ = compile_fn_mir(&pk, sym, win);
+        let mut obj = ob::Obj::new();
+        let mut g = x64gen::Gen::new(&pk, &mut obj, win);
+        assert(g.func(sym, false), format("sw_jtbl compile failed (win={})", win).as_str());
+        let sec = &obj.secs[ob::S_TEXT as usize];
+        verify_x64asm_decode(sec.bytes[0..sec.bytes.len()], "sw_jtbl");
+    }
+}
+
+@test
+fn mir_win64_ymm_saves_xmm6_xmm15_csrs() {
+    // Regression test: on Win64, a function that uses 256-bit YMM vectors (`mf.uses_ymm = true`)
+    // MUST still save and restore the low 128 bits of any written `xmm6..xmm15` (`fp_callee`),
+    // rather than treating them as caller-saved.
+    let src = M"(lir ptr 8
+sym @ymm_csr fn global
+fn @ymm_csr
+  sig (ptr, ptr, ptr, ptr, ptr) -> i64
+b0(v0: ptr, v1: ptr, v2: ptr, v3: ptr, v4: ptr):
+  v5 = load.v8i32 v0 align 0
+  v6 = load.v8i32 v1 align 0
+  v7 = load.v8i32 v2 align 0
+  v8 = load.v8i32 v3 align 0
+  v9 = add.v8i32 v5, v6
+  v10 = add.v8i32 v6, v7
+  v11 = add.v8i32 v7, v8
+  v12 = add.v8i32 v8, v5
+  v13 = xor.v8i32 v9, v10
+  v14 = xor.v8i32 v11, v12
+  v15 = add.v8i32 v13, v5
+  v16 = add.v8i32 v14, v6
+  v17 = add.v8i32 v15, v7
+  v18 = add.v8i32 v16, v8
+  v19 = add.v8i32 v17, v9
+  v20 = add.v8i32 v18, v10
+  v21 = add.v8i32 v19, v11
+  v22 = add.v8i32 v20, v12
+  v23 = add.v8i32 v21, v22
+  store v23, v4 align 0
+  v24 = iconst.i64 0
+  ret v24
+)";
+    let mut pk = parse_and_verify(src);
+    pk.tail = true;
+    pk.omit_fp = true;
+    pk.cpu.vector = 32;
+    pk.cpu.sse41 = true;
+    let sym = pk.find_symbol("ymm_csr");
+    let mut obj = ob::Obj::new();
+    let mut g = x64gen::Gen::new(&pk, &mut obj, true);
+    assert(g.func(sym, false), "ymm_csr win64 compile failed");
+    assert((g.cr.csr & 0xFFC00000u64) != 0, "expected ymm_csr to save allocated Win64 xmm6..xmm15 CSRs");
+}
+
+@test
+fn mir_pass3_jmp_preserves_flags_live_out_for_cross_block_flag_reuse() {
+    // Regression test: when Pass 2 deletes a zero-test in single-pred successor `b2` by reusing
+    // flags from an ALU op (`and.i64`) at the end of `b1` (setting `flags_live_out[b1] = true`),
+    // Pass 3's backward walk over `MI_JMP b2` MUST preserve `flags_dead = !flags_live_out[b1]`
+    // so the dead-dest `and.i64` in `b1` is NOT deleted (or turned into dead flags).
+    let src = M"(lir ptr 8
+sym @cross_flag fn global
+fn @cross_flag
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = icmp.eq v0, v3
+  br v4, b1, b4
+b1:
+  v5 = and.i64 v1, v2
+  jmp b2
+b2:
+  v6 = icmp.ne v5, v3
+  br v6, b3, b4
+b3:
+  v7 = iconst.i64 77
+  ret v7
+b4:
+  v8 = iconst.i64 11
+  ret v8
+)";
+    let cases: [[u64; 3]; 5] = [[0, 0xFF, 0x0F], [0, 0xF0, 0x0F], [0, 0, 0], [1, 0xFF, 0xFF], [0, 0x100, 0x100]];
+    for c in 0..5usize {
+        let _ = check_mir_both_abis(src, "cross_flag", cases[c][0..3]);
+    }
+}
+
+@test
+fn mir_vunzip_sse_i16_clobbers_sv0() {
+    // Regression test: SSE2 `O_VUNZIP` on 8-bit/16-bit lanes (`eb < 4`) always uses `SV0` (`xmm3`)
+    // as scratch for `packssdw`/`packsswb`. `x64mir_isel` must declare `CLOB_V1` + `MIF_EARLY_CLOB`
+    // so `greedy_ra` never keeps another live vector in `xmm3` across `O_VUNZIP` (which previously
+    // corrupted `emit__sort_big_first` on Linux and Windows x86-64).
+    let src = M"(lir ptr 8
+sym @vunzip_u16 fn global
+fn @vunzip_u16
+  sig (ptr, ptr) -> i64
+b0(v0: ptr, v1: ptr):
+  v2 = load.v8i16 v0 align 0
+  v3 = load.v8i16 v0 +16 align 0
+  v4 = load.v8i16 v0 +32 align 0
+  v5 = load.v8i16 v0 +48 align 0
+  v6 = load.v8i16 v0 +64 align 0
+  v7 = load.v8i16 v0 +80 align 0
+  v8 = load.v8i16 v0 +96 align 0
+  v9 = load.v8i16 v0 +112 align 0
+  v10 = vunzip.v8i16 v2, v3
+  v11 = vunzip.v8i16 v4, v5
+  v12 = vunzip.odd.v8i16 v6, v7
+  v13 = vunzip.odd.v8i16 v8, v9
+  v14 = vunzip.v8i16 v10, v11
+  v15 = vunzip.v8i16 v12, v13
+  v16 = add.v8i16 v14, v15
+  store v16, v1 align 0
+  v17 = iconst.i64 0
+  ret v17
+)";
+    let mut pk = parse_and_verify(src);
+    pk.tail = true;
+    pk.omit_fp = true;
+    pk.cpu.vector = 16;
+    pk.cpu.sse41 = false;
+    let sym = pk.find_symbol("vunzip_u16");
+    for w in 0..2usize {
+        let win = w == 1;
+        let cf = compile_fn_mir(&pk, sym, win);
+        // Every `MI_SIMD` `MS_VUNZIP` on `v8i16` must declare `CLOB_V1` (bit `FP_BASE + 3`)
+        // and no `MS_VUNZIP` input may be allocated to `xmm3` (`FP_BASE + 3`).
+        let sv0 = m::FP_BASE + 3;
+        let mut saw_vunzip = false;
+        for i in 0..cf.mf.insts.len() {
+            let ins = cf.mf.insts[i];
+            if (ins.fl & m::MIF_DEAD) != 0 || ins.op != m::MI_SIMD {
+                continue;
+            }
+            let ms = cf.mf.simds[ins.imm_idx as usize];
+            if ms.kind == m::MS_VUNZIP {
+                saw_vunzip = true;
+                assert((ms.clob & 1u64 << sv0 as u64) != 0, "MS_VUNZIP v8i16 must clobber SV0 (xmm3)");
+                assert(ins.dst != sv0 && ins.src0 != sv0 && ins.src1 != sv0, "MS_VUNZIP v8i16 operand aliased SV0");
+            }
+        }
+        assert(saw_vunzip, "expected MS_VUNZIP");
+    }
+}
+
+@test
+fn mir_vextract_sse2_pair_low_and_high_lanes() {
+    // Regression test: SSE2 256-bit pair `O_VEXTRACT` must not underflow `raw_lane - half` when
+    // extracting a low-half lane (`lane < half`), and must decode cleanly on both SysV and Win64.
+    let src = M"(lir ptr 8
+sym @vext_pair fn global
+fn @vext_pair
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = load.v4i64 v0 align 0
+  v2 = vextract.0.i64 v1
+  v3 = vextract.1.i64 v1
+  v4 = vextract.2.i64 v1
+  v5 = vextract.3.i64 v1
+  v6 = add.i64 v2, v3
+  v7 = add.i64 v4, v5
+  v8 = add.i64 v6, v7
+  v9 = load.v8f32 v0 align 0
+  v10 = vextract.0.f32 v9
+  v11 = vextract.4.f32 v9
+  v12 = fadd.f32 v10, v11
+  v13 = fptosi.i64 v12
+  v14 = add.i64 v8, v13
+  ret v14
+)";
+    let mut pk = parse_and_verify(src);
+    pk.tail = true;
+    pk.omit_fp = true;
+    pk.cpu.vector = 16;
+    pk.cpu.sse41 = false;
+    let sym = pk.find_symbol("vext_pair");
+    for w in 0..2usize {
+        let win = w == 1;
+        let _ = compile_fn_mir(&pk, sym, win);
+        let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
+        let mut obj = ob::Obj::new();
+        let mut g = x64gen::Gen::new(&pk, &mut obj, win);
+        assert(g.func(sym, false), "vext_pair emission failed");
+        let code = obj.secs[0].bytes[0..obj.secs[0].bytes.len()];
+        verify_x64asm_decode(code, "vext_pair");
+    }
+}
+
+@test
+fn mir_spill_compaction_preserves_ymm_zmm_slot_widths() {
+    // Regression test: Pass 3 spill-slot compaction in `x64mir_emit::post_ra_opt` must preserve
+    // 32-byte (YMM) and 64-byte (ZMM) spill slot widths instead of clamping `ins.sz > 8` to 16 B,
+    // which previously caused `vmovdqu64 %zmm, off(%rsp)` / `vmovdqu %ymm, off(%rsp)` to overwrite
+    // adjacent GP spill slots in `blast__Blaster__simulate` and `prove__Prover__instantiate`.
+    let src = M"(lir ptr 8
+sym @ext_clob fn global
+sym @zmm_spill_overlap fn global
+fn @zmm_spill_overlap
+  sig (ptr, ptr, i64, i64, i64, i64) -> i64
+b0(v0: ptr, v1: ptr, v2: i64, v3: i64, v4: i64, v5: i64):
+  v6 = load.v16i32 v0 align 0
+  v7 = load.v16i32 v0 +64 align 0
+  v8 = load.v8i32 v0 +128 align 0
+  v9 = add.i64 v2, v3
+  v10 = add.i64 v4, v5
+  v11 = xor.i64 v9, v4
+  v12 = xor.i64 v10, v2
+  v13 = sub.i64 v9, v5
+  v14 = sub.i64 v10, v3
+  v15 = add.i64 v11, v13
+  v16 = add.i64 v12, v14
+  v17 = call.i64 @ext_clob(v2) : (i64) -> i64
+  v18 = add.v16i32 v6, v7
+  store v18, v1 align 0
+  store v8, v1 +64 align 0
+  v19 = add.i64 v17, v9
+  v20 = add.i64 v19, v10
+  v21 = add.i64 v20, v11
+  v22 = add.i64 v21, v12
+  v23 = add.i64 v22, v13
+  v24 = add.i64 v23, v14
+  v25 = add.i64 v24, v15
+  v26 = add.i64 v25, v16
+  ret v26
+)";
+    let mut pk = parse_and_verify(src);
+    pk.tail = true;
+    pk.omit_fp = true;
+    pk.cpu.vector = 64;
+    pk.cpu.sse41 = true;
+    let sym = pk.find_symbol("zmm_spill_overlap");
+    for w in 0..2usize {
+        let win = w == 1;
+        let cf = compile_fn_mir(&pk, sym, win);
+        let nslots = cf.mf.slot_off.len();
+        let mut ssz = Vector::<u32>::new();
+        ssz.resize_default(nslots);
+        let mut saw_wide = false;
+        for i in 0..cf.mf.insts.len() {
+            let ins = cf.mf.insts[i];
+            if (ins.fl & m::MIF_DEAD) != 0 {
+                continue;
+            }
+            if (ins.op == m::MI_SPILL_LD || ins.op == m::MI_SPILL_ST || ins.base == m::MEM_SPILL) && ins.disp >= 0 && ins.disp as usize < nslots {
+                let s = ins.disp as usize;
+                let w_bytes: u32 = if ins.sz == 0 {
+                    8
+                } else {
+                    ins.sz
+                };
+                if w_bytes > ssz[s] {
+                    ssz[s] = w_bytes;
+                }
+                if w_bytes >= 32 {
+                    saw_wide = true;
+                }
+            }
+        }
+        assert(saw_wide, "expected at least one 32/64-byte vector spill across call");
+        for a in 0..nslots {
+            if ssz[a] == 0 {
+                continue;
+            }
+            let a0 = cf.mf.slot_off[a];
+            let a1 = a0 + ssz[a];
+            assert(a1 <= cf.mf.spill_bytes, "spill slot exceeds mf.spill_bytes");
+            for b in a + 1..nslots {
+                if ssz[b] == 0 {
+                    continue;
+                }
+                let b0 = cf.mf.slot_off[b];
+                let b1 = b0 + ssz[b];
+                assert(a1 <= b0 || b1 <= a0, "compacted spill slots overlap");
+            }
+        }
+    }
+}
+
+@test
+fn mir_bit_btc_ri_preserves_tied_src_before_copy_ret() {
+    // Regression test: `MI_BIT(BIT_BTC_RI)` is a tied read-modify-write (`btc dst, imm8`).
+    // Pass 3 backward copy-destination retargeting and `can_rewrite_read_reg` must never retarget
+    // `BIT_BTC_RI`'s `dst` independently of `src0` (which previously turned `movq %r9, %rax;
+    // btcq $63, %rax` into a bare `btcq $63, %rax` operating on uninitialized `%rax`).
+    let src = M"(lir ptr 8
+sym @flip_sign64 fn global
+fn @flip_sign64
+  sig (i64, i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: i64):
+  v4 = iconst.i64 5
+  v5 = icmp.eq v1, v4
+  br v5, b1, b2
+b1:
+  v6 = iconst.i64 -9223372036854775808
+  v7 = xor.i64 v3, v6
+  ret v7
+b2:
+  v8 = add.i64 v0, v2
+  ret v8
+)";
+    let _ = check_mir_both_abis(src, "flip_sign64", [1, 5, 2, 0x4034_0000_0000_0000u64]);
+    let _ = check_mir_both_abis(src, "flip_sign64", [1, 5, 2, 0u64]);
+    let _ = check_mir_both_abis(src, "flip_sign64", [7, 1, 9, 0x1234u64]);
+}
+
+@test
+fn mir_post_ra_copy_prop_respects_simd_clob_and_early_clob() {
+    // Regression test: `x64mir_emit::post_ra_opt` Pass 1c forward copy propagation must not
+    // propagate a copy from a `MI_SIMD` scratch-clobbered register (`SV0 = xmm3`, `SV1 = xmm4`)
+    // or `dst` into an `MIF_EARLY_CLOB` / `MI_SIMD` read operand.
+    let mut mf = m::MirFn::new();
+    let xmm3 = m::FP_BASE + 3; // SV0
+    let xmm5 = m::FP_BASE + 5;
+    let xmm6 = m::FP_BASE + 6;
+    let xmm7 = m::FP_BASE + 7;
+    // Copy xmm3 -> xmm5 (created by RA to move operand out of SV0 before early-clobbering MI_SIMD).
+    let mut cp = m::minit(m::MI_COPY, 16);
+    cp.dst = xmm5;
+    cp.src0 = xmm3;
+    cp.fl = m::MIF_FP;
+    mf.insts.push(cp);
+    // MI_SIMD with clob = xmm3|xmm4 and MIF_EARLY_CLOB, reading src0=xmm5, src1=xmm6, writing dst=xmm7.
+    let ms = m::MirSimd {
+        kind: m::MS_VOP_IDIOM,
+        ty: vec_type(T_I32, 4),
+        src_ty: vec_type(T_I32, 4),
+        src_ty2: T_NONE,
+        aux: 0,
+        clob: 1u64 << xmm3 as u64 | 1u64 << (m::FP_BASE + 4) as u64,
+        imm0: 8,
+        imm1: 0,
+        w_lo: 0,
+        w_len: 0,
+    };
+    let sidx = mf.simds.len() as u32;
+    mf.simds.push(ms);
+    let mut si = m::minit(m::MI_SIMD, 16);
+    si.dst = xmm7;
+    si.src0 = xmm5;
+    si.src1 = xmm6;
+    si.imm_idx = sidx;
+    si.fl = m::MIF_FP | m::MIF_EARLY_CLOB;
+    let si_idx = mf.insts.len();
+    mf.insts.push(si);
+    // Return xmm7 so MI_SIMD stays live.
+    let mut rcp = m::minit(m::MI_COPY, 16);
+    rcp.dst = m::FP_BASE;
+    rcp.src0 = xmm7;
+    rcp.fl = m::MIF_FP;
+    mf.insts.push(rcp);
+    let ret = m::minit(m::MI_RET, 0);
+    mf.insts.push(ret);
+    let b0_hi = mf.insts.len() as u32;
+    mf.blocks.push(
+        m::MBlock { lo: 0, hi: b0_hi, succ0: m::NO_REG, succ1: m::NO_REG, lir_blk: 0, freq: 1, loop_depth: 0, flags: 0 },
+    );
+    mf.ret_mask = 1u64 << m::FP_BASE as u64;
+    let cfg = m::MirCfg {
+        sym: 0,
+        win: false,
+        sc_self: false,
+        sc_wide_self: false,
+        pm: false,
+        omit_fp: true,
+        avx: true,
+        cpu: Package::new(8).cpu,
+        fb: x::IN,
+        max_align: 16,
+        out_size: 0,
+        tail_ok: false,
+        opt_tail: true,
+        verify: true,
+    };
+    emit::post_ra_opt(&mut mf, &cfg);
+    let after = mf.insts[si_idx];
+    assert(after.src0 == xmm5, "Pass 1c must not propagate SV0 (xmm3) into MI_SIMD.src0");
+    assert(after.src0 != xmm3 && after.src0 != xmm7, "MI_SIMD.src0 must not alias SV0 or early-clob dst");
+}
+
+@test
+fn mir_narrow_i16_sub_no_flag_reuse_and_idiv_early_clob() {
+    // Regression for narrow `i16` `O_SUB` flag reuse (`abs_diff` on signed `i16`):
+    // `sub.i16` emits a 32-bit `subl` on zero-extended operands, so a following signed `icmp.slt`
+    // MUST emit its own 16-bit `cmpw` rather than reusing `subl`'s flags.
+    // Also tests `urem.i32` (`MI_IDIV`) under `greedy_ra::verify_code` (`fix_rd=RAX`, `RAF_EARLY_CLOB`).
+    let src = M"(lir ptr 8
+sym @narrow_sub_and_urem fn global
+fn @narrow_sub_and_urem
+  sig (i16, i16, i32, i32) -> i64
+b0(v0: i16, v1: i16, v2: i32, v3: i32):
+  v4 = sub.i16 v0, v1
+  v5 = sub.i16 v1, v0
+  v6 = icmp.slt v0, v1
+  v7 = select.i16 v6, v5, v4
+  v8 = zext.i64 v7
+  v9 = urem.i32 v2, v3
+  v10 = zext.i64 v9
+  v11 = add.i64 v8, v10
+  ret v11
+)";
+    // a = -8i16 (0xFFF8), b = 7i16 -> |(-8) - 7| = 15; 100u32 % 7u32 = 2 -> 17.
+    let _ = check_mir_both_abis(src, "narrow_sub_and_urem", [0xFFF8u64, 7u64, 100u64, 7u64]);
+    let _ = check_mir_both_abis(src, "narrow_sub_and_urem", [7u64, 0xFFF8u64, 100u64, 7u64]);
+    let _ = check_mir_both_abis(src, "narrow_sub_and_urem", [0x8000u64, 0x7FFFu64, 100u64, 7u64]);
+}
+
+@test
+fn mir_bmi1_andn_shift_mask_and_subcluster_switch() {
+    // Regression for BMI1 `ANDN` vs shift-count-mask pass ordering:
+    // `O_SHL(x, O_ZEXT(O_AND(O_NOT(s), 63)))` under `bmi1 + bmi2` must elide `& 63` without
+    // leaving `O_NOT` skipped (`NO_REG` in `MI_SHX.src1`).
+    let sh_src = M"(lir ptr 8
+sym @shx_not_mask fn global
+fn @shx_not_mask
+  sig (i64, i32) -> i64
+b0(v0: i64, v1: i32):
+  v2 = not.i32 v1
+  v3 = iconst.i32 63
+  v4 = and.i32 v2, v3
+  v5 = zext.i64 v4
+  v6 = shl.i64 v0, v5
+  ret v6
+)";
+    let mut p = parse_and_verify(sh_src);
+    p.cpu.bmi1 = true;
+    p.cpu.bmi2 = true;
+    p.cpu.vector = 32;
+    verify_elf_coff_objects(&p);
+    let _ = check_mir_both_abis(sh_src, "shx_not_mask", [0x123456789ABCDEF0u64, 5u64]);
+    let _ = check_mir_both_abis(sh_src, "shx_not_mask", [1u64, 63u64]);
+
+    // Regression for sparse switch containing a dense sub-cluster (`10..=17` + outliers `0`, `200`, `900`):
+    // exercises `emit_switch_tree` sub-cluster jump table and single-compare binary split.
+    let sw_src = M"(lir ptr 8
+sym @subcluster_sw fn global
+fn @subcluster_sw
+  sig (i64) -> i64
+b0(v0: i64):
+  switch v0 [0 -> b1, 10 -> b2, 11 -> b3, 12 -> b4, 13 -> b5, 14 -> b6, 15 -> b7, 16 -> b8, 17 -> b9, 200 -> b10, 900 -> b11] else b12
+b1:
+  v1 = iconst.i64 101
+  ret v1
+b2:
+  v2 = iconst.i64 110
+  ret v2
+b3:
+  v3 = iconst.i64 111
+  ret v3
+b4:
+  v4 = iconst.i64 112
+  ret v4
+b5:
+  v5 = iconst.i64 113
+  ret v5
+b6:
+  v6 = iconst.i64 114
+  ret v6
+b7:
+  v7 = iconst.i64 115
+  ret v7
+b8:
+  v8 = iconst.i64 116
+  ret v8
+b9:
+  v9 = iconst.i64 117
+  ret v9
+b10:
+  v10 = iconst.i64 200
+  ret v10
+b11:
+  v11 = iconst.i64 900
+  ret v11
+b12:
+  v12 = iconst.i64 999
+  ret v12
+)";
+    for k in [0u64, 1u64, 9u64, 10u64, 13u64, 17u64, 18u64, 200u64, 500u64, 900u64] {
+        let _ = check_mir_both_abis(sw_src, "subcluster_sw", [k]);
+    }
+}
+
+@test
+fn mir_post_ra_spill_store_sinking_and_dead_elim() {
+    // Directly test Pass 3.2 in `x64mir_emit::post_ra_opt`:
+    //   b0: spill_st [slot0], rdi; spill_st [slot1], rsi; test rdx, rdx; jcc E, b2; jmp b1
+    //   b1 (slow, pred=1): spill_ld rax, [slot0]; ret
+    //   b2 (fast exit, pred=1): mov rax, 42; ret
+    // Expected:
+    //   - `slot1` is never read in any successor -> dead-eliminated (MIF_DEAD) and compacted away.
+    //   - `slot0` is read ONLY in `b1` (not `b2`), `rdi` is live & unclobbered -> sunk from `b0` to start of `b1`.
+    let mut mf = m::MirFn::new();
+    mf.slot_off.push(0);
+    mf.slot_off.push(8);
+    mf.spill_bytes = 16;
+
+    // b0
+    let b0_lo = mf.insts.len() as u32;
+    let mut st0 = m::minit(m::MI_SPILL_ST, 8);
+    st0.src0 = x::RDI;
+    st0.disp = 0;
+    mf.insts.push(st0);
+    let mut st1 = m::minit(m::MI_SPILL_ST, 8);
+    st1.src0 = x::RSI;
+    st1.disp = 1;
+    mf.insts.push(st1);
+    let mut tst = m::minit(m::MI_TEST_RR, 8);
+    tst.src0 = x::RDX;
+    tst.src1 = x::RDX;
+    tst.fl = m::MIF_WFLAGS;
+    mf.insts.push(tst);
+    let mut jcc = m::minit(m::MI_JCC, 0);
+    jcc.sub = x::CC_E as u8;
+    jcc.disp = 2;
+    jcc.fl = m::MIF_RFLAGS;
+    mf.insts.push(jcc);
+    let mut jmp = m::minit(m::MI_JMP, 0);
+    jmp.disp = 1;
+    mf.insts.push(jmp);
+    let b0_hi = mf.insts.len() as u32;
+    mf.blocks.push(
+        m::MBlock { lo: b0_lo, hi: b0_hi, succ0: 2, succ1: 1, lir_blk: 0, freq: 100, loop_depth: 0, flags: 0 },
+    );
+
+    // b1 (slow path reads slot0)
+    let b1_lo = mf.insts.len() as u32;
+    let mut ld0 = m::minit(m::MI_SPILL_LD, 8);
+    ld0.dst = x::RAX;
+    ld0.disp = 0;
+    mf.insts.push(ld0);
+    mf.insts.push(m::minit(m::MI_RET, 8));
+    let b1_hi = mf.insts.len() as u32;
+    mf.blocks.push(
+        m::MBlock {
+            lo: b1_lo,
+            hi: b1_hi,
+            succ0: m::NONE_BLK,
+            succ1: m::NONE_BLK,
+            lir_blk: 1,
+            freq: 10,
+            loop_depth: 0,
+            flags: 0,
+        },
+    );
+
+    // b2 (fast exit reads neither slot)
+    let b2_lo = mf.insts.len() as u32;
+    let mut mi = m::minit(m::MI_MOVI, 8);
+    mi.dst = x::RAX;
+    mi.imm_idx = mf.push_imm(42);
+    mi.disp = 42;
+    mf.insts.push(mi);
+    mf.insts.push(m::minit(m::MI_RET, 8));
+    let b2_hi = mf.insts.len() as u32;
+    mf.blocks.push(
+        m::MBlock {
+            lo: b2_lo,
+            hi: b2_hi,
+            succ0: m::NONE_BLK,
+            succ1: m::NONE_BLK,
+            lir_blk: 2,
+            freq: 90,
+            loop_depth: 0,
+            flags: 0,
+        },
+    );
+
+    mf.ret_mask = 1u64 << x::RAX as u64;
+    let cfg = m::MirCfg {
+        sym: 0,
+        win: false,
+        sc_self: false,
+        sc_wide_self: false,
+        pm: false,
+        omit_fp: true,
+        avx: false,
+        cpu: Package::new(8).cpu,
+        fb: x::IN,
+        max_align: 8,
+        out_size: 0,
+        tail_ok: false,
+        opt_tail: true,
+        verify: true,
+    };
+    emit::post_ra_opt(&mut mf, &cfg);
+    // b0 must have 0 live MI_SPILL_ST instructions (slot1 killed, slot0 sunk into b1).
+    let mut b0_st: u32 = 0;
+    for i in mf.blocks[0].lo as usize..mf.blocks[0].hi as usize {
+        let ins = mf.insts[i];
+        if (ins.fl & m::MIF_DEAD) == 0 && ins.op == m::MI_SPILL_ST {
+            b0_st += 1;
+        }
+    }
+    assert(b0_st == 0, "b0 must have 0 live MI_SPILL_ST after Pass 3.2 dead-elim and sinking");
+    // b1 must now contain the sunk MI_SPILL_ST for slot0 before MI_SPILL_LD (or forwarded directly to RAX).
+    assert(mf.spill_bytes <= 8, "dead slot1 must be reclaimed by Pass 3.5 compaction");
+}
+
+@test
+fn mir_bitset_switch_bt_short_circuit() {
+    // Ranged bitset switch `O_BR(O_AND(O_ICMP(ule, x, 5), O_TRUNC(O_LSHR(0x26, x & 63))))` and
+    // unranged `O_BR(O_AND(O_TRUNC(O_LSHR(mask, x)), 1))` must short-circuit via `MI_BT_RR` with
+    // zero `MI_SHIFT_CL` (`shrq %cl`) instructions.
+    let src = M"(lir ptr 8
+sym @ranged_bt fn global
+sym @unranged_bt fn global
+fn @ranged_bt
+  sig (i8) -> i64
+b0(v0: i8):
+  v1 = zext.i64 v0
+  v2 = iconst.i64 63
+  v3 = and.i64 v1, v2
+  v4 = iconst.i64 38
+  v5 = lshr.i64 v4, v3
+  v6 = trunc.i8 v5
+  v7 = iconst.i8 5
+  v8 = icmp.ule v0, v7
+  v9 = and.i8 v8, v6
+  br v9, b1, b2
+b1:
+  v10 = iconst.i64 111
+  ret v10
+b2:
+  v11 = iconst.i64 222
+  ret v11
+fn @unranged_bt
+  sig (i8) -> i64
+b0(v0: i8):
+  v1 = zext.i64 v0
+  v2 = iconst.i64 1099511627814
+  v3 = lshr.i64 v2, v1
+  v4 = trunc.i8 v3
+  v5 = iconst.i8 1
+  v6 = and.i8 v4, v5
+  br v6, b1, b2
+b1:
+  v7 = iconst.i64 7
+  ret v7
+b2:
+  v8 = iconst.i64 9
+  ret v8
+)";
+    let pk = parse_and_verify(src);
+    for wi in 0..2u32 {
+        let win = wi == 1;
+        for name in ["ranged_bt", "unranged_bt"] {
+            let sym = pk.find_symbol(name);
+            assert(sym != NONE);
+            let cf = compile_fn_mir(&pk, sym, win);
+            verify_x64asm_decode(&cf.code.b, name);
+            let mut has_bt = false;
+            let mut has_shcl = false;
+            for i in 0..cf.mf.insts.len() {
+                let ins = cf.mf.insts[i];
+                if (ins.fl & m::MIF_DEAD) != 0 {
+                    continue;
+                }
+                if ins.op == m::MI_BT_RR {
+                    has_bt = true;
+                }
+                if ins.op == m::MI_SHIFT_CL {
+                    has_shcl = true;
+                }
+            }
+            assert(has_bt, "bitset switch must emit MI_BT_RR");
+            assert(!has_shcl, "bitset switch must not emit variable shift-by-cl");
+        }
+    }
+    let r_cases: [u64; 10] = [0, 1, 2, 3, 4, 5, 6, 33, 65, 255];
+    for c in r_cases {
+        let args: [u64; 1] = [c];
+        let _ = check_mir_both_abis(src, "ranged_bt", args[0..1]);
+    }
+    let u_cases: [u64; 8] = [0, 1, 2, 5, 39, 40, 41, 63];
+    for c in u_cases {
+        let args: [u64; 1] = [c];
+        let _ = check_mir_both_abis(src, "unranged_bt", args[0..1]);
+    }
+}
+
+@test
+fn mir_post_ra_diamond_spill_sink_and_local_rename() {
+    // Verify Pass 3.2 sinks a spill store across a 2-predecessor short-circuit diamond
+    // (`b0 -> {b1(mid), b3(slow)}`, `b1 -> {b2(fast), b3(slow)}`) even when `b1` clobbers the
+    // spilled register with a dead local `MI_MOVI`, AND forwards sole-predecessor `MI_SPILL_LD`s.
+    let mut mf = m::MirFn::new();
+    mf.slot_off.push(0);
+    mf.slot_off.push(8);
+    mf.spill_bytes = 16;
+    mf.used_csr = 1u64 << x::RBX as u64;
+
+    // b0: spill R10 -> slot0, spill RSI -> slot1, cmp RDI, 5; ja b3(slow); jmp b1(mid)
+    let b0_lo = mf.insts.len() as u32;
+    let mut st0 = m::minit(m::MI_SPILL_ST, 8);
+    st0.src0 = x::R10;
+    st0.disp = 0;
+    mf.insts.push(st0);
+    let mut st1 = m::minit(m::MI_SPILL_ST, 8);
+    st1.src0 = x::RSI;
+    st1.disp = 1;
+    mf.insts.push(st1);
+    let mut cmp0 = m::minit(m::MI_CMP_RI, 4);
+    cmp0.src0 = x::RDI;
+    cmp0.imm_idx = mf.push_imm(5);
+    cmp0.disp = 5;
+    cmp0.fl |= m::MIF_WFLAGS;
+    mf.insts.push(cmp0);
+    let mut j0 = m::minit(m::MI_JCC, 0);
+    j0.sub = x::CC_A as u8;
+    j0.disp = 3;
+    mf.insts.push(j0);
+    let mut jmp0 = m::minit(m::MI_JMP, 0);
+    jmp0.disp = 1;
+    mf.insts.push(jmp0);
+    let b0_hi = mf.insts.len() as u32;
+    mf.blocks.push(
+        m::MBlock { lo: b0_lo, hi: b0_hi, succ0: 3, succ1: 1, lir_blk: 0, freq: 100, loop_depth: 0, flags: 0 },
+    );
+
+    // b1 (mid): clobbers R10 with `mov $0x26, R10d; bt RDI, R10d; jb b2(fast); jmp b3(slow)`
+    let b1_lo = mf.insts.len() as u32;
+    let mut m_imm = m::minit(m::MI_MOVI, 4);
+    m_imm.dst = x::R10;
+    m_imm.imm_idx = mf.push_imm(0x26);
+    m_imm.disp = 0x26;
+    mf.insts.push(m_imm);
+    let mut bt = m::minit(m::MI_BT_RR, 4);
+    bt.src0 = x::R10;
+    bt.src1 = x::RDI;
+    bt.fl |= m::MIF_WFLAGS;
+    mf.insts.push(bt);
+    let mut j1 = m::minit(m::MI_JCC, 0);
+    j1.sub = x::CC_B as u8;
+    j1.disp = 2;
+    mf.insts.push(j1);
+    let mut jmp1 = m::minit(m::MI_JMP, 0);
+    jmp1.disp = 3;
+    mf.insts.push(jmp1);
+    let b1_hi = mf.insts.len() as u32;
+    mf.blocks.push(
+        m::MBlock { lo: b1_lo, hi: b1_hi, succ0: 2, succ1: 3, lir_blk: 1, freq: 30, loop_depth: 0, flags: 0 },
+    );
+
+    // b2 (fast): reloads slot1 into RSI (sole-pred forwarded -> dead!), returns RAX = RSI
+    let b2_lo = mf.insts.len() as u32;
+    let mut ld1_f = m::minit(m::MI_SPILL_LD, 8);
+    ld1_f.dst = x::RSI;
+    ld1_f.disp = 1;
+    mf.insts.push(ld1_f);
+    let mut cp_f = m::minit(m::MI_COPY, 8);
+    cp_f.dst = x::RAX;
+    cp_f.src0 = x::RSI;
+    mf.insts.push(cp_f);
+    mf.insts.push(m::minit(m::MI_RET, 8));
+    let b2_hi = mf.insts.len() as u32;
+    mf.blocks.push(
+        m::MBlock {
+            lo: b2_lo,
+            hi: b2_hi,
+            succ0: m::NONE_BLK,
+            succ1: m::NONE_BLK,
+            lir_blk: 2,
+            freq: 20,
+            loop_depth: 0,
+            flags: 0,
+        },
+    );
+
+    // b3 (slow): reads both slot0 and slot1, returns sum in RAX
+    let b3_lo = mf.insts.len() as u32;
+    let mut ld0 = m::minit(m::MI_SPILL_LD, 8);
+    ld0.dst = x::RAX;
+    ld0.disp = 0;
+    mf.insts.push(ld0);
+    let mut ld1 = m::minit(m::MI_SPILL_LD, 8);
+    ld1.dst = x::RCX;
+    ld1.disp = 1;
+    mf.insts.push(ld1);
+    let mut add = m::minit(m::MI_ALU_RR, 8);
+    add.sub = x::ADD as u8;
+    add.dst = x::RAX;
+    add.src0 = x::RAX;
+    add.src1 = x::RCX;
+    add.fl |= m::MIF_TIED | m::MIF_WFLAGS;
+    mf.insts.push(add);
+    mf.insts.push(m::minit(m::MI_RET, 8));
+    let b3_hi = mf.insts.len() as u32;
+    mf.blocks.push(
+        m::MBlock {
+            lo: b3_lo,
+            hi: b3_hi,
+            succ0: m::NONE_BLK,
+            succ1: m::NONE_BLK,
+            lir_blk: 3,
+            freq: 80,
+            loop_depth: 0,
+            flags: 0,
+        },
+    );
+
+    mf.ret_mask = 1u64 << x::RAX as u64;
+    let cfg = m::MirCfg {
+        sym: 0,
+        win: false,
+        sc_self: false,
+        sc_wide_self: false,
+        pm: false,
+        omit_fp: true,
+        avx: false,
+        cpu: Package::new(8).cpu,
+        fb: x::IN,
+        max_align: 8,
+        out_size: 0,
+        tail_ok: false,
+        opt_tail: true,
+        verify: true,
+    };
+    emit::post_ra_opt(&mut mf, &cfg);
+    // b0 must have 0 live MI_SPILL_ST (both slot0 and slot1 sunk past the diamond into b3),
+    // and b2 (fast) must have 0 live MI_SPILL_LD (slot1 forwarded across b0 -> b1 -> b2).
+    let mut b0_st: u32 = 0;
+    for i in mf.blocks[0].lo as usize..mf.blocks[0].hi as usize {
+        let ins = mf.insts[i];
+        if (ins.fl & m::MIF_DEAD) == 0 && ins.op == m::MI_SPILL_ST {
+            b0_st += 1;
+        }
+    }
+    let mut b2_ld: u32 = 0;
+    for i in mf.blocks[2].lo as usize..mf.blocks[2].hi as usize {
+        let ins = mf.insts[i];
+        if (ins.fl & m::MIF_DEAD) == 0 && ins.op == m::MI_SPILL_LD {
+            b2_ld += 1;
+        }
+    }
+    assert(b0_st == 0, "both entry spill stores must sink past the short-circuit diamond into b3");
+    assert(b2_ld == 0, "fast-path sole-predecessor spill load must be forwarded and deleted");
+}
+
+@test
+fn test_post_ra_opt_spills_below_slots_shifts_low_disp_indexed_local() {
+    // Regression test: when Pass 3.5 swaps RA spills ahead of local LIR slots (`[out_size..)`),
+    // an indexed local-slot access folded with a negative constant offset (e.g. `a[i - 1]` ->
+    // `[MEM_RSP + idx*8 + (slot_off - 8)]`, where `disp < out_size`) MUST still be shifted by
+    // `sp_al`, while outgoing call args (`MEM_OUT`) MUST remain unshifted at `[0..out_size)`.
+    let mut mf = m::MirFn::new();
+    mf.spill_base = 0x100; // out_size = 0x50, local slots = [0x50..0x100)
+    mf.slot_off.push(0);
+    mf.slot_off.push(8);
+    mf.nvregs = m::VREG_BASE;
+
+    let b0_lo = mf.insts.len() as u32;
+    // Hot spill store + reload of slot 0 (at spill_base=0x100 >= 128, moves to 0x50 < 128 -> disp8_gain > 0).
+    let mut sst = m::minit(m::MI_SPILL_ST, 8);
+    sst.src0 = x::RDI;
+    sst.disp = 0;
+    mf.insts.push(sst);
+    // Outgoing stack arg at [MEM_OUT + 0x48] (< out_size = 0x50): must NOT shift!
+    let mut ost = m::minit(m::MI_STORE, 8);
+    ost.src0 = x::RSI;
+    ost.base = m::MEM_OUT;
+    ost.disp = 0x48;
+    mf.insts.push(ost);
+    // Call clobbers RDI so slot 0 stays live across the call and Pass 3.5 swaps spills below slots.
+    mf.calls.push(
+        m::MirCall {
+            sym: 0,
+            ext_kind: 0,
+            is_indirect: false,
+            is_tail: false,
+            is_noret: false,
+            has_al: false,
+            al_count: 0,
+            arg_mask: 1u64 << x::RDI as u64,
+            ret_mask: 1u64 << x::RAX as u64,
+            clob_mask: 1u64 << x::RDI as u64 | 1u64 << x::RSI as u64 | 1u64 << x::RCX as u64,
+        },
+    );
+    let mut call = m::minit(m::MI_CALL, 8);
+    call.imm_idx = 0;
+    mf.insts.push(call);
+    // Indexed local-slot load at [MEM_RSP + r8*8 + 0x48] (slot_off=0x50, offset=-8 -> disp=0x48 < out_size!): MUST shift!
+    let mut lld = m::minit(m::MI_LOAD, 8);
+    lld.dst = x::RAX;
+    lld.base = m::MEM_RSP;
+    lld.idx = x::R8;
+    lld.scale = 3;
+    lld.disp = 0x48;
+    mf.insts.push(lld);
+    let mut sld = m::minit(m::MI_SPILL_LD, 8);
+    sld.dst = x::RCX;
+    sld.disp = 0;
+    mf.insts.push(sld);
+    let mut add = m::minit(m::MI_ALU_RR, 8);
+    add.sub = x::ADD as u8;
+    add.dst = x::RAX;
+    add.src0 = x::RAX;
+    add.src1 = x::RCX;
+    add.fl |= m::MIF_TIED | m::MIF_WFLAGS;
+    mf.insts.push(add);
+    mf.insts.push(m::minit(m::MI_RET, 8));
+    let b0_hi = mf.insts.len() as u32;
+    mf.blocks.push(
+        m::MBlock {
+            lo: b0_lo,
+            hi: b0_hi,
+            succ0: m::NONE_BLK,
+            succ1: m::NONE_BLK,
+            lir_blk: 0,
+            freq: 1000,
+            loop_depth: 1,
+            flags: 0,
+        },
+    );
+
+    mf.ret_mask = 1u64 << x::RAX as u64;
+    let cfg = m::MirCfg {
+        sym: 0,
+        win: false,
+        sc_self: false,
+        sc_wide_self: false,
+        pm: false,
+        omit_fp: true,
+        avx: false,
+        cpu: Package::new(8).cpu,
+        fb: x::IN,
+        max_align: 16,
+        out_size: 0x50,
+        tail_ok: false,
+        opt_tail: true,
+        verify: true,
+    };
+    emit::post_ra_opt(&mut mf, &cfg);
+    assert(mf.spill_base == 0x50, "Pass 3.5 must swap spills below local slots (spill_base = out_size)");
+    assert(mf.frame_bytes == 0x110, "frame_bytes must grow by sp_al (0x10)");
+    let mut checked_out = false;
+    let mut checked_loc = false;
+    for i in mf.blocks[0].lo as usize..mf.blocks[0].hi as usize {
+        let ins = mf.insts[i];
+        if (ins.fl & m::MIF_DEAD) != 0 {
+            continue;
+        }
+        if ins.op == m::MI_STORE && ins.base == m::MEM_OUT {
+            assert(ins.disp == 0x48, "outgoing call arg MEM_OUT must remain unshifted at 0x48");
+            checked_out = true;
+        }
+        if ins.op == m::MI_LOAD && ins.base == m::MEM_RSP {
+            assert(
+                ins.disp == 0x58,
+                "indexed local slot MEM_RSP (disp=0x48 < out_size) must shift by sp_al (+0x10 -> 0x58)",
+            );
+            checked_loc = true;
+        }
+    }
+    assert(checked_out && checked_loc, "both MEM_OUT and indexed MEM_RSP instructions must be present");
+}
+
+@test
+fn post_ra_opt_pass29_does_not_rewrite_past_simd_write() {
+    let mut mf = m::MirFn::new();
+    let b0_lo = mf.insts.len() as u32;
+    let imm16 = mf.push_imm(16);
+    let mut mov16 = m::minit(m::MI_MOVI, 4);
+    mov16.dst = x::RCX;
+    mov16.imm_idx = imm16;
+    mf.insts.push(mov16);
+    let mut cp = m::minit(m::MI_COPY, 4);
+    cp.dst = x::RBX;
+    cp.src0 = x::RCX;
+    mf.insts.push(cp);
+    // `MI_SIMD` overwrites GP `RCX` (e.g. `vmovmskpd %ymm0, %ecx`): Pass 2.9 must not scan past it
+    // and rewrite the trailing `MI_MOVZX RCX, RCX` to read `RBX`.
+    let simd_idx = mf.simds.len() as u32;
+    mf.simds.push(
+        m::MirSimd {
+            kind: m::MS_VOP_MASK,
+            ty: 0,
+            src_ty: 0,
+            src_ty2: 0,
+            aux: 0,
+            clob: 0,
+            imm0: 0,
+            imm1: 0,
+            w_lo: 0,
+            w_len: 0,
+        },
+    );
+    let mut mask = m::minit(m::MI_SIMD, 4);
+    mask.dst = x::RCX;
+    mask.src0 = 16;
+    mask.src1 = 17;
+    mask.imm_idx = simd_idx;
+    mf.insts.push(mask);
+    let mut zext = m::minit(m::MI_MOVZX, 8);
+    zext.sub = 1;
+    zext.dst = x::RCX;
+    zext.src0 = x::RCX;
+    mf.insts.push(zext);
+    let mut add = m::minit(m::MI_ALU_RR, 8);
+    add.sub = x::ADD as u8;
+    add.dst = x::RAX;
+    add.src0 = x::RAX;
+    add.src1 = x::RCX;
+    add.fl |= m::MIF_TIED | m::MIF_WFLAGS;
+    mf.insts.push(add);
+    let mut add2 = m::minit(m::MI_ALU_RR, 8);
+    add2.sub = x::ADD as u8;
+    add2.dst = x::RAX;
+    add2.src0 = x::RAX;
+    add2.src1 = x::RBX;
+    add2.fl |= m::MIF_TIED | m::MIF_WFLAGS;
+    mf.insts.push(add2);
+    mf.insts.push(m::minit(m::MI_RET, 8));
+    let b0_hi = mf.insts.len() as u32;
+    mf.blocks.push(
+        m::MBlock {
+            lo: b0_lo,
+            hi: b0_hi,
+            succ0: m::NONE_BLK,
+            succ1: m::NONE_BLK,
+            lir_blk: 0,
+            freq: 1000,
+            loop_depth: 0,
+            flags: 0,
+        },
+    );
+    mf.ret_mask = 1u64 << x::RAX as u64;
+    let cfg = m::MirCfg {
+        sym: 0,
+        win: false,
+        sc_self: false,
+        sc_wide_self: false,
+        pm: false,
+        omit_fp: true,
+        avx: true,
+        cpu: Package::new(8).cpu,
+        fb: x::IN,
+        max_align: 16,
+        out_size: 0,
+        tail_ok: false,
+        opt_tail: true,
+        verify: true,
+    };
+    emit::post_ra_opt(&mut mf, &cfg);
+    let mut found_zext = false;
+    for i in mf.blocks[0].lo as usize..mf.blocks[0].hi as usize {
+        let ins = mf.insts[i];
+        if (ins.fl & m::MIF_DEAD) != 0 {
+            continue;
+        }
+        if ins.op == m::MI_MOVZX {
+            assert(ins.src0 == x::RCX, "MI_MOVZX after MI_SIMD must still read RCX, not RBX");
+            found_zext = true;
+        }
+    }
+    assert(found_zext, "MI_MOVZX after MI_SIMD must survive post_ra_opt");
+}
+
+@test
+fn avx512_k1_cache_invalidates_across_intervening_vcmp() {
+    let src = M"(lir ptr 8
+sym @k1_clobber fn global
+fn @k1_clobber
+  sig (ptr, ptr, ptr) -> i64
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = load.v16i32 v0 align 0
+  v4 = load.v16i32 v1 align 0
+  v5 = vcmp.ult.v16i32 v3, v4
+  v6 = vsel.v16i32 v5, v3, v4
+  v7 = vcmp.ne.v16i32 v6, v4
+  v8 = add.v16i32 v6, v7
+  v9 = vcmp.ult.v16i32 v3, v4
+  v10 = vsel.v16i32 v9, v8, v6
+  store v10, v2 align 0
+  v11 = iconst.i64 0
+  ret v11
+)";
+    let mut pk = parse_and_verify(src);
+    pk.tail = true;
+    pk.omit_fp = true;
+    pk.cpu.vector = 64;
+    pk.cpu.sse41 = true;
+    let sym = pk.find_symbol("k1_clobber");
+    let cf = compile_fn_mir(&pk, sym, false);
+    let mut k1_cmps: u32 = 0;
+    let mut vsels: u32 = 0;
+    for i in 0..cf.mf.insts.len() {
+        let ins = cf.mf.insts[i];
+        if (ins.fl & m::MIF_DEAD) != 0 || ins.op != m::MI_SIMD || ins.imm_idx as usize >= cf.mf.simds.len() {
+            continue;
+        }
+        let ms = cf.mf.simds[ins.imm_idx as usize];
+        if ms.kind == m::MS_K1_CMP {
+            k1_cmps += 1;
+        } else if ms.kind == m::MS_VSEL && (ms.aux & 2) != 0 {
+            vsels += 1;
+        }
+    }
+    assert_eq(vsels, 2);
+    assert(k1_cmps >= 2, "intervening vcmp clobbers k1; second vsel must re-emit MS_K1_CMP");
 }

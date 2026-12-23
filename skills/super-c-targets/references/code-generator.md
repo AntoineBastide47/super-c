@@ -1,12 +1,12 @@
 # A Code Generator
 
 A native backend turns verified, optimized LIR (`src/lir/ir.spc`, `src/lir/verify.spc`) into
-`codegen::obj::Obj` (`src/codegen/obj.spc`). Register backends (`src/target/a64gen.spc`,
-`src/target/x64gen.spc`) follow TPDE: one analysis pass (`src/codegen/live.spc`), then one code
-pass per body sharing `src/codegen/place.spc`. When optimizing (`Package.tail`), eligible x86-64
-bodies also run through the virtual-register pre-RA MIR + instruction-granular Greedy RA pipeline
-(`src/target/x64mir.spc`, `x64mir_isel.spc`, `src/codegen/greedy_ra.spc`, `x64mir_emit.spc`;
-disabled via `SC_NO_X64MIR=1`) with clean fallback to `x64gen`. `src/target/wasmgen.spc` maps
+`codegen::obj::Obj` (`src/codegen/obj.spc`). arm64 (`src/target/a64gen.spc`) follows TPDE: one
+analysis pass (`src/codegen/live.spc`), then one code pass per body sharing
+`src/codegen/place.spc` (plus post-RA `src/target/a64mir.spc` at `opt >= 2`). x86-64
+(`src/target/x64gen.spc`) compiles all bodies through the virtual-register pre-RA MIR +
+instruction-granular Greedy RA pipeline (`src/target/x64mir.spc`, `x64mir_isel.spc`,
+`x64mir_simd.spc`, `src/codegen/greedy_ra.spc`, `x64mir_emit.spc`). `src/target/wasmgen.spc` maps
 values to wasm locals and structures control flow (`src/codegen/structure.spc`). Under
 `SC_CG_VERIFY`, `src/codegen/verify.spc` validates register live-range non-interference,
 cross-block continuity, and stack-slot alignment/non-overlap after allocation, `greedy_ra::verify`
@@ -96,8 +96,11 @@ function. Never emit wrong machine code.
   overlapping copies (`memcpy.overlap`) load all chunks before storing (never copy overlapping
   enum fields chunk by chunk). Warm variable-size `memset`/`memcpy` call per-object shared SIMD
   leaf stubs in warm `S_TEXT` (`__sc_out.mset0`, `__sc_out.mset`, `__sc_out.mcpy`,
-  `__sc_out.mmov`) up to 2048 bytes (`memset`), 512 bytes (`memcpy`), and 64 bytes overlap-safe
-  (`memcpy.overlap`), tail-branching to libc above that limit.
+  `__sc_out.mmov`) up to 2048 bytes (`memset` on arm64/AVX2; 1024 bytes on SSE2 x86-64), 512 bytes
+  (`memcpy`; 128 bytes SSE2), and 64 bytes overlap-safe (`memcpy.overlap`), falling back to libc
+  above that limit. `__sc_out.mset0` takes `(dst, len)` without a zero-byte argument and preserves
+  caller-saved GP scratch registers (`rcx, rdx, rsi, r8..r10` on SysV x86-64; `x1..x15` and `x18`
+  on ELF arm64) by saving/restoring them around its rare libc `memset` fallback.
 - **Hardened atomics (`CG_RELAXED_ACQUIRE`):** when `-frelaxed-acquire` / `-fno-weak-relaxed-atomics`
   or profile `relaxed-acquire = true` is active, LIR lowering (`Lower.relaxed_acquire` in
   `src/lir/lower.spc`) upgrades `O_ALOAD` (`MO_RELAXED` -> `MO_ACQUIRE`) and `O_ACAS` failure
@@ -120,9 +123,9 @@ function. Never emit wrong machine code.
   flag/branch/`ccmp` fusion, store-to-load fwd/CSE, packed `u64` `decode_*_ldst_packed` fast
   paths, store-fwd-guarded `ldp`/`stp` pairing incl. `[x29, #-off]`, pre/post-index folding,
   local list scheduling, per-CSR shrink-wrap, cold-only outlining).
-- **x86-64 (`x64mir` + `x64gen`):** pre-RA virtual-register MIR (`x64mir_isel.spc`: `preserve_most`,
-  aggregate relay/`res_sroa`, direct reg-return SROA, jump tables, TSO atomics, 128-bit XMM int
-  SIMD + `vinsert`/`vextract`, paired-16B-XMM 32B vectors, `T_I128` add/sub/icmp, BMI1/BMI2,
+- **x86-64 (`x64mir` + `x64gen`):** pre-RA virtual-register MIR (`x64mir_isel.spc`, `x64mir_simd.spc`:
+  `preserve_most`, aggregate relay/`res_sroa`, direct reg-return SROA, jump tables, TSO atomics,
+  SSE/AVX2/AVX-512 SIMD + `vinsert`/`vextract`, `T_I128` arithmetic, BMI1/BMI2,
   `MI_BT_RR`/`MI_BT_RI`, local-exec TLS, 2-LEA `ptradd`, tick thunks, IPRA `populate_mir_ipra`,
   load/cmp/test/select fusion + `FOLD_CMP_CROSS`, `z32` elision, `pre_ra_copy_prop`,
   `pre_ra_commute_swap`, pressure-bounded LICM, remat/`MI_LEA` sinking, scheduling, two-addr split,
@@ -130,17 +133,16 @@ function. Never emit wrong machine code.
   `vreg_no_csr`, remat, `MI_COPY`/ALU spill folding, lazy `build_split_cfg` splitting, eviction,
   CSR relocation, outlined slow passes, binary-search `ranges_overlap`, in-place `phys_assign`, CFG
   verifier), and post-RA MIR peepholes (`x64mir_emit.spc`: tied-reload retargeting, copy/const prop,
-  `xmm_zero` elim, `lea` fusion, multi-pred spill / `[MEM_FB]` / `[MEM_RSP]` STLF fwd, dead
-  spill-store elim, flag reuse & `setb -> adc/sbb`, `MI_MOVI(0)` hoist, Pass 2.9 copy retargeting,
-  Pass 3 `and -> test`/`sub -> cmp`, inter-block `wide_live` & dead writes, Pass 4 empty-block
-  threading, hotness-sorted spill compaction, monotonic shrink-wrap / `warm_sp`, `noret_rels`);
-  legacy `x64gen` adds `btc`, AVX/AVX-512 GP tick thunks, `plan_clean_z`, bottom-up IPRA,
-  const-mul/stride `lea` chains, `FOLD_XADDR`, mem folding, `rotate_latches`, `win_leaf`, `cut`.
-- **Both:** redundant copy-backs are skipped; post-RA `codegen::postreg` (`src/codegen/postreg.spc`)
-  runs CFG spill forwarding/promotion, constant/symbol-address CSE (`cse_mats`), and partial
-  spill-frame compaction (`plan_spill_compact`); post-emission `codegen::postcfg`
-  (`src/codegen/postcfg.spc`) runs branch threading/cleanup, trace block reordering, and
-  within-function tail merging on both arm64 (`a64gen.spc`) and x86-64 (`x64gen.spc`).
+  `xmm_zero`, `lea` fusion, multi-pred/STLF fwd, dead spill-store elim, flag reuse & `setb -> adc/sbb`,
+  Pass 2.9 copy retargeting, Pass 3 `and->test`/`sub->cmp`/load+movzx, Pass 3b edge `MI_MOVI` hoist,
+  Pass 3.4 spill-RMW & `testw` LCP fix, `wide_live`, Pass 4 threading & loop-latch `post_ra_layout`,
+  `cf_live` `incl`/`decl`, spill compaction, monotonic shrink-wrap / `warm_sp`, `noret_rels`).
+- **Shared post-RA / post-emission:** redundant copy-backs are skipped; post-RA `codegen::postreg`
+  (`src/codegen/postreg.spc`) runs CFG spill forwarding/promotion, constant/symbol-address CSE
+  (`cse_mats`), and partial spill-frame compaction (`plan_spill_compact`) for `a64mir`;
+  post-emission `codegen::postcfg` (`src/codegen/postcfg.spc`) runs branch threading/cleanup, trace
+  block reordering, and within-function tail merging on both arm64 (`a64gen.spc`) and x86-64
+  (`x64gen.spc`).
 
 ## Target-Specific Folds and Notes
 

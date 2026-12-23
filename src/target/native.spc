@@ -150,7 +150,7 @@ pub(package) fn needs_prepare(p: &Package, os: i32, isa: i32) bool {
         return true;
     }
     if wasm32(os, isa) {
-        return vsc::needs_lower(p, wgen::keeps_vop);
+        return true;
     }
     if apple_arm64(os, isa) || linux_arm64(os, isa) {
         let tk = ast::pick(apple_arm64(os, isa), w64::THUNK_APPLE_AAPCS64, w64::THUNK_AAPCS64);
@@ -175,7 +175,10 @@ pub(package) fn prepare(p: &mut Package, os: i32, isa: i32, err: &mut String) bo
     }
     if wasm32(os, isa) {
         vsc::lower_package(p, true, false, wgen::keeps_vop);
-        wgen::compute_pkg_mv(p, &mut p.wasm_mv);
+        if !w64::thunks(p, w64::THUNK_WASM, err) {
+            return false;
+        }
+        wgen::compute_pkg_mv_with(p, true, &mut p.wasm_mv);
         return true;
     }
     if apple_arm64(os, isa) || linux_arm64(os, isa) {

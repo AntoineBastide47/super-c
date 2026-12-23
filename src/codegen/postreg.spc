@@ -113,6 +113,7 @@ pub(package) struct Cfg {
     pub(package) saved_csr: u64, // callee-saved registers already saved by this body
     pub(package) avoid_mask: u64, // top-down call-register avoidance preference mask
     pub(package) bad_slots: u64, // spill slots unsafe to forward/eliminate/promote
+    pub(package) call_bad: u64, // nocapture call-addressed slots clobbered/read at RF_CALL only
     pub(package) has_spills: bool, // whether any spill slot access exists in `ops`
     pub(package) has_copies: bool, // whether any removable copy/pure write exists
     pub(package) has_mats: bool, // whether any constant/symbol materialization exists in `ops`
@@ -750,6 +751,19 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                             }
                         }
                     }
+                    if (op.fl & RF_CALL) != 0 && cfg.call_bad != 0 {
+                        let mut cm = cfg.call_bad;
+                        while cm != 0 {
+                            let s = cm.trailing_zeros();
+                            cm &= cm - 1;
+                            if s_reg[s] != SP_BOT {
+                                set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, SP_BOT);
+                            }
+                            if s + 1 < 64 && s_reg[s + 1] == SP_WIDE_HI {
+                                s_reg[s + 1] = SP_BOT;
+                            }
+                        }
+                    }
                     let kill16 = ast::pick((op.fl & RF_CALL) != 0, kill | cfg.fp16_call_clob, kill);
                     step_non_spill_slots(&mut s_reg, &mut s_alt, &s_w, &mut active_s, op, kill, kill16);
                 }
@@ -1137,6 +1151,19 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                     }
                 }
             }
+            if (op.fl & RF_CALL) != 0 && cfg.call_bad != 0 {
+                let mut cm = cfg.call_bad;
+                while cm != 0 {
+                    let s = cm.trailing_zeros();
+                    cm &= cm - 1;
+                    if s_reg[s] != SP_BOT {
+                        set_slot_reg(&mut s_reg, &mut s_alt, &mut active_s, s, SP_BOT);
+                    }
+                    if s + 1 < 64 && s_reg[s + 1] == SP_WIDE_HI {
+                        s_reg[s + 1] = SP_BOT;
+                    }
+                }
+            }
             let kill = op.wr | op.clob;
             let kill16 = ast::pick((op.fl & RF_CALL) != 0, kill | cfg.fp16_call_clob, kill);
             step_non_spill_slots(&mut s_reg, &mut s_alt, &s_w, &mut active_s, op, kill, kill16);
@@ -1218,6 +1245,9 @@ fn backward_spills(buf: &mut PostBuf, cfg: Cfg) (bool, bool) {
                     cur = ~0u64;
                     continue;
                 }
+                if (op.fl & RF_CALL) != 0 && cfg.call_bad != 0 {
+                    cur |= cfg.call_bad;
+                }
                 if (op.fl & RF_SPILL_LD) != 0 {
                     cur |= op.smask;
                 } else if (op.fl & RF_SPILL_ST) != 0 && (op.smask & cfg.bad_slots) == 0 && op.slot >= 0 {
@@ -1257,6 +1287,9 @@ fn backward_spills(buf: &mut PostBuf, cfg: Cfg) (bool, bool) {
             if (op.fl & RF_UNKNOWN_MEM) != 0 {
                 cur = ~0u64;
                 continue;
+            }
+            if (op.fl & RF_CALL) != 0 && cfg.call_bad != 0 {
+                cur |= cfg.call_bad;
             }
             if (op.fl & RF_SPILL_LD) != 0 {
                 cur |= op.smask;
@@ -1318,7 +1351,7 @@ fn promote_spills(buf: &mut PostBuf, cfg: Cfg, used_regs: &mut u64, allow_new_cs
     buf.blk_sp_touch.truncate(0);
     buf.blk_sp_touch.resize_default(nb);
     let mut cand_slots: u64 = 0;
-    let mut bad: u64 = cfg.bad_slots | buf.sp_in[0];
+    let mut bad: u64 = cfg.bad_slots | cfg.call_bad | buf.sp_in[0];
     let mut slot_w: [u8; 64] = [0; 64];
     let mut slot_fp: [u8; 64] = [0; 64];
     let mut slot_wide: [u8; 64] = [0; 64];

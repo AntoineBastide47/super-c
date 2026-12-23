@@ -737,10 +737,10 @@ extend Run {
                 let _ = sc.o.run(p, b, true);
             }
         }
-        // Without tables of constants (`Package.switch_tables`), a switch the walk gave arguments (its cases'
-        // forwarding blocks merged into its edges) lowers once more.
+        // Re-run switch lowering after optimization/inlining so switches created by `fold_switch_chains`
+        // or whose arms simplified into constants/`ptradd` get affine/bitmap/bit-test lowering too.
         let sw_nb2 = b.blocks.len();
-        if p.switch_tree && !p.switch_tables && sws::lower(b, p.ptr_bytes, false) {
+        if p.switch_tree && sws::lower(b, p.ptr_bytes, p.switch_tables) {
             sync_switch_counts(b, sw_nb2);
             sc.o.forget();
             let _ = sc.o.run(p, b, true);
@@ -949,12 +949,9 @@ extend Run {
         let vector = p.cpu_of(b).vector;
         let minmax = vector != 0 && p.vops != 0 && vec_minmaxes(
             b,
-            if p.vops == VOPS_ALL {
-                vector
-            } else {
-                vector.min(32)
-            },
+            vector,
             p.vec_absd,
+            ast::pick(p.vops != VOPS_ALL && vector >= 32, 8u32, 4u32),
         );
         if minmax {
             sc.o.forget();
@@ -966,6 +963,16 @@ extend Run {
             let _ = sc.o.run(p, b, true);
         }
         if !returned && sc.o.return_slot(p, b) {
+            let _ = sc.o.run(p, b, true);
+        }
+        // Re-lower late `O_SWITCH`es created or reshaped by `loop_opts`/`rotate`/`post_loop_cleanup`
+        // and dense `>= 4`-arm `O_SELECT` chains on `x == c_i` returning `O_PTRADD(same_base, off_i)`.
+        let sw_nb3 = b.blocks.len();
+        let sw_late = p.switch_tree && sws::lower(b, p.ptr_bytes, p.switch_tables);
+        let sel_late = p.switch_tree && p.switch_tables && sws::select_ptradd_chains(b, p.ptr_bytes, p.switch_tables);
+        if sw_late || sel_late {
+            sync_switch_counts(b, sw_nb3);
+            sc.o.forget();
             let _ = sc.o.run(p, b, true);
         }
         // The loops' counted addresses as pointers their accesses step, on the loops' final shape.
@@ -989,6 +996,12 @@ extend Run {
             sc.o.forget();
         }
         sc.o.estimate(p, b);
+        let _ = sc.o.fold_eq_edge_args(b);
+        let split_or = sc.o.split_or_br(p, b);
+        let sunk_pa = sc.o.sink_cold_ptradds(p, b);
+        if split_or || sunk_pa {
+            sc.o.estimate(p, b);
+        }
         if let Some(tb) = &tv_before {
             let tv_res = tv::validate(tb, b);
             if tv_res.status == tv::TV_PROVED {

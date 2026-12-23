@@ -144,30 +144,21 @@ pub(package) const fn type_align(t: u8, ptr: u32) u32 {
 
 @always_inline
 pub(package) const fn type_bytes(t: u8, ptr: u32) u32 {
-    if is_vec(t) {
-        // A lane of 2^e bytes (integers 0 .. 3: e = 0 .. 3; `ELEM_F32`, `ELEM_F64`: 2, 3), 2^(t & 7)
-        // lanes.
-        let e = (t >> 3 & 7) as u32;
-        let lane = if e >= ELEM_F32 as u32 {
-            e - 2
-        } else {
-            e
-        };
-        return 1u32 << lane + (t & 7) as u32;
+    if t < T_PTR {
+        return (0x0804100804020100u64 >> (t as u64 << 3) & 0xFF) as u32;
     }
     if t == T_PTR {
         return ptr;
     }
-    if t == T_F32 {
-        return 4;
-    }
-    if t == T_F64 {
-        return 8;
-    }
-    if t == T_NONE {
-        return 0;
-    }
-    return 1u32 << (t - T_I8) as u32;
+    // A lane of 2^e bytes (integers 0 .. 3: e = 0 .. 3; `ELEM_F32`, `ELEM_F64`: 2, 3), 2^(t & 7)
+    // lanes.
+    let e = (t >> 3 & 7) as u32;
+    let lane = if e >= ELEM_F32 as u32 {
+        e - 2
+    } else {
+        e
+    };
+    return 1u32 << lane + (t & 7) as u32;
 }
 
 /// The width of integer, float or pointer type `t` in bits.
@@ -567,26 +558,39 @@ pub(package) const fn bits_mask(b: &Body, v: Value) Value {
 
 /// The 8-byte words of vector constant `v` of `b` of type `vt` (a multiple of 8 bytes, at most 64), in
 /// `out`: a wide constant's, or a splat of an integer constant's. Whether it is one.
-pub(package) const fn vec_words(b: &Body, v: Value, vt: u8, out: &mut [u64; 8]) bool {
-    if (v & (VPARAM | VFLAG)) != 0 {
+pub(package) const fn vec_words(b: &Body, v0: Value, vt: u8, out: &mut [u64; 8]) bool {
+    let nb = type_bytes(vt, 8);
+    let nw = nb / 8;
+    let mut v = v0;
+    for _ in 0..4u32 {
+        if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
+            return false;
+        }
+        let t0 = b.insts[v as usize];
+        if t0.op == O_BITCAST && is_vec(b.type_of(t0.a)) && type_bytes(b.type_of(t0.a), 8) == nb {
+            v = t0.a;
+            continue;
+        }
+        break;
+    }
+    if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
         return false;
     }
     let t = b.insts[v as usize];
-    let nw = type_bytes(vt, 8) / 8;
     if t.op == O_WCONST && t.b == nw {
         for q in 0..nw {
             out[q as usize] = b.words[(t.a + q) as usize];
         }
         return true;
     }
-    if t.op != O_SPLAT {
+    if t.op != O_SPLAT || !is_vec(t.ty) || type_bytes(t.ty, 8) != nb {
         return false;
     }
     let c = int_bits(b, t.a);
     if c.is_none() {
         return false;
     }
-    let bits = 8 * type_bytes(lane_type(vt), 8);
+    let bits = 8 * type_bytes(lane_type(t.ty), 8);
     let mut w: u64 = 0;
     for l in 0..64 / bits {
         w |= trunc_bits(c.unwrap(), bits) << (l * bits) as u64;
@@ -3502,14 +3506,15 @@ extend Package {
         if self.held.body == NONE {
             return;
         }
-        // Keep the signature of any held function whose address an emitted body or data object takes:
-        // wasm's `fn_type_known` reads `Sym.sig` once `def` is cleared.
+        // Keep the signature of any held function whose address an emitted body or data object takes,
+        // or that an emitted body calls: wasm's `fn_type_known` and native `is_pm_sym` read `Sym.sig`
+        // once `def` is cleared.
         let mut need = Vector::<bool>::new();
         fill(&mut need, self.syms.len(), false);
         for bi in 0..self.held.body as usize {
             let b = &self.bodies[bi];
             for j in 0..b.insts.len() {
-                if b.insts[j].op == O_SYMADDR {
+                if b.insts[j].op == O_SYMADDR || b.insts[j].op == O_CALL {
                     need[b.syms[b.insts[j].a as usize] as usize] = true;
                 }
             }

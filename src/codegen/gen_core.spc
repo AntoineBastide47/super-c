@@ -3117,9 +3117,9 @@ pub(package) fn plan_block_calls<G: RegGen + NativeGen>(
                     }
                 }
                 let d = die[(i - bk.start) as usize] as u32;
-                cur = ast::pick(cur >= d, cur - d, 0u32);
+                cur = cur.saturating_sub(d);
             }
-            let room = ast::pick(xtotal > nhot, xtotal - nhot, 0u32);
+            let room = xtotal.saturating_sub(nhot);
             bn = bn.max(peak.min(room));
         }
         cr.lv.cfirst.push(cf);
@@ -3345,12 +3345,12 @@ pub(package) fn load_result_at<G: RegGen + NativeGen>(g: &mut G, i: u32, ty: u8,
     }
 }
 
-/// Compute a 512-byte-capped stack window `[win_lo..win_hi)` and `pre_bad` slot mask covering
-/// compiler spills `[spill_base..spill_base+spill_top)` plus provably non-escaped LIR local slots
-/// (`O_SLOT`s only accessed via direct `O_LOAD`/`O_STORE`/constant `O_PTRADD`).
+/// Compute a 512-byte-capped stack window `[win_lo..win_hi)`, `pre_bad` (fully escaped slots), and
+/// `call_bad` (slots only passed to `nocapture` direct calls — safe to forward/DSE between calls).
 pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: u32, excl0: i64, excl1: i64, excl2: i64) (
     i32,
     i32,
+    u64,
     u64
 ) {
     let b = g.cr_ref().b();
@@ -3363,7 +3363,9 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
         base_lo
     };
     let mut escaped = Vector::<bool>::new();
+    let mut call_esc = Vector::<bool>::new();
     fill(&mut escaped, ns, false);
+    fill(&mut call_esc, ns, false);
     {
         let cr = g.cr_ref();
         for s in 0..ns {
@@ -3435,16 +3437,43 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
                 }
                 continue;
             }
-            if (op == O_CALL || op == O_CALLIND) && (b.pool[t.b as usize + 2] & AGG) != 0 {
+            if op == O_CALL {
+                let sym = g.cr_ref().p().syms[b.syms[t.a as usize] as usize];
+                let np = b.pool[t.b as usize];
+                let has_agg = (b.pool[t.b as usize + 2] & AGG) != 0;
+                let mut reg_ret = false;
+                if has_agg {
+                    let rv = b.pool[(t.c + np) as usize];
+                    let direct_rv = (rv & (VPARAM | VFLAG)) == 0 && b.insts[rv as usize].op == O_SLOTADDR && (b.insts[rv as usize].a as usize >= g.cr_ref().salias.len() || g.cr_ref().salias[b.insts[rv as usize].a as usize] == NONE);
+                    if direct_rv {
+                        g.call_layout(t);
+                        reg_ret = g.cr_ref().lay.ret.kind == ab::L_REG;
+                    }
+                    if !reg_ret && (rv & (VPARAM | VFLAG)) == 0 && rv as usize < ni && slot_of[rv as usize] != NONE {
+                        escaped[slot_of[rv as usize] as usize] = true;
+                    }
+                }
+                for k in 0..np {
+                    let v = b.pool[(t.c + k) as usize];
+                    if (v & (VPARAM | VFLAG)) == 0 && v as usize < ni && slot_of[v as usize] != NONE {
+                        let sl = slot_of[v as usize] as usize;
+                        if k < 64 && (sym.esc >> k as u64 & 1) == 0 {
+                            call_esc[sl] = true;
+                        } else {
+                            escaped[sl] = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            if op == O_CALLIND && (b.pool[t.b as usize + 2] & AGG) != 0 {
                 let np = b.pool[t.b as usize];
                 let rv = b.pool[(t.c + np) as usize];
                 let direct_rv = (rv & (VPARAM | VFLAG)) == 0 && b.insts[rv as usize].op == O_SLOTADDR && (b.insts[rv as usize].a as usize >= g.cr_ref().salias.len() || g.cr_ref().salias[b.insts[rv as usize].a as usize] == NONE);
                 if direct_rv {
                     g.call_layout(t);
                     if g.cr_ref().lay.ret.kind == ab::L_REG {
-                        // Callee returns in registers and the caller emits direct `[sp, #off]` stores:
-                        // `rv` never escapes to the callee. Still mark any slot passed in call args or callee ptr.
-                        if op == O_CALLIND && (t.a & (VPARAM | VFLAG)) == 0 && t.a as usize < ni && slot_of[t.a as usize] != NONE {
+                        if (t.a & (VPARAM | VFLAG)) == 0 && t.a as usize < ni && slot_of[t.a as usize] != NONE {
                             escaped[slot_of[t.a as usize] as usize] = true;
                         }
                         for k in 0..np {
@@ -3484,7 +3513,7 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
     let has_loc = min_loc < max_loc;
     let has_sp = base_hi > base_lo;
     if !has_loc && !has_sp {
-        return (0, 0, ~0u64);
+        return (0, 0, ~0u64, 0u64);
     }
     let mut win_lo: i32 = 0;
     let mut win_hi: i32 = 0;
@@ -3502,9 +3531,10 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
         win_hi = max_loc.min(win_lo + 512);
     }
     if win_hi <= win_lo {
-        return (0, 0, ~0u64);
+        return (0, 0, ~0u64, 0u64);
     }
     let mut pre_bad: u64 = ~0u64;
+    let mut call_bad: u64 = 0u64;
     // Mark compiler spill area valid.
     if has_sp {
         let slo = base_lo.max(win_lo);
@@ -3518,7 +3548,7 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
             off += 8;
         }
     }
-    // Mark provably non-escaped local slots valid.
+    // Mark provably non-escaped local slots valid (and track nocapture call-addressed slots in `call_bad`).
     for s in 0..ns {
         if !escaped[s] && s < cr.slot_off.len() {
             let slo = (cr.slot_off[s] as i32).max(win_lo);
@@ -3528,6 +3558,9 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
                 let bit = (off - win_lo >> 3) as u64;
                 if bit < 64 {
                     pre_bad &= ~(1u64 << bit);
+                    if call_esc[s] {
+                        call_bad |= 1u64 << bit;
+                    }
                 }
                 off += 8;
             }
@@ -3559,5 +3592,5 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
             }
         }
     }
-    return (win_lo, win_hi, pre_bad);
+    return (win_lo, win_hi, pre_bad, call_bad & ~pre_bad);
 }

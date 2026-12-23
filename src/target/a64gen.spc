@@ -854,7 +854,7 @@ const fn is_pm_sym(p: &Package, s: u32) bool {
         let b = &p.decls[y.sig as usize];
         return !b.naked && b.sig != NONE && place::preserve_most(p, s, b.pool[b.sig as usize + 1]);
     }
-    return false;
+    return y.unit != NONE && place::preserve_most(p, s, 0);
 }
 
 // Whether symbol name `nm` is a known non-returning runtime/libc termination entry.
@@ -1466,6 +1466,30 @@ extend Gen {
         return m;
     }
 
+    // Whether `O_MEMSET` instruction `i` lowers to the GP-preserving `__sc_out.mset0` fast stub.
+    const fn is_mset0_stub(self: &Self, i: u32, t: Inst) bool {
+        if t.op != O_MEMSET || self.cold_fn || self.cr.rare(i) {
+            return false;
+        }
+        let mut n: u64 = 0;
+        if self.cr.const_of(t.c, &mut n) {
+            return false;
+        }
+        let mut kv: u64 = 0;
+        return self.cr.const_of(t.b, &mut kv) && (kv & 0xFF) == 0 && !self.cr.mem_tail_shape(i, t);
+    }
+
+    const fn mset0_clob(self: &Self) u64 {
+        return bit(0) | bit(2) | bit(16) | bit(17) | bit(30) | 0xFFFF00FFu64 << 32;
+    }
+
+    fn inst_clob(self: &mut Self, i: u32, t: Inst) u64 {
+        if self.is_mset0_stub(i, t) {
+            return self.mset0_clob();
+        }
+        return self.call_clob(t);
+    }
+
     // Clobber mask for direct call instruction `t` combining `preserve_most` and bottom-up IPRA.
     fn call_clob(self: &mut Self, t: Inst) u64 {
         if t.op != O_CALL {
@@ -1538,6 +1562,10 @@ extend Gen {
                 continue;
             }
             if nm.starts_with("__sc_tk.") || nm.starts_with("__sc_pk.") {
+                continue;
+            }
+            if nm == "__sc_out.mset0" || nm == "___sc_out.mset0" {
+                cm |= self.mset0_clob();
                 continue;
             }
             if nm.starts_with("__sc_out.seq.") || nm.starts_with("__sc_out.tk.") {
@@ -2007,7 +2035,16 @@ extend Gen {
                 }
                 if x < ni && self.remat_inst(x as u32) {
                     let op = b.insts[x].op;
-                    w |= ast::pick(op == O_ICONST || op == O_FCONST || op == O_SYMADDR, lv::WANT_REMAT, lv::WANT_WHOLE);
+                    let rop = if op == O_PTRTOINT {
+                        b.insts[b.insts[x].a as usize].op
+                    } else {
+                        op
+                    };
+                    w |= ast::pick(
+                        rop == O_ICONST || rop == O_FCONST || rop == O_SYMADDR,
+                        lv::WANT_REMAT,
+                        lv::WANT_WHOLE,
+                    );
                 }
             }
             // Shrink-wrapped, the warm code saves no callee-saved register (the plan gives one in the framed
@@ -2034,9 +2071,9 @@ extend Gen {
         for i in 0..b.insts.len() {
             if self.cr.cpre[i + 1] != self.cr.cpre[i] || self.cr.rarec[i] {
                 let t = b.insts[i];
-                if t.op == O_CALL && self.cr.intrinsic(t.a).len() == 0 && (self.is_pm_call(t) || self.ipra_get(
-                    b.syms[t.a as usize],
-                ) != ~0u64) {
+                if self.is_mset0_stub(i as u32, t) || t.op == O_CALL && self.cr.intrinsic(t.a).len() == 0 && (self.is_pm_call(
+                    t,
+                ) || self.ipra_get(b.syms[t.a as usize]) != ~0u64) {
                     any_ipra = true;
                     break;
                 }
@@ -2058,7 +2095,7 @@ extend Gen {
                     }
                     let ti = b.insts[i as usize];
                     let cm = if ccall || self.cr.rarec[i as usize] {
-                        self.call_clob(ti)
+                        self.inst_clob(i, ti)
                     } else if ti.op == O_SYMADDR {
                         bit(0) | bit(a::IP0 as u8) | bit(a::IP1 as u8) | bit(a::LR as u8)
                     } else {
@@ -2084,7 +2121,7 @@ extend Gen {
                 for j in a..e {
                     let ci = self.cr.lv.rcall[j];
                     let t = b.insts[ci as usize];
-                    let clob = self.call_clob(t);
+                    let clob = self.inst_clob(ci, t);
                     if clob == ~0u64 || (clob & rc_mask) != 0 {
                         self.cr.lv.rcall[w] = ci;
                         w += 1;
@@ -2187,12 +2224,26 @@ extend Gen {
                     continue;
                 }
                 let seg = self.cr.lv.vseg[bx as usize];
-                if seg == NONE || self.cr.lv.vnext[seg as usize] != NONE || self.cr.lv.seg_a[seg as usize] > self.cr.lv.pos[d as usize] {
+                if seg == NONE || self.cr.lv.vnext[seg as usize] != NONE || self.cr.lv.seg_a[seg as usize] > self.cr.lv.pos[d as usize] || self.cr.lv.seg_b[seg as usize] < self.cr.lv.end[x] {
                     continue;
                 }
                 let r = self.cr.lv.seg_r[seg as usize];
-                if (bit(r) & XFIX) == 0 || self.cr.lv.rhead[r as usize] != seg || self.cr.lv.rnext[seg as usize] != NONE {
+                if (bit(r) & XFIX) == 0 {
                     continue;
+                }
+                if self.cr.lv.rhead[r as usize] != seg || self.cr.lv.rnext[seg as usize] != NONE {
+                    let mut ov = false;
+                    let mut o = self.cr.lv.rhead[r as usize];
+                    while o != NONE {
+                        if o != seg && self.cr.lv.seg_a[o as usize] <= self.cr.lv.end[x] && self.cr.lv.seg_b[o as usize] >= self.cr.lv.pos[d as usize] {
+                            ov = true;
+                            break;
+                        }
+                        o = self.cr.lv.rnext[o as usize];
+                    }
+                    if ov {
+                        continue;
+                    }
                 }
                 self.cr.va.index_mut(x).home = H_REMAT;
             }
@@ -3053,7 +3104,12 @@ extend Gen as RegGen {
             );
             return;
         }
-        let i = self.cr.b().insts[x as usize];
+        let i0 = self.cr.b().insts[x as usize];
+        let i = if i0.op == O_PTRTOINT && (i0.a & (VPARAM | VFLAG)) == 0 {
+            self.cr.b().insts[i0.a as usize]
+        } else {
+            i0
+        };
         if i.op == O_ICONST && i.a == 0 && i.b == 0 && r == self.zreg && self.code.len() as u32 == self.zat && (self.zwide || type_bytes(
             t,
             self.cr.ptr,
@@ -3708,7 +3764,7 @@ extend Gen as gc::NativeGen {
 
     fn keeps_saved(self: &mut Self, i: u32) bool {
         let t = self.cr.b().insts[i as usize];
-        let clob = self.call_clob(t);
+        let clob = self.inst_clob(i, t);
         let m = self.cr.held & self.cr.fixed_busy & (self.xscr_leaf() | vscr() | 0xFFu64 << 32 | vfix()) & clob;
         return gc::keeps_saved(&mut self.cr, i, m, vfix() & clob, 8);
     }
@@ -3719,7 +3775,7 @@ extend Gen as gc::NativeGen {
             return 0;
         }
         let t = self.cr.b().insts[i as usize];
-        let clob = self.call_clob(t);
+        let clob = self.inst_clob(i, t);
         let m = self.cr.held & self.cr.fixed_busy & (self.xscr_leaf() | vscr() | 0xFFu64 << 32 | ast::pick(
             all,
             vfix(),
@@ -3859,7 +3915,7 @@ extend Gen as gc::NativeGen {
         ) {
             return;
         }
-        if self.cr.shrink && q != 0 && self.cr.lv.after[k as usize] != self.cr.lv.after[self.cr.lv.order[q as usize - 1] as usize] {
+        if self.cr.shrink && (q != 0 && self.cr.lv.after[k as usize] != self.cr.lv.after[self.cr.lv.order[q as usize - 1] as usize] || self.cr.fat != NONE && n - 1 < self.cr.fat == self.cr.lv.after[k as usize]) {
             return;
         }
         if self.cr.fix[nf - 1] != ((n - 1) as u64 << 32 | k as u64) {
@@ -7737,13 +7793,19 @@ extend Gen {
             return true;
         }
         if !known && !self.cold_fn && !self.cr.rare(i) {
-            self.rt_args(vs);
             let kind: usize = if t.op == O_MEMSET {
                 let mut k: u64 = 0;
                 ast::pick(self.cr.const_of(t.b, &mut k) && (k & 0xFF) == 0, 0usize, 1)
             } else {
                 ast::pick(overlap, 3usize, 2)
             };
+            if kind == 0 {
+                let vs0: [Value; 2] = [t.a, t.c];
+                let rs0: [u8; 2] = [0, 2];
+                gc::rt_args(self, vs0, rs0, true);
+            } else {
+                self.rt_args(vs);
+            }
             self.mem_fast_call(kind, name);
             self.reset_track();
             return true;
@@ -7909,7 +7971,36 @@ extend Gen {
             ws.push(a::RET);
             let slow_at = ws.len() as u32;
             ws[b_slow as usize] = a::repatch(ws[b_slow as usize], ((slow_at - b_slow) * 4) as i32);
-            ws.push(a::b(0));
+            let mut slow_rel = slow_at;
+            if kind == 0 {
+                // Preserve `x1..x15` (and `x18` on ELF) across the rare `> MEM_FAST_SET` libc `memset`
+                // fallback so callers keep live GP scratch registers across `__sc_out.mset0`.
+                let r_hi: u8 = ast::pick(self.elf, 18u8, 16u8);
+                ws.push(a::ldstp(a::M_X, false, 3, 29, 30, a::SP, -144));
+                ws.push(a::ldstp(a::M_X, false, 2, 1, 2, a::SP, 16));
+                ws.push(a::ldstp(a::M_X, false, 2, 3, 4, a::SP, 32));
+                ws.push(a::ldstp(a::M_X, false, 2, 5, 6, a::SP, 48));
+                ws.push(a::ldstp(a::M_X, false, 2, 7, 8, a::SP, 64));
+                ws.push(a::ldstp(a::M_X, false, 2, 9, 10, a::SP, 80));
+                ws.push(a::ldstp(a::M_X, false, 2, 11, 12, a::SP, 96));
+                ws.push(a::ldstp(a::M_X, false, 2, 13, 14, a::SP, 112));
+                ws.push(a::ldstp(a::M_X, false, 2, 15, r_hi, a::SP, 128));
+                ws.push(a::mov_reg(false, 1, a::ZR));
+                slow_rel = ws.len() as u32;
+                ws.push(a::bl(0));
+                ws.push(a::ldstp(a::M_X, true, 2, 15, r_hi, a::SP, 128));
+                ws.push(a::ldstp(a::M_X, true, 2, 13, 14, a::SP, 112));
+                ws.push(a::ldstp(a::M_X, true, 2, 11, 12, a::SP, 96));
+                ws.push(a::ldstp(a::M_X, true, 2, 9, 10, a::SP, 80));
+                ws.push(a::ldstp(a::M_X, true, 2, 7, 8, a::SP, 64));
+                ws.push(a::ldstp(a::M_X, true, 2, 5, 6, a::SP, 48));
+                ws.push(a::ldstp(a::M_X, true, 2, 3, 4, a::SP, 32));
+                ws.push(a::ldstp(a::M_X, true, 2, 1, 2, a::SP, 16));
+                ws.push(a::ldstp(a::M_X, true, 1, 29, 30, a::SP, 144));
+                ws.push(a::RET);
+            } else {
+                ws.push(a::b(0));
+            }
             let sname = switch kind {
                 0 => "__sc_out.mset0",
                 1 => "__sc_out.mset",
@@ -7922,7 +8013,7 @@ extend Gen {
             let sz = (ws.len() * 4) as u32;
             let at = o_e.define(esym, ob::S_TEXT, 4, sz, ob::SF_FUNC);
             o_e.put_words(ob::S_TEXT, &ws);
-            o_e.reloc(ob::S_TEXT, a::R_BRANCH26, at as u32 + slow_at * 4, ext, 0);
+            o_e.reloc(ob::S_TEXT, a::R_BRANCH26, at as u32 + slow_rel * 4, ext, 0);
             if self.elf {
                 let empty = Vector::<u32>::new();
                 leaf_rules(o_e, esym, sz, &empty, &empty, 0, 0);
@@ -10723,7 +10814,7 @@ extend Gen {
                 self.mir_buf.spill_lo = 0;
                 self.mir_buf.spill_hi = 0;
             }
-            let (wlo, whi, wbad) = gc::postreg_slot_window(
+            let (wlo, whi, wbad, wcbad) = gc::postreg_slot_window(
                 self,
                 self.out_size,
                 self.cr.canary,
@@ -10733,12 +10824,14 @@ extend Gen {
             self.mir_buf.local_lo = wlo;
             self.mir_buf.local_hi = whi;
             self.mir_buf.local_bad = wbad;
+            self.mir_buf.local_call_bad = wcbad;
         } else {
             self.mir_buf.spill_lo = 0;
             self.mir_buf.spill_hi = 0;
             self.mir_buf.local_lo = 0;
             self.mir_buf.local_hi = 0;
             self.mir_buf.local_bad = ~0u64;
+            self.mir_buf.local_call_bad = 0u64;
         }
         let local_sz = self.cr.spill_base + self.cr.spill_top + 15 & ~15u32;
         let mut fp_np: u32 = 0;
@@ -10807,6 +10900,9 @@ extend Gen {
                     if (self.p_flags[at] & PF_NORET) != 0 {
                         self.mir_buf.call_clob[at] = full_cclob;
                     }
+                } else if self.mir_buf.call_clob[at] == 0 && (nm == "__sc_out.mset0" || nm == "___sc_out.mset0") {
+                    self.mir_buf.call_rd[at] = 0x60000005u64;
+                    self.mir_buf.call_clob[at] = self.mset0_clob();
                 } else if self.mir_buf.call_clob[at] == 0 && (nm == "memcpy" || nm == "memset" || nm == "memmove" || nm == "memcmp" || nm == "_memcpy" || nm == "_memset" || nm == "_memmove" || nm == "_memcmp" || nm.starts_with(
                     "__sc_out.m",
                 ) || nm.starts_with("___sc_out.m")) {
@@ -12037,7 +12133,7 @@ extend Gen {
                         t1 = t as u32;
                     }
                 }
-                if t1 == NONE || t1 as usize > n || ra != NONE && i as u32 < ra != t1 < ra {
+                if t1 == NONE || t1 as usize > n || ra != NONE && (i as u32 < ra != t0 < ra || i as u32 < ra != t1 < ra) {
                     continue;
                 }
                 let inv = if (w0 & 0xFF000010) == 0x54000000 {
@@ -14156,7 +14252,7 @@ extend Gen {
             let adr_w = (self.cjt_hdr[ci] >> 32) as u32;
             let ro_off = self.cjt_hdr[ci] as u32;
             let ent_start = (self.cjt_meta[ci] >> 32) as usize;
-            let span = self.cjt_meta[ci] as usize;
+            let span = (self.cjt_meta[ci] & 0xFFFFFFFF) as usize;
             let mut resolved = Vector::<u32>::new();
             let mut min_w = NONE;
             let mut max_w = 0u32;

@@ -415,7 +415,7 @@ extend<T, A: Allocator> Hive<T, A> {
         panics if true
     {
         let free = self.capacity() - self.len;
-        if additional <= free {
+        if likely(additional <= free) {
             return;
         }
         if additional > (~(0 as usize) >> 1) / sizeof(Slot<T>) - self.len {

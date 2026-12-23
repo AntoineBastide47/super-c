@@ -605,7 +605,7 @@ extend<T, A: Allocator> Deque<T, A> {
         ensures self.len == old(self.len) && self.len as int + additional as int <= self.cap as int
         ensures self.view() == old(self.view())
     {
-        if additional > self.cap - self.len {
+        if unlikely(additional > self.cap - self.len) {
             self.grow_for(additional);
         }
     }
@@ -807,7 +807,7 @@ extend<T, A: Allocator> Deque<T, A> {
         panics if self.len as int + 1 > Deque::<T, A>::max_cap() as int
         ensures self.view() == old(self.view()).push(value) && self.len == old(self.len) + 1
     {
-        if self.len() == self.cap {
+        if unlikely(self.len() == self.cap) {
             self.grow_for(1);
         }
         let n = self.len;
@@ -824,7 +824,7 @@ extend<T, A: Allocator> Deque<T, A> {
         panics if self.len as int + 1 > Deque::<T, A>::max_cap() as int
         ensures self.view() == Seq::<T>::empty().push(value).concat(old(self.view())) && self.len == old(self.len) + 1
     {
-        if self.len() == self.cap {
+        if unlikely(self.len() == self.cap) {
             self.grow_for(1);
         }
         let n = self.len;
@@ -986,7 +986,7 @@ extend<T, A: Allocator> Deque<T, A> {
         if i > self.len {
             panic("Deque::insert: index out of bounds");
         }
-        if self.len == self.cap {
+        if unlikely(self.len == self.cap) {
             self.grow_for(1);
         }
         if i < self.len - i {

@@ -46,10 +46,12 @@ Every linker:
    identical code folding (`--icf=safe` / `-ffold-functions`) over identical code parts whose
    address is never taken (`link::util::fold`).
 3. Lays out segments and sections deterministically. ELF, Mach-O, and PE cluster hot
-   caller/callee chains via shared `link::util::CallBuckets` (`src/link/util.spc`), remapping
-   call-graph endpoints across ICF `fold` targets and falling back to static call relocations
-   when objects lack `CALLS_*` sections; ELF places `.text.hot` first and `.text.unlikely`
-   last. Wasm (`src/link/wasm.spc`) sorts defined function indices by call-site frequency when
+   caller/callee chains per `(text_class, file)` bucket via shared `link::util::CallBuckets`
+   (`src/link/util.spc`, preserving module locality across object files while ordering functions
+   within each file by Ext-TSP), remapping call-graph endpoints across ICF `fold` targets and
+   falling back to static call relocations when objects lack `CALLS_*` sections; ELF places
+   `.text.hot` first and `.text.unlikely` last. Wasm (`src/link/wasm.spc`) sorts defined function
+   indices by call-site frequency when
    no DWARF debug sections are kept (`assign_functions`). On arm64 (`keep_code`), pads between
    functions to avoid 4096-byte page boundaries inside small functions/loops (and 64-byte line
    boundaries on ELF); x86-64 places functions in the code generator.

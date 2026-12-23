@@ -48,7 +48,7 @@ const AFTER_MAX: u32 = 32;
 const BEFORE_MAX: u32 = 128;
 // The copies a body tries to merge at most (`Promoter::merges`: one walk of its blocks each).
 const MERGE_TRIES: u32 = 256;
-const PROMOTE_WORK_MAX: u64 = 1 << 22;
+const PROMOTE_WORK_MAX: u64 = 1 << 25;
 
 // An access of a slot: bytes `off` to `off + size` as `ty` (T_NONE: a copied range of no type).
 struct Acc {
@@ -260,7 +260,54 @@ extend Promoter {
                 return false;
             }
             let nf = self.flds.len() as u64;
-            if nf * b.blocks.len() as u64 > PROMOTE_WORK_MAX {
+            let nb = b.blocks.len() as u64;
+            if nf * nb > PROMOTE_WORK_MAX {
+                let cap = PROMOTE_WORK_MAX / nb;
+                if cap == 0 {
+                    return false;
+                }
+                let mut scnt = Vector::<u64>::with_capacity(ns);
+                fill(&mut scnt, ns, 0u64);
+                for a in 0..self.accs.len() {
+                    let s = self.accs[a].slot as usize;
+                    if s < ns && self.cand[s] {
+                        scnt[s] += 1;
+                    }
+                }
+                let mut keep = nf;
+                let mut dropped_any = false;
+                for _drop in 0..ns {
+                    if keep <= cap {
+                        break;
+                    }
+                    let mut worst = NONE;
+                    let mut worst_c: u64 = 0;
+                    let mut worst_f: u64 = 1;
+                    for s in 0..ns {
+                        if !self.cand[s] {
+                            continue;
+                        }
+                        let fc = (self.fat[s + 1] - self.fat[s]) as u64;
+                        if fc == 0 {
+                            continue;
+                        }
+                        let c = scnt[s];
+                        if worst == NONE || c * worst_f < worst_c * fc || c * worst_f == worst_c * fc && (fc > worst_f || fc == worst_f && s as u32 > worst) {
+                            worst = s as u32;
+                            worst_c = c;
+                            worst_f = fc;
+                        }
+                    }
+                    if worst == NONE {
+                        break;
+                    }
+                    self.cand[worst as usize] = false;
+                    keep -= worst_f;
+                    dropped_any = true;
+                }
+                if dropped_any {
+                    continue;
+                }
                 return false;
             }
             self.place(b, pred_at, preds, idom);
@@ -296,6 +343,227 @@ extend Promoter {
         for i in 0..b.insts.len() {
             self.drop[i] = self.cdrop[i];
         }
+    }
+
+    // Rewrite non-volatile loads and stores through `select(c, &s1, &s2)` of non-escaping local slots
+    // into loads/stores on `s1` and `s2` with value `select`s so `run` immediately promotes both
+    // slots to SSA registers (e.g. binary-search `if cond { lo = mid } else { hi = mid }` lowered to
+    // `store mid, select(cond, &lo, &hi)`).
+    pub(package) fn split_select_slots(
+        self: &mut Self,
+        b: &Body,
+        idom: []u32,
+        order: []u32,
+        ops_at: []u32,
+        ops_arg: []u32,
+        ops: []Value,
+        ptr: u32,
+        out: &mut Body,
+    ) bool {
+        let ni = b.insts.len();
+        let ns = b.slots.len();
+        if ns == 0 || b.naked {
+            return false;
+        }
+        let mut any_sel = false;
+        for i in 0..ni {
+            let t = b.insts[i];
+            if t.op == O_SELECT && t.ty == T_PTR {
+                any_sel = true;
+                break;
+            }
+        }
+        if !any_sel {
+            return false;
+        }
+        self.ptr = ptr;
+        self.reached.truncate(0);
+        for k in 0..b.blocks.len() {
+            self.reached.push(idom[k] != NONE);
+        }
+        fill(&mut self.dslot, ni, NONE);
+        fill(&mut self.doff, ni, 0);
+        for oi in 0..order.len() {
+            let bk = b.blocks[order[oi] as usize];
+            for i in bk.start..bk.start + bk.len {
+                let t = b.insts[i as usize];
+                if t.op == O_SLOTADDR {
+                    self.dslot[i as usize] = t.a;
+                    self.doff[i as usize] = 0;
+                } else if t.op == O_PTRADD && t.b == VNONE && t.a != VNONE && (t.a & (VPARAM | VFLAG)) == 0 {
+                    let s = self.dslot[t.a as usize];
+                    if s != NONE {
+                        self.dslot[i as usize] = s;
+                        self.doff[i as usize] = self.doff[t.a as usize] + (t.c as i32) as i64;
+                    }
+                }
+            }
+        }
+        let mut slot_priv = Vector::<bool>::with_capacity(ns);
+        fill(&mut slot_priv, ns, true);
+        for oi in 0..order.len() {
+            let bk = b.blocks[order[oi] as usize];
+            for i in bk.start..bk.start + bk.len {
+                let t = b.insts[i as usize];
+                let lo = ops_at[i as usize];
+                let arg0 = ops_arg[i as usize];
+                let hi = ops_at[i as usize + 1];
+                for q in lo..hi {
+                    let v = ops[q as usize];
+                    if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+                        continue;
+                    }
+                    let s = self.dslot[v as usize];
+                    if s == NONE {
+                        continue;
+                    }
+                    let ok_use = q < arg0 && (t.op == O_PTRADD && t.a == v && t.b == VNONE || t.op == O_LOAD && t.a == v && (t.aux & (MEM_VOLATILE | MEM_BLOCK)) == 0 || t.op == O_STORE && t.a == v && t.b != v && (t.aux & MEM_VOLATILE) == 0 || t.op == O_SELECT && t.ty == T_PTR && t.a != v && (t.b == v || t.c == v));
+                    if !ok_use {
+                        slot_priv[s as usize] = false;
+                    }
+                }
+            }
+        }
+        let mut sel_ok = Vector::<bool>::with_capacity(ni);
+        let mut sel_used = Vector::<bool>::with_capacity(ni);
+        fill(&mut sel_ok, ni, false);
+        fill(&mut sel_used, ni, false);
+        let mut cand_cnt: u32 = 0;
+        for oi in 0..order.len() {
+            let bk = b.blocks[order[oi] as usize];
+            for i in bk.start..bk.start + bk.len {
+                let t = b.insts[i as usize];
+                if t.op == O_SELECT && t.ty == T_PTR && t.b != VNONE && t.c != VNONE && (t.b & (VPARAM | VFLAG)) == 0 && (t.c & (VPARAM | VFLAG)) == 0 {
+                    let s1 = self.dslot[t.b as usize];
+                    let s2 = self.dslot[t.c as usize];
+                    if s1 != NONE && s2 != NONE && slot_priv[s1 as usize] && slot_priv[s2 as usize] {
+                        sel_ok[i as usize] = true;
+                        cand_cnt += 1;
+                    }
+                }
+            }
+        }
+        if cand_cnt == 0 {
+            return false;
+        }
+        for x in 0..b.scopes.len() {
+            let r = b.scopes[x].root;
+            if r != VNONE && (r & (VPARAM | VFLAG)) == 0 && r as usize < ni {
+                sel_ok[r as usize] = false;
+            }
+        }
+        for oi in 0..order.len() {
+            let bk = b.blocks[order[oi] as usize];
+            for i in bk.start..bk.start + bk.len {
+                let t = b.insts[i as usize];
+                let lo = ops_at[i as usize];
+                let arg0 = ops_arg[i as usize];
+                let hi = ops_at[i as usize + 1];
+                for q in lo..hi {
+                    let v = ops[q as usize];
+                    if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || !sel_ok[v as usize] {
+                        continue;
+                    }
+                    let st = b.insts[v as usize];
+                    let s1 = self.dslot[st.b as usize] as usize;
+                    let s2 = self.dslot[st.c as usize] as usize;
+                    let extra = (t.c as i32) as i64;
+                    let o1 = self.doff[st.b as usize] + extra;
+                    let o2 = self.doff[st.c as usize] + extra;
+                    let is_ld = q < arg0 && t.op == O_LOAD && t.a == v && (t.aux & (MEM_VOLATILE | MEM_BLOCK)) == 0 && t.ty != T_NONE;
+                    let is_st = q < arg0 && t.op == O_STORE && t.a == v && t.b != v && (t.aux & MEM_VOLATILE) == 0;
+                    let mut ok = false;
+                    if is_ld {
+                        let sz = type_bytes(t.ty, self.ptr) as i64;
+                        ok = sz > 0 && o1 >= 0 && o1 + sz <= b.slots[s1].size as i64 && o2 >= 0 && o2 + sz <= b.slots[s2].size as i64;
+                    } else if is_st {
+                        let vty = b.type_of(t.b);
+                        let sz = if vty == T_NONE {
+                            0i64
+                        } else {
+                            type_bytes(vty, self.ptr) as i64
+                        };
+                        ok = sz > 0 && o1 >= 0 && o1 + sz <= b.slots[s1].size as i64 && o2 >= 0 && o2 + sz <= b.slots[s2].size as i64 && (s1 != s2 || o1 == o2 || o1 + sz <= o2 || o2 + sz <= o1);
+                    }
+                    if ok {
+                        sel_used[v as usize] = true;
+                    } else {
+                        sel_ok[v as usize] = false;
+                    }
+                }
+            }
+        }
+        let mut any_ok = false;
+        for i in 0..ni {
+            if sel_ok[i] && sel_used[i] {
+                any_ok = true;
+                break;
+            }
+        }
+        if !any_ok {
+            return false;
+        }
+        fill(&mut self.mslot, ns, NONE);
+        fill(&mut self.cdrop, ni, false);
+        self.plain(b);
+        for i in 0..ni {
+            if sel_ok[i] && sel_used[i] {
+                self.drop[i] = true;
+            }
+        }
+        for oi in 0..order.len() {
+            let bk = b.blocks[order[oi] as usize];
+            for i in bk.start..bk.start + bk.len {
+                let t = b.insts[i as usize];
+                if t.op != O_LOAD && t.op != O_STORE {
+                    continue;
+                }
+                let v = t.a;
+                if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || !sel_ok[v as usize] || !sel_used[v as usize] {
+                    continue;
+                }
+                let st = b.insts[v as usize];
+                let cond = st.a;
+                let p1 = st.b;
+                let p2 = st.c;
+                let s1 = self.dslot[p1 as usize] as usize;
+                let s2 = self.dslot[p2 as usize] as usize;
+                let extra = (t.c as i32) as i64;
+                let o1 = self.doff[p1 as usize] + extra;
+                let o2 = self.doff[p2 as usize] + extra;
+                let al1 = ptr_align(b.slots[s1].align_log2, o1);
+                let al2 = ptr_align(b.slots[s2].align_log2, o2);
+                if t.op == O_LOAD {
+                    let v1 = (ni + self.xins.len()) as u32;
+                    self.xins.push((i, Inst { op: O_LOAD, ty: t.ty, aux: al1, a: p1, b: VNONE, c: t.c }));
+                    let v2 = (ni + self.xins.len()) as u32;
+                    self.xins.push((i, Inst { op: O_LOAD, ty: t.ty, aux: al2, a: p2, b: VNONE, c: t.c }));
+                    let vr = (ni + self.xins.len()) as u32;
+                    self.xins.push((i, Inst { op: O_SELECT, ty: t.ty, aux: 0, a: cond, b: v1, c: v2 }));
+                    self.drop[i as usize] = true;
+                    self.repl[i as usize] = vr;
+                } else {
+                    let vty = b.type_of(t.b);
+                    if s1 == s2 && o1 == o2 {
+                        self.xins.push((i, Inst { op: O_STORE, ty: T_NONE, aux: al1, a: p1, b: t.b, c: t.c }));
+                    } else {
+                        let old1 = (ni + self.xins.len()) as u32;
+                        self.xins.push((i, Inst { op: O_LOAD, ty: vty, aux: al1, a: p1, b: VNONE, c: t.c }));
+                        let new1 = (ni + self.xins.len()) as u32;
+                        self.xins.push((i, Inst { op: O_SELECT, ty: vty, aux: 0, a: cond, b: t.b, c: old1 }));
+                        self.xins.push((i, Inst { op: O_STORE, ty: T_NONE, aux: al1, a: p1, b: new1, c: t.c }));
+                        let old2 = (ni + self.xins.len()) as u32;
+                        self.xins.push((i, Inst { op: O_LOAD, ty: vty, aux: al2, a: p2, b: VNONE, c: t.c }));
+                        let new2 = (ni + self.xins.len()) as u32;
+                        self.xins.push((i, Inst { op: O_SELECT, ty: vty, aux: 0, a: cond, b: old2, c: t.b }));
+                        self.xins.push((i, Inst { op: O_STORE, ty: T_NONE, aux: al2, a: p2, b: new2, c: t.c }));
+                    }
+                    self.drop[i as usize] = true;
+                }
+            }
+        }
+        self.emit(b, out);
+        return true;
     }
 
     // ---- Copies between slots ------------------------------------------------------------------------
@@ -3112,6 +3380,9 @@ extend Promoter {
                     if lv::operand_b(f) {
                         t.b = self.val(t.b);
                     }
+                    if lv::operand_c(f) {
+                        t.c = self.val(t.c);
+                    }
                     o.insts.push(t);
                     o.locs.push(b.locs[i as usize]);
                     if inl {
@@ -3617,6 +3888,15 @@ const fn is_lane(v: Fld, x: Fld) bool {
     }
     let eb = type_bytes(x.ty, 8) as i64;
     return x.off >= v.off && x.off < v.off + type_bytes(v.ty, 8) as i64 && (x.off - v.off) % eb == 0;
+}
+
+const fn ptr_align(slot_al: u8, off: i64) u16 {
+    let oa: u16 = if off == 0 {
+        15u16
+    } else {
+        (off as u64).trailing_zeros().min(15) as u16
+    };
+    return (slot_al as u16).min(oa);
 }
 
 const fn sort_fields(v: &mut Vector<Fld>, lo: usize, hi: usize) {

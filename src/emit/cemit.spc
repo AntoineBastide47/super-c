@@ -17026,6 +17026,321 @@ extend CEmit {
     // that states no features itself (`inl::InlineStore::vec_body`); else empty, the callee's own
     // symbol. The clone is the same body compiled with the caller's features (the planner's entries,
     // the C target attribute): every `Simd` operation gives the same bits in either.
+    // Whether two SIMD plans select different lowering forms or backend table entries.
+    const fn plan_diff(a: sp::Plan, b: sp::Plan) bool {
+        return a.form != b.form || a.entry != b.entry || a.combine != b.combine || a.chunk_lanes != b.chunk_lanes || a.chunks != b.chunks;
+    }
+
+    // Whether `op` over `n` lanes of `bt` with result `rbt` plans differently between `fs_lo` and `fs_hi`.
+    const fn op_tier_diff(
+        self: &Self,
+        fs_lo: cf::CpuFeatureSet,
+        fs_hi: cf::CpuFeatureSet,
+        op: u32,
+        bt: BuiltinType,
+        rbt: BuiltinType,
+        n: u64,
+    ) bool {
+        let p = self.p();
+        let pl_lo = sp::plan(&p.simd_table, fs_lo, op, bt, rbt, n, p.simd_width);
+        let pl_hi = sp::plan(&p.simd_table, fs_hi, op, bt, rbt, n, p.simd_width);
+        if CEmit::plan_diff(pl_lo, pl_hi) {
+            return true;
+        }
+        return sp::find(&p.simd_table, fs_lo, op, bt, rbt, n, 512) != sp::find(
+            &p.simd_table,
+            fs_hi,
+            op,
+            bt,
+            rbt,
+            n,
+            512,
+        );
+    }
+
+    // Concrete SIMD lane count and element builtin type of local type `t` in module `m`, without generic
+    // substitution. Returns false when `t` is not a vector/mask; sets `*generic = true` when a vector
+    // has unresolved generic lanes or element type.
+    const fn body_vec_ty(
+        self: &Self,
+        m: ModuleId,
+        t: TypeId,
+        n: &mut u64,
+        bt: &mut BuiltinType,
+        is_mask: &mut bool,
+        generic: &mut bool,
+    ) bool {
+        if t == TYPE_NONE {
+            return false;
+        }
+        let p = self.p();
+        let a = p.module_ast_const(m);
+        let y = *a.type_at(t);
+        if !y.is_vec() {
+            return false;
+        }
+        let len = self.mg.arr_len(m, &y);
+        if len <= 0 {
+            *generic = true;
+            return true;
+        }
+        *n = len as u64;
+        if y.kind == TypeKind::TYPE_MASK {
+            *is_mask = true;
+            *bt = BT_BOOL;
+            return true;
+        }
+        let ey = *a.type_at(y.as_data.arr.elem);
+        if ey.kind != TypeKind::TYPE_BUILTIN {
+            *generic = true;
+            return true;
+        }
+        *is_mask = false;
+        *bt = ey.builtin();
+        return true;
+    }
+
+    // Bitmask of `simd_levels` indices `k` where `d`'s vector body (or its transitive `vec_body` callees)
+    // actually plans a SIMD operation differently from the previous nested tier (or widens vectors past
+    // 16 bytes). Generic bodies conservatively return all active tiers (`all_mask`).
+    fn body_tier_mask(self: &Self, d: DefId, depth: u32) u32 {
+        let p = self.p();
+        let n = p.simd_levels.len();
+        if n == 0 || p.inl_store == null {
+            return 0u32;
+        }
+        let mut all_mask: u32 = 0;
+        for k in 0..n {
+            if self.plans_beyond_build(p.simd_levels[k]) {
+                all_mask |= 1u32 << k as u32;
+            }
+        }
+        if all_mask == 0 {
+            return 0u32;
+        }
+        let vb = switch unsafe (*(p.inl_store as *const inl::InlineStore)).vec_body_ref(d) {
+            Some(x) => x,
+            None => {
+                return 0u32;
+            },
+        };
+        if depth >= 8 {
+            return all_mask;
+        }
+        let m = vb.module;
+        let a = p.module_ast_const(m);
+        // Generic SIMD functions (e.g. `Simd<T, N>`) keep all tiers so monomorphized instances never lose one.
+        for i in 0..vb.locals_len() {
+            let mut ln: u64 = 0;
+            let mut lbt = BuiltinType::BT_VOID;
+            let mut lmk = false;
+            let mut gen = false;
+            let _ = self.body_vec_ty(m, vb.local(i as u32).ty, &mut ln, &mut lbt, &mut lmk, &mut gen);
+            if gen {
+                return all_mask;
+            }
+        }
+        let mut mask: u32 = 0;
+        for kb in 0..vb.blocks_len() {
+            let bk = vb.block_ref(kb as u32);
+            for si in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+                let st = vb.stmt(si);
+                if st.kind != ir::ST_ASSIGN || st.rvalue == ir::IR_NONE {
+                    continue;
+                }
+                let rv = vb.rvalue(st.rvalue);
+                let is_simd = rv.kind == ir::RV_SIMD;
+                let is_unary = rv.kind == ir::RV_UNARY && (rv.b == tt::TokenType::Minus as u32 || rv.b == tt::TokenType::Tilde as u32);
+                let is_bin_or_cast = rv.kind == ir::RV_BINARY || is_unary || rv.kind == ir::RV_CAST && rv.b == ir::CAST_NUMERIC;
+                if !is_simd && !is_bin_or_cast {
+                    continue;
+                }
+                let mut tn: u64 = 0;
+                let mut tbt = BuiltinType::BT_VOID;
+                let mut tmk = false;
+                let mut tgen = false;
+                let t_vec = self.body_vec_ty(m, rv.target, &mut tn, &mut tbt, &mut tmk, &mut tgen);
+                if tgen {
+                    return all_mask;
+                }
+                if !is_simd && !t_vec {
+                    continue;
+                }
+                let mut on: u64 = 0;
+                let mut obt = BuiltinType::BT_VOID;
+                let mut omk = false;
+                let mut ogen = false;
+                if is_simd {
+                    for ai in 0..rv.b {
+                        let opid = vb.oper_arg((rv.a + ai) as usize);
+                        let mut an: u64 = 0;
+                        let mut abt = BuiltinType::BT_VOID;
+                        let mut amk = false;
+                        let mut agen = false;
+                        if self.body_vec_ty(m, vb.operand(opid).ty, &mut an, &mut abt, &mut amk, &mut agen) {
+                            if agen {
+                                return all_mask;
+                            }
+                            if !amk && (on == 0 || rv.c == ir::SIMD_CHOOSE) {
+                                on = an;
+                                obt = abt;
+                                omk = false;
+                            } else if on == 0 {
+                                on = an;
+                                obt = abt;
+                                omk = amk;
+                            }
+                        }
+                    }
+                    if on == 0 && t_vec {
+                        on = tn;
+                        obt = tbt;
+                        omk = tmk;
+                    }
+                } else {
+                    let _ = self.body_vec_ty(m, vb.operand(rv.a).ty, &mut on, &mut obt, &mut omk, &mut ogen);
+                    if ogen {
+                        return all_mask;
+                    }
+                    if on == 0 {
+                        on = tn;
+                        obt = tbt;
+                        omk = tmk;
+                    }
+                }
+                if on == 0 {
+                    return all_mask;
+                }
+                let rbt = if t_vec {
+                    tbt
+                } else if rv.target != TYPE_NONE && a.type_at(rv.target).kind == TypeKind::TYPE_BUILTIN {
+                    a.type_at(rv.target).builtin()
+                } else {
+                    BuiltinType::BT_VOID
+                };
+                let vbytes = if omk {
+                    0u64
+                } else {
+                    on * (sp::bt_lane_bits(obt) as u64 / 8)
+                };
+                let rbytes = if tmk || !t_vec {
+                    0u64
+                } else {
+                    tn * (sp::bt_lane_bits(tbt) as u64 / 8)
+                };
+                let wide = vbytes > 16 || rbytes > 16;
+                let prim_op: u32 = if is_simd {
+                    if rv.c == ir::SIMD_LOAD_RAW {
+                        ir::OP_SIMD + ir::SIMD_LOAD as u32
+                    } else if rv.c == ir::SIMD_STORE_RAW {
+                        ir::OP_SIMD + ir::SIMD_STORE as u32
+                    } else {
+                        ir::OP_SIMD + rv.c as u32
+                    }
+                } else if rv.kind == ir::RV_BINARY {
+                    tok_op(rv.c as tt::TokenType)
+                } else if is_unary {
+                    ast::pick(rv.b == tt::TokenType::Minus as u32, ir::OP_NEG, ir::OP_NOT)
+                } else {
+                    ir::OP_CAST
+                };
+                if prim_op >= ir::OP_COUNT {
+                    return all_mask;
+                }
+                let mut prev_v: u32 = lcfg::cpu_facts_for(p.arch, self.build_fs).vector;
+                for k in 0..n {
+                    let fs_hi = cf::close(cf::join(self.build_fs, p.simd_levels[k]));
+                    let cur_v = lcfg::cpu_facts_for(p.arch, fs_hi).vector;
+                    let fs_lo = if k == 0 || !cf::contains(p.simd_levels[k], p.simd_levels[k - 1]) {
+                        self.build_fs
+                    } else {
+                        cf::close(cf::join(self.build_fs, p.simd_levels[k - 1]))
+                    };
+                    let lo_v = if k == 0 || !cf::contains(p.simd_levels[k], p.simd_levels[k - 1]) {
+                        lcfg::cpu_facts_for(p.arch, self.build_fs).vector
+                    } else {
+                        prev_v
+                    };
+                    prev_v = cur_v;
+                    if (all_mask & 1u32 << k as u32) == 0 || (mask & 1u32 << k as u32) != 0 {
+                        continue;
+                    }
+                    let mut diff = wide && cur_v > lo_v || self.op_tier_diff(fs_lo, fs_hi, prim_op, obt, rbt, on);
+                    if !diff && is_simd {
+                        if rv.c >= ir::SIMD_CMP_EQ && rv.c <= ir::SIMD_CMP_GE {
+                            let u = lane_mask_bt(obt);
+                            diff = self.op_tier_diff(
+                                fs_lo,
+                                fs_hi,
+                                ir::OP_CMP_LANES + (rv.c - ir::SIMD_CMP_EQ) as u32,
+                                obt,
+                                u,
+                                on,
+                            ) || self.op_tier_diff(fs_lo, fs_hi, ir::OP_LANES_TO_MASK, u, BuiltinType::BT_BOOL, on) || self.op_tier_diff(
+                                fs_lo,
+                                fs_hi,
+                                ir::OP_ANY_LANES,
+                                u,
+                                BuiltinType::BT_BOOL,
+                                on,
+                            ) || self.op_tier_diff(fs_lo, fs_hi, ir::OP_ALL_LANES, u, BuiltinType::BT_BOOL, on);
+                        } else if rv.c == ir::SIMD_CHOOSE {
+                            let u = lane_mask_bt(obt);
+                            diff = self.op_tier_diff(fs_lo, fs_hi, ir::OP_CHOOSE_LANES, obt, obt, on) || self.op_tier_diff(
+                                fs_lo,
+                                fs_hi,
+                                ir::OP_MASK_TO_LANES,
+                                u,
+                                u,
+                                on,
+                            );
+                        } else if rv.c == ir::SIMD_COMPRESS_STORE {
+                            diff = self.op_tier_diff(fs_lo, fs_hi, ir::OP_SIMD + ir::SIMD_COMPRESS as u32, obt, obt, on) || self.op_tier_diff(
+                                fs_lo,
+                                fs_hi,
+                                ir::OP_SIMD + ir::SIMD_STORE_MASKED as u32,
+                                obt,
+                                BuiltinType::BT_VOID,
+                                on,
+                            );
+                        } else if rv.c == ir::SIMD_SWIZZLE {
+                            diff = self.op_tier_diff(
+                                fs_lo,
+                                fs_hi,
+                                ir::OP_SIMD + ir::SIMD_SWIZZLE_ZERO as u32,
+                                BuiltinType::BT_U8,
+                                BuiltinType::BT_U8,
+                                vbytes,
+                            );
+                        }
+                    } else if !diff && rv.kind == ir::RV_BINARY && (prim_op == ir::OP_SHL || prim_op == ir::OP_SHR) {
+                        let sop = ast::pick(prim_op == ir::OP_SHL, ir::OP_SHL_SCALAR, ir::OP_SHR_SCALAR);
+                        diff = self.op_tier_diff(fs_lo, fs_hi, sop, obt, rbt, on);
+                    }
+                    if diff {
+                        mask |= 1u32 << k as u32;
+                    }
+                }
+                if mask == all_mask {
+                    return mask;
+                }
+            }
+            let term = &bk.term;
+            if term.kind == ir::TM_CALL && term.callee.node != NODE_NONE && unsafe (*(p.inl_store as *const inl::InlineStore)).vec_body(
+                term.callee,
+            ) != null {
+                if term.targs_len != 0 {
+                    return all_mask;
+                }
+                mask |= self.body_tier_mask(term.callee, depth + 1);
+                if mask == all_mask {
+                    return mask;
+                }
+            }
+        }
+        return mask;
+    }
+
     // Whether set `fs` holds a backend entry the build's features do not.
     const fn plans_beyond_build(self: &Self, fs: cf::CpuFeatureSet) bool {
         let p = self.p();
@@ -17047,6 +17362,26 @@ extend CEmit {
         if !cf::is_empty(p.fn_features(callee.module, callee.node)) || unsafe (*(p.inl_store as *const inl::InlineStore)).vec_body(
             callee,
         ) == null {
+            return none;
+        }
+        let n = p.simd_levels.len();
+        let mut is_level = false;
+        for k in 0..n {
+            let lfs = cf::close(cf::join(self.build_fs, p.simd_levels[k]));
+            if cf::contains(self.fs, lfs) && cf::contains(lfs, self.fs) {
+                is_level = true;
+                break;
+            }
+        }
+        if is_level {
+            let cmask = self.body_tier_mask(callee, 0);
+            let mut k = n;
+            while k > 0 {
+                k -= 1;
+                if (cmask & 1u32 << k as u32) != 0 && cf::contains(self.fs, p.simd_levels[k]) {
+                    return p.simd_levels[k];
+                }
+            }
             return none;
         }
         return ast::pick(self.plans_beyond_build(self.fs), self.fs, none);
@@ -17084,12 +17419,17 @@ extend CEmit {
         ) == null {
             return;
         }
+        let tmask = self.body_tier_mask(d, 0);
+        if tmask == 0 {
+            return;
+        }
+        let mut emitted_sl = false;
         let mut k = n;
         while k > 0 {
             k -= 1;
             let fs = p.simd_levels[k];
-            // A level that plans no vector operation differently (arm64's LSE level) copies no vector code.
-            if !self.plans_beyond_build(fs) {
+            // A level that plans no vector operation differently for this body copies no vector code.
+            if (tmask & 1u32 << k as u32) == 0 || !self.plans_beyond_build(fs) {
                 continue;
             }
             let mut sfx = String::new();
@@ -17130,10 +17470,14 @@ extend CEmit {
                 self.disp_k.push(k as u32 + 1 | ast::pick(nested, 0u32, 0x100u32));
                 continue;
             }
+            if !emitted_sl {
+                self.out.push_str("  unsigned __sl = __sc_simd_lvl();\n");
+                emitted_sl = true;
+            }
             if split {
                 sym.push_str("__r");
             }
-            self.out.format_into("  if (__sc_simd_lvl() {} {}) ", ast::pick(nested, ">=", "=="), k + 1);
+            self.out.format_into("  if (__sl {} {}) ", ast::pick(nested, ">=", "=="), k + 1);
             if self.noret {
                 self.out.format_into("{{ {}({}); __builtin_unreachable(); }}\n", sym.as_str(), args);
             } else if ret_void {

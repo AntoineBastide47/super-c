@@ -90,4 +90,7 @@ Do not retry these rejected levers without new evidence:
   `__const` while forcing `nat_pieces` union-find to merge functions across pieces and break
   cross-piece IPRA).
 - **Toolchain/architecture:** PGO (`-fprofile-use` regressed borrowck/typecheck ~9%); non-CPU
-  test pool sizes; immutable compiler snapshot DB (+44 MiB for serial-only LSP).
+  test pool sizes; immutable compiler snapshot DB (+44 MiB for serial-only LSP); stripping x86-64
+  multi-tier SIMD dispatch or lower-tier clones (intentional portability feature so binaries built
+  on higher-tier x86-64 CPUs still hit matching lower SIMD tiers instead of scalar loops — see
+  [simd-backends.md](../../super-c-compiler-internals/references/simd-backends.md)).

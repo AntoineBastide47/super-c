@@ -1357,37 +1357,48 @@ const fn canon_sec(l: &L, mut sec: u32) u32 {
 fn code_rank(l: &L, b: []u8) Vector<u64> {
     let ns = l.secs.len();
     let mut text = Vector::<bool>::with_capacity(ns);
-    let mut bkt = Vector::<u8>::with_capacity(ns);
-    let mut bmask: u32 = 0;
+    let mut skey = Vector::<u64>::with_capacity(ns);
+    let mut ukeys = Vector::<u64>::new();
     for s in 0..ns {
         let sc = l.secs[s];
         let is_text = (sc.flags & SCN_CODE) != 0 && (sc.flags & (SCN_LNK_INFO | SCN_LNK_REMOVE)) == 0 && sc.fold == lu::NONE;
         text.push(is_text);
         if is_text {
-            let cl = text_bucket(l.sn.spell(sc.name));
-            bkt.push(cl);
-            bmask |= 1u32 << cl as u32;
+            let cl = text_bucket(l.sn.spell(sc.name)) as u64;
+            let k = cl << 32 | sc.file as u64;
+            skey.push(k);
+            ukeys.push(k);
         } else {
-            bkt.push(3);
+            skey.push(0);
         }
     }
-    let mut cl_bkt: [u32; 3] = [lu::NONE; 3];
+    ukeys.sort();
     let mut nb: usize = 0;
-    for cl in 0..3usize {
-        if (bmask & 1u32 << cl as u32) != 0 {
-            cl_bkt[cl] = nb as u32;
+    for i in 0..ukeys.len() {
+        if nb == 0 || ukeys[i] != ukeys[nb - 1] {
+            ukeys[nb] = ukeys[i];
             nb += 1;
         }
     }
+    ukeys.truncate(nb);
     let mut bucket = Vector::<u32>::with_capacity(ns);
     for s in 0..ns {
-        bucket.push(
-            if text[s] {
-                cl_bkt[bkt[s] as usize]
+        if !text[s] {
+            bucket.push(lu::NONE);
+            continue;
+        }
+        let k = skey[s];
+        let mut lo: usize = 0;
+        let mut hi = nb;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if ukeys[mid] < k {
+                lo = mid + 1;
             } else {
-                lu::NONE
-            },
-        );
+                hi = mid;
+            }
+        }
+        bucket.push(lo as u32);
     }
     let mut cb = lu::CallBuckets::new(ns, nb, bucket);
     let mut has_calls = Vector::<bool>::new();

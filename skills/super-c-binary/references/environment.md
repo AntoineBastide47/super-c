@@ -71,7 +71,6 @@
 | `SC_LIR_TV_STATS` | `1`: print LIR translation-validation summary counters at `Run::finish` |
 | `SC_PROVE_DUMP` | Path: append kernel-verified `LRAT`, `LRAT_INC`, and `THEORY` certificates (`src/prove/kernel.spc`) for `formal/prover/recheck.c` |
 | `SC_CG_VERIFY` | Run post-pass codegen verification of register plans, x86-64 MIR allocations, stack-slot layouts, and wasm CFG shapes (`src/codegen/verify.spc`, `greedy_ra::verify`, `Shape::verify_shape`) |
-| `SC_NO_X64MIR` | Disable the x86-64 virtual-register MIR + Greedy RA pipeline and fall back to legacy `x64gen` (`src/target/x64gen.spc`) |
 | `SC_ITEM_STATS` | Print item schedule index stats and digest (`src/graph/items.spc`) |
 
 ## LSP

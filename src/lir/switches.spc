@@ -11,6 +11,7 @@
 // at most LEAF values that forms no range nor bit test stays: the backends' compare chain mispredicts less
 // than a search on unpredictable values.
 import lir::ir as *;
+import lir::verify as lv;
 import ast::ast as ast;
 
 // A bit test spans fewer than BT_SPAN values.
@@ -29,8 +30,11 @@ struct Cl {
 /// backend that reads tables of constants and branches through tables whose entries pass arguments when
 /// `tables` (`Package.switch_tables`). Whether any.
 pub(package) fn lower(b: &mut Body, ptr: u32, tables: bool) bool {
-    let nb = b.blocks.len();
     let mut any = false;
+    if tables {
+        any = select_ptradd_chains(b, ptr, tables);
+    }
+    let nb = b.blocks.len();
     for k in 0..nb {
         let bk = b.blocks[k];
         if bk.len != 0 && b.insts[(bk.start + bk.len - 1) as usize].op == O_SWITCH {
@@ -108,6 +112,9 @@ fn lower_one(b: &mut Body, k: u32, ptr: u32, tables: bool) bool {
         b.insts[at as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: sub_tab, b: 0, c: 0 };
         return true;
     }
+    if ptradd_factor(b, at, &sw, &vals, &first, bits, ptr, tables) {
+        return true;
+    }
     // A dense switch the backends lower to a table stays: one of values (`switch_lookup`), or one of
     // branches for TABLE_MIN or more clusters; without `tables`, one of branches whose cases pass nothing.
     let mut lk = Lookup::new();
@@ -131,6 +138,67 @@ fn lower_one(b: &mut Body, k: u32, ptr: u32, tables: bool) bool {
     if tab != NONE {
         b.insts[at as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: tab, b: 0, c: 0 };
         return true;
+    }
+    // Extract a dense jump-table cluster when 1..4 outliers prevent the whole switch from forming one
+    // (LLVM's `findJumpTables`): interior holes fall through to the disjoint outlier tree and then `sw.dflt`.
+    if (tables || bare) && cls.len() > TABLE_MIN as usize && cls.len() <= 256 {
+        let m = cls.len();
+        let mut best_jl: usize = 0;
+        let mut best_jr: usize = 0;
+        let mut best_d: u64 = u64::MAX;
+        for jl in 0..m {
+            let lo_v = cls[jl].lo;
+            let mut nc: u64 = 0;
+            for jr in jl + 1..m + 1 {
+                let hi_v = cls[jr - 1].hi;
+                let d = hi_v - lo_v;
+                if d >= 256 {
+                    break;
+                }
+                nc += cls[jr - 1].hi - cls[jr - 1].lo + 1;
+                let ncl = jr - jl;
+                if ncl >= TABLE_MIN as usize && nc >= 5 && ncl < m && d + 1 <= 10 * nc {
+                    let best_n = best_jr - best_jl;
+                    if ncl > best_n || ncl == best_n && d < best_d {
+                        best_jl = jl;
+                        best_jr = jr;
+                        best_d = d;
+                    }
+                }
+            }
+        }
+        let best_n = best_jr - best_jl;
+        if best_n >= TABLE_MIN as usize && (m - best_n <= 4 || best_n * 2 >= m) {
+            let mut outliers = Vector::<Cl>::with_capacity(m - best_n);
+            for q in 0..best_jl {
+                outliers.push(cls[q]);
+            }
+            for q in best_jr..m {
+                outliers.push(cls[q]);
+            }
+            let out_edge = build(b, &sw, &outliers, 0, outliers.len(), 0, top);
+            let jblk = open(b, &sw);
+            let w0 = b.words.len() as u32;
+            let p0 = b.pool.len() as u32;
+            let mut cnt: u32 = 0;
+            for q in best_jl..best_jr {
+                let c = cls[q];
+                let mut v = c.lo;
+                while v <= c.hi {
+                    b.words.push(v);
+                    b.pool.push(c.e);
+                    cnt += 1;
+                    if v == c.hi {
+                        break;
+                    }
+                    v += 1;
+                }
+            }
+            b.pool.push(out_edge);
+            let _ = emit(b, &sw, Inst { op: O_SWITCH, ty: T_NONE, aux: cnt as u16, a: sw.x, b: w0, c: p0 });
+            b.insts[at as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: b.edge(jblk, []), b: 0, c: 0 };
+            return true;
+        }
     }
     if cls.len() == nv && nv <= LEAF && nv != 0 && !bit_testable(b, &cls, 0, cls.len()) {
         return false;
@@ -330,8 +398,9 @@ pub(package) const fn switch_span(b: &Body, t: Inst, bits: u32, min: &mut u64, s
         (slo ^ sb, shi - slo)
     };
     let dense = 2 * (d + 1) <= 5 * n as u64;
-    let compact_byte = b.insts.len() <= 240 && d < 256 && n >= 8 && 3 * (d + 1) <= 20 * n as u64;
-    if d >= TABLE_MAX as u64 || !dense && !compact_byte {
+    let fast_small = d < 256 && n >= 5 && d + 1 <= 10 * n as u64;
+    let fast_med = d < TABLE_MAX as u64 && n >= 16 && d + 1 <= 5 * n as u64;
+    if d >= TABLE_MAX as u64 || !dense && !fast_small && !fast_med {
         return false;
     }
     *min = lo;
@@ -644,6 +713,649 @@ fn table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>, ptr: 
     return b.edge(k, []);
 }
 
+// Decode a 1-int-arg edge `je` passing a constant offset into a 2-or-3-inst `mid(off)` block
+// (`[zext/sext(off)]; p = ptradd(base, off, c); jmp to(p)` where `to` takes 1 `T_PTR` param).
+// Returns `(base, off, to, arm_def_inst, mid_blk, ok)`.
+const fn ptradd_mid(b: &Body, je: u32) (Value, i64, u32, Value, u32, bool) {
+    let tgt = b.edge_target(je);
+    let tbk = b.blocks[tgt as usize];
+    if b.edge_nargs(je) != 1 || tbk.param_len != 1 || tbk.len != 2 && tbk.len != 3 {
+        return (VNONE, 0, NONE, VNONE, NONE, false);
+    }
+    let pty = b.params[tbk.param_start as usize];
+    if !is_int(pty) || pty == T_I128 {
+        return (VNONE, 0, NONE, VNONE, NONE, false);
+    }
+    let v = b.edge_arg(je, 0);
+    if let Some(raw) = konst_of(b, v) {
+        let off_p = VPARAM | tbk.param_start;
+        let i0 = tbk.start;
+        let p_idx = i0 + tbk.len - 2;
+        let p0 = b.insts[p_idx as usize];
+        let j0 = b.insts[(p_idx + 1) as usize];
+        if p0.op == O_PTRADD && p0.a != VNONE && p0.a != off_p && p0.a != i0 && p0.a != p_idx && j0.op == O_JMP {
+            let oe = j0.a;
+            let sc = scale_of(p0) as i64;
+            if sc != 0 && b.edge_nargs(oe) == 1 && b.edge_arg(oe, 0) == p_idx {
+                let to = b.edge_target(oe);
+                let jbk = b.blocks[to as usize];
+                if jbk.param_len == 1 && b.params[jbk.param_start as usize] == T_PTR {
+                    let mut idx: i64 = 0;
+                    let mut idx_ok = false;
+                    if tbk.len == 2 {
+                        if p0.b == off_p && (pty == T_I64 || pty == T_I32) {
+                            idx = if pty == T_I32 {
+                                raw as i32
+                            } else {
+                                raw as i64
+                            };
+                            idx_ok = true;
+                        }
+                    } else {
+                        let e0 = b.insts[i0 as usize];
+                        if e0.a == off_p && p0.b == i0 {
+                            if e0.op == O_ZEXT {
+                                if pty == T_I8 {
+                                    idx = (raw & 0xFFu64) as i64;
+                                    idx_ok = true;
+                                } else if pty == T_I16 {
+                                    idx = (raw & 0xFFFFu64) as i64;
+                                    idx_ok = true;
+                                } else if pty == T_I32 {
+                                    idx = (raw & 0xFFFFFFFFu64) as i64;
+                                    idx_ok = true;
+                                }
+                            } else if e0.op == O_SEXT {
+                                if pty == T_I8 {
+                                    idx = raw as i8;
+                                    idx_ok = true;
+                                } else if pty == T_I16 {
+                                    idx = raw as i16;
+                                    idx_ok = true;
+                                } else if pty == T_I32 {
+                                    idx = raw as i32;
+                                    idx_ok = true;
+                                }
+                            }
+                        }
+                    }
+                    if idx_ok && idx >= -0x7FFFFFFFi64 && idx <= 0x7FFFFFFFi64 {
+                        let off = idx * sc + (p0.c as i32) as i64;
+                        return (p0.a, off, to, p_idx, tgt, true);
+                    }
+                }
+            }
+        }
+    }
+    return (VNONE, 0, NONE, VNONE, NONE, false);
+}
+
+// Decode a switch arm edge `e` that yields `O_PTRADD(base, const_off)` into a 1-`T_PTR`-param merge
+// block `to` (directly on `e`, via a 2-inst `ptradd` arm block, or via a 1-int-param `mid(off)` block
+// reached either directly or through a 2-inst `k = iconst; jmp mid(k)` arm block).
+// Returns `(base, off, to, arm_def_inst, direct_mid_blk, ok)`.
+const fn ptradd_arm(b: &Body, e: u32) (Value, i64, u32, Value, u32, bool) {
+    let ef = forward(b, e);
+    let tgt = b.edge_target(ef);
+    let tbk = b.blocks[tgt as usize];
+    if b.edge_nargs(ef) == 0 && tbk.param_len == 0 && tbk.len == 2 {
+        let i0 = tbk.start;
+        let p0 = b.insts[i0 as usize];
+        let j0 = b.insts[(i0 + 1) as usize];
+        if p0.op == O_PTRADD && p0.b == VNONE && p0.a != i0 && j0.op == O_JMP {
+            let je = j0.a;
+            if b.edge_nargs(je) == 1 && b.edge_arg(je, 0) == i0 {
+                let to = b.edge_target(je);
+                let jbk = b.blocks[to as usize];
+                if jbk.param_len == 1 && b.params[jbk.param_start as usize] == T_PTR {
+                    return (p0.a, (p0.c as i32) as i64, to, i0, NONE, true);
+                }
+            }
+        }
+        if p0.op == O_ICONST && p0.ty != T_I128 && j0.op == O_JMP {
+            let (mb, mo, mt, ma, _, mok) = ptradd_mid(b, j0.a);
+            if mok {
+                return (mb, mo, mt, ma, NONE, true);
+            }
+        }
+    }
+    if b.edge_nargs(ef) == 1 && tbk.param_len == 1 {
+        let pty = b.params[tbk.param_start as usize];
+        let v = b.edge_arg(ef, 0);
+        if pty == T_PTR {
+            if (v & (VPARAM | VFLAG)) == 0 && v != VNONE && b.insts[v as usize].op == O_PTRADD && b.insts[v as usize].b == VNONE {
+                let pt = b.insts[v as usize];
+                return (pt.a, (pt.c as i32) as i64, tgt, VNONE, NONE, true);
+            }
+            if v != VNONE && b.type_of(v) == T_PTR {
+                return (v, 0i64, tgt, VNONE, NONE, true);
+            }
+        } else {
+            return ptradd_mid(b, ef);
+        }
+    }
+    return (VNONE, 0, NONE, VNONE, NONE, false);
+}
+
+// Factor a switch whose arms all compute `O_PTRADD(same_base, const_off)` into `O_SWITCH` returning
+// integer offsets into a shared `mid(off)` block (`ptradd(same_base, off); jmp to`), then re-run
+// `lower` so `linear_table`, `table`, or rodata `switch_lookup` eliminates the branch ladder.
+fn ptradd_factor(
+    b: &mut Body,
+    at: u32,
+    sw: &Sw,
+    vals: &Vector<u64>,
+    first: &Map<u64, u32>,
+    bits: u32,
+    ptr: u32,
+    tables: bool,
+) bool {
+    let n = vals.len();
+    if n < 3 || n > 256 {
+        return false;
+    }
+    let t0 = b.insts[at as usize];
+    let mut lo_sp: u64 = 0;
+    let mut sp_sp: u32 = 0;
+    let contig = vals[n - 1] - vals[0] + 1 == n as u64;
+    if !contig && !(tables && switch_span(b, t0, bits, &mut lo_sp, &mut sp_sp)) {
+        return false;
+    }
+    let d_unreach = edge_unreachable(b, forward(b, sw.dflt));
+    let mut base: Value = VNONE;
+    let mut to: u32 = NONE;
+    let mut max_off: u64 = 0;
+    let mut min_off: u64 = u64::MAX;
+    let mut offs = Vector::<u64>::with_capacity(n);
+    let mut arm_defs = Vector::<Value>::with_capacity(n + 1);
+    let mut mid_tgt: u32 = NONE;
+    let mut all_same_mid = true;
+    for q in 0..n {
+        let ae = *first.get(&vals[q]).unwrap();
+        let (pb, po, pt, ad, dm, ok) = ptradd_arm(b, ae);
+        if !ok || po < 0 || po > 0x7FFFFFFFi64 {
+            return false;
+        }
+        if q == 0 {
+            base = pb;
+            to = pt;
+        } else if pb != base || pt != to {
+            return false;
+        }
+        if dm == NONE {
+            all_same_mid = false;
+        } else if mid_tgt == NONE {
+            mid_tgt = dm;
+        } else if dm != mid_tgt {
+            all_same_mid = false;
+        }
+        let ou = po as u64;
+        offs.push(ou);
+        if ad != VNONE {
+            arm_defs.push(ad);
+        }
+        if ou > max_off {
+            max_off = ou;
+        }
+        if ou < min_off {
+            min_off = ou;
+        }
+    }
+    let mut def_off: u64 = 0;
+    let mut def_is_ptradd = false;
+    if !d_unreach {
+        let (pb, po, pt, ad, dm, ok) = ptradd_arm(b, sw.dflt);
+        if ok && pb == base && pt == to && po >= 0 && po <= 0x7FFFFFFFi64 {
+            def_is_ptradd = true;
+            def_off = po as u64;
+            if dm == NONE || mid_tgt != NONE && dm != mid_tgt {
+                all_same_mid = false;
+            }
+            if ad != VNONE {
+                arm_defs.push(ad);
+            }
+            if def_off > max_off {
+                max_off = def_off;
+            }
+            if def_off < min_off {
+                min_off = def_off;
+            }
+        } else if !contig && vals[n - 1] - vals[0] >= 64 {
+            return false;
+        }
+    }
+    if all_same_mid && mid_tgt != NONE {
+        return false;
+    }
+    if min_off == max_off {
+        return false;
+    }
+    for q in 0..arm_defs.len() {
+        if base == arm_defs[q] {
+            return false;
+        }
+    }
+    let oty = if max_off <= 0xFFu64 {
+        T_I8
+    } else if max_off <= 0xFFFFu64 {
+        T_I16
+    } else {
+        T_I32
+    };
+    let mid = b.add_block([oty]);
+    b.blocks.index_mut(mid as usize).flags = sw.flags;
+    b.begin(mid);
+    let off_p = VPARAM | b.blocks[mid as usize].param_start;
+    let it = ast::pick(ptr == 8, T_I64, T_I32);
+    let off_w = if type_bits(oty, ptr) < type_bits(it, ptr) {
+        emit(b, sw, Inst { op: O_ZEXT, ty: it, aux: 0, a: off_p, b: VNONE, c: VNONE })
+    } else {
+        off_p
+    };
+    let res = emit(b, sw, Inst { op: O_PTRADD, ty: T_PTR, aux: 1, a: base, b: off_w, c: 0 });
+    let ej = b.edge(to, [res]);
+    let _ = emit(b, sw, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: ej, b: VNONE, c: VNONE });
+
+    let pre = open(b, sw);
+    let mut cvals = Vector::<Value>::with_capacity(n);
+    for q in 0..n {
+        cvals.push(konst(b, sw, oty, offs[q]));
+    }
+    let def_edge = if d_unreach || !def_is_ptradd {
+        sw.dflt
+    } else {
+        let dk = konst(b, sw, oty, def_off);
+        b.edge(mid, [dk])
+    };
+    let mut cedges = Vector::<u32>::with_capacity(n);
+    for q in 0..n {
+        cedges.push(b.edge(mid, [cvals[q]]));
+    }
+    let w0 = b.words.len() as u32;
+    for q in 0..n {
+        b.words.push(vals[q]);
+    }
+    let p0 = b.pool.len() as u32;
+    for q in 0..n {
+        b.pool.push(cedges[q]);
+    }
+    b.pool.push(def_edge);
+    let _ = emit(b, sw, Inst { op: O_SWITCH, ty: T_NONE, aux: n as u16, a: sw.x, b: w0, c: p0 });
+    let _ = lower_one(b, pre, ptr, tables);
+    b.insts[at as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: b.edge(pre, []), b: 0, c: 0 };
+    return true;
+}
+
+// Decode a `T_PTR` value `v` as `(base, const_off, ok)` (`O_PTRADD(base, VNONE, off)` or `(v, 0)`).
+const fn ptradd_val(b: &Body, v: Value) (Value, i64, bool) {
+    if v == VNONE {
+        return (VNONE, 0, false);
+    }
+    if (v & (VPARAM | VFLAG)) == 0 {
+        let t = b.insts[v as usize];
+        if t.op == O_PTRADD && t.b == VNONE && t.a != VNONE {
+            return (t.a, (t.c as i32) as i64, true);
+        }
+    }
+    if b.type_of(v) == T_PTR {
+        return (v, 0i64, true);
+    }
+    return (VNONE, 0, false);
+}
+
+// Lower dense `>= 4`-arm nested `O_SELECT` chains on `x == c_i` returning `O_PTRADD(same_base, const_off)`
+// (created by `diamond` if-conversion of `if/else if` field selectors like `Opt::table`) into an
+// `O_SWITCH` returning integer offsets to a shared `mid(off)` block so `switch_lookup` emits a single
+// rodata table load instead of a serial `cmp + cmov` chain pinning N base-offset registers.
+pub(package) fn select_ptradd_chains(b: &mut Body, ptr: u32, tables: bool) bool {
+    let mut any = false;
+    let mut tmp_u = Vector::<Value>::new();
+    let orig_nb = b.blocks.len();
+    for k in 0..orig_nb {
+        let bk = b.blocks[k];
+        if bk.len < 6 {
+            continue;
+        }
+        // Scan backward so we always hit the outermost `O_SELECT` of a chain first.
+        let mut found: u32 = NONE;
+        let mut sw_x: Value = VNONE;
+        let mut sw_base: Value = VNONE;
+        let mut sw_ty: u8 = T_NONE;
+        let mut sw_dflt_off: u64 = 0;
+        let mut c_vals = Vector::<u64>::new();
+        let mut c_offs = Vector::<u64>::new();
+        let mut j = bk.start + bk.len - 1;
+        while j > bk.start {
+            j -= 1;
+            let t0 = b.insts[j as usize];
+            if t0.op != O_SELECT || t0.ty != T_PTR {
+                continue;
+            }
+            c_vals.truncate(0);
+            c_offs.truncate(0);
+            let mut cur: Value = j;
+            let mut x: Value = VNONE;
+            let mut base: Value = VNONE;
+            let mut xty: u8 = T_NONE;
+            let mut ok = true;
+            let mut dflt_off: u64 = 0;
+            let mut max_off: u64 = 0;
+            let mut min_off: u64 = u64::MAX;
+            let mut min_c: u64 = u64::MAX;
+            let mut max_c: u64 = 0;
+            for _step in 0..32u32 {
+                if cur == VNONE || (cur & (VPARAM | VFLAG)) != 0 || cur < bk.start || cur >= bk.start + bk.len {
+                    ok = false;
+                    break;
+                }
+                let st = b.insts[cur as usize];
+                if st.op != O_SELECT || st.ty != T_PTR || st.a == VNONE {
+                    ok = false;
+                    break;
+                }
+                let mut cx: Value = VNONE;
+                let mut ck: u64 = 0;
+                let mut arm: Value = VNONE;
+                let mut next_v: Value = VNONE;
+                let mut matched_cond = false;
+                if (st.a & (VPARAM | VFLAG)) == 0 && b.insts[st.a as usize].op == O_ICMP {
+                    let ct = b.insts[st.a as usize];
+                    if ct.aux == C_EQ || ct.aux == C_NE {
+                        if let Some(kv) = int_bits(b, ct.b) {
+                            cx = ct.a;
+                            ck = kv;
+                            matched_cond = true;
+                        } else if let Some(kv) = int_bits(b, ct.a) {
+                            cx = ct.b;
+                            ck = kv;
+                            matched_cond = true;
+                        }
+                        if matched_cond {
+                            arm = ast::pick(ct.aux == C_EQ, st.b, st.c);
+                            next_v = ast::pick(ct.aux == C_EQ, st.c, st.b);
+                        }
+                    }
+                } else {
+                    // Direct integer condition `select(x, next_v, arm)` represents `x == 0 ? arm : next_v`.
+                    cx = st.a;
+                    ck = 0u64;
+                    arm = st.c;
+                    next_v = st.b;
+                    matched_cond = true;
+                }
+                if !matched_cond || cx == VNONE {
+                    ok = false;
+                    break;
+                }
+                let cxty = b.type_of(cx);
+                if !is_int(cxty) || cxty == T_I128 || is_vec(cxty) {
+                    ok = false;
+                    break;
+                }
+                let bits = type_bits(cxty, ptr);
+                let all = if bits >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << bits as u64) - 1
+                };
+                let kv = ck & all;
+                if x == VNONE {
+                    x = cx;
+                    xty = cxty;
+                } else if cx != x {
+                    ok = false;
+                    break;
+                }
+                let (pb, po, pok) = ptradd_val(b, arm);
+                if !pok || po < 0 || po > 0x7FFFFFFFi64 {
+                    ok = false;
+                    break;
+                }
+                if base == VNONE {
+                    base = pb;
+                } else if pb != base {
+                    ok = false;
+                    break;
+                }
+                let mut dup = false;
+                for q in 0..c_vals.len() {
+                    if c_vals[q] == kv {
+                        dup = true;
+                        break;
+                    }
+                }
+                if dup {
+                    ok = false;
+                    break;
+                }
+                let ou = po as u64;
+                c_vals.push(kv);
+                c_offs.push(ou);
+                if ou > max_off {
+                    max_off = ou;
+                }
+                if ou < min_off {
+                    min_off = ou;
+                }
+                if kv < min_c {
+                    min_c = kv;
+                }
+                if kv > max_c {
+                    max_c = kv;
+                }
+                if next_v != VNONE && (next_v & (VPARAM | VFLAG)) == 0 && next_v >= bk.start && next_v < cur && b.insts[next_v as usize].op == O_SELECT && b.insts[next_v as usize].ty == T_PTR {
+                    cur = next_v;
+                    continue;
+                }
+                let (db, doff, dok) = ptradd_val(b, next_v);
+                if !dok || db != base || doff < 0 || doff > 0x7FFFFFFFi64 {
+                    ok = false;
+                    break;
+                }
+                dflt_off = doff as u64;
+                if dflt_off > max_off {
+                    max_off = dflt_off;
+                }
+                if dflt_off < min_off {
+                    min_off = dflt_off;
+                }
+                break;
+            }
+            if !ok || c_vals.len() < 4 || min_off == max_off {
+                continue;
+            }
+            let span = max_c - min_c;
+            if span >= 32 || c_vals.len() as u64 * 2 < span + 1 {
+                continue;
+            }
+            // Verify every use of `j` can be rewritten cleanly (no `O_VOP`/`O_ASM`/`O_SYS` pool uses).
+            let mut can_rew = true;
+            for bi in 0..b.blocks.len() {
+                let bb = b.blocks[bi];
+                for ii in bb.start..bb.start + bb.len {
+                    let u = b.insts[ii as usize];
+                    let um = lv::op_use_mask(u.op);
+                    if (um & lv::U_POOL) != 0 && u.op != O_CALL && u.op != O_CALLIND {
+                        lv::uses_edges(b, u, &mut tmp_u);
+                        for qi in 0..tmp_u.len() {
+                            if tmp_u[qi] == j {
+                                can_rew = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !can_rew {
+                        break;
+                    }
+                }
+                if !can_rew {
+                    break;
+                }
+            }
+            if !can_rew {
+                continue;
+            }
+            found = j;
+            sw_x = x;
+            sw_base = base;
+            sw_ty = xty;
+            sw_dflt_off = dflt_off;
+            break;
+        }
+        if found == NONE {
+            continue;
+        }
+        // Compute offset integer type and build `pre` (switch) -> `mid(off)` -> `cont(res)`.
+        let mut max_off = sw_dflt_off;
+        for q in 0..c_offs.len() {
+            if c_offs[q] > max_off {
+                max_off = c_offs[q];
+            }
+        }
+        let oty = if max_off <= 0xFFu64 {
+            T_I8
+        } else if max_off <= 0xFFFFu64 {
+            T_I16
+        } else {
+            T_I32
+        };
+        let bk_end = bk.start + bk.len;
+        let cont = b.add_block([T_PTR]);
+        b.blocks.index_mut(cont as usize).start = found + 1;
+        b.blocks.index_mut(cont as usize).len = bk_end - (found + 1);
+        b.blocks.index_mut(cont as usize).flags = bk.flags;
+        let cont_p = VPARAM | b.blocks[cont as usize].param_start;
+
+        // Rewrite all uses of `found` across the body to `cont_p`.
+        let nb_now = b.blocks.len();
+        for bi in 0..nb_now {
+            let bb = b.blocks[bi];
+            let lo = if bi == k {
+                bb.start
+            } else {
+                bb.start
+            };
+            let hi = if bi == k {
+                found
+            } else {
+                bb.start + bb.len
+            };
+            for ii in lo..hi {
+                let mut u = b.insts[ii as usize];
+                let um = lv::op_use_mask(u.op);
+                let mut mod_u = false;
+                if (um & lv::U_A) != 0 && u.a == found {
+                    u.a = cont_p;
+                    mod_u = true;
+                }
+                if (um & lv::U_B) != 0 && u.b == found {
+                    u.b = cont_p;
+                    mod_u = true;
+                }
+                if (um & lv::U_C) != 0 && u.c == found {
+                    u.c = cont_p;
+                    mod_u = true;
+                }
+                if mod_u {
+                    b.insts[ii as usize] = u;
+                }
+                if (um & lv::U_POOL) != 0 && (u.op == O_CALL || u.op == O_CALLIND) {
+                    let np = b.pool[u.b as usize];
+                    let nops = np + ((b.pool[u.b as usize + 2] & AGG) != 0) as u32;
+                    for qi in 0..nops {
+                        let at = (u.c + qi) as usize;
+                        if b.pool[at] == found {
+                            b.pool[at] = cont_p;
+                        }
+                    }
+                }
+                if (um & lv::U_EDGE) != 0 {
+                    if u.op == O_JMP {
+                        let e = u.a;
+                        for qi in 0..b.edge_nargs(e) {
+                            let at = (e + 2 + qi) as usize;
+                            if b.pool[at] == found {
+                                b.pool[at] = cont_p;
+                            }
+                        }
+                    } else if u.op == O_BR {
+                        for e in [u.b, u.c] {
+                            for qi in 0..b.edge_nargs(e) {
+                                let at = (e + 2 + qi) as usize;
+                                if b.pool[at] == found {
+                                    b.pool[at] = cont_p;
+                                }
+                            }
+                        }
+                    } else if u.op == O_SWITCH {
+                        for ei in 0..u.aux as u32 + 1 {
+                            let e = b.switch_edge(u, ei);
+                            for qi in 0..b.edge_nargs(e) {
+                                let at = (e + 2 + qi) as usize;
+                                if b.pool[at] == found {
+                                    b.pool[at] = cont_p;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let sw = Sw {
+            x: sw_x,
+            ty: sw_ty,
+            loc: b.locs[found as usize],
+            inl: inl_of(b, found),
+            flags: bk.flags & BLOCK_RARE,
+            dflt: 0,
+            top: u64::MAX,
+        };
+        let mid = b.add_block([oty]);
+        b.blocks.index_mut(mid as usize).flags = bk.flags & BLOCK_RARE;
+        b.begin(mid);
+        let off_p = VPARAM | b.blocks[mid as usize].param_start;
+        let it = ast::pick(ptr == 8, T_I64, T_I32);
+        let off_w = if type_bits(oty, ptr) < type_bits(it, ptr) {
+            emit(b, &sw, Inst { op: O_ZEXT, ty: it, aux: 0, a: off_p, b: VNONE, c: VNONE })
+        } else {
+            off_p
+        };
+        let res = emit(b, &sw, Inst { op: O_PTRADD, ty: T_PTR, aux: 1, a: sw_base, b: off_w, c: 0 });
+        let ej = b.edge(cont, [res]);
+        let _ = emit(b, &sw, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: ej, b: 0, c: 0 });
+
+        let pre = open(b, &sw);
+        let nc = c_vals.len();
+        let mut cks = Vector::<Value>::with_capacity(nc);
+        for q in 0..nc {
+            cks.push(konst(b, &sw, oty, c_offs[q]));
+        }
+        let dk = konst(b, &sw, oty, sw_dflt_off);
+        let def_edge = b.edge(mid, [dk]);
+        let mut cedges = Vector::<u32>::with_capacity(nc);
+        for q in 0..nc {
+            cedges.push(b.edge(mid, [cks[q]]));
+        }
+        let w0 = b.words.len() as u32;
+        for q in 0..nc {
+            b.words.push(c_vals[q]);
+        }
+        let p0 = b.pool.len() as u32;
+        for q in 0..nc {
+            b.pool.push(cedges[q]);
+        }
+        b.pool.push(def_edge);
+        let _ = emit(b, &sw, Inst { op: O_SWITCH, ty: T_NONE, aux: nc as u16, a: sw_x, b: w0, c: p0 });
+
+        b.blocks.index_mut(k).len = found - bk.start + 1;
+        b.insts[found as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: b.edge(pre, []), b: 0, c: 0 };
+        let _ = lower_one(b, pre, ptr, tables);
+        any = true;
+    }
+    return any;
+}
+
 // The edge into a branchless affine dispatch for `sw` when `n >= 3` contiguous cases all enter one block
 // of one integer parameter passing constants `c0 + step * (v - base)` modulo `rt`'s width (`step != 0`),
 // and the default enters that block passing a constant too. NONE when not.
@@ -654,11 +1366,7 @@ fn linear_table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>
     if n < 3 {
         return NONE;
     }
-    let ref_e = if d_unreach {
-        forward(b, *first.get(&vals[0]).unwrap())
-    } else {
-        de
-    };
+    let ref_e = forward(b, *first.get(&vals[0]).unwrap());
     let j = b.edge_target(ref_e);
     if b.blocks[j as usize].param_len != 1 || b.edge_nargs(ref_e) != 1 {
         return NONE;
@@ -669,14 +1377,10 @@ fn linear_table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>
         return NONE;
     }
     let rt = b.params[b.blocks[j as usize].param_start as usize];
-    let dv = if d_unreach {
-        Some(0u64)
-    } else {
-        konst_of(b, b.edge_arg(de, 0))
-    };
-    if !is_int(rt) || rt == T_I128 || dv.is_none() {
+    if !is_int(rt) || rt == T_I128 {
         return NONE;
     }
+    let d_same_const = !d_unreach && b.edge_target(de) == j && b.edge_nargs(de) == 1 && konst_of(b, b.edge_arg(de, 0)).is_some();
     let rbits = type_bits(rt, ptr);
     let rmask = if rbits >= 64 {
         u64::MAX
@@ -712,6 +1416,52 @@ fn linear_table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>
     if base != 0 {
         let kb = konst(b, sw, sw.ty, base);
         d = emit(b, sw, Inst { op: O_SUB, ty: sw.ty, aux: 0, a: d, b: kb, c: 0 });
+    }
+    if !covered && !d_same_const {
+        // Default targets another block (or non-constant): branch on `d <=u hi - base` into the
+        // branchless affine computation block, else take `sw.dflt`.
+        let ks = konst(b, sw, sw.ty, hi - base);
+        let inr = emit(b, sw, Inst { op: O_ICMP, ty: T_I8, aux: C_ULE, a: d, b: ks, c: 0 });
+        let lin_b = b.add_block([]);
+        b.blocks.index_mut(lin_b as usize).flags = sw.flags;
+        let el = b.edge(lin_b, []);
+        let _ = emit(b, sw, Inst { op: O_BR, ty: T_NONE, aux: 0, a: inr, b: el, c: sw.dflt });
+        b.begin(lin_b);
+        let sbits = type_bits(sw.ty, ptr);
+        let mut dr = d;
+        if sbits < rbits {
+            dr = emit(b, sw, Inst { op: O_ZEXT, ty: rt, aux: 0, a: d, b: VNONE, c: VNONE });
+        } else if sbits > rbits {
+            dr = emit(b, sw, Inst { op: O_TRUNC, ty: rt, aux: 0, a: d, b: VNONE, c: VNONE });
+        }
+        let r = if step == 1 {
+            if c0 == 0 {
+                dr
+            } else {
+                let kc = konst(b, sw, rt, c0);
+                emit(b, sw, Inst { op: O_ADD, ty: rt, aux: 0, a: dr, b: kc, c: 0 })
+            }
+        } else if step == rmask {
+            let kc = konst(b, sw, rt, c0);
+            emit(b, sw, Inst { op: O_SUB, ty: rt, aux: 0, a: kc, b: dr, c: 0 })
+        } else {
+            let scaled = if (step & step - 1) == 0 {
+                let ks2 = konst(b, sw, rt, step.trailing_zeros() as u64);
+                emit(b, sw, Inst { op: O_SHL, ty: rt, aux: 0, a: dr, b: ks2, c: 0 })
+            } else {
+                let ks2 = konst(b, sw, rt, step);
+                emit(b, sw, Inst { op: O_MUL, ty: rt, aux: 0, a: dr, b: ks2, c: 0 })
+            };
+            if c0 == 0 {
+                scaled
+            } else {
+                let kc = konst(b, sw, rt, c0);
+                emit(b, sw, Inst { op: O_ADD, ty: rt, aux: 0, a: scaled, b: kc, c: 0 })
+            }
+        };
+        let out = b.edge(j, [r]);
+        let _ = emit(b, sw, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: out, b: 0, c: 0 });
+        return b.edge(k, []);
     }
     let sbits = type_bits(sw.ty, ptr);
     let mut dr = d;

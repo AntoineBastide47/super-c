@@ -1199,8 +1199,8 @@ fn x64_zmm_code_round_trips() {
             "vpcmpuq",
             "vcmpps",
             "vcmppd",
-            "vpmovm2b",
-            "vpmovm2q",
+            "vpblendmb",
+            "vpblendmq",
             "vpbroadcastb",
             "vpbroadcastq",
             "vbroadcastss",
@@ -1212,7 +1212,6 @@ fn x64_zmm_code_round_trips() {
             "vpermq",
             "vshufi64x2",
             "vmovdqu64",
-            "vmovdqa64",
             "%zmm",
             "%k1",
         ];
@@ -2779,7 +2778,10 @@ b0(v0: ptr, v1: i64):
     assert(a.as_str().find("str xzr") < 0, a.as_str());
     assert(a.as_str().find("x19") < 0, a.as_str());
     let x = code_of(lir, "fz", "linux", "x86_64", false);
-    assert(x.as_str().find("pxor") >= 0 && x.as_str().find("movdqu") >= 0, x.as_str());
+    assert(
+        (x.as_str().find("pxor") >= 0 || x.as_str().find("xorps") >= 0) && x.as_str().find("movdqu") >= 0,
+        x.as_str(),
+    );
     for r in ["%rbx", "%r12", "%r13", "%r14", "%r15"] {
         assert(x.as_str().find(r) < 0, x.as_str());
     }
@@ -2852,7 +2854,7 @@ b3:
 @test
 fn a_32_bit_step_is_its_own_extension() {
     let x = code_of(WIDE_COUNTER, "strided", "linux", "x86_64", false);
-    assert(x.as_str().find("addl %edx, %eax") >= 0 && x.as_str().find("movl %") < 0, x.as_str());
+    assert(x.as_str().find("addl %edx, %ecx") >= 0 && x.as_str().find("movl %") < 0, x.as_str());
 }
 
 // A call of a rare block whose arguments are constants and symbol addresses (a panic's message parts) is
@@ -3367,7 +3369,7 @@ b2(v21: v4i32, v22: v4i32, v23: v4i32, v24: v4i32):
             pos + nl as usize
         };
         let line = x64.as_str()[pos..end];
-        if line.find("pxor ") >= 0 {
+        if line.find("pxor ") >= 0 || line.find("xorps ") >= 0 {
             x64_pxor += 1;
         }
         if line.find("movaps ") >= 0 || line.find("movdqa ") >= 0 {

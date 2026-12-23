@@ -154,7 +154,7 @@ pub(package) fn plan_order(
                 let mut head2: usize = nc;
                 let mut fallback: usize = nc;
                 for c in z_lo..z_hi {
-                    if !placed[c] {
+                    if !placed[c] && c_zone[c] == z {
                         if fallback == nc {
                             fallback = c;
                         }

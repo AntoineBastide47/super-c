@@ -32,6 +32,19 @@ Source of truth: `src/ir/cpu_features.spc`, `src/emit/simd_plan.spc`, `std/simd/
   dispatch via `__sc_simd_lv` (initialized once at startup by `__sc_simd_init` from
   `sc_cpu_words` and `SC_SIMD_LEVEL`). `lir::inline` strips redundant checks inside specialized
   copies.
+- **x86-64 multi-tier portability contract (intentional feature, not a gap):** keeping separate
+  x86-64 SIMD tier clones (`x86-64-v2`, `x86-64-v3`, `x86-64-v4`) behind runtime dispatch ensures
+  a binary built on a higher-tier host (e.g. v4 / AVX-512) still runs the matching lower SIMD
+  tier (e.g. v2) on older x86-64 CPUs instead of falling back to a scalar loop. Leave multi-tier
+  SIMD dispatch intact; do not collapse tiers or treat its dispatch overhead as a backend defect.
+  To keep generation fast and code size small without sacrificing portability:
+  - C emission (`src/emit/cemit.spc`) loads `__sc_simd_lvl()` once per dispatch prologue and uses
+    compile-time per-body tier pruning (`body_tier_mask`) so bodies whose SIMD ops have identical
+    plans across adjacent tiers skip redundant `__fs*` clones and snap calls to the highest
+    emitted tier `<= self.fs`.
+  - Post-opt function merging (`merge_funcs_jobs` in `src/lir/opt.spc`) merges identical tier
+    bodies safely across `Cpu` levels (`lo.within(hi)` when `!cpu_differs_for_body`), redirecting
+    the higher-feature clone to the wider-compatibility lower-feature body.
 - **Scalar copy levels:** native codegen clones hot loops or small bodies (`<= COPY_SMALL`, 64 insns)
   up to `COPY_MAX` (384 insns) per scalar level (`CPU_SCALAR`: x86-64-v3 POPCNT/LZCNT/BMI1/BMI2/MOVBE/FMA;
   arm64 LSE/RCPC/CSSC) when instruction savings meet `COPY_GAIN` (8).

@@ -1,0 +1,2989 @@
+// Hardware SSE2/SSE4.1/AVX2/AVX-512 SIMD predicates and emitter for `target::x64mir` (`MI_SIMD`).
+import lir::ir as *;
+import codegen::live as lv;
+import codegen::place as place;
+import target::x64 as x;
+import target::x64mir as m;
+import ast::ast as ast;
+import ir::core as core;
+
+// Caller-saved scratch registers on BOTH SysV and Win64 (reserved via `MirSimd.clob` + `MIF_EARLY_CLOB`).
+pub(package) const SV0: u8 = 3; // xmm3 / ymm3 / zmm3
+pub(package) const SV1: u8 = 4; // xmm4 / ymm4 / zmm4
+pub(package) const SV2: u8 = 5; // xmm5 / ymm5 / zmm5
+pub(package) const SG0: u8 = x::R10;
+pub(package) const SG1: u8 = x::R11;
+
+pub(package) const CLOB_V1: u64 = 1u64 << (m::FP_BASE + SV0 as u32) as u64;
+pub(package) const CLOB_V2: u64 = 1u64 << (m::FP_BASE + SV0 as u32) as u64 | 1u64 << (m::FP_BASE + SV1 as u32) as u64;
+pub(package) const CLOB_V3: u64 = CLOB_V2 | 1u64 << (m::FP_BASE + SV2 as u32) as u64;
+pub(package) const CLOB_G1: u64 = 1u64 << SG1 as u64;
+pub(package) const CLOB_G2: u64 = 1u64 << SG0 as u64 | 1u64 << SG1 as u64;
+
+// ---- Shared SIMD register/capability predicates ----
+
+pub(package) const fn in_reg_of(cpu: Cpu, t: u8) bool {
+    return place::in_vreg(t) || is_vec(t) && (cpu.vector >= 32 && type_bytes(t, 8) == 32 || cpu.vector == 64 && type_bytes(
+        t,
+        8,
+    ) == 64);
+}
+
+const fn padd(eb: u32) u32 {
+    if eb == 1 {
+        return 0x0FFC;
+    }
+    if eb == 2 {
+        return 0x0FFD;
+    }
+    return ast::pick(eb == 4, 0x0FFE, 0x0FD4);
+}
+
+const fn psub(eb: u32) u32 {
+    if eb == 1 {
+        return 0x0FF8;
+    }
+    if eb == 2 {
+        return 0x0FF9;
+    }
+    return ast::pick(eb == 4, 0x0FFA, 0x0FFB);
+}
+
+pub(package) const fn sse_of_op(op: u8, lt: u8, un: &mut bool) u32 {
+    let eb = type_bytes(lt, 8);
+    let f = is_float(lt);
+    let pd: u32 = ast::pick(lt == T_F64, 0x660000, 0);
+    *un = op == O_NOT || op == O_NEG || op == O_FNEG || op == O_FSQRT;
+    if op == O_FADD {
+        return pd | 0x0F58;
+    }
+    if op == O_FSQRT {
+        return pd | 0x0F51;
+    }
+    if op == O_FSUB {
+        return pd | 0x0F5C;
+    }
+    if op == O_FMUL {
+        return pd | 0x0F59;
+    }
+    if op == O_FDIV {
+        return pd | 0x0F5E;
+    }
+    if op == O_FNEG {
+        return pd | 0x0F57;
+    }
+    if f {
+        return NONE;
+    }
+    if op == O_ADD {
+        return 0x660000 | padd(eb);
+    }
+    if op == O_SUB || op == O_NEG {
+        return 0x660000 | psub(eb);
+    }
+    if op == O_MUL && eb == 2 {
+        return 0x66_0FD5;
+    }
+    if (op == O_MULHS || op == O_MULHU) && eb == 2 {
+        return if op == O_MULHS {
+            0x66_0FE5
+        } else {
+            0x66_0FE4
+        };
+    }
+    if op == O_AND {
+        return 0x66_0FDB;
+    }
+    if op == O_OR {
+        return 0x66_0FEB;
+    }
+    if op == O_XOR || op == O_NOT {
+        return 0x66_0FEF;
+    }
+    return NONE;
+}
+
+pub(package) const fn avx_of_op(op: u8, lt: u8) u32 {
+    if op == O_MUL && type_bytes(lt, 8) == 4 && !is_float(lt) {
+        return 0x660240;
+    }
+    let mut un = false;
+    let s = sse_of_op(op, lt, &mut un);
+    let fop = op == O_FADD || op == O_FSUB || op == O_FMUL || op == O_FDIV || op == O_FNEG || op == O_FSQRT;
+    return ast::pick(s == NONE || is_float(lt) != fop, NONE, s & 0xFF0000 | 0x100 | s & 0xFF);
+}
+
+pub(package) const fn evex_of_op(op: u8, lt: u8) u32 {
+    let f = is_float(lt);
+    let eb = type_bytes(lt, 8);
+    if !f && op == O_NOT {
+        return 0x660325;
+    }
+    if !f && op == O_MUL && eb == 8 {
+        return 0x1660240;
+    }
+    let a = avx_of_op(op, lt);
+    let bitwise = !f && (op == O_AND || op == O_OR || op == O_XOR);
+    return ast::pick(a != NONE && eb == 8 && !bitwise, a | 0x1000000, a);
+}
+
+const fn pmin_code(sg: bool, lb: u32) (u32, u32) {
+    return if lb == 16 && sg {
+        (1, 0xEA)
+    } else if lb == 8 && !sg {
+        (1, 0xDA)
+    } else if lb == 8 {
+        (2, 0x38)
+    } else if (lb == 32 || lb == 64) && sg {
+        (2, 0x39)
+    } else if lb == 16 {
+        (2, 0x3A)
+    } else {
+        (2, 0x3B)
+    };
+}
+
+const fn reduce_op(c: u8, lb: u32) u32 {
+    if c == core::SIMD_REDUCE_AND {
+        return 0x0FDB;
+    }
+    if c == core::SIMD_REDUCE_OR {
+        return 0x0FEB;
+    }
+    if c == core::SIMD_REDUCE_XOR {
+        return 0x0FEF;
+    }
+    if lb == 8 {
+        return 0x0FFC;
+    }
+    if lb == 16 {
+        return 0x0FFD;
+    }
+    return ast::pick(lb == 32, 0x0FFE, 0x0FD4);
+}
+
+pub(package) const fn shift_reg_of(cpu: Cpu, t: Inst) bool {
+    let eb = type_bytes(lane_type(t.ty), 8);
+    return cpu.vector >= 32 && is_vec(t.ty) && (t.op == O_SHL || t.op == O_LSHR || t.op == O_ASHR && eb == 4) && (eb == 4 || eb == 8) && type_bytes(
+        t.ty,
+        8,
+    ) <= 32 && in_reg_of(cpu, t.ty);
+}
+
+pub(package) const fn vec_bin_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
+    if !is_vec(t.ty) || !in_reg_of(cpu, t.ty) {
+        return false;
+    }
+    let op = t.op;
+    let lt = lane_type(t.ty);
+    let eb = type_bytes(lt, 8);
+    let nb = type_bytes(t.ty, 8);
+    if op == O_SHL || op == O_LSHR || op == O_ASHR {
+        if !is_float(lt) && eb >= 2 && !(op == O_ASHR && eb == 8) && lv::vec_shift_amount(b, t) != NONE {
+            return nb <= 32 || cpu.vector == 64 && nb == 64;
+        }
+        return shift_reg_of(cpu, t);
+    }
+    let mut un = false;
+    let w = sse_of_op(op, lt, &mut un);
+    if nb <= 16 {
+        if w != NONE {
+            return true;
+        }
+        if op == O_MUL && eb == 4 && nb == 16 && !is_float(lt) {
+            return true;
+        }
+        if (op == O_MULHS || op == O_MULHU) && eb == 4 && !is_float(lt) {
+            return true;
+        }
+        return false;
+    }
+    if nb == 32 {
+        return avx_of_op(op, lt) != NONE || (op == O_MULHS || op == O_MULHU) && eb == 4 && !is_float(lt);
+    }
+    if nb == 64 {
+        return evex_of_op(op, lt) != NONE || (op == O_MULHS || op == O_MULHU) && eb == 4 && !is_float(lt);
+    }
+    return false;
+}
+
+pub(package) const fn conv_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
+    let op = t.op;
+    if !is_vec(t.ty) || op < O_SEXT || op > O_UITOFP {
+        return false;
+    }
+    let ft = b.type_of(t.a);
+    let avx = cpu.vector >= 32;
+    let wide = avx && type_bytes(t.ty, 8) <= 32 && type_bytes(ft, 8) <= 32 && type_bytes(t.ty, 8) + type_bytes(ft, 8) >= 48;
+    let quad = avx && type_bytes(t.ty, 8) == 32 && type_bytes(ft, 8) == 8;
+    if !(place::in_vreg(t.ty) && place::in_vreg(ft)) && !wide && !quad {
+        return false;
+    }
+    let fl = lane_type(ft);
+    let tl = lane_type(t.ty);
+    let fb = type_bytes(fl, 8);
+    let tb = type_bytes(tl, 8);
+    return (op == O_SEXT || op == O_ZEXT) && is_int(fl) && (tb == 2 * fb || quad && tb == 4 * fb) || op == O_TRUNC && is_int(
+        fl,
+    ) && fb == 2 * tb || op == O_SITOFP && fl == T_I32 && tl == T_F32 || op == O_FPTOSI && fl == T_F32 && tl == T_I32 || op == O_FPEXT && fl == T_F32 && tl == T_F64 || op == O_FPTRUNC && fl == T_F64 && tl == T_F32;
+}
+
+pub(package) const fn sumw_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
+    if t.op != O_VSUMW {
+        return false;
+    }
+    let nb = type_bytes(t.ty, 8);
+    return type_bytes(lane_type(t.ty), 8) == 8 && type_bytes(lane_type(b.type_of(t.b)), 8) == 1 && nb >= 16 && in_reg_of(
+        cpu,
+        t.ty,
+    );
+}
+
+pub(package) const fn mulw_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
+    if t.op != O_VMULW {
+        return false;
+    }
+    let nb = type_bytes(t.ty, 8);
+    return type_bytes(lane_type(t.ty), 8) == 8 && nb >= 16 && in_reg_of(cpu, t.ty) && in_reg_of(cpu, b.type_of(t.a));
+}
+
+pub(package) const fn dot_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
+    if t.op != O_VDOT || type_bytes(lane_type(t.ty), 8) != 4 {
+        return false;
+    }
+    let nb = type_bytes(t.ty, 8);
+    if nb < 16 || !in_reg_of(cpu, t.ty) {
+        return false;
+    }
+    let eb = type_bytes(lane_type(b.type_of(t.b)), 8);
+    if eb == 2 {
+        return (t.aux & DOT_SIGNED) != 0;
+    }
+    return eb == 1 && (cpu.vtbl || cpu.vnni);
+}
+
+pub(package) const fn front_reg_of(cpu: Cpu, b: &Body, t: Inst) u32 {
+    let code = (t.aux & VOP_CODE) as u32;
+    let ld = code == core::OP_SIMD + core::SIMD_LOAD_MASKED_PTR as u32;
+    if t.op != O_VOP || !ld && code != core::OP_SIMD + core::SIMD_STORE_MASKED_PTR as u32 || t.b != 3 {
+        return 0;
+    }
+    let vt = b.type_of(b.pool[(t.a + 2) as usize]);
+    let mut km: u64 = 0;
+    if !is_vec(vt) || !in_reg_of(cpu, vt) || type_bytes(vt, 8) != 16 && type_bytes(vt, 8) != 32 || !lv::const_of(
+        b,
+        b.pool[(t.a + 1) as usize],
+        &mut km,
+    ) {
+        return 0;
+    }
+    let n = lanes(vt);
+    let k = trunc_bits(km, n);
+    let lead = (~k).trailing_zeros() as u32;
+    let pb = lead * type_bytes(lane_type(vt), 8);
+    return ast::pick(lead != 0 && lead < n && k >> lead as u64 == 0 && pb % 4 == 0, pb, 0u32);
+}
+
+pub(package) const fn gather_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
+    let code = (t.aux & VOP_CODE) as u32;
+    if t.op != O_VOP || code != core::OP_SIMD + core::SIMD_GATHER_UNCHECKED as u32 || t.b != 4 || cpu.vector < 32 || cpu.vector == 64 || !is_vec(
+        t.ty,
+    ) {
+        return false;
+    }
+    let it = b.type_of(b.pool[(t.a + 1) as usize]);
+    let eb = type_bytes(lane_type(t.ty), 8);
+    let nb = type_bytes(t.ty, 8);
+    let n = lanes(t.ty);
+    let mut km: u64 = 0;
+    return (nb == 16 || nb == 32) && (eb == 4 || eb == 8) && is_vec(it) && lanes(it) == n && type_bytes(it, 8) == nb && lv::const_of(
+        b,
+        b.pool[(t.a + 2) as usize],
+        &mut km,
+    ) && trunc_bits(km, n) == trunc_bits(~0u64, n);
+}
+
+pub(package) const fn avx512_masked_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
+    if cpu.vector != 64 || t.op != O_VOP || t.b != 3 {
+        return false;
+    }
+    let code = (t.aux & VOP_CODE) as u32;
+    if code != core::OP_SIMD + core::SIMD_LOAD_MASKED_PTR as u32 && code != core::OP_SIMD + core::SIMD_STORE_MASKED_PTR as u32 {
+        return false;
+    }
+    let vt = b.type_of(b.pool[(t.a + 2) as usize]);
+    return is_vec(vt) && in_reg_of(cpu, vt) && type_bytes(vt, 8) >= 16;
+}
+
+pub(package) const fn reduce_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
+    let code = (t.aux & VOP_CODE) as u32;
+    if t.op != O_VOP || code < core::OP_SIMD || code >= core::OP_CMP_LANES || t.b != 1 {
+        return false;
+    }
+    let c = (code - core::OP_SIMD) as u8;
+    let vt = b.type_of(b.pool[t.a as usize]);
+    let lt = lane_type(vt);
+    let ints = c == core::SIMD_REDUCE_ADD || c == core::SIMD_REDUCE_ADD_TREE || c == core::SIMD_REDUCE_AND || c == core::SIMD_REDUCE_OR || c == core::SIMD_REDUCE_XOR || c == core::SIMD_REDUCE_MIN || c == core::SIMD_REDUCE_MAX;
+    let kind = if is_float(lt) {
+        c == core::SIMD_REDUCE_ADD_TREE && t.ty == lt
+    } else {
+        ints && type_bits(t.ty, 8) == type_bits(lt, 8)
+    };
+    return kind && is_vec(vt) && type_bytes(vt, 8) >= 16 && in_reg_of(cpu, vt);
+}
+
+pub(package) const fn tbl_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
+    let nb = type_bytes(t.ty, 8);
+    let tb = b.pool[t.a as usize];
+    let ix = b.pool[(t.a + 1) as usize];
+    if !cpu.vtbl || b.type_of(tb) != t.ty || b.type_of(ix) != t.ty {
+        return false;
+    }
+    if nb == 16 {
+        return place::in_vreg(t.ty);
+    }
+    if nb < 16 || !in_reg_of(cpu, t.ty) || !small_bytes(b, ix) || (tb & (VPARAM | VFLAG)) != 0 || b.insts[tb as usize].op != O_WCONST {
+        return false;
+    }
+    let w = b.insts[tb as usize].a as usize;
+    for k in 2..nb as usize / 8 {
+        if b.words[w + k] != b.words[w + k % 2] {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub(package) const fn perm_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
+    let pp = lv::classify_perm(b, t);
+    if pp.kind == lv::PK_NONE {
+        return false;
+    }
+    let nb = type_bytes(t.ty, 8);
+    let eb = type_bytes(lane_type(t.ty), 8);
+    if pp.kind == lv::PK_ID {
+        return place::in_vreg(t.ty);
+    }
+    if pp.kind == lv::PK_DUP {
+        return place::in_vreg(t.ty) && (eb == 4 || eb == 8 || eb == 2 && nb == 16 || cpu.vec_perm3 != 0);
+    }
+    if pp.kind == lv::PK_ROT {
+        return place::in_vreg(t.ty) || nb == 32 && in_reg_of(cpu, t.ty);
+    }
+    if pp.kind == lv::PK_REV {
+        return place::in_vreg(t.ty) && (eb >= 2 || cpu.vec_perm3 != 0);
+    }
+    if pp.kind == lv::PK_ZIP {
+        if pp.arg == lv::PZIP_LO || pp.arg == lv::PZIP_HI {
+            return place::in_vreg(t.ty);
+        }
+        return place::in_vreg(t.ty) && (eb == 4 || cpu.vec_perm3 != 0);
+    }
+    if pp.kind == lv::PK_TBL1 {
+        return place::in_vreg(t.ty) && (nb == 16 && eb == 4 || cpu.vec_perm3 != 0);
+    }
+    return place::in_vreg(t.ty) && cpu.vec_perm3 != 0;
+}
+
+pub(package) const fn float_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
+    let code = (t.aux & VOP_CODE) as u32;
+    if t.op != O_VOP || !is_vec(t.ty) || !is_float(lane_type(t.ty)) || code < core::OP_SIMD || code >= core::OP_CMP_LANES {
+        return false;
+    }
+    let c = (code - core::OP_SIMD) as u8;
+    let nb = type_bytes(t.ty, 8);
+    let round = c == core::SIMD_FLOOR || c == core::SIMD_CEIL || c == core::SIMD_TRUNC;
+    let num = (c == core::SIMD_MIN || c == core::SIMD_MAX) && (t.aux & VOP_NUM) != 0;
+    if !(c == core::SIMD_ABS || round && (cpu.sse41 || nb > 16) || c == core::SIMD_FMA && cpu.fma || num) || !(place::in_vreg(
+        t.ty,
+    ) || nb > 16 && in_reg_of(cpu, t.ty)) {
+        return false;
+    }
+    for k in 0..t.b {
+        if b.type_of(b.pool[(t.a + k) as usize]) != t.ty {
+            return false;
+        }
+    }
+    return true;
+}
+
+const fn swaps_bytes(t: Inst) bool {
+    return t.op == O_VOP && (t.aux & VOP_CODE) as u32 == core::OP_SIMD + core::SIMD_BSWAP as u32 && t.b == 1 && t.c == VNONE && is_vec(
+        t.ty,
+    ) && is_int(lane_type(t.ty));
+}
+
+const fn looks_up_bytes(t: Inst) bool {
+    return t.op == O_VOP && t.b == 2 && (t.aux & VOP_CODE) as u32 == core::OP_SIMD + core::SIMD_SWIZZLE_ZERO as u32 && is_vec(
+        t.ty,
+    ) && lane_type(t.ty) == T_I8;
+}
+
+const fn permutes_lanes(t: Inst) bool {
+    return t.op == O_VOP && t.b == 2 && (t.aux & VOP_CODE) as u32 == core::OP_SIMD + core::SIMD_SWIZZLE_ZERO as u32 && (t.aux & VOP_UNCHECKED) != 0 && is_vec(
+        t.ty,
+    ) && type_bytes(t.ty, 8) == 32 && type_bytes(lane_type(t.ty), 8) == 4;
+}
+
+const fn counts_zeros(t: Inst) bool {
+    return t.op == O_VOP && t.b == 1 && (t.aux & VOP_CODE) as u32 == core::OP_SIMD + core::SIMD_CLZ as u32 && is_vec(
+        t.ty,
+    ) && is_int(lane_type(t.ty));
+}
+
+const fn sse_of_simd(c: u8, lt: u8, sg: bool, un: &mut bool) u32 {
+    let eb = type_bytes(lt, 8);
+    *un = false;
+    if is_float(lt) {
+        if c == core::SIMD_SQRT {
+            *un = true;
+            if lt == T_F64 {
+                return 0x66_0F51;
+            }
+            return 0x0F51;
+        }
+        return NONE;
+    }
+    if c == core::SIMD_WRAP_ADD {
+        return 0x660000 | padd(eb);
+    }
+    if c == core::SIMD_WRAP_SUB {
+        return 0x660000 | psub(eb);
+    }
+    if c == core::SIMD_WRAP_MUL && eb == 2 {
+        return 0x66_0FD5;
+    }
+    if c == core::SIMD_MIN && eb == 2 && sg {
+        return 0x66_0FEA;
+    }
+    if c == core::SIMD_MAX && eb == 2 && sg {
+        return 0x66_0FEE;
+    }
+    if c == core::SIMD_MIN && eb == 1 && !sg {
+        return 0x66_0FDA;
+    }
+    if c == core::SIMD_MAX && eb == 1 && !sg {
+        return 0x66_0FDE;
+    }
+    if c == core::SIMD_WRAP_NEG {
+        *un = true;
+        return 0x660000 | psub(eb);
+    }
+    return NONE;
+}
+
+const fn vop_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
+    let code = (t.aux & VOP_CODE) as u32;
+    if t.op != O_VOP || code < core::OP_SIMD || code >= core::OP_CMP_LANES {
+        return false;
+    }
+    let c = (code - core::OP_SIMD) as u8;
+    let rule = core::simd_op(c).rule;
+    if rule == core::SR_HALF || rule == core::SR_CONCAT {
+        let wt = ast::pick(rule == core::SR_HALF, b.type_of(b.pool[t.a as usize]), t.ty);
+        return cpu.vector >= 32 && is_vec(wt) && type_bytes(wt, 8) == 32;
+    }
+    if rule != core::SR_MASK && rule != core::SR_CHOOSE {
+        return front_reg_of(cpu, b, t) != 0 || gather_reg_of(cpu, b, t) || avx512_masked_reg_of(cpu, b, t);
+    }
+    let vt = b.type_of(b.pool[(t.a + (rule == core::SR_CHOOSE) as u32) as usize]);
+    if !is_vec(vt) || lanes(vt) < 2 {
+        return false;
+    }
+    let lt = lane_type(vt);
+    let fl = is_float(lt);
+    let cmp = c >= core::SIMD_CMP_EQ && c <= core::SIMD_CMP_GE;
+    if place::in_vreg(vt) {
+        return rule == core::SR_CHOOSE || cmp && (fl || type_bytes(lt, 8) < 8 || cpu.vector == 64) || fl && (c == core::SIMD_IS_NAN || c == core::SIMD_IS_INF || c == core::SIMD_IS_FINITE || c == core::SIMD_IS_SIGN_NEG);
+    }
+    return rule == core::SR_MASK && cmp && (cpu.vector >= 32 && type_bytes(vt, 8) == 32 || cpu.vector == 64 && type_bytes(
+        vt,
+        8,
+    ) == 64);
+}
+
+const fn ext_reg_of(cpu: Cpu, t: Inst) bool {
+    let code = (t.aux & VOP_CODE) as u32;
+    if t.op != O_VOP || code != core::OP_SIMD + core::SIMD_MIN as u32 && code != core::OP_SIMD + core::SIMD_MAX as u32 || t.b != 2 {
+        return false;
+    }
+    let lt = lane_type(t.ty);
+    let nb = type_bytes(t.ty, 8);
+    let eb = type_bytes(lt, 8);
+    if !is_vec(t.ty) || !is_int(lt) {
+        return false;
+    }
+    if eb == 8 {
+        return cpu.vector >= 32 && (nb == 16 || nb == 32 || nb == 64 && cpu.vector == 64) && in_reg_of(cpu, t.ty);
+    }
+    return eb <= 4 && (nb == 16 && place::in_vreg(t.ty) || (nb == 32 && cpu.vector >= 32 || nb == 64 && cpu.vector == 64) && in_reg_of(
+        cpu,
+        t.ty,
+    ));
+}
+
+const fn idiom_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
+    if swaps_bytes(t) {
+        return place::in_vreg(t.ty) && type_bytes(t.ty, 8) == 16 && type_bytes(lane_type(t.ty), 8) >= 2;
+    }
+    if perm_reg_of(cpu, b, t) {
+        return true;
+    }
+    if looks_up_bytes(t) {
+        return tbl_reg_of(cpu, b, t);
+    }
+    if permutes_lanes(t) {
+        return cpu.vector >= 32 && b.type_of(b.pool[t.a as usize]) == t.ty && b.type_of(b.pool[(t.a + 1) as usize]) == vec_type(
+            T_I32,
+            8,
+        );
+    }
+    if counts_zeros(t) {
+        let eb = type_bytes(lane_type(t.ty), 8);
+        return (cpu.vec_bits & eb) != 0 && (place::in_vreg(t.ty) && type_bytes(t.ty, 8) == 16 || in_reg_of(cpu, t.ty) && type_bytes(
+            t.ty,
+            8,
+        ) > 16);
+    }
+    let code = (t.aux & VOP_CODE) as u32;
+    if t.op != O_VOP || t.b != 2 || !is_vec(t.ty) || code < core::OP_SIMD || code >= core::OP_CMP_LANES {
+        return false;
+    }
+    let c = (code - core::OP_SIMD) as u8;
+    if c != core::SIMD_SAT_ADD && c != core::SIMD_SAT_SUB && c != core::SIMD_ABS_DIFF {
+        return false;
+    }
+    let lt = lane_type(t.ty);
+    let nb = type_bytes(t.ty, 8);
+    return is_int(lt) && type_bytes(lt, 8) <= 2 && (nb == 16 && place::in_vreg(t.ty) || nb > 16 && in_reg_of(cpu, t.ty));
+}
+
+/// Whether `O_VOP` instruction `t` lowers purely in registers without runtime helper calls.
+pub(package) const fn vop_in_reg(cpu: Cpu, b: &Body, t: Inst) bool {
+    return ext_reg_of(cpu, t) || idiom_reg_of(cpu, b, t) || float_reg_of(cpu, b, t) || vop_reg_of(cpu, b, t);
+}
+
+/// Whether the x86-64 generator keeps `O_VOP` or vector conversion `t` for SSE/AVX lowering.
+pub(package) const fn keeps_vop(cpu: Cpu, b: &Body, _i: u32, t: Inst) bool {
+    if t.op != O_VOP {
+        return conv_reg_of(cpu, b, t);
+    }
+    if vop_reg_of(cpu, b, t) || reduce_reg_of(cpu, b, t) || ext_reg_of(cpu, t) || idiom_reg_of(cpu, b, t) || float_reg_of(
+        cpu,
+        b,
+        t,
+    ) {
+        return true;
+    }
+    let code = (t.aux & VOP_CODE) as u32;
+    if t.b == 0 || code < core::OP_SIMD || code >= core::OP_CMP_LANES {
+        return false;
+    }
+    let c = (code - core::OP_SIMD) as u8;
+    if (c == core::SIMD_LOAD_MASKED_PTR || c == core::SIMD_STORE_MASKED_PTR) && t.b == 3 {
+        let vt = b.type_of(b.pool[(t.a + 2) as usize]);
+        if cpu.vector == 64 && is_vec(vt) && in_reg_of(cpu, vt) {
+            return true;
+        }
+        let mut km: u64 = 0;
+        return is_vec(vt) && type_bytes(vt, 8) <= 32 && lv::const_of(b, b.pool[(t.a + 1) as usize], &mut km);
+    }
+    let rule = core::simd_op(c).rule;
+    if rule != core::SR_VEC {
+        return false;
+    }
+    let vt = b.type_of(b.pool[t.a as usize]);
+    let mut un = false;
+    return is_vec(vt) && type_bytes(vt, 8) >= 8 && sse_of_simd(c, lane_type(vt), (t.aux & VOP_SIGNED) != 0, &mut un) != NONE;
+}
+
+// ---- Low-level register helpers ----
+
+fn reloc_rip(cr: &mut place::Core, c: &x::Code, kind: u8, sym: u32, addend: i64) {
+    cr.rels.push(place::CRel { at: c.len() - 4, kind: kind, sym: sym, addend: addend - 4 });
+}
+
+fn copy_vec(c: &mut x::Code, nb: u32, rd: u8, rs: u8) {
+    if rd == rs {
+        return;
+    }
+    if nb == 64 {
+        c.evex_rr(0x66, 1, 0x6F, true, rd, 0, rs);
+    } else if nb == 32 {
+        c.vex_rr(0, 1, 0x28, false, true, rd, 0, rs);
+    } else {
+        c.vmov(rd, rs);
+    }
+}
+
+fn splat64_reg(c: &mut x::Code, nb: u32, r: u8, val: u64) {
+    c.mov_ri(SG1, val);
+    if nb == 64 {
+        c.evex_rr(0x66, 2, 0x7C, true, r, 0, SG1);
+    } else if nb == 32 {
+        c.vex_rr(0x66, 1, 0x6E, true, false, r, 0, SG1);
+        c.vex_rr(0x66, 2, 0x59, false, true, r, 0, r);
+    } else {
+        c.movd_to_x(8, r, SG1);
+        c.sse_rr(0x66, 0x0F6C, r, r);
+    }
+}
+
+fn op3(c: &mut x::Code, mm: u32, opc: u32, ew: bool, nb: u32, avx: bool, rd: u8, rx: u8, ry: u8, scratch: u8) {
+    if nb == 64 {
+        c.evex_rr(0x66, mm, opc, ew, rd, rx, ry);
+        return;
+    }
+    if nb == 32 || avx {
+        c.vex_rr(0x66, mm, opc, false, nb == 32, rd, rx, ry);
+        return;
+    }
+    let op = if mm == 1 {
+        0x0F00 | opc
+    } else {
+        0x0F3800 | opc
+    };
+    if rd == ry && rd != rx {
+        c.vmov(scratch, rx);
+        c.sse_rr(0x66, op, scratch, ry);
+        c.vmov(rd, scratch);
+        return;
+    }
+    if rd != rx {
+        c.vmov(rd, rx);
+    }
+    c.sse_rr(0x66, op, rd, ry);
+}
+
+fn fop(c: &mut x::Code, nb: u32, avx: bool, dd: bool, opc: u32, rd: u8, rx: u8, ry: u8, scratch: u8) {
+    let pfx = dd as u32 * 0x66;
+    if nb == 64 {
+        c.evex_rr(pfx, 1, opc, dd, rd, rx, ry);
+        return;
+    }
+    if nb == 32 || avx {
+        if opc != 0x28 || rd != ry {
+            c.vex_rr(pfx, 1, opc, false, nb == 32, rd, rx, ry);
+        }
+        return;
+    }
+    if opc == 0x28 {
+        if rd != ry {
+            c.vmov(rd, ry);
+        }
+        return;
+    }
+    if rd == ry && rd != rx {
+        c.vmov(scratch, rx);
+        c.sse_rr(pfx, 0x0F00 | opc, scratch, ry);
+        c.vmov(rd, scratch);
+        return;
+    }
+    if rd != rx {
+        c.vmov(rd, rx);
+    }
+    c.sse_rr(pfx, 0x0F00 | opc, rd, ry);
+}
+
+fn fop_cmp(c: &mut x::Code, nb: u32, avx: bool, dd: bool, imm: u32, rd: u8, rx: u8, ry: u8, scratch: u8) {
+    if nb == 64 {
+        c.evex_rr(dd as u32 * 0x66, 1, 0xC2, dd, 1, rx, ry);
+        c.byte(imm);
+        c.evex_rr(0xF3, 2, 0x38, dd, rd, 0, 1);
+        return;
+    }
+    fop(c, nb, avx, dd, 0xC2, rd, rx, ry, scratch);
+    c.byte(imm);
+}
+
+fn shuf(c: &mut x::Code, avx: bool, pfx: u32, dst: u8, src: u8, imm: u32) {
+    if avx {
+        c.vex_rr(pfx, 1, 0x70, false, false, dst, 0, src);
+    } else {
+        c.sse_rr(pfx, 0x0F70, dst, src);
+    }
+    c.byte(imm);
+}
+
+fn lane_op(c: &mut x::Code, avx: bool, op: u32, dst: u8, src: u8) {
+    if avx {
+        c.vex_rr(0x66, 1, op & 0xFF, false, false, dst, dst, src);
+    } else {
+        c.sse_rr(0x66, op, dst, src);
+    }
+}
+
+fn vshr_w(c: &mut x::Code, nb: u32, sg: bool, r: u8, sh: u8) {
+    let dg: u8 = ast::pick(sg, 4, 2);
+    if nb == 64 {
+        c.evex_rr(0x66, 1, 0x71, false, dg, r, r);
+    } else if nb == 32 {
+        c.vex_rr(0x66, 1, 0x71, false, true, dg, r, r);
+    } else {
+        c.sse_rr(0x66, 0x0F71, dg, r);
+    }
+    c.byte(sh);
+}
+
+fn lane_ext(
+    c: &mut x::Code,
+    cfg: &m::MirCfg,
+    lo: bool,
+    sg: bool,
+    lb: u32,
+    y: bool,
+    dst: u8,
+    a: u8,
+    src: u8,
+    t0: u8,
+    t1: u8,
+) {
+    if cfg.avx {
+        let (mm, base) = pmin_code(sg, lb);
+        c.vex_rr(0x66, mm, base + ast::pick(lo, 0u32, 4), false, y, dst, a, src);
+        return;
+    }
+    if dst != a {
+        c.vmov(dst, a);
+    }
+    if cfg.cpu.sse41 && lb <= 32 && !(lb == 16 && sg || lb == 8 && !sg) {
+        let base: u32 = if lb == 8 {
+            0x38
+        } else if lb == 32 && sg {
+            0x39
+        } else if lb == 16 {
+            0x3A
+        } else {
+            0x3B
+        };
+        c.sse_rr(0x66, 0x0F3800 + base + (!lo) as u32 * 4, dst, src);
+        return;
+    }
+    if lb == 16 && sg || lb == 8 && !sg {
+        let op: u32 = if lb == 16 {
+            if lo {
+                0x0FEA
+            } else {
+                0x0FEE
+            }
+        } else if lo {
+            0x0FDA
+        } else {
+            0x0FDE
+        };
+        c.sse_rr(0x66, op, dst, src);
+        return;
+    }
+    if lb == 16 {
+        if lo {
+            c.vmov(t0, dst);
+            c.sse_rr(0x66, 0x0FD9, t0, src);
+            c.sse_rr(0x66, 0x0FF9, dst, t0);
+        } else {
+            c.sse_rr(0x66, 0x0FD9, dst, src);
+            c.sse_rr(0x66, 0x0FFD, dst, src);
+        }
+        return;
+    }
+    let (hi, other) = if lo {
+        (src, dst)
+    } else {
+        (dst, src)
+    };
+    let gt: u32 = ast::pick(lb == 8, 0x0F64, 0x0F66);
+    if sg {
+        c.vmov(t0, hi);
+        c.sse_rr(0x66, gt, t0, other);
+        c.sse_rr(0x66, 0x0FEF, dst, src);
+        c.sse_rr(0x66, 0x0FDB, dst, t0);
+        c.sse_rr(0x66, 0x0FEF, dst, src);
+    } else if t0 != t1 {
+        c.vmov(t0, hi);
+        c.sse_rr(0x66, 0x0F76, t1, t1);
+        c.sse_rr(0x66, 0x0F72, 6, t1);
+        c.byte(31);
+        c.sse_rr(0x66, 0x0FEF, t0, t1);
+        c.sse_rr(0x66, 0x0FEF, t1, other);
+        c.sse_rr(0x66, gt, t0, t1);
+        c.sse_rr(0x66, 0x0FEF, dst, src);
+        c.sse_rr(0x66, 0x0FDB, dst, t0);
+        c.sse_rr(0x66, 0x0FEF, dst, src);
+    } else if dst != src {
+        c.sse_rr(0x66, 0x0F76, t0, t0);
+        c.sse_rr(0x66, 0x0F72, 6, t0);
+        c.byte(31);
+        c.sse_rr(0x66, 0x0FEF, dst, t0);
+        c.sse_rr(0x66, 0x0FEF, src, t0);
+        c.vmov(t0, hi);
+        c.sse_rr(0x66, gt, t0, other);
+        c.sse_rr(0x66, 0x0FEF, dst, src);
+        c.sse_rr(0x66, 0x0FDB, dst, t0);
+        c.sse_rr(0x66, 0x0FEF, dst, src);
+        c.sse_rr(0x66, 0x0F76, t0, t0);
+        c.sse_rr(0x66, 0x0F72, 6, t0);
+        c.byte(31);
+        c.sse_rr(0x66, 0x0FEF, dst, t0);
+        c.sse_rr(0x66, 0x0FEF, src, t0);
+    }
+}
+
+fn lane_ext8(c: &mut x::Code, lo: bool, sg: bool, y: bool, dst: u8, a: u8, b: u8, s: u8, g: u8) {
+    let mut xa = a;
+    let mut zb = b;
+    if !sg {
+        c.vex_rr(0x66, 2, 0x29, false, y, s, s, s);
+        c.vex_rr(0x66, 1, 0x73, false, y, 6, s, s);
+        c.byte(63);
+        c.vex_rr(0x66, 1, 0xEF, false, y, g, a, s);
+        c.vex_rr(0x66, 1, 0xEF, false, y, s, b, s);
+        xa = g;
+        zb = s;
+    }
+    c.vex_rr(0x66, 2, 0x37, false, y, g, xa, zb);
+    if lo {
+        c.vex_rr(0x66, 3, 0x4C, false, y, dst, a, b);
+    } else {
+        c.vex_rr(0x66, 3, 0x4C, false, y, dst, b, a);
+    }
+    c.byte((g as u32 & 15) << 4);
+}
+
+fn emit_k1_cmp(c: &mut x::Code, cc: u16, vt: u8, rx: u8, ry: u8) {
+    let lt = lane_type(vt);
+    let eb = type_bytes(lt, 8);
+    let ll = type_bytes(vt, 8) / 32;
+    if is_float(lt) {
+        let imm: u32 = if cc == C_OEQ {
+            0
+        } else if cc == C_OLT {
+            1
+        } else if cc == C_OLE {
+            2
+        } else if cc == C_OGT {
+            0x0E
+        } else if cc == C_OGE {
+            0x0D
+        } else {
+            4
+        };
+        let d = lt == T_F64;
+        c.evex_cmp_k(d as u32 * 0x66, 1, 0xC2, d, ll, 1, rx, ry);
+        c.byte(imm);
+    } else {
+        let imm: u32 = if cc == C_EQ {
+            0
+        } else if cc == C_NE {
+            4
+        } else if cc == C_SLT || cc == C_ULT {
+            1
+        } else if cc == C_SLE || cc == C_ULE {
+            2
+        } else if cc == C_SGE || cc == C_UGE {
+            5
+        } else {
+            6
+        };
+        let opc = ast::pick(eb <= 2, 0x3Fu32, 0x1Fu32) - (cc >= C_ULT) as u32;
+        c.evex_cmp_k(0x66, 3, opc, eb == 2 || eb == 8, ll, 1, rx, ry);
+        c.byte(imm);
+    }
+}
+
+fn emit_vcmp_reg(c: &mut x::Code, cfg: &m::MirCfg, cc: u16, vt: u8, rd: u8, rx0: u8, ry0: u8) {
+    let lt = lane_type(vt);
+    let eb = type_bytes(lt, 8);
+    let nb = type_bytes(vt, 8);
+    let fl = is_float(lt);
+    if nb == 64 {
+        emit_k1_cmp(c, cc, vt, rx0, ry0);
+        let m_opc = ast::pick(eb <= 2, 0x28u32, 0x38u32);
+        c.evex_rr(0xF3, 2, m_opc, eb == 2 || eb == 8, rd, 0, 1);
+        return;
+    }
+    let swap = if fl {
+        cc == C_OGT || cc == C_OGE
+    } else {
+        cc == C_SLT || cc == C_SGE || cc == C_ULT || cc == C_UGE
+    };
+    let (rx, ry) = if swap {
+        (ry0, rx0)
+    } else {
+        (rx0, ry0)
+    };
+    let imm: u32 = if cc == C_OEQ {
+        0
+    } else if cc == C_OLT || cc == C_OGT {
+        1
+    } else if cc == C_OLE || cc == C_OGE {
+        2
+    } else {
+        4
+    };
+    if cfg.avx && (nb == 32 || !fl && eb == 8 || fl) {
+        let l = nb == 32;
+        if fl {
+            c.vex_rr((lt == T_F64) as u32 * 0x66, 1, 0xC2, false, l, rd, rx, ry);
+            c.byte(imm);
+            return;
+        }
+        let sg = cc == C_SGE || cc == C_SLE;
+        if eb < 8 && (sg || cc == C_UGE || cc == C_ULE) {
+            let (em, eo) = pmin_code(sg, eb * 8);
+            c.vex_rr(0x66, em, eo, false, l, SV1, rx, ry);
+            c.vex_rr(0x66, 1, 0x74 + eb.trailing_zeros() as u32, false, l, rd, SV1, rx);
+            return;
+        }
+        let eq = cc == C_EQ || cc == C_NE;
+        let (mm, opc) = if eb == 8 {
+            (2u32, ast::pick(eq, 0x29u32, 0x37u32))
+        } else {
+            (1u32, ast::pick(eq, 0x74u32, 0x64u32) + eb.trailing_zeros() as u32)
+        };
+        if cc >= C_ULT {
+            let sb = if eb == 1 {
+                0x8080808080808080u64
+            } else if eb == 2 {
+                0x8000800080008000u64
+            } else if eb == 4 {
+                0x8000000080000000u64
+            } else {
+                0x8000000000000000u64
+            };
+            let sv_s = if rd == SV0 {
+                SV2
+            } else {
+                SV0
+            };
+            splat64_reg(c, nb, sv_s, sb);
+            c.vex_rr(0x66, 1, 0xEF, false, l, rd, sv_s, rx);
+            c.vex_rr(0x66, 1, 0xEF, false, l, sv_s, sv_s, ry);
+            c.vex_rr(0x66, mm, opc, false, l, rd, rd, sv_s);
+        } else {
+            c.vex_rr(0x66, mm, opc, false, l, rd, rx, ry);
+        }
+        if cc == C_NE || cc == C_SGE || cc == C_SLE || cc == C_UGE || cc == C_ULE {
+            c.vex_rr(0x66, 1, 0x76, false, l, SV1, SV1, SV1);
+            c.vex_rr(0x66, 1, 0xEF, false, l, rd, rd, SV1);
+        }
+        return;
+    }
+    // SSE2 / SSE4.1 (8B or 16B).
+    let mut r_y = ry;
+    if rd == ry && rd != rx {
+        c.vmov(SV2, ry);
+        r_y = SV2;
+    }
+    if fl {
+        if rd != rx {
+            c.vmov(rd, rx);
+        }
+        c.sse_rr((lt == T_F64) as u32 * 0x66, 0x0FC2, rd, r_y);
+        c.byte(imm);
+        return;
+    }
+    let sg = cc == C_SGE || cc == C_SLE;
+    if eb < 8 && (sg || cc == C_UGE || cc == C_ULE) && (cfg.avx || cfg.cpu.sse41 || eb == 1 && !sg || eb == 2 && sg) {
+        let mreg = if rd == rx {
+            SV0
+        } else {
+            rd
+        };
+        if mreg != rx {
+            c.vmov(mreg, rx);
+        }
+        lane_ext(c, cfg, true, sg, eb * 8, false, mreg, mreg, r_y, SV1, SV2);
+        let other = ast::pick(rd == rx, mreg, rx);
+        c.sse_rr(0x66, 0x0F74 + eb.trailing_zeros() as u32, rd, other);
+        return;
+    }
+    let eq = cc == C_EQ || cc == C_NE;
+    if eb == 8 {
+        if rd != rx {
+            c.vmov(rd, rx);
+        }
+        c.sse_rr(0x66, 0x0F76, rd, r_y);
+        c.sse_rr(0x66, 0x0F70, SV1, rd);
+        c.byte(0xB1);
+        c.sse_rr(0x66, 0x0FDB, rd, SV1);
+    } else {
+        let opc = 0x0F64 + eq as u32 * 0x10 + eb.trailing_zeros() as u32;
+        if cc >= C_ULT {
+            let sb = if eb == 1 {
+                0x8080808080808080u64
+            } else if eb == 2 {
+                0x8000800080008000u64
+            } else {
+                0x8000000080000000u64
+            };
+            let sv_s = if rd == SV0 {
+                SV2
+            } else {
+                SV0
+            };
+            splat64_reg(c, 16, sv_s, sb);
+            if rd != rx {
+                c.vmov(rd, rx);
+            }
+            c.sse_rr(0x66, 0x0FEF, rd, sv_s);
+            c.sse_rr(0x66, 0x0FEF, sv_s, r_y);
+            c.sse_rr(0x66, opc, rd, sv_s);
+        } else {
+            if rd != rx {
+                c.vmov(rd, rx);
+            }
+            c.sse_rr(0x66, opc, rd, r_y);
+        }
+    }
+    if cc == C_NE || cc == C_SGE || cc == C_SLE || cc == C_UGE || cc == C_ULE {
+        c.sse_rr(0x66, 0x0F76, SV1, SV1);
+        c.sse_rr(0x66, 0x0FEF, rd, SV1);
+    }
+}
+
+// ---- Individual MS_* Emitters ----
+
+fn emit_vec_bin(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) bool {
+    let rd = (ins.dst - m::FP_BASE) as u8;
+    let rx = (ins.src0 - m::FP_BASE) as u8;
+    let ry = if ins.src1 != m::NO_REG {
+        (ins.src1 - m::FP_BASE) as u8
+    } else {
+        0u8
+    };
+    let op = (ms.aux & 0xFF) as u8;
+    let lt = lane_type(ms.ty);
+    let eb = type_bytes(lt, 8);
+    let nb = type_bytes(ms.ty, 8);
+
+    // SSE3 / AVX `addsubps` / `addsubpd` (`aux == 0x100`).
+    if ms.aux == 0x100 {
+        let pfx: u32 = ast::pick(lt == T_F64, 0x66u32, 0xF2u32);
+        if cfg.avx || nb == 32 {
+            c.vex_rr(pfx, 1, 0xD0, false, nb == 32, rd, rx, ry);
+        } else {
+            if rd == ry && rd != rx {
+                c.vmov(SV0, ry);
+                c.vmov(rd, rx);
+                c.sse_rr(pfx, 0x0FD0, rd, SV0);
+            } else {
+                if rd != rx {
+                    c.vmov(rd, rx);
+                }
+                c.sse_rr(pfx, 0x0FD0, rd, ry);
+            }
+        }
+        return true;
+    }
+
+    // Immediate shift (`imm0 != NONE`) or AVX2 variable lane shift.
+    if op == O_SHL || op == O_LSHR || op == O_ASHR {
+        if ms.imm0 != NONE as u64 {
+            let opc: u32 = if eb == 2 {
+                0x71
+            } else if eb == 4 {
+                0x72
+            } else {
+                0x73
+            };
+            let dg: u8 = if op == O_SHL {
+                6
+            } else if op == O_LSHR {
+                2
+            } else {
+                4
+            };
+            if nb == 64 {
+                c.evex_rr(0x66, 1, opc, eb == 8, dg, rd, rx);
+            } else if cfg.avx || nb == 32 {
+                c.vex_rr(0x66, 1, opc, false, nb == 32, dg, rd, rx);
+            } else {
+                if rd != rx {
+                    c.vmov(rd, rx);
+                }
+                c.sse_rr(0x66, 0x0F00 | opc, dg, rd);
+            }
+            c.byte(ms.imm0 as u32 & 0xFF);
+            return true;
+        }
+        let opc: u32 = if op == O_SHL {
+            0x47
+        } else if op == O_LSHR {
+            0x45
+        } else {
+            0x46
+        };
+        c.vex_rr(0x66, 2, opc, eb == 8, nb == 32, rd, rx, ry);
+        return true;
+    }
+
+    // 32-bit high product (`O_MULHS` / `O_MULHU`, 16B/32B/64B).
+    if (op == O_MULHS || op == O_MULHU) && eb == 4 && !is_float(lt) {
+        let sg = op == O_MULHS;
+        if nb == 64 {
+            let (mm, opc) = if sg {
+                (2u32, 0x28u32)
+            } else {
+                (1u32, 0xF4u32)
+            };
+            c.evex_rr(0x66, mm, opc, true, SV0, rx, ry);
+            c.evex_rr(0x66, 1, 0x73, true, 2, SV0, SV0);
+            c.byte(32);
+            c.evex_rr(0x66, 1, 0x73, true, 2, SV1, rx);
+            c.byte(32);
+            c.evex_rr(0x66, 1, 0x73, true, 2, SV2, ry);
+            c.byte(32);
+            c.evex_rr(0x66, mm, opc, true, SV1, SV1, SV2);
+            splat64_reg(c, 64, SV2, 0xFFFFFFFF00000000);
+            c.evex_rr(0x66, 1, 0xDB, true, SV1, SV1, SV2);
+            c.evex_rr(0x66, 1, 0xEB, true, rd, SV1, SV0);
+            return true;
+        }
+        if cfg.avx {
+            let l = nb == 32;
+            let (mm, opc) = if sg {
+                (2u32, 0x28u32)
+            } else {
+                (1u32, 0xF4u32)
+            };
+            c.vex_rr(0x66, mm, opc, false, l, SV0, rx, ry);
+            c.vex_rr(0x66, 1, 0x73, false, l, 2, SV0, SV0);
+            c.byte(32);
+            c.vex_rr(0x66, 1, 0x73, false, l, 2, SV1, rx);
+            c.byte(32);
+            c.vex_rr(0x66, 1, 0x73, false, l, 2, SV2, ry);
+            c.byte(32);
+            c.vex_rr(0x66, mm, opc, false, l, SV1, SV1, SV2);
+            c.vex_rr(0x66, 3, 0x02, false, l, rd, SV0, SV1);
+            c.byte(0xAA);
+            return true;
+        }
+        let sse41 = cfg.cpu.sse41;
+        let smul = sg && sse41;
+        let mo = ast::pick(smul, 0x0F3828u32, 0x0FF4);
+        c.sse_rr(0x66, 0x0F70, SV1, rx);
+        c.byte(0xF5);
+        c.sse_rr(0x66, 0x0F70, SV2, ry);
+        c.byte(0xF5);
+        c.sse_rr(0x66, mo, SV1, SV2);
+        c.vmov(rd, rx);
+        c.sse_rr(0x66, mo, rd, ry);
+        if sse41 {
+            c.sse_rr(0x66, 0x0F70, rd, rd);
+            c.byte(0xF5);
+            c.sse_rr(0x66, 0x0F3A0E, rd, SV1);
+            c.byte(0xCC);
+        } else {
+            c.sse_rr(0x66, 0x0F70, rd, rd);
+            c.byte(0xED);
+            c.sse_rr(0x66, 0x0F70, SV1, SV1);
+            c.byte(0xED);
+            c.sse_rr(0x66, 0x0F62, rd, SV1);
+        }
+        if sg && !smul {
+            c.vmov(SV0, rx);
+            c.sse_rr(0x66, 0x0F72, 4, SV0);
+            c.byte(31);
+            c.sse_rr(0x66, 0x0FDB, SV0, ry);
+            c.sse_rr(0x66, 0x0FFA, rd, SV0);
+            c.vmov(SV0, ry);
+            c.sse_rr(0x66, 0x0F72, 4, SV0);
+            c.byte(31);
+            c.sse_rr(0x66, 0x0FDB, SV0, rx);
+            c.sse_rr(0x66, 0x0FFA, rd, SV0);
+        }
+        return true;
+    }
+
+    // 32-bit 16B integer multiply (`O_MUL`, 16B SSE2/SSE4.1/AVX2).
+    if op == O_MUL && eb == 4 && nb == 16 && !is_float(lt) {
+        if cfg.avx {
+            c.vex_rr(0x66, 2, 0x40, false, false, rd, rx, ry);
+            return true;
+        }
+        if cfg.cpu.sse41 {
+            if rd != rx {
+                c.vmov(rd, rx);
+            }
+            c.sse_rr(0x66, 0x0F3840, rd, ry);
+            return true;
+        }
+        c.sse_rr(0x66, 0x0F70, SV0, rx);
+        c.byte(0xF5);
+        let ry_hi = if (ms.aux & 0x200) != 0 {
+            ry
+        } else {
+            c.sse_rr(0x66, 0x0F70, SV1, ry);
+            c.byte(0xF5);
+            SV1
+        };
+        c.sse_rr(0x66, 0x0FF4, SV0, ry_hi);
+        if rd != rx {
+            c.vmov(rd, rx);
+        }
+        c.sse_rr(0x66, 0x0FF4, rd, ry);
+        c.sse_rr(0x66, 0x0F70, rd, rd);
+        c.byte(0xE8);
+        c.sse_rr(0x66, 0x0F70, SV0, SV0);
+        c.byte(0xE8);
+        c.sse_rr(0x66, 0x0F62, rd, SV0);
+        return true;
+    }
+
+    // 64B EVEX.512
+    if nb == 64 {
+        let w = evex_of_op(op, lt);
+        if w == NONE {
+            return false;
+        }
+        let ew = w >> 24 != 0;
+        let pfx = w >> 16 & 0xFF;
+        let mm = w >> 8 & 0xFF;
+        let opc = w & 0xFF;
+        if ins.src1 == m::NO_REG {
+            if op == O_NEG {
+                c.evex_rr(0x66, 1, 0xEF, false, SV0, SV0, SV0);
+                c.evex_rr(pfx, mm, opc, ew, rd, SV0, rx);
+            } else if op == O_NOT {
+                c.evex_rr(0x66, 3, 0x25, eb == 8, rd, rx, rx);
+                c.byte(0x33);
+            } else if op == O_FSQRT {
+                c.evex_rr(pfx, mm, opc, ew, rd, 0, rx);
+            } else {
+                splat64_reg(c, 64, SV0, ast::pick(lt == T_F64, 0x8000000000000000u64, 0x8000000080000000u64));
+                c.evex_rr(pfx, mm, opc, ew, rd, rx, SV0);
+            }
+            return true;
+        }
+        c.evex_rr(pfx, mm, opc, ew, rd, rx, ry);
+        return true;
+    }
+
+    // 32B AVX2
+    if nb == 32 {
+        let w = avx_of_op(op, lt);
+        if w == NONE {
+            return false;
+        }
+        let pfx = w >> 16;
+        let mm = w >> 8 & 0xFF;
+        let opc = w & 0xFF;
+        if ins.src1 == m::NO_REG {
+            if op == O_NEG {
+                c.vex_rr(0x66, 1, 0xEF, false, true, SV0, SV0, SV0);
+                c.vex_rr(pfx, mm, opc, false, true, rd, SV0, rx);
+            } else if op == O_NOT {
+                c.vex_rr(0x66, 1, 0x76, false, true, SV0, SV0, SV0);
+                c.vex_rr(pfx, mm, opc, false, true, rd, rx, SV0);
+            } else if op == O_FSQRT {
+                c.vex_rr(pfx, mm, opc, false, true, rd, 0, rx);
+            } else {
+                splat64_reg(c, 32, SV0, ast::pick(lt == T_F64, 0x8000000000000000u64, 0x8000000080000000u64));
+                c.vex_rr(pfx, mm, opc, false, true, rd, rx, SV0);
+            }
+            return true;
+        }
+        c.vex_rr(pfx, mm, opc, false, true, rd, rx, ry);
+        return true;
+    }
+
+    // 8B / 16B SSE2 / VEX.128
+    let mut un = false;
+    let w = sse_of_op(op, lt, &mut un);
+    if w == NONE {
+        return false;
+    }
+    let pfx = w >> 16;
+    let opc = w & 0xFFFF;
+    if op == O_NEG {
+        c.sse_rr(0x66, 0x0FEF, rd, rd);
+        c.sse_rr(pfx, opc, rd, rx);
+        return true;
+    }
+    if op == O_NOT || op == O_FNEG {
+        if op == O_NOT {
+            c.sse_rr(0x66, 0x0F76, SV0, SV0);
+        } else {
+            splat64_reg(c, 16, SV0, ast::pick(lt == T_F64, 0x8000000000000000u64, 0x8000000080000000u64));
+        }
+        if cfg.avx {
+            c.vex_rr(pfx, 1, opc & 0xFF, false, false, rd, rx, SV0);
+        } else {
+            if rd != rx {
+                c.vmov(rd, rx);
+            }
+            c.sse_rr(pfx, opc, rd, SV0);
+        }
+        return true;
+    }
+    if op == O_FSQRT {
+        if cfg.avx {
+            c.vex_rr(pfx, 1, opc & 0xFF, false, false, rd, 0, rx);
+        } else {
+            c.sse_rr(pfx, opc, rd, rx);
+        }
+        return true;
+    }
+    if cfg.avx {
+        c.vex_rr(pfx, 1, opc & 0xFF, false, false, rd, rx, ry);
+        return true;
+    }
+    if rd == ry && rd != rx {
+        let comm = op == O_ADD || op == O_MUL || op == O_FADD || op == O_FMUL || op == O_AND || op == O_OR || op == O_XOR;
+        if comm {
+            c.sse_rr(pfx, opc, rd, rx);
+        } else {
+            c.vmov(SV0, ry);
+            c.vmov(rd, rx);
+            c.sse_rr(pfx, opc, rd, SV0);
+        }
+        return true;
+    }
+    if rd != rx {
+        c.vmov(rd, rx);
+    }
+    c.sse_rr(pfx, opc, rd, ry);
+    return true;
+}
+
+fn emit_vsel(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) bool {
+    let rd = (ins.dst - m::FP_BASE) as u8;
+    let rx = (ins.src1 - m::FP_BASE) as u8;
+    let ry = (ins.base - m::FP_BASE) as u8;
+    let nb = type_bytes(ms.ty, 8);
+    let lt = lane_type(ms.ty);
+    if (ms.aux & 2) != 0 && (nb == 64 || nb == 32) {
+        let eb = type_bytes(lt, 8);
+        let ll = nb / 32;
+        let (op, w) = if is_float(lt) {
+            (0x65u32, lt == T_F64)
+        } else if eb <= 2 {
+            (0x66u32, eb == 2)
+        } else {
+            (0x64u32, eb == 8)
+        };
+        c.evex_k_rr(0x66, 2, op, w, ll, rd, ry, rx, 1, false);
+        return true;
+    }
+    if (ms.aux & 4) != 0 && (nb == 16 || nb == 32) {
+        if (rd | rx | ry) < 16 {
+            c.vex_rr(0x66, 3, 0x02, false, nb == 32, rd, ry, rx);
+            c.byte(ms.imm0 as u32);
+            return true;
+        }
+        c.mov_ri(SG0, ms.imm0);
+        c.kmov_kr(nb / 4, 1, SG0);
+        c.evex_k_rr(0x66, 2, 0x64, false, nb / 32, rd, ry, rx, 1, false);
+        return true;
+    }
+    let rm = (ins.src0 - m::FP_BASE) as u8;
+    if nb == 64 || cfg.cpu.vector == 64 && (rd | rx | ry | rm) >= 16 {
+        copy_vec(c, nb, rd, rm);
+        c.evex_k_rr(0x66, 3, 0x25, true, nb / 32, rd, rx, ry, 0, false);
+        c.byte(0xCA);
+        return true;
+    }
+    let is_lmask = (ms.aux & 1) != 0;
+    if (nb == 32 || cfg.avx) && is_lmask {
+        let opc: u32 = ast::pick(lt == T_F32, 0x4Au32, ast::pick(lt == T_F64, 0x4Bu32, 0x4Cu32));
+        c.vex_rr(0x66, 3, opc, false, nb == 32, rd, ry, rx);
+        c.byte((rm as u32 & 15) << 4);
+        return true;
+    }
+    if nb == 32 || cfg.avx {
+        c.vex_rr(0x66, 1, 0xEF, false, nb == 32, SV0, rx, ry);
+        c.vex_rr(0x66, 1, 0xDB, false, nb == 32, SV0, SV0, rm);
+        c.vex_rr(0x66, 1, 0xEF, false, nb == 32, rd, ry, SV0);
+        return true;
+    }
+    // SSE2: rd = ry ^ ((rx ^ ry) & rm)
+    c.vmov(SV0, rx);
+    c.sse_rr(0x66, 0x0FEF, SV0, ry);
+    c.sse_rr(0x66, 0x0FDB, SV0, rm);
+    if rd != ry {
+        c.vmov(rd, ry);
+    }
+    c.sse_rr(0x66, 0x0FEF, rd, SV0);
+    return true;
+}
+
+fn emit_splat(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code) bool {
+    let rd = (ins.dst - m::FP_BASE) as u8;
+    let lt = lane_type(ms.ty);
+    let eb = type_bytes(lt, 8);
+    let nb = type_bytes(ms.ty, 8);
+    let fl = is_float(lt);
+    if nb == 64 {
+        if fl {
+            c.evex_rr(0x66, 2, 0x18 + (lt == T_F64) as u32, lt == T_F64, rd, 0, (ins.src0 - m::FP_BASE) as u8);
+        } else {
+            let ops: [u32; 4] = [0x7A, 0x7B, 0x7C, 0x7C];
+            c.evex_rr(0x66, 2, ops[eb.trailing_zeros()], eb == 8, rd, 0, ins.src0 as u8);
+        }
+        return true;
+    }
+    if nb == 32 {
+        if fl {
+            c.vex_rr(0x66, 2, 0x18 + (lt == T_F64) as u32, false, true, rd, 0, (ins.src0 - m::FP_BASE) as u8);
+        } else {
+            let ops: [u32; 4] = [0x78, 0x79, 0x58, 0x59];
+            c.vex_rr(0x66, 1, 0x6E, eb == 8, false, rd, 0, ins.src0 as u8);
+            c.vex_rr(0x66, 2, ops[eb.trailing_zeros()], false, true, rd, 0, rd);
+        }
+        return true;
+    }
+    if fl {
+        let rs = (ins.src0 - m::FP_BASE) as u8;
+        if rd != rs {
+            c.vmov(rd, rs);
+        }
+        if eb == 8 {
+            c.sse_rr(0x66, 0x0F14, rd, rd);
+        } else {
+            c.sse_rr(0, 0x0FC6, rd, rd);
+            c.byte(0);
+        }
+        return true;
+    }
+    c.movd_to_x(ast::pick(eb == 8, 8u32, 4u32), rd, ins.src0 as u8);
+    if eb == 8 {
+        c.sse_rr(0x66, 0x0F6C, rd, rd);
+        return true;
+    }
+    if eb == 1 {
+        c.sse_rr(0x66, 0x0F60, rd, rd);
+    }
+    if eb <= 2 {
+        c.sse_rr(0xF2, 0x0F70, rd, rd);
+        c.byte(0);
+    }
+    c.sse_rr(0x66, 0x0F70, rd, rd);
+    c.byte(0);
+    return true;
+}
+
+fn emit_vinsert(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) bool {
+    let rd = (ins.dst - m::FP_BASE) as u8;
+    let ra = (ins.src0 - m::FP_BASE) as u8;
+    let k = ms.aux;
+    let lt = lane_type(ms.ty);
+    let eb = type_bytes(lt, 8);
+    let fl = is_float(lt);
+    if rd != ra {
+        c.vmov(rd, ra);
+    }
+    if fl {
+        let rs = (ins.src1 - m::FP_BASE) as u8;
+        if lt == T_F32 && k == 0 {
+            c.sse_rr(0xF3, 0x0F10, rd, rs);
+            return true;
+        }
+        if lt == T_F32 && cfg.cpu.sse41 {
+            c.sse_rr(0x66, 0x0F3A21, rd, rs);
+            c.byte((k << 4) as u8);
+            return true;
+        }
+        if lt == T_F64 {
+            if k == 0 {
+                c.sse_rr(0xF2, 0x0F10, rd, rs);
+            } else {
+                c.sse_rr(0x66, 0x0F14, rd, rs);
+            }
+            return true;
+        }
+        return false;
+    }
+    let rs = ins.src1 as u8;
+    if eb == 1 {
+        c.rr(0x66, 0x0F3A20, false, rd, rs, false);
+    } else if eb == 2 {
+        c.rr(0x66, 0x0FC4, false, rd, rs, false);
+    } else if eb == 4 {
+        c.rr(0x66, 0x0F3A22, false, rd, rs, false);
+    } else {
+        c.rr(0x66, 0x0F3A22, true, rd, rs, false);
+    }
+    c.byte(k & 0xFF);
+    return true;
+}
+
+fn emit_vextract(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) bool {
+    let rv = (ins.src0 - m::FP_BASE) as u8;
+    let lt = ms.ty;
+    let eb = type_bytes(lt, 8);
+    let k = ms.aux;
+    let fl = is_float(lt);
+    if fl {
+        let rd = (ins.dst - m::FP_BASE) as u8;
+        if k == 0 {
+            if rd != rv {
+                c.vmov(rd, rv);
+            }
+            return true;
+        }
+        let imm = if eb == 8 {
+            2 * k | 2 * k + 1 << 2
+        } else {
+            k
+        };
+        shuf(c, cfg.avx, 0x66, rd, rv, imm);
+        return true;
+    }
+    let rd = ins.dst as u8;
+    if eb == 2 {
+        c.rr(0x66, 0x0FC5, false, rd, rv, false);
+        c.byte(k & 0xFF);
+        return true;
+    }
+    if eb == 1 && cfg.cpu.sse41 {
+        c.rr(0x66, 0x0F3A14, false, rv, rd, false);
+        c.byte(k & 0xFF);
+        return true;
+    }
+    if k == 0 && (eb == 4 || eb == 8) {
+        c.movd_from_x(eb, rd, rv);
+        return true;
+    }
+    if cfg.cpu.sse41 && (eb == 4 || eb == 8) {
+        c.rr(0x66, 0x0F3A16, eb == 8, rv, rd, false);
+        c.byte(k & 0xFF);
+        return true;
+    }
+    let imm = if eb == 8 {
+        2 * k | 2 * k + 1 << 2
+    } else {
+        k
+    };
+    shuf(c, cfg.avx, 0x66, SV0, rv, imm);
+    c.movd_from_x(eb, rd, SV0);
+    return true;
+}
+
+fn emit_vzip(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) bool {
+    let rd = (ins.dst - m::FP_BASE) as u8;
+    let rx = (ins.src0 - m::FP_BASE) as u8;
+    let ry = (ins.src1 - m::FP_BASE) as u8;
+    let eb = type_bytes(lane_type(ms.ty), 8);
+    let nb = type_bytes(ms.ty, 8);
+    let hi = ms.aux != 0;
+    let mut opc: u32 = 0x6C;
+    if eb < 8 {
+        opc = 0x60 + eb.trailing_zeros() as u32;
+    }
+    if hi && nb != 8 {
+        opc += ast::pick(eb == 8, 1u32, 8u32);
+    }
+    if nb == 32 {
+        c.vex_rr(0x66, 3, 0x00, true, true, SV0, 0, ry);
+        c.byte(0xD8);
+        c.vex_rr(0x66, 3, 0x00, true, true, rd, 0, rx);
+        c.byte(0xD8);
+        c.vex_rr(0x66, 1, opc, false, true, rd, rd, SV0);
+        return true;
+    }
+    if cfg.avx && nb == 16 {
+        c.vex_rr(0x66, 1, opc, false, false, rd, rx, ry);
+        return true;
+    }
+    op3(c, 1, opc, false, 16, false, rd, rx, ry, SV0);
+    if hi && nb == 8 {
+        c.sse_rr(0x66, 0x0F73, 3, rd);
+        c.byte(8);
+    }
+    return true;
+}
+
+fn emit_vunzip(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) bool {
+    let rd = (ins.dst - m::FP_BASE) as u8;
+    let rx = (ins.src0 - m::FP_BASE) as u8;
+    let ry = (ins.src1 - m::FP_BASE) as u8;
+    let eb = type_bytes(lane_type(ms.ty), 8);
+    let nb = type_bytes(ms.ty, 8);
+    let odd = (ms.aux & 1) != 0;
+    let mask_v = (ms.aux & 2) != 0;
+    let sel: u32 = ast::pick(odd, 0xDD, 0x88);
+    if nb == 64 {
+        if eb == 4 {
+            c.evex_rr(0, 1, 0xC6, false, rd, rx, ry);
+            c.byte(sel);
+        } else if eb == 8 {
+            c.evex_rr(0x66, 1, 0x6C + odd as u32, true, rd, rx, ry);
+        } else {
+            let sh: u32 = ast::pick(eb == 1, 0x71, 0x72);
+            for (r, a) in [(rd, rx), (SV0, ry)] {
+                if odd {
+                    c.evex_rr(0x66, 1, sh, false, 4, r, a);
+                } else {
+                    c.evex_rr(0x66, 1, sh, false, 6, r, a);
+                    c.byte(eb * 8);
+                    c.evex_rr(0x66, 1, sh, false, 4, r, r);
+                }
+                c.byte(eb * 8);
+            }
+            c.evex_rr(0x66, 1, ast::pick(eb == 1, 0x63u32, 0x6Bu32), false, rd, rd, SV0);
+        }
+        c.evex_rr(0x66, 3, 0x00, true, rd, 0, rd);
+        c.byte(0xD8);
+        c.evex_rr(0x66, 3, 0x43, true, rd, rd, rd);
+        c.byte(0xD8);
+        return true;
+    }
+    if nb == 32 {
+        if eb == 4 {
+            c.vex_rr(0, 1, 0xC6, false, true, rd, rx, ry);
+            c.byte(sel);
+        } else if eb == 8 {
+            c.vex_rr(0x66, 1, 0x6C + odd as u32, false, true, rd, rx, ry);
+        } else if mask_v {
+            c.vex_rr(0x66, 1, ast::pick(eb == 1, 0x63u32, 0x6Bu32), false, true, rd, rx, ry);
+        } else {
+            let sh: u32 = ast::pick(eb == 1, 0x71, 0x72);
+            for (r, a) in [(SV0, ry), (rd, rx)] {
+                if odd {
+                    c.vex_rr(0x66, 1, sh, false, true, 4, r, a);
+                } else {
+                    c.vex_rr(0x66, 1, sh, false, true, 6, r, a);
+                    c.byte(eb * 8);
+                    c.vex_rr(0x66, 1, sh, false, true, 4, r, r);
+                }
+                c.byte(eb * 8);
+            }
+            c.vex_rr(0x66, 1, ast::pick(eb == 1, 0x63u32, 0x6Bu32), false, true, rd, rd, SV0);
+        }
+        c.vex_rr(0x66, 3, 0x00, true, true, rd, 0, rd);
+        c.byte(0xD8);
+        return true;
+    }
+    if eb >= 4 {
+        if cfg.avx {
+            if eb == 4 {
+                c.vex_rr(0, 1, 0xC6, false, false, rd, rx, ry);
+                c.byte(sel);
+            } else {
+                c.vex_rr(0x66, 1, 0x6C + odd as u32, false, false, rd, rx, ry);
+            }
+            return true;
+        }
+        if rd == ry && rd != rx {
+            c.vmov(SV0, ry);
+            c.vmov(rd, rx);
+            if eb == 4 {
+                c.sse_rr(0, 0x0FC6, rd, SV0);
+                c.byte(sel);
+            } else {
+                c.sse_rr(0x66, 0x0F6C + odd as u32, rd, SV0);
+            }
+            return true;
+        }
+        if rd != rx {
+            c.vmov(rd, rx);
+        }
+        if eb == 4 {
+            c.sse_rr(0, 0x0FC6, rd, ry);
+            c.byte(sel);
+        } else {
+            c.sse_rr(0x66, 0x0F6C + odd as u32, rd, ry);
+        }
+        return true;
+    }
+    if mask_v {
+        op3(c, 1, ast::pick(eb == 1, 0x63u32, 0x6Bu32), false, 16, cfg.avx, rd, rx, ry, SV0);
+        return true;
+    }
+    let sh: u32 = ast::pick(eb == 1, 0x0F71, 0x0F72);
+    c.vmov(SV0, ry);
+    if rd != rx {
+        c.vmov(rd, rx);
+    }
+    for r in [rd, SV0] {
+        if !odd {
+            c.sse_rr(0x66, sh, 6, r);
+            c.byte(eb * 8);
+        }
+        c.sse_rr(0x66, sh, 4, r);
+        c.byte(eb * 8);
+    }
+    c.sse_rr(0x66, ast::pick(eb == 1, 0x0F63u32, 0x0F6Bu32), rd, SV0);
+    return true;
+}
+
+fn emit_vconv(ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, c: &mut x::Code, cfg: &m::MirCfg) bool {
+    let rd = (ins.dst - m::FP_BASE) as u8;
+    let rx = (ins.src0 - m::FP_BASE) as u8;
+    if (ms.aux >> 25 & 1) != 0 {
+        // AVX2 3-shuffle mask narrow: `vpackssdw` + `vpacksswb` + `vpermd([0, 4, 1, 5, 0, 0, 0, 0])`.
+        let ry = (ins.src1 - m::FP_BASE) as u8;
+        c.vex_rr(0x66, 1, 0x6B, false, true, SV0, rx, ry);
+        c.vex_rr(0x66, 1, 0x63, false, true, SV0, SV0, SV0);
+        let k = cr.const_sym("__sc_tab.", [0x00000004_00000000u64, 0x00000005_00000001u64, 0u64, 0u64]);
+        c.vload(32, SV1, x::rip());
+        reloc_rip(cr, c, x::R_PC32, k, 0);
+        c.vex_rr(0x66, 2, 0x36, false, true, rd, SV1, SV0);
+        return true;
+    }
+    let op = (ms.aux & 0xFF) as u8;
+    let cv_aux = (ms.aux >> 8 & 0xFFFF) as u16;
+    let is_lmask = (ms.aux >> 24 & 1) != 0;
+    let fb = type_bytes(lane_type(ms.src_ty), 8);
+    let tb = type_bytes(lane_type(ms.ty), 8);
+    let lg = fb.trailing_zeros() as u32;
+    let is_ymm = type_bytes(ms.ty, 8) == 32 || type_bytes(ms.src_ty, 8) == 32;
+    if is_ymm {
+        if op == O_SEXT || op == O_ZEXT {
+            let z: u32 = ast::pick(op == O_ZEXT, 0x10, 0);
+            let w: u32 = if fb == 1 {
+                ast::pick(tb == 4, 0x21u32, 0x20u32)
+            } else if fb == 2 {
+                0x23
+            } else {
+                0x25
+            };
+            c.vex_rr(0x66, 2, w + z, false, true, rd, 0, rx);
+        } else if op == O_TRUNC {
+            if fb == 8 {
+                c.vex_rr(0x66, 1, 0x70, false, true, rd, 0, rx);
+                c.byte(0x08);
+            } else if is_lmask {
+                c.vex_rr(0x66, 1, ast::pick(fb == 2, 0x63u32, 0x6Bu32), false, true, rd, rx, rx);
+            } else {
+                let sh: u32 = ast::pick(fb == 2, 0x71, 0x72);
+                c.vex_rr(0x66, 1, sh, false, true, 6, rd, rx);
+                c.byte(tb * 8);
+                c.vex_rr(0x66, 1, sh, false, true, 4, rd, rd);
+                c.byte(tb * 8);
+                c.vex_rr(0x66, 1, ast::pick(fb == 2, 0x63u32, 0x6Bu32), false, true, rd, rd, rd);
+            }
+            c.vex_rr(0x66, 3, 0x00, true, true, rd, 0, rd);
+            c.byte(0x08);
+        } else if op == O_SITOFP {
+            c.vex_rr(0, 1, 0x5B, false, true, rd, 0, rx);
+        } else if op == O_FPEXT {
+            c.vex_rr(0, 1, 0x5A, false, true, rd, 0, rx);
+        } else if op == O_FPTRUNC {
+            c.vex_rr(0x66, 1, 0x5A, false, true, rd, 0, rx);
+        } else {
+            c.vex_rr(0xF3, 1, 0x5B, false, true, rd, 0, rx);
+            if cv_aux != CV_UNCHECKED {
+                c.mov_ri(SG1, 0x4F000000);
+                c.movd_to_x(4, SV0, SG1);
+                c.vex_rr(0x66, 2, 0x58, false, true, SV0, 0, SV0);
+                c.vex_rr(0, 1, 0xC2, false, true, SV0, SV0, rx);
+                c.byte(2);
+                c.vex_rr(0, 1, 0x57, false, true, rd, rd, SV0);
+                c.vex_rr(0, 1, 0xC2, false, true, SV0, rx, rx);
+                c.byte(7);
+                c.vex_rr(0, 1, 0x54, false, true, rd, rd, SV0);
+            }
+        }
+        return true;
+    }
+    if op == O_SEXT && is_lmask {
+        if rd != rx {
+            c.vmov(rd, rx);
+        }
+        c.sse_rr(0x66, 0x0F60 + lg, rd, rd);
+    } else if (op == O_SEXT || op == O_ZEXT) && cfg.cpu.sse41 {
+        let base: u32 = if fb == 1 {
+            0x20 + tb.trailing_zeros() as u32 - 1
+        } else if fb == 2 {
+            0x23 + tb.trailing_zeros() as u32 - 2
+        } else {
+            0x25
+        };
+        let z: u32 = ast::pick(op == O_ZEXT, 0x10, 0);
+        c.sse_rr(0x66, 0x0F3800 + base + z, rd, rx);
+    } else if op == O_SEXT || op == O_ZEXT {
+        c.sse_rr(0x66, 0x0FEF, SV0, SV0);
+        if op == O_SEXT {
+            c.sse_rr(0x66, 0x0F64 + lg, SV0, rx);
+        }
+        if rd != rx {
+            c.vmov(rd, rx);
+        }
+        c.sse_rr(0x66, 0x0F60 + lg, rd, SV0);
+    } else if op == O_TRUNC && fb == 8 {
+        c.sse_rr(0x66, 0x0F70, rd, rx);
+        c.byte(0x08);
+    } else if op == O_TRUNC && is_lmask {
+        op3(c, 1, ast::pick(tb == 1, 0x63u32, 0x6Bu32), false, 16, cfg.avx, rd, rx, rx, SV0);
+    } else if op == O_TRUNC {
+        let sh: u32 = ast::pick(fb == 2, 0x0F71, 0x0F72);
+        if rd != rx {
+            c.vmov(rd, rx);
+        }
+        c.sse_rr(0x66, sh, 6, rd);
+        c.byte(tb * 8);
+        c.sse_rr(0x66, sh, 4, rd);
+        c.byte(tb * 8);
+        c.sse_rr(0x66, ast::pick(fb == 2, 0x0F63u32, 0x0F6Bu32), rd, rd);
+    } else if op == O_SITOFP {
+        c.sse_rr(0, 0x0F5B, rd, rx);
+    } else if op == O_FPEXT {
+        c.sse_rr(0, 0x0F5A, rd, rx);
+    } else if op == O_FPTRUNC {
+        c.sse_rr(0x66, 0x0F5A, rd, rx);
+    } else {
+        c.sse_rr(0xF3, 0x0F5B, rd, rx);
+        if cv_aux != CV_UNCHECKED {
+            c.mov_ri(SG1, 0x4F000000);
+            c.movd_to_x(4, SV0, SG1);
+            c.sse_rr(0x66, 0x0F70, SV0, SV0);
+            c.byte(0);
+            c.sse_rr(0, 0x0FC2, SV0, rx);
+            c.byte(2);
+            c.sse_rr(0x66, 0x0FEF, rd, SV0);
+            c.vmov(SV0, rx);
+            c.sse_rr(0, 0x0FC2, SV0, SV0);
+            c.byte(7);
+            c.sse_rr(0x66, 0x0FDB, rd, SV0);
+        }
+    }
+    return true;
+}
+
+fn emit_vsumw(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) bool {
+    let rd = (ins.dst - m::FP_BASE) as u8;
+    let nb = type_bytes(ms.ty, 8);
+    let zero_acc = (ms.aux & 1) != 0;
+    let has_diff = (ms.aux & 2) != 0;
+    if has_diff {
+        let rx = (ins.src1 - m::FP_BASE) as u8;
+        let ry = (ins.base - m::FP_BASE) as u8;
+        let rs = ast::pick(zero_acc, rd, SV0);
+        op3(c, 1, 0xF6, false, nb, cfg.avx, rs, rx, ry, SV1);
+        if !zero_acc {
+            let ra = (ins.src0 - m::FP_BASE) as u8;
+            op3(c, 1, 0xD4, true, nb, cfg.avx, rd, ra, SV0, SV1);
+        }
+        return true;
+    }
+    let rb = (ins.src1 - m::FP_BASE) as u8;
+    let rs = ast::pick(zero_acc, rd, SV0);
+    let rz = ast::pick(rs == rb, SV1, rs);
+    op3(c, 1, 0xEF, false, nb, cfg.avx, rz, rz, rz, SV2);
+    op3(c, 1, 0xF6, false, nb, cfg.avx, rs, rz, rb, SV2);
+    if !zero_acc {
+        let ra = (ins.src0 - m::FP_BASE) as u8;
+        op3(c, 1, 0xD4, true, nb, cfg.avx, rd, ra, SV0, SV1);
+    }
+    return true;
+}
+
+fn emit_vmulw(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) bool {
+    let rd = (ins.dst - m::FP_BASE) as u8;
+    let rx = (ins.src0 - m::FP_BASE) as u8;
+    let ry = (ins.src1 - m::FP_BASE) as u8;
+    let nb = type_bytes(ms.ty, 8);
+    let sg = (ms.aux & MULW_SIGNED as u32) != 0;
+    let hi = (ms.aux & MULW_HIGH as u32) != 0;
+    for k in 0..2usize {
+        let src = ast::pick(k == 0, rx, ry);
+        let dst = ast::pick(k == 0, SV0, SV1);
+        if nb == 16 {
+            c.sse_rr(0x66, 0x0F70, dst, src);
+            c.byte(ast::pick(hi, 0xFAu32, 0x50u32));
+            continue;
+        }
+        let mut from = src;
+        if hi && nb == 32 {
+            c.vex_rr(0x66, 3, 0x39, false, true, src, 0, dst);
+            c.byte(1);
+            from = dst;
+        } else if hi {
+            c.evex_rr(0x66, 3, 0x3B, true, src, 0, dst);
+            c.byte(1);
+            from = dst;
+        }
+        if nb == 32 {
+            c.vex_rr(0x66, 2, 0x35, false, true, dst, 0, from);
+        } else {
+            c.evex_rr(0x66, 2, 0x35, false, dst, 0, from);
+        }
+    }
+    op3(c, ast::pick(sg, 2u32, 1u32), ast::pick(sg, 0x28u32, 0xF4u32), true, nb, cfg.avx, rd, SV0, SV1, SV2);
+    return true;
+}
+
+fn emit_vdot(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) bool {
+    let rd = (ins.dst - m::FP_BASE) as u8;
+    let ra = if ins.src0 != m::NO_REG {
+        (ins.src0 - m::FP_BASE) as u8
+    } else {
+        0u8
+    };
+    let rb = (ins.src1 - m::FP_BASE) as u8;
+    let rc = (ins.base - m::FP_BASE) as u8;
+    let nb = type_bytes(ms.ty, 8);
+    let eb = type_bytes(lane_type(ms.src_ty), 8);
+    let sg = (ms.aux & 1) != 0;
+    let zero_acc = (ms.aux & 2) != 0;
+    let mode = ms.aux >> 8 & 3; // 0=general, 1=vnni(rb=u,rc=s), 2=maddubsw(rb=u,rc=s)
+    if eb == 2 {
+        if zero_acc {
+            op3(c, 1, 0xF5, false, nb, cfg.avx, rd, rb, rc, SV0);
+        } else {
+            op3(c, 1, 0xF5, false, nb, cfg.avx, SV0, rb, rc, SV1);
+            op3(c, 1, 0xFE, false, nb, cfg.avx, rd, ra, SV0, SV1);
+        }
+        return true;
+    }
+    if mode == 1 {
+        copy_vec(c, nb, rd, ra);
+        c.evex_r(0x66, 2, 0x50, false, nb / 32, rd, rb, rc);
+        return true;
+    }
+    if mode == 2 {
+        op3(c, 2, 0x04, false, nb, cfg.avx, SV0, rb, rc, SV2);
+        if nb == 64 {
+            c.vones(64, SV1);
+        } else {
+            op3(c, 1, 0x75, false, nb, cfg.avx, SV1, SV1, SV1, SV2);
+        }
+        vshr_w(c, nb, false, SV1, 15);
+        if zero_acc {
+            op3(c, 1, 0xF5, false, nb, cfg.avx, rd, SV0, SV1, SV2);
+        } else {
+            op3(c, 1, 0xF5, false, nb, cfg.avx, SV0, SV0, SV1, SV2);
+            op3(c, 1, 0xFE, false, nb, cfg.avx, rd, ra, SV0, SV2);
+        }
+        return true;
+    }
+    op3(c, 1, 0x60, false, nb, cfg.avx, SV0, rb, rb, SV2);
+    vshr_w(c, nb, sg, SV0, 8);
+    op3(c, 1, 0x60, false, nb, cfg.avx, SV1, rc, rc, SV2);
+    vshr_w(c, nb, sg, SV1, 8);
+    op3(c, 1, 0xF5, false, nb, cfg.avx, SV0, SV0, SV1, SV2);
+    op3(c, 1, 0x68, false, nb, cfg.avx, SV1, rb, rb, SV2);
+    vshr_w(c, nb, sg, SV1, 8);
+    op3(c, 1, 0x68, false, nb, cfg.avx, SV2, rc, rc, SV1);
+    vshr_w(c, nb, sg, SV2, 8);
+    op3(c, 1, 0xF5, false, nb, cfg.avx, SV1, SV1, SV2, SV0);
+    if nb <= 32 {
+        op3(c, 2, 0x02, false, nb, cfg.avx, SV0, SV0, SV1, SV2);
+    } else {
+        c.evex_rr(0, 1, 0xC6, false, SV2, SV0, SV1);
+        c.byte(0x88);
+        c.evex_rr(0, 1, 0xC6, false, SV0, SV0, SV1);
+        c.byte(0xDD);
+        op3(c, 1, 0xFE, false, nb, cfg.avx, SV0, SV0, SV2, SV1);
+    }
+    if zero_acc {
+        copy_vec(c, nb, rd, SV0);
+    } else {
+        op3(c, 1, 0xFE, false, nb, cfg.avx, rd, ra, SV0, SV2);
+    }
+    return true;
+}
+
+fn emit_vop_mask(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) bool {
+    let rd = ins.dst as u8;
+    let rx = (ins.src0 - m::FP_BASE) as u8;
+    let ry = if ins.src1 != m::NO_REG {
+        (ins.src1 - m::FP_BASE) as u8
+    } else {
+        0u8
+    };
+    let cc = (ms.aux & 0xFF) as u8;
+    let sg = (ms.aux >> 8 & 1) != 0;
+    let vt = ms.src_ty;
+    let lt = lane_type(vt);
+    let eb = type_bytes(lt, 8);
+    let nb = type_bytes(vt, 8);
+    let fl = is_float(lt);
+    if nb == 64 || nb == 16 && cfg.cpu.vector == 64 && !fl && eb == 8 {
+        emit_k1_cmp(c, simd_cond(cc, sg, fl), vt, rx, ry);
+        c.kmov_rk(lanes(vt), rd, 1);
+        return true;
+    }
+    if nb == 32 {
+        emit_vcmp_reg(c, cfg, simd_cond(cc, sg, fl), vt, SV0, rx, ry);
+        if eb == 2 {
+            c.vex_rr(0x66, 3, 0x39, false, true, SV0, 0, SV1);
+            c.byte(1);
+            c.vex_rr(0x66, 1, 0x63, false, false, SV0, SV0, SV1);
+            c.vex_rr(0x66, 1, 0xD7, false, false, rd, 0, SV0);
+        } else if eb == 1 {
+            c.vex_rr(0x66, 1, 0xD7, false, true, rd, 0, SV0);
+        } else {
+            c.vex_rr(ast::pick(eb == 8, 0x66u32, 0u32), 1, 0x50, false, true, rd, 0, SV0);
+        }
+        return true;
+    }
+    let pd = (lt == T_F64) as u32 * 0x66;
+    let mut mreg = SV0;
+    if cc == core::SIMD_IS_SIGN_NEG {
+        mreg = rx;
+    } else if cc >= core::SIMD_CMP_EQ && cc <= core::SIMD_CMP_GE {
+        emit_vcmp_reg(c, cfg, simd_cond(cc, sg, fl), vt, SV0, rx, ry);
+    } else if cc == core::SIMD_IS_NAN {
+        c.vmov(SV0, rx);
+        c.sse_rr(pd, 0x0FC2, SV0, rx);
+        c.byte(3);
+    } else {
+        let (ab, ib) = if pd != 0 {
+            (0x7FFFFFFFFFFFFFFFu64, 0x7FF0000000000000u64)
+        } else {
+            (0x7FFFFFFF7FFFFFFFu64, 0x7F8000007F800000u64)
+        };
+        c.vmov(SV0, rx);
+        splat64_reg(c, 16, SV1, ab);
+        c.sse_rr(0, 0x0F54, SV0, SV1);
+        splat64_reg(c, 16, SV1, ib);
+        c.sse_rr(pd, 0x0FC2, SV0, SV1);
+        c.byte(ast::pick(cc == core::SIMD_IS_FINITE, 1u32, 0u32));
+    }
+    if eb == 2 {
+        c.vmov(SV1, mreg);
+        c.sse_rr(0x66, 0x0F63, SV1, SV1);
+        c.rr(0x66, 0x0FD7, false, rd, SV1, false);
+    } else if eb == 1 {
+        c.rr(0x66, 0x0FD7, false, rd, mreg, false);
+    } else {
+        c.rr(ast::pick(eb == 8, 0x66u32, 0u32), 0x0F50, false, rd, mreg, false);
+    }
+    let n = nb / eb;
+    let all = if eb == 2 {
+        8u32
+    } else {
+        16 / eb
+    };
+    if n < all {
+        c.alu_ri(x::AND, 4, rd, ((1u32 << n) - 1) as i32);
+    }
+    return true;
+}
+
+fn emit_vop_choose(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code) bool {
+    let rd = (ins.dst - m::FP_BASE) as u8;
+    let rm = ins.src0 as u8;
+    let rx = (ins.src1 - m::FP_BASE) as u8;
+    let ry = (ins.base - m::FP_BASE) as u8;
+    let eb = type_bytes(lane_type(ms.ty), 8);
+    c.movd_to_x(4, SV0, rm);
+    if eb == 1 {
+        c.sse_rr(0x66, 0x0F60, SV0, SV0);
+        c.sse_rr(0x66, 0x0F61, SV0, SV0);
+        c.sse_rr(0x66, 0x0F70, SV0, SV0);
+        c.byte(0x50);
+    } else if eb == 2 {
+        c.sse_rr(0xF2, 0x0F70, SV0, SV0);
+        c.byte(0);
+        c.sse_rr(0x66, 0x0F70, SV0, SV0);
+        c.byte(0);
+    } else {
+        c.sse_rr(0x66, 0x0F70, SV0, SV0);
+        c.byte(0);
+    }
+    let (w0, w1) = if eb == 8 {
+        (1u64, 2u64)
+    } else if eb == 4 {
+        (0x0000000200000001u64, 0x0000000800000004u64)
+    } else if eb == 2 {
+        (0x0008000400020001u64, 0x0080004000200010u64)
+    } else {
+        (0x8040201008040201u64, 0x8040201008040201u64)
+    };
+    c.mov_ri(SG1, w0);
+    c.movd_to_x(8, SV1, SG1);
+    c.mov_ri(SG1, w1);
+    c.movd_to_x(8, SV2, SG1);
+    c.sse_rr(0x66, 0x0F6C, SV1, SV2);
+    c.sse_rr(0x66, 0x0FDB, SV0, SV1);
+    let k = if eb == 8 {
+        2u32
+    } else {
+        eb.trailing_zeros() as u32
+    };
+    c.sse_rr(0x66, 0x0F74 + k, SV0, SV1);
+    if eb == 8 {
+        c.sse_rr(0x66, 0x0F70, SV0, SV0);
+        c.byte(0xA0);
+    }
+    c.vmov(SV1, rx);
+    c.sse_rr(0x66, 0x0FEF, SV1, ry);
+    c.sse_rr(0x66, 0x0FDB, SV1, SV0);
+    if rd != ry {
+        c.vmov(rd, ry);
+    }
+    c.sse_rr(0x66, 0x0FEF, rd, SV1);
+    return true;
+}
+
+fn emit_vop_reduce(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) bool {
+    let mut cur = (ins.src0 - m::FP_BASE) as u8;
+    let cc = (ms.aux & 0xFF) as u8;
+    let sg = (ms.aux >> 8 & 1) != 0;
+    let vt = ms.src_ty;
+    let lt = lane_type(vt);
+    let lb = type_bits(lt, 8);
+    let mut nb = type_bytes(vt, 8);
+    let ext = cc == core::SIMD_REDUCE_MIN || cc == core::SIMD_REDUCE_MAX;
+    let lo = cc == core::SIMD_REDUCE_MIN;
+    while nb > 16 {
+        if nb == 64 {
+            c.evex_rr(0x66, 3, 0x1B, true, cur, 0, SV1);
+        } else {
+            c.vex_rr(0x66, 3, 0x19, false, true, cur, 0, SV1);
+        }
+        c.byte(1);
+        nb /= 2;
+        if is_float(lt) {
+            fop(c, nb, cfg.avx, lt == T_F64, 0x58, SV0, cur, SV1, SV2);
+        } else if ext && lb == 64 {
+            if cfg.cpu.vector == 64 {
+                let op = ast::pick(sg, 0x39u32, 0x3Bu32) + ast::pick(lo, 0u32, 4u32);
+                c.evex_rr(0x66, 2, op, true, SV0, cur, SV1);
+            } else {
+                lane_ext8(c, lo, sg, nb == 32, SV0, cur, SV1, SV2, SV0);
+            }
+        } else if ext {
+            lane_ext(c, cfg, lo, sg, lb, nb == 32, SV0, cur, SV1, SV2, SV2);
+        } else {
+            c.vex_rr(0x66, 1, reduce_op(cc, lb) & 0xFF, false, nb == 32, SV0, cur, SV1);
+        }
+        cur = SV0;
+    }
+    if is_float(lt) {
+        let dd = lt == T_F64;
+        let rd = (ins.dst - m::FP_BASE) as u8;
+        shuf(c, cfg.avx, 0x66, SV1, cur, 0x4E);
+        fop(c, 16, cfg.avx, dd, 0x58, SV2, cur, SV1, SV0);
+        if !dd {
+            shuf(c, cfg.avx, 0x66, SV1, SV2, 0x55);
+            fop(c, 16, cfg.avx, dd, 0x58, SV2, SV2, SV1, SV0);
+        }
+        if rd != SV2 {
+            c.vmov(rd, SV2);
+        }
+        return true;
+    }
+    let rd = ins.dst as u8;
+    if ext && lb == 64 {
+        c.movd_from_x(8, rd, cur);
+        shuf(c, cfg.avx, 0x66, SV1, cur, 0x4E);
+        c.movd_from_x(8, SG0, SV1);
+        c.alu_rr(x::CMP, 8, SG0, rd);
+        let below = ast::pick(sg, x::CC_L, x::CC_B);
+        let above = ast::pick(sg, x::CC_G, x::CC_A);
+        c.cmov(ast::pick(lo, below, above), 8, rd, SG0);
+        return true;
+    }
+    if lb == 8 && (cc == core::SIMD_REDUCE_ADD || cc == core::SIMD_REDUCE_ADD_TREE) {
+        lane_op(c, cfg.avx, 0x0FEF, SV1, SV1);
+        lane_op(c, cfg.avx, 0x0FF6, SV1, cur);
+        shuf(c, cfg.avx, 0x66, SV0, SV1, 0x4E);
+        lane_op(c, cfg.avx, 0x0FFE, SV0, SV1);
+        c.movd_from_x(4, rd, SV0);
+        return true;
+    }
+    let op = reduce_op(cc, lb);
+    if ext {
+        shuf(c, cfg.avx, 0x66, SV1, cur, 0x4E);
+        lane_ext(c, cfg, lo, sg, lb, false, SV0, SV1, cur, SV2, SV2);
+    } else if cfg.avx {
+        shuf(c, cfg.avx, 0x66, SV1, cur, 0x4E);
+        c.vex_rr(0x66, 1, op & 0xFF, false, false, SV0, SV1, cur);
+    } else if cur != SV0 {
+        shuf(c, cfg.avx, 0x66, SV0, cur, 0x4E);
+        c.sse_rr(0x66, op, SV0, cur);
+    } else {
+        shuf(c, cfg.avx, 0x66, SV1, cur, 0x4E);
+        c.vmov(SV0, SV1);
+        c.sse_rr(0x66, op, SV0, cur);
+    }
+    if lb <= 32 {
+        shuf(c, cfg.avx, 0x66, SV1, SV0, 0xB1);
+        if ext {
+            lane_ext(c, cfg, lo, sg, lb, false, SV0, SV0, SV1, SV2, SV2);
+        } else {
+            lane_op(c, cfg.avx, op, SV0, SV1);
+        }
+    }
+    if lb <= 16 {
+        shuf(c, cfg.avx, 0xF2, SV1, SV0, 0xB1);
+        if ext {
+            lane_ext(c, cfg, lo, sg, lb, false, SV0, SV0, SV1, SV2, SV2);
+        } else {
+            lane_op(c, cfg.avx, op, SV0, SV1);
+        }
+    }
+    if lb == 8 {
+        if cfg.avx {
+            c.vex_rr(0x66, 1, 0x71, false, false, 2, SV1, SV0);
+        } else {
+            c.vmov(SV1, SV0);
+            c.sse_rr(0x66, 0x0F71, 2, SV1);
+        }
+        c.byte(8);
+        if ext {
+            lane_ext(c, cfg, lo, sg, lb, false, SV0, SV0, SV1, SV2, SV2);
+        } else {
+            lane_op(c, cfg.avx, op, SV0, SV1);
+        }
+    }
+    c.movd_from_x(ast::pick(lb == 64, 8u32, 4), rd, SV0);
+    return true;
+}
+
+fn emit_vop_half(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code) bool {
+    let rd = (ins.dst - m::FP_BASE) as u8;
+    let rx = (ins.src0 - m::FP_BASE) as u8;
+    let cc = (ms.aux & 0xFF) as u8;
+    if cc == core::SIMD_CONCAT {
+        let ry = (ins.src1 - m::FP_BASE) as u8;
+        c.vex_rr(0x66, 3, 0x18, false, true, rd, rx, ry);
+        c.byte(1);
+    } else if cc == core::SIMD_HIGH_HALF {
+        c.vex_rr(0x66, 3, 0x19, false, true, rx, 0, rd);
+        c.byte(1);
+    } else if rd != rx {
+        c.vmov(rd, rx);
+    }
+    return true;
+}
+
+fn emit_vop_idiom(
+    mf: &m::MirFn,
+    ms: &m::MirSimd,
+    ins: &m::MInst,
+    cr: &mut place::Core,
+    c: &mut x::Code,
+    cfg: &m::MirCfg,
+) bool {
+    let rd = (ins.dst - m::FP_BASE) as u8;
+    let rx = (ins.src0 - m::FP_BASE) as u8;
+    let ry = if ins.src1 != m::NO_REG {
+        (ins.src1 - m::FP_BASE) as u8
+    } else {
+        0u8
+    };
+    let cc = (ms.aux & 0xFF) as u8;
+    let sg = (ms.aux >> 8 & 1) != 0;
+    let sub_k = ms.aux >> 16 & 0xFF;
+    let lt = lane_type(ms.ty);
+    let eb = type_bytes(lt, 8);
+    let nb = type_bytes(ms.ty, 8);
+
+    // 1: bswap (`swaps_bytes`)
+    if sub_k == 1 {
+        if eb == 2 {
+            if rd != rx {
+                c.vmov(rd, rx);
+            }
+        } else {
+            let imm = ast::pick(eb == 4, 0xB1u8, 0x1B);
+            c.sse_rr(0xF2, 0x0F70, rd, rx);
+            c.byte(imm);
+            c.sse_rr(0xF3, 0x0F70, rd, rd);
+            c.byte(imm);
+        }
+        c.vmov(SV0, rd);
+        c.sse_rr(0x66, 0x0F71, 6, rd);
+        c.byte(8);
+        c.sse_rr(0x66, 0x0F71, 2, SV0);
+        c.byte(8);
+        c.sse_rr(0x66, 0x0FEB, rd, SV0);
+        return true;
+    }
+    // 2: clz (AVX-512CD vplzcntd/q)
+    if sub_k == 2 {
+        let ll = ast::pick(nb == 16, 0u32, ast::pick(nb == 32, 1u32, 2u32));
+        c.evex_r(0x66, 2, 0x44, eb == 8, ll, rd, 0, rx);
+        return true;
+    }
+    // 3: vpermd (AVX2 permutes_lanes)
+    if sub_k == 3 {
+        c.vex_rr(0x66, 2, 0x36, false, true, rd, ry, rx);
+        return true;
+    }
+    // 4: shuffle_bytes (`looks_up_bytes`, PSHUFB)
+    if sub_k == 4 {
+        let small = sg;
+        let mut ri = ry;
+        if !small {
+            c.mov_ri(SG1, 0x70707070);
+            c.movd_to_x(4, SV0, SG1);
+            c.sse_rr(0x66, 0x0F70, SV0, SV0);
+            c.byte(0);
+            c.sse_rr(0x66, 0x0FDC, SV0, ry);
+            ri = SV0;
+        }
+        op3(c, 2, 0x00, false, nb, cfg.avx, rd, rx, ri, SV1);
+        return true;
+    }
+    // 5: perm (PK_DUP / PK_ROT / PK_REV / PK_ZIP / PK_TBL1 / PK_TBL2)
+    if sub_k == 5 {
+        let pk = (ms.aux >> 24 & 0xFF) as u8;
+        let parg = ms.imm0 as u32;
+        if pk == lv::PK_DUP {
+            if eb == 4 || eb == 8 {
+                c.sse_rr(0x66, 0x0F70, rd, rx);
+                c.byte(ast::pick(eb == 4, (parg * 0x55) as u8, (parg * 0xAA + 0x44) as u8));
+            } else if eb == 2 && nb == 16 {
+                let hi = parg >= 4;
+                let k = parg - ast::pick(hi, 4u32, 0u32);
+                c.sse_rr(ast::pick(hi, 0xF3u8, 0xF2u8), 0x0F70, rd, rx);
+                c.byte((k * 0x55) as u8);
+                c.sse_rr(0x66, 0x0F70, rd, rd);
+                c.byte(ast::pick(hi, 0xAAu8, 0x00u8));
+            }
+            return true;
+        }
+        if pk == lv::PK_ROT {
+            let sb = parg;
+            let ry_v = if ins.src1 == m::NO_REG {
+                rx
+            } else {
+                ry
+            };
+            if nb == 32 {
+                c.vex_rr(0x66, 3, 0x46, false, true, SV0, rx, ry_v);
+                c.byte(0x21);
+                if sb <= 16 {
+                    c.vex_rr(0x66, 3, 0x0F, false, true, rd, SV0, rx);
+                    c.byte(sb as u8);
+                } else {
+                    c.vex_rr(0x66, 3, 0x0F, false, true, rd, ry_v, SV0);
+                    c.byte((sb - 16) as u8);
+                }
+                return true;
+            }
+            c.vmov(SV0, ry_v);
+            if nb == 16 && cfg.cpu.sse41 {
+                c.sse_rr(0x66, 0x0F3A0F, SV0, rx);
+                c.byte(sb as u8);
+            } else {
+                c.vmov(SV1, rx);
+                if nb == 16 {
+                    c.sse_rr(0x66, 0x0F73, 7, SV0);
+                    c.byte((16 - sb) as u8);
+                    c.sse_rr(0x66, 0x0F73, 3, SV1);
+                    c.byte(sb as u8);
+                } else {
+                    c.sse_rr(0x66, 0x0F73, 6, SV0);
+                    c.byte((8 * (8 - sb)) as u8);
+                    c.sse_rr(0x66, 0x0F73, 2, SV1);
+                    c.byte((8 * sb) as u8);
+                }
+                c.sse_rr(0x66, 0x0FEB, SV0, SV1);
+            }
+            if rd != SV0 {
+                c.vmov(rd, SV0);
+            }
+            return true;
+        }
+        if pk == lv::PK_REV && ms.w_len == 0 {
+            let f = parg as u8;
+            let mut src = rx;
+            if eb == 2 && (f & lv::PERM_REV8) != 0 {
+                c.sse_rr(0xF2, 0x0F70, rd, src);
+                c.byte(0x1B);
+                c.sse_rr(0xF3, 0x0F70, rd, rd);
+                c.byte(0x1B);
+                if (f & lv::PERM_SWAP8) == 0 {
+                    return true;
+                }
+                src = rd;
+            }
+            c.sse_rr(0x66, 0x0F70, rd, src);
+            c.byte(
+                if eb == 4 && f == lv::PERM_REV8 {
+                    0xB1u8
+                } else if eb == 4 && f != lv::PERM_SWAP8 {
+                    0x1Bu8
+                } else {
+                    0x4Eu8
+                },
+            );
+            return true;
+        }
+        if pk == lv::PK_TBL1 && ms.w_len == 0 {
+            c.sse_rr(0x66, 0x0F70, rd, rx);
+            c.byte(parg as u8);
+            return true;
+        }
+        // PSHUFB 1-operand (`w_len == 2`) or 2-operand (`w_len == 4`) constant byte table(s).
+        let wl = ms.w_lo as usize;
+        if ms.w_len == 2 {
+            let k = cr.const_sym("__sc_tab.", [mf.imm_pool[wl] as u64, mf.imm_pool[wl + 1] as u64]);
+            if rd != rx {
+                c.vmov(rd, rx);
+            }
+            c.rm(0x66, 0x0F3800, false, rd, x::rip(), false);
+            reloc_rip(cr, c, x::R_PC32, k, 0);
+            return true;
+        }
+        if ms.w_len == 4 || ms.w_len == 6 {
+            let k0 = cr.const_sym("__sc_tab.", [mf.imm_pool[wl] as u64, mf.imm_pool[wl + 1] as u64]);
+            let k1 = cr.const_sym("__sc_tab.", [mf.imm_pool[wl + 2] as u64, mf.imm_pool[wl + 3] as u64]);
+            c.vmov(SV0, rx);
+            c.rm(0x66, 0x0F3800, false, SV0, x::rip(), false);
+            reloc_rip(cr, c, x::R_PC32, k0, 0);
+            c.vmov(SV1, ry);
+            c.rm(0x66, 0x0F3800, false, SV1, x::rip(), false);
+            reloc_rip(cr, c, x::R_PC32, k1, 0);
+            c.sse_rr(0x66, 0x0FEB, SV0, SV1);
+            if ms.w_len == 6 {
+                let rz = (ins.base - m::FP_BASE) as u8;
+                let k2 = cr.const_sym("__sc_tab.", [mf.imm_pool[wl + 4] as u64, mf.imm_pool[wl + 5] as u64]);
+                c.vmov(SV1, rz);
+                c.rm(0x66, 0x0F3800, false, SV1, x::rip(), false);
+                reloc_rip(cr, c, x::R_PC32, k2, 0);
+                c.sse_rr(0x66, 0x0FEB, SV0, SV1);
+            }
+            if rd != SV0 {
+                c.vmov(rd, SV0);
+            }
+            return true;
+        }
+        return false;
+    }
+    // 6: integer min/max (`ext_reg`)
+    if sub_k == 6 {
+        let lo = cc == core::SIMD_MIN;
+        let lb = eb * 8;
+        if cfg.cpu.vector == 64 && (nb == 64 || lb == 64 || (rd | rx | ry) >= 16) {
+            let (mm, base) = pmin_code(sg, lb);
+            c.evex_k_rr(0x66, mm, base + ast::pick(lo, 0u32, 4u32), lb == 64, nb / 32, rd, rx, ry, 0, false);
+            return true;
+        }
+        if cfg.avx && lb == 64 {
+            lane_ext8(c, lo, sg, nb == 32, rd, rx, ry, SV0, SV1);
+            return true;
+        }
+        lane_ext(c, cfg, lo, sg, lb, nb == 32, rd, rx, ry, SV0, SV1);
+        return true;
+    }
+    // 7: sat_add / sat_sub / abs_diff
+    if sub_k == 7 {
+        let wb = (eb == 2) as u32;
+        if cc == core::SIMD_SAT_ADD || cc == core::SIMD_SAT_SUB {
+            let base: u32 = if cc == core::SIMD_SAT_ADD && sg {
+                0xEC
+            } else if cc == core::SIMD_SAT_ADD {
+                0xDC
+            } else if sg {
+                0xE8
+            } else {
+                0xD8
+            };
+            op3(c, 1, base + wb, false, nb, cfg.avx, rd, rx, ry, SV0);
+            return true;
+        }
+        if !sg {
+            op3(c, 1, 0xD8 + wb, false, nb, cfg.avx, SV0, rx, ry, SV2);
+            op3(c, 1, 0xD8 + wb, false, nb, cfg.avx, SV1, ry, rx, SV2);
+            op3(c, 1, 0xEB, false, nb, cfg.avx, rd, SV0, SV1, SV2);
+            return true;
+        }
+        if wb == 1 || nb > 16 || cfg.cpu.sse41 {
+            if wb == 1 {
+                op3(c, 1, 0xEE, false, nb, cfg.avx, SV0, rx, ry, SV2);
+                op3(c, 1, 0xEA, false, nb, cfg.avx, SV1, rx, ry, SV2);
+            } else {
+                op3(c, 2, 0x3C, false, nb, cfg.avx, SV0, rx, ry, SV2);
+                op3(c, 2, 0x38, false, nb, cfg.avx, SV1, rx, ry, SV2);
+            }
+        } else {
+            op3(c, 1, 0x64, false, nb, cfg.avx, SV1, ry, rx, SV2);
+            op3(c, 1, 0xF8, false, nb, cfg.avx, SV0, rx, ry, SV2);
+            op3(c, 1, 0xEF, false, nb, cfg.avx, SV0, SV0, SV1, SV2);
+        }
+        op3(c, 1, 0xF8 + wb, false, nb, cfg.avx, rd, SV0, SV1, SV2);
+        return true;
+    }
+    // 8: float_lanes (abs, floor, ceil, trunc, fma, numeric min/max)
+    if sub_k == 8 {
+        let dd = lt == T_F64;
+        let pfx = dd as u32 * 0x66;
+        if cc == core::SIMD_ABS {
+            let mut ws = Vector::<u64>::new();
+            for _ in 0..(nb / 8).max(2) {
+                ws.push(ast::pick(dd, 0x7FFFFFFFFFFFFFFFu64, 0x7FFFFFFF7FFFFFFFu64));
+            }
+            let k = cr.const_sym("__sc_tab.", &ws);
+            if nb <= 16 {
+                if rd != rx {
+                    c.vmov(rd, rx);
+                }
+                c.rm(pfx, 0x0F54, false, rd, x::rip(), false);
+                reloc_rip(cr, c, x::R_PC32, k, 0);
+                return true;
+            }
+            c.vload(nb, SV0, x::rip());
+            reloc_rip(cr, c, x::R_PC32, k, 0);
+            fop(c, nb, cfg.avx, dd, 0x54, rd, rx, SV0, SV1);
+            return true;
+        }
+        if cc == core::SIMD_FLOOR || cc == core::SIMD_CEIL || cc == core::SIMD_TRUNC {
+            let imm: u32 = if cc == core::SIMD_FLOOR {
+                9
+            } else if cc == core::SIMD_CEIL {
+                10
+            } else {
+                11
+            };
+            if nb <= 16 && !cfg.avx {
+                c.sse_rr(0x66, 0x0F3A08 + dd as u32, rd, rx);
+            } else if nb <= 32 {
+                c.vex_rr(0x66, 3, 0x08 + dd as u32, false, nb == 32, rd, 0, rx);
+            } else {
+                c.evex_rr(0x66, 3, 0x08 + dd as u32, dd, rd, 0, rx);
+            }
+            c.byte(imm);
+            return true;
+        }
+        if cc == core::SIMD_FMA {
+            let rz = (ins.base - m::FP_BASE) as u8;
+            copy_vec(c, nb, rd, rz);
+            if nb == 64 {
+                c.evex_rr(0x66, 2, 0xB8, dd, rd, rx, ry);
+            } else {
+                c.vex_rr(0x66, 2, 0xB8, dd, nb == 32, rd, rx, ry);
+            }
+            return true;
+        }
+        // Float numeric min/max (IEEE / C fmin/fmax).
+        let lo = cc == core::SIMD_MIN;
+        let vop_num = (ms.aux >> 24 & 1) != 0;
+        let vop_first = (ms.aux >> 25 & 1) != 0;
+        if vop_num {
+            fop(c, nb, cfg.avx, dd, ast::pick(lo, 0x5Du32, 0x5Fu32), SV1, ry, rx, SV2);
+            fop_cmp(c, nb, cfg.avx, dd, ast::pick(lo, 0u32, 4u32), SV0, rx, ry, SV2);
+            fop(c, nb, cfg.avx, dd, ast::pick(lo, 0x54u32, 0x56u32), SV0, SV0, ry, SV2);
+            fop(c, nb, cfg.avx, dd, ast::pick(lo, 0x56u32, 0x54u32), rd, SV0, SV1, SV2);
+            return true;
+        }
+        let (rp, rq) = if vop_first {
+            (ry, rx)
+        } else {
+            (rx, ry)
+        };
+        fop_cmp(c, nb, cfg.avx, dd, ast::pick(lo, 0u32, 4u32), SV0, rq, rp, SV2);
+        fop(c, nb, cfg.avx, dd, ast::pick(lo, 0x54u32, 0x56u32), SV0, SV0, rq, SV2);
+        fop(c, nb, cfg.avx, dd, ast::pick(lo, 0x5Du32, 0x5Fu32), SV1, rq, rp, SV2);
+        fop(c, nb, cfg.avx, dd, ast::pick(lo, 0x56u32, 0x54u32), SV1, SV1, SV0, SV2);
+        if nb <= 32 && cfg.avx {
+            fop_cmp(c, nb, true, dd, 3, SV0, rp, rp, SV2);
+            c.vex_rr(0x66, 3, 0x4A + dd as u32, false, nb == 32, rd, SV1, rq);
+            c.byte((SV0 as u32 & 15) << 4);
+        } else if nb <= 16 && cfg.cpu.sse41 {
+            fop_cmp(c, nb, false, dd, 3, 0, rp, rp, SV2);
+            if rd != SV1 {
+                c.vmov(rd, SV1);
+            }
+            c.sse_rr(0x66, 0x0F3814 + dd as u32, rd, rq);
+        } else {
+            fop_cmp(c, nb, cfg.avx, dd, 3, SV0, rp, rp, SV2);
+            fop(c, nb, cfg.avx, dd, 0x57, SV1, SV1, rq, SV2);
+            fop(c, nb, cfg.avx, dd, 0x55, SV0, SV0, SV1, SV2);
+            fop(c, nb, cfg.avx, dd, 0x57, rd, SV0, rq, SV2);
+        }
+        return true;
+    }
+    return false;
+}
+
+fn lead_load(c: &mut x::Code, dst: u8, tmp: u8, base: u8, off: i32, m: u32) {
+    c.vload(ast::pick(m == 12, 8u32, m), dst, x::at(base, off));
+    if m == 12 {
+        c.vload(4, tmp, x::at(base, off + 8));
+        c.sse_rr(0x66, 0x0F6C, dst, tmp);
+    }
+}
+
+fn emit_vop_masked_mem(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) bool {
+    let mode = ms.aux & 0xFF; // 0=avx512_ld, 1=avx512_st, 2=front_ld, 3=front_st, 4=gather
+    let r0 = ins.src0 as u8;
+    if mode == 0 || mode == 1 {
+        let vt = if mode == 0 {
+            ms.ty
+        } else {
+            ms.src_ty
+        };
+        let eb = type_bytes(lane_type(vt), 8);
+        let ll = type_bytes(vt, 8) / 32;
+        if (ms.aux >> 9 & 1) == 0 {
+            let rm = ins.src1 as u8;
+            c.kmov_kr(lanes(vt), 1, rm);
+        }
+        if mode == 1 {
+            let rv = (ins.base - m::FP_BASE) as u8;
+            c.evex_mk(eb, true, ll, rv, x::at(r0, 0), 1, false);
+            return true;
+        }
+        let rd = (ins.dst - m::FP_BASE) as u8;
+        let zero_fb = (ms.aux >> 8 & 1) != 0;
+        if zero_fb {
+            c.evex_mk(eb, false, ll, rd, x::at(r0, 0), 1, true);
+        } else {
+            let rf = (ins.base - m::FP_BASE) as u8;
+            copy_vec(c, type_bytes(vt, 8), rd, rf);
+            c.evex_mk(eb, false, ll, rd, x::at(r0, 0), 1, false);
+        }
+        return true;
+    }
+    if mode == 2 {
+        let pb = ms.aux >> 8 & 0xFF;
+        let nb = type_bytes(ms.ty, 8);
+        let rd = (ins.dst - m::FP_BASE) as u8;
+        let rf = (ins.base - m::FP_BASE) as u8;
+        if cfg.avx {
+            if pb > 16 {
+                lead_load(c, SV1, SV0, r0, 16, pb - 16);
+                c.vload(16, SV0, x::at(r0, 0));
+                c.vex_rr(0x66, 3, 0x18, false, true, SV0, SV0, SV1);
+                c.byte(1);
+            } else {
+                lead_load(c, SV0, SV1, r0, 0, pb);
+            }
+            c.vex_rr(0x66, 3, 0x0C, false, nb == 32, rd, SV0, rf);
+            c.byte((1u32 << nb / 4) - (1u32 << pb / 4));
+            return true;
+        }
+        if pb == 12 {
+            c.vmov(SV1, rf);
+            lead_load(c, rd, SV0, r0, 0, pb);
+            c.sse_rr(0, 0x0FC6, SV1, rd);
+            c.byte(0xAF);
+            c.sse_rr(0, 0x0FC6, rd, SV1);
+            c.byte(0x24);
+            return true;
+        }
+        lead_load(c, SV0, SV1, r0, 0, pb);
+        if rd != rf {
+            c.vmov(rd, rf);
+        }
+        c.sse_rr(ast::pick(pb == 4, 0xF3u32, 0xF2u32), 0x0F10, rd, SV0);
+        return true;
+    }
+    if mode == 3 {
+        let pb = ms.aux >> 8 & 0xFF;
+        let rv = (ins.base - m::FP_BASE) as u8;
+        let mut src = rv;
+        let mut off: i32 = 0;
+        let mut mv = pb;
+        if pb > 16 {
+            c.vstore(16, rv, x::at(r0, 0));
+            c.vex_rr(0x66, 3, 0x19, false, true, rv, 0, SV1);
+            c.byte(1);
+            src = SV1;
+            off = 16;
+            mv = pb - 16;
+        }
+        c.vstore(ast::pick(mv == 12, 8u32, mv), src, x::at(r0, off));
+        if mv == 12 {
+            shuf(c, cfg.avx, 0x66, SV1, src, 2);
+            c.vstore(4, SV1, x::at(r0, off + 8));
+        }
+        return true;
+    }
+    if mode == 4 {
+        let rd = (ins.dst - m::FP_BASE) as u8;
+        let ri = (ins.src1 - m::FP_BASE) as u8;
+        let lt = lane_type(ms.ty);
+        let wide = type_bytes(lt, 8) == 8;
+        let l = type_bytes(ms.ty, 8) == 32;
+        c.load(8, false, SG0, x::at(r0, 0));
+        c.vex_rr(0x66, 1, 0x76, false, l, SV1, SV1, SV1);
+        let ix = SV0;
+        if !wide {
+            c.vex_rr(0x66, 1, 0x72, false, l, 6, SV0, SV1);
+            c.byte(31);
+            c.vex_rr(0x66, 1, 0xEF, false, l, SV0, SV0, ri);
+            c.mov_ri(SG1, 1u64 << 33);
+            c.alu_rr(x::ADD, 8, SG0, SG1);
+        } else {
+            c.vex_rr(0x66, 1, 0xEB, false, l, SV0, ri, ri);
+        }
+        c.vex_rr(0x66, 1, 0xEF, false, false, rd, rd, rd);
+        let opc = ast::pick(is_float(lt), 0x92u32, 0x90) + wide as u32;
+        c.vex_rm(0x66, 2, opc, wide, l, rd, SV1, x::ix(SG0, ix, ast::pick(wide, 3u8, 2), 0));
+        return true;
+    }
+    return false;
+}
+
+fn resolve_simd_mem(mf: &m::MirFn, ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, cfg: &m::MirCfg) (
+    bool,
+    x::Mem,
+    bool,
+    u8,
+    u32,
+    i32
+) {
+    if ins.base == m::MEM_CONST {
+        let wl = ms.w_lo as usize;
+        let wn = ms.w_len as usize;
+        if wn == 0 || wl + wn > mf.imm_pool.len() {
+            return (false, x::rip(), false, 0, 0, 0);
+        }
+        let mut ws = Vector::<u64>::with_capacity(wn);
+        for k in 0..wn {
+            ws.push(mf.imm_pool[wl + k] as u64);
+        }
+        let sym = cr.const_sym("__sc_tab.", &ws);
+        return (true, x::rip(), true, x::R_PC32, sym, 0);
+    }
+    if ins.base == m::MEM_RIP {
+        if ins.disp < 0 || ins.disp as usize >= mf.syms.len() || cr.bp == null || cr.pkg == null {
+            return (false, x::rip(), false, 0, 0, 0);
+        }
+        let msym = mf.syms[ins.disp as usize];
+        let os = cr.osym_of(msym.lir_sym);
+        let rk = ast::pick(msym.is_got, x::R_REX_GOTPCRELX, x::R_PC32);
+        return (true, x::rip(), true, rk, os, msym.addend);
+    }
+    if ins.base == m::MEM_RSP || ins.base == m::MEM_FB {
+        let br: u8 = ast::pick(ins.base == m::MEM_RSP, x::RSP, cfg.fb);
+        if ins.idx == m::NO_REG {
+            return (true, x::at(br, ins.disp), false, 0, 0, 0);
+        }
+        if ins.idx >= 16 || ins.idx == x::RSP as u32 {
+            return (false, x::at(x::RSP, 0), false, 0, 0, 0);
+        }
+        return (true, x::ix(br, ins.idx as u8, ins.scale, ins.disp), false, 0, 0, 0);
+    }
+    if ins.base < 16 {
+        let idx = if ins.idx == m::NO_REG {
+            x::NOREG
+        } else if ins.idx < 16 {
+            ins.idx as u8
+        } else {
+            return (false, x::at(x::RSP, 0), false, 0, 0, 0);
+        };
+        return (true, x::ix(ins.base as u8, idx, ins.scale, ins.disp), false, 0, 0, 0);
+    }
+    return (false, x::at(x::RSP, 0), false, 0, 0, 0);
+}
+
+fn emit_vec_bin_mem(
+    mf: &m::MirFn,
+    ms: &m::MirSimd,
+    ins: &m::MInst,
+    cr: &mut place::Core,
+    c: &mut x::Code,
+    cfg: &m::MirCfg,
+) bool {
+    let rd = (ins.dst - m::FP_BASE) as u8;
+    let rx = (ins.src0 - m::FP_BASE) as u8;
+    let op = (ms.aux & 0xFF) as u8;
+    let lt = lane_type(ms.ty);
+    let eb = type_bytes(lt, 8);
+    let nb = type_bytes(ms.ty, 8);
+    let (ok, mem, has_rel, rkind, rsym, radd) = resolve_simd_mem(mf, ms, ins, cr, cfg);
+    if !ok {
+        return false;
+    }
+    if nb == 64 {
+        let w = evex_of_op(op, lt);
+        if w == NONE {
+            return false;
+        }
+        c.evex_rm(w >> 16 & 0xFF, w >> 8 & 0xFF, w & 0xFF, w >> 24 != 0, 2, rd, rx, mem, 64);
+    } else if nb == 32 || cfg.avx {
+        let w = avx_of_op(op, lt);
+        if w == NONE {
+            return false;
+        }
+        c.vex_rm(w >> 16, w >> 8 & 0xFF, w & 0xFF, false, nb == 32, rd, rx, mem);
+    } else if op == O_MUL && eb == 4 && !is_float(lt) && cfg.cpu.sse41 {
+        if rd != rx {
+            c.vmov(rd, rx);
+        }
+        c.rm(0x66, 0x0F3840, false, rd, mem, false);
+    } else {
+        let mut un = false;
+        let w = sse_of_op(op, lt, &mut un);
+        if w == NONE || un {
+            return false;
+        }
+        if rd != rx {
+            c.vmov(rd, rx);
+        }
+        c.rm(w >> 16, w & 0xFFFF, false, rd, mem, false);
+    }
+    if has_rel {
+        reloc_rip(cr, c, rkind, rsym, radd);
+    }
+    return true;
+}
+
+fn emit_vcmp_mem(mf: &m::MirFn, ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, c: &mut x::Code, cfg: &m::MirCfg) bool {
+    let rd = (ins.dst - m::FP_BASE) as u8;
+    let rx = (ins.src0 - m::FP_BASE) as u8;
+    let cc = (ms.aux & 0xFFFF) as u16;
+    let lt = lane_type(ms.src_ty);
+    let nb = type_bytes(ms.src_ty, 8);
+    if !is_float(lt) || nb > 32 {
+        return false;
+    }
+    let (ok, mem, has_rel, rkind, rsym, radd) = resolve_simd_mem(mf, ms, ins, cr, cfg);
+    if !ok {
+        return false;
+    }
+    let imm: u32 = if cc == C_OEQ {
+        0
+    } else if cc == C_OLT {
+        1
+    } else if cc == C_OLE {
+        2
+    } else if cc == C_OGT {
+        if !(cfg.avx || nb == 32) {
+            return false;
+        }
+        0x0E
+    } else if cc == C_OGE {
+        if !(cfg.avx || nb == 32) {
+            return false;
+        }
+        0x0D
+    } else {
+        4
+    };
+    let pfx: u32 = (lt == T_F64) as u32 * 0x66;
+    if cfg.avx || nb == 32 {
+        c.vex_rm(pfx, 1, 0xC2, false, nb == 32, rd, rx, mem);
+    } else {
+        if rd != rx {
+            c.vmov(rd, rx);
+        }
+        c.rm(pfx, 0x0FC2, false, rd, mem, false);
+    }
+    c.byte(imm);
+    if has_rel {
+        cr.rels.push(place::CRel { at: c.len() - 5, kind: rkind, sym: rsym, addend: radd - 1 });
+    }
+    return true;
+}
+
+fn emit_ptest(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) bool {
+    let rx = (ins.src0 - m::FP_BASE) as u8;
+    let nb = type_bytes(ms.src_ty, 8);
+    if nb == 32 || cfg.avx {
+        c.vex_rr(0x66, 2, 0x17, false, nb == 32, rx, 0, rx);
+    } else {
+        c.sse_rr(0x66, 0x0F3817, rx, rx);
+    }
+    return true;
+}
+
+fn emit_splat_mem(
+    mf: &m::MirFn,
+    ms: &m::MirSimd,
+    ins: &m::MInst,
+    cr: &mut place::Core,
+    c: &mut x::Code,
+    cfg: &m::MirCfg,
+) bool {
+    let rd = (ins.dst - m::FP_BASE) as u8;
+    let lt = lane_type(ms.ty);
+    let nb = type_bytes(ms.ty, 8);
+    let dd = lt == T_F64;
+    let (ok, mem, has_rel, rkind, rsym, radd) = resolve_simd_mem(mf, ms, ins, cr, cfg);
+    if !ok || !is_float(lt) {
+        return false;
+    }
+    if nb == 64 {
+        c.evex_rm(0x66, 2, 0x18 + dd as u32, dd, 2, rd, 0, mem, ast::pick(dd, 8i32, 4i32));
+    } else if nb == 32 {
+        c.vex_rm(0x66, 2, 0x18 + dd as u32, false, true, rd, 0, mem);
+    } else {
+        return false;
+    }
+    if has_rel {
+        reloc_rip(cr, c, rkind, rsym, radd);
+    }
+    return true;
+}
+
+fn emit_vec_bin_bcst(
+    mf: &m::MirFn,
+    ms: &m::MirSimd,
+    ins: &m::MInst,
+    cr: &mut place::Core,
+    c: &mut x::Code,
+    cfg: &m::MirCfg,
+) bool {
+    let rd = (ins.dst - m::FP_BASE) as u8;
+    let rx = (ins.src0 - m::FP_BASE) as u8;
+    let op = (ms.aux & 0xFF) as u8;
+    let lt = lane_type(ms.ty);
+    let eb = type_bytes(lt, 8);
+    let nb = type_bytes(ms.ty, 8);
+    let w = evex_of_op(op, lt);
+    if w == NONE || nb != 64 {
+        return false;
+    }
+    let (ok, mem, has_rel, rkind, rsym, radd) = resolve_simd_mem(mf, ms, ins, cr, cfg);
+    if !ok {
+        return false;
+    }
+    c.evex_rm_bcst(w >> 16 & 0xFF, w >> 8 & 0xFF, w & 0xFF, w >> 24 != 0, 2, rd, rx, mem, eb as i32);
+    if has_rel {
+        reloc_rip(cr, c, rkind, rsym, radd);
+    }
+    return true;
+}
+
+fn emit_k1_cmp_ins(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code) bool {
+    let rx = (ins.src0 - m::FP_BASE) as u8;
+    let ry = (ins.src1 - m::FP_BASE) as u8;
+    emit_k1_cmp(c, (ms.aux & 0xFFFF) as u16, ms.src_ty, rx, ry);
+    return true;
+}
+
+/// Emit one post-RA `MI_SIMD` instruction (`mf.simds[ins.imm_idx]`) into `c`.
+pub(package) fn emit_simd(mf: &m::MirFn, ins: &m::MInst, cr: &mut place::Core, c: &mut x::Code, cfg: &m::MirCfg) bool {
+    if ins.imm_idx as usize >= mf.simds.len() {
+        return false;
+    }
+    let ms = &mf.simds[ins.imm_idx as usize];
+    return switch ms.kind {
+        m::MS_VEC_BIN => emit_vec_bin(ms, ins, c, cfg),
+        m::MS_VEC_BIN_MEM => emit_vec_bin_mem(mf, ms, ins, cr, c, cfg),
+        m::MS_PTEST => emit_ptest(ms, ins, c, cfg),
+        m::MS_VCMP_MEM => emit_vcmp_mem(mf, ms, ins, cr, c, cfg),
+        m::MS_SPLAT_MEM => emit_splat_mem(mf, ms, ins, cr, c, cfg),
+        m::MS_VEC_BIN_BCST => emit_vec_bin_bcst(mf, ms, ins, cr, c, cfg),
+        m::MS_K1_CMP => emit_k1_cmp_ins(ms, ins, c),
+        m::MS_VEC_FMA => {
+            let rd = (ins.dst - m::FP_BASE) as u8;
+            let rx = (ins.src0 - m::FP_BASE) as u8;
+            let ry = (ins.src1 - m::FP_BASE) as u8;
+            let rz = (ins.base - m::FP_BASE) as u8;
+            let nb = type_bytes(ms.ty, 8);
+            let dd = lane_type(ms.ty) == T_F64;
+            copy_vec(c, nb, rd, rz);
+            if nb == 64 {
+                c.evex_rr(0x66, 2, 0xB8, dd, rd, rx, ry);
+            } else {
+                c.vex_rr(0x66, 2, 0xB8, dd, nb == 32, rd, rx, ry);
+            }
+            true
+        },
+        m::MS_VCMP => {
+            let rd = (ins.dst - m::FP_BASE) as u8;
+            let rx = (ins.src0 - m::FP_BASE) as u8;
+            let ry = (ins.src1 - m::FP_BASE) as u8;
+            emit_vcmp_reg(c, cfg, ms.aux as u16, ms.src_ty, rd, rx, ry);
+            true
+        },
+        m::MS_VSEL => emit_vsel(ms, ins, c, cfg),
+        m::MS_SPLAT => emit_splat(ms, ins, c),
+        m::MS_VINSERT => emit_vinsert(ms, ins, c, cfg),
+        m::MS_VEXTRACT => emit_vextract(ms, ins, c, cfg),
+        m::MS_VZIP => emit_vzip(ms, ins, c, cfg),
+        m::MS_VUNZIP => emit_vunzip(ms, ins, c, cfg),
+        m::MS_VCONV => emit_vconv(ms, ins, cr, c, cfg),
+        m::MS_VSUMW => emit_vsumw(ms, ins, c, cfg),
+        m::MS_VMULW => emit_vmulw(ms, ins, c, cfg),
+        m::MS_VDOT => emit_vdot(ms, ins, c, cfg),
+        m::MS_VOP_MASK => emit_vop_mask(ms, ins, c, cfg),
+        m::MS_VOP_CHOOSE => emit_vop_choose(ms, ins, c),
+        m::MS_VOP_REDUCE => emit_vop_reduce(ms, ins, c, cfg),
+        m::MS_VOP_HALF => emit_vop_half(ms, ins, c),
+        m::MS_VOP_IDIOM => emit_vop_idiom(mf, ms, ins, cr, c, cfg),
+        m::MS_VOP_MASKED_MEM => emit_vop_masked_mem(ms, ins, c, cfg),
+        _ => false,
+    };
+}

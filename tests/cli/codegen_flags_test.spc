@@ -94,7 +94,7 @@ fn main() i32 {
         dot(a, b, 5) as i32,
         tiny(a[4]) as i32,
         mid(a[0], a[1]) as i32,
-        mix(3.0, 5.0),
+        mix(f[2], 5.0),
         fold(a) as i32,
         f[3],
     );

@@ -137,6 +137,7 @@ pub(package) struct MirBuf {
     pub(package) local_lo: i32,
     pub(package) local_hi: i32,
     pub(package) local_bad: u64,
+    pub(package) local_call_bad: u64,
     pub(package) is_pm: bool,
     pub(package) is_linux_x18: bool,
     pub(package) fp_delta: i32,
@@ -207,6 +208,7 @@ extend MirBuf {
             local_lo: 0,
             local_hi: 0,
             local_bad: ~0u64,
+            local_call_bad: 0u64,
             is_pm: false,
             is_linux_x18: false,
             fp_delta: 0,
@@ -2212,6 +2214,58 @@ const fn rewrite_reg_reads(mk: MInst, from_r: u32, to_r: u32) (bool, u32) {
         return (false, mk.w);
     }
     return (true, fw);
+}
+
+// Rewrite every FP/SIMD read of `from_v` in `mk` to `to_v`. Returns `(true, nw)` only when every read
+// of `from_v` was rewritten cleanly and `mk`'s write mask is unchanged.
+const fn rewrite_fp_reg_reads(mk: MInst, from_v: u32, to_v: u32) (bool, u32) {
+    if from_v >= 32 || to_v >= 32 || from_v == to_v {
+        return (false, mk.w);
+    }
+    let fbit = vbit(from_v);
+    if (mk.rd & fbit) == 0 || (mk.fl & (MF_PIN | MF_CALL | MF_WB)) != 0 {
+        return (false, mk.w);
+    }
+    let mut w = mk.w;
+    if mk.op == MO_STR && (mk.fl & MF_FP) != 0 {
+        if (w & 31) == from_v {
+            w = w & ~31u32 | to_v;
+        }
+    } else if mk.op == MO_STP && (mk.fl & MF_FP) != 0 {
+        if (w & 31) == from_v {
+            w = w & ~31u32 | to_v;
+        }
+        if (w >> 10 & 31) == from_v {
+            w = w & ~(31u32 << 10) | to_v << 10;
+        }
+    } else if mk.op == MO_MOV && (mk.fl & MF_FP) != 0 {
+        if (w >> 5 & 31) == from_v {
+            w = w & ~(31u32 << 5) | to_v << 5;
+        }
+        if (w & 0xBFE0FC00) == 0x0EA01C00 && (w >> 16 & 31) == from_v {
+            w = w & ~(31u32 << 16) | to_v << 16;
+        }
+    } else if mk.op == MO_FP && mk.sub != 5 {
+        if (w >> 5 & 31) == from_v {
+            w = w & ~(31u32 << 5) | to_v << 5;
+        }
+        if mk.rm != NO_REG && (w >> 16 & 31) == from_v {
+            w = w & ~(31u32 << 16) | to_v << 16;
+        }
+        if mk.dst2 != NO_REG && (w >> 10 & 31) == from_v {
+            w = w & ~(31u32 << 10) | to_v << 10;
+        }
+    } else {
+        return (false, mk.w);
+    }
+    if w == mk.w {
+        return (false, mk.w);
+    }
+    let dec = decode_minst(w, mk.src, false);
+    if (dec.rd & fbit) != 0 || (dec.rd & vbit(to_v)) == 0 || dec.wr != mk.wr {
+        return (false, mk.w);
+    }
+    return (true, w);
 }
 
 // Decode a constant-materializing instruction:
@@ -6458,7 +6512,7 @@ fn pass4_zero_runs(insts: &mut Vector<MInst>, lo: usize, hi: usize, live_at_hi: 
         }
         let desc = step < 0;
         let min_off = ast::pick(desc, off0 - 8 * (cnt as i32 - 1), off0);
-        let skip_first = (min_off & 15) != 0;
+        let skip_first = (min_off & 15) == 8;
         let start_k: usize = ast::pick(skip_first && !desc, 1usize, 0usize);
         let rem = cnt - skip_first as usize;
         let quads = rem / 4;
@@ -6486,7 +6540,7 @@ fn pass4_zero_runs(insts: &mut Vector<MInst>, lo: usize, hi: usize, live_at_hi: 
             i = j;
             continue;
         }
-        let near = q_off >= -1024 && q_off + 32 * (quads as i32 - 1) <= 1008;
+        let near = (q_off & 15) == 0 && q_off >= -1024 && q_off + 32 * (quads as i32 - 1) <= 1008;
         let mut use_rebase = false;
         if !near && quads >= 2 && rn0 != a::IP1 && q_off >= 0 && q_off < 4096 {
             let ip1b = gbit(a::IP1, false);
@@ -6849,6 +6903,8 @@ fn pass4_pair_segment(
     insts: &mut Vector<MInst>,
     lo: usize,
     hi: usize,
+    live_at_hi: u64,
+    is_pm: bool,
     fp_delta: i32,
     used_fp: &mut bool,
     stats: &mut MirStats,
@@ -6899,6 +6955,7 @@ fn pass4_pair_segment(
                             off_ok = true;
                         }
                     }
+                    let mut paired = false;
                     let load_ok = !load1 || (insts[j].fl & MF_NO_LDP) == 0 && r1 != r2 && (fp || r1 != use_rn && r2 != use_rn && r1 != rn1 && r1 < 31 && r2 < 31);
                     if load_ok && off_ok {
                         let r2b = if fp {
@@ -6937,6 +6994,7 @@ fn pass4_pair_segment(
                                 }
                                 stats.ldp_pair += 1;
                                 changed = true;
+                                paired = true;
                                 break;
                             }
                             // Else try sinking load `i` down to `j`.
@@ -6964,6 +7022,7 @@ fn pass4_pair_segment(
                                 }
                                 stats.ldp_pair += 1;
                                 changed = true;
+                                paired = true;
                                 break;
                             }
                         } else {
@@ -6992,6 +7051,7 @@ fn pass4_pair_segment(
                                 }
                                 stats.ldp_pair += 1;
                                 changed = true;
+                                paired = true;
                                 break;
                             }
                             // Else try hoisting store `j` up to `i`.
@@ -7019,7 +7079,199 @@ fn pass4_pair_segment(
                                 }
                                 stats.ldp_pair += 1;
                                 changed = true;
+                                paired = true;
                                 break;
+                            }
+                        }
+                    }
+                    // If GP or FP/SIMD `ldp` failed only because `r1 == r2` or an intervening touch of `r2`,
+                    // rename `j`'s local def-use chain (either killed before `hi` or dead at `live_at_hi`) to
+                    // any caller-saved scratch register `xt` dead across `[i..=end_k]` and hoist `j` into `ldp` at `i`.
+                    let ren_regs_ok = if fp {
+                        !is_pm && r1 < 32 && r2 < 32
+                    } else {
+                        r1 < 31 && r2 < 31 && r1 != use_rn && r1 != rn1
+                    };
+                    if !paired && load1 && off_ok && ren_regs_ok && (insts[j].fl & MF_NO_LDP) == 0 && !mir_store_fwd_hazard(
+                        insts,
+                        lo,
+                        i,
+                        use_rn,
+                        use_off,
+                        2 * scale,
+                    ) {
+                        let mut mem_ok = true;
+                        for k in i + 1..j {
+                            let mk = insts[k];
+                            if (mk.fl & MF_DEAD) != 0 {
+                                continue;
+                            }
+                            if (mk.wr & bbit) != 0 || (mk.fl & MF_STORE) != 0 && !mem_disjoint_fp(
+                                mk.w,
+                                insts[j].w,
+                                fp_delta,
+                            ) {
+                                mem_ok = false;
+                                break;
+                            }
+                        }
+                        if mem_ok {
+                            let r2b = ast::pick(fp, vbit(r2), gbit(r2, false));
+                            let mut use_idx: [usize; 16] = [0; 16];
+                            let mut use_nw: [u32; 16] = [0; 16];
+                            let mut nuse: usize = 0;
+                            let mut kill_k: usize = hi;
+                            let mut chain_ok = true;
+                            for k in j + 1..hi {
+                                let mk = insts[k];
+                                if (mk.fl & MF_DEAD) != 0 {
+                                    continue;
+                                }
+                                let reads = (mk.rd & r2b) != 0;
+                                let writes = (mk.wr & r2b) != 0;
+                                if (mk.fl & (MF_PIN | MF_CALL | MF_BRANCH | MF_VOL)) != 0 {
+                                    chain_ok = false;
+                                    break;
+                                }
+                                if reads {
+                                    if nuse >= 16 {
+                                        chain_ok = false;
+                                        break;
+                                    }
+                                    use_idx[nuse] = k;
+                                    nuse += 1;
+                                }
+                                if writes {
+                                    // Must overwrite full register (not partial `movk`/`bfm`/writeback) so original `r2` dies here.
+                                    if (mk.fl & MF_WB) != 0 || !fp && (mk.op == MO_MOVK || mk.op == MO_BITF && (mk.w & 0x7F800000) == 0x33000000) {
+                                        chain_ok = false;
+                                    } else {
+                                        kill_k = k;
+                                    }
+                                    break;
+                                }
+                            }
+                            let dead_at_end = kill_k < hi || (live_at_hi & r2b) == 0;
+                            if chain_ok && dead_at_end && nuse > 0 {
+                                let end_k = ast::pick(kill_k < hi, kill_k, hi - 1);
+                                // Compute exact register liveness immediately after `end_k` from `live_at_hi`.
+                                let mut live_after = live_at_hi;
+                                let mut bk = hi;
+                                while bk > end_k + 1 {
+                                    bk -= 1;
+                                    let mk = insts[bk];
+                                    if (mk.fl & MF_DEAD) != 0 {
+                                        continue;
+                                    }
+                                    live_after = live_after & ~mk.wr | mk.rd;
+                                }
+                                let mut busy = live_after | bbit | r1b | gbit(use_rn, true);
+                                for k in i..end_k + 1 {
+                                    let mk = insts[k];
+                                    if (mk.fl & MF_DEAD) != 0 {
+                                        continue;
+                                    }
+                                    busy |= mk.rd | mk.wr;
+                                }
+                                let mut xt: u32 = 32;
+                                if fp {
+                                    let fcands: [u32; 24] = [
+                                        16,
+                                        17,
+                                        18,
+                                        19,
+                                        20,
+                                        21,
+                                        22,
+                                        23,
+                                        24,
+                                        25,
+                                        26,
+                                        27,
+                                        28,
+                                        29,
+                                        30,
+                                        31,
+                                        0,
+                                        1,
+                                        2,
+                                        3,
+                                        4,
+                                        5,
+                                        6,
+                                        7,
+                                    ];
+                                    for ci in 0..24usize {
+                                        let r = fcands[ci];
+                                        if r != r1 && (busy & vbit(r)) == 0 {
+                                            xt = r;
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    let gcands: [u32; 17] = [
+                                        a::IP0,
+                                        a::IP1,
+                                        9,
+                                        10,
+                                        11,
+                                        12,
+                                        13,
+                                        14,
+                                        15,
+                                        0,
+                                        1,
+                                        2,
+                                        3,
+                                        4,
+                                        5,
+                                        6,
+                                        7,
+                                    ];
+                                    let glim: usize = ast::pick(is_pm, 2usize, 17usize);
+                                    for ci in 0..glim {
+                                        let r = gcands[ci];
+                                        if r != r1 && r != rn1 && r != use_rn && (busy & gbit(r, false)) == 0 {
+                                            xt = r;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if xt < 32 {
+                                    let mut rw_ok = true;
+                                    for ui in 0..nuse {
+                                        let (ok_r, nw_r) = if fp {
+                                            rewrite_fp_reg_reads(insts[use_idx[ui]], r2, xt)
+                                        } else {
+                                            rewrite_reg_reads(insts[use_idx[ui]], r2, xt)
+                                        };
+                                        if !ok_r {
+                                            rw_ok = false;
+                                            break;
+                                        }
+                                        use_nw[ui] = nw_r;
+                                    }
+                                    if rw_ok {
+                                        for ui in 0..nuse {
+                                            let uk = use_idx[ui];
+                                            insts[uk] = decode_minst(use_nw[ui], insts[uk].src, false);
+                                        }
+                                        let (rt1, rt2) = if off1 < off2 {
+                                            (r1, xt)
+                                        } else {
+                                            (xt, r1)
+                                        };
+                                        let nw = a::ldstp(m1, true, 2, rt1, rt2, use_rn, use_off);
+                                        insts[i] = decode_minst(nw, insts[i].src, false);
+                                        insts.index_mut(j).fl |= MF_DEAD;
+                                        if use_rn == a::FP {
+                                            *used_fp = true;
+                                        }
+                                        stats.ldp_pair += 1;
+                                        changed = true;
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -8571,6 +8823,7 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
     let mut lo = ast::pick(has_local_win, buf.local_lo, buf.spill_lo);
     let mut hi = ast::pick(has_local_win, buf.local_hi, buf.spill_hi);
     let pre_bad = ast::pick(has_local_win, buf.local_bad, 0u64);
+    let call_bad = ast::pick(has_local_win, buf.local_call_bad, 0u64);
     let mut sp_win_ok = lo >= 0 && hi > lo;
     if sp_win_ok {
         if (lo & 7) != 0 {
@@ -8622,6 +8875,33 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
                                 if (pre_bad & bit) != 0 {
                                     continue;
                                 }
+                                if (call_bad & bit) != 0 {
+                                    // Verify `add xD, sp, #off` for a `call_bad` slot only feeds a call arg before overwrite.
+                                    let rdb = gbit(rd, false);
+                                    let mut call_only = false;
+                                    for k in i + 2..n {
+                                        let mk = buf.insts[k];
+                                        if (mk.fl & MF_DEAD) != 0 {
+                                            continue;
+                                        }
+                                        if (mk.fl & MF_CALL) != 0 {
+                                            if rd <= 7 && (k >= buf.call_clob.len() || buf.call_clob[k] == 0 || (buf.call_clob[k] & rdb) != 0) {
+                                                call_only = true;
+                                            }
+                                            break;
+                                        }
+                                        if (mk.fl & (MF_BRANCH | MF_PIN)) != 0 || (mk.rd & rdb) != 0 {
+                                            break;
+                                        }
+                                        if (mk.wr & rdb) != 0 {
+                                            call_only = true;
+                                            break;
+                                        }
+                                    }
+                                    if call_only {
+                                        continue;
+                                    }
+                                }
                             }
                         }
                         sp_win_ok = false;
@@ -8634,6 +8914,32 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
                     let sbit = 1u64 << (imm - lo >> 3) as u64;
                     if (pre_bad & sbit) != 0 {
                         continue;
+                    }
+                    if (call_bad & sbit) != 0 {
+                        let rdb = gbit(rd, false);
+                        let mut call_only = false;
+                        for k in i + 1..n {
+                            let mk = buf.insts[k];
+                            if (mk.fl & MF_DEAD) != 0 {
+                                continue;
+                            }
+                            if (mk.fl & MF_CALL) != 0 {
+                                if rd <= 7 && (k >= buf.call_clob.len() || buf.call_clob[k] == 0 || (buf.call_clob[k] & rdb) != 0) {
+                                    call_only = true;
+                                }
+                                break;
+                            }
+                            if (mk.fl & (MF_BRANCH | MF_PIN)) != 0 || (mk.rd & rdb) != 0 {
+                                break;
+                            }
+                            if (mk.wr & rdb) != 0 {
+                                call_only = true;
+                                break;
+                            }
+                        }
+                        if call_only {
+                            continue;
+                        }
                     }
                     if rd == a::IP0 || rd == a::IP1 {
                         // Unexpected scratch SP address into an unmarked slot: mark tail of local or spill region bad.
@@ -9029,6 +9335,7 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
         saved_csr: pair_round_csr(buf.saved_csr),
         avoid_mask: buf.avoid_mask,
         bad_slots: bad_slots,
+        call_bad: call_bad & ~bad_slots,
         has_spills: has_spills,
         has_copies: true,
         has_mats: has_mats,
@@ -9853,6 +10160,9 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
         } else {
             false
         };
+        if c3b {
+            live_at_hi = seg_live_at(buf, flags, hi);
+        }
         let c40 = if hi - lo >= 2 {
             pass4_fold_add_ldst(&mut buf.insts, lo, hi, live_at_hi, 0i32, &mut buf.used_fp_frame, &mut buf.stats)
         } else {
@@ -9864,7 +10174,16 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
             false
         };
         let c4a = if hi - lo >= 2 {
-            pass4_pair_segment(&mut buf.insts, lo, hi, 0i32, &mut buf.used_fp_frame, &mut buf.stats)
+            pass4_pair_segment(
+                &mut buf.insts,
+                lo,
+                hi,
+                live_at_hi,
+                buf.is_pm,
+                0i32,
+                &mut buf.used_fp_frame,
+                &mut buf.stats,
+            )
         } else {
             false
         };
@@ -9933,22 +10252,26 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
                         changed = true;
                     }
                 }
-                if (fp_delta > 0 || post_spill) && pass4_pair_segment(
-                    &mut buf.insts,
-                    plo,
-                    phi,
-                    fp_delta,
-                    &mut buf.used_fp_frame,
-                    &mut buf.stats,
-                ) {
-                    changed = true;
-                    if phi - plo >= 3 {
-                        if !have_plive {
-                            plive = seg_live_at(buf, flags, phi);
-                            have_plive = true;
-                        }
-                        if pass4_pair_bounce_fold(&mut buf.insts, plo, phi, plive, &mut buf.stats) {
-                            changed = true;
+                if fp_delta > 0 || post_spill {
+                    if !have_plive {
+                        plive = seg_live_at(buf, flags, phi);
+                        have_plive = true;
+                    }
+                    if pass4_pair_segment(
+                        &mut buf.insts,
+                        plo,
+                        phi,
+                        plive,
+                        buf.is_pm,
+                        fp_delta,
+                        &mut buf.used_fp_frame,
+                        &mut buf.stats,
+                    ) {
+                        changed = true;
+                        if phi - plo >= 3 {
+                            if pass4_pair_bounce_fold(&mut buf.insts, plo, phi, plive, &mut buf.stats) {
+                                changed = true;
+                            }
                         }
                     }
                 }

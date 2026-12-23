@@ -11641,7 +11641,7 @@ b3:
     assert(u.contains("vop.max.s.v4i32") && !u.contains("vsel"), u.as_str());
     let (_, w) = optimized_for(src, VECTOR, 64, VOPS_SOME);
     let z = text_of(&w, "top");
-    assert(z.contains("vsel.v16i32") && !z.contains("vop.max"), z.as_str());
+    assert(z.contains("vop.max.s.v16i32") && !z.contains("vsel"), z.as_str());
     let lens: [u64; 4] = [0, 5, 37, 128];
     for k in 0..4usize {
         let args: []u64 = [unsafe lens[k]];

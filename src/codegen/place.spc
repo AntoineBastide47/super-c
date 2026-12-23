@@ -610,21 +610,43 @@ pub(package) fn tick_calls(b: &Body, lv: &lv::Live, pre: u32, can: u32, out: &mu
 /// no other access reads the bytes: the stores write nothing, and each call moves the last store's value
 /// of each part into the part's register.
 pub(package) fn arg_relays<G: RegGen>(g: &mut G) {
-    let b = g.cr_ref().b();
+    arg_relays_with(g, arg_relays_ref::<G>, arg_relays_cr::<G>, arg_relays_lay::<G>);
+}
+
+fn arg_relays_ref<G: RegGen>(g: &G) &Core {
+    return g.cr_ref();
+}
+
+fn arg_relays_cr<G: RegGen>(g: &mut G) &mut Core {
+    return g.cr_mut();
+}
+
+fn arg_relays_lay<G: RegGen>(g: &mut G, t: Inst) bool {
+    return g.lay_call(t);
+}
+
+pub(package) fn arg_relays_with<T>(
+    g: &mut T,
+    cr_ref: fn(&T) &Core,
+    cr_of: fn(&mut T) &mut Core,
+    lay_call: fn(&mut T, Inst) bool,
+) {
+    let bp = cr_ref(g).bp;
+    let b = unsafe &*bp;
     let ni = b.insts.len();
-    let l0 = &mut g.cr_mut().lv;
+    let l0 = &mut cr_of(g).lv;
     l0.relay.truncate(0);
     l0.relayed.truncate(0);
     l0.relay_lo.truncate(0);
-    let mut us = replace(&mut g.cr_mut().ar_us, Vector::<Value>::new());
-    let mut stores = replace(&mut g.cr_mut().ar_stores, Vector::<u32>::new());
+    let mut us = replace(&mut cr_of(g).ar_us, Vector::<Value>::new());
+    let mut stores = replace(&mut cr_of(g).ar_stores, Vector::<u32>::new());
     // The groups: per argument, its slot << 32 | its call; per store, its group << 32 | the store
     // (bit 31: a part's value). `covered`: per slot, the uses its groups account for.
-    let mut groups = replace(&mut g.cr_mut().ar_groups, Vector::<u64>::new());
-    let mut gst = replace(&mut g.cr_mut().ar_gst, Vector::<u64>::new());
-    let mut covered = replace(&mut g.cr_mut().ar_cov, Vector::<u32>::new());
+    let mut groups = replace(&mut cr_of(g).ar_groups, Vector::<u64>::new());
+    let mut gst = replace(&mut cr_of(g).ar_gst, Vector::<u64>::new());
+    let mut covered = replace(&mut cr_of(g).ar_cov, Vector::<u32>::new());
     defer {
-        let cr = g.cr_mut();
+        let cr = cr_of(g);
         cr.ar_us = us;
         cr.ar_stores = stores;
         cr.ar_groups = groups;
@@ -640,13 +662,13 @@ pub(package) fn arg_relays<G: RegGen>(g: &mut G) {
         let bk = b.blocks[k];
         for c in bk.start..bk.start + bk.len {
             let t = b.insts[c as usize];
-            if t.op != O_CALL && t.op != O_CALLIND || !slot_agg_arg(b, t) || !g.lay_call(t) {
+            if t.op != O_CALL && t.op != O_CALLIND || !slot_agg_arg(b, t) || !lay_call(g, t) {
                 continue;
             }
             let np = b.pool[t.b as usize];
             for q in 0..np {
                 let v = b.pool[(t.c + q) as usize];
-                let loc = g.cr_ref().lay.locs[q as usize];
+                let loc = cr_of(g).lay.locs[q as usize];
                 if loc.kind != ab::L_REG || (b.pool[(t.b + 3 + q) as usize] & AGG) == 0 || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_SLOTADDR {
                     continue;
                 }
@@ -666,7 +688,8 @@ pub(package) fn arg_relays<G: RegGen>(g: &mut G) {
                         }
                         continue;
                     }
-                    let pq = arg_part(b, &g.cr_ref().lay, g.cr_ref().ptr, loc, u);
+                    let cr_p = cr_of(g);
+                    let pq = arg_part(b, &cr_p.lay, cr_p.ptr, loc, u);
                     if pq == NONE {
                         whole = false;
                         break;
@@ -702,9 +725,9 @@ pub(package) fn arg_relays<G: RegGen>(g: &mut G) {
         return;
     }
     // Each slot's address uses: operands, call arguments and edge arguments.
-    let mut uses = replace(&mut g.cr_mut().ar_uses, Vector::<u32>::new());
+    let mut uses = replace(&mut cr_of(g).ar_uses, Vector::<u32>::new());
     defer {
-        g.cr_mut().ar_uses = uses;
+        cr_of(g).ar_uses = uses;
     }
     fill(&mut uses, b.slots.len(), 0);
     for i in 0..ni {
@@ -717,7 +740,7 @@ pub(package) fn arg_relays<G: RegGen>(g: &mut G) {
         }
     }
     // A slot whose every address use its groups account for: their stores relay.
-    let l = &mut g.cr_mut().lv;
+    let l = &mut cr_of(g).lv;
     for z in 0..gst.len() {
         let gr = groups[(gst[z] >> 32) as usize];
         let s = (gr >> 32) as usize;
@@ -2387,17 +2410,6 @@ extend Core {
     pub(package) const fn ret_in_vreg(self: &Self, v: Value) bool {
         let va = self.va[self.vx(v) as usize];
         return (va.reg != NOREG || va.home == H_REMAT) && self.self_lay.whole_vreg(self.self_lay.ret, self.vt(v));
-    }
-
-    pub(package) const fn plan_reg(self: &Self, x: u32) u8 {
-        if !self.lv.seg_val(x) {
-            return NOREG;
-        }
-        let s = self.lv.seg_of(x, self.pos);
-        if s == NONE {
-            return NOREG;
-        }
-        return self.seg_reg[s as usize];
     }
 
     pub(package) const fn crosses_in(self: &Self, x: u32, pre: []u32, pos: []u32) bool {
@@ -4510,13 +4522,13 @@ pub(package) fn shrink_eval(
         return (true, false);
     }
     let into = cr.lv.after_into(b);
+    let out = cr.lv.after_out_for(b, width);
+    if cr.lv.frame_half_for(into, out, width) {
+        return (true, false);
+    }
     if !cr.lv.frame_pays(into, 0) {
         cr.lv.after.truncate(0);
         return (false, false);
-    }
-    let out = cr.lv.after_out(b);
-    if cr.lv.frame_half(into, out) {
-        return (true, false);
     }
     if more {
         cr.lv.after.truncate(0);
@@ -4525,6 +4537,8 @@ pub(package) fn shrink_eval(
     if relayout {
         cr.lv.after.truncate(0);
         cr.lv.relayout(b);
+    } else if cr.lv.end.len() == 0 {
+        cr.lv.ranges(b);
     }
     let mut around: u64 = 0;
     let mut most: u32 = 0;
@@ -5065,10 +5079,6 @@ extend Core {
     pub(package) const fn next_is(self: &Self, k: u32) bool {
         let q = self.pos as usize + 1;
         return q < self.lv.order.len() && self.lv.order[q] == k && !self.crosses(k);
-    }
-
-    pub(package) const fn continues(self: &Self, q: u32) bool {
-        return self.lv.continues(self.b(), q);
     }
 
     pub(package) const fn rare_at(self: &Self, len: u32) u32 {

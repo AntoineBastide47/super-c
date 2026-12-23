@@ -13,10 +13,12 @@ pub(package) const FP_BASE: u32 = 16; // physical XMM0..XMM15 = 16..31
 pub(package) const NONE_BLK: u32 = 0xFFFFFFFF;
 
 // Special memory base sentinels (`MInst.base`).
-pub(package) const MEM_RSP: u32 = 0xFFFFFFFE; // `[rsp + disp]` (local stack slot / outgoing arg)
+pub(package) const MEM_RSP: u32 = 0xFFFFFFFE; // `[rsp + disp]` (local stack slot; shifted if spills move below slots)
 pub(package) const MEM_FB: u32 = 0xFFFFFFFD; // `[cfg.fb + disp]` (incoming stack arg, rebased by finish_in)
 pub(package) const MEM_RIP: u32 = 0xFFFFFFFC; // `[rip + sym_pool[disp]]`
 pub(package) const MEM_SPILL: u32 = 0xFFFFFFFB; // `[rsp + spill_base + slot_off[disp]]`
+pub(package) const MEM_CONST: u32 = 0xFFFFFFFA; // `[rip + const_pool(imm_pool[imm_idx..])]`
+pub(package) const MEM_OUT: u32 = 0xFFFFFFF9; // `[rsp + disp]` (outgoing call stack arg in `[0..out_size)`)
 
 // Machine instruction opcodes (`MInst.op`).
 pub(package) const MI_NOP: u8 = 0;
@@ -94,6 +96,42 @@ pub(package) const SHX_ANDN: u8 = 10;
 pub(package) const MI_BT_RR: u8 = 52; // flags(CF) = bt(src0, src1)
 pub(package) const MI_BT_RI: u8 = 53; // flags(CF) = bt(src0, imm8)
 
+// Scalar FMA, system ops, stack canary store, and inline asm / intrinsics.
+pub(package) const MI_FMA: u8 = 54; // xmm dst(tied=src0) = src1 * base + src0 (`sz`: 4=f32, 8=f64)
+pub(package) const MI_SYS: u8 = 55; // system instruction (`sub` = ir::SYS_*)
+pub(package) const MI_CANARY_ST: u8 = 56; // [rsp + disp] = stack canary guard (clobbers R11)
+pub(package) const MI_ASM: u8 = 57; // inline asm / intrinsic (`imm_idx` -> `asms[imm_idx]`)
+pub(package) const MI_SIMD: u8 = 58; // hardware SSE/AVX2/AVX-512 SIMD op (`imm_idx` -> `simds[imm_idx]`)
+pub(package) const MI_RMW_MR: u8 = 59; // `[mem] op= src0` (`sub` = x64::ADD/OR/AND/SUB/XOR)
+pub(package) const MI_RMW_MI: u8 = 60; // `[mem] op= imm32` (`sub` = x64::ADD/OR/AND/SUB/XOR)
+
+// Structured hardware SIMD sub-kinds (`MirSimd.kind`).
+pub(package) const MS_VEC_BIN: u8 = 1; // register vector arith/bitwise/shift/mul/mulh (8/16/32/64B)
+pub(package) const MS_VEC_FMA: u8 = 2; // register vector FMA (f32/f64, 8/16/32/64B)
+pub(package) const MS_VCMP: u8 = 3; // register vector compare -> vector mask (8/16/32/64B)
+pub(package) const MS_VSEL: u8 = 4; // register vector select by vector mask (8/16/32/64B)
+pub(package) const MS_SPLAT: u8 = 5; // scalar -> vector splat (8/16/32/64B)
+pub(package) const MS_VINSERT: u8 = 6; // vector lane insert (8/16/32/64B, int/float)
+pub(package) const MS_VEXTRACT: u8 = 7; // vector lane extract (8/16/32/64B, int/float)
+pub(package) const MS_VZIP: u8 = 8; // O_VZIPLO / O_VZIPHI (8/16/32/64B)
+pub(package) const MS_VUNZIP: u8 = 9; // O_VUNZIP (8/16/32/64B)
+pub(package) const MS_VCONV: u8 = 10; // vector conversions (sext/zext/trunc/i2f/f2i/fext/ftrunc)
+pub(package) const MS_VSUMW: u8 = 11; // O_VSUMW widening sum (16/32/64B)
+pub(package) const MS_VMULW: u8 = 12; // O_VMULW widening mul (16/32/64B)
+pub(package) const MS_VDOT: u8 = 13; // O_VDOT dot product (16/32/64B)
+pub(package) const MS_VOP_MASK: u8 = 14; // O_VOP SR_MASK -> GP bitmask (8/16/32/64B)
+pub(package) const MS_VOP_CHOOSE: u8 = 15; // O_VOP SR_CHOOSE by GP bitmask (8/16/32/64B)
+pub(package) const MS_VOP_REDUCE: u8 = 16; // O_VOP SR_REDUCE -> scalar GP/FP (8/16/32/64B)
+pub(package) const MS_VOP_HALF: u8 = 17; // O_VOP SR_HALF / SR_CONCAT (16B<->32B, 32B<->64B)
+pub(package) const MS_VOP_IDIOM: u8 = 18; // O_VOP idioms (min/max/sat/absd/abs/round/bswap/clz/tbl/perm/slide)
+pub(package) const MS_VOP_MASKED_MEM: u8 = 19; // O_VOP masked load/store/gather (AVX-512, front_*, mask_const, gather)
+pub(package) const MS_VEC_BIN_MEM: u8 = 20; // vector binary op with memory or RIP-const RHS (`[mem]` / `MEM_CONST`)
+pub(package) const MS_PTEST: u8 = 21; // SSE4.1 `ptest` / AVX `vptest` setting ZF iff vector is all-zero
+pub(package) const MS_VCMP_MEM: u8 = 22; // vector float compare with memory RHS (`vcmpps`/`vcmppd`/`cmpps`/`cmppd`)
+pub(package) const MS_SPLAT_MEM: u8 = 23; // AVX2/AVX-512 memory-source `vbroadcastss`/`vbroadcastsd`
+pub(package) const MS_VEC_BIN_BCST: u8 = 24; // AVX-512 EVEX `{1to16}`/`{1to8}` broadcast-folded float binary op
+pub(package) const MS_K1_CMP: u8 = 25; // AVX-512 `vpcmp*`/`vcmp*` setting opmask `k1` for reuse across masked ops
+
 // Atomic sub-codes (`MI_ATOMIC.sub`).
 pub(package) const AT_XCHG: u8 = 0; // xchg [mem], dst (tied=src0)
 pub(package) const AT_XADD: u8 = 1; // lock xadd [mem], dst (tied=src0)
@@ -113,6 +151,11 @@ pub(package) const BIT_BLSR: u8 = 4; // BMI1 blsr: dst = src0 & (src0 - 1)
 pub(package) const BIT_BLSMSK: u8 = 5; // BMI1 blsmsk: dst = src0 ^ (src0 - 1)
 pub(package) const BIT_BLSI: u8 = 6; // BMI1 blsi: dst = src0 & -src0
 pub(package) const BIT_RORX: u8 = 7; // BMI2 rorx: dst = ror(src0, disp) (no flags)
+pub(package) const BIT_BSF: u8 = 8; // bsf: dst = lowest set bit index of nonzero src0
+pub(package) const BIT_BSR: u8 = 9; // bsr: dst = highest set bit index of nonzero src0
+pub(package) const BIT_CLZ_NZ: u8 = 10; // bsr + xor (bits-1): clz of nonzero src0 without zero check
+pub(package) const BIT_HI8: u8 = 11; // (src0 >> 8) & 0xFF (`movzx dst, rh` when src0 < 4)
+pub(package) const BIT_BTC_RI: u8 = 12; // btc dst, imm8 (flip single bit `disp`, tied dst == src0)
 
 // Div/rem/wide-mul sub-codes (`MI_IDIV.sub`).
 pub(package) const DIV_UDIV: u8 = 0;
@@ -163,6 +206,10 @@ pub(package) const FP_PSRLQ_I: u8 = 36; // SSE2 psrlq xmm_dst, imm8 (`disp`)
 pub(package) const FP_PSHUFD: u8 = 37; // SSE2 pshufd xmm_dst, xmm_src0, imm8 (`disp`, non-tied)
 pub(package) const FP_PSHUFLW: u8 = 38; // SSE2 pshuflw xmm_dst, xmm_src0, imm8 (`disp`, non-tied)
 pub(package) const FP_PINSR: u8 = 39; // pinsrb/w/d/q xmm_dst(tied src0), gp_src1, imm8 (`disp`, lane bytes `sz`)
+pub(package) const FP_ABS: u8 = 40; // scalar fabs/fabsf (clear sign bit, tied src0)
+pub(package) const FP_ROUND: u8 = 41; // scalar round/roundf (SSE4.1 roundss/roundsd away-from-zero, tied src0)
+pub(package) const FP_PUNPCKLQDQ: u8 = 42; // SSE2 punpcklqdq xmm_dst, xmm_src1 (lo64 | hi64<<64)
+pub(package) const FP_PSRLDQ_I: u8 = 43; // SSE2 psrldq xmm_dst(tied src0), imm8 (byte shift right)
 
 // FP Convert sub-codes (`MI_FP_CVT.sub`).
 pub(package) const CVT_SI2F: u8 = 0; // GP (src_sz in `scale`) -> XMM (`sz`)
@@ -179,6 +226,8 @@ pub(package) const CVT_PMOVMSKB: u8 = 10; // SSE2 pmovmskb dst_gp, src0_xmm (16-
 pub(package) const CVT_MOVMSKPS: u8 = 11; // SSE2 movmskps dst_gp, src0_xmm (4-bit dword sign mask)
 pub(package) const CVT_MOVMSKPD: u8 = 12; // SSE2 movmskpd dst_gp, src0_xmm (2-bit qword sign mask)
 pub(package) const CVT_VEXTRACT: u8 = 13; // pextrb/w/d/q dst_gp, src0_xmm, imm8 (`disp`, lane bytes `sz`)
+pub(package) const CVT_HTOF: u8 = 14; // F16C vcvtph2ps: GP u16 (`src0`) -> XMM f32 (`dst`)
+pub(package) const CVT_FTOH: u8 = 15; // F16C vcvtps2ph: XMM f32 (`src0`) -> GP u16 (`dst`)
 
 // Instruction flags (`MInst.fl`).
 pub(package) const MIF_TIED: u16 = 1; // dst tied to src0 (two-address)
@@ -192,7 +241,10 @@ pub(package) const MIF_GOT: u16 = 128; // MI_SYMADDR loads through GOT (`R_REX_G
 pub(package) const MIF_UNSIGNED: u16 = 256; // unsigned overflow/check hint
 pub(package) const MIF_SPILL_FOLDED: u16 = 512; // memory operand came from RA spill folding
 pub(package) const MIF_NO_COALESCE: u16 = 1024; // copy across shrink-wrap boundary; do not coalesce in RA
+pub(package) const MIF_EARLY_CLOB: u16 = 2048; // reads interfere with dst and clob (early-clobber)
+pub(package) const MIF_YMM_CALL: u16 = 4096; // call passes/returns YMM/ZMM; skip pre-call vzeroupper
 pub(package) const MBF_AFTER: u16 = 0x8000; // MBlock in shrink-wrap `after` region (post-prologue)
+pub(package) const MBF_FLAGS_OUT: u16 = 0x4000; // EFLAGS live out of MBlock to a successor
 
 /// Compact x86-64 MIR instruction (virtual or physical registers).
 pub(package) struct MInst {
@@ -280,6 +332,30 @@ pub(package) struct MirSym {
 
 extend MirSym as Copy {}
 
+/// Inline assembly / `@intrinsic` payload (`MirFn.asms[imm_idx]`).
+pub(package) struct MirAsm {
+    pub(package) text: String,
+    pub(package) in_mask: u64,
+    pub(package) out_mask: u64,
+    pub(package) clob_mask: u64,
+}
+
+/// Hardware SSE/AVX2/AVX-512 SIMD operation payload (`MirFn.simds[imm_idx]`).
+pub(package) struct MirSimd {
+    pub(package) kind: u8, // MS_*
+    pub(package) ty: u8, // result LIR type
+    pub(package) src_ty: u8, // primary operand LIR type
+    pub(package) src_ty2: u8, // secondary operand LIR type
+    pub(package) aux: u32, // LIR op / condition / lane / vop code + flags
+    pub(package) clob: u64, // physical scratch registers clobbered during emission
+    pub(package) imm0: u64, // constant payload 0 (mask / shift / perm / word0)
+    pub(package) imm1: u64, // constant payload 1 (perm / word1)
+    pub(package) w_lo: u32, // optional index into `MirFn.imm_pool`
+    pub(package) w_len: u16, // word count in `MirFn.imm_pool`
+}
+
+extend MirSimd as Copy {}
+
 /// Complete x86-64 MIR function (reusable across bodies via `clear()`).
 pub(package) struct MirFn {
     pub(package) insts: Vector<MInst>,
@@ -289,15 +365,22 @@ pub(package) struct MirFn {
     pub(package) jtbls: Vector<MirJtbl>,
     pub(package) jt_targets: Vector<u32>,
     pub(package) syms: Vector<MirSym>,
+    pub(package) asms: Vector<MirAsm>,
+    pub(package) simds: Vector<MirSimd>,
     pub(package) nvregs: u32,
     pub(package) vreg_fp: Vector<bool>,
+    pub(package) vreg_vec_sz: Vector<u8>, // 0=scalar, 8/16/32/64=vector reg bytes
     pub(package) vreg_remat: Vector<bool>,
     pub(package) vreg_def: Vector<u32>, // defining MInst index (NO_REG if multi-def)
     pub(package) ret_mask: u64, // physical regs live on MI_RET
     pub(package) called: bool, // body contains any call
     pub(package) has_fp: bool,
+    pub(package) uses_ymm: bool, // body holds 32B/64B YMM/ZMM register (needs vzeroupper)
+    pub(package) uses_zmm: bool, // body holds 64B ZMM register
+    pub(package) va_save_off: i32, // SysV variadic register save area offset from rsp (-1 if none)
     pub(package) spill_base: u32, // start offset of RA spill slots from rsp
     pub(package) spill_bytes: u32, // total spill bytes assigned by RA
+    pub(package) frame_bytes: u32, // total local+spill frame bytes when spills precede locals (0 = spill_base + spill_bytes)
     pub(package) slot_off: Vector<u32>, // per RA spill slot, byte offset from spill_base
     pub(package) used_csr: u64, // callee-saved regs written by RA
     pub(package) shrink_split: bool, // warm/after partition split for CSR-free warm region
@@ -313,15 +396,22 @@ extend MirFn {
             jtbls: Vector::<MirJtbl>::new(),
             jt_targets: Vector::<u32>::new(),
             syms: Vector::<MirSym>::new(),
+            asms: Vector::<MirAsm>::new(),
+            simds: Vector::<MirSimd>::new(),
             nvregs: 0,
             vreg_fp: Vector::<bool>::new(),
+            vreg_vec_sz: Vector::<u8>::new(),
             vreg_remat: Vector::<bool>::new(),
             vreg_def: Vector::<u32>::new(),
             ret_mask: 0,
             called: false,
             has_fp: false,
+            uses_ymm: false,
+            uses_zmm: false,
+            va_save_off: -1,
             spill_base: 0,
             spill_bytes: 0,
+            frame_bytes: 0,
             slot_off: Vector::<u32>::new(),
             used_csr: 0,
             shrink_split: false,
@@ -336,15 +426,22 @@ extend MirFn {
         self.jtbls.truncate(0);
         self.jt_targets.truncate(0);
         self.syms.truncate(0);
+        self.asms.truncate(0);
+        self.simds.truncate(0);
         self.nvregs = 0;
         self.vreg_fp.truncate(0);
+        self.vreg_vec_sz.truncate(0);
         self.vreg_remat.truncate(0);
         self.vreg_def.truncate(0);
         self.ret_mask = 0;
         self.called = false;
         self.has_fp = false;
+        self.uses_ymm = false;
+        self.uses_zmm = false;
+        self.va_save_off = -1;
         self.spill_base = 0;
         self.spill_bytes = 0;
+        self.frame_bytes = 0;
         self.slot_off.truncate(0);
         self.used_csr = 0;
         self.shrink_split = false;
@@ -355,10 +452,29 @@ extend MirFn {
         let id = self.nvregs;
         self.nvregs += 1;
         self.vreg_fp.push(is_fp);
+        self.vreg_vec_sz.push(0);
         self.vreg_remat.push(false);
         self.vreg_def.push(NO_REG);
         if is_fp {
             self.has_fp = true;
+        }
+        return VREG_BASE + id;
+    }
+
+    @inline
+    pub(package) fn new_vec_vreg(self: &mut Self, sz: u8) u32 {
+        let id = self.nvregs;
+        self.nvregs += 1;
+        self.vreg_fp.push(true);
+        self.vreg_vec_sz.push(sz);
+        self.vreg_remat.push(false);
+        self.vreg_def.push(NO_REG);
+        self.has_fp = true;
+        if sz >= 32 {
+            self.uses_ymm = true;
+        }
+        if sz >= 64 {
+            self.uses_zmm = true;
         }
         return VREG_BASE + id;
     }
@@ -388,8 +504,10 @@ pub(package) struct MirCfg {
     pub(package) avx: bool,
     pub(package) cpu: Cpu,
     pub(package) fb: u8,
+    pub(package) max_align: u32,
     pub(package) out_size: u32,
     pub(package) tail_ok: bool,
+    pub(package) opt_tail: bool,
     pub(package) verify: bool,
 }
 
@@ -399,10 +517,13 @@ extend MirCfg as Copy {}
 pub(package) struct MirOut {
     pub(package) called: bool,
     pub(package) has_ind_call: bool,
+    pub(package) uses_ymm: bool,
+    pub(package) warm_fall: bool,
     pub(package) stop: u32,
     pub(package) used_csr: u64,
     pub(package) warm_csr: u64,
     pub(package) spill_top: u32,
+    pub(package) frame_bytes: u32,
 }
 
 extend MirOut as Copy {}
@@ -428,17 +549,20 @@ pub(package) const fn build_ra_config(mf: &MirFn, cfg: &MirCfg) gra::RaConfig {
         1u32
     };
     let csr_cost: u32 = if mf.called {
-        (entry_freq / 3).max(1)
+        entry_freq.max(1)
     } else {
         (entry_freq as u64 * 7u64 / 4u64).min(0xFFFFFFFFu64) as u32
     };
-    // All 14-15 GP registers allocatable (rax..r15 minus rsp, and minus rbp when !omit_fp).
+    // All 14-15 GP registers allocatable (rax..r15 minus rsp, minus rbp when !omit_fp, minus r15 on Win64 when max_align > 16).
     let no_rsp: u64 = 0xFFFFu64 & ~(1u64 << 4); // bits 0..15 except rsp(4)
-    let gp_alloc = if cfg.omit_fp {
+    let mut gp_alloc = if cfg.omit_fp {
         no_rsp
     } else {
         no_rsp & ~(1u64 << 5) // exclude rbp(5)
     };
+    if cfg.win && cfg.max_align > 16 {
+        gp_alloc &= ~(1u64 << 15);
+    }
     // Win64: caller-saved GP = rax(0), rcx(1), rdx(2), r8(8), r9(9), r10(10), r11(11) = 7 regs.
     // SysV:  caller-saved GP = rax(0), rcx(1), rdx(2), rsi(6), rdi(7), r8..r11(8..11) = 9 regs.
     let gp_caller: u64 = if cfg.win {
@@ -447,12 +571,21 @@ pub(package) const fn build_ra_config(mf: &MirFn, cfg: &MirCfg) gra::RaConfig {
         0x0FC7u64
     } & gp_alloc;
     let gp_callee: u64 = gp_alloc & ~gp_caller;
-    // All 16 XMM registers (bits 16..31).
-    let fp_alloc: u64 = 0xFFFF0000u64;
-    // Win64: xmm0..xmm5 caller-saved (bits 16..21), xmm6..xmm15 callee-saved (bits 22..31).
-    // SysV:  all xmm0..xmm15 caller-saved.
+    // All 16 XMM registers (bits 16..31), plus upper 16 XMM16..XMM31 (bits 32..47) under AVX-512
+    // when no inline asm constrains encodings to low 16.
+    let fp_hi: u64 = if cfg.cpu.vector >= 64 && mf.asms.len() == 0 {
+        0xFFFF00000000u64
+    } else {
+        0u64
+    };
+    let fp_alloc: u64 = 0xFFFF0000u64 | fp_hi;
+    // Win64: xmm0..xmm5 and xmm16..xmm31 caller-saved, xmm6..xmm15 callee-saved (bits 22..31).
+    // Even when `mf.uses_ymm` is true, Win64 functions MUST save/restore the low 128 bits of
+    // xmm6..xmm15 in prologue/epilogue (`fp_callee = 0xFFC00000`); calls inside `uses_ymm`
+    // functions separately clobber `0xFFFFFFFF0000` so YMM/ZMM values are never live across calls.
+    // SysV:  all xmm0..xmm31 caller-saved.
     let fp_caller: u64 = if cfg.win {
-        0x003F0000u64
+        0x003F0000u64 | fp_hi
     } else {
         fp_alloc
     };

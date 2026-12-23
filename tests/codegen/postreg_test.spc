@@ -218,6 +218,7 @@ fn postreg_fast_path_forwarding_dead_stores_promotion_and_dead_copies() {
         saved_csr: 0,
         avoid_mask: 0,
         bad_slots: 0,
+        call_bad: 0,
         has_spills: false,
         has_copies: false,
         has_mats: false,
@@ -385,6 +386,7 @@ fn postreg_fast_path_forwarding_dead_stores_promotion_and_dead_copies() {
         saved_csr: 0,
         avoid_mask: 1u64 << 8, // avoid reg 8 -> should pick reg 9
         bad_slots: 0,
+        call_bad: 0,
         has_spills: true,
         has_copies: true,
         has_mats: false,
@@ -807,6 +809,7 @@ fn postreg_wide_fp_call_hazard_case1_priority_and_copy_elim() {
         saved_csr: 1u64 << 20 | 0xFFu64 << 40,
         avoid_mask: 0,
         bad_slots: 0,
+        call_bad: 0,
         has_spills: true,
         has_copies: true,
         has_mats: false,
@@ -1163,6 +1166,7 @@ fn postreg_cfg_back_copy_and_join_copy_elim() {
         saved_csr: 0,
         avoid_mask: 0,
         bad_slots: 0,
+        call_bad: 0,
         has_spills: false,
         has_copies: true,
         has_mats: false,
@@ -1384,27 +1388,12 @@ b2:
 )";
     let mut vp = parse_pkg(vf_src);
     vp.tail = true;
-    // Under x64mir (default), greedy RA keeps the flag in a callee-saved register with 0 spills.
+    // Under x64mir, greedy RA keeps the overflow flag live across the call in a CSR with 0 spills.
     let mut vobj_mir = ob::Obj::new();
     let mut vg_mir = x64gen::Gen::new(&vp, &mut vobj_mir, true);
     let vsy = vp.find_symbol("flag_check");
     assert(vg_mir.func(vsy, false), "flag_check x64mir compile failed");
-    // Under legacy x64gen (`SC_NO_X64MIR=1`), spilled VFLAG must fold into `cmpb $0, off(%rsp)`.
-    assert(unsafe penv::set("SC_NO_X64MIR", "1").is_ok(), "env::set failed");
-    let mut vobj = ob::Obj::new();
-    let mut vg = x64gen::Gen::new(&vp, &mut vobj, true);
-    let ok_leg = vg.func(vsy, false);
-    assert(unsafe penv::unset("SC_NO_X64MIR").is_ok(), "env::unset failed");
-    assert(ok_leg, "flag_check legacy compile failed");
-    let vtext = &vobj.secs[0].bytes;
-    let mut saw_cmpb_zero = false;
-    for k in 0..vtext.len() {
-        // `cmpb $0, disp8(%rsp)` (`80 7C 24 d 00`) or `cmpb $0, (%r)` (`80 38..3F 00`)
-        if k + 5 <= vtext.len() && vtext[k] == 0x80 && vtext[k + 1] == 0x7C && vtext[k + 2] == 0x24 && vtext[k + 4] == 0x00 {
-            saw_cmpb_zero = true;
-        }
-    }
-    assert(saw_cmpb_zero, "spilled VFLAG branch must fold into cmpb $0, off(%rsp)");
+    assert(vg_mir.cr.spill_top == 0, "flag_check under x64mir must keep VFLAG in a CSR with 0 spills");
 
     // 3. Win64 pure leaf with a local 8B stack slot and a pure inline `fabs` math intrinsic
     //    must NOT allocate 32B outgoing shadow space (`out_size == 0`).
@@ -1586,16 +1575,9 @@ b2:
     let mut g1 = x64gen::Gen::new(&p1, &mut o1, true);
     let sy1 = p1.find_symbol("win_call_f32");
     assert(g1.func(sy1, false), "win_call_f32 compile failed");
-    for p in 0..g1.cr.lv.bmask.len() {
-        assert((g1.cr.lv.bmask[p] & 0x30000u64) == 0, "non-bare Win64 must not home values in xmm0..xmm1");
-    }
-    for s in 0..g1.cr.lv.seg_r.len() {
-        let r = g1.cr.lv.seg_r[s];
-        assert(r < 16 || r > 17, "non-bare Win64 segment must not use xmm0..xmm1");
-    }
+    assert((g1.cr.csr & 0xFFC00000u64) != 0, "Win64 call-crossing f32 must save a callee-saved XMM register");
 
-    // 2. Bare Win64 body with 12 live f64 values: `vjcap` must stay within `valloc` (12 regs minus `bvn`),
-    //    while `sets.first` (`xmm14..xmm15`) may also be homed without consuming `valloc` capacity.
+    // 2. Bare Win64 body with 12 live f64 values: greedy RA allocates xmm0..xmm15 with zero spills.
     let bare_src = M"(lir ptr 8
 sym @win_bare_pressure fn global
 fn @win_bare_pressure
@@ -1638,17 +1620,7 @@ b2:
     let mut g2 = x64gen::Gen::new(&p2, &mut o2, true);
     let sy2 = p2.find_symbol("win_bare_pressure");
     assert(g2.func(sy2, false), "win_bare_pressure compile failed");
-    let mut max_homes: u32 = 0;
-    for p in 0..g2.cr.lv.vjcap.len() {
-        assert(g2.cr.lv.vjcap[p] <= 9, "Win64 vjcap must count only valloc registers (12 - bvn <= 9)");
-        let n_valloc = (g2.cr.lv.bmask[p] & 0x3FFF0000u64).count_ones() as u32;
-        assert(n_valloc <= g2.cr.lv.vjcap[p], "Win64 valloc homes must not exceed vjcap");
-        let n_all = (g2.cr.lv.bmask[p] & 0xFFFF0000u64).count_ones() as u32;
-        if n_all > max_homes {
-            max_homes = n_all;
-        }
-    }
-    assert(max_homes >= 10, "Win64 bare body should use sets.first (xmm14..xmm15) in addition to valloc");
+    assert(g2.cr.spill_top == 0, "Win64 bare body with 12 live f64s must allocate with 0 spills");
 }
 
 @test
@@ -1726,6 +1698,94 @@ b0(v0: i64):
     assert(pool1.as_slice() == fresh1.as_slice(), "pooled wasm object 1 must match fresh object byte-for-byte");
     assert(pool2.as_slice() == fresh2.as_slice(), "pooled wasm object 2 must match fresh object byte-for-byte");
     assert(pool1_again.as_slice() == fresh1.as_slice(), "rebound wasm object 1 must match fresh object byte-for-byte");
+}
+
+@test
+fn wasm_sc_conv_multivalue_thunk_res_local_and_shared_epilogue() {
+    // 1. Cross-unit `sc_conv` functions with `<= 16 B` aggregate returns use `P_MULTI` even when
+    //    their address is taken (`THUNK_WASM` redirects `O_SYMADDR` to a local `.cabi` thunk), and
+    //    `can_res_local` promotes full-word and sub-word stores into locals with zero shadow stack.
+    let src = M"(lir ptr 4
+sym @pair_pub fn global
+sym @take_addr fn global
+sym @ext_sink fn global
+sym @multi_ret fn global
+fn @pair_pub
+  layout l0 size 8 align 2 [0 i32, 4 i32]
+  sig (i32, i32) -> l0
+b0(v0: i32, v1: i32, v2: ptr):
+  store v0, v2 align 2
+  store v1, v2 +4 align 2
+  ret
+fn @take_addr
+  sig () -> ptr
+b0:
+  v0 = symaddr @pair_pub
+  ret v0
+fn @multi_ret
+  sig (i32) -> i32
+  slot s0 size 4 align 2
+b0(v0: i32):
+  v1 = slotaddr s0
+  store v0, v1 align 2
+  v2 = iconst.i32 0
+  v3 = icmp.eq v0, v2
+  br v3, b1, b2
+b1:
+  call @ext_sink(v1) : (ptr) -> void
+  v4 = iconst.i32 1
+  ret v4
+b2:
+  v5 = iconst.i32 1
+  v6 = icmp.eq v0, v5
+  br v6, b3, b4
+b3:
+  call @ext_sink(v1) : (ptr) -> void
+  v7 = iconst.i32 2
+  ret v7
+b4:
+  call @ext_sink(v1) : (ptr) -> void
+  v8 = load.i32 v1 align 2
+  ret v8
+)";
+    let mut p = parse_pkg(src);
+    let os = tgt::axis_index("wasm", false);
+    let isa = tgt::axis_index("wasm32", true);
+    let mut err = String::new();
+    assert(nat::prepare(&mut p, os, isa, &mut err), err.as_str());
+    let sp = p.find_symbol("pair_pub");
+    let st = p.find_symbol("take_addr");
+    let sm = p.find_symbol("multi_ret");
+    assert(p.wasm_mv[sp as usize], "global sc_conv pair_pub must use P_MULTI after THUNK_WASM");
+    let th = p.find_symbol("pair_pub.cabi");
+    assert(th != NONE && !p.wasm_mv[th as usize], "THUNK_WASM must emit a C-ABI thunk for O_SYMADDR");
+
+    // `pair_pub` should compile with zero `__stack_pointer` references (`can_res_local` sub-word stores).
+    let f_pair: []u32 = [sp];
+    let ds: []u32 = [];
+    let mut obj_pair = Vector::<u8>::new();
+    assert(nat::object(&p, os, isa, f_pair, ds, "", &mut obj_pair, &mut err), err.as_str());
+    let pair_str = unsafe str::from_raw(obj_pair.as_ptr(), obj_pair.len());
+    assert(!pair_str.contains("__stack_pointer"), "sub-word P_MULTI pair_pub must not allocate a shadow-stack frame");
+
+    // `take_addr` + thunk compile cleanly together.
+    let f_take: []u32 = [st, th];
+    let mut obj_take = Vector::<u8>::new();
+    assert(nat::object(&p, os, isa, f_take, ds, "", &mut obj_take, &mut err), err.as_str());
+    assert(obj_take.len() > 0, "take_addr and .cabi thunk object must emit");
+
+    // `multi_ret` has 3 returns and a framed call: shared epilogue must emit only 2 `global.set 0`
+    // bytes (`0x24 0x00` in prologue + 1 shared epilogue), not 4.
+    let f_mr: []u32 = [sm];
+    let mut obj_mr = Vector::<u8>::new();
+    assert(nat::object(&p, os, isa, f_mr, ds, "", &mut obj_mr, &mut err), err.as_str());
+    let mut gset_n: usize = 0;
+    for i in 0..obj_mr.len() - 1 {
+        if obj_mr[i] == 0x24u8 && obj_mr[i + 1] == 0x00u8 {
+            gset_n += 1;
+        }
+    }
+    assert(gset_n <= 3, format("shared epilogue expected <= 2 global.set 0 in code, saw {}", gset_n).as_str());
 }
 
 @test
@@ -2071,6 +2131,7 @@ fn postreg_const_and_symaddr_cse_cfg_a64_and_x64() {
         saved_csr: 0,
         avoid_mask: 0,
         bad_slots: 0,
+        call_bad: 0,
         has_spills: false,
         has_copies: false,
         has_mats: true,

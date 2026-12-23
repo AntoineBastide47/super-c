@@ -119,16 +119,6 @@ pub(package) const fn rip() Mem {
     return Mem { base: RIP, index: NOREG, scale: 0, disp: 0 };
 }
 
-/// Absolute 32-bit displacement (`[disp32]` via SIB base=5, index=none), 0 for a relocation (e.g. `fs:[TPOFF32]`).
-pub(package) const fn abs32() Mem {
-    return Mem { base: NOREG, index: NOREG, scale: 0, disp: 0 };
-}
-
-/// `base` + forced 32-bit displacement 0 for a relocation (e.g. `[base + SECREL]`).
-pub(package) const fn at_rel(base: u8) Mem {
-    return Mem { base: base, index: NOREG, scale: 4, disp: 0 };
-}
-
 /// `Code::relax`'s position of no inserted bytes.
 pub(package) const NO_INS: u32 = 0xFFFFFFFF;
 
@@ -202,6 +192,7 @@ pub(package) struct Code {
     pub(package) call_at: u32,
     pub(package) rbp_at: u32,
     pub(package) landed: u32,
+    pub(package) ins_placed: u32,
     /// Bitmask of GP (bits 0..15) and XMM/YMM/ZMM (bits 16..47) registers written by emitted instructions.
     pub(package) written: u64,
     /// The SSE operations take their VEX forms: a body compiled for AVX, whose ymm registers' upper halves
@@ -226,6 +217,8 @@ struct Relax {
     pre: Vector<bool>,
     save: Vector<u32>,
     cut: Vector<u32>,
+    to_idx: Vector<u32>,
+    jpad: Vector<i64>,
     pad_at: Vector<u32>,
     nb: Vector<u8>,
     tos: Vector<u32>,
@@ -246,6 +239,8 @@ extend Relax {
         self.pre.truncate(0);
         self.save.truncate(0);
         self.cut.truncate(0);
+        self.to_idx.truncate(0);
+        self.jpad.truncate(0);
         self.pad_at.truncate(0);
         self.nb.truncate(0);
     }
@@ -263,6 +258,7 @@ extend Code {
             call_at: 0xFFFFFFFF,
             rbp_at: 0xFFFFFFFF,
             landed: 0xFFFFFFFF,
+            ins_placed: 0,
             written: 0,
             vex: false,
             rec_ops: false,
@@ -283,6 +279,7 @@ extend Code {
         self.call_at = 0xFFFFFFFF;
         self.rbp_at = 0xFFFFFFFF;
         self.landed = 0xFFFFFFFF;
+        self.ins_placed = 0;
         self.written = 0;
         self.rec_imm = false;
         self.rec_pos = 0;
@@ -382,44 +379,6 @@ extend Code {
         }
     }
 
-    /// Fill `self.b[at..end]` with canonical multi-byte x86-64 NOP instructions.
-    pub(package) const fn patch_nop(self: &mut Self, at: u32, end: u32) {
-        let forms: [u64; 9] = [
-            0,
-            0x90,
-            0x9066,
-            0x001F0F,
-            0x00401F0F,
-            0x0000441F0F,
-            0x0000441F0F66,
-            0x00000000801F0F,
-            0x0000000000841F0F,
-        ];
-        let mut p = at;
-        while p < end {
-            let k = (end - p).min(8);
-            for q in 0..k {
-                self.b[(p + q) as usize] = (forms[k as usize] >> 8 * q as u64) as u8;
-            }
-            p += k;
-        }
-    }
-
-    /// Overwrite `self.b[at..end]` with `src` (padding the tail with NOPs); fails if `src` does not fit.
-    pub(package) const fn patch_bytes(self: &mut Self, at: u32, end: u32, src: []u8) bool {
-        let slen = src.len() as u32;
-        if slen > end - at {
-            return false;
-        }
-        for q in 0..src.len() {
-            self.b[at as usize + q] = src[q];
-        }
-        if at + slen < end {
-            self.patch_nop(at + slen, end);
-        }
-        return true;
-    }
-
     /// Record additional written register bits (GP 0..15, XMM/YMM/ZMM 16..47) from raw byte sequences.
     pub(package) const fn mark_written(self: &mut Self, m: u64) {
         self.written |= m;
@@ -431,30 +390,6 @@ extend Code {
 
     const fn wvec(self: &mut Self, r: u8) {
         self.written |= 1u64 << 16 + (r as u64 & 31);
-    }
-
-    /// Add the code of `o` at the end, with its jumps and its operands based on `IN`: its first position
-    /// here.
-    pub(package) fn append(self: &mut Self, o: &Code) u32 {
-        let base = self.len();
-        self.b.extend_from_slice(o.b[0..o.b.len()]);
-        self.written |= o.written;
-        for k in 0..o.jumps.len() {
-            self.jumps.push(base + o.jumps[k]);
-        }
-        for k in 0..o.in_at.len() {
-            self.in_at.push(base + o.in_at[k]);
-        }
-        if self.stack_at == 0xFFFFFFFF && o.stack_at != 0xFFFFFFFF {
-            self.stack_at = base + o.stack_at;
-        }
-        if self.call_at == 0xFFFFFFFF && o.call_at != 0xFFFFFFFF {
-            self.call_at = base + o.call_at;
-        }
-        if self.rbp_at == 0xFFFFFFFF && o.rbp_at != 0xFFFFFFFF {
-            self.rbp_at = base + o.rbp_at;
-        }
-        return base;
     }
 
     // An instruction that uses the stack is being written (`stack_at`).
@@ -555,6 +490,26 @@ extend Code {
             }
         }
         // `cut[k]`: the bytes the jumps before jump k save; `cut[nj]` all of them.
+        // Precompute `to_idx[k]` (index of `to[k]` in `op`) and `jpad[k]` (max pad bytes between jump and target)
+        // once before the fixed-point loop so every pass is O(nj) with zero binary searches.
+        let nh = r.hs.len();
+        r.to_idx.reserve(nj);
+        if nh != 0 {
+            r.jpad.reserve(nj);
+        }
+        for k in 0..nj {
+            let tk = r.to[k];
+            r.to_idx.push(upto(&r.op, tk));
+            if nh != 0 {
+                let op_k = r.op[k];
+                let (lo, hi) = if tk > op_k {
+                    (op_k, tk + 1 - r.pre[k] as u32)
+                } else {
+                    (tk, op_k + 1)
+                };
+                r.jpad.push(r.bound[upto(&r.hs, hi) as usize] - r.bound[upto(&r.hs, lo + 1) as usize]);
+            }
+        }
         r.cut.resize_default(nj + 1);
         for _ in 0..nj + 1 {
             for k in 0..nj {
@@ -566,15 +521,12 @@ extend Code {
                 if r.save[k] == full {
                     continue;
                 }
-                let d = moved(&r.op, &r.cut, r.to[k]) as i64 - (moved(&r.op, &r.cut, r.op[k]) as i64 + (full - r.save[k]) as i64);
-                // The bytes before the positions in (lo, hi] (in (lo, hi) to land before them) move the jump
-                // and its target apart.
-                let (lo, hi) = if r.to[k] > r.op[k] {
-                    (r.op[k], r.to[k] + 1 - r.pre[k] as u32)
+                let d = (r.to[k] - r.cut[r.to_idx[k] as usize]) as i64 - ((r.op[k] - r.cut[k]) as i64 + (full - r.save[k]) as i64);
+                let pad = if nh == 0 {
+                    0i64
                 } else {
-                    (r.to[k], r.op[k] + 1)
+                    r.jpad[k]
                 };
-                let pad = (r.bound[upto(&r.hs, hi) as usize] - r.bound[upto(&r.hs, lo + 1) as usize]) as i64;
                 if d == 0 && pad == 0 {
                     r.save[k] = full;
                     changed = true;
@@ -592,7 +544,6 @@ extend Code {
         }
         // The bytes before each of `hs`, in order, from its position past the shorter jumps and the bytes before
         // it: the inserted ones, then a head's no-ops; `pad_at[h]`: those before `hs[h]`.
-        let nh = r.hs.len();
         r.pad_at.reserve(nh + 1);
         r.pad_at.push(0);
         for h in 0..nh {
@@ -616,19 +567,26 @@ extend Code {
             } else {
                 self.b.len() as u32
             };
-            for q in from..end + 1 {
-                while h < nh && r.hs[h] == q {
+            let mut cur = from;
+            while h < nh && r.hs[h] <= end {
+                let pos = r.hs[h];
+                if pos > cur {
+                    r.nb.extend_from_slice(&self.b[cur as usize..pos as usize]);
+                    cur = pos;
+                }
+                while h < nh && r.hs[h] == pos {
                     let mut n = r.pad_at[h + 1] - r.pad_at[h];
-                    if q == ins_at {
+                    if pos == ins_at {
+                        self.ins_placed = r.nb.len() as u32;
                         r.nb.extend_from_slice(ins);
                         n -= ins.len() as u32;
                     }
                     nops(&mut r.nb, n);
                     h += 1;
                 }
-                if q < end {
-                    r.nb.push(self.b[q as usize]);
-                }
+            }
+            if cur < end {
+                r.nb.extend_from_slice(&self.b[cur as usize..end as usize]);
             }
             if k == nj {
                 break;
@@ -644,10 +602,13 @@ extend Code {
                 0
             };
             let here = r.nb.len() as i64;
-            let tgt = if r.pre[k] {
-                moved(&r.op, &r.cut, r.to[k]) + r.pad_at[upto(&r.hs, r.to[k]) as usize]
+            let moved_to = r.to[k] - r.cut[r.to_idx[k] as usize];
+            let tgt = if nh == 0 {
+                moved_to
+            } else if r.pre[k] {
+                moved_to + r.pad_at[upto(&r.hs, r.to[k]) as usize]
             } else {
-                placed(&r.op, &r.cut, &r.hs, &r.pad_at, r.to[k])
+                moved_to + r.pad_at[upto(&r.hs, r.to[k] + 1) as usize]
             } as i64;
             if r.save[k] != 0 {
                 r.nb.push(
@@ -671,8 +632,14 @@ extend Code {
                 }
             }
         }
-        for k in 0..at.len() {
-            at[k] = placed(&r.op, &r.cut, &r.hs, &r.pad_at, at[k]);
+        if nh == 0 {
+            for k in 0..at.len() {
+                at[k] = moved(&r.op, &r.cut, at[k]);
+            }
+        } else {
+            for k in 0..at.len() {
+                at[k] = placed(&r.op, &r.cut, &r.hs, &r.pad_at, at[k]);
+            }
         }
         let nb = replace(&mut r.nb, Vector::<u8>::new());
         r.nb = replace(&mut self.b, nb);
@@ -1153,26 +1120,14 @@ extend Code {
         }
     }
 
-    /// `[m]` = `k`, `sz` bytes (a 32-bit immediate sign-extended to 8 bytes).
-    pub(package) fn mov_mi(self: &mut Self, sz: u32, m: Mem, k: i32) {
+    /// `dst += 1` (`!is_dec`) or `dst -= 1` (`is_dec`), 1 byte shorter than `add`/`sub $1` (preserves CF).
+    pub(package) fn inc_dec_r(self: &mut Self, sz: u32, is_dec: bool, dst: u8) {
         let at = self.len();
+        self.wgp(dst);
         self.osize(sz);
-        if sz == 1 {
-            self.rm_raw(0, 0xC6, false, 0, m, false);
-            self.byte(k as u32);
-        } else {
-            self.rm_raw(0, 0xC7, sz == 8, 0, m, false);
-            if sz == 2 {
-                self.byte(k as u32);
-                self.byte(k as u32 >> 8);
-            } else {
-                self.d32(k as u32);
-            }
-        }
+        self.rr_raw(0, 0xFF, sz == 8, ast::pick(is_dec, 1u8, 0u8), dst, false);
         if self.rec_ops {
-            let is_sp = m.base == RSP && m.index == NOREG;
-            let fl = ast::pick(is_sp, XOP_SP_ST, 0u16);
-            self.rec_push(at, mem_rd(m), 0, 0, m.disp, fl, 0xFF, 0xFF, sz as u8);
+            self.rec_push(at, gbit(dst), gbit(dst), 0, 0, 0, dst, 0xFF, sz as u8);
         }
     }
 
@@ -1228,7 +1183,7 @@ extend Code {
     pub(package) fn test_ri(self: &mut Self, sz0: u32, a: u8, k: u32) {
         let at = self.len();
         // Narrow to 8-bit or 32-bit when the upper immediate bits are zero (`test_ri_narrow_holds`).
-        let sz = if sz0 >= 4 && k <= 0x7F {
+        let sz = if sz0 >= 2 && k <= 0x7F {
             1u32
         } else if sz0 == 8 && k <= 0x7FFFFFFF {
             4u32
@@ -1262,7 +1217,7 @@ extend Code {
     /// The flags of `[m]` & `k` (32-bit zero-extended or sign-extended immediate, narrowed to 1 or 4 bytes when safe).
     pub(package) fn test_mi(self: &mut Self, sz0: u32, m: Mem, k: u32) {
         let at = self.len();
-        let sz = if sz0 >= 4 && k <= 0x7F {
+        let sz = if sz0 >= 2 && k <= 0x7F {
             1u32
         } else if sz0 == 8 && k <= 0x7FFFFFFF {
             4u32
@@ -1311,19 +1266,24 @@ extend Code {
         }
     }
 
-    /// `dst` = `dst` * `src` (the low `sz` bytes; sz 4 or 8).
-    /// `dst` = `dst` << `k` | `src` >> (width - `k`) (SHLD by an immediate).
-    pub(package) fn shld_ri(self: &mut Self, sz: u32, dst: u8, src: u8, k: u32) {
+    pub(package) fn unary_m(self: &mut Self, op: u32, sz: u32, m: Mem) {
         let at = self.len();
-        self.wgp(dst);
+        if op != NOT && op != NEG {
+            self.wgp(RAX);
+            self.wgp(RDX);
+        }
         self.osize(sz);
-        self.rr_raw(0, 0x0FA4, sz == 8, src, dst, false);
-        self.byte(k);
+        self.rm_raw(0, ast::pick(sz == 1, 0xF6u32, 0xF7u32), sz == 8, op as u8, m, sz == 1);
         if self.rec_ops {
-            self.rec_push(at, gbit(dst) | gbit(src), gbit(dst), 0, 0, 0, dst, src, sz as u8);
+            let is_sp = m.base == RSP && m.index == NOREG;
+            let fl = ast::pick(is_sp, XOP_SP_LD, 0u16);
+            let rd = mem_rd(m) | ast::pick(op == NOT || op == NEG, 0u64, gbit(RAX));
+            let wr = ast::pick(op == NOT || op == NEG, 0u64, gbit(RAX) | gbit(RDX));
+            self.rec_push(at, rd, wr, 0, m.disp, fl, 0xFF, 0xFF, sz as u8);
         }
     }
 
+    /// `dst` = `dst` * `src` (the low `sz` bytes; sz 4 or 8).
     pub(package) fn imul_rr(self: &mut Self, sz: u32, dst: u8, src: u8) {
         let at = self.len();
         self.wgp(dst);
@@ -1398,16 +1358,6 @@ extend Code {
         }
         if self.rec_ops {
             self.rec_push(at, gbit(r), gbit(r), 0, 0, 0, r, 0xFF, sz as u8);
-        }
-    }
-
-    /// shld (`left`) or shrd `dst`, `src`, cl: 64 bits.
-    pub(package) fn shd_cl(self: &mut Self, left: bool, dst: u8, src: u8) {
-        let at = self.len();
-        self.wgp(dst);
-        self.rr_raw(0, ast::pick(left, 0x0FA5u32, 0x0FADu32), true, src, dst, false);
-        if self.rec_ops {
-            self.rec_push(at, gbit(dst) | gbit(src) | gbit(RCX), gbit(dst), 0, 0, 0, dst, src, 8);
         }
     }
 
@@ -1486,16 +1436,6 @@ extend Code {
         self.byte(0xC8 + (r as u32 & 7));
     }
 
-    /// MOVBE: `r` = the `sz` bytes at `m` reversed (`store`: the bytes of `r` reversed to `m`); 2, 4 or 8
-    /// bytes.
-    pub(package) fn movbe(self: &mut Self, store: bool, sz: u32, r: u8, m: Mem) {
-        if !store {
-            self.wgp(r);
-        }
-        self.osize(sz);
-        self.rm_raw(0, ast::pick(store, 0x0F38F1u32, 0x0F38F0u32), sz == 8, r, m, false);
-    }
-
     /// BMI1 ANDN: `dst` = !`a` & `b` (4 or 8 bytes).
     pub(package) fn andn(self: &mut Self, sz: u32, dst: u8, a: u8, b: u8) {
         self.wgp(dst);
@@ -1530,21 +1470,6 @@ extend Code {
         self.byte(k);
     }
 
-    /// BMI2 MULX: `hi`:`lo` = rdx * `src` (64 bits, unsigned), no flags; `hi` the high half when both
-    /// name one register.
-    pub(package) fn mulx(self: &mut Self, hi: u8, lo: u8, src: u8) {
-        self.wgp(hi);
-        self.wgp(lo);
-        self.vex_rr_raw(0xF2, 2, 0xF6, true, false, hi, lo, src);
-    }
-
-    /// `mulx` of the 8 bytes at `m`.
-    pub(package) fn mulx_m(self: &mut Self, hi: u8, lo: u8, m: Mem) {
-        self.wgp(hi);
-        self.wgp(lo);
-        self.vex_rm_raw(0xF2, 2, 0xF6, true, false, hi, lo, m);
-    }
-
     /// xchg `r`, `[m]` (locked).
     pub(package) fn xchg_m(self: &mut Self, sz: u32, r: u8, m: Mem) {
         self.wgp(r);
@@ -1568,10 +1493,21 @@ extend Code {
         self.rm_raw(0, ast::pick(sz == 1, 0x0FB0u32, 0x0FB1u32), sz == 8, r, m, sz == 1);
     }
 
-    pub(package) fn mfence(self: &mut Self) {
-        self.byte(0x0F);
-        self.byte(0xAE);
+    pub(package) fn fence_seqcst(self: &mut Self, red_zone: bool) {
+        // `lock orl $0, -0x40(%rsp)` (SysV red zone) / `lock orl $0, (%rsp)` (Win64):
+        // full SeqCst memory barrier without `mfence`'s instruction-stream serialization.
         self.byte(0xF0);
+        self.byte(0x83);
+        if red_zone {
+            self.byte(0x4C);
+            self.byte(0x24);
+            self.byte(0xC0);
+            self.byte(0x00);
+        } else {
+            self.byte(0x0C);
+            self.byte(0x24);
+            self.byte(0x00);
+        }
     }
 
     pub(package) fn ud2(self: &mut Self) {
@@ -1800,70 +1736,21 @@ extend Code {
         }
     }
 
-    /// Non-temporal integer store (`movnti m32/m64, r32/r64`); falls back to `store` for narrower widths.
-    pub(package) fn store_nt(self: &mut Self, sz: u32, src: u8, m: Mem) {
-        if sz == 4 {
-            self.rm_raw(0, 0x0FC3, false, src, m, false);
-        } else if sz == 8 {
-            self.rm_raw(0, 0x0FC3, true, src, m, false);
-        } else {
-            self.store(sz, src, m);
-        }
-    }
-
-    /// Non-temporal vector store (`movntdq`/`vmovntdq`); caller guarantees `m` is `n`-byte aligned.
-    pub(package) fn vstore_nt(self: &mut Self, n: u32, src: u8, m: Mem, avx: bool) {
-        if n == 64 {
-            self.evex_m(0x66, 1, 0xE7, false, 2, src, 0, m, 64);
-        } else if n == 32 {
-            if src >= 16 {
-                self.evex_m(0x66, 1, 0xE7, false, 1, src, 0, m, 32);
-            } else {
-                self.vex_rm_raw(0x66, 1, 0xE7, false, true, src, 0, m);
-            }
-        } else if n == 16 {
-            if avx && src >= 16 {
-                self.evex_m(0x66, 1, 0xE7, false, 0, src, 0, m, 16);
-            } else if avx {
-                self.vex_rm_raw(0x66, 1, 0xE7, false, false, src, 0, m);
-            } else {
-                self.rm_raw(0x66, 0x0FE7, false, src, m, false);
-            }
-        } else {
-            self.vstore(n, src, m);
-        }
-    }
-
-    /// Non-temporal vector load (`movntdqa`/`vmovntdqa`, SSE4.1+/AVX2+); caller guarantees `m` is `n`-byte aligned.
-    pub(package) fn vload_nt(self: &mut Self, n: u32, dst: u8, m: Mem, sse41: bool, avx2: bool) {
-        self.wvec(dst);
-        if n == 64 && avx2 {
-            self.evex_m(0x66, 2, 0x2A, false, 2, dst, 0, m, 64);
-        } else if n == 32 && avx2 {
-            if dst >= 16 {
-                self.evex_m(0x66, 2, 0x2A, false, 1, dst, 0, m, 32);
-            } else {
-                self.vex_rm_raw(0x66, 2, 0x2A, false, true, dst, 0, m);
-            }
-        } else if n == 16 && sse41 {
-            if avx2 && dst >= 16 {
-                self.evex_m(0x66, 2, 0x2A, false, 0, dst, 0, m, 16);
-            } else if avx2 {
-                self.vex_rm_raw(0x66, 2, 0x2A, false, false, dst, 0, m);
-            } else {
-                self.rm_raw(0x66, 0x0F382A, false, dst, m, false);
-            }
-        } else {
-            self.vload(n, dst, m);
-        }
-    }
-
-    fn vex_rr_raw(self: &mut Self, pfx: u32, mm: u32, op: u32, w: bool, l: bool, dst: u8, src1: u8, src2: u8) {
+    fn vex_rr_raw(self: &mut Self, pfx: u32, mm: u32, op: u32, w: bool, l: bool, dst: u8, mut src1: u8, mut src2: u8) {
         if (dst | src1 | src2) >= 16 {
             let f = evex_form(pfx, map_op(mm, op), dst, w, false);
             assert(f != EV_NONE, "x64: a VEX operation without an EVEX form on xmm16..xmm31");
             self.evex_r_raw(pfx, mm, op, ev_w(f, w), l as u32, dst, src1, src2);
             return;
+        }
+        // Canonicalize commutative 0F packed integer/bitwise VEX ops to the 2-byte VEX prefix (matches
+        // `x64tab::encode`; excludes float `vaddp*`/`vmulp*` 0x58/0x59 which pick src1's NaN payload).
+        if mm == 1 && !w && (pfx == 0 || pfx == 0x66) && src1 < 8 && src2 >= 8 && op != 0x58 && op != 0x59 && commutes(
+            op,
+        ) {
+            let tmp = src1;
+            src1 = src2;
+            src2 = tmp;
         }
         let r = inv_bit(dst, 3) << 7;
         let b = inv_bit(src2, 3) << 5;
@@ -1952,6 +1839,26 @@ extend Code {
         self.evex_r_raw(pfx, mm, op, w, 2, dst, src1, src2);
     }
 
+    /// Masked EVEX reg-reg instruction (`vpblendmd zmm{k1}, v, rm`, etc.).
+    pub(package) fn evex_k_rr(
+        self: &mut Self,
+        pfx: u32,
+        mm: u32,
+        op: u32,
+        w: bool,
+        ll: u32,
+        dst: u8,
+        src1: u8,
+        src2: u8,
+        km: u8,
+        z: bool,
+    ) {
+        self.wvec(dst);
+        self.evex_pk(pfx, mm, w, ll, dst, src1, inv_bit(src2, 4), inv_bit(src2, 3), km, z);
+        self.byte(op);
+        self.byte(0xC0 | (dst & 7) << 3 | src2 & 7);
+    }
+
     /// Every bit of the low `n` bytes (16, 32, 64) of xmm `r` set: `vpternlogd r, r, r, 0xFF` (EVEX.66.0F3A.W0
     /// 25), for zmm registers and xmm16..xmm31, which `pcmpeqd` cannot write.
     pub(package) fn vones(self: &mut Self, n: u32, r: u8) {
@@ -1988,26 +1895,6 @@ extend Code {
     pub(package) fn evex_r(self: &mut Self, pfx: u32, mm: u32, op: u32, w: bool, ll: u32, reg: u8, v: u8, rm: u8) {
         self.wvec(reg);
         self.evex_r_raw(pfx, mm, op, w, ll, reg, v, rm);
-    }
-
-    /// Masked EVEX register-register instruction into vector `reg` (`vpblendm{b,w,d,q}` etc.).
-    pub(package) fn evex_rk(
-        self: &mut Self,
-        pfx: u32,
-        mm: u32,
-        op: u32,
-        w: bool,
-        ll: u32,
-        reg: u8,
-        v: u8,
-        rm: u8,
-        km: u8,
-        z: bool,
-    ) {
-        self.wvec(reg);
-        self.evex_pk(pfx, mm, w, ll, reg, v, inv_bit(rm, 4), inv_bit(rm, 3), km, z);
-        self.byte(op);
-        self.modrm_rr(reg, rm);
     }
 
     /// EVEX vector compare/test into opmask register `kreg` (1..7) at length `ll` (0: 128, 1: 256, 2: 512).
@@ -2229,8 +2116,8 @@ extend Code {
     }
 
     /// vzeroupper: the ymm registers' upper halves zeroed, before code of the legacy SSE encoding.
+    /// Preserves the low 128 bits of xmm0..xmm15 (including Win64 callee-saved xmm6..xmm15).
     pub(package) fn vzeroupper(self: &mut Self) {
-        self.written |= 0xFFFFu64 << 16;
         self.byte(0xC5);
         self.byte(0xF8);
         self.byte(0x77);
