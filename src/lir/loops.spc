@@ -3842,7 +3842,7 @@ extend LoopOpt {
             self.cf_next.push(b.edge_arg(be, j));
         }
         let t = term(b, eb);
-        if (t.a & (VPARAM | VFLAG)) != 0 || !self.defined_in(t.a) || b.insts[t.a as usize].op != O_ICMP {
+        if t.op != O_BR || (t.a & (VPARAM | VFLAG)) != 0 || !self.defined_in(t.a) || b.insts[t.a as usize].op != O_ICMP {
             return false;
         }
         let ci = b.insts[t.a as usize];
@@ -5179,11 +5179,12 @@ extend LoopOpt {
             }
             let k = if self.vid[x] != 0 {
                 self.idiom_class(b, ptr, u, x as u32)
-            } else if !one && t.op == O_TRUNC && (t.a == q || t.a == self.vstep && t.a != VNONE) && is_int(t.ty) && self.lane_size(
+            } else if !one && self.ctr_off_trunc(b, ptr, u, q, i) {
+                VK_STEP
+            } else if !one && t.op == O_TRUNC && (t.a == q || t.a == self.vstep && t.a != VNONE || (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && t.a >= ub.start && t.a < ub.start + ub.len - 1 && self.vk[(t.a - ub.start) as usize] == VK_STEP) && is_int(
                 t.ty,
-                ptr,
-            ) {
-                // The counter or its next value truncated: the lanes count on from it (`vector_ind`).
+            ) && self.lane_size(t.ty, ptr) {
+                // The counter, its next value, or a counter + invariant offset truncated: the lanes count on from it (`vector_ind`).
                 self.vind.push(i);
                 VK_LANE
             } else if self.mod_index(b, ptr, u, i, t) {
@@ -15196,15 +15197,72 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_OR, ty: vt, aux: 0, a: lo64, b: up, c: 0 }, l);
     }
 
+    // Whether instruction `i` in body `u` is `add/sub(q, inv)` (or `add/sub(inv, q)`) with loop-invariant
+    // `inv` whose only uses are narrow `O_TRUNC` instructions inside `u` (no outside use). Classifying it
+    // as `VK_STEP` lets `vector_ind` materialize its truncated lanes without widening the 64-bit counter.
+    fn ctr_off_trunc(self: &mut Self, b: &Body, ptr: u32, u: u32, q: Value, i: u32) bool {
+        let t = b.insts[i as usize];
+        if i == self.vstep || t.op != O_ADD && t.op != O_SUB || !is_int(t.ty) {
+            return false;
+        }
+        let inv = if t.a == q && t.b != q && !self.defined_in(t.b) {
+            t.b
+        } else if t.b == q && t.a != q && !self.defined_in(t.a) {
+            t.a
+        } else {
+            return false;
+        };
+        if inv == VNONE || self.lout.contains(&i) {
+            return false;
+        }
+        let ub = b.blocks[u as usize];
+        let mut n_trunc: u32 = 0;
+        for j in ub.start..ub.start + ub.len {
+            let tj = b.insts[j as usize];
+            if j == ub.start + ub.len - 1 {
+                self.outside_uses(b, tj);
+                if self.uses.contains(&i) {
+                    return false;
+                }
+                continue;
+            }
+            if tj.op == O_TRUNC && tj.a == i {
+                if !is_int(tj.ty) || !self.lane_size(tj.ty, ptr) {
+                    return false;
+                }
+                n_trunc += 1;
+                continue;
+            }
+            self.outside_uses(b, tj);
+            if self.uses.contains(&i) {
+                return false;
+            }
+        }
+        return n_trunc > 0;
+    }
+
     fn vector_ind(self: &mut Self, b: &mut Body, t: Inst, vi: Value, c: u32, l: u32) Value {
         let s = self.vi(b, Inst { op: O_TRUNC, ty: t.ty, aux: 0, a: vi, b: VNONE, c: VNONE }, l);
         let r = self.vector_ctr(b, t.ty, s, c, l);
-        if t.a != self.vstep {
+        if t.a == self.viv {
             return r;
         }
-        let st = b.insts[self.vstep as usize];
-        let k = self.vsplat_const(b, self.lane_ty(t.ty), raw_const(b, st.b), l);
-        return self.vi(b, Inst { op: st.op, ty: self.lane_ty(t.ty), aux: 0, a: r, b: k, c: VNONE }, l);
+        let st = b.insts[t.a as usize];
+        let (inv, sub_first) = if t.a == self.vstep || st.a == self.viv {
+            (st.b, false)
+        } else {
+            (st.a, st.op == O_SUB)
+        };
+        let vt = self.lane_ty(t.ty);
+        let k = if let Some(kv) = const_bits(b, inv) {
+            self.vsplat_const(b, vt, kv, l)
+        } else {
+            let it = self.vi(b, Inst { op: O_TRUNC, ty: t.ty, aux: 0, a: inv, b: VNONE, c: VNONE }, l);
+            self.vi(b, Inst { op: O_SPLAT, ty: vt, aux: 0, a: it, b: VNONE, c: VNONE }, l)
+        };
+        let a = ast::pick(sub_first, k, r);
+        let bv = ast::pick(sub_first, r, k);
+        return self.vi(b, Inst { op: st.op, ty: vt, aux: 0, a: a, b: bv, c: VNONE }, l);
     }
 
     // Copy `c` of counter `s` of type `ty` (the vector loop's, or its truncation): `s` in every lane plus

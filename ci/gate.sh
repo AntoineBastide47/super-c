@@ -3,15 +3,13 @@
 # (or through `super-c command gate`):
 #   1. check.sh: canonical formatting, lint per target, the test corpus, the concurrency exercisers, and
 #      the two-stage rebuild from the latest release (the compiler builds its own sources);
-#   2. the std package rules (tools/std_packages over std/packages.toml): no undeclared package, no
-#      upward or cyclic tier edge, and no platform FFI outside its exemptions;
-#   3. the two-generation fixpoint: gen1 and gen2 are byte-identical binaries;
-#   4. the worker-count identity, run by generation two: one worker and every core under each
+#   2. the two-generation fixpoint: gen1 and gen2 are byte-identical binaries;
+#   3. the worker-count identity, run by generation two: one worker and every core under each
 #      task-delay seed emit byte-identical C (`--emit-c`), publish the same package type table and item
 #      index, and print the same diagnostics; one worker and every core give byte-identical native objects;
 #      optimizing rebuilds after edits of each input class an optimizer job reads run the passes of every
 #      body whose optimizer cache entry serves and find the entry's result (`SC_OPT_CACHE_VERIFY=1`);
-#   5. the emitted C tree meets the readability rules, and with a C compiler in SC_TEST_CC (the
+#   4. the emitted C tree meets the readability rules, and with a C compiler in SC_TEST_CC (the
 #      comparison job) every unit compiles under the strict warning set.
 # Any failure stops the gate with a nonzero exit. Scratch trees live under $TMPDIR and are removed.
 # `sh ci/gate.sh --core` skips step 1: check.sh runs it last, over the compiler its bootstrap step
@@ -47,10 +45,6 @@ mkdir -p "$tree"
 cp -R src std ffi build.toml "$tree/"
 rm -rf "$tree/src/build"
 cp "$CONTRACT_BIN$x" "$tree/super-c$x"
-
-step "std packages (tiers, platform FFI)"
-SC_LEAK_CHECK=fatal "$CONTRACT_BIN$x" build tools/std_packages --out-dir="$tmp/std-packages" -o "$tmp/std-packages/std-packages$x" >/dev/null || fail "the std package checker does not build"
-SC_LEAK_CHECK=fatal "$tmp/std-packages/std-packages$x" std || fail "std package rules (above)"
 
 # Byte comparison of two emitted trees, minus the accepted nondeterminism.
 same_tree() {

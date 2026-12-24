@@ -13,8 +13,7 @@ import std::platform::env;
 import std::platform::fs;
 import std::platform::process;
 import tests::platform::platform_harness as ph;
-import tools::std_packages::files as sfiles;
-import tools::std_packages::scan as sscan;
+import tests::codegen::wasm_libc_scan as wscan;
 
 const PROGRAM: str = M"(
 extern "C" "math.h" {
@@ -1941,18 +1940,18 @@ fn exports_of(text: str, out: &mut Vector<String>) {
 fn every_c_symbol_a_wasm_build_binds_is_defined() {
     let mut defined = Vector::<String>::new();
     for f in ["std/rt/libc.spc", "std/rt/libm.spc"] {
-        exports_of(sfiles::read_file(f).unwrap().as_str(), &mut defined);
+        exports_of(wscan::read_file(f).unwrap().as_str(), &mut defined);
     }
     let mut missing = String::new();
     for root in ["ffi", "std", "src"] {
         let mut files = Vector::<String>::new();
-        assert(sfiles::list_spc(root, &mut files), "the sources list");
+        assert(wscan::list_spc(root, &mut files), "the sources list");
         for rel in files.iter() {
             let path = format("{}/{}", root, rel.as_str());
             if path.as_str() == "std/rt/libc.spc" || path.as_str() == "std/rt/libm.spc" {
                 continue;
             }
-            let sc = sscan::scan(sfiles::read_file(&path).unwrap().as_str());
+            let sc = wscan::scan(wscan::read_file(&path).unwrap().as_str());
             if !sc.error.is_empty() {
                 missing.format_into("{}:{}: {}\n", path.as_str(), sc.error_line, sc.error.as_str());
                 continue;

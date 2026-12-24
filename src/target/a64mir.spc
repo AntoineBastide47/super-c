@@ -676,7 +676,23 @@ pub(package) const fn decode_minst(w: u32, src: u32, pinned: bool) MInst {
                 wr |= bbit;
             }
             let (pok, pm, _, _, _, _, poff) = decode_pair_ldst(w);
-            let mkind = ast::pick(pok, pm as u8, 0u8);
+            let mkind = if pok {
+                pm as u8
+            } else if fp {
+                if opc == 0 {
+                    a::M_VS as u8
+                } else if opc == 1 {
+                    a::M_VD as u8
+                } else {
+                    a::M_VQ as u8
+                }
+            } else if opc == 0 {
+                a::M_W as u8
+            } else if opc == 1 {
+                a::M_SW as u8
+            } else {
+                a::M_X as u8
+            };
             let sf64 = if fp {
                 opc >= 1
             } else {
@@ -6522,8 +6538,9 @@ fn pass4_zero_runs(insts: &mut Vector<MInst>, lo: usize, hi: usize, live_at_hi: 
             continue;
         }
         let q_off = min_off + ast::pick(skip_first, 8i32, 0i32);
-        // Verify `v31` is not read in `(j..hi)`.
+        // Verify `v31` is not read in `(j..hi)` or live out at `hi`.
         let mut v31_read = false;
+        let mut v31_ovw = false;
         let v31b = vbit(31);
         for k in j..hi {
             let mk = insts[k];
@@ -6533,11 +6550,12 @@ fn pass4_zero_runs(insts: &mut Vector<MInst>, lo: usize, hi: usize, live_at_hi: 
                     break;
                 }
                 if (mk.wr & v31b) != 0 {
+                    v31_ovw = true;
                     break;
                 }
             }
         }
-        if v31_read {
+        if v31_read || !v31_ovw && (live_at_hi & v31b) != 0 {
             i = j;
             continue;
         }
@@ -8967,7 +8985,7 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
     }
     // Step 0b: Verify all `[sp, #off]` and `[sp, xM]` loads/stores against `[lo..hi)` and collect `bad_slots`.
     let mut has_spills = false;
-    let mut local_sz: [u8; 64] = [0; 64];
+    let mut slot_sz: [u8; 64] = [0; 64];
     if sp_win_ok {
         for i in 0..n {
             let mi = buf.insts[i];
@@ -8992,17 +9010,17 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
                     }
                     if (mi.fl & (MF_PIN | MF_VOL)) != 0 || (soff - lo & 7) != 0 {
                         bad_slots |= smk;
-                    } else if (!has_spill_area || soff < buf.spill_lo) && sz <= 16 {
+                    } else if sz <= 16 {
                         let s0 = (soff - lo >> 3) as usize;
-                        if local_sz[s0] == 0 {
-                            local_sz[s0] = sz as u8;
-                        } else if local_sz[s0] != sz as u8 {
+                        if slot_sz[s0] == 0 {
+                            slot_sz[s0] = sz as u8;
+                        } else if slot_sz[s0] != sz as u8 {
                             bad_slots |= smk;
                         }
                         if sz == 16 && s0 + 1 < 64 {
-                            if local_sz[s0 + 1] == 0 {
-                                local_sz[s0 + 1] = 16;
-                            } else if local_sz[s0 + 1] != 16 {
+                            if slot_sz[s0 + 1] == 0 {
+                                slot_sz[s0 + 1] = 16;
+                            } else if slot_sz[s0 + 1] != 16 {
                                 bad_slots |= smk;
                             }
                         }
@@ -9023,15 +9041,16 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
                     if (smk & bad_slots) == 0 {
                         has_spills = true;
                     }
-                    if (mi.fl & (MF_PIN | MF_VOL)) != 0 || (poff - lo & 7) != 0 {
+                    if (mi.fl & (MF_PIN | MF_VOL)) != 0 || (poff - lo & 7) != 0 || esz < 8 {
                         bad_slots |= smk;
-                    } else if (!has_spill_area || poff < buf.spill_lo) && esz == 8 {
+                    } else {
                         let s0 = (poff - lo >> 3) as usize;
-                        for q in 0..2usize {
+                        let nslots = (sz >> 3) as usize;
+                        for q in 0..nslots {
                             if s0 + q < 64 {
-                                if local_sz[s0 + q] == 0 {
-                                    local_sz[s0 + q] = 8;
-                                } else if local_sz[s0 + q] != 8 {
+                                if slot_sz[s0 + q] == 0 {
+                                    slot_sz[s0 + q] = esz as u8;
+                                } else if slot_sz[s0 + q] != esz as u8 {
                                     bad_slots |= smk;
                                 }
                             }

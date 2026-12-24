@@ -530,8 +530,12 @@ extend Osyms {
 /// The object symbol of body symbol `s` of `b` (package `p`) in object `o`, through the per package
 /// symbol cache `osym`.
 pub(package) fn osym_of(p: &Package, b: &Body, o: &mut ob::Obj, osym: &mut Osyms, s: u32) u32 {
-    if osym.at.len() == 0 {
-        fill(&mut osym.at, p.syms.len(), NONE);
+    if osym.at.len() < p.syms.len() {
+        let old = osym.at.len();
+        osym.at.reserve(p.syms.len() - old);
+        for _ in old..p.syms.len() {
+            osym.at.push(NONE);
+        }
     }
     let g = b.syms[s as usize] as usize;
     if osym.at[g] == NONE {
@@ -2124,6 +2128,9 @@ extend Core {
         if ps.used && !ps.no_retain {
             fl |= ob::SF_USED;
         }
+        if ps.temp && !local && ps.linkage != SL_GLOBAL {
+            fl |= ob::SF_TEMP;
+        }
         if sec == ob::NOSEC {
             self.err = String::from_str("too many sections");
             return false;
@@ -2259,7 +2266,7 @@ extend Core {
             let r = pva.reg;
             if (self.held & bit(r)) != 0 {
                 let y = self.owner[r as usize];
-                if !(fwd && y == px) && self.lv.end[y as usize] > self.pos && (kept || self.va[y as usize].home == H_FIXED) {
+                if !(fwd && y == px) && (self.lv.end[y as usize] > self.pos || spos <= self.pos && self.lv.end[y as usize] >= self.pos) && (kept || self.va[y as usize].home == H_FIXED) {
                     return false;
                 }
             }

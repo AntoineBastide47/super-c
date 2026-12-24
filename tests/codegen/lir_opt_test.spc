@@ -24542,6 +24542,58 @@ b3:
     same_result(&before, &after, "f", ts, 0);
 }
 
+// `merge_exits` widens `k -> x` after `join_out` already ran on `k` and turns `s -> x` dead: `x`'s
+// `JoinFact` must be invalidated (`JOIN_BAD`) so `join_in` does not prove `v10 != 0` and delete `b6`.
+@test
+fn merge_exits_invalidates_join_facts() {
+    let lir = M"(lir ptr 8
+sym @f fn global noinline
+fn @f
+  sig (i64, i64) -> i64
+  slot s0 size 1 align 0
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  jmp b1(v1)
+b1(v3: i64):
+  v4 = iconst.i64 0
+  v5 = icmp.eq v3, v4
+  br v5, b2, b4(v3)
+b2:
+  v6 = iconst.i64 24
+  v7 = icmp.ult v0, v6
+  br v7, b3, b4(v3)
+b3:
+  v8 = iconst.i64 8
+  jmp b4(v8)
+b4(v9: i64):
+  v10 = iconst.i64 0
+  v11 = icmp.eq v9, v10
+  br v11, b6, b5
+b5:
+  v12 = iconst.i8 0
+  store v12, v2 align 0
+  jmp b7
+b6:
+  v13 = iconst.i8 1
+  store v13, v2 align 0
+  jmp b7
+b7:
+  v14 = load.i8 v2 align 0
+  br v14, b9, b8
+b8:
+  v15 = iconst.i64 1
+  v16 = sub.i64 v9, v15
+  jmp b1(v16)
+b9:
+  ret v9
+)";
+    let (before, after) = optimized(lir);
+    let a0: []u64 = [24, 0];
+    let a1: []u64 = [24, 3];
+    same_result(&before, &after, "f", a0, 0);
+    same_result(&before, &after, "f", a1, 0);
+}
+
 // `Sym.pkg_internal` enables `IL_SOLE` on a global-linkage helper (like `pub(package)` or a generic
 // instance in an executable build) and `internalize_and_prune` prunes unreachable `pkg_internal`
 // functions and localizes live single-part `pkg_internal` functions while preserving `@used` and
@@ -31196,4 +31248,86 @@ b3:
     let empty: [u64; 0] = [];
     // Matching lanes: 0, 2, 5, 15 -> sum = 22.
     same_result(&pb, &pa, "sum_eq16", empty[0..0], 22);
+}
+
+// `load_addr_key` must invalidate `dyn_ptr` when peeling an outer constant `ptradd` past a dynamic `ptradd`,
+// so `combine_loads` never double-counts the outer constant offset.
+@test
+fn combine_loads_nested_ptradd_offset() {
+    let src = M"(lir ptr 8
+sym @tbl data global
+data @tbl size 48 align 3 bytes 00000000000000000000000000000000112233445566778899aabbccddeeff0102030405060708090a0b0c0d0e0f1011
+sym @half_nested fn global
+fn @half_nested
+  sig (i64) -> i32
+b0(v0: i64):
+  v1 = symaddr @tbl
+  v2 = ptradd v1+16 inbounds
+  v3 = ptradd v2, v0 * 8 inbounds
+  v4 = load.i16 v3+2 align 0
+  v5 = load.i16 v3+4 align 0
+  v6 = zext.i32 v4
+  v7 = zext.i32 v5
+  v8 = iconst.i32 16
+  v9 = shl.i32 v7, v8
+  v10 = or.i32 v6, v9
+  ret v10
+
+sym @half_nested_split fn global
+fn @half_nested_split
+  sig (i64) -> i32
+b0(v0: i64):
+  v1 = symaddr @tbl
+  v2 = ptradd v1+16 inbounds
+  v3 = ptradd v2, v0 * 8 inbounds
+  v4 = ptradd v1, v0 * 8 inbounds
+  v5 = load.i16 v3+2 align 0
+  v6 = load.i16 v4+20 align 0
+  v7 = zext.i32 v5
+  v8 = zext.i32 v6
+  v9 = iconst.i32 16
+  v10 = shl.i32 v8, v9
+  v11 = or.i32 v7, v10
+  ret v11
+
+sym @bytes_nested fn global
+fn @bytes_nested
+  sig (i64) -> i32
+b0(v0: i64):
+  v1 = symaddr @tbl
+  v2 = ptradd v1+16 inbounds
+  v3 = ptradd v2, v0 * 8 inbounds
+  v4 = load.i8 v3 align 0
+  v5 = load.i8 v3+1 align 0
+  v6 = load.i8 v3+2 align 0
+  v7 = load.i8 v3+3 align 0
+  v8 = zext.i32 v4
+  v9 = zext.i32 v5
+  v10 = zext.i32 v6
+  v11 = zext.i32 v7
+  v12 = iconst.i32 8
+  v13 = iconst.i32 16
+  v14 = iconst.i32 24
+  v15 = shl.i32 v9, v12
+  v16 = shl.i32 v10, v13
+  v17 = shl.i32 v11, v14
+  v18 = or.i32 v8, v15
+  v19 = or.i32 v18, v16
+  v20 = or.i32 v19, v17
+  ret v20
+)";
+    let (before, after) = optimized(src);
+    let t_h = text_of(&after, "half_nested");
+    assert(t_h.contains("load.i32") && !t_h.contains("load.i16"), t_h.as_str());
+    let t_s = text_of(&after, "half_nested_split");
+    assert(t_s.contains("load.i32") && !t_s.contains("load.i16"), t_s.as_str());
+    let t_b = text_of(&after, "bytes_nested");
+    assert(t_b.contains("load.i32") && !t_b.contains("load.i8"), t_b.as_str());
+    // At v0 = 1: offset 16 + 8 = 24 -> bytes 99 aa bb cc dd ee ff 01.
+    // half_nested / half_nested_split read bytes [26..30) = bb cc dd ee -> 0xeeddccbb.
+    // bytes_nested reads bytes [24..28) = 99 aa bb cc -> 0xccbbaa99.
+    let arg1: [u64; 1] = [1];
+    same_result(&before, &after, "half_nested", arg1[0..1], 0xeeddccbb);
+    same_result(&before, &after, "half_nested_split", arg1[0..1], 0xeeddccbb);
+    same_result(&before, &after, "bytes_nested", arg1[0..1], 0xccbbaa99);
 }

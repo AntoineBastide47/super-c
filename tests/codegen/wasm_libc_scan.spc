@@ -1,38 +1,26 @@
-// A token scan of one Super-C source, exact for its `import` items and the functions and statics of its
-// `extern` blocks: comments (nested block comments too), string, byte string and character literals and
-// lifetimes are skipped, so text inside them never counts, and an item under `@platform`, `@arch` or `@when`
-// counts as any other; each extern item records whether those `@platform` and `@arch` attributes keep it in
-// a wasm32 build. A matchertext literal without holes is skipped as a string is; one with holes stops the
-// scan with an error: the scan does not read its template.
+// File listing and minimal token scan for `wasm_libc_test.spc`: extracts C symbols bound by `extern`
+// blocks under `ffi/`, `std/`, and `src/` along with whether `@platform`/`@arch` attributes keep wasm32.
 
-/// One `import` item: its path segments joined by `::`, and its line.
-pub struct Import {
-    pub path: String,
-    pub line: u32,
-}
+import std::platform::fs;
 
-/// One function, or with `data` one static, of an `extern` block: its C symbol (the `@import` pin, else the
-/// declared name), its line, and whether a wasm32 build keeps it: no `@platform` or `@arch` attribute of the
-/// item or of its block leaves wasm out.
-pub struct ExternFn {
+/// One function or static of an `extern` block: its C symbol (`@import` pin, else declared name), its line,
+/// and whether a wasm32 build keeps it.
+pub struct ExternSym {
     pub name: String,
     pub line: u32,
-    pub data: bool,
     pub wasm: bool,
 }
 
-/// The items of one source. `error` is empty when the scan read the whole source; else it names the first
-/// construct the scan cannot read, at `error_line`, and the item lists hold at most the items before it.
+/// The scanned `extern` symbols of one source file.
 pub struct Scan {
-    pub imports: Vector<Import>,
-    pub externs: Vector<ExternFn>,
+    pub externs: Vector<ExternSym>,
     pub error: String,
     pub error_line: u32,
 }
 
 const TOK_IDENT: u8 = 0;
-const TOK_STRING: u8 = 1; // `start` and `len` span the content between the quotes
-const TOK_PUNCT: u8 = 2; // one byte
+const TOK_STRING: u8 = 1;
+const TOK_PUNCT: u8 = 2;
 
 struct Tok {
     pub kind: u8,
@@ -41,22 +29,94 @@ struct Tok {
     pub line: u32,
 }
 
-/// The imports and extern functions of `src`.
-pub fn scan(src: str) Scan {
-    let mut s = Scan {
-        imports: Vector::<Import>::new(),
-        externs: Vector::<ExternFn>::new(),
-        error: String::new(),
-        error_line: 0,
+/// The bytes of the file at `path`; None when it cannot be opened or read.
+pub fn read_file(path: str) Option<String> {
+    let opened = fs::open(path, fs::OpenOptions { read: true });
+    if opened.is_err() {
+        return None;
+    }
+    let mut f = opened.unwrap();
+    let md = f.metadata();
+    if md.is_err() {
+        return None;
+    }
+    let n = md.unwrap().size as usize;
+    let mut text = String::with_capacity(n);
+    let got = switch f.read_full(unsafe SliceMut::<u8> { ptr: text.spare_mut(n), len: n }) {
+        Ok(k) => k,
+        Err(_) => {
+            return None;
+        },
     };
+    if f.close().is_err() {
+        return None;
+    }
+    text.advance_len(got);
+    return Some(text);
+}
+
+/// The `.spc` files under `dir`, recursively, as paths relative to `dir` in byte order.
+pub fn list_spc(dir: str, out: &mut Vector<String>) bool {
+    let ok = list_spc_in(dir, "", out);
+    out.sort();
+    return ok;
+}
+
+fn list_spc_in(root: str, rel: str, out: &mut Vector<String>) bool {
+    let mut path = String::from_str(root);
+    path.push_byte(b'/');
+    path.push_str(rel);
+    let opened = fs::read_dir(&path);
+    if opened.is_err() {
+        return false;
+    }
+    let mut d = opened.unwrap();
+    let mut dirs = Vector::<String>::new();
+    let mut ok = true;
+    // Bounded by the entries of the directory.
+    while let Some(r) = d.next() {
+        if r.is_err() {
+            ok = false;
+            break;
+        }
+        let e = r.unwrap();
+        if e.name.starts_with(".") {
+            continue;
+        }
+        let mut child_rel = String::from_str(rel);
+        child_rel.push_str(e.name);
+        let is_dir = switch e.kind {
+            Some(File) => false,
+            Some(Dir) => true,
+            _ => {
+                let mut child = String::from_str(&path);
+                child.push_str(e.name);
+                fs::stat(&child).map(|m: fs::Metadata| m.kind == fs::FileKind::Dir).unwrap_or(false)
+            },
+        };
+        if is_dir {
+            child_rel.push_byte(b'/');
+            dirs.push(child_rel);
+        } else if child_rel.ends_with(".spc") {
+            out.push(child_rel);
+        }
+    }
+    for sub in dirs.iter() {
+        ok = list_spc_in(root, sub.as_str(), out) && ok;
+    }
+    return ok;
+}
+
+/// The extern symbols of `src`.
+pub fn scan(src: str) Scan {
+    let mut s = Scan { externs: Vector::<ExternSym>::new(), error: String::new(), error_line: 0 };
     let mut toks = Vector::<Tok>::new();
     if tokenize(src, &mut toks, &mut s) {
-        read_items(src, &toks, &mut s);
+        read_externs(src, &toks, &mut s);
     }
     return s;
 }
 
-// The byte at `i`, 0 past the end.
 const fn at(src: str, i: usize) u8 {
     if i < src.len() {
         return src.byte_at(i);
@@ -68,12 +128,10 @@ const fn is_digit(b: u8) bool {
     return b >= b'0' && b <= b'9';
 }
 
-// A byte of an identifier or a number: ASCII letters, digits, `_`, and every byte of a non-ASCII scalar.
 const fn is_word_byte(b: u8) bool {
     return b == b'_' || b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || is_digit(b) || b >= 0x80;
 }
 
-// The length of the UTF-8 sequence lead byte `b` starts; 1 for ASCII.
 const fn utf8_len(b: u8) usize {
     if b >= 0xF0 {
         return 4;
@@ -97,8 +155,6 @@ const fn mt_closer(b: u8) u8 {
     return b'}';
 }
 
-// After an `M` that ends at `i`: true when a well-nested chain of `(`, `[`, `{` and their closers, then a
-// `"`, follows: the start of a matchertext literal, as the compiler's lexer decides it.
 const fn matchertext_ahead(src: str, i: usize) bool {
     let mut j = i;
     while at(src, j) == b'(' || at(src, j) == b'[' || at(src, j) == b'{' {
@@ -114,9 +170,6 @@ const fn matchertext_ahead(src: str, i: usize) bool {
     return at(src, j) == b'"';
 }
 
-// The index past the matchertext literal without holes whose `"` is at `i` (`M"(..)"`): its content is
-// verbatim and its matchers match, so the literal ends at the closer that matches its opener, then a `"`.
-// 0 when the source ends first. `line` counts the newlines of the content.
 const fn raw_mt_end(src: str, i: usize, line: &mut u32) usize {
     let o = at(src, i + 1);
     if o != b'(' && o != b'[' && o != b'{' {
@@ -145,8 +198,6 @@ const fn raw_mt_end(src: str, i: usize, line: &mut u32) usize {
     return 0;
 }
 
-// The index of the `"` that closes the string whose content starts at `i`; 0 when the line or the source
-// ends first.
 const fn string_end(src: str, i: usize) usize {
     let mut j = i;
     while j < src.len() {
@@ -166,8 +217,6 @@ const fn string_end(src: str, i: usize) usize {
     return 0;
 }
 
-// Past the `'` at `i`: past the whole character literal it opens, or past the quote alone when it starts a
-// lifetime or a label (`'a` with no closing quote). 0 for an unterminated character literal.
 const fn quote_end(src: str, i: usize) usize {
     if at(src, i + 1) == b'\\' {
         let mut j = i + 3;
@@ -186,14 +235,12 @@ const fn quote_end(src: str, i: usize) usize {
     return i + 1;
 }
 
-// Set the scan error; false.
 fn fail(s: &mut Scan, line: u32, msg: str) bool {
     s.error = String::from_str(msg);
     s.error_line = line;
     return false;
 }
 
-// The identifier, string and punctuation tokens of `src`; false on a construct the scan cannot read.
 fn tokenize(src: str, toks: &mut Vector<Tok>, s: &mut Scan) bool {
     let n = src.len();
     let mut i: usize = 0;
@@ -283,7 +330,6 @@ fn tokenize(src: str, toks: &mut Vector<Tok>, s: &mut Scan) bool {
     return true;
 }
 
-// The text of token `k`; empty past the last token.
 const fn text<'a>(src: str<'a>, toks: &Vector<Tok>, k: usize) str<'a> {
     if k >= toks.len() {
         return "";
@@ -304,8 +350,6 @@ const fn is_word(src: str, toks: &Vector<Tok>, k: usize, w: str) bool {
     return is_kind(toks, k, TOK_IDENT) && text(src, toks, k) == w;
 }
 
-// Whether the `@platform(..)` or `@arch(..)` whose `(` is token `k` keeps wasm32: a list of names joined by
-// `|` that holds `wasm` (`wasm32` for an arch), or `!` and another name. `*end` is set past its `)`.
 const fn keeps_wasm(src: str, toks: &Vector<Tok>, k: usize, arch: bool, end: &mut usize) bool {
     let want = if arch {
         "wasm32"
@@ -329,13 +373,12 @@ const fn keeps_wasm(src: str, toks: &Vector<Tok>, k: usize, arch: bool, end: &mu
     return found != neg;
 }
 
-// The imports and the extern functions and statics, from the tokens.
-fn read_items(src: str, toks: &Vector<Tok>, s: &mut Scan) {
+fn read_externs(src: str, toks: &Vector<Tok>, s: &mut Scan) {
     let mut depth: usize = 0;
-    let mut block: usize = 0; // the brace depth of the extern block's items; 0 outside a block
-    let mut pin = String::new(); // the pending `@import` symbol of the block's next item
-    let mut wasm = true; // the `@platform` and `@arch` attributes since the last item keep wasm32
-    let mut block_wasm = true; // the same, of the extern block
+    let mut block: usize = 0;
+    let mut pin = String::new();
+    let mut wasm = true;
+    let mut block_wasm = true;
     let mut k: usize = 0;
     while k < toks.len() {
         let line = toks[k].line;
@@ -367,14 +410,7 @@ fn read_items(src: str, toks: &Vector<Tok>, s: &mut Scan) {
             if depth == block {
                 pin.clear();
             }
-        } else if is_word(src, toks, k, "import") && !(k > 0 && is_punct(src, toks, k - 1, "@")) {
-            k = read_import(src, toks, k, s);
-            if k == 0 {
-                return;
-            }
-            continue;
         } else if is_word(src, toks, k, "extern") {
-            // `extern "ABI" ["header"] {`
             let mut j = k + 1;
             if !is_kind(toks, j, TOK_STRING) {
                 let _ = fail(s, line, "an 'extern' without its ABI string");
@@ -416,7 +452,7 @@ fn read_items(src: str, toks: &Vector<Tok>, s: &mut Scan) {
                 } else {
                     pin.clone()
                 };
-                s.externs.push(ExternFn { name: name, line: line, data: data, wasm: block_wasm && wasm });
+                s.externs.push(ExternSym { name: name, line: line, wasm: block_wasm && wasm });
                 pin.clear();
                 k = n + 1;
                 continue;
@@ -427,31 +463,4 @@ fn read_items(src: str, toks: &Vector<Tok>, s: &mut Scan) {
         }
         k += 1;
     }
-}
-
-// The `import` item whose keyword is token `k`: `import a::b [as c | as *];`. The index after its `;`, or 0
-// with the scan error set.
-fn read_import(src: str, toks: &Vector<Tok>, k: usize, s: &mut Scan) usize {
-    let line = toks[k].line;
-    let mut j = k + 1;
-    if !is_kind(toks, j, TOK_IDENT) {
-        let _ = fail(s, line, "an 'import' without a path");
-        return 0;
-    }
-    let mut path = String::from_str(text(src, toks, j));
-    j += 1;
-    while is_punct(src, toks, j, ":") && is_punct(src, toks, j + 1, ":") && is_kind(toks, j + 2, TOK_IDENT) {
-        path.push_str("::");
-        path.push_str(text(src, toks, j + 2));
-        j += 3;
-    }
-    if is_word(src, toks, j, "as") && (is_kind(toks, j + 1, TOK_IDENT) || is_punct(src, toks, j + 1, "*")) {
-        j += 2;
-    }
-    if !is_punct(src, toks, j, ";") {
-        let _ = fail(s, line, "an 'import' without its ';'");
-        return 0;
-    }
-    s.imports.push(Import { path: path, line: line });
-    return j + 1;
 }

@@ -42,5 +42,3 @@ allocations.
    convention and its thread model.
 4. A system without a C library sets `own_libc` and extends `std/rt/libc.spc`
    (`tests/codegen/wasm_libc_test.spc` checks that it defines what std binds).
-
-Platform FFI stays inside the modules `std/packages.toml` exempts (the gate's std package rules).

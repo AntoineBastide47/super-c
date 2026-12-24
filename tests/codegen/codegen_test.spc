@@ -497,6 +497,21 @@ fn attributes() {
     assert(c.code_has("puts("), "import binds to the C symbol");
 }
 
+@test
+fn inline_attrs_drop_when_body_references_static_c_helpers() {
+    // Regression test (C11 6.7.4p3 / clang `-Wstatic-in-inline`): external-linkage `inline`
+    // definitions must not call `static` C helpers (`__sc_si_*`, `__sc_str_eq`, etc.).
+    let c = h::compile_c(
+        "import std::simd as *;\n@always_inline\nfn plain_inl(x: i32) i32 { return x + 1; }\n@always_inline\nfn simd_inl(a: u8, b: u8) u64 {\n    let va = Simd::<u8, 16>::splat(a);\n    let vb = Simd::<u8, 16>::splat(b);\n    return va.equal(vb).to_bits();\n}\n@always_inline\nfn str_sw_inl(s: str) bool { return switch s { \"a\" => true, _ => false, }; }\nfn main() i32 {\n    let fp: fn(i32) i32 = plain_inl;\n    let fs: fn(u8, u8) u64 = simd_inl;\n    let fe: fn(str) bool = str_sw_inl;\n    return fp(0) + (fs(1u8, 2u8) == 0) as i32 + fe(\"a\") as i32 - 2;\n}\n",
+    );
+    assert(c.ok(), "program with @always_inline SIMD and str switch compiles to C");
+    assert(c.code_has("inline __attribute__((always_inline)) int32_t "), "plain @always_inline keeps inline");
+    assert(!c.code_has("inline __attribute__((always_inline)) uint64_t "), "SIMD @always_inline drops C inline");
+    assert(c.code_has("simd_inl(uint8_t a, uint8_t b) {"), "simd_inl is emitted without C inline");
+    assert(!c.code_has("inline __attribute__((always_inline)) bool "), "str switch @always_inline drops C inline");
+    assert(c.code_has("str_sw_inl(str s) {"), "str_sw_inl is emitted without C inline");
+}
+
 fn generics(b: &mut h::ExitBatch) {
     // Two instances of one generic, a transitive chain whose leaf only the chain reaches, and a generic
     // enum used at two types: each instance exists once and behaves.

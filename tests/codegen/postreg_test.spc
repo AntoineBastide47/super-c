@@ -2351,3 +2351,198 @@ b2:
     assert_eq(p.ipra_avoid[s_inst], 0u64);
     assert(p.ipra_avoid[s_same] != 0u64, "same-unit own callee keeps top-down avoid_mask");
 }
+
+@test
+fn a64_merge_tails_does_not_treat_returning_dead_end_call_as_noreturn() {
+    let src = M"(lir ptr 8
+sym @flush fn global ext
+sym @report_a fn global ext
+sym @report_b fn global ext
+sym @die fn global ext
+sym @check fn global
+fn @check
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = icmp.eq v0, v1
+  br v2, b1, b2
+b1: unlikely
+  v3 = iconst.i64 0
+  v4 = call.i32 @flush(v3) : (i64) -> i32
+  call @report_a() : () -> void
+  v5 = iconst.i64 1
+  call @die(v5) : (i64) -> void
+  unreachable
+b2:
+  v6 = iconst.i64 2
+  v7 = icmp.eq v0, v6
+  br v7, b3, b4
+b3: unlikely
+  v8 = iconst.i64 0
+  v9 = call.i32 @flush(v8) : (i64) -> i32
+  call @report_b() : () -> void
+  v10 = iconst.i64 1
+  call @die(v10) : (i64) -> void
+  unreachable
+b4:
+  ret v0
+)";
+    let mut p = parse_pkg(src);
+    p.tail = true;
+    let sym = p.find_symbol("check");
+    let mut oa = ob::Obj::new();
+    let mut ga = a64gen::Gen::new(&p, &mut oa, true, false);
+    assert(ga.func(sym, false), "a64 compile failed");
+    let mut flush_calls: u32 = 0;
+    let mut has_a = false;
+    let mut has_b = false;
+    for q in 0..oa.rels.len() {
+        let r = oa.rels[q];
+        let nm = oa.name_of(r.sym);
+        if nm == "flush" || nm == "_flush" {
+            flush_calls += 1;
+        }
+        if nm == "report_a" || nm == "_report_a" {
+            has_a = true;
+        }
+        if nm == "report_b" || nm == "_report_b" {
+            has_b = true;
+        }
+    }
+    assert(has_a && has_b, "both report_a and report_b calls must remain");
+    // Before the NORET_TERM fix, `merge_tails` treated `bl flush` as noreturn and replaced
+    // `b3`'s `mov x0, #0; bl flush` with `b b1`, leaving only 1 call to `flush`.
+    assert_eq(flush_calls, 2u32);
+}
+
+@test
+fn postreg_mixed_width_spill_store_does_not_kill_wider_zero_store() {
+    // 1. Direct `postreg::solve`: 8-byte zero store + 1-byte store + 8-byte load on the same slot.
+    //    The 1-byte store must not clear the 8-byte slot's liveness and kill the 8-byte store.
+    let mut pb = pr::PostBuf::new();
+    pb.ops.push(
+        pr::RegOp {
+            rd: 0,
+            wr: 0,
+            clob: 0,
+            smask: 1u64,
+            fl: pr::RF_SPILL_ST | pr::RF_FWD_OK | pr::RF_PROMOTE_OK,
+            slot: 0,
+            reg: pr::ZERO_REG,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    pb.ops.push(
+        pr::RegOp {
+            rd: 0,
+            wr: 0,
+            clob: 0,
+            smask: 1u64,
+            fl: pr::RF_SPILL_ST | pr::RF_FWD_OK,
+            slot: 0,
+            reg: pr::ZERO_REG,
+            src: pr::NO_REG,
+            width: 1,
+            _pad: 0,
+        },
+    );
+    pb.ops.push(
+        pr::RegOp {
+            rd: 0,
+            wr: 1u64 << 2,
+            clob: 0,
+            smask: 1u64,
+            fl: pr::RF_SPILL_LD | pr::RF_PURE | pr::RF_FWD_OK | pr::RF_PROMOTE_OK,
+            slot: 0,
+            reg: 2,
+            src: pr::NO_REG,
+            width: 8,
+            _pad: 0,
+        },
+    );
+    pb.ops.push(
+        pr::RegOp {
+            rd: 1u64 << 2,
+            wr: 0,
+            clob: 0,
+            smask: 0,
+            fl: pr::RF_RET,
+            slot: pr::NO_SLOT,
+            reg: pr::NO_REG,
+            src: pr::NO_REG,
+            width: 0,
+            _pad: 0,
+        },
+    );
+    pb.blocks.push(
+        pr::CfgBlock { lo: 0, hi: 4, succ0: pr::NONE, succ1: pr::NONE, term: pr::TERM_RET, ind_entry: false },
+    );
+    let cfg = pr::Cfg {
+        all_regs: 0xFFFFFFFFu64,
+        ret_live: 1u64 << 2,
+        gp_promo_pool: 0xFF00u64,
+        fp_promo_pool: 0,
+        fp16_call_clob: 0,
+        caller_saved: 0xFFFFu64,
+        saved_csr: 0,
+        avoid_mask: 0,
+        bad_slots: 0,
+        call_bad: 0,
+        has_spills: true,
+        has_copies: false,
+        has_mats: false,
+        want_liveness: false,
+        allow_promote: true,
+        allow_dead_pure: true,
+    };
+    let _ = pr::solve(&mut pb, cfg);
+    assert_eq(pb.act[0], pr::ACT_NONE);
+    assert_eq(pb.act[1], pr::ACT_NONE);
+    assert_eq(pb.act[2], pr::ACT_NONE);
+
+    // 2. End-to-end ARM64 `a64gen`: 24-byte register-returned struct allocated inside `[spill_lo..spill_hi)`
+    //    zeroed by `memset 24` then partially overwritten by `store i8` at +16 must keep `str xzr, [sp, #16]`.
+    let src = M"(lir ptr 8
+sym @make_layout fn global
+fn @make_layout
+  layout l0 size 24 align 3 [0 i64, 8 i64, 16 i8, 17 i8, 18 i8]
+  sig (i8) -> l0
+  bool p0
+b0(v0: i8, v1: ptr):
+  v2 = iconst.i8 0
+  v3 = iconst.i64 24
+  v4 = iconst.i64 16
+  v5 = iconst.i64 8
+  v6 = iconst.i8 1
+  br v0, b2, b1
+b1:
+  memset v1, v2, v3
+  store v4, v1 align 3
+  store v5, v1+8 align 3
+  store v6, v1+16 align 0
+  ret
+b2:
+  memset v1, v2, v3
+  store v2, v1+16 align 0
+  ret
+)";
+    let p = parse_pkg(src);
+    let sym = p.find_symbol("make_layout");
+    let mut oa = ob::Obj::new();
+    let mut ga = a64gen::Gen::new(&p, &mut oa, true, false);
+    assert(ga.func(sym, false), "a64 compile failed");
+    let bytes = &oa.secs[ob::S_TEXT as usize].bytes;
+    let mut zero_hi_stores: u32 = 0;
+    let mut at: usize = 0;
+    while at + 4 <= bytes.len() {
+        let w = bytes[at] as u32 | bytes[at + 1] as u32 << 8 | bytes[at + 2] as u32 << 16 | bytes[at + 3] as u32 << 24;
+        let (sok, sm, sload, srt, srn, soff) = a64mir::decode_single_ldst(w);
+        if sok && !sload && sm == a64::M_X && srt == a64::ZR && srn == a64::SP && soff == 16 {
+            zero_hi_stores += 1;
+        }
+        at += 4;
+    }
+    assert_eq(zero_hi_stores, 2u32);
+}

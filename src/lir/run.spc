@@ -645,11 +645,7 @@ extend Run {
         };
         sc.il.events.truncate(0);
         let cold_fn = r.pre_rare[j as usize];
-        let inl_bu = if cold_fn {
-            il::Budget { warm: r.cf.inline.warm.min(il::SHRINK.warm), all: r.cf.inline.all.min(il::SHRINK.all) }
-        } else {
-            r.cf.inline
-        };
+        let inl_bu = r.cf.inline;
         let c_always = r.bsym[j as usize] != NONE && p.syms[r.bsym[j as usize] as usize].always;
         let acyc1 = sc.o.known_acyclic();
         let inlined = sc.il.run(p, &rd, &r.level, &r.unit, j, r.sole[j as usize], c_always, acyc1, inl_bu, b);
@@ -761,13 +757,13 @@ extend Run {
         let bu = if cold_fn {
             lu::Budgets {
                 peel: 0,
-                partial: 0,
-                version: 0,
+                partial: r.cf.loops.partial,
+                version: r.cf.loops.version,
                 version_checks: r.cf.loops.version_checks,
-                unswitch: 0,
-                rotate: 0,
-                vector: 0,
-                interleave: 0,
+                unswitch: r.cf.loops.unswitch,
+                rotate: r.cf.loops.rotate,
+                vector: r.cf.loops.vector,
+                interleave: r.cf.loops.interleave,
                 fin: r.cf.loops.fin,
             }
         } else {
@@ -987,6 +983,9 @@ extend Run {
             sc.o.reassociate(p, b);
         }
         let _ = sc.o.split_exits(p, b);
+        if p.postinc {
+            let _ = sc.o.hoist_large_offsets(p, b);
+        }
         let so = &mut sc.o;
         if ret_edges(b, &mut so.mark, &mut so.edges) {
             so.forget();

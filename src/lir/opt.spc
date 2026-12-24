@@ -1506,90 +1506,136 @@ extend Opt {
         if b.naked {
             return false;
         }
-        self.tables(pk, b, K_NEST);
-        if self.lbs.len() == 0 {
-            return false;
-        }
         let mut any = false;
-        for h1 in 0..b.blocks.len() as u32 {
-            let hb = b.blocks[h1 as usize];
-            let t = term(b, h1);
-            if self.inner[h1 as usize] != h1 || hb.len != 1 || t.op != O_JMP {
-                continue;
+        for _ in 0..b.blocks.len() {
+            self.tables(pk, b, K_NEST);
+            if self.lbs.len() == 0 {
+                break;
             }
-            let h2 = b.edge_target(t.a);
-            if h2 == h1 || self.inner[h2 as usize] != h2 || self.lparent[h2 as usize] != h1 || self.pred_at[h2 as usize + 1] - self.pred_at[h2 as usize] < 2 {
-                continue;
-            }
-            // The outer header's arguments: each a parameter of its own, none twice.
-            let np = hb.param_len as u32;
-            let na = b.edge_nargs(t.a);
-            let mut ok = true;
-            for q in 0..na {
-                let a = b.edge_arg(t.a, q);
-                let r = a & ~VPARAM;
-                ok = ok && (a & VPARAM) != 0 && a != VNONE && r >= hb.param_start && r < hb.param_start + np;
-                for q2 in 0..q {
-                    ok = ok && b.edge_arg(t.a, q2) != a;
-                }
-            }
-            // The inner header's other predecessors: blocks of its loop, which end in a jump or a branch.
-            for x in self.pred_at[h2 as usize]..self.pred_at[h2 as usize + 1] {
-                let s = self.preds[x as usize];
-                let op = term(b, s).op;
-                ok = ok && (s == h1 || self.dominates(h2, s) && (op == O_JMP || op == O_BR));
-            }
-            if !ok {
-                continue;
-            }
-            for x in self.pred_at[h2 as usize]..self.pred_at[h2 as usize + 1] {
-                let s = self.preds[x as usize];
-                if s == h1 || x > self.pred_at[h2 as usize] && self.preds[x as usize - 1] == s {
+            let mut did = false;
+            for h1 in 0..b.blocks.len() as u32 {
+                let hb = b.blocks[h1 as usize];
+                let t = term(b, h1);
+                if self.inner[h1 as usize] != h1 || hb.len != 1 || t.op != O_JMP {
                     continue;
                 }
-                let st = term(b, s);
-                for side in 0..2u32 {
-                    let e = if side == 0 {
-                        if st.op == O_JMP {
-                            st.a
-                        } else {
-                            st.b
-                        }
-                    } else if st.op == O_BR {
-                        st.c
-                    } else {
-                        NONE
-                    };
-                    if e == NONE || b.edge_target(e) != h2 {
-                        continue;
-                    }
-                    // The outer header's parameters: the edge's argument where the outer header passes it on,
-                    // else itself.
-                    self.uargs.truncate(0);
-                    for r in 0..np {
-                        let pv = VPARAM | hb.param_start + r;
-                        let mut v = pv;
-                        for q in 0..na {
-                            if b.edge_arg(t.a, q) == pv {
-                                v = b.edge_arg(e, q);
-                            }
-                        }
-                        self.uargs.push(v);
-                    }
-                    let ne = b.edge(h1, &self.uargs);
-                    let at = (b.blocks[s as usize].start + b.blocks[s as usize].len - 1) as usize;
-                    if st.op == O_JMP {
-                        b.insts.index_mut(at).a = ne;
-                    } else if side == 0 {
-                        b.insts.index_mut(at).b = ne;
-                    } else {
-                        b.insts.index_mut(at).c = ne;
+                let h2 = b.edge_target(t.a);
+                if h2 == h1 || self.inner[h2 as usize] != h2 || self.lparent[h2 as usize] != h1 || self.pred_at[h2 as usize + 1] - self.pred_at[h2 as usize] < 2 {
+                    continue;
+                }
+                // The outer header's arguments: each a parameter of its own, none twice.
+                let np = hb.param_len as u32;
+                let na = b.edge_nargs(t.a);
+                let mut ok = true;
+                for q in 0..na {
+                    let a = b.edge_arg(t.a, q);
+                    let r = a & ~VPARAM;
+                    ok = ok && (a & VPARAM) != 0 && a != VNONE && r >= hb.param_start && r < hb.param_start + np;
+                    for q2 in 0..q {
+                        ok = ok && b.edge_arg(t.a, q2) != a;
                     }
                 }
+                // The inner header's other predecessors: blocks of its loop, which end in a jump or a branch.
+                for x in self.pred_at[h2 as usize]..self.pred_at[h2 as usize + 1] {
+                    let s = self.preds[x as usize];
+                    let op = term(b, s).op;
+                    ok = ok && (s == h1 || self.dominates(h2, s) && (op == O_JMP || op == O_BR));
+                }
+                // Redirecting `h2`'s back edges to `h1` overwrites each `h1` parameter that `t.a` forwards on
+                // every inner iteration, so none of them may have any use outside `h1`'s own jump.
+                if ok && na != 0 {
+                    for k in 0..b.blocks.len() {
+                        if self.rpo[k] == NONE {
+                            continue;
+                        }
+                        let bk = b.blocks[k];
+                        for i in bk.start..bk.start + bk.len {
+                            if i == hb.start {
+                                continue;
+                            }
+                            for u in self.ops_at[i as usize]..self.ops_at[i as usize + 1] {
+                                let v = self.ops[u as usize];
+                                if (v & VPARAM) == 0 || v == VNONE {
+                                    continue;
+                                }
+                                let r = v & ~VPARAM;
+                                if r < hb.param_start || r >= hb.param_start + np {
+                                    continue;
+                                }
+                                for q in 0..na {
+                                    if b.edge_arg(t.a, q) == v {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if !ok {
+                                    break;
+                                }
+                            }
+                            if !ok {
+                                break;
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                for x in self.pred_at[h2 as usize]..self.pred_at[h2 as usize + 1] {
+                    let s = self.preds[x as usize];
+                    if s == h1 || x > self.pred_at[h2 as usize] && self.preds[x as usize - 1] == s {
+                        continue;
+                    }
+                    let st = term(b, s);
+                    for side in 0..2u32 {
+                        let e = if side == 0 {
+                            if st.op == O_JMP {
+                                st.a
+                            } else {
+                                st.b
+                            }
+                        } else if st.op == O_BR {
+                            st.c
+                        } else {
+                            NONE
+                        };
+                        if e == NONE || b.edge_target(e) != h2 {
+                            continue;
+                        }
+                        // The outer header's parameters: the edge's argument where the outer header passes it on,
+                        // else itself.
+                        self.uargs.truncate(0);
+                        for r in 0..np {
+                            let pv = VPARAM | hb.param_start + r;
+                            let mut v = pv;
+                            for q in 0..na {
+                                if b.edge_arg(t.a, q) == pv {
+                                    v = b.edge_arg(e, q);
+                                }
+                            }
+                            self.uargs.push(v);
+                        }
+                        let ne = b.edge(h1, &self.uargs);
+                        let at = (b.blocks[s as usize].start + b.blocks[s as usize].len - 1) as usize;
+                        if st.op == O_JMP {
+                            b.insts.index_mut(at).a = ne;
+                        } else if side == 0 {
+                            b.insts.index_mut(at).b = ne;
+                        } else {
+                            b.insts.index_mut(at).c = ne;
+                        }
+                    }
+                }
+                did = true;
+                any = true;
+                break;
             }
-            any = true;
-        }
-        if any {
+            if !did {
+                break;
+            }
             self.forget();
         }
         return any;
@@ -1951,6 +1997,158 @@ extend Opt {
             if self.sn[i] != 0 {
                 self.repl[i] = DROPPED;
             }
+        }
+        self.rebuild(pk, b);
+        return true;
+    }
+
+    /// On scaled-offset targets (`Package.postinc`), hoist large constant byte offsets on loop
+    /// `O_LOAD`/`O_STORE` instructions (those outside immediate addressing range `[-256, 255]` or
+    /// `[0, 4095*sz]` aligned) into a shared `O_PTRADD(base, anchor)` in the outermost enclosing loop's
+    /// preheader when `base` is invariant. Avoids rematerializing large offset immediates inside hot loops.
+    pub(package) fn hoist_large_offsets(self: &mut Self, pk: &Package, b: &mut Body) bool {
+        if b.naked || b.blocks.len() < 2 || !pk.postinc {
+            return false;
+        }
+        self.tables(pk, b, K_NEST);
+        if self.lbs.len() == 0 {
+            return false;
+        }
+        let nb = b.blocks.len();
+        let mut pre_of = Vector::<u32>::new();
+        fill(&mut pre_of, nb, NONE);
+        for h in 0..nb as u32 {
+            if self.inner[h as usize] != h {
+                continue;
+            }
+            let mut pre = NONE;
+            for x in self.pred_at[h as usize]..self.pred_at[h as usize + 1] {
+                let s = self.preds[x as usize];
+                if !self.dominates(h, s) {
+                    if pre == NONE {
+                        pre = s;
+                    } else {
+                        pre = NONE;
+                        break;
+                    }
+                }
+            }
+            if pre != NONE && self.dominates(pre, h) {
+                let top = term(b, pre).op;
+                if top == O_JMP || top == O_BR {
+                    pre_of[h as usize] = pre;
+                }
+            }
+        }
+        let mut h_pre = Vector::<u32>::new();
+        let mut h_base = Vector::<Value>::new();
+        let mut h_anc = Vector::<i64>::new();
+        let mut h_val = Vector::<Value>::new();
+        let mut pre_cnt = Vector::<u32>::new();
+        fill(&mut pre_cnt, nb, 0);
+        let mut any = false;
+        for k in 0..nb as u32 {
+            if self.rpo[k as usize] == NONE || (b.blocks[k as usize].flags & BLOCK_RARE) != 0 {
+                continue;
+            }
+            let lh0 = self.inner[k as usize];
+            if lh0 == NONE {
+                continue;
+            }
+            let bk = b.blocks[k as usize];
+            for i in bk.start..bk.start + bk.len {
+                let t = b.insts[i as usize];
+                if t.op != O_LOAD && t.op != O_STORE {
+                    continue;
+                }
+                let off = (t.c as i32) as i64;
+                let vty = if t.op == O_LOAD {
+                    t.ty
+                } else {
+                    b.type_of(t.b)
+                };
+                let sz = type_bytes(vty, pk.ptr_bytes) as i64;
+                if sz == 0 || sz > 16 || (sz & sz - 1) != 0 {
+                    continue;
+                }
+                if off >= -256 && off <= 255 || off >= 0 && off % sz == 0 && off <= 4095 * sz {
+                    continue;
+                }
+                let base = t.a;
+                if base == VNONE || (base & VFLAG) != 0 {
+                    continue;
+                }
+                let db = self.def_blk(base);
+                if db == NONE {
+                    continue;
+                }
+                let mut best_pre = NONE;
+                let mut lh = lh0;
+                for _ in 0..32 {
+                    if lh == NONE || self.dominates(lh, db) {
+                        break;
+                    }
+                    let pr = pre_of[lh as usize];
+                    if pr != NONE && self.dominates(db, pr) {
+                        best_pre = pr;
+                    }
+                    lh = self.lparent[lh as usize];
+                }
+                if best_pre == NONE {
+                    continue;
+                }
+                let mut found = NONE;
+                let mut rem: i64 = 0;
+                for q in 0..h_val.len() {
+                    if h_pre[q] == best_pre && h_base[q] == base {
+                        let d = off - h_anc[q];
+                        if d >= -256 && d <= 255 || d >= 0 && d % sz == 0 && d <= 4095 * sz {
+                            found = q as u32;
+                            rem = d;
+                            break;
+                        }
+                    }
+                }
+                let nv = if found != NONE {
+                    h_val[found as usize]
+                } else {
+                    if pre_cnt[best_pre as usize] >= 8 {
+                        continue;
+                    }
+                    let anc = if off % sz == 0 {
+                        off & ~4095i64
+                    } else {
+                        off
+                    };
+                    if anc < i32::MIN as i64 || anc > i32::MAX as i64 {
+                        continue;
+                    }
+                    rem = off - anc;
+                    if !any {
+                        self.fresh(b);
+                        any = true;
+                    }
+                    let pbk = b.blocks[best_pre as usize];
+                    let nv0 = self.placed(
+                        b,
+                        best_pre,
+                        pbk.start + pbk.len - 1,
+                        Inst { op: O_PTRADD, ty: T_PTR, aux: 0, a: base, b: VNONE, c: (anc as i32) as u32 },
+                        false,
+                    );
+                    h_pre.push(best_pre);
+                    h_base.push(base);
+                    h_anc.push(anc);
+                    h_val.push(nv0);
+                    pre_cnt[best_pre as usize] += 1;
+                    nv0
+                };
+                b.insts[i as usize].a = nv;
+                b.insts[i as usize].c = (rem as i32) as u32;
+            }
+        }
+        if !any {
+            return false;
         }
         self.rebuild(pk, b);
         return true;
@@ -22916,9 +23114,10 @@ extend Opt {
                 }
             }
             if let Some(cv) = int_bits(b, t.a) {
+                let m = width_mask(b.type_of(t.a), pk.ptr_bytes);
                 let mut e = b.switch_edge(t, t.aux);
                 for q in 0..t.aux as u32 {
-                    if b.words[(t.b + q) as usize] == cv {
+                    if (b.words[(t.b + q) as usize] & m) == cv {
                         e = b.switch_edge(t, q);
                         break;
                     }
@@ -23048,8 +23247,9 @@ extend Opt {
         } else {
             switch t.op {
                 ir::O_LOAD | ir::O_STORE | ir::O_PTRADD => {
-                    // Item 7: upgrade `O_LOAD` / `O_STORE` alignment from dominating proved `ALIGN_KEY`.
-                    if t.op != O_PTRADD && self.ub_has(ALIGN_KEY) {
+                    // Item 7: upgrade `O_LOAD` / `O_STORE` alignment from dominating proved `ALIGN_KEY`
+                    // (not `MEM_BLOCK`, whose verifier invariant requires exact vector-byte alignment).
+                    if t.op != O_PTRADD && (t.aux & MEM_BLOCK) == 0 && self.ub_has(ALIGN_KEY) {
                         let (base, off) = address(b, t);
                         if let Some(al) = self.ub.get(&(ALIGN_KEY | base as u64)) {
                             let a = al.min(6) as u16;
@@ -23237,6 +23437,48 @@ extend Opt {
                         let r = umax_cmp(b, t, pk.ptr_bytes);
                         if r.is_some() {
                             t = iconst(t.ty, r.unwrap() as u64);
+                        } else if !is_vec(t.ty) && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && b.insts[t.a as usize].op == O_AND {
+                            // `(x & (2*P - 1)) >=u P` / `>u P-1` -> `(x & P) != 0`; `<u P` / `<=u P-1` -> `(x & P) == 0`
+                            // for power-of-2 `P`: lets codegen emit a single `tst #P` (`FOLD_TST`).
+                            let and_i = b.insts[t.a as usize];
+                            let w = type_bits(and_i.ty, pk.ptr_bytes);
+                            if w > 0 && w <= 64 {
+                                if let Some(kc) = int_bits(b, t.b) {
+                                    if let Some(mc) = int_bits(b, and_i.b) {
+                                        let wm = width_mask(and_i.ty, pk.ptr_bytes);
+                                        let kk = kc & wm;
+                                        let mm = mc & wm;
+                                        let want_ne = t.aux == C_UGE || t.aux == C_UGT;
+                                        let p_ok = if t.aux == C_UGE || t.aux == C_ULT {
+                                            kk != 0 && (kk & kk - 1) == 0
+                                        } else {
+                                            kk < wm && (kk + 1 & kk) == 0
+                                        };
+                                        if p_ok {
+                                            let p = ast::pick(t.aux == C_UGE || t.aux == C_ULT, kk, kk + 1);
+                                            if mm == (p - 1 | p) {
+                                                let pv = self.constant(b, and_i.ty, p);
+                                                let masked = self.before(
+                                                    b,
+                                                    k,
+                                                    i,
+                                                    Inst {
+                                                        op: O_AND,
+                                                        ty: and_i.ty,
+                                                        aux: 0,
+                                                        a: and_i.a,
+                                                        b: pv,
+                                                        c: VNONE,
+                                                    },
+                                                );
+                                                t.aux = ast::pick(want_ne, C_NE, C_EQ);
+                                                t.a = masked;
+                                                t.b = self.constant(b, and_i.ty, 0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     // An equality of a value from before the block with a constant that the branches into the block
@@ -23297,6 +23539,39 @@ extend Opt {
                             } else if (~kc & m & ~kz) == 0 {
                                 self.repl[i as usize] = t.a;
                                 return true;
+                            }
+                        }
+                    }
+                    // On targets with `bic` (`Package.postinc`), rewrite `x & ((1 << n) - 1)` to `x & ~((-1) << n)`
+                    // so `FOLD_NOT` emits `lsl + bic` with loop-invariant `-1` (`movn #0`) instead of `mov #1 + lsl + sub #1 + and`.
+                    if pk.postinc && t.op == O_AND && !is_vec(t.ty) && (t.ty == T_I32 || t.ty == T_I64) {
+                        for side in 0..2 {
+                            let mv = ast::pick(side == 0, t.b, t.a);
+                            let xv = ast::pick(side == 0, t.a, t.b);
+                            if (mv & (VPARAM | VFLAG)) != 0 || mv == VNONE {
+                                continue;
+                            }
+                            let mi = b.insts[mv as usize];
+                            if mi.op == O_SUB && int_bits(b, mi.b) == Some(1u64) && (mi.a & (VPARAM | VFLAG)) == 0 && mi.a != VNONE {
+                                let si = b.insts[mi.a as usize];
+                                if si.op == O_SHL && int_bits(b, si.a) == Some(1u64) && int_bits(b, si.b).is_none() {
+                                    let neg1 = self.constant(b, t.ty, width_mask(t.ty, pk.ptr_bytes));
+                                    let sh = self.before(
+                                        b,
+                                        k,
+                                        i,
+                                        Inst { op: O_SHL, ty: t.ty, aux: 0, a: neg1, b: si.b, c: VNONE },
+                                    );
+                                    let inv = self.before(
+                                        b,
+                                        k,
+                                        i,
+                                        Inst { op: O_NOT, ty: t.ty, aux: 0, a: sh, b: VNONE, c: VNONE },
+                                    );
+                                    t.a = xv;
+                                    t.b = inv;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -24186,7 +24461,7 @@ extend Opt {
             if named_alloc(pk, b, t) == ALLOC_MEMCMP && self.memcmp_eq(pk, b, k, i) {
                 return true;
             }
-            if self.copysign_bits(pk, b, k, i) || self.lane_call(pk, b, k, i) {
+            if self.copysign_bits(pk, b, k, i) || self.lane_call(pk, b, k, i) || self.pmull_vec_call(pk, b, k, i) {
                 return true;
             }
             if t.ty != T_NONE && (self.call_fx(pk, b, t) & (FX_WRITE | FX_ARG | FX_PREEMPT)) == 0 {
@@ -26323,6 +26598,7 @@ extend Opt {
                 }
                 off += pc;
                 base = self.val(p.a);
+                dyn_ptr = VNONE;
                 continue;
             }
             let sc = scale_of(p);
@@ -26332,6 +26608,7 @@ extend Opt {
                 }
                 off += pc;
                 base = self.val(p.a);
+                dyn_ptr = VNONE;
                 continue;
             }
             let idx = self.val(p.b);
@@ -26342,6 +26619,7 @@ extend Opt {
                 }
                 off += cv * sc as i64 + pc;
                 base = self.val(p.a);
+                dyn_ptr = VNONE;
                 continue;
             }
             if didx != VNONE || pc < -0x40000000 || pc > 0x3FFFFFFF {
@@ -26456,7 +26734,10 @@ extend Opt {
                 }
                 if clean {
                     let al = (l0.aux & 15).min(n.trailing_zeros() as u16);
-                    let addr = if d0 == VNONE {
+                    let same_ptr = self.val(l0.a) == self.val(l1.a) && (l1.c as i32) as i64 == (l0.c as i32) as i64 + hb;
+                    let addr = if same_ptr {
+                        self.val(l0.a)
+                    } else if d0 == VNONE {
                         b0
                     } else if dp0 != VNONE {
                         dp0
@@ -26465,7 +26746,8 @@ extend Opt {
                     } else {
                         self.before(b, k, i, Inst { op: O_PTRADD, ty: T_PTR, aux: s0, a: b0, b: d0, c: 0 })
                     };
-                    b.insts[i as usize] = Inst { op: O_LOAD, ty: t.ty, aux: al, a: addr, b: VNONE, c: o0 as u32 };
+                    let disp = ast::pick(same_ptr, l0.c, o0 as u32);
+                    b.insts[i as usize] = Inst { op: O_LOAD, ty: t.ty, aux: al, a: addr, b: VNONE, c: disp };
                     return true;
                 }
             }
@@ -27353,6 +27635,9 @@ extend Opt {
             let on = self.constant(b, T_I8, (!ex2_true) as u64);
             let ti = sb.start + sb.len - 1;
             b.insts.index_mut(ti as usize).a = on;
+            // `join_out` already ran on `k` under the narrower condition `t.a`, and `s -> x` is now dead;
+            // invalidate `x`'s join facts for this walk.
+            self.set_jat(x, JOIN_BAD);
             return true;
         }
         return false;
@@ -28152,7 +28437,7 @@ extend Opt {
                             continue;
                         }
                         let base = self.fresh[f];
-                        let mut ok = t.op == O_LOAD && t.a == v && (t.aux & MEM_VOLATILE) == 0 || t.op == O_STORE && t.a == v && t.b != v && (t.aux & MEM_VOLATILE) == 0 || t.op == O_MEMCPY && (t.a == v || t.b == v) && t.c != v && (t.aux & MEM_VOLATILE) == 0 || t.op == O_MEMSET && t.a == v && t.b != v && t.c != v && (t.aux & MEM_VOLATILE) == 0 || t.op == O_PTRADD && t.a == v && t.b != v && self.ruser[i as usize] == ow || t.op == O_ICMP && v == base && (t.aux == C_EQ || t.aux == C_NE) && (int_bits(
+                        let mut ok = t.op == O_LOAD && t.a == v && (t.aux & (MEM_VOLATILE | MEM_BLOCK)) == 0 || t.op == O_STORE && t.a == v && t.b != v && (t.aux & MEM_VOLATILE) == 0 || t.op == O_MEMCPY && (t.a == v || t.b == v) && t.c != v && (t.aux & MEM_VOLATILE) == 0 || t.op == O_MEMSET && t.a == v && t.b != v && t.c != v && (t.aux & MEM_VOLATILE) == 0 || t.op == O_PTRADD && t.a == v && t.b != v && self.ruser[i as usize] == ow || t.op == O_ICMP && v == base && (t.aux == C_EQ || t.aux == C_NE) && (int_bits(
                             b,
                             t.a,
                         ) == Some(0u64) || int_bits(b, t.b) == Some(0u64));
@@ -28609,7 +28894,7 @@ extend Opt {
         };
         let s = ast::pick(f == VNONE, d, f);
         let negated = ast::pick(f == VNONE, dneg, fneg);
-        if s == VNONE {
+        if s == VNONE || self.repl[s as usize] != VNONE {
             return false;
         }
         let a = b.insts[s as usize];
@@ -29125,6 +29410,90 @@ extend Opt {
             let o = self.made(pk, b, k, i, Inst { op: op, ty: vt, aux: 0, a: xb, b: yb, c: VNONE });
             b.insts[i as usize] = Inst { op: O_BITCAST, ty: t.ty, aux: 0, a: o, b: VNONE, c: VNONE };
         }
+        self.refold = true;
+        return true;
+    }
+
+    // Rewrite `@__sc_x_vmull_p64_q(a, b)` to direct NEON `pmull`/`pmull2` (`__sc_x_vmull_p64_v` /
+    // `__sc_x_vmull_high_p64_v`) when an operand is extracted from a `v2i64` lane (eliminating GPR moves).
+    fn pmull_vec_call(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
+        let t = b.insts[i as usize];
+        let v16i8 = vec_type(T_I8, 16);
+        if t.aux != 2 || t.ty != v16i8 {
+            return false;
+        }
+        let s = pk.syms[b.syms[t.a as usize] as usize];
+        if s.kind != SK_FUNC || s.def != NONE || pk.spell(s.name) != "__sc_x_vmull_p64_q" {
+            return false;
+        }
+        let v2i64 = vec_type(T_I64, 2);
+        let x = self.val(b.pool[t.c as usize]);
+        let y = self.val(b.pool[t.c as usize + 1]);
+        let mut x_vec = VNONE;
+        let mut x_lane: u16 = 0;
+        if is_op(b, x, O_VEXTRACT) && b.type_of(b.insts[x as usize].a) == v2i64 && b.insts[x as usize].aux <= 1 {
+            x_vec = b.insts[x as usize].a;
+            x_lane = b.insts[x as usize].aux;
+        }
+        let mut y_vec = VNONE;
+        let mut y_lane: u16 = 0;
+        if is_op(b, y, O_VEXTRACT) && b.type_of(b.insts[y as usize].a) == v2i64 && b.insts[y as usize].aux <= 1 {
+            y_vec = b.insts[y as usize].a;
+            y_lane = b.insts[y as usize].aux;
+        }
+        let mut lane: u16 = 0;
+        let mut va = VNONE;
+        let mut vb = VNONE;
+        let mut scalar_b = VNONE;
+        if x_vec != VNONE && y_vec != VNONE && x_lane == y_lane {
+            lane = x_lane;
+            va = x_vec;
+            vb = y_vec;
+        } else if x_vec != VNONE && y_vec == VNONE {
+            lane = x_lane;
+            va = x_vec;
+            scalar_b = y;
+        } else if y_vec != VNONE && x_vec == VNONE {
+            lane = y_lane;
+            va = y_vec;
+            scalar_b = x;
+        } else {
+            return false;
+        }
+        let target_nm = ast::pick(lane == 0, "__sc_x_vmull_p64_v", "__sc_x_vmull_high_p64_v");
+        let sym = pk.find_symbol(target_nm);
+        if sym == NONE {
+            return false;
+        }
+        if scalar_b != VNONE {
+            let kc = int_bits(b, scalar_b);
+            if kc.is_some() {
+                let kv = kc.unwrap();
+                let at = b.words.len() as u32;
+                b.words.push(kv);
+                b.words.push(kv);
+                vb = self.made(pk, b, k, i, Inst { op: O_WCONST, ty: v2i64, aux: 0, a: at, b: 2, c: VNONE });
+            } else {
+                vb = self.made(pk, b, k, i, Inst { op: O_SPLAT, ty: v2i64, aux: 0, a: scalar_b, b: VNONE, c: VNONE });
+            }
+        }
+        let mut bsym: u32 = NONE;
+        for q in 0..b.syms.len() {
+            if b.syms[q] == sym {
+                bsym = q as u32;
+                break;
+            }
+        }
+        if bsym == NONE {
+            bsym = b.syms.len() as u32;
+            b.syms.push(sym);
+        }
+        let tys: [u32; 2] = [v2i64 as u32, v2i64 as u32];
+        let sig = b.signature(tys[0..2], 2, false, v16i8);
+        let args = b.pool.len() as u32;
+        b.pool.push(va);
+        b.pool.push(vb);
+        b.insts[i as usize] = Inst { op: O_CALL, ty: v16i8, aux: 2, a: bsym, b: sig, c: args };
         self.refold = true;
         return true;
     }
@@ -38561,6 +38930,58 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
                 }
             }
         }
+        // Idempotent vector `and`: `and(x, x) -> x`, `and(and(x, k), k) -> and(x, k)`.
+        if t.op == O_AND && is_int(lane_type(t.ty)) {
+            if t.a == t.b {
+                return t.a;
+            }
+            let kb = splat_of(b, t.b);
+            if is_op(b, t.a, O_AND) {
+                let ia = b.insts[t.a as usize];
+                if ia.b == t.b || ia.a == t.b || kb.is_some() && (splat_of(b, ia.b) == kb || splat_of(b, ia.a) == kb) {
+                    return t.a;
+                }
+            }
+            let ka = splat_of(b, t.a);
+            if is_op(b, t.b, O_AND) {
+                let ib = b.insts[t.b as usize];
+                if ib.b == t.a || ib.a == t.a || ka.is_some() && (splat_of(b, ib.b) == ka || splat_of(b, ib.a) == ka) {
+                    return t.b;
+                }
+            }
+        }
+        // Redundant vector compare against 0 on a lane mask (or `and(lane_mask, nonzero_k)`):
+        // `vcmp.ne(m, 0) -> m`, `vcmp.eq(m, 0) -> not(m)`.
+        if t.op == O_VCMP && (t.aux == C_NE || t.aux == C_EQ) && is_int(lane_type(t.ty)) && b.type_of(t.a) == t.ty {
+            let mut src = VNONE;
+            if splat_of(b, t.b) == Some(0) {
+                src = t.a;
+            } else if splat_of(b, t.a) == Some(0) {
+                src = t.b;
+            }
+            if src != VNONE {
+                let mut mk = VNONE;
+                if lane_mask(b, src, 4) {
+                    mk = src;
+                } else if is_op(b, src, O_AND) {
+                    let an = b.insts[src as usize];
+                    let kb = splat_of(b, an.b);
+                    let ka = splat_of(b, an.a);
+                    if kb.is_some() && kb.unwrap() != 0 && lane_mask(b, an.a, 4) {
+                        mk = an.a;
+                    } else if ka.is_some() && ka.unwrap() != 0 && lane_mask(b, an.b, 4) {
+                        mk = an.b;
+                    }
+                }
+                if mk != VNONE && b.type_of(mk) == t.ty {
+                    if t.aux == C_NE {
+                        return mk;
+                    }
+                    b.insts[i as usize] = Inst { op: O_NOT, ty: t.ty, aux: 0, a: mk, b: VNONE, c: VNONE };
+                    return VNONE;
+                }
+            }
+        }
         // Integer lanes plus, minus, `or` or `xor` a vector of zeros: the other operand.
         if is_int(lane_type(t.ty)) && (t.op == O_ADD || t.op == O_SUB || t.op == O_OR || t.op == O_XOR) {
             if splat_of(b, t.b) == Some(0) {
@@ -43618,8 +44039,10 @@ const fn decided(b: &Body, t: Inst, c: u64) u32 {
     if t.op == O_BR {
         return side(t, c);
     }
+    let m = width_mask(b.type_of(t.a), 8);
+    let cv = c & m;
     for q in 0..t.aux as u32 {
-        if b.words[(t.b + q) as usize] == c {
+        if (b.words[(t.b + q) as usize] & m) == cv {
             return b.switch_edge(t, q);
         }
     }

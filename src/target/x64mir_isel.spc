@@ -8175,7 +8175,7 @@ extend Isel {
                 src_ty: vt,
                 src_ty2: T_NONE,
                 aux: t.aux,
-                clob: xsimd::CLOB_V2,
+                clob: xsimd::CLOB_V1,
                 imm0: 0,
                 imm1: 0,
                 w_lo: 0,
@@ -13405,10 +13405,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     let abi_clob = ast::pick(cfg.win, ABI_CLOB_WIN, ABI_CLOB_SYSV);
                     let mut kn: u64 = 0;
                     let known = lv::const_of(b, t.c, &mut kn);
-                    let use_stub = !known && !cr.rare(i) && !place::cold_abi(
-                        p.syms[cfg.sym as usize],
-                        p.spell(p.syms[cfg.sym as usize].name),
-                    );
+                    let use_stub = !known && !cr.rare(i);
                     let ek: u8 = if use_stub {
                         ast::pick(t.aux == MEM_OVERLAP, 12u8, 11u8)
                     } else {
@@ -13560,10 +13557,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     let known = lv::const_of(b, t.c, &mut kn);
                     let mut kv: u64 = 0;
                     let is_zero_val = lv::const_of(b, t.b, &mut kv) && (kv & 0xFF) == 0;
-                    let use_stub = !known && !cr.rare(i) && !place::cold_abi(
-                        p.syms[cfg.sym as usize],
-                        p.spell(p.syms[cfg.sym as usize].name),
-                    );
+                    let use_stub = !known && !cr.rare(i);
                     cx.emit_copy(a0, va, 8, false);
                     if !use_stub || !is_zero_val {
                         if is_zero_val {

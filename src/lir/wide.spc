@@ -1106,6 +1106,7 @@ extend Wide {
             }
             let a = self.whole(b, out, i, t.a);
             self.parts_of(b, out, i, t.b);
+            let paux = t.aux & ~15u16 | (t.aux & 15u16).min(self.rb.trailing_zeros() as u16);
             for j in 0..n {
                 let pv = self.tmp[j as usize];
                 let _ = rb::put(
@@ -1115,7 +1116,7 @@ extend Wide {
                     Inst {
                         op: O_STORE,
                         ty: T_NONE,
-                        aux: t.aux,
+                        aux: paux,
                         a: a,
                         b: pv,
                         c: (t.c as i32 + (j * self.rb) as i32) as u32,
@@ -1150,6 +1151,7 @@ extend Wide {
         let (lo, hi) = self.span(n);
         if load {
             let a = self.whole(b, out, i, t.a);
+            let paux = t.aux & ~15u16 | (t.aux & 15u16).min(self.rb.trailing_zeros() as u16);
             for j in lo..hi {
                 let p = rb::put(
                     b,
@@ -1158,7 +1160,7 @@ extend Wide {
                     Inst {
                         op: O_LOAD,
                         ty: pt,
-                        aux: t.aux,
+                        aux: paux,
                         a: a,
                         b: VNONE,
                         c: (t.c as i32 + (j * self.rb) as i32) as u32,

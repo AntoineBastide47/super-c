@@ -61,6 +61,12 @@ asm(M"(
 .functype sc_wasi_fd_prestat_dir_name (i32, i32, i32) -> (i32)
 .import_module sc_wasi_fd_prestat_dir_name, wasi_snapshot_preview1
 .import_name sc_wasi_fd_prestat_dir_name, fd_prestat_dir_name
+.functype sc_wasi_fd_pread (i32, i32, i32, i64, i32) -> (i32)
+.import_module sc_wasi_fd_pread, wasi_snapshot_preview1
+.import_name sc_wasi_fd_pread, fd_pread
+.functype sc_wasi_fd_pwrite (i32, i32, i32, i64, i32) -> (i32)
+.import_module sc_wasi_fd_pwrite, wasi_snapshot_preview1
+.import_name sc_wasi_fd_pwrite, fd_pwrite
 .functype sc_wasi_fd_read (i32, i32, i32, i32) -> (i32)
 .import_module sc_wasi_fd_read, wasi_snapshot_preview1
 .import_name sc_wasi_fd_read, fd_read
@@ -155,6 +161,8 @@ extern "C" {
     fn sc_wasi_fd_filestat_get(fd: i32, out: *mut FileStat) u16;
     fn sc_wasi_fd_prestat_get(fd: i32, out: *mut PreStat) u16;
     fn sc_wasi_fd_prestat_dir_name(fd: i32, path: *mut u8, len: usize) u16;
+    fn sc_wasi_fd_pread(fd: i32, iovs: *const IoVec, n: usize, offset: u64, out: *mut usize) u16;
+    fn sc_wasi_fd_pwrite(fd: i32, iovs: *const IoVec, n: usize, offset: u64, out: *mut usize) u16;
     fn sc_wasi_fd_read(fd: i32, iovs: *const IoVec, n: usize, out: *mut usize) u16;
     fn sc_wasi_fd_renumber(fd: i32, to: i32) u16;
     fn sc_wasi_fd_readdir(fd: i32, buf: *mut u8, len: usize, cookie: u64, out: *mut usize) u16;
@@ -3213,6 +3221,52 @@ pub fn write(fd: i32, buf: *const void, n: usize) isize {
     let iov = IoVec { buf: buf as *const u8, len: n };
     let mut put: usize = 0;
     let e = unsafe sc_wasi_fd_write(fd, &iov, 1, &mut put);
+    if e != 0 {
+        set_errno(
+            if e == ENOTCAPABLE as u16 {
+                EBADF
+            } else {
+                e
+            },
+        );
+        return -1;
+    }
+    return put as isize;
+}
+
+/// Read up to `n` bytes at `offset` without moving the file offset; the count, 0 at EOF, or -1 with errno.
+@export("pread")
+pub fn pread(fd: i32, buf: *mut void, n: usize, offset: i64) isize {
+    if offset < 0 {
+        set_errno(EINVAL);
+        return -1;
+    }
+    let iov = IoVec { buf: buf as *const u8, len: n };
+    let mut got: usize = 0;
+    let e = unsafe sc_wasi_fd_pread(fd, &iov, 1, offset as u64, &mut got);
+    if e != 0 {
+        set_errno(
+            if e == ENOTCAPABLE as u16 {
+                EBADF
+            } else {
+                e
+            },
+        );
+        return -1;
+    }
+    return got as isize;
+}
+
+/// Write up to `n` bytes at `offset` without moving the file offset; the count, or -1 with errno.
+@export("pwrite")
+pub fn pwrite(fd: i32, buf: *const void, n: usize, offset: i64) isize {
+    if offset < 0 {
+        set_errno(EINVAL);
+        return -1;
+    }
+    let iov = IoVec { buf: buf as *const u8, len: n };
+    let mut put: usize = 0;
+    let e = unsafe sc_wasi_fd_pwrite(fd, &iov, 1, offset as u64, &mut put);
     if e != 0 {
         set_errno(
             if e == ENOTCAPABLE as u16 {

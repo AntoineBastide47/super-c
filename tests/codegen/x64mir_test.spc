@@ -7507,3 +7507,241 @@ b0(v0: ptr, v1: ptr, v2: ptr):
     assert_eq(vsels, 2);
     assert(k1_cmps >= 2, "intervening vcmp clobbers k1; second vsel must re-emit MS_K1_CMP");
 }
+
+@test
+fn mir_vextract_sse2_uses_sv0_not_sv1() {
+    // Regression test: SSE2 non-zero-lane integer `emit_vextract` must use `SV0` (`xmm3`,
+    // matching `CLOB_V1`) rather than `SV1` (`xmm4`), so live vectors allocated to `xmm4`
+    // are never silently clobbered.
+    let src = M"(lir ptr 8
+sym @vext_sse2_live fn global
+fn @vext_sse2_live
+  sig (ptr, ptr) -> i64
+b0(v0: ptr, v1: ptr):
+  v2 = load.v4i32 v0 align 0
+  v3 = load.v4i32 v0 +16 align 0
+  v4 = load.v4i32 v0 +32 align 0
+  v5 = load.v4i32 v0 +48 align 0
+  v6 = load.v4i32 v0 +64 align 0
+  v7 = load.v2i64 v0 +80 align 0
+  v8 = vextract.1.i32 v2
+  v9 = vextract.2.i32 v3
+  v10 = vextract.3.i32 v4
+  v11 = vextract.1.i32 v5
+  v12 = vextract.2.i32 v6
+  v13 = vextract.1.i64 v7
+  v14 = add.v4i32 v2, v3
+  v15 = add.v4i32 v4, v5
+  v16 = add.v4i32 v14, v15
+  v17 = add.v4i32 v16, v6
+  store v17, v1 align 0
+  store v7, v1 +16 align 0
+  v18 = add.i32 v8, v9
+  v19 = add.i32 v10, v11
+  v20 = add.i32 v18, v19
+  v21 = add.i32 v20, v12
+  v22 = sext.i64 v21
+  v23 = add.i64 v22, v13
+  ret v23
+)";
+    let mut pk = parse_and_verify(src);
+    pk.tail = true;
+    pk.omit_fp = true;
+    pk.cpu.vector = 16;
+    pk.cpu.sse41 = false;
+    let sym = pk.find_symbol("vext_sse2_live");
+    let sv0 = m::FP_BASE + 3;
+    let clob_v1 = 1u64 << sv0 as u64;
+    for w in 0..2usize {
+        let win = w == 1;
+        let cf = compile_fn_mir(&pk, sym, win);
+        let mut saw_vextract: u32 = 0;
+        for i in 0..cf.mf.insts.len() {
+            let ins = cf.mf.insts[i];
+            if (ins.fl & m::MIF_DEAD) != 0 || ins.op != m::MI_SIMD {
+                continue;
+            }
+            let ms = cf.mf.simds[ins.imm_idx as usize];
+            if ms.kind == m::MS_VEXTRACT {
+                saw_vextract += 1;
+                assert_eq(ms.clob, clob_v1);
+                assert(ins.src0 != sv0, "MS_VEXTRACT input aliased SV0");
+            }
+        }
+        assert_eq(saw_vextract, 6);
+
+        let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
+        let mut obj = ob::Obj::new();
+        let mut g = x64gen::Gen::new(&pk, &mut obj, win);
+        assert(g.func(sym, false), "vext_sse2_live emission failed");
+        let code = obj.secs[0].bytes[0..obj.secs[0].bytes.len()];
+        let mut at: usize = 0;
+        let mut line = String::new();
+        let mut saw_pshufd_xmm3 = false;
+        while at < code.len() {
+            line.clear();
+            let len = xa::disassemble(code, at, &mut line) as usize;
+            assert(len > 0, "x64asm decode failed");
+            let s = line.as_str();
+            if s.starts_with("pshufd ") && s.ends_with(", %xmm3") {
+                saw_pshufd_xmm3 = true;
+            }
+            assert(
+                !(s.starts_with("pshufd ") && s.ends_with(", %xmm4")),
+                format("SSE2 vextract clobbered SV1 (xmm4): {}", s).as_str(),
+            );
+            at += len;
+        }
+        assert(saw_pshufd_xmm3, "expected SSE2 vextract to use SV0 (xmm3)");
+    }
+
+    // AVX2 `nb > 16` `MS_VEXTRACT` also only requires `CLOB_V1`.
+    let src_avx = M"(lir ptr 8
+sym @vext_avx2 fn global
+fn @vext_avx2
+  sig (ptr) -> i32
+b0(v0: ptr):
+  v1 = load.v8i32 v0 align 0
+  v2 = vextract.5.i32 v1
+  ret v2
+)";
+    let mut pk2 = parse_and_verify(src_avx);
+    pk2.tail = true;
+    pk2.omit_fp = true;
+    pk2.cpu.vector = 32;
+    pk2.cpu.sse41 = true;
+    let sym2 = pk2.find_symbol("vext_avx2");
+    let cf2 = compile_fn_mir(&pk2, sym2, false);
+    let mut saw_avx_ext = false;
+    for i in 0..cf2.mf.insts.len() {
+        let ins = cf2.mf.insts[i];
+        if (ins.fl & m::MIF_DEAD) != 0 || ins.op != m::MI_SIMD {
+            continue;
+        }
+        let ms = cf2.mf.simds[ins.imm_idx as usize];
+        if ms.kind == m::MS_VEXTRACT {
+            saw_avx_ext = true;
+            assert_eq(ms.clob, clob_v1);
+        }
+    }
+    assert(saw_avx_ext, "expected AVX2 MS_VEXTRACT");
+}
+
+@test
+fn mir_vsel_const_mask_avx512_upper_uses_sg1() {
+    // Regression test: `MS_VSEL` (`aux == 4`, constant mask) declares `CLOB_G1` (`SG1 = r11`)
+    // on AVX-512; its upper-register path in `emit_vsel` must write `r11`, not `SG0` (`r10`).
+    let src = M"(lir ptr 8
+sym @vsel_dummy fn global
+fn @vsel_dummy
+  sig () -> i64
+b0:
+  v0 = iconst.i64 0
+  ret v0
+)";
+    let mut pk = parse_and_verify(src);
+    pk.cpu.vector = 64;
+    pk.cpu.sse41 = true;
+    let sym = pk.find_symbol("vsel_dummy");
+    let mut obj = ob::Obj::new();
+    let mut cr = place::Core::new(&pk, &mut obj, 48);
+    let b = &pk.bodies[pk.syms[sym as usize].def as usize];
+    cr.bp = b;
+
+    let mut mf = m::MirFn::new();
+    let ms = m::MirSimd {
+        kind: m::MS_VSEL,
+        ty: vec_type(T_I32, 8),
+        src_ty: vec_type(T_I32, 8),
+        src_ty2: T_NONE,
+        aux: 4,
+        clob: 1u64 << x::R11 as u64,
+        imm0: 0xAA,
+        imm1: 0,
+        w_lo: 0,
+        w_len: 0,
+    };
+    let sidx = mf.simds.len() as u32;
+    mf.simds.push(ms);
+    let mut ins = m::minit(m::MI_SIMD, 32);
+    ins.dst = m::FP_BASE + 16;
+    ins.src1 = m::FP_BASE + 1;
+    ins.base = m::FP_BASE + 2;
+    ins.imm_idx = sidx;
+    ins.fl = m::MIF_FP;
+    mf.insts.push(ins);
+    mf.insts.push(m::minit(m::MI_RET, 0));
+    mf.blocks.push(
+        m::MBlock { lo: 0, hi: 2, succ0: m::NONE_BLK, succ1: m::NONE_BLK, lir_blk: 0, freq: 1, loop_depth: 0, flags: 0 },
+    );
+
+    let cfg = m::MirCfg {
+        sym: sym,
+        win: false,
+        sc_self: false,
+        sc_wide_self: false,
+        pm: false,
+        omit_fp: true,
+        avx: true,
+        cpu: pk.cpu,
+        fb: x::IN,
+        max_align: 16,
+        out_size: 0,
+        tail_ok: false,
+        opt_tail: false,
+        verify: false,
+    };
+    let mut code = x::Code::new();
+    let mut calls = Vector::<ob::OCall>::new();
+    let mut jt = Vector::<(u32, u32, u32, u32)>::new();
+    let mut cjt = Vector::<(u32, u32, u32, u32, u32, u32)>::new();
+    let mut mem_stubs: [u32; 5] = [0; 5];
+    let mut noret_rels = Vector::<u32>::new();
+    let mut out = m::MirOut {
+        called: false,
+        has_ind_call: false,
+        uses_ymm: false,
+        warm_fall: false,
+        stop: NONE,
+        used_csr: 0,
+        warm_csr: 0,
+        spill_top: 0,
+        frame_bytes: 0,
+    };
+    assert(
+        emit::emit(
+            &mf,
+            &mut cr,
+            &mut code,
+            &mut calls,
+            &mut jt,
+            &mut cjt,
+            &mut mem_stubs,
+            &mut noret_rels,
+            &cfg,
+            &mut out,
+        ),
+        "emit_vsel upper path emission failed",
+    );
+    let bs = code.b[0..code.b.len()];
+    // 1. `mov $0xaa, %r11d` (writes `SG1 = r11`, matching `CLOB_G1`; must not touch `SG0 = r10`).
+    let mut line = String::new();
+    let len0 = xa::disassemble(bs, 0, &mut line) as usize;
+    assert(len0 > 0, "x64asm decode failed on mov_ri");
+    let s0 = line.as_str();
+    assert(s0.contains("r11"), format("expected emit_vsel upper path to write SG1 (r11), got: {}", s0).as_str());
+    assert(!s0.contains("r10"), format("emit_vsel upper path clobbered SG0 (r10): {}", s0).as_str());
+    // 2. `kmovb %r11d, %k1`: 3-byte VEX `C4 C1 79 92 CB` (R=1, X=1, B=0 -> r8..r15; ModRM 0xCB -> k1, r11).
+    assert(len0 + 5 < bs.len(), "expected kmovb after mov_ri");
+    assert_eq(bs[len0], 0xC4u8);
+    assert_eq(bs[len0 + 1] & 0x20u8, 0u8); // VEX.B = 0 => high GP register (r8..r15)
+    assert_eq(bs[len0 + 3], 0x92u8); // kmov{b,w,d,q} k, r32
+    assert_eq(bs[len0 + 4] & 7u8, x::R11 & 7u8); // r/m == r11 (SG1), not r10 (SG0)
+    // 3. `vpblendmd %ymm1, %ymm2, %ymm16 {%k1}`: 6-byte EVEX `62 E2 6D 29 64 C1`.
+    let ev = len0 + 5;
+    assert(ev + 6 <= bs.len(), "expected 6-byte EVEX vpblendmd after kmovb");
+    assert_eq(bs[ev], 0x62u8); // EVEX prefix
+    assert_eq(bs[ev + 1] & 0x10u8, 0u8); // R' = 0 => upper dst (ymm16..31)
+    assert_eq(bs[ev + 3] & 7u8, 1u8); // opmask k1
+    assert_eq(bs[ev + 4], 0x64u8); // vpblendmd
+}

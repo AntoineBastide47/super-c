@@ -2362,7 +2362,8 @@ pub(package) fn solve(buf: &mut PostBuf, cfg: Cfg) bool {
 
 /// Run the shared post-RA CFG register & spill-slot solver on `buf`, optionally allowing `promote_spills`
 /// to allocate a brand-new unused CSR for hot spills (`allow_new_csr`, caller must update its prologue CSR mask).
-pub(package) fn solve_with_new_csr(buf: &mut PostBuf, cfg: Cfg, allow_new_csr: bool) bool {
+pub(package) fn solve_with_new_csr(buf: &mut PostBuf, cfg0: Cfg, allow_new_csr: bool) bool {
+    let mut cfg = cfg0;
     let n = buf.ops.len();
     let nb = buf.blocks.len();
     buf.act.truncate(0);
@@ -2378,7 +2379,7 @@ pub(package) fn solve_with_new_csr(buf: &mut PostBuf, cfg: Cfg, allow_new_csr: b
         buf.live_slots = 0;
         return false;
     }
-    // O(1) fast-path skip when body has no spills, no removable copies, no materializations, and does not request liveness.
+    // O(1) fast-path skip when neither liveness nor spills/copies/mats are present.
     if !cfg.want_liveness && !cfg.has_spills && !cfg.has_copies && !cfg.has_mats {
         return false;
     }
@@ -2406,6 +2407,30 @@ pub(package) fn solve_with_new_csr(buf: &mut PostBuf, cfg: Cfg, allow_new_csr: b
     }
 
     if cfg.has_spills {
+        // Any slot accessed at mixed widths (or with unmodeled `width == 0`) cannot have a narrower
+        // store kill a wider load/store on the same 8-byte slot bit.
+        let mut slot_w: [u8; 64] = [0; 64];
+        for i in 0..n {
+            let op = buf.ops[i];
+            if (op.fl & RF_DEAD) != 0 || (op.fl & (RF_SPILL_LD | RF_SPILL_ST)) == 0 {
+                continue;
+            }
+            if op.width == 0 {
+                cfg.bad_slots |= op.smask;
+                continue;
+            }
+            let mut m = op.smask;
+            while m != 0 {
+                let s = m.trailing_zeros();
+                m &= m - 1;
+                if slot_w[s] == 0 {
+                    slot_w[s] = op.width;
+                } else if slot_w[s] != op.width {
+                    cfg.bad_slots |= op.smask;
+                }
+            }
+        }
+        cfg.call_bad &= ~cfg.bad_slots;
         if forward_spills(buf, cfg) {
             changed = true;
         }

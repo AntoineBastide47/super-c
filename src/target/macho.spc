@@ -477,8 +477,12 @@ pub(package) fn write_with(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut Macho
         let k = order[i];
         let y = o.syms[k as usize];
         ob::w32(nl, strs.len() as u32);
-        strs.push(b'_');
         let s = o.name_of(k);
+        if y.sec != ob::NOSEC && (y.flags & ob::SF_GLOBAL) == 0 && (y.flags & ob::SF_TEMP) != 0 {
+            strs.push(b'l');
+        } else {
+            strs.push(b'_');
+        }
         for j in 0..s.len() {
             strs.push(s.byte_at(j));
         }

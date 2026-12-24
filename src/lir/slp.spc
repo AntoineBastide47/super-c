@@ -56,6 +56,7 @@ const RK_UMIN: u8 = 3; // unsigned integer min reduction
 const RK_UMAX: u8 = 4; // unsigned integer max reduction
 const PK_EXTR: u8 = 7; // lanes of vectors `a` and `b` (VNONE: one), each lane an extract (`extract_src`)
 const PK_ALTOP: u8 = 8; // mixed `add`/`sub` or `fadd`/`fsub` lanes in one block (`neg_lanes` + `add`/`fadd`)
+const PK_LOAD2: u8 = 9; // stride-2 loads deinterleaved via two vector loads + `O_VUNZIP` (`a`: parity 0/1)
 
 struct Pack {
     pub(package) kind: u8,
@@ -287,7 +288,7 @@ extend Slp {
         for p in 0..self.packs.len() {
             let pk = self.packs[p];
             let l0 = self.lv[pk.lane as usize];
-            if pk.kind == PK_OP || pk.kind == PK_ALTOP || pk.kind == PK_LOAD {
+            if pk.kind == PK_OP || pk.kind == PK_ALTOP || pk.kind == PK_LOAD || pk.kind == PK_LOAD2 {
                 let op_w = if pk.kind == PK_OP && (b.insts[pk.tpl as usize].op == O_FDIV || b.insts[pk.tpl as usize].op == O_FSQRT) {
                     6u64
                 } else {
@@ -296,6 +297,8 @@ extend Slp {
                 gain += (pk.real - 1) as u64 * op_w * w[self.iblk[pk.tpl as usize] as usize];
                 if pk.kind == PK_ALTOP {
                     cost += ast::pick(is_int(pk.ty), 2u64, 1u64) * w[self.iblk[pk.tpl as usize] as usize];
+                } else if pk.kind == PK_LOAD2 {
+                    cost += 2u64 * w[self.iblk[pk.tpl as usize] as usize];
                 }
             } else if pk.kind == PK_SPLAT || pk.kind == PK_GATHER {
                 // Splats of one value are one (the optimizer numbers them).
@@ -514,7 +517,7 @@ extend Slp {
         let cur_n = b.insts.len();
         for p in 0..self.packs.len() {
             let pk = self.packs[p];
-            if pk.vec == VNONE || pk.kind != PK_OP && pk.kind != PK_ALTOP && pk.kind != PK_LOAD {
+            if pk.vec == VNONE || pk.kind != PK_OP && pk.kind != PK_ALTOP && pk.kind != PK_LOAD && pk.kind != PK_LOAD2 {
                 continue;
             }
             if pk.vec as usize < ni || pk.n < 2 || type_bytes(pk.ty, self.ptr) * pk.n > self.vb {
@@ -857,7 +860,7 @@ extend Slp {
             if pk.kind == PK_OP || pk.kind == PK_ALTOP {
                 self.use_operands(b, p as u32, -1);
             }
-            if pk.kind != PK_OP && pk.kind != PK_ALTOP && pk.kind != PK_LOAD && pk.kind != PK_PARAM {
+            if pk.kind != PK_OP && pk.kind != PK_ALTOP && pk.kind != PK_LOAD && pk.kind != PK_LOAD2 && pk.kind != PK_PARAM {
                 continue;
             }
             for q in 0..pk.n {
@@ -955,7 +958,7 @@ extend Slp {
                     got += 1;
                 }
                 let m = fit(got, n, size as u32);
-                if m != 0 {
+                if m != 0 && self.packs.len() < PACKS_MAX {
                     let _ = self.build(b, at as u32, m, ty, NONE, NONE, 0);
                 }
                 self.tmp.truncate(at);
@@ -1388,6 +1391,22 @@ extend Slp {
                     return self.add_perm(lp, s, ty, at, n, ublk, uat);
                 }
             }
+            // Stride-2 loads whose partner lane is proved dereferenceable in the same block:
+            // two contiguous vector loads + `O_VUNZIP` (GVN CSEs the two loads across even/odd packs).
+            let s2 = self.stride2_load(b, at, n, ty);
+            if s2 != 0 {
+                let p = self.add(PK_LOAD2, ty, at, n, NONE, NONE);
+                let mut tpl = VNONE;
+                for q in 0..n {
+                    let v = self.tmp[(at + q) as usize];
+                    self.iown[v as usize] = p;
+                    tpl = tpl.min(v);
+                }
+                self.packs.index_mut(p as usize).a = s2 - 1;
+                self.packs.index_mut(p as usize).tpl = tpl;
+                self.packs.index_mut(p as usize).real = n;
+                return p;
+            }
         }
         // The lanes that are no instruction of the operation (`ids`, a bit each), when they are its identity.
         let mut ids: u64 = 0;
@@ -1693,6 +1712,108 @@ extend Slp {
             }
         }
         return true;
+    }
+
+    // Whether `tmp[at .. at + n]` are stride-2 loads of type `ty` in one block whose 2*n-lane
+    // contiguous window is proved dereferenceable (by a partner load in the same block or a local slot).
+    // Returns 1 for even lanes (`uzp1`), 2 for odd lanes (`uzp2`), else 0.
+    const fn stride2_load(self: &mut Self, b: &Body, at: u32, n: u32, ty: u8) u32 {
+        let size = type_bytes(ty, self.ptr) as i64;
+        if n < 2 || (n & n - 1) != 0 || size == 0 || ty == T_I128 || !(is_int(ty) || is_float(ty)) || n as i64 * size > self.vb as i64 {
+            return 0;
+        }
+        let l0 = self.tmp[at as usize];
+        let mut lo = NONE;
+        let mut hi: u32 = 0;
+        for q in 0..n {
+            let v = self.tmp[(at + q) as usize];
+            if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || self.iown[v as usize] != NONE {
+                return 0;
+            }
+            for r in 0..q {
+                if self.tmp[(at + r) as usize] == v {
+                    return 0;
+                }
+            }
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        let t0 = b.insts[l0 as usize];
+        if t0.op != O_LOAD || (t0.aux & MEM_VOLATILE) != 0 || hi - lo > SPAN_MAX {
+            return 0;
+        }
+        let k = self.iblk[l0 as usize];
+        for q in 0..n {
+            let v = self.tmp[(at + q) as usize];
+            let t = b.insts[v as usize];
+            if t.op != O_LOAD || t.ty != ty || (t.aux & 0xFFF0u16) != (t0.aux & 0xFFF0u16) || self.iblk[v as usize] != k {
+                return 0;
+            }
+        }
+        let (root, off) = address(b, t0);
+        if self.in_regs(b, root) {
+            return 0;
+        }
+        for q in 1..n {
+            let (r2, o2) = address(b, b.insts[self.tmp[(at + q) as usize] as usize]);
+            if r2 != root || o2 != off + q as i64 * 2 * size {
+                return 0;
+            }
+        }
+        for q in 0..n {
+            let v = self.tmp[(at + q) as usize];
+            for i in lo + 1..v {
+                if writes_memory(b.insts[i as usize]) && !self.apart(b, i, v) {
+                    return 0;
+                }
+            }
+        }
+        let span = 2 * n as i64 * size;
+        let bk = b.blocks[k as usize];
+        let win_lo = bk.start.max(lo.saturating_sub(SPAN_MAX));
+        let win_hi = (bk.start + bk.len).min(hi + SPAN_MAX + 1);
+        for par in 0u32..2u32 {
+            let base = off - par as i64 * size;
+            if base < i32::MIN as i64 || base + n as i64 * size > i32::MAX as i64 {
+                continue;
+            }
+            // Local stack slot proves dereferenceability directly when the full 2*n-lane window fits.
+            if (root & (VPARAM | VFLAG)) == 0 && root != VNONE && b.insts[root as usize].op == O_SLOTADDR {
+                let ssz = b.slots[b.insts[root as usize].a as usize].size as i64;
+                if base >= 0 && base + span <= ssz {
+                    return par + 1;
+                }
+            }
+            // Otherwise require a partner non-volatile load at the uncovered boundary lane in the same block
+            // with no intervening trap, panic, or memory write between `lo` and the witness.
+            let need_off = ast::pick(par == 0, off + (2 * n as i64 - 1) * size, off - size);
+            for w in win_lo..win_hi {
+                let tw = b.insts[w as usize];
+                if tw.op != O_LOAD || (tw.aux & MEM_VOLATILE) != 0 || tw.ty != ty {
+                    continue;
+                }
+                let (rw, ow) = address(b, tw);
+                if rw != root || ow != need_off {
+                    continue;
+                }
+                let a_i = lo.min(w);
+                let b_i = hi.max(w);
+                let mut safe = true;
+                for j in a_i..b_i {
+                    let tj = b.insts[j as usize];
+                    if tj.op == O_PANIC || tj.op == O_UDIV || tj.op == O_SDIV || tj.op == O_UREM || tj.op == O_SREM || writes_memory(
+                        tj,
+                    ) {
+                        safe = false;
+                        break;
+                    }
+                }
+                if safe {
+                    return par + 1;
+                }
+            }
+        }
+        return 0;
     }
 
     // PK_LOAD when lanes `tmp[at .. at + n]` are loads of type `ty` from consecutive addresses in one block,
@@ -2010,7 +2131,7 @@ extend Slp {
         let mut gain = saved;
         for p in np0..np1 {
             let pk = self.packs[p];
-            if pk.kind == PK_OP || pk.kind == PK_ALTOP || pk.kind == PK_LOAD {
+            if pk.kind == PK_OP || pk.kind == PK_ALTOP || pk.kind == PK_LOAD || pk.kind == PK_LOAD2 {
                 let mut real: i64 = 0;
                 for q in 0..pk.n {
                     let v = self.lv[(pk.lane + q) as usize];
@@ -2042,7 +2163,13 @@ extend Slp {
                 } else {
                     1i64
                 };
-                let extra = ast::pick(pk.kind == PK_ALTOP, ast::pick(is_int(pk.ty), 2i64, 1i64), 0i64);
+                let extra = if pk.kind == PK_ALTOP {
+                    ast::pick(is_int(pk.ty), 2i64, 1i64)
+                } else if pk.kind == PK_LOAD2 {
+                    2i64
+                } else {
+                    0i64
+                };
                 gain += ((real - 1) * op_w - extra) * self.wgt[self.iblk[pk.tpl as usize] as usize] as i64;
             } else if pk.kind == PK_GATHER && !self.consts(b, pk) {
                 let gc = if is_float(pk.ty) && pk.n <= 8 {
@@ -2060,7 +2187,7 @@ extend Slp {
         // `kept` back to false: the lanes and their operands.
         for p in np0..np1 {
             let pk = self.packs[p];
-            if pk.kind != PK_OP && pk.kind != PK_ALTOP && pk.kind != PK_LOAD {
+            if pk.kind != PK_OP && pk.kind != PK_ALTOP && pk.kind != PK_LOAD && pk.kind != PK_LOAD2 {
                 continue;
             }
             for q in 0..pk.n {
@@ -2454,6 +2581,29 @@ extend Slp {
             t.b = VNONE;
             t.c = off as u32;
             v = self.make(b, t, self.iblk[first as usize], first, false);
+        } else if pk.kind == PK_LOAD2 {
+            let mut first = l0;
+            for q in 1..pk.n {
+                first = first.min(self.lv[(pk.lane + q) as usize]);
+            }
+            let size = type_bytes(pk.ty, self.ptr) as i64;
+            let mut t = b.insts[l0 as usize];
+            let (root, off) = address(b, t);
+            let base = off - pk.a as i64 * size;
+            t.ty = vt;
+            t.aux &= ~(MEM_BOOL | MEM_RANGE);
+            if pk.a != 0 {
+                let al = (t.aux & 0xFu16).min(size.trailing_zeros() as u16);
+                t.aux = t.aux & ~0xFu16 | al;
+            }
+            t.a = root;
+            t.b = VNONE;
+            t.c = (base as i32) as u32;
+            let fk = self.iblk[first as usize];
+            let v0 = self.make(b, t, fk, first, false);
+            t.c = ((base + pk.n as i64 * size) as i32) as u32;
+            let v1 = self.make(b, t, fk, first, false);
+            v = self.make(b, Inst { op: O_VUNZIP, ty: vt, aux: pk.a as u16, a: v0, b: v1, c: VNONE }, fk, first, false);
         } else {
             // A splat (`splat`) right after its value's definition (out of the loops that do not define
             // it); a gather through memory at its user.

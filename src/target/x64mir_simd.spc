@@ -1559,8 +1559,8 @@ fn emit_vsel(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) 
             c.byte(ms.imm0 as u32);
             return true;
         }
-        c.mov_ri(SG0, ms.imm0);
-        c.kmov_kr(nb / 4, 1, SG0);
+        c.mov_ri(SG1, ms.imm0);
+        c.kmov_kr(nb / 4, 1, SG1);
         c.evex_k_rr(0x66, 2, 0x64, false, nb / 32, rd, ry, rx, 1, false);
         return true;
     }
@@ -1762,7 +1762,7 @@ fn emit_vextract(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirC
     }
     if fl {
         let rd = (ins.dst - m::FP_BASE) as u8;
-        let out = ast::pick(rd >= 16, SV1, rd);
+        let out = ast::pick(rd >= 16, SV0, rd);
         if k == 0 {
             if out != rv {
                 c.vmov(out, rv);
@@ -1805,8 +1805,8 @@ fn emit_vextract(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirC
     } else {
         k
     };
-    shuf(c, cfg.avx, 0x66, SV1, rv, imm);
-    c.movd_from_x(eb, rd, SV1);
+    shuf(c, cfg.avx, 0x66, SV0, rv, imm);
+    c.movd_from_x(eb, rd, SV0);
     return true;
 }
 

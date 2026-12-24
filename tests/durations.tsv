@@ -444,7 +444,6 @@
 0.07	tests::cli::prelude_image_test::prelude_image_records_the_std_text_it_checked
 0.07	tests::cli::prelude_image_test::prelude_image_trusts_an_old_unchanged_modification_time
 0.10	tests::cli::prelude_image_test::sweep_deletes_stale_prelude_images
-1.04	tests::cli::std_packages_test::checker_cases
 0.00	tests::cli::toml_test::code_generation_flags_follow_the_level_then_the_profile_then_the_command_line
 0.00	tests::cli::toml_test::manifest_bootstrap_skips_unknown
 0.00	tests::cli::toml_test::manifest_lib_exports

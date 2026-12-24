@@ -397,10 +397,13 @@ pub(package) const fn switch_span(b: &Body, t: Inst, bits: u32, min: &mut u64, s
     } else {
         (slo ^ sb, shi - slo)
     };
+    if d >= TABLE_MAX as u64 {
+        return false;
+    }
     let dense = 2 * (d + 1) <= 5 * n as u64;
     let fast_small = d < 256 && n >= 5 && d + 1 <= 10 * n as u64;
     let fast_med = d < TABLE_MAX as u64 && n >= 16 && d + 1 <= 5 * n as u64;
-    if d >= TABLE_MAX as u64 || !dense && !fast_small && !fast_med {
+    if !dense && !fast_small && !fast_med {
         return false;
     }
     *min = lo;
@@ -648,24 +651,25 @@ fn table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>, ptr: 
     } else {
         vals[n - 1]
     };
-    let base = if (hi + 1) * w <= 64 {
+    let base = if hi < 64 && (hi + 1) * w <= 64 {
         0u64
     } else {
         vals[0]
     };
-    if (hi - base + 1) * w > 64 {
+    if hi - base >= 64 || (hi - base + 1) * w > 64 {
         return NONE;
     }
     // Each value of the span holds its case's constant, a hole the default's.
     let mut tab: u64 = 0;
     let mut q: usize = 0;
-    for v in base..hi + 1 {
+    for off in 0..hi - base + 1 {
+        let v = base + off;
         let mut c = d;
         if q < n && vals[q] == v {
             c = konst_of(b, b.edge_arg(forward(b, *first.get(&v).unwrap()), 0)).unwrap() & rmask;
             q += 1;
         }
-        tab |= c << (v - base) * w;
+        tab |= c << off * w;
     }
     let covered = base == 0 && sw.top <= hi || d_unreach;
     let k = open(b, sw);
@@ -857,7 +861,7 @@ fn ptradd_factor(
     let t0 = b.insts[at as usize];
     let mut lo_sp: u64 = 0;
     let mut sp_sp: u32 = 0;
-    let contig = vals[n - 1] - vals[0] + 1 == n as u64;
+    let contig = vals[n - 1] - vals[0] == (n - 1) as u64;
     if !contig && !(tables && switch_span(b, t0, bits, &mut lo_sp, &mut sp_sp)) {
         return false;
     }
@@ -1373,7 +1377,7 @@ fn linear_table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>
     }
     let base = vals[0];
     let hi = vals[n - 1];
-    if hi - base + 1 != n as u64 {
+    if hi - base != (n - 1) as u64 {
         return NONE;
     }
     let rt = b.params[b.blocks[j as usize].param_start as usize];
@@ -1784,8 +1788,8 @@ fn bit_test(b: &mut Body, sw: &Sw, cls: &Vector<Cl>, l: usize, r: usize, lo: u64
             es.push(cls[j].e);
             masks.push(0);
         }
-        for v in cls[j].lo..cls[j].hi + 1 {
-            masks[q] = masks[q] | 1u64 << v - base;
+        for off in cls[j].lo - base..cls[j].hi - base + 1 {
+            masks[q] = masks[q] | 1u64 << off;
         }
         full = full && (j == l || cls[j - 1].hi + 1 == cls[j].lo);
     }

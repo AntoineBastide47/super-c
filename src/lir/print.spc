@@ -43,6 +43,12 @@ pub(package) fn print_package(p: &Package, out: &mut String) {
         if s.used {
             out.push_str(" used");
         }
+        if s.no_retain {
+            out.push_str(" no_retain");
+        }
+        if s.temp {
+            out.push_str(" temp");
+        }
         if s.noinline {
             out.push_str(" noinline");
         }

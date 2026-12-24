@@ -452,6 +452,8 @@ extend<'a> Parser<'a> {
                 return self.fail("the symbol is declared twice");
             }
             self.pkg.syms.index_mut(s as usize).used = self.keyword("used");
+            self.pkg.syms.index_mut(s as usize).no_retain = self.keyword("no_retain");
+            self.pkg.syms.index_mut(s as usize).temp = self.keyword("temp");
             self.pkg.syms.index_mut(s as usize).noinline = self.keyword("noinline");
             self.pkg.syms.index_mut(s as usize).always = self.keyword("always");
             self.pkg.syms.index_mut(s as usize).cold = self.keyword("cold");

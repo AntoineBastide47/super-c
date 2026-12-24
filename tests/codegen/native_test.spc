@@ -33614,8 +33614,10 @@ b0:
         object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), TAIL | OMIT_FP, &mut o),
         "arm64 object",
     );
-    // `rmw_idx` folds both load and store into `[x0, w1, uxtw #3]` with zero extended-reg `add` (`0x8B200000`).
-    assert_eq(elf_texts_count(&o, 0xFFE00000, 0x8B200000), 0);
+    // `rmw_idx` folds both load and store into `[x0, w1, uxtw #3]` with zero shifted extended-reg `add` (`imm3 = 3`),
+    // and folds `v10 = add.i64 v9, zext(v1)` into one unshifted `add x, x, w, uxtw #0` (`imm3 = 0`).
+    assert_eq(elf_texts_count(&o, 0xFFE01C00, 0x8B200C00), 0);
+    assert_eq(elf_texts_count(&o, 0xFFE01C00, 0x8B200000), 1);
     // `load_g0` and `load_g16` fold `@PAGEOFF` directly into `ldr`: zero `add xR, xR, #0` (`0x91000000` with imm12=0).
     assert_eq(elf_texts_count(&o, 0xFFFFFC00, 0x91000000), 0);
     if !cli::has_cc() {
@@ -35964,6 +35966,152 @@ int32_t check_slots(int32_t);
 int main(void) {
   int32_t r = check_slots(-1);
   return r == -1 ? 0 : 1;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+}
+
+// Regression test for arm64 `O_BITCAST` from 16-byte vectors (`v2i64`, `v16i8`) to `i128`:
+// must preserve both low and high 64-bit halves via the vector-to-GP pair path, not the 8-byte `fmov`.
+@test
+fn a64_bitcast_v16_to_i128() {
+    if !cli::has_cc() {
+        return;
+    }
+    let lir = M"(lir ptr 8
+sym @bc_v2i64 fn global
+sym @bc_v16i8 fn global
+fn @bc_v2i64
+  sig (ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = load.v2i64 v0+0 align 8
+  v4 = bitcast.i128 v3
+  v5 = trunc.i64 v4
+  v6 = iconst.i64 64
+  v7 = zext.i128 v6
+  v8 = lshr.i128 v4, v7
+  v9 = trunc.i64 v8
+  store v5, v1+0 align 8
+  store v9, v2+0 align 8
+  ret
+fn @bc_v16i8
+  sig (ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = load.v16i8 v0+0 align 1
+  v4 = bitcast.i128 v3
+  v5 = trunc.i64 v4
+  v6 = iconst.i64 64
+  v7 = zext.i128 v6
+  v8 = lshr.i128 v4, v7
+  v9 = trunc.i64 v8
+  store v5, v1+0 align 8
+  store v9, v2+0 align 8
+  ret
+)";
+    let drv = M"(#include <stdint.h>
+void bc_v2i64(const void *, uint64_t *, uint64_t *);
+void bc_v16i8(const void *, uint64_t *, uint64_t *);
+int main(void) {
+  uint64_t in[2] = { 0x0123456789abcdefULL, 0xfedcba9876543210ULL };
+  uint64_t lo = 0, hi = 0;
+  bc_v2i64(in, &lo, &hi);
+  if (lo != in[0] || hi != in[1]) return 1;
+  lo = 0; hi = 0;
+  bc_v16i8(in, &lo, &hi);
+  if (lo != in[0] || hi != in[1]) return 2;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+}
+
+// Regression test for arm64 `keeps_test`/`early_moves` with a spilled (`H_SLOT`) loop-header
+// parameter updated on the back-edge of a `T_CC` branch while its pre-update value is passed
+// on the loop-exit fallthrough edge: the back-edge store must not be hoisted before the branch.
+@test
+fn a64_early_moves_spilled_loop_param() {
+    if !cli::has_cc() {
+        return;
+    }
+    let lir = M"(lir ptr 8
+sym @loop_spilled_param fn global
+fn @loop_spilled_param
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = load.i64 v0+0 align 8
+  v3 = load.i64 v0+8 align 8
+  v4 = load.i64 v0+16 align 8
+  v5 = load.i64 v0+24 align 8
+  v6 = load.i64 v0+32 align 8
+  v7 = load.i64 v0+40 align 8
+  v8 = load.i64 v0+48 align 8
+  v9 = load.i64 v0+56 align 8
+  v10 = load.i64 v0+64 align 8
+  v11 = load.i64 v0+72 align 8
+  v12 = load.i64 v0+80 align 8
+  v13 = load.i64 v0+88 align 8
+  v14 = load.i64 v0+96 align 8
+  v15 = load.i64 v0+104 align 8
+  v16 = load.i64 v0+112 align 8
+  v17 = load.i64 v0+120 align 8
+  v18 = load.i64 v0+128 align 8
+  v19 = load.i64 v0+136 align 8
+  v20 = load.i64 v0+144 align 8
+  v21 = load.i64 v0+152 align 8
+  v22 = load.i64 v0+160 align 8
+  v23 = load.i64 v0+168 align 8
+  v24 = load.i64 v0+176 align 8
+  v25 = load.i64 v0+184 align 8
+  v26 = iconst.i64 0
+  v27 = iconst.i64 100
+  jmp b1(v26, v27, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25)
+b1(v28: i64, v29: i64, v30: i64, v31: i64, v32: i64, v33: i64, v34: i64, v35: i64, v36: i64, v37: i64, v38: i64, v39: i64, v40: i64, v41: i64, v42: i64, v43: i64, v44: i64, v45: i64, v46: i64, v47: i64, v48: i64, v49: i64, v50: i64, v51: i64, v52: i64, v53: i64):
+  v54 = iconst.i64 1
+  v55 = add.i64 v28, v54
+  v56 = iconst.i64 512
+  v57 = add.i64 v29, v56
+  v58 = xor.i64 v30, v55
+  v59 = add.i64 v31, v58
+  v60 = xor.i64 v32, v59
+  v61 = add.i64 v33, v60
+  v62 = xor.i64 v34, v61
+  v63 = add.i64 v35, v62
+  v64 = xor.i64 v36, v63
+  v65 = add.i64 v37, v64
+  v66 = xor.i64 v38, v65
+  v67 = add.i64 v39, v66
+  v68 = xor.i64 v40, v67
+  v69 = add.i64 v41, v68
+  v70 = xor.i64 v42, v69
+  v71 = add.i64 v43, v70
+  v72 = xor.i64 v44, v71
+  v73 = add.i64 v45, v72
+  v74 = xor.i64 v46, v73
+  v75 = add.i64 v47, v74
+  v76 = xor.i64 v48, v75
+  v77 = add.i64 v49, v76
+  v78 = xor.i64 v50, v77
+  v79 = add.i64 v51, v78
+  v80 = xor.i64 v52, v79
+  v81 = add.i64 v53, v80
+  v82 = icmp.ult v55, v1
+  br v82, b1(v55, v57, v58, v59, v60, v61, v62, v63, v64, v65, v66, v67, v68, v69, v70, v71, v72, v73, v74, v75, v76, v77, v78, v79, v80, v81), b2(v29, v81, v53)
+b2(v83: i64, v84: i64, v85: i64):
+  v86 = xor.i64 v83, v85
+  v87 = add.i64 v86, v84
+  v88 = add.i64 v83, v87
+  v89 = sub.i64 v88, v87
+  ret v89
+)";
+    let drv = M"(#include <stdint.h>
+int64_t loop_spilled_param(const int64_t *, int64_t);
+int main(void) {
+  int64_t init[24];
+  for (int i = 0; i < 24; i++) init[i] = i * 17 + 3;
+  // After n=5 iterations: p1 starts at 100, enters iter 4 as 100 + 4*512 = 2148,
+  // updates to v31 = 2660 on back-edge, and exits passing pre-update p1 = 2148.
+  int64_t got = loop_spilled_param(init, 5);
+  return got == 2148 ? 0 : 1;
 }
 )";
     assert_eq(run_native(lir, drv), 0);

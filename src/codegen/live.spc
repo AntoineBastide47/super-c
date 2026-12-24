@@ -1360,8 +1360,11 @@ extend Live {
                 continue;
             }
             let e = b.insts[z as usize];
+            if e.op != O_ZEXT && e.op != O_SEXT && e.op != O_TRUNC {
+                continue;
+            }
             let sty = b.type_of(e.a);
-            if e.op != O_ZEXT && e.op != O_SEXT && e.op != O_TRUNC || !is_int(sty) || sty == T_I128 || is_inst(e.a) && (self.pfold[e.a as usize] || b.insts[e.a as usize].op == O_ICONST) {
+            if !is_int(sty) || sty == T_I128 || is_inst(e.a) && (self.pfold[e.a as usize] || b.insts[e.a as usize].op == O_ICONST) {
                 continue;
             }
             self.pfold[z as usize] = true;
@@ -1471,6 +1474,16 @@ extend Live {
             return;
         }
         self.scan_ops([O_SHL, O_LSHR, O_ASHR]);
+        if self.scan.len() == 0 {
+            return;
+        }
+        // Count how many shift-amount uses of each width (32 or 64) each `O_AND` mask has (either directly
+        // or through a single-use `O_ZEXT`/`O_SEXT`/`O_TRUNC`). When every use of the mask is a shift count
+        // of matching width (or a single-use extension feeding one), fold it even when shared by multiple shifts.
+        let ext_ok = (self.fold_ops & FOLD_SHAMT_EXT) != 0;
+        let ni = b.insts.len();
+        let mut sh_cnt = Vector::<u32>::new();
+        sh_cnt.resize_default(ni);
         for q in 0..self.scan.len() {
             let i = self.scan[q] as usize;
             let t = b.insts[i];
@@ -1478,38 +1491,64 @@ extend Live {
             if t.op < O_SHL || t.op > O_ASHR || !is_int(t.ty) || bits != 32 && bits != 64 || self.pfold[i] {
                 continue;
             }
-            // The count may extend or truncate the mask (`zext(n & 63)` of a 32-bit `n`): the extension keeps
-            // the low bits the shift reads, and folds too.
             let mut m = t.b;
             let mut ext = VNONE;
-            if is_inst(m) && self.count[m as usize] == 1 && !self.pfold[m as usize] {
+            if ext_ok && is_inst(m) && self.count[m as usize] == 1 && !self.pfold[m as usize] {
                 let e = b.insts[m as usize];
-                if (e.op == O_ZEXT || e.op == O_SEXT || e.op == O_TRUNC) && is_inst(e.a) && b.insts[e.a as usize].op == O_AND && type_bits(
-                    b.type_of(e.a),
-                    8,
-                ) >= bits.trailing_zeros() as u32 {
-                    ext = m;
-                    m = e.a;
+                if (e.op == O_ZEXT || e.op == O_SEXT || e.op == O_TRUNC) && is_inst(e.a) && b.insts[e.a as usize].op == O_AND {
+                    let mty = b.type_of(e.a);
+                    if is_int(mty) && mty != T_I128 && type_bits(mty, 8) >= bits.trailing_zeros() as u32 {
+                        ext = m;
+                        m = e.a;
+                    }
                 }
             }
-            if (m & (VPARAM | VFLAG)) != 0 || m == VNONE || b.insts[m as usize].op != O_AND || self.count[m as usize] != 1 || self.pfold[m as usize] {
+            if !is_inst(m) || b.insts[m as usize].op != O_AND || self.pfold[m as usize] {
                 continue;
             }
-            // A mask that takes in an operand other than an extension or truncation (`shift_amount` reads past
-            // those; `FOLD_UBFX`: `(x >> 50) & 63` one field extract) computes it.
             let z = b.insts[m as usize].a;
-            let zop = if is_inst(z) {
-                b.insts[z as usize].op
-            } else {
-                O_ZEXT
-            };
-            if is_inst(z) && self.pfold[z as usize] && zop != O_ZEXT && zop != O_SEXT && zop != O_TRUNC {
-                continue;
+            if is_inst(z) && self.pfold[z as usize] {
+                let zt = b.insts[z as usize];
+                let zty = b.type_of(zt.a);
+                if zt.op != O_ZEXT && zt.op != O_SEXT && zt.op != O_TRUNC || !is_int(zty) || zty == T_I128 || is_inst(
+                    zt.a,
+                ) && self.pfold[zt.a as usize] {
+                    continue;
+                }
             }
             let k = int_const(b, b.insts[m as usize].b);
             if k != u64::MAX && (k & (bits - 1) as u64) == (bits - 1) as u64 {
-                self.pfold[m as usize] = true;
+                sh_cnt[m as usize] += 1;
                 if ext != VNONE {
+                    sh_cnt[ext as usize] += 1;
+                }
+            }
+        }
+        for q in 0..self.scan.len() {
+            let i = self.scan[q] as usize;
+            let t = b.insts[i];
+            let bits = type_bits(t.ty, 8);
+            if t.op < O_SHL || t.op > O_ASHR || !is_int(t.ty) || bits != 32 && bits != 64 || self.pfold[i] {
+                continue;
+            }
+            let mut m = t.b;
+            let mut ext = VNONE;
+            if ext_ok && is_inst(m) && self.count[m as usize] == 1 && !self.pfold[m as usize] {
+                let e = b.insts[m as usize];
+                if (e.op == O_ZEXT || e.op == O_SEXT || e.op == O_TRUNC) && is_inst(e.a) && b.insts[e.a as usize].op == O_AND {
+                    let mty = b.type_of(e.a);
+                    if is_int(mty) && mty != T_I128 && type_bits(mty, 8) >= bits.trailing_zeros() as u32 {
+                        ext = m;
+                        m = e.a;
+                    }
+                }
+            }
+            if !is_inst(m) || b.insts[m as usize].op != O_AND {
+                continue;
+            }
+            if sh_cnt[m as usize] != 0 && sh_cnt[m as usize] == self.count[m as usize] {
+                self.pfold[m as usize] = true;
+                if ext != VNONE && sh_cnt[ext as usize] == self.count[ext as usize] {
                     self.pfold[ext as usize] = true;
                 }
             }
@@ -1607,7 +1646,17 @@ extend Live {
             let i = self.scan[q] as usize;
             let t = b.insts[i];
             let mut accumulates = false;
-            if (self.fold_ops & FOLD_VMLA) != 0 && (t.op == O_ADD || t.op == O_SUB) && is_vec(t.ty) {
+            if (self.fold_ops & (FOLD_VMLA | FOLD_VSHIMM_ALL)) == (FOLD_VMLA | FOLD_VSHIMM_ALL) && (t.op == O_OR || t.op == O_ADD || t.op == O_XOR) && is_vec(
+                t.ty,
+            ) {
+                let (rx, rk) = self.vrot_of(b, t);
+                if rx != VNONE && rk != 0 {
+                    self.pfold[t.a as usize] = true;
+                    self.pfold[t.b as usize] = true;
+                    accumulates = true;
+                }
+            }
+            if !accumulates && (self.fold_ops & FOLD_VMLA) != 0 && (t.op == O_ADD || t.op == O_SUB) && is_vec(t.ty) {
                 let mut p = self.vmla_mul(b, t);
                 if p == VNONE && t.op == O_ADD {
                     p = self.vsra_shift(b, t);
@@ -3016,11 +3065,14 @@ extend Live {
                 if !is_inst(v) || self.xuse[v as usize] != 1 {
                     continue;
                 }
-                // The other operand of a comparison is a register's: no constant, no folded instruction.
+                // The other operand of a comparison or 64-bit add/sub is a register's: no constant, no folded instruction.
                 let o = ast::pick(t.a == v, t.b, t.a);
                 let cmp = t.op == O_ICMP && self.xuse[i] == 0 && t.a != t.b && o != VNONE && !(is_inst(o) && (b.insts[o as usize].op == O_ICONST || self.pfold[o as usize] || self.xuse[o as usize] != 0));
                 let index = t.op == O_PTRADD && t.b == v && t.a != v;
-                if !cmp && !index {
+                let addsub = (t.op == O_ADD && t.a != t.b || t.op == O_SUB && t.b == v && t.a != v) && !self.pfold[i] && t.ty == T_I64 && self.xuse[i] == 0 && o != VNONE && !(is_inst(
+                    o,
+                ) && (b.insts[o as usize].op == O_ICONST || self.pfold[o as usize] || self.xuse[o as usize] != 0));
+                if !cmp && !index && !addsub {
                     self.xuse[v as usize] = 2;
                 }
             }
@@ -4586,21 +4638,8 @@ extend Live {
                 out.push(p.a);
             } else if p.op == O_SPLAT || p.op == O_WCONST {
                 // An immediate shift amount (`FOLD_VSHIMM`): nothing.
-            } else if p.op == O_VOP {
-                // Its operands in the pool (`FOLD_ANY`'s one).
-                for q in 0..p.b {
-                    out.push(b.pool[(p.a + q) as usize]);
-                }
             } else {
-                out.push(p.a);
-                // A load's `b` is its bound (`MEM_RANGE`), no operand.
-                if p.b != VNONE && p.op != O_LOAD {
-                    out.push(p.b);
-                }
-                // A select moves with its sides (`FOLD_SINK`).
-                if p.op == O_SELECT {
-                    out.push(p.c);
-                }
+                lv::uses_into(b, p, out);
             }
         }
         let (lo, hi) = self.relayed_of(i);
@@ -4783,6 +4822,44 @@ extend Live {
             }
         }
         return VNONE;
+    }
+
+    // Vector rotate-right pattern `(x >> r) |/+ /^ (x << (bits - r))` whose two single-use immediate shifts
+    // fold into `t` (`FOLD_VMLA | FOLD_VSHIMM_ALL`): returns `(x, r)`, else `(VNONE, 0)`.
+    pub(package) const fn vrot_of(self: &Self, b: &Body, t: Inst) (Value, u32) {
+        if t.a == t.b || !is_inst(t.a) || !is_inst(t.b) || !is_vec(t.ty) {
+            return (VNONE, 0);
+        }
+        let nb = type_bytes(t.ty, 8);
+        let eb = type_bytes(lane_type(t.ty), 8);
+        if nb != 16 && nb != 8 || eb < 2 || nb == 8 && eb == 8 {
+            return (VNONE, 0);
+        }
+        if self.count[t.a as usize] != 1 || self.count[t.b as usize] != 1 {
+            return (VNONE, 0);
+        }
+        let ia = b.insts[t.a as usize];
+        let ib = b.insts[t.b as usize];
+        let (shr, shl) = if ia.op == O_LSHR && ib.op == O_SHL {
+            (ia, ib)
+        } else if ib.op == O_LSHR && ia.op == O_SHL {
+            (ib, ia)
+        } else {
+            return (VNONE, 0);
+        };
+        if shr.ty != t.ty || shl.ty != t.ty || shr.a != shl.a || shr.a == VNONE || (shr.a & VFLAG) != 0 {
+            return (VNONE, 0);
+        }
+        if is_inst(shr.a) && self.pfold[shr.a as usize] {
+            return (VNONE, 0);
+        }
+        let bits = 8 * eb;
+        let kr = self.vshimm(b, shr);
+        let kl = self.vshimm(b, shl);
+        if kr == NONE || kl == NONE || kr == 0 || kr >= bits || kr + kl != bits {
+            return (VNONE, 0);
+        }
+        return (shr.a, kr);
     }
 
     // The absolute difference `FOLD_VSAD` folds into widening sum `t`: its second operand, an unsigned
@@ -8921,13 +8998,13 @@ extend Live {
         let nw = (a & (sets.xw | xa_gp)).count_ones() as u32;
         let mut m = a;
         let temps = self.scap.len() != np || ns + nw < self.scap[q as usize];
-        // The block's own cap, when the generator gives one, stands for the body's.
-        let jc = if self.jcap.len() == np {
-            self.jcap[q as usize]
+        // The block's own cap, when the generator gives one, stands for the body's (counting every
+        // GP home in `xalloc`, including `sets.xw | xa_gp`, so `fixed_busy` always leaves temporaries).
+        let joint = if self.jcap.len() == np {
+            nc + ns + nw < self.jcap[q as usize]
         } else {
-            caps.xj
+            nc + ns < caps.xj
         };
-        let joint = nc + ns < jc;
         if temps && joint && ns < caps.xs {
             m |= sets.xs;
         }
@@ -8943,8 +9020,8 @@ extend Live {
         let va_fp = (a & xa_fp).count_ones() as u32;
         // The joint cap less the upper registers' is the allocatable pool's own: `sets.vu` (AVX-512 upper)
         // and `sets.first` (`vfix & ~valloc`, Microsoft x64's xmm14..xmm15) hold only homes, so they never
-        // take an operand/temporary register from `valloc`.
-        let v_alloc = (a & (sets.vc | sets.vs) & ~sets.first).count_ones() as u32;
+        // take an operand/temporary register from `valloc`. Include `xa_fp` so `valloc` always keeps temporaries.
+        let v_alloc = (a & (sets.vc | sets.vs | xa_fp) & ~sets.first).count_ones() as u32;
         let vjc = if self.vjcap.len() == np {
             self.vjcap[q as usize]
         } else {
@@ -8953,14 +9030,16 @@ extend Live {
         if vc < caps.vc && (sets.vc & sets.first) != 0 {
             m |= sets.vc & sets.first;
         }
+        let vpool = (sets.vs | xa_fp).count_ones() as u32;
+        let v_scratch_ok = vpool < 8 || vs + va_fp + 5 < vpool;
         if v_alloc < vjc {
-            if vs < caps.vs {
+            if vs < caps.vs && v_scratch_ok {
                 m |= sets.vs;
             }
             if vc < caps.vc {
                 m |= sets.vc;
             }
-            if v_alloc + va_fp < vjc {
+            if v_scratch_ok {
                 m |= xa_fp;
             }
         }
@@ -9027,7 +9106,7 @@ extend Live {
             ) != 0;
             if wd != 0 {
                 if self.calm(b, q, lo, hi, true, false) || past && self.calls_alone(b, q, lo, hi) {
-                    if !past && has_rare && self.clob_at.len() == self.order.len() + 1 {
+                    if !past && has_rare && !self.rare[k as usize] && self.clob_at.len() == self.order.len() + 1 {
                         m |= wd & ~self.clob_in(b, q, lo, hi, true);
                     } else {
                         m |= wd;
@@ -9039,6 +9118,10 @@ extend Live {
             let wa_gp = sets.xa & 0xFFFFFFFFu64;
             if wa_gp != 0 && !past && !vf && self.calm(b, q, lo, hi, true, false) && !has_rare {
                 m |= wa_gp;
+            }
+            let wa_fp = sets.xa & ~0xFFFFFFFFu64;
+            if wa_fp != 0 && !past && vf && self.calm(b, q, lo, hi, true, false) && self.calm(b, q, lo, hi, false, true) && !has_rare {
+                m |= wa_fp;
             }
         }
         if vf && (w & WANT_UPPER) != 0 {

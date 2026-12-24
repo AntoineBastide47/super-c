@@ -41,6 +41,9 @@ pub(package) const SF_WEAK: u8 = 32; // a global definition the link keeps one o
 // A symbol inside the code or data before it: no part of a section split at its symbols starts here
 // (`parts_of`; Mach-O `N_ALT_ENTRY`, `.alt_entry`, for the linker).
 pub(package) const SF_ALT: u8 = 64;
+// Linker-private local symbol (Mach-O `l` prefix): preserves subsection atom boundaries for dead-stripping
+// while letting the linker strip its name from `__LINKEDIT`.
+pub(package) const SF_TEMP: u8 = 128;
 
 /// The flags of an object's copy of data no unit owns (a string literal), which each object that names
 /// it defines: with the data split (`SPLIT_DATA`), a hidden weak global, so the link keeps one copy and

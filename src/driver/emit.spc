@@ -2075,12 +2075,56 @@ extend CemitOut {
     }
 }
 
-fn body_uses_tls(p: &loader::Package, b: &irc::CoreBody) bool {
+// Whether `b`'s emitted C can reference a `static` C helper (`__tls`, `__sc_si_*`, `__sc_lane`,
+// `__sc_bounds_vec`, `__sc_mem_oob`, `__sc_panic_lane`, `__sc_qnan_*`, `__sc_str_eq`,
+// `__sc_assert_*`, `__dyn_free`, `__sc_blk_*`): C11 6.7.4p3 forbids an external-linkage `inline`
+// definition from referencing an identifier with internal linkage (`-Wstatic-in-inline`).
+fn body_uses_static_c(p: &loader::Package, b: &irc::CoreBody) bool {
+    let ma = p.module_ast_const(b.module);
     for i in 0..b.locals_len() {
         let l = b.local(i as u32);
         if l.storage == irc::LS_STATIC_REF && l.item.node != NODE_NONE && p.module_ast_const(l.item.module).attr_of(
             l.item.node,
             AttrKind::ATTR_THREAD_LOCAL,
+        ) != null {
+            return true;
+        }
+        if l.ty != TYPE_NONE {
+            let y = *ma.type_at(l.ty);
+            if y.is_vec() || y.dyn_owns() {
+                return true;
+            }
+        }
+    }
+    for i in 0..b.stmts_len() {
+        let s = b.stmt(i as u32);
+        if s.kind == irc::ST_ASSIGN {
+            let rv = b.rvalue(s.rvalue);
+            if rv.kind == irc::RV_SIMD || rv.kind == irc::RV_INTRINSIC && (rv.c == irc::IN_BOUNDS && rv.item.node == irc::CHECK_LANES || rv.c == irc::IN_BOUNDS_GROUP && rv.item.node == irc::CHECK_VEC) {
+                return true;
+            }
+            if rv.kind == irc::RV_BINARY && (rv.c == TokenType::EqualEqual as u8 || rv.c == TokenType::BangEqual as u8) && rv.a < b.operands_len() as u32 {
+                let ot = b.operand(rv.a).ty;
+                if ot != TYPE_NONE {
+                    let oy = *ma.type_at(ot);
+                    if oy.kind == TypeKind::TYPE_STRUCT && p.is_prelude_item(
+                        DefId { module: oy.module, node: oy.as_data.decl },
+                        "str",
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..b.blocks_len() {
+        let t = b.block(i as u32).term;
+        if t.kind == irc::TM_ASSERT && t.args_len == 4 {
+            return true;
+        }
+        if t.kind == irc::TM_CALL && t.callee.node != NODE_NONE && p.module_ast_const(t.callee.module).attr_of(
+            t.callee.node,
+            AttrKind::ATTR_BLOCKING,
         ) != null {
             return true;
         }
@@ -2131,10 +2175,12 @@ fn cemit_fn_attrs(
             used = true;
         }
     }
-    // C11 forbids an external-linkage `inline` definition from referencing a `static` identifier
-    // (such as a thread-local's `static __tls()` accessor); GCC also rejects `always_inline` without
-    // `inline`. Drop both in C when the body touches a `@thread_local` static (LIR still honors them).
-    if (inl || always) && body_uses_tls(p, b) {
+    // C11 6.7.4p3 forbids an external-linkage `inline` definition from referencing a `static`
+    // identifier (such as a thread-local's `static __tls()`, SIMD `static inline __sc_si_*`,
+    // `__sc_str_eq`, `__sc_assert_*`, `__dyn_free`, or `__sc_blk_*`); GCC also rejects
+    // `always_inline` without `inline`. Drop both in C when the body can reference one (LIR still
+    // honors them).
+    if (inl || always) && body_uses_static_c(p, b) {
         inl = false;
         always = false;
     }

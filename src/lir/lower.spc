@@ -12005,6 +12005,7 @@ extend Lower {
                 let ss = ua.str_span;
                 let spec = Lower::p(c).modules.at(m as usize).source.as_str().slice(ss.start as usize, ss.end as usize);
                 self.pkg.set_section(s, spec);
+                self.pkg.syms.index_mut(s as usize).used = true;
                 has_ls = true;
             }
         }

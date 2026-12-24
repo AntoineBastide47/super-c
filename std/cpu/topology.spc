@@ -1,4 +1,4 @@
-// CPU cache hierarchy and core topology queries (Tier 1, allocation-free).
+// CPU cache hierarchy and core topology queries (allocation-free).
 // Queries L1i/L1d/L2/L3 cache sizes, cache-line size, physical vs logical (SMT) core counts, and
 // shared-cache sibling groups for dynamic cache blocking and SMT-aware scheduling.
 // Import with `import std::cpu::topology;`.

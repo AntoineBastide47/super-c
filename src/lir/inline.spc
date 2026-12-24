@@ -1371,19 +1371,22 @@ extend Inliner {
                 } else {
                     (bu, IL_SMALL, false)
                 };
-                let lwarm = bu.warm + bu.warm / 3;
+                let lwarm = bu.warm + bu.warm / 2;
                 let lall = bu.warm + bu.warm / 2;
-                let leaf_ok = !pgo_cold && !slow_site && (bk.flags & BLOCK_RARE) == 0 && bu.all >= X64_SPEED.all && (e.insts.len() as u32 <= lall && warm_leaf(
+                let loop_all = bu.all + bu.all / 4;
+                let nl_all = ast::pick(bu.all >= FAST.all, 140u32, 100u32);
+                let nl_warm = ast::pick(bu.all >= FAST.all, 80u32, 56u32);
+                let leaf_ok = !pgo_cold && !slow_site && (bk.flags & BLOCK_RARE) == 0 && bu.all >= X64_SPEED.all && (warm_leaf(
                     pk,
                     e,
-                ) && (self.in_loop[k] && warm_count(e, lwarm) <= lwarm || bu.warm >= FAST.warm && (e.insts.len() as u32 <= 64 && warm_ops(
+                ) && (self.in_loop[k] && size <= 5000 && e.insts.len() as u32 <= loop_all && warm_count(e, lwarm) <= lwarm || e.insts.len() as u32 <= lall && (bu.warm >= FAST.warm && (e.insts.len() as u32 <= 64 && warm_ops(
                     e,
                 ) <= SPEED.warm || (k == 0 || size <= 700) && e.insts.len() as u32 <= 80 && warm_ops(e) <= bu.warm) || bu.warm >= X64_FAST.warm && (e.insts.len() as u32 <= 48 && warm_ops(
                     e,
-                ) <= SPEED.warm || (k == 0 || size <= 300) && e.insts.len() as u32 <= 56 && warm_ops(e) <= 28)) || self.in_loop[k] && bu.all >= FAST.all && size <= 5000 && !calls_alloc_or_cold(
+                ) <= SPEED.warm || (k == 0 || size <= 300) && e.insts.len() as u32 <= 56 && warm_ops(e) <= 28))) || self.in_loop[k] && bu.all >= SPEED.all && size <= 5000 && !calls_alloc_or_cold(
                     pk,
                     e,
-                ) && e.insts.len() as u32 <= 140 && warm_count(e, 80) <= 80);
+                ) && e.insts.len() as u32 <= nl_all && warm_count(e, nl_warm) <= nl_warm);
                 let multi_loop_bloat = !pgo_hot && !always && (f & IL_SOLE) == 0 && e_has_loop && e.insts.len() as u32 > 160 && size > 3000 && !self.in_loop[k] && !warm_leaf(
                     pk,
                     e,

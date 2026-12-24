@@ -3172,11 +3172,25 @@ extend Gen {
         };
         // A last jump to the epilogue falls through instead, and so does the one before it when the block
         // between held only that jump: one step per jump.
+        let old_c_n = self.c.len();
         while self.cr.epi.len() != 0 && self.cr.epi[self.cr.epi.len() - 1] + 4 == self.c.len() {
             let _ = self.cr.epi.pop();
             let _ = self.c.jumps.pop();
             let nc = self.c.len();
             self.cut(nc as usize - 5);
+        }
+        if self.c.len() < old_c_n {
+            let new_n = self.c.len();
+            for ji in 0..self.c.jumps.len() {
+                let j = self.c.jumps[ji];
+                if j + 4 <= new_n {
+                    let disp = x::read32(&self.c.b, j) as i32;
+                    let tgt = j as i64 + 4 + disp as i64;
+                    if tgt > new_n as i64 && tgt <= old_c_n as i64 {
+                        self.c.land(j, new_n);
+                    }
+                }
+            }
         }
         if self.cr.err.len() != 0 {
             return false;
@@ -3206,6 +3220,7 @@ extend Gen {
         if !ends {
             self.postcfg_merge_tails();
             if self.postcfg_reorder() {
+                let old_c_n2 = self.c.len();
                 while self.cr.epi.len() != 0 && self.cr.epi[self.cr.epi.len() - 1] + 4 == self.c.len() {
                     let _ = self.cr.epi.pop();
                     let _ = self.c.jumps.pop();
@@ -3215,6 +3230,19 @@ extend Gen {
                     for k in 0..self.cr.blk_at.len() {
                         if self.cr.blk_at[k] != NONE && self.cr.blk_at[k] > new_n {
                             self.cr.blk_at[k] = new_n;
+                        }
+                    }
+                }
+                if self.c.len() < old_c_n2 {
+                    let new_n = self.c.len();
+                    for ji in 0..self.c.jumps.len() {
+                        let j = self.c.jumps[ji];
+                        if j + 4 <= new_n {
+                            let disp = x::read32(&self.c.b, j) as i32;
+                            let tgt = j as i64 + 4 + disp as i64;
+                            if tgt > new_n as i64 && tgt <= old_c_n2 as i64 {
+                                self.c.land(j, new_n);
+                            }
                         }
                     }
                 }

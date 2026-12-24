@@ -1677,6 +1677,8 @@ pub(package) struct Sym {
     /// What a call of it does to memory by its name (`alloc_of`): ALLOC_FRESH, ALLOC_FREE, ALLOC_MEMCMP or
     /// ALLOC_NONE.
     pub(package) alloc: u8,
+    /// Compiler-internal local symbol (Mach-O `l` prefix) stripped from `__LINKEDIT` by the linker.
+    pub(package) temp: bool,
 }
 
 pub(package) const NONE: u32 = 0xFFFFFFFF;
@@ -3366,6 +3368,7 @@ extend Package {
                 sect: NONE,
                 used: false,
                 no_retain: false,
+                temp: false,
                 noinline: false,
                 always: false,
                 cold: false,
@@ -3411,12 +3414,11 @@ extend Package {
         return self.add_symbol(name, kind, SL_GLOBAL);
     }
 
-    /// Symbol `s` lives in the object section `spec` (its format's spelling) and is kept.
+    /// Symbol `s` lives in the object section `spec` (its format's spelling).
     pub(package) fn set_section(self: &mut Self, s: u32, spec: str) {
         let n = self.name(spec);
         let y = self.syms.index_mut(s as usize);
         y.sect = n;
-        y.used = true;
     }
 
     /// The id of panic message `text`, interned.
@@ -3658,6 +3660,7 @@ extend Package {
             self.syms.index_mut(s as usize).unit = os.unit;
             self.syms.index_mut(s as usize).used = os.used;
             self.syms.index_mut(s as usize).no_retain = os.no_retain;
+            self.syms.index_mut(s as usize).temp = os.temp;
             self.syms.index_mut(s as usize).noinline = os.noinline;
             self.syms.index_mut(s as usize).always = os.always;
             self.syms.index_mut(s as usize).cold = os.cold;

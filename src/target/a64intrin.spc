@@ -6,7 +6,7 @@
 // one-call wrapper of each; `tests/codegen/asm_test.spc` checks each assembles to clang's bytes.
 
 /// The rows, by name: the intrinsic and its instructions.
-pub(package) const ROWS: [(str<'static>, str<'static>); 517] = [
+pub(package) const ROWS: [(str<'static>, str<'static>); 520] = [
     ("__crc32b", "crc32b w0, w0, w1"),
     ("__crc32cb", "crc32cb w0, w0, w1"),
     ("__crc32cd", "crc32cx w0, w0, x1"),
@@ -320,6 +320,7 @@ pub(package) const ROWS: [(str<'static>, str<'static>); 517] = [
     ("vmul_u16", "mul v0.4h, v1.4h, v0.4h"),
     ("vmul_u32", "mul v0.2s, v1.2s, v0.2s"),
     ("vmul_u8", "mul v0.8b, v1.8b, v0.8b"),
+    ("vmull_high_p64_v", "pmull2 v0.1q, v0.2d, v1.2d"),
     ("vmull_high_s16", "smull2 v0.4s, v0.8h, v1.8h"),
     ("vmull_high_s32", "smull2 v0.2d, v0.4s, v1.4s"),
     ("vmull_high_s8", "smull2 v0.8h, v0.16b, v1.16b"),
@@ -327,6 +328,8 @@ pub(package) const ROWS: [(str<'static>, str<'static>); 517] = [
     ("vmull_high_u32", "umull2 v0.2d, v0.4s, v1.4s"),
     ("vmull_high_u8", "umull2 v0.8h, v0.16b, v1.16b"),
     ("vmull_p64", "dup v0.2d, x1\ndup v1.2d, x0\npmull v0.1q, v1.1d, v0.1d\nmov x1, v0.d[1]\nmov x0, v0.d[0]"),
+    ("vmull_p64_q", "fmov d0, x0\nfmov d1, x1\npmull v0.1q, v0.1d, v1.1d"),
+    ("vmull_p64_v", "pmull v0.1q, v0.1d, v1.1d"),
     ("vmull_s16", "smull v0.4s, v0.4h, v1.4h"),
     ("vmull_s32", "smull v0.2d, v0.2s, v1.2s"),
     ("vmull_s8", "smull v0.8h, v0.8b, v1.8b"),
