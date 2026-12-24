@@ -2133,24 +2133,26 @@ fn cse_mats(buf: &mut PostBuf, cfg: Cfg) bool {
                         }
                         let pm = buf.mc_out_mask[p];
                         let pbase = p * 64;
-                        if !have_any {
-                            have_any = true;
-                            cur_mask = pm;
-                            let mut m = pm;
-                            while m != 0 {
-                                let r = m.trailing_zeros();
-                                cur_key[r] = buf.mc_out_key[pbase + r];
-                                m &= m - 1;
-                            }
-                        } else {
-                            cur_mask &= pm;
-                            let mut m = cur_mask;
-                            while m != 0 {
-                                let r = m.trailing_zeros();
-                                if buf.mc_out_key[pbase + r] != cur_key[r] {
-                                    cur_mask &= ~(1u64 << r as u64);
+                        if pbase + 64 <= buf.mc_out_key.len() {
+                            if !have_any {
+                                have_any = true;
+                                cur_mask = pm;
+                                let mut m = pm;
+                                while m != 0 {
+                                    let r = m.trailing_zeros() & 63;
+                                    cur_key[r] = buf.mc_out_key[pbase + r];
+                                    m &= m - 1;
                                 }
-                                m &= m - 1;
+                            } else {
+                                cur_mask &= pm;
+                                let mut m = cur_mask;
+                                while m != 0 {
+                                    let r = m.trailing_zeros() & 63;
+                                    if buf.mc_out_key[pbase + r] != cur_key[r] {
+                                        cur_mask &= ~(1u64 << r as u64);
+                                    }
+                                    m &= m - 1;
+                                }
                             }
                         }
                     }
@@ -2160,11 +2162,13 @@ fn cse_mats(buf: &mut PostBuf, cfg: Cfg) bool {
                 }
                 let ibase = b * 64;
                 buf.mc_in_mask[b] = cur_mask;
-                let mut im = cur_mask;
-                while im != 0 {
-                    let r = im.trailing_zeros();
-                    buf.mc_in_key[ibase + r] = cur_key[r];
-                    im &= im - 1;
+                if ibase + 64 <= buf.mc_in_key.len() {
+                    let mut im = cur_mask;
+                    while im != 0 {
+                        let r = im.trailing_zeros() & 63;
+                        buf.mc_in_key[ibase + r] = cur_key[r];
+                        im &= im - 1;
+                    }
                 }
                 let mut i = bk.lo as usize;
                 let hi = bk.hi as usize;
@@ -2209,10 +2213,10 @@ fn cse_mats(buf: &mut PostBuf, cfg: Cfg) bool {
                     i += 1;
                 }
                 let mut diff = !buf.mc_inited[b] || buf.mc_out_mask[b] != cur_mask;
-                if !diff {
+                if !diff && ibase + 64 <= buf.mc_out_key.len() {
                     let mut m = cur_mask;
                     while m != 0 {
-                        let r = m.trailing_zeros();
+                        let r = m.trailing_zeros() & 63;
                         if buf.mc_out_key[ibase + r] != cur_key[r] {
                             diff = true;
                             break;
@@ -2223,11 +2227,13 @@ fn cse_mats(buf: &mut PostBuf, cfg: Cfg) bool {
                 if diff {
                     buf.mc_inited[b] = true;
                     buf.mc_out_mask[b] = cur_mask;
-                    let mut m = cur_mask;
-                    while m != 0 {
-                        let r = m.trailing_zeros();
-                        buf.mc_out_key[ibase + r] = cur_key[r];
-                        m &= m - 1;
+                    if ibase + 64 <= buf.mc_out_key.len() {
+                        let mut m = cur_mask;
+                        while m != 0 {
+                            let r = m.trailing_zeros() & 63;
+                            buf.mc_out_key[ibase + r] = cur_key[r];
+                            m &= m - 1;
+                        }
                     }
                     fp_ch = true;
                 }
@@ -2248,11 +2254,13 @@ fn cse_mats(buf: &mut PostBuf, cfg: Cfg) bool {
         if use_cfg && converged && buf.mc_inited[b] {
             cur_mask = buf.mc_in_mask[b];
             let ibase = b * 64;
-            let mut m = cur_mask;
-            while m != 0 {
-                let r = m.trailing_zeros();
-                cur_key[r] = buf.mc_in_key[ibase + r];
-                m &= m - 1;
+            if ibase + 64 <= buf.mc_in_key.len() {
+                let mut m = cur_mask;
+                while m != 0 {
+                    let r = m.trailing_zeros() & 63;
+                    cur_key[r] = buf.mc_in_key[ibase + r];
+                    m &= m - 1;
+                }
             }
         }
         let mut i = bk.lo as usize;
@@ -2292,7 +2300,7 @@ fn cse_mats(buf: &mut PostBuf, cfg: Cfg) bool {
                     let mut best_r: usize = 64;
                     let mut m = cur_mask & bank_mask;
                     while m != 0 {
-                        let r = m.trailing_zeros();
+                        let r = m.trailing_zeros() & 63;
                         if cur_key[r] == key {
                             if best_r == 64 || (cfg.avoid_mask >> best_r as u64 & 1) != 0 && (cfg.avoid_mask >> r as u64 & 1) == 0 {
                                 best_r = r;

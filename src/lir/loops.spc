@@ -244,6 +244,7 @@ pub(package) struct LoopOpt {
     bmask: Vector<u32>, // per block in `tblk`, bitmask of `lout` values it reads
     lmask: u32, // active exit target's `tmask` during `land_edges` and `relanded`
     inl_at: Vector<u32>, // the blocks `shape` marked in `inl`
+    cand_buf: Vector<u32>, // scratch candidate loop headers populated by `candidates`
     // Per header of a candidate loop, the blocks before the transforms (`xnb` of them) outside the loop that
     // read its values: `xs[xs_at[h]..xs_at[h + 1]]` (`close_index`). Per candidate done since that changed
     // the body (`close_step`): its header, its blocks a transform may have changed (`xb[..]`) and the blocks
@@ -840,7 +841,7 @@ extend LoopOpt {
         dpost: []u32,
         cl: Classes,
     ) bool {
-        let cand = self.candidates(b, inner, lparent, preh, iblk, pblk, dpre, dpost, false);
+        self.candidates(b, inner, lparent, preh, iblk, pblk, dpre, dpost, false);
         // The transforms so far, and as of the last loop's.
         let mut nt: u32 = 0;
         let mut seen: u32 = 0;
@@ -862,13 +863,14 @@ extend LoopOpt {
         // all candidates first so fill/copy loops become `O_MEMSET`/`O_MEMCPY` and get cleaned up before any
         // subsequent loop in the same function is vectorized or unrolled (regardless of block-number order).
         if bu.fin != 0 {
-            for c in 0..cand.len() {
+            for c in 0..self.cand_buf.len() {
                 if c != 0 {
-                    self.close_step(cand[c - 1], nt != seen, b.blocks.len() as u32, lb_at, lbs, preh, true);
+                    let prev = self.cand_buf[c - 1];
+                    self.close_step(prev, nt != seen, b.blocks.len() as u32, lb_at, lbs, preh, true);
                     seen = nt;
                     self.xcur = b.blocks.len() as u32;
                 }
-                let h = cand[c];
+                let h = self.cand_buf[c];
                 let p = preh[h as usize];
                 let size = self.shape(b, lb_at, lbs, h);
                 let r = lb_at[h as usize];
@@ -943,13 +945,14 @@ extend LoopOpt {
             }
         }
         let mut nodup_nt: u32 = 0;
-        for c in 0..cand.len() {
+        for c in 0..self.cand_buf.len() {
             if c != 0 {
-                self.close_step(cand[c - 1], nt != seen, b.blocks.len() as u32, lb_at, lbs, preh, true);
+                let prev = self.cand_buf[c - 1];
+                self.close_step(prev, nt != seen, b.blocks.len() as u32, lb_at, lbs, preh, true);
                 seen = nt;
                 self.xcur = b.blocks.len() as u32;
             }
-            let h = cand[c];
+            let h = self.cand_buf[c];
             let p = preh[h as usize];
             let size = self.shape(b, lb_at, lbs, h);
             if size == 0 {
@@ -1502,10 +1505,10 @@ extend LoopOpt {
                 self.ot_has_inner[lparent[k] as usize] = true;
             }
         }
-        let ocand = self.candidates(b, inner, lparent, preh, iblk, pblk, dpre, dpost, true);
+        self.candidates(b, inner, lparent, preh, iblk, pblk, dpre, dpost, true);
         let pgo_have = b.counts.len() == nb && nb != 0 && b.counts[0] != 0;
-        for c in 0..ocand.len() {
-            let h = ocand[c];
+        for c in 0..self.cand_buf.len() {
+            let h = self.cand_buf[c];
             if !self.ot_has_inner[h as usize] || preh[h as usize] == NONE {
                 continue;
             }
@@ -1618,7 +1621,7 @@ extend LoopOpt {
         dpost: []u32,
     ) bool {
         let nb0 = b.blocks.len();
-        let cand = self.candidates(b, inner, lparent, preh, iblk, pblk, dpre, dpost, true);
+        self.candidates(b, inner, lparent, preh, iblk, pblk, dpre, dpost, true);
         fill(&mut self.ot_has_inner, nb0, false);
         for k in 0..nb0 {
             if lparent[k] != NONE {
@@ -1627,13 +1630,14 @@ extend LoopOpt {
         }
         let mut nt: u32 = 0;
         let mut seen: u32 = 0;
-        for c in 0..cand.len() {
+        for c in 0..self.cand_buf.len() {
             if c != 0 {
-                self.close_step(cand[c - 1], nt != seen, b.blocks.len() as u32, lb_at, lbs, preh, false);
+                let prev = self.cand_buf[c - 1];
+                self.close_step(prev, nt != seen, b.blocks.len() as u32, lb_at, lbs, preh, false);
                 seen = nt;
                 self.xcur = b.blocks.len() as u32;
             }
-            let h = cand[c];
+            let h = self.cand_buf[c];
             let backs = self.rotate_shape(b, lb_at, lbs, dpre, dpost, h);
             if backs == 0 {
                 continue;
@@ -1684,7 +1688,7 @@ extend LoopOpt {
         dpre: []u32,
         dpost: []u32,
         all_loops: bool,
-    ) Vector<u32> {
+    ) {
         let nb = b.blocks.len();
         self.proxy.truncate(0);
         for k in 0..nb {
@@ -1694,7 +1698,8 @@ extend LoopOpt {
         self.owner.extend_from_slice(iblk);
         self.powner.truncate(0);
         self.powner.extend_from_slice(pblk);
-        let mut cand = Vector::<u32>::new();
+        let mut cand = replace(&mut self.cand_buf, Vector::<u32>::new());
+        cand.truncate(0);
         if all_loops {
             fill(&mut self.xord, nb, NONE);
             for h in 1..nb {
@@ -1726,7 +1731,7 @@ extend LoopOpt {
         fill(&mut self.inl, nb, false);
         self.inl_at.truncate(0);
         self.lblocks.truncate(0);
-        return cand;
+        self.cand_buf = cand;
     }
 
     // `xs_at` and `xs` for the candidate loops `cand` of `b` (`inner`: per block its innermost loop's
@@ -11695,16 +11700,17 @@ extend LoopOpt {
         dpost: []u32,
         pack_splat_loads: bool,
     ) bool {
-        let cand = self.candidates(b, inner, lparent, preh, iblk, pblk, dpre, dpost, false);
+        self.candidates(b, inner, lparent, preh, iblk, pblk, dpre, dpost, false);
         let mut nt: u32 = 0;
         let mut seen: u32 = 0;
-        for ci_idx in 0..cand.len() {
+        for ci_idx in 0..self.cand_buf.len() {
             if ci_idx != 0 {
-                self.close_step(cand[ci_idx - 1], nt != seen, b.blocks.len() as u32, lb_at, lbs, preh, true);
+                let prev = self.cand_buf[ci_idx - 1];
+                self.close_step(prev, nt != seen, b.blocks.len() as u32, lb_at, lbs, preh, true);
                 seen = nt;
                 self.xcur = b.blocks.len() as u32;
             }
-            let h = cand[ci_idx];
+            let h = self.cand_buf[ci_idx];
             let p = preh[h as usize];
             if self.shape(b, lb_at, lbs, h) == 0 || self.lblocks.len() != 1 || self.latch != h {
                 continue;

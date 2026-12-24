@@ -43,7 +43,7 @@ single-call helpers.
 | Fact | Producer | Stored in | Valid until |
 |---|---|---|---|
 | Core CFG, RPO, idom, flat stdlib `SBK_*` table (BCE) | `ir::facts::build_cfg`, `Bce::init_sbk` / `sbk_of` | `Facts` per body; `Bce.sbk_mod_off` / `sbk_mod_len` / `sbk_flat` per worker | BCE folds an edge (`sbk_*`: package) |
-| Parameter capture / return alias / returned view-length summaries | `ir::capture::CaptureStore::build` | `Package.cap_store` | end of `cemit_package` |
+| Parameter capture / return alias / returned view-length summaries (refs, pointers, and prelude views `Slice`/`SliceMut`/`str`) | `ir::capture::CaptureStore::build` | `Package.cap_store` | end of `cemit_package` |
 | C control-flow shape (RPO, idom, postdom, loops) | `emit::cflow::build_into` | `CEmit.cf_ext` (C backend only) | next body |
 | Training profile counts (`SC_PROFILE_USE`) | `lir::ir::profile_parse` | `Lower.prof` -> `lir::run::profile_use` | whole build |
 | Live dyn table words and external `dyn` escapes | `Lower::dyn_use`, `lhold::add` | `Package::dyn_used`, `dyn_own`, `dyn_tabs` | `Package::trim_tables` |

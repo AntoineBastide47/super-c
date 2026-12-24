@@ -31809,3 +31809,311 @@ b0(v0: ptr, v1: i64):
         assert(t.contains("slot s0") && t.contains("memcpy"), t.as_str());
     }
 }
+
+// Post-LIR-inline `dead_allocs` promotes dynamic bounded allocations (`O_ASSUME`, branch guards, `min`
+// selects), `phi(alloc, null)` guarded frees, multi-free early-return paths, non-escaping helper callees,
+// and bounded `realloc` chains to private stack slots while keeping unbounded, oversized, escaping, and
+// double-free allocations on the heap.
+@test
+fn heap2stack_dynamic_bounds_and_control_flow() {
+    let (b, a) = optimized(
+        M"(lir ptr 8
+sym @malloc fn global
+sym @realloc fn global
+sym @free fn global
+sym @sink_ptr data global
+data @sink_ptr size 8 align 3 bytes 0000000000000000
+sym @helper_read fn local noinline
+sym @helper_escape fn local noinline
+sym @dyn_assume fn global
+sym @dyn_branch fn global
+sym @dyn_min fn global
+sym @phi_alloc_null fn global
+sym @multi_free fn global
+sym @call_no_escape fn global
+sym @bounded_realloc fn global
+sym @unbounded_dyn fn global
+sym @too_large_dyn fn global
+sym @escaping_callee fn global
+sym @double_free_path fn global
+sym @diamond_fallthrough fn global
+
+fn @helper_read
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = load.i64 v0 align 3
+  v2 = iconst.i64 7
+  v3 = add.i64 v1, v2
+  ret v3
+
+fn @helper_escape
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = symaddr @sink_ptr
+  store v0, v1 align 3
+  v2 = load.i64 v0 align 3
+  ret v2
+
+fn @dyn_assume
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 16
+  v4 = icmp.ule v0, v3
+  assume v4
+  v5 = iconst.i64 8
+  v6 = mul.i64 v0, v5
+  v7 = call.ptr @malloc(v6) : (i64) -> ptr
+  store v1, v7 align 3
+  v8 = ptradd v7+8
+  store v2, v8 align 3
+  v9 = iconst.i64 1
+  v10 = and.i64 v0, v9
+  v11 = ptradd v7, v10 * 8
+  v12 = load.i64 v11 align 3
+  call @free(v7) : (ptr) -> void
+  ret v12
+
+fn @dyn_branch
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 8
+  v4 = icmp.ule v0, v3
+  br v4, b1, b2
+b1:
+  v5 = iconst.i64 8
+  v6 = mul.i64 v0, v5
+  v7 = call.ptr @malloc(v6) : (i64) -> ptr
+  store v1, v7 align 3
+  v8 = ptradd v7+8
+  store v2, v8 align 3
+  v9 = iconst.i64 1
+  v10 = and.i64 v0, v9
+  v11 = ptradd v7, v10 * 8
+  v12 = load.i64 v11 align 3
+  call @free(v7) : (ptr) -> void
+  ret v12
+b2:
+  v13 = iconst.i64 0
+  ret v13
+
+fn @dyn_min
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 12
+  v4 = icmp.ult v0, v3
+  v5 = select.i64 v4, v0, v3
+  v6 = iconst.i64 4
+  v7 = mul.i64 v5, v6
+  v8 = call.ptr @malloc(v7) : (i64) -> ptr
+  v9 = trunc.i32 v1
+  store v9, v8 align 2
+  v10 = ptradd v8+4
+  v11 = trunc.i32 v2
+  store v11, v10 align 2
+  v12 = iconst.i64 1
+  v13 = and.i64 v0, v12
+  v14 = ptradd v8, v13 * 4
+  v15 = load.i32 v14 align 2
+  v16 = zext.i64 v15
+  call @free(v8) : (ptr) -> void
+  ret v16
+
+fn @phi_alloc_null
+  sig (i8, i64) -> i64
+b0(v0: i8, v1: i64):
+  br v0, b1, b2
+b1:
+  v2 = iconst.i64 16
+  v3 = call.ptr @malloc(v2) : (i64) -> ptr
+  store v1, v3 align 3
+  jmp b3(v3)
+b2:
+  v4 = iconst.ptr 0
+  jmp b3(v4)
+b3(v5: ptr):
+  v6 = iconst.ptr 0
+  v7 = icmp.ne v5, v6
+  br v7, b4, b5
+b4:
+  v8 = load.i64 v5 align 3
+  call @free(v5) : (ptr) -> void
+  ret v8
+b5:
+  v9 = iconst.i64 5
+  ret v9
+
+fn @multi_free
+  sig (i8, i64, i64) -> i64
+b0(v0: i8, v1: i64, v2: i64):
+  v3 = iconst.i64 16
+  v4 = call.ptr @malloc(v3) : (i64) -> ptr
+  store v1, v4 align 3
+  v5 = ptradd v4+8
+  store v2, v5 align 3
+  br v0, b1, b2
+b1:
+  v6 = load.i64 v4 align 3
+  call @free(v4) : (ptr) -> void
+  ret v6
+b2:
+  v7 = load.i64 v5 align 3
+  call @free(v4) : (ptr) -> void
+  ret v7
+
+fn @call_no_escape
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 16
+  v2 = call.ptr @malloc(v1) : (i64) -> ptr
+  store v0, v2 align 3
+  v3 = call.i64 @helper_read(v2) : (ptr) -> i64
+  call @free(v2) : (ptr) -> void
+  ret v3
+
+fn @bounded_realloc
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 8
+  v3 = call.ptr @malloc(v2) : (i64) -> ptr
+  store v0, v3 align 3
+  v4 = iconst.i64 16
+  v5 = call.ptr @realloc(v3, v4) : (ptr, i64) -> ptr
+  v6 = ptradd v5+8
+  store v1, v6 align 3
+  v7 = load.i64 v5 align 3
+  v8 = load.i64 v6 align 3
+  v9 = add.i64 v7, v8
+  call @free(v5) : (ptr) -> void
+  ret v9
+
+fn @unbounded_dyn
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 8
+  v4 = mul.i64 v0, v3
+  v5 = call.ptr @malloc(v4) : (i64) -> ptr
+  store v1, v5 align 3
+  v6 = ptradd v5+8
+  store v2, v6 align 3
+  v7 = iconst.i64 1
+  v8 = and.i64 v0, v7
+  v9 = ptradd v5, v8 * 8
+  v10 = load.i64 v9 align 3
+  call @free(v5) : (ptr) -> void
+  ret v10
+
+fn @too_large_dyn
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 100
+  v4 = icmp.ule v0, v3
+  assume v4
+  v5 = iconst.i64 8
+  v6 = mul.i64 v0, v5
+  v7 = call.ptr @malloc(v6) : (i64) -> ptr
+  store v1, v7 align 3
+  v8 = ptradd v7+8
+  store v2, v8 align 3
+  v9 = iconst.i64 1
+  v10 = and.i64 v0, v9
+  v11 = ptradd v7, v10 * 8
+  v12 = load.i64 v11 align 3
+  call @free(v7) : (ptr) -> void
+  ret v12
+
+fn @escaping_callee
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 16
+  v2 = call.ptr @malloc(v1) : (i64) -> ptr
+  store v0, v2 align 3
+  v3 = call.i64 @helper_escape(v2) : (ptr) -> i64
+  call @free(v2) : (ptr) -> void
+  ret v3
+
+fn @double_free_path
+  sig (i8, i64) -> i64
+b0(v0: i8, v1: i64):
+  v2 = iconst.i64 16
+  v3 = call.ptr @malloc(v2) : (i64) -> ptr
+  store v1, v3 align 3
+  v4 = load.i64 v3 align 3
+  call @free(v3) : (ptr) -> void
+  br v0, b1, b2
+b1:
+  call @free(v3) : (ptr) -> void
+  ret v4
+b2:
+  ret v4
+
+fn @diamond_fallthrough
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 8
+  v4 = icmp.ule v0, v3
+  br v4, b2, b1
+b1:
+  jmp b2
+b2:
+  v5 = iconst.i64 8
+  v6 = mul.i64 v0, v5
+  v7 = call.ptr @malloc(v6) : (i64) -> ptr
+  store v1, v7 align 3
+  v8 = ptradd v7+8
+  store v2, v8 align 3
+  v9 = iconst.i64 1
+  v10 = and.i64 v0, v9
+  v11 = ptradd v7, v10 * 8
+  v12 = load.i64 v11 align 3
+  call @free(v7) : (ptr) -> void
+  ret v12
+)",
+    );
+    verified(&a);
+    // Promoted functions drop `@malloc`/`@realloc`/`@free`.
+    let t_da = text_of(&a, "dyn_assume");
+    assert(!t_da.contains("@malloc") && !t_da.contains("@free"), t_da.as_str());
+    let t_db = text_of(&a, "dyn_branch");
+    assert(!t_db.contains("@malloc") && !t_db.contains("@free"), t_db.as_str());
+    let t_dm = text_of(&a, "dyn_min");
+    assert(!t_dm.contains("@malloc") && !t_dm.contains("@free"), t_dm.as_str());
+    let t_pn = text_of(&a, "phi_alloc_null");
+    assert(!t_pn.contains("@malloc") && !t_pn.contains("@free"), t_pn.as_str());
+    let t_mf = text_of(&a, "multi_free");
+    assert(!t_mf.contains("@malloc") && !t_mf.contains("@free"), t_mf.as_str());
+    let t_ne = text_of(&a, "call_no_escape");
+    assert(!t_ne.contains("@malloc") && !t_ne.contains("@free"), t_ne.as_str());
+    let t_br = text_of(&a, "bounded_realloc");
+    assert(!t_br.contains("@malloc") && !t_br.contains("@realloc") && !t_br.contains("@free"), t_br.as_str());
+    // Negative cases keep heap allocation.
+    assert(text_of(&a, "unbounded_dyn").contains("@malloc"), text_of(&a, "unbounded_dyn").as_str());
+    assert(text_of(&a, "too_large_dyn").contains("@malloc"), text_of(&a, "too_large_dyn").as_str());
+    assert(text_of(&a, "escaping_callee").contains("@malloc"), text_of(&a, "escaping_callee").as_str());
+    assert(text_of(&a, "double_free_path").contains("@malloc"), text_of(&a, "double_free_path").as_str());
+    assert(text_of(&a, "diamond_fallthrough").contains("@malloc"), text_of(&a, "diamond_fallthrough").as_str());
+    // Exact runtime equivalence across inputs.
+    let a_da: []u64 = [4, 77, 99];
+    same_result(&b, &a, "dyn_assume", a_da, 77);
+    let a_da1: []u64 = [5, 77, 99];
+    same_result(&b, &a, "dyn_assume", a_da1, 99);
+    let a_db1: []u64 = [3, 88, 44];
+    same_result(&b, &a, "dyn_branch", a_db1, 44);
+    let a_db0: []u64 = [12, 88, 44];
+    same_result(&b, &a, "dyn_branch", a_db0, 0);
+    let a_dm: []u64 = [50, 123, 456];
+    same_result(&b, &a, "dyn_min", a_dm, 123);
+    let a_dm1: []u64 = [51, 123, 456];
+    same_result(&b, &a, "dyn_min", a_dm1, 456);
+    let a_pn1: []u64 = [1, 61];
+    same_result(&b, &a, "phi_alloc_null", a_pn1, 61);
+    let a_pn0: []u64 = [0, 61];
+    same_result(&b, &a, "phi_alloc_null", a_pn0, 5);
+    let a_mf1: []u64 = [1, 11, 22];
+    same_result(&b, &a, "multi_free", a_mf1, 11);
+    let a_mf0: []u64 = [0, 11, 22];
+    same_result(&b, &a, "multi_free", a_mf0, 22);
+    let a_ne: []u64 = [35];
+    same_result(&b, &a, "call_no_escape", a_ne, 42);
+    let a_br: []u64 = [19, 23];
+    same_result(&b, &a, "bounded_realloc", a_br, 42);
+}

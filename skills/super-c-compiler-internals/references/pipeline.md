@@ -79,7 +79,9 @@ cemit_package             -- InstGraph.collect() over the kept Core IR bodies of
   |                          keeps its arena: emission lowers its unlowered bodies); then per-module
   |                          TU emission (emit/tu.spc); per body: drop elaboration only for
   |                          a body emission lowered itself, the inliner, bounds-check
-  |                          elimination (DropCtx::apply_drops); parallel frontier under --jobs;
+  |                          elimination, and post-inline Core IR heap-to-stack conversion
+  |                          (`ir::h2s::run` in `src/ir/h2s.spc`, in `DropCtx::apply_drops`);
+  |                          parallel frontier under --jobs;
   |                          a module whose backend holds BK_LIR also lowers each body
   |                          and derived destructor to LIR (see LIR); it returns at S_LOWERED,
   |                          its emitters, lowerers, instance graph and inline store going with it

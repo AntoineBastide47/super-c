@@ -2081,11 +2081,14 @@ fn hotspot_run(
     block_counts: bool,
     sample_hz: u64,
     include_std: bool,
+    include_cold: bool,
     json: bool,
     suggest_only: bool,
     verbose: bool,
     sort_by: u8,
     top: usize,
+    top_explicit: bool,
+    out_path: str,
     profile_file: str,
     run_args: &Vector<String>,
 ) i32 {
@@ -2456,7 +2459,7 @@ fn hotspot_run(
     p.jobs = jobs;
     p.cir = &mut cirv;
     let mut rep = hotspot::HotspotReport::empty();
-    if !analyze_package_hotspot(&mut p, co.target, &prof_text, has_rt, &bin_syms, &mut rep) {
+    if !analyze_package_hotspot(&mut p, co.target, &prof_text, has_rt, include_std, &bin_syms, &mut rep) {
         return 1;
     }
 
@@ -2464,17 +2467,27 @@ fn hotspot_run(
     let hopts = hotspot::HotspotOpts {
         static_only: static_only,
         include_std: include_std,
+        include_cold: include_cold,
         json: json,
         suggest_only: suggest_only,
         verbose: verbose,
         sort_by: sort_by,
         top: top,
+        top_explicit: top_explicit,
         profile_source: prof_source,
         profile_name: String::from_str(eff_profile),
         opt_level: p.opt,
         child_exit_code: child_rc,
     };
-    hotspot::print_report(&rep, &hopts);
+    let rendered = hotspot::render_report(&rep, &hopts);
+    if out_path.len() != 0 {
+        if !apidiff::write_text_file(out_path, &rendered) {
+            eprintln("hotspot: cannot write '{}'", out_path);
+            return 1;
+        }
+    } else {
+        print("{}", rendered.as_str());
+    }
     return 0;
 }
 
@@ -3005,7 +3018,7 @@ COMMANDS:
     audit [<path>...]      list every trusted-code site (unsafe, extern, @trusted, asm, static mut)
     api dump|diff ...      dump public API snapshot or diff two snapshots/sources with semver rules
     hotspot [<file>]       post-opt complexity & native CPU sampler (default: --profile=release;
-                           --sample[=HZ], --block-counts, --static, --sort=self|incl|calls, --suggest)
+                           --sample[=HZ], --block-counts, --static, --sort=self|incl|calls, --suggest, --cold, -o <path>)
     lir <file.lir>         verify, optimize, check axioms, or compile a LIR file to an object/LIR
 
 OPTIONS:
@@ -3173,11 +3186,14 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     let mut hotspot_sample_flag = false; // hotspot --sample[=HZ]: explicit statistical CPU sampling
     let mut hotspot_sample_hz: u64 = 999;
     let mut hotspot_std = false; // hotspot --std: include std/ffi functions in report
+    let mut hotspot_cold = false; // hotspot --cold: include 0-sample/cold suggestions in live mode
     let mut hotspot_json = false; // hotspot --json: structured JSON output
     let mut hotspot_suggest = false; // hotspot --suggest: print only complexity-lowering rewrite suggestions
     let mut hotspot_verbose = false; // hotspot --verbose: print full polynomials and all call edges
     let mut hotspot_sort: u8 = hotspot::SORT_SELF; // hotspot --sort=self|incl|calls
     let mut hotspot_top: usize = 25; // hotspot --top=N (0 = all)
+    let mut hotspot_top_explicit = false;
+    let mut hotspot_out: str = ""; // hotspot -o <path>: write report to file
     let mut hotspot_prof: str = ""; // hotspot --profile-file=PATH: read existing SC_BLOCK_PROFILE
     let mut hotspot_args = Vector::<String>::new(); // hotspot -- <args>... forwarded to binary
     let mut lir_emit_lir = false; // lir --emit-lir: write LIR text instead of compiling to an object
@@ -3636,7 +3652,14 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     }
                     break;
                 }
-                if co.common_flag(arg) || bo.build_flag(&mut co, arg) {} else if arg == "--static" {
+                if co.common_flag(arg) || bo.build_flag(&mut co, arg) {} else if arg == "-o" {
+                    if i + 1 < argc {
+                        i = i + 1;
+                        hotspot_out = argv[i];
+                    } else {
+                        co.bad = true;
+                    }
+                } else if arg == "--static" {
                     hotspot_static = true;
                 } else if arg == "--block-counts" {
                     hotspot_block_counts = true;
@@ -3658,6 +3681,8 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     }
                 } else if arg == "--std" {
                     hotspot_std = true;
+                } else if arg == "--cold" {
+                    hotspot_cold = true;
                 } else if arg == "--json" {
                     hotspot_json = true;
                 } else if arg == "--suggest" {
@@ -3679,6 +3704,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     switch arg.slice(6, arg.len()).parse_u64() {
                         Some(v) => {
                             hotspot_top = v as usize;
+                            hotspot_top_explicit = true;
                         },
                         None => {
                             co.bad = true;
@@ -4000,11 +4026,14 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             hotspot_block_counts,
             hotspot_sample_hz,
             hotspot_std,
+            hotspot_cold,
             hotspot_json,
             hotspot_suggest,
             hotspot_verbose,
             hotspot_sort,
             hotspot_top,
+            hotspot_top_explicit,
+            hotspot_out,
             hotspot_prof,
             &hotspot_args,
         );

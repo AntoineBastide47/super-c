@@ -623,30 +623,81 @@ fn target(pkg: &loader::Package, t: &ir::Terminator) u64 {
     return key_of(t.callee);
 }
 
+// Whether `ty` (in `da`) is a non-owning prelude view (`[]T` / `Slice`, `[]mut T` / `SliceMut`, `str`).
+fn is_view_ty(pkg: &loader::Package, da: &Ast, ty: TypeId) bool {
+    if ty == TYPE_NONE {
+        return false;
+    }
+    let y = *da.type_at(ty);
+    if y.kind == TypeKind::TYPE_SLICE {
+        return true;
+    }
+    let mut m: ModuleId = 0;
+    let mut decl: NodeId = NODE_NONE;
+    if y.kind == TypeKind::TYPE_STRUCT {
+        m = y.module;
+        decl = y.as_data.decl;
+    } else if y.kind == TypeKind::TYPE_INSTANCE {
+        let it = *da.instance(y.as_data.inst);
+        m = it.module;
+        decl = it.decl;
+    } else {
+        return false;
+    }
+    if decl == NODE_NONE || m as usize >= pkg.modules.len() || !pkg.modules.at(m as usize).prelude {
+        return false;
+    }
+    let ma = pkg.module_ast_const(m);
+    if ma.at_const(decl).kind != NodeKind::NODE_STRUCT {
+        return false;
+    }
+    let ns = ma.at_const(ma.ext(decl).aggregate.name).as_data.name.text;
+    let src = pkg.modules.at(m as usize).source.as_str();
+    let nm = src.slice(ns.start as usize, ns.end as usize);
+    return nm == "Slice" || nm == "SliceMut" || nm == "str";
+}
+
 // The parameters (bits) operand `opid` may point into, by the values `src` gives each local: a whole
 // local or a field of one. A value read through a pointer is not followed (see the top). None for a
-// constant.
-fn op_bits(b: &ir::CoreBody, da: &Ast, src: &Vector<u64>, opid: u32) u64 {
+// constant or a view's scalar `.len` field.
+fn op_bits(pkg: &loader::Package, b: &ir::CoreBody, da: &Ast, src: &Vector<u64>, opid: u32) u64 {
     if opid == ir::IR_NONE {
         return 0;
     }
     let op = b.operand(opid);
-    if op.kind == ir::OP_CONST || derefs(b, da, op.data) != 0 {
+    if op.kind == ir::OP_CONST || derefs(pkg, b, da, op.data) != 0 {
         return 0;
     }
-    return src[b.place(op.data).base as usize];
+    let p = b.place(op.data);
+    if p.proj_len != 0 {
+        let last = b.proj(p.proj_start + p.proj_len - 1);
+        if last.kind == ir::PJ_FIELD && last.data != ir::PJ_UNION_FIELD {
+            let vt = if p.proj_len == 1 {
+                b.local(p.base).ty
+            } else {
+                b.proj(p.proj_start + p.proj_len - 2).ty
+            };
+            if is_view_ty(pkg, da, vt) && prelude_field(pkg, b, vt, last.sub, "len") {
+                return 0;
+            }
+        }
+    }
+    return src[p.base as usize];
 }
 
 // The number of derefs among place `pl`'s projections: an index of anything but an array or a vector
-// value (a pointer, a view) reads the storage it points at, as a deref does.
-fn derefs(b: &ir::CoreBody, da: &Ast, pl: u32) u32 {
+// value (a pointer, a view) reads the storage it points at, as a deref does. Dereferencing `&Slice` /
+// `&SliceMut` / `&str` to read its `.ptr` or `.len` field does not cross into an unrelated referent.
+fn derefs(pkg: &loader::Package, b: &ir::CoreBody, da: &Ast, pl: u32) u32 {
     let p = b.place(pl);
     let mut n: u32 = 0;
     let mut ty = b.local(p.base).ty;
     for i in 0..p.proj_len {
         let pj = b.proj(p.proj_start + i);
         if pj.kind == ir::PJ_DEREF {
-            n += 1;
+            if !(i + 1 < p.proj_len && b.proj(p.proj_start + i + 1).kind == ir::PJ_FIELD && is_view_ty(pkg, da, pj.ty)) {
+                n += 1;
+            }
         } else if pj.kind == ir::PJ_INDEX_OP || pj.kind == ir::PJ_INDEX_CONST {
             let k = da.type_at(ty).kind;
             if k != TypeKind::TYPE_ARRAY && k != TypeKind::TYPE_SIMD {
@@ -661,8 +712,8 @@ fn derefs(b: &ir::CoreBody, da: &Ast, pl: u32) u32 {
 // The parameters (bits) the address of place `pl` may point into: a place through one deref of what
 // its local holds (a reborrow of a referent, a field or element of it). Through two derefs, the storage
 // a loaded pointer names.
-fn place_bits(b: &ir::CoreBody, da: &Ast, src: &Vector<u64>, pl: u32) u64 {
-    if derefs(b, da, pl) != 1 {
+fn place_bits(pkg: &loader::Package, b: &ir::CoreBody, da: &Ast, src: &Vector<u64>, pl: u32) u64 {
+    if derefs(pkg, b, da, pl) != 1 {
         return 0;
     }
     return src[b.place(pl).base as usize];
@@ -671,13 +722,13 @@ fn place_bits(b: &ir::CoreBody, da: &Ast, src: &Vector<u64>, pl: u32) u64 {
 // Value `v` (bits) is written to place `pl`: a local, or a field of one, holds it (true when its bits
 // grew); the result, or a field of it, returns it (`ret`: a caller's call destinations take the bits
 // of those arguments); any other place keeps it out of sight (`esc`).
-fn flow(b: &ir::CoreBody, da: &Ast, held: &mut Vector<u64>, o: &mut Scan, pl: u32, v: u64) bool {
+fn flow(pkg: &loader::Package, b: &ir::CoreBody, da: &Ast, held: &mut Vector<u64>, o: &mut Scan, pl: u32, v: u64) bool {
     if v == 0 {
         return false;
     }
     let l = b.place(pl).base as usize;
     let ds = b.local(l as u32).storage;
-    if derefs(b, da, pl) != 0 || ds == ir::LS_STATIC_REF {
+    if derefs(pkg, b, da, pl) != 0 || ds == ir::LS_STATIC_REF {
         o.esc |= v;
         return false;
     }
@@ -716,8 +767,9 @@ fn scan(
         if l >= nl {
             break;
         }
-        let y = da.type_at(b.local(l as u32).ty);
-        if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER {
+        let lty = b.local(l as u32).ty;
+        let y = da.type_at(lty);
+        if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER || is_view_ty(pkg, da, lty) {
             held[l] = 1u64 << i as u64;
             all |= held[l];
         }
@@ -740,36 +792,36 @@ fn scan(
                 let rv = b.rvalue(s.rvalue);
                 let mut v: u64 = 0;
                 if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY {
-                    v = op_bits(b, da, held, rv.a);
+                    v = op_bits(pkg, b, da, held, rv.a);
                 } else if rv.kind == ir::RV_BINARY {
-                    v = op_bits(b, da, held, rv.a) | op_bits(b, da, held, rv.b);
+                    v = op_bits(pkg, b, da, held, rv.a) | op_bits(pkg, b, da, held, rv.b);
                 } else if rv.kind == ir::RV_CAST {
-                    v = op_bits(b, da, held, rv.a);
+                    v = op_bits(pkg, b, da, held, rv.a);
                     let ty = da.type_at(rv.target);
                     if ty.kind != TypeKind::TYPE_POINTER && ty.kind != TypeKind::TYPE_REFERENCE {
                         // An address as an integer may be kept anywhere.
                         o.esc |= v;
                     }
                 } else if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_SLICE {
-                    v = place_bits(b, da, held, rv.a);
-                    if derefs(b, da, rv.a) == 0 {
+                    v = place_bits(pkg, b, da, held, rv.a);
+                    if derefs(pkg, b, da, rv.a) == 0 {
                         // The address of a local: a read through it is out of this scan's sight.
                         o.esc |= held[b.place(rv.a).base as usize];
                     }
                 } else if rv.kind == ir::RV_AGGREGATE {
                     // An aggregate holds what its operands hold: a field read of its local reads them.
                     for q in 0..rv.b {
-                        v |= op_bits(b, da, held, b.oper_arg((rv.a + q) as usize));
+                        v |= op_bits(pkg, b, da, held, b.oper_arg((rv.a + q) as usize));
                     }
                 } else if rv.kind == ir::RV_REPEAT || rv.kind == ir::RV_DYN {
-                    o.esc |= op_bits(b, da, held, rv.a);
+                    o.esc |= op_bits(pkg, b, da, held, rv.a);
                 } else if ir::has_op_range(&rv) {
                     // Captured by a closure, or an operand of a vector operation or an intrinsic.
                     for q in 0..rv.b {
-                        o.esc |= op_bits(b, da, held, b.oper_arg((rv.a + q) as usize));
+                        o.esc |= op_bits(pkg, b, da, held, b.oper_arg((rv.a + q) as usize));
                     }
                 }
-                changed = flow(b, da, held, &mut o, s.place, v) || changed;
+                changed = flow(pkg, b, da, held, &mut o, s.place, v) || changed;
             }
             // A call's destinations may point into what the arguments its callee may return do.
             let t = bb.term;
@@ -783,11 +835,11 @@ fn scan(
                 let mut v: u64 = 0;
                 for i in 0..t.args_len {
                     if i >= 64 || (rm >> i as u64 & 1) != 0 {
-                        v |= op_bits(b, da, held, b.oper_arg((t.args_start + i) as usize));
+                        v |= op_bits(pkg, b, da, held, b.oper_arg((t.args_start + i) as usize));
                     }
                 }
                 for i in 0..t.dests_len {
-                    changed = flow(b, da, held, &mut o, b.dest_arg((t.dests_start + i) as usize), v) || changed;
+                    changed = flow(pkg, b, da, held, &mut o, b.dest_arg((t.dests_start + i) as usize), v) || changed;
                 }
             }
         }
@@ -806,11 +858,16 @@ fn scan(
         let t = b.block(k as u32).term;
         if t.kind == ir::TM_DROP {
             // The drop glue of a value behind a parameter, or of a local holding a pointer into one, gets
-            // a pointer to it. A scalar, a pointer or a reference has none.
-            let dk = da.type_at(b.place(t.a).ty).kind;
-            if dk != TypeKind::TYPE_BUILTIN && dk != TypeKind::TYPE_POINTER && dk != TypeKind::TYPE_REFERENCE {
-                o.esc |= place_bits(b, da, held, t.a);
-                if derefs(b, da, t.a) == 0 {
+            // a pointer to it. A scalar, a pointer, a reference, or a non-owning view has none.
+            let dty = b.place(t.a).ty;
+            let dk = da.type_at(dty).kind;
+            if dk != TypeKind::TYPE_BUILTIN && dk != TypeKind::TYPE_POINTER && dk != TypeKind::TYPE_REFERENCE && !is_view_ty(
+                pkg,
+                da,
+                dty,
+            ) {
+                o.esc |= place_bits(pkg, b, da, held, t.a);
+                if derefs(pkg, b, da, t.a) == 0 {
                     o.esc |= held[b.place(t.a).base as usize];
                 }
             }
@@ -821,7 +878,7 @@ fn scan(
         }
         let to = st.tgt[(st.blk[at as usize] + k as u32) as usize];
         for i in 0..t.args_len {
-            let v = op_bits(b, da, held, b.oper_arg((t.args_start + i) as usize)) & ~o.esc;
+            let v = op_bits(pkg, b, da, held, b.oper_arg((t.args_start + i) as usize)) & ~o.esc;
             if v == 0 {
                 continue;
             }

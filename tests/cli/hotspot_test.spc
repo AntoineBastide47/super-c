@@ -1281,3 +1281,156 @@ fn main() i32 {
     assert(rs.out_has("out.reserve(xs.len());"), "renders concrete reserve diff with real bound");
     assert(rs.out_has("let _hoisted = pure_sum(n);"), "renders concrete hoist diff");
 }
+
+@test
+fn hotspot_output_file_top_and_scratch_guards() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile(
+        "out_test.spc",
+        M"(fn scratch_truncate(xs: &Vector<i64>, buf: &mut Vector<i64>) usize {
+    buf.truncate(0);
+    for i in 0..xs.len() {
+        buf.push(xs[i]);
+    }
+    return buf.len();
+}
+
+struct Holder {
+    scratch: Vector<i64>,
+}
+
+fn scratch_replace(xs: &Vector<i64>, h: &mut Holder) usize {
+    let mut tmp = replace(&mut h.scratch, Vector::<i64>::new());
+    tmp.truncate(0);
+    for i in 0..xs.len() {
+        tmp.push(xs[i]);
+    }
+    let n = tmp.len();
+    h.scratch = tmp;
+    return n;
+}
+
+fn unreserved_a(xs: &Vector<i64>) usize {
+    let mut v1 = Vector::<i64>::new();
+    for i in 0..xs.len() { v1.push(xs[i]); }
+    let mut v2 = Vector::<i64>::new();
+    for i in 0..xs.len() { v2.push(xs[i]); }
+    let mut v3 = Vector::<i64>::new();
+    for i in 0..xs.len() { v3.push(xs[i]); }
+    let mut v4 = Vector::<i64>::new();
+    for i in 0..xs.len() { v4.push(xs[i]); }
+    let mut v5 = Vector::<i64>::new();
+    for i in 0..xs.len() { v5.push(xs[i]); }
+    let mut v6 = Vector::<i64>::new();
+    for i in 0..xs.len() { v6.push(xs[i]); }
+    return v1.len() + v2.len() + v3.len() + v4.len() + v5.len() + v6.len();
+}
+
+fn unreserved_b(xs: &Vector<i64>) usize {
+    let mut v7 = Vector::<i64>::new();
+    for i in 0..xs.len() { v7.push(xs[i]); }
+    let mut v8 = Vector::<i64>::new();
+    for i in 0..xs.len() { v8.push(xs[i]); }
+    let mut v9 = Vector::<i64>::new();
+    for i in 0..xs.len() { v9.push(xs[i]); }
+    let mut v10 = Vector::<i64>::new();
+    for i in 0..xs.len() { v10.push(xs[i]); }
+    let mut v11 = Vector::<i64>::new();
+    for i in 0..xs.len() { v11.push(xs[i]); }
+    let mut v12 = Vector::<i64>::new();
+    for i in 0..xs.len() { v12.push(xs[i]); }
+    return v7.len() + v8.len() + v9.len() + v10.len() + v11.len() + v12.len();
+}
+
+fn main() i32 {
+    let mut xs = Vector::<i64>::new();
+    xs.push(1);
+    let mut buf = Vector::<i64>::new();
+    let mut h = Holder { scratch: Vector::<i64>::new() };
+    let tot = scratch_truncate(&xs, &mut buf) + scratch_replace(&xs, &mut h) + unreserved_a(&xs) + unreserved_b(&xs);
+    return if tot > 0 { 0 } else { 1 };
+}
+)",
+    );
+    let root = p.dir();
+
+    // `-o` writes text report to file and keeps stdout empty; `--top=0` shows all 12 suggestions.
+    let rtxt = cli::superc_in(root, "hotspot out_test.spc --static --profile=debug --suggest --top=0 -o rep.txt");
+    assert(rtxt.ok(), "hotspot -o rep.txt succeeds");
+    assert(rtxt.text().len() == 0, "hotspot -o writes nothing to stdout");
+    let rep_txt = format("{}/rep.txt", root);
+    let txt = cli::read_text(&rep_txt);
+    assert(txt.contains("Rewrite Suggestions (12):"), "--top=0 prints all 12 suggestions without capping at 10");
+    assert(txt.contains("v12.reserve(xs.len());"), "12th suggestion is rendered");
+    assert(!txt.contains("scratch_truncate"), "truncate(0) reused scratch buffer is suppressed");
+    assert(!txt.contains("scratch_replace"), "replace()-reused scratch buffer is suppressed");
+
+    // Default (without --top) caps suggestions at 10; explicit --top=3 caps at 3.
+    let rdef = cli::superc_in(root, "hotspot out_test.spc --static --profile=debug --suggest");
+    assert(rdef.ok(), "default --suggest succeeds");
+    assert(rdef.out_has("Rewrite Suggestions (showing 10 of 12):"), "default caps suggestions at 10");
+    let r3 = cli::superc_in(root, "hotspot out_test.spc --static --profile=debug --suggest --top=3");
+    assert(r3.ok(), "--top=3 --suggest succeeds");
+    assert(r3.out_has("Rewrite Suggestions (showing 3 of 12):"), "--top=3 caps suggestions at 3");
+
+    // `-o` with `--json` writes JSON to file.
+    let rjs = cli::superc_in(root, "hotspot out_test.spc --static --profile=debug --json --top=0 -o rep.json");
+    assert(rjs.ok(), "hotspot --json -o rep.json succeeds");
+    assert(rjs.text().len() == 0, "hotspot --json -o writes nothing to stdout");
+    let rep_json = format("{}/rep.json", root);
+    let js = cli::read_text(&rep_json);
+    assert(js.starts_with("{\"schema_version\":1,"), "rep.json starts with JSON schema");
+    assert(!js.contains("\"function\":\"scratch_truncate\""), "JSON omits scratch_truncate preallocate");
+    assert(!js.contains("\"function\":\"scratch_replace\""), "JSON omits scratch_replace preallocate");
+
+    // `--cold` gates 0-sample suggestions in live/profiled mode.
+    p.mkfile(
+        "cold_gate.spc",
+        M"(fn hot_push(xs: &Vector<i64>) usize {
+    let mut out = Vector::<i64>::new();
+    for i in 0..xs.len() {
+        out.push(xs[i]);
+    }
+    return out.len();
+}
+
+fn cold_push(xs: &Vector<i64>) usize {
+    let mut out = Vector::<i64>::new();
+    for i in 0..xs.len() {
+        out.push(xs[i]);
+    }
+    return out.len();
+}
+
+fn main() i32 {
+    let mut xs = Vector::<i64>::new();
+    xs.push(1);
+    return if hot_push(&xs) + cold_push(&xs) > 0 { 0 } else { 1 };
+}
+)",
+    );
+    p.mkfile(
+        "cold.prof",
+        "SC_SAMPLE_PROFILE 1\nHZ 500\nSLIDE 0\nTOTAL 10\nSYM 100010 100000 cold_gate__hot_push\nSTACK 10 100010\n",
+    );
+    let rhot = cli::superc_in(root, "hotspot cold_gate.spc --profile=debug --profile-file=cold.prof --json --top=0");
+    assert(rhot.ok(), "hotspot --profile-file default hides cold suggestions");
+    assert(rhot.out_has("\"hidden_cold_suggestions\":1"), "reports 1 hidden cold suggestion");
+    assert(rhot.out_has("\"function\":\"hot_push\""), "keeps hot_push suggestion");
+    assert(!rhot.out_has("\"function\":\"cold_push\""), "hides cold_push suggestion without --cold");
+
+    let rcold = cli::superc_in(
+        root,
+        "hotspot cold_gate.spc --profile=debug --profile-file=cold.prof --cold --json --top=0",
+    );
+    assert(rcold.ok(), "hotspot --cold succeeds");
+    assert(rcold.out_has("\"hidden_cold_suggestions\":0"), "--cold hides 0 suggestions");
+    assert(rcold.out_has("\"function\":\"cold_push\""), "--cold includes cold_push suggestion");
+
+    let rtxt_hot = cli::superc_in(root, "hotspot cold_gate.spc --profile=debug --profile-file=cold.prof --suggest");
+    assert(rtxt_hot.ok(), "text --suggest with profile succeeds");
+    assert(rtxt_hot.out_has("pass --cold to include"), "text report prints --cold hint");
+}

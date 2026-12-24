@@ -1085,6 +1085,7 @@ pub fn malloc_free(b: &mut bench::Bencher) {
         let mut ok: i64 = 0;
         for _i in 0..ALLOCS {
             let p = unsafe stdlib::malloc(32);
+            bench::black_box((p as usize) as u64);
             if p != null {
                 ok = ok + 1;
             }

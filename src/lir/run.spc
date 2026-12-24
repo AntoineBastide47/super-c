@@ -742,6 +742,12 @@ extend Run {
             sc.o.forget();
             let _ = sc.o.run(p, b, true);
         }
+        // Post-LIR-inline heap-to-stack conversion: promote non-escaping fixed-size and proven
+        // upper-bounded dynamic allocations before `narrow_ints`, `promote_places`, `loop_opts`, and
+        // `strip_assumes` so `O_ASSUME` bounds are live and promoted slots immediately scalarize.
+        if sc.o.dead_allocs(p, b) {
+            let _ = sc.o.run(p, b, true);
+        }
         let returned = sc.o.return_slot(p, b);
         if returned {
             let _ = sc.o.run(p, b, true);

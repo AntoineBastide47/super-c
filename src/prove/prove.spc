@@ -35352,6 +35352,11 @@ extend Prover {
         let mut edges = self.take_u64();
         // The path condition of the sub-path walked: `pc`, then its conditions (one buffer for the walk).
         let pc_len = pc.len();
+        let mut pc_bloom: u64 = 0;
+        for pi in 0..pc_len {
+            let h = (pc[pi] as u64 * 2654435761u64) as u32;
+            pc_bloom |= 1u64 << (h >> 26) as u64 | 1u64 << (h >> 20 & 63) as u64;
+        }
         let mut full = self.take_u32();
         full.extend_copy(pc);
         let merge_on = s.check == NONE && self.soft_check_k != 0;
@@ -35528,12 +35533,28 @@ extend Prover {
                 // A value the path decides (a short-circuit's result): a refuted one adds no leaf. One that may
                 // claim blocks or units stays: a call takes what its `requires` claims (`ov_name`), however
                 // the path knows it held.
-                if sb.conds.len() != 0 || pc.len() != 0 {
+                if sb.conds.len() != 0 || pc_len != 0 {
                     let nc = self.tm.find_not(c);
-                    if nc != NONE && (sb.conds.contains(&nc) || pc.contains(&nc)) {
+                    let nc_in_pc = if nc != NONE && pc_len != 0 {
+                        let h = (nc as u64 * 2654435761u64) as u32;
+                        let bm = 1u64 << (h >> 26) as u64 | 1u64 << (h >> 20 & 63) as u64;
+                        (pc_bloom & bm) == bm && pc.contains(&nc)
+                    } else {
+                        false
+                    };
+                    if nc != NONE && (sb.conds.contains(&nc) || nc_in_pc) {
                         c = self.tm.boolean(false);
-                    } else if (sb.conds.contains(&c) || pc.contains(&c)) && !self.may_claim(c, 0) {
-                        c = self.tm.boolean(true);
+                    } else {
+                        let c_in_pc = if pc_len != 0 {
+                            let h = (c as u64 * 2654435761u64) as u32;
+                            let bm = 1u64 << (h >> 26) as u64 | 1u64 << (h >> 20 & 63) as u64;
+                            (pc_bloom & bm) == bm && pc.contains(&c)
+                        } else {
+                            false
+                        };
+                        if (sb.conds.contains(&c) || c_in_pc) && !self.may_claim(c, 0) {
+                            c = self.tm.boolean(true);
+                        }
                     }
                 }
                 let path = self.sub_conds_and(&mut sb);
@@ -35581,8 +35602,17 @@ extend Prover {
                     }
                     if has_conds {
                         let nc = self.tm.find_not(c);
-                        if nc != NONE && (sb.conds.contains(&nc) || pc.contains(&nc)) {
-                            continue;
+                        if nc != NONE {
+                            let nc_in_pc = if pc_len != 0 {
+                                let h = (nc as u64 * 2654435761u64) as u32;
+                                let bm = 1u64 << (h >> 26) as u64 | 1u64 << (h >> 20 & 63) as u64;
+                                (pc_bloom & bm) == bm && pc.contains(&nc)
+                            } else {
+                                false
+                            };
+                            if sb.conds.contains(&nc) || nc_in_pc {
+                                continue;
+                            }
                         }
                     }
                     edges.set(live, edges[j]);
@@ -35602,6 +35632,9 @@ extend Prover {
                     }
                     if live > 1 && sb.conds.len() > sb.and_len {
                         let _ = self.sub_conds_and(&mut sb);
+                    }
+                    if live > 1 {
+                        subs.reserve(live - 1);
                     }
                     for j in 0..live - 1 {
                         let mut ns = self.take_sub(&sb.state, (edges[j] >> 32) as u32);

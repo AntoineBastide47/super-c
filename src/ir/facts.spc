@@ -939,7 +939,7 @@ extend Facts {
 
     // The successors of block `blk`'s terminator: switch targets first, then the shared t0 edge; a
     // switch on a literal has its live edge only (`ir::const_switch_edge`).
-    const fn succ_count(self: &Self, b: &ir::CoreBody, blk: usize) u32 {
+    pub(package) const fn succ_count(self: &Self, b: &ir::CoreBody, blk: usize) u32 {
         let t = &b.block_ref(blk as u32).term;
         let mut n: u32 = 0;
         if t.kind == ir::TM_SWITCH {

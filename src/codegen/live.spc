@@ -10568,7 +10568,11 @@ extend Live {
         let nl = self.lblk.len();
         let dk = self.order[dp as usize];
         // Collect up to 8 candidate loops (4 at -O0/-O1) where `x` is loop-invariant and read, keeping the hottest.
-        let lcap: usize = ast::pick(self.greedy, 8, 4);
+        let lcap: usize = if self.greedy {
+            8
+        } else {
+            4
+        };
         let mut lhdrs: [u32; 8] = [NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE];
         let mut lwgts: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
         let mut ncand: usize = 0;
@@ -10581,13 +10585,14 @@ extend Live {
             while h != NONE {
                 if !self.rare[h as usize] && !self.in_loop(h, dk) {
                     let mut at = ncand;
-                    for j in 0..ncand {
+                    let nlim = ncand.min(8);
+                    for j in 0..nlim {
                         if lhdrs[j] == h {
                             at = j;
                             break;
                         }
                     }
-                    if at < ncand {
+                    if at < nlim {
                         lwgts[at] += self.lnow[i];
                     } else if ncand < lcap {
                         lhdrs[ncand] = h;
@@ -10595,12 +10600,14 @@ extend Live {
                         ncand += 1;
                     } else if self.greedy {
                         let mut min_j: usize = 0;
-                        for j in 1..lcap {
-                            if lwgts[j] < lwgts[min_j] {
+                        let mut min_w = lwgts[0];
+                        for j in 1..8usize {
+                            if lwgts[j] < min_w {
+                                min_w = lwgts[j];
                                 min_j = j;
                             }
                         }
-                        if self.lnow[i] > lwgts[min_j] {
+                        if self.lnow[i] > min_w {
                             lhdrs[min_j] = h;
                             lwgts[min_j] = self.lnow[i];
                         }
@@ -10612,6 +10619,7 @@ extend Live {
         if ncand == 0 {
             return REG_NONE;
         }
+        ncand = ncand.min(8);
         let mut best = REG_NONE;
         let mut best_s = NONE;
         let mut best_h = NONE;

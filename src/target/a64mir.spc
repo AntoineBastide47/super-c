@@ -9011,7 +9011,7 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
                     if (mi.fl & (MF_PIN | MF_VOL)) != 0 || (soff - lo & 7) != 0 {
                         bad_slots |= smk;
                     } else if sz <= 16 {
-                        let s0 = (soff - lo >> 3) as usize;
+                        let s0 = (soff - lo >> 3 & 63) as usize;
                         if slot_sz[s0] == 0 {
                             slot_sz[s0] = sz as u8;
                         } else if slot_sz[s0] != sz as u8 {
@@ -9695,7 +9695,7 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
                         }
                         let (sok, _, _, _, srn, soff) = decode_single_ldst(mi.w);
                         if sok && srn == a::SP && soff >= buf.spill_lo && soff < buf.spill_hi {
-                            let noff = remap[(soff - lo >> 3) as usize];
+                            let noff = remap[(soff - lo >> 3 & 63) as usize];
                             let (ok, _) = rewrite_sp_off(mi.w, noff);
                             if noff < 0 || !ok {
                                 all_ok = false;
@@ -9705,7 +9705,7 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
                         }
                         let (pok, _, _, _, _, prn, poff) = decode_pair_ldst(mi.w);
                         if pok && prn == a::SP && poff >= buf.spill_lo && poff < buf.spill_hi {
-                            let noff = remap[(poff - lo >> 3) as usize];
+                            let noff = remap[(poff - lo >> 3 & 63) as usize];
                             let (ok, _) = rewrite_sp_off(mi.w, noff);
                             if noff < 0 || !ok {
                                 all_ok = false;
@@ -9721,7 +9721,7 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
                             }
                             let (sok, _, _, _, srn, soff) = decode_single_ldst(mi.w);
                             if sok && srn == a::SP && soff >= buf.spill_lo && soff < buf.spill_hi {
-                                let noff = remap[(soff - lo >> 3) as usize];
+                                let noff = remap[(soff - lo >> 3 & 63) as usize];
                                 if noff != soff {
                                     let (_, nw) = rewrite_sp_off(mi.w, noff);
                                     buf.insts.index_mut(i).w = nw;
@@ -9731,7 +9731,7 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
                             }
                             let (pok, _, _, _, _, prn, poff) = decode_pair_ldst(mi.w);
                             if pok && prn == a::SP && poff >= buf.spill_lo && poff < buf.spill_hi {
-                                let noff = remap[(poff - lo >> 3) as usize];
+                                let noff = remap[(poff - lo >> 3 & 63) as usize];
                                 if noff != poff {
                                     let (_, nw) = rewrite_sp_off(mi.w, noff);
                                     buf.insts.index_mut(i).w = nw;

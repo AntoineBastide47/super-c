@@ -44,6 +44,7 @@ import prove::prove as prv;
 import lir::ct as lct;
 import ir::bce as bce;
 import ir::capture as cap;
+import ir::h2s as ir_h2s;
 import ir::inline as inl;
 import ir::interp as iri;
 import ir::recursion as recur;
@@ -8842,6 +8843,7 @@ struct DropCtx {
     // Core IR's inliner runs where an emission needs its splices alone (a backend file's entry).
     pub(package) lir_inlines: bool,
     pub(package) bce: bce::Bce,
+    pub(package) h2s: ir_h2s::H2s,
     pub(package) core_ir: bool, // SC_CORE_IR development re-verification
     pub(package) bce_stats: bool, // SC_BCE_STATS per-owner report lines
     pub(package) validate: bool, // SC_BC_VALIDATE: every body elaborated here is verified like a kept one
@@ -8878,6 +8880,7 @@ extend DropCtx {
             inl: inl::InlineCtx::new(pk.inl_store as *const inl::InlineStore),
             lir_inlines: pk.native && pk.lir_opt,
             bce: bce,
+            h2s: ir_h2s::H2s::new(p),
             core_ir: stdlib::getenv("SC_CORE_IR") != null,
             bce_stats: stdlib::getenv("SC_BCE_STATS") != null,
             validate: stdlib::getenv("SC_BC_VALIDATE") != null,
@@ -9025,6 +9028,18 @@ extend DropCtx {
             bce::stats_line(&bst, &mut line);
             eprint("{} owner {}:{}\n", line.as_str(), lw.body.module, lw.body.owner.node);
             line.free();
+        }
+        // Post-inline Core IR heap-to-stack conversion for non-escaping fixed-size `Box<T, Global>`
+        // and proven upper-bounded `Vector<T, Global>` / `String<Global>`.
+        if allow_inline && !self.inl.off {
+            let h2s_n = ir_h2s::run(lw, &mut self.ow, &mut self.h2s);
+            if h2s_n != 0 && self.core_ir {
+                let tp10 = lw.p().module_ast_const(lw.body.module).type_bound();
+                let iv10 = irv::verify(&lw.body, tp10, lw.pkg);
+                if iv10.len() != 0 {
+                    eprintln("SC_CORE_IR: h2s verify: {}", iv10);
+                }
+            }
         }
         if self.inl.deps_on {
             // The callees the inliner looked at (spliced or not), then the calls the body keeps.
@@ -21784,6 +21799,7 @@ pub(package) fn analyze_package_hotspot(
     target: i32,
     profile_text: str,
     has_runtime: bool,
+    include_std: bool,
     bin_syms: &hotspot::BinSymTable,
     out_report: &mut hotspot::HotspotReport,
 ) bool {
@@ -21896,7 +21912,7 @@ pub(package) fn analyze_package_hotspot(
     }
 
     // Core IR static analysis (with prover facts already applied) + runtime linking.
-    let mut rep = hotspot::analyze(p, &irkeep, profile_text, has_runtime, bin_syms);
+    let mut rep = hotspot::analyze(p, &irkeep, profile_text, has_runtime, include_std, bin_syms);
 
     // When optimizing (`opt >= 1`, e.g. default `release`), lower to LIR (running BCE) and run
     // the full LIR optimizer (`lir::opt`) in memory (empty `gen_root` = zero disk I/O), then

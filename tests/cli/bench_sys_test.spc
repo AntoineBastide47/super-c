@@ -40,6 +40,7 @@ fn concurrent_allocation_counts_are_exact() {
                     let mut n: i64 = 0;
                     for _i in 0..EACH {
                         let p = unsafe stdlib::malloc(16);
+                        bench::black_box((p as usize) as u64);
                         if p != null {
                             n = n + 1;
                         }
@@ -91,6 +92,7 @@ fn disabled_accounting_counts_nothing() {
     unsafe sys::sc_bs_alloc_enable(0);
     let c0 = unsafe sys::sc_bs_alloc_calls();
     let p = unsafe stdlib::malloc(64);
+    bench::black_box((p as usize) as u64);
     unsafe stdlib::free(p);
     assert_eq(unsafe sys::sc_bs_alloc_calls(), c0);
     assert_eq(unsafe sys::sc_bs_alloc_enabled(), 0);

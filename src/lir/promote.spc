@@ -1444,12 +1444,13 @@ extend Promoter {
                     let n = Promoter::arg_size(b, t, q);
                     let mut offs: [u32; 6] = [0; 6];
                     let mut lens: [u32; 6] = [0; 6];
-                    let nc = chunk_plan(n, &mut offs, &mut lens);
-                    for c in 0..nc as usize {
+                    let nc = (chunk_plan(n, &mut offs, &mut lens) as usize).min(6);
+                    let base_off = self.doff[v as usize];
+                    for c in 0..nc {
                         self.accs.push(
                             Acc {
                                 slot: s,
-                                off: self.doff[v as usize] + offs[c] as i64,
+                                off: base_off + offs[c] as i64,
                                 size: 0,
                                 ty: int_type(lens[c]),
                                 kind: W_LOAD,

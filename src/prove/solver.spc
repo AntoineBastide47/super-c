@@ -11237,6 +11237,10 @@ extend Solver {
             if idle {
                 continue;
             }
+            if cand.len() != 0 {
+                out.reserve(cand.len());
+                outsure.reserve(cand.len());
+            }
             for j in 0..cand.len() {
                 if !self.tested.contains_key(&cand[j]) {
                     out.push(cand[j]);

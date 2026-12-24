@@ -762,11 +762,13 @@ pub(package) const SORT_CALLS: u8 = 2;
 pub(package) struct HotspotOpts {
     pub(package) static_only: bool,
     pub(package) include_std: bool,
+    pub(package) include_cold: bool,
     pub(package) json: bool,
     pub(package) suggest_only: bool,
     pub(package) verbose: bool,
     pub(package) sort_by: u8, // SORT_SELF, SORT_INCL, SORT_CALLS
     pub(package) top: usize, // 0 = all
+    pub(package) top_explicit: bool,
     pub(package) profile_source: str<'static>, // "live", "file", "none"
     pub(package) profile_name: String,
     pub(package) opt_level: i32,
@@ -4298,6 +4300,7 @@ pub(package) fn analyze(
     keep: &irl::Keep,
     profile_text: str,
     has_runtime: bool,
+    include_std: bool,
     bin_syms: &BinSymTable,
 ) HotspotReport {
     let nmods = p.modules.len();
@@ -4460,7 +4463,7 @@ pub(package) fn analyze(
                         let cname = def_callee_short_name(p, t.callee);
                         if is_alloc_or_grow_name(&cname) {
                             fns.index_mut(fi).allocs_in_loops += 1;
-                            if fns.at(fi).pkg_kind == PKG_PROJECT {
+                            if visible_fn(fns.at(fi), include_std) {
                                 alerts.push(
                                     AlertRecord {
                                         kind: "alloc-in-loop",
@@ -4747,7 +4750,7 @@ pub(package) fn analyze(
                 fns.index_mut(u).self_poly = new_self;
                 fns.index_mut(u).incl_poly = scc_total.clone_poly();
                 let is_hi_rec = rec_kind == REC_BRANCH || rec_kind == REC_IN_LOOP_CONST || rec_kind == REC_FACTORIAL || rec_kind == REC_SUPER_EXP;
-                if is_hi_rec && fns.at(u).pkg_kind == PKG_PROJECT {
+                if is_hi_rec && visible_fn(fns.at(u), include_std) {
                     let akind: str<'static> = if rec_kind == REC_SUPER_EXP {
                         "super-exponential-recursion"
                     } else if rec_kind == REC_FACTORIAL {
@@ -4814,7 +4817,7 @@ pub(package) fn analyze(
         }
         let caller = fns.at(e.caller);
         let callee = fns.at(e.callee);
-        if caller.pkg_kind != PKG_PROJECT {
+        if !visible_fn(caller, include_std) {
             continue;
         }
         if (!callee.self_poly.is_const_order() || callee.recursion != REC_NONE) && e.caller != e.callee {
@@ -4839,25 +4842,8 @@ pub(package) fn analyze(
         }
     }
 
-    // 6. Generate complexity-lowering rewrite suggestions (order + coefficient).
-    let mut suggestions = collect_rewrite_suggestions(p, keep, &fns, &analyses, &edges, &comp, &def_to_fn, &mod_lines);
-    // In native sampling mode, attribute each suggestion's runtime weight from its owning
-    // function's observed CPU samples so hot functions always rank above cold code.
-    if is_sample {
-        for i in 0..suggestions.len() {
-            let sg = suggestions.index_mut(i);
-            if sg.runtime_execs == 0 && sg.fn_idx < fns.len() {
-                let f = fns.at(sg.fn_idx);
-                sg.runtime_execs = if f.rt_self_ops > 0 {
-                    f.rt_self_ops
-                } else {
-                    f.rt_incl_ops
-                };
-            }
-        }
-    }
-
-    // 7. Rank functions, deduplicate & sort alerts and rewrite suggestions deterministically.
+    // 6. Rank functions deterministically before collecting rewrite suggestions so the hottest
+    // sampled / highest-complexity functions are always scanned first regardless of lowering order.
     let mut ranked = Vector::<usize>::with_capacity(fns.len());
     for i in 0..fns.len() {
         ranked.push(i);
@@ -4871,6 +4857,30 @@ pub(package) fn analyze(
             j -= 1;
         }
         ranked.set(j, key);
+    }
+
+    // 7. Generate complexity-lowering rewrite suggestions (order + coefficient) in ranked order.
+    let mut suggestions = collect_rewrite_suggestions(
+        p,
+        keep,
+        &fns,
+        &ranked,
+        &analyses,
+        &edges,
+        &comp,
+        &def_to_fn,
+        &mod_lines,
+        include_std,
+    );
+    // In native sampling mode, attribute each suggestion's runtime weight from its owning
+    // function's self CPU samples so cold wrappers (0 self samples) do not outrank hot kernels.
+    if is_sample {
+        for i in 0..suggestions.len() {
+            let sg = suggestions.index_mut(i);
+            if sg.runtime_execs == 0 && sg.fn_idx < fns.len() {
+                sg.runtime_execs = fns.at(sg.fn_idx).rt_self_ops;
+            }
+        }
     }
 
     // Sort & deduplicate alerts by (kind, file, line).
@@ -5366,7 +5376,8 @@ fn loop_factor_poly(lp: &LoopInfo) Poly {
     return Poly::var_n();
 }
 
-// True if `recv` already had `reserve` / `reserve_exact` / `with_capacity` called outside `members`.
+// True if `recv` already had `reserve` / `reserve_exact` / `with_capacity` called outside `members`,
+// or is a reused scratch buffer (`clear`/`truncate` before the loop, or swapped out via `replace`/`take`).
 fn container_preallocated_outside_loop(p: &loader::Package, b: &ir::CoreBody, members: &Vector<bool>, recv: ir::LocalId) bool {
     let nb = b.blocks_len();
     for blk in 0..nb {
@@ -5380,14 +5391,14 @@ fn container_preallocated_outside_loop(p: &loader::Package, b: &ir::CoreBody, me
         }
         let cn = def_callee_short_name(p, t.callee);
         let cs = cn.as_str();
-        if cs == "reserve" || cs == "reserve_exact" {
+        if cs == "reserve" || cs == "reserve_exact" || cs == "clear" || cs == "clear_copy" || cs == "truncate" || cs == "truncate_copy" {
             if t.args_len > 0 {
                 let r0 = arg_underlying_local(b, b.oper_arg(t.args_start as usize), blk as u32);
                 if r0 == recv {
                     return true;
                 }
             }
-        } else if cs == "with_capacity" || cs == "with_capacity_in" {
+        } else if cs == "with_capacity" || cs == "with_capacity_in" || cs == "replace" || cs == "take" {
             for di in 0..t.dests_len {
                 let dp = b.dest_arg(t.dests_start as usize + di as usize);
                 if dp != ir::IR_NONE && b.place(dp).base == recv {
@@ -6257,18 +6268,25 @@ fn collect_rewrite_suggestions(
     p: &loader::Package,
     keep: &irl::Keep,
     fns: &Vector<FnRecord>,
+    ranked: &Vector<usize>,
     analyses: &Vector<BodyAnalysis>,
     edges: &Vector<CallEdge>,
     comp: &Vector<u32>,
     def_to_fn: &Map<u64, usize>,
     mod_lines: &Vector<Vector<u32>>,
+    include_std: bool,
 ) Vector<RewriteSuggestion> {
     let mut out = Vector::<RewriteSuggestion>::new();
-    let max_total: usize = 512;
+    let max_total: usize = if include_std {
+        4096
+    } else {
+        2048
+    };
 
-    for fi in 0..fns.len() {
+    for ri in 0..ranked.len() {
+        let fi = ranked[ri];
         let f = fns.at(fi);
-        if f.pkg_kind != PKG_PROJECT || f.nb == 0 || f.nb > 4000 {
+        if !visible_fn(f, include_std) || f.nb == 0 || f.nb > 8000 {
             continue;
         }
         let ki = f.kept_idx;
@@ -8632,7 +8650,7 @@ fn build_flags_str(f: &FnRecord, edges: &Vector<CallEdge>, fns: &Vector<FnRecord
     return s;
 }
 
-pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
+pub(package) fn render_report(rep: &HotspotReport, opts: &HotspotOpts) String {
     let mut visible = Vector::<usize>::new();
     let mut vis_rt_ops: u64 = 0;
     for i in 0..rep.ranked.len() {
@@ -8683,11 +8701,20 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
         rep.total_rt_ops
     };
 
+    let filter_cold = rep.has_runtime && !opts.include_cold && (rep.is_sample && rep.total_samples > 0 || !rep.is_sample && rep.total_rt_ops > 0);
+    let mut shown_sugs = Vector::<usize>::with_capacity(rep.suggestions.len());
+    for si in 0..rep.suggestions.len() {
+        if !filter_cold || rep.suggestions.at(si).runtime_execs > 0 {
+            shown_sugs.push(si);
+        }
+    }
+    let hidden_cold = rep.suggestions.len() - shown_sugs.len();
+
     if opts.json {
-        print_json(rep, &shown, total_visible, vis_rt_ops, pct_denom, opts);
-        return;
+        return render_json(rep, &shown, &shown_sugs, hidden_cold, total_visible, vis_rt_ops, pct_denom, opts);
     }
 
+    let mut out = String::new();
     let prof_lbl = if opts.profile_name.len() != 0 {
         opts.profile_name.as_str()
     } else if opts.opt_level > 0 {
@@ -8704,8 +8731,8 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
     // Header summary
     if rep.has_runtime && rep.is_sample {
         let smp_s = format_count_compact(rep.total_samples);
-        println(
-            "hotspot [{}, -O{}, {}] sample ({} functions, {} user, {} samples @ {} Hz)",
+        out.format_into(
+            "hotspot [{}, -O{}, {}] sample ({} functions, {} user, {} samples @ {} Hz)\n",
             prof_lbl,
             opts.opt_level,
             opt_stage,
@@ -8715,15 +8742,15 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
             rep.sample_hz,
         );
         if rep.total_samples == 0 {
-            println(
-                "note: 0 samples collected (workload finished in < 1ms; pass --block-counts for exact short-run counts)",
+            out.push_str(
+                "note: 0 samples collected (workload finished in < 1ms; pass --block-counts for exact short-run counts)\n",
             );
         }
     } else if rep.has_runtime {
         let ops_s = format_count_compact(vis_rt_ops);
         let blk_s = format_count_compact(rep.total_rt_blocks);
-        println(
-            "hotspot [{}, -O{}, {}] {} ({} functions, {} user, {} ops, {} blocks)",
+        out.format_into(
+            "hotspot [{}, -O{}, {}] {} ({} functions, {} user, {} ops, {} blocks)\n",
             prof_lbl,
             opts.opt_level,
             opt_stage,
@@ -8734,8 +8761,8 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
             blk_s.as_str(),
         );
     } else {
-        println(
-            "hotspot [{}, -O{}, {}] static ({} functions, {} user)",
+        out.format_into(
+            "hotspot [{}, -O{}, {}] static ({} functions, {} user)\n",
             prof_lbl,
             opts.opt_level,
             opt_stage,
@@ -8744,8 +8771,8 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
         );
     }
     if shown.len() == 0 {
-        println("hotspot: no matching functions found (pass --std to include std/ffi)");
-        return;
+        out.push_str("hotspot: no matching functions found (pass --std to include std/ffi)\n");
+        return out;
     }
 
     if !opts.suggest_only {
@@ -8777,7 +8804,7 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
             incl_w = 18;
         }
 
-        println("");
+        out.push_byte(b'\n');
         let mut hdr = String::new();
         push_padded_left(&mut hdr, "#", 3);
         hdr.push_str("  ");
@@ -8803,7 +8830,8 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
         hdr.push_str("  ");
         push_padded_right(&mut hdr, "Function", fn_w);
         hdr.push_str("  Location");
-        println("{}", hdr.as_str());
+        out.push_string(&hdr);
+        out.push_byte(b'\n');
 
         let mut rule = String::with_capacity(hdr.len() + 12);
         let rlen = if hdr.len() + 12 < 104 {
@@ -8814,7 +8842,8 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
         for _ri in 0..rlen {
             rule.push_byte(b'-');
         }
-        println("{}", rule.as_str());
+        out.push_string(&rule);
+        out.push_byte(b'\n');
 
         for idx in 0..shown.len() {
             let fi = shown[idx];
@@ -8869,7 +8898,8 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
             if flags.len() != 0 {
                 row.format_into("  [{}]", flags.as_str());
             }
-            println("{}", row.as_str());
+            out.push_string(&row);
+            out.push_byte(b'\n');
         }
 
         // Hot Call Chains: compact caller/callee context for the top functions.
@@ -8936,8 +8966,7 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
                 continue;
             }
             if !printed_links {
-                println("");
-                println("Hot Call Chains:");
+                out.push_str("\nHot Call Chains:\n");
                 printed_links = true;
             }
             if opts.verbose {
@@ -8949,8 +8978,8 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
                     } else {
                         f.rt_incl_ops
                     };
-                    println(
-                        "  {}. {} ({}:{})  self={} [{}]  incl={} [{}]  rt: {}% / {}%",
+                    out.format_into(
+                        "  {}. {} ({}:{})  self={} [{}]  incl={} [{}]  rt: {}% / {}%\n",
                         idx + 1,
                         f.name.as_str(),
                         f.file.as_str(),
@@ -8963,8 +8992,8 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
                         format_pct_tenths(incl_capped, pct_denom).as_str(),
                     );
                 } else {
-                    println(
-                        "  {}. {} ({}:{})  self={} [{}]  incl={} [{}]",
+                    out.format_into(
+                        "  {}. {} ({}:{})  self={} [{}]  incl={} [{}]\n",
                         idx + 1,
                         f.name.as_str(),
                         f.file.as_str(),
@@ -8981,8 +9010,8 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
                 } else {
                     f.rt_incl_ops
                 };
-                println(
-                    "  {}. {}  {}:{}  self={} ({}%)  incl={} ({}%)",
+                out.format_into(
+                    "  {}. {}  {}:{}  self={} ({}%)  incl={} ({}%)\n",
                     idx + 1,
                     f.name.as_str(),
                     f.file.as_str(),
@@ -8993,8 +9022,8 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
                     format_pct_tenths(incl_capped, pct_denom).as_str(),
                 );
             } else {
-                println(
-                    "  {}. {}  {}:{}  self={}  incl={}",
+                out.format_into(
+                    "  {}. {}  {}:{}  self={}  incl={}\n",
                     idx + 1,
                     f.name.as_str(),
                     f.file.as_str(),
@@ -9007,17 +9036,17 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
                 let hex = format_count_compact(f.rt_hottest_execs);
                 if rep.is_sample {
                     let off_hex = format_hex_u64(f.rt_hot_pc_off);
-                    println("     hot pc @ +0x{} ({} samples)", off_hex.as_str(), hex.as_str());
+                    out.format_into("     hot pc @ +0x{} ({} samples)\n", off_hex.as_str(), hex.as_str());
                 } else if f.rt_obs_max_trips > 0 {
                     let htr = format_count_compact(f.rt_obs_max_trips);
-                    println(
-                        "     hot block @ L{} ({} execs, ~{} trips/loop)",
+                    out.format_into(
+                        "     hot block @ L{} ({} execs, ~{} trips/loop)\n",
                         f.rt_hottest_line,
                         hex.as_str(),
                         htr.as_str(),
                     );
                 } else {
-                    println("     hot block @ L{} ({} execs)", f.rt_hottest_line, hex.as_str());
+                    out.format_into("     hot block @ L{} ({} execs)\n", f.rt_hottest_line, hex.as_str());
                 }
             }
             let edge_unit = if rep.is_sample {
@@ -9030,8 +9059,8 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
                 let caller = rep.fns.at(e.caller);
                 if rep.has_runtime && e.runtime_calls > 0 {
                     let rc = format_count_compact(e.runtime_calls);
-                    println(
-                        "     <- {} @ {}:{}  loop(d={}), {} {}",
+                    out.format_into(
+                        "     <- {} @ {}:{}  loop(d={}), {} {}\n",
                         caller.name.as_str(),
                         caller.file.as_str(),
                         e.line,
@@ -9040,8 +9069,8 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
                         edge_unit,
                     );
                 } else {
-                    println(
-                        "     <- {} @ {}:{}  loop(d={})",
+                    out.format_into(
+                        "     <- {} @ {}:{}  loop(d={})\n",
                         caller.name.as_str(),
                         caller.file.as_str(),
                         e.line,
@@ -9055,8 +9084,8 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
                 let amp = e.site_mult.mul_interproc(&callee.incl_poly);
                 if rep.has_runtime && e.runtime_calls > 0 {
                     let rc = format_count_compact(e.runtime_calls);
-                    println(
-                        "     -> {} @ L{}  {} * {} = {}  ({} {})",
+                    out.format_into(
+                        "     -> {} @ L{}  {} * {} = {}  ({} {})\n",
                         callee.name.as_str(),
                         e.line,
                         e.site_mult.format_big_o().as_str(),
@@ -9066,8 +9095,8 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
                         edge_unit,
                     );
                 } else {
-                    println(
-                        "     -> {} @ L{}  {} * {} = {}",
+                    out.format_into(
+                        "     -> {} @ L{}  {} * {} = {}\n",
                         callee.name.as_str(),
                         e.line,
                         e.site_mult.format_big_o().as_str(),
@@ -9098,16 +9127,15 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
                     break;
                 }
                 if ext_shown == 0 {
-                    println("");
-                    println("External / Runtime Hotspots:");
+                    out.push_str("\nExternal / Runtime Hotspots:\n");
                 }
                 let pct = format("{}%", format_pct_tenths(ex.self_samples, rep.total_samples).as_str());
                 let sc = format_count_compact(ex.self_samples);
                 let ic = format_count_compact(ex.incl_samples);
                 let mut erow = String::from_str("  ");
                 push_padded_left(&mut erow, &pct, 6);
-                erow.format_into("  ({} self, {} incl)  {}", sc.as_str(), ic.as_str(), ex.name.as_str());
-                println("{}", erow.as_str());
+                erow.format_into("  ({} self, {} incl)  {}\n", sc.as_str(), ic.as_str(), ex.name.as_str());
+                out.push_string(&erow);
                 ext_shown += 1;
             }
         }
@@ -9125,11 +9153,11 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
             } else {
                 8usize
             };
-            println("");
+            out.push_byte(b'\n');
             if acap < rep.alerts.len() {
-                println("Alerts (showing {} of {}):", acap, rep.alerts.len());
+                out.format_into("Alerts (showing {} of {}):\n", acap, rep.alerts.len());
             } else {
-                println("Alerts ({}):", rep.alerts.len());
+                out.format_into("Alerts ({}):\n", rep.alerts.len());
             }
             let alert_unit = if rep.is_sample {
                 "samples"
@@ -9140,8 +9168,8 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
                 let al = rep.alerts.at(ai);
                 if rep.has_runtime && al.runtime_calls > 0 {
                     let rc = format_count_compact(al.runtime_calls);
-                    println(
-                        "  [{}] {}:{}  {} ({} {})",
+                    out.format_into(
+                        "  [{}] {}:{}  {} ({} {})\n",
                         al.kind,
                         al.file.as_str(),
                         al.line,
@@ -9150,39 +9178,55 @@ pub(package) fn print_report(rep: &HotspotReport, opts: &HotspotOpts) {
                         alert_unit,
                     );
                 } else {
-                    println("  [{}] {}:{}  {}", al.kind, al.file.as_str(), al.line, al.detail.as_str());
+                    out.format_into("  [{}] {}:{}  {}\n", al.kind, al.file.as_str(), al.line, al.detail.as_str());
                 }
             }
         }
     }
 
     // Complexity-Lowering Rewrite Suggestions
-    if rep.suggestions.len() != 0 {
+    if shown_sugs.len() != 0 {
         let def_cap = if opts.verbose {
             25usize
         } else {
             10usize
         };
-        let scap = if opts.top != 0 && opts.top < rep.suggestions.len() {
-            opts.top
-        } else if rep.suggestions.len() < def_cap {
-            rep.suggestions.len()
+        let scap = if opts.top_explicit {
+            if opts.top == 0 || opts.top > shown_sugs.len() {
+                shown_sugs.len()
+            } else {
+                opts.top
+            }
+        } else if shown_sugs.len() < def_cap {
+            shown_sugs.len()
         } else {
             def_cap
         };
-        println("");
-        if scap < rep.suggestions.len() {
-            println("Rewrite Suggestions (showing {} of {}):", scap, rep.suggestions.len());
+        out.push_byte(b'\n');
+        if scap < shown_sugs.len() {
+            out.format_into("Rewrite Suggestions (showing {} of {}):\n", scap, shown_sugs.len());
         } else {
-            println("Rewrite Suggestions ({}):", rep.suggestions.len());
+            out.format_into("Rewrite Suggestions ({}):\n", shown_sugs.len());
         }
         for si in 0..scap {
-            println("");
-            print_rusty_suggestion(rep, rep.suggestions.at(si), opts);
+            out.push_byte(b'\n');
+            render_rusty_suggestion(&mut out, rep, rep.suggestions.at(shown_sugs[si]), opts);
         }
+        if hidden_cold > 0 {
+            out.format_into(
+                "\nnote: {} additional rewrite suggestions in unsampled/cold functions (pass --cold to include)\n",
+                hidden_cold,
+            );
+        }
+    } else if hidden_cold > 0 {
+        out.format_into(
+            "\nhotspot: 0 rewrite suggestions in sampled functions ({} in unsampled/cold functions; pass --cold to include)\n",
+            hidden_cold,
+        );
     } else if opts.suggest_only {
-        println("hotspot: no complexity-lowering rewrites found");
+        out.push_str("hotspot: no complexity-lowering rewrites found\n");
     }
+    return out;
 }
 
 const fn u32_digits(n: u32) usize {
@@ -9228,7 +9272,7 @@ fn push_caret_indent(out: &mut String, src_line: str, col_0: usize) {
     }
 }
 
-fn print_rusty_suggestion(rep: &HotspotReport, sg: &RewriteSuggestion, opts: &HotspotOpts) {
+fn render_rusty_suggestion(out: &mut String, rep: &HotspotReport, sg: &RewriteSuggestion, opts: &HotspotOpts) {
     let sev = if sg.reduction == "order" {
         "warning"
     } else {
@@ -9260,26 +9304,25 @@ fn print_rusty_suggestion(rep: &HotspotReport, sg: &RewriteSuggestion, opts: &Ho
     let mut gbar = String::with_capacity(gw + 2);
     push_spaces(&mut gbar, gw + 1);
 
-    println("{}[{}]: {}", sev, sg.kind, sg.summary.as_str());
+    out.format_into("{}[{}]: {}\n", sev, sg.kind, sg.summary.as_str());
     let col_show = if sg.col != 0 {
         sg.col
     } else {
         1u32
     };
-    println("{}--> {}:{}:{}", pad.as_str(), sg.file.as_str(), sg.line, col_show);
+    out.format_into("{}--> {}:{}:{}\n", pad.as_str(), sg.file.as_str(), sg.line, col_show);
 
     let has_loop_ctx = sg.loop_src_line.len() != 0 && sg.loop_line != 0 && sg.loop_line != sg.line;
     let has_src = sg.src_line.len() != 0;
     if has_loop_ctx || has_src {
-        println("{}|", gbar.as_str());
+        out.format_into("{}|\n", gbar.as_str());
     }
 
     if has_loop_ctx {
-        let mut row = String::new();
-        push_gutter_num(&mut row, sg.loop_line, gw);
-        row.push_str(" | ");
-        row.push_str(&sg.loop_src_line);
-        println("{}", row.as_str());
+        push_gutter_num(out, sg.loop_line, gw);
+        out.push_str(" | ");
+        out.push_str(&sg.loop_src_line);
+        out.push_byte(b'\n');
 
         let lstr = sg.loop_src_line.as_str();
         let mut ls: usize = 0;
@@ -9295,29 +9338,27 @@ fn print_rusty_suggestion(rep: &HotspotReport, sg: &RewriteSuggestion, opts: &Ho
         } else {
             1usize
         };
-        let mut urow = String::new();
-        urow.push_str(&gbar);
-        urow.push_str("| ");
-        push_caret_indent(&mut urow, lstr, ls);
+        out.push_str(&gbar);
+        out.push_str("| ");
+        push_caret_indent(out, lstr, ls);
         for _ in 0..ulen {
-            urow.push_byte(b'-');
+            out.push_byte(b'-');
         }
         if sg.loop_label.len() != 0 {
-            urow.push_byte(b' ');
-            urow.push_str(&sg.loop_label);
+            out.push_byte(b' ');
+            out.push_str(&sg.loop_label);
         }
-        println("{}", urow.as_str());
+        out.push_byte(b'\n');
         if has_src && (sg.line > sg.loop_line + 1 || sg.loop_line > sg.line + 1) {
-            println("...");
+            out.push_str("...\n");
         }
     }
 
     if has_src {
-        let mut row = String::new();
-        push_gutter_num(&mut row, sg.line, gw);
-        row.push_str(" | ");
-        row.push_str(&sg.src_line);
-        println("{}", row.as_str());
+        push_gutter_num(out, sg.line, gw);
+        out.push_str(" | ");
+        out.push_str(&sg.src_line);
+        out.push_byte(b'\n');
 
         let col0 = if sg.col > 0 {
             (sg.col - 1) as usize
@@ -9329,22 +9370,21 @@ fn print_rusty_suggestion(rep: &HotspotReport, sg: &RewriteSuggestion, opts: &Ho
         } else {
             1usize
         };
-        let mut crow = String::new();
-        crow.push_str(&gbar);
-        crow.push_str("| ");
-        push_caret_indent(&mut crow, &sg.src_line, col0);
+        out.push_str(&gbar);
+        out.push_str("| ");
+        push_caret_indent(out, &sg.src_line, col0);
         for _ in 0..slen {
-            crow.push_byte(b'^');
+            out.push_byte(b'^');
         }
         if sg.primary_label.len() != 0 {
-            crow.push_byte(b' ');
-            crow.push_str(&sg.primary_label);
+            out.push_byte(b' ');
+            out.push_str(&sg.primary_label);
         }
-        println("{}", crow.as_str());
+        out.push_byte(b'\n');
     }
 
     if has_loop_ctx || has_src {
-        println("{}|", gbar.as_str());
+        out.format_into("{}|\n", gbar.as_str());
     }
 
     let f = rep.fns.at(sg.fn_idx);
@@ -9365,8 +9405,8 @@ fn print_rusty_suggestion(rep: &HotspotReport, sg: &RewriteSuggestion, opts: &Ho
             "execs"
         };
         let rx = format_count_compact(sg.runtime_execs);
-        println(
-            "{}= note: in `{}` [{}, {}, {}{}, {} {}]",
+        out.format_into(
+            "{}= note: in `{}` [{}, {}, {}{}, {} {}]\n",
             gbar.as_str(),
             f.name.as_str(),
             sg.reduction,
@@ -9377,8 +9417,8 @@ fn print_rusty_suggestion(rep: &HotspotReport, sg: &RewriteSuggestion, opts: &Ho
             sug_unit,
         );
     } else {
-        println(
-            "{}= note: in `{}` [{}, {}, {}{}]",
+        out.format_into(
+            "{}= note: in `{}` [{}, {}, {}{}]\n",
             gbar.as_str(),
             f.name.as_str(),
             sg.reduction,
@@ -9388,16 +9428,21 @@ fn print_rusty_suggestion(rep: &HotspotReport, sg: &RewriteSuggestion, opts: &Ho
         );
     }
     if opts.verbose {
-        println("{}= note: polynomial: {} -> {}", gbar.as_str(), sg.before_full.as_str(), sg.after_full.as_str());
+        out.format_into(
+            "{}= note: polynomial: {} -> {}\n",
+            gbar.as_str(),
+            sg.before_full.as_str(),
+            sg.after_full.as_str(),
+        );
     }
-    println("{}= help: {}", gbar.as_str(), sg.rewrite.as_str());
+    out.format_into("{}= help: {}\n", gbar.as_str(), sg.rewrite.as_str());
 
     if sg.diff_lines.len() != 0 {
-        println("{}|", gbar.as_str());
+        out.format_into("{}|\n", gbar.as_str());
         for di in 0..sg.diff_lines.len() {
             let dl = sg.diff_lines.at(di).as_str();
             if dl == "..." {
-                println("...");
+                out.push_str("...\n");
                 continue;
             }
             let mut p: usize = 0;
@@ -9409,27 +9454,28 @@ fn print_rusty_suggestion(rep: &HotspotReport, sg: &RewriteSuggestion, opts: &Ho
             if p > 0 && p < dl.len() {
                 let op = dl.byte_at(p);
                 let body = dl.slice(p + 1, dl.len());
-                let mut drow = String::new();
-                push_gutter_num(&mut drow, ln, gw);
-                drow.push_byte(b' ');
-                drow.push_byte(op);
-                drow.push_byte(b' ');
-                drow.push_str(body);
-                println("{}", drow.as_str());
+                push_gutter_num(out, ln, gw);
+                out.push_byte(b' ');
+                out.push_byte(op);
+                out.push_byte(b' ');
+                out.push_str(body);
+                out.push_byte(b'\n');
             }
         }
-        println("{}|", gbar.as_str());
+        out.format_into("{}|\n", gbar.as_str());
     }
 }
 
-fn print_json(
+fn render_json(
     rep: &HotspotReport,
     shown: &Vector<usize>,
+    shown_sugs: &Vector<usize>,
+    hidden_cold: usize,
     total_visible: usize,
     vis_rt_ops: u64,
     pct_denom: u64,
     opts: &HotspotOpts,
-) {
+) String {
     let mut out = String::new();
     out.push_str("{\"schema_version\":1,\"mode\":");
     push_json_escaped(
@@ -9663,12 +9709,14 @@ fn print_json(
         out.push_u64(al.runtime_calls);
         out.push_byte(b'}');
     }
-    out.push_str("],\"suggestions\":[");
-    for si in 0..rep.suggestions.len() {
+    out.push_str("],\"hidden_cold_suggestions\":");
+    out.push_u64(hidden_cold as u64);
+    out.push_str(",\"suggestions\":[");
+    for si in 0..shown_sugs.len() {
         if si != 0 {
             out.push_byte(b',');
         }
-        let sg = rep.suggestions.at(si);
+        let sg = rep.suggestions.at(shown_sugs[si]);
         out.push_str("{\"kind\":");
         push_json_escaped(&mut out, sg.kind);
         out.push_str(",\"reduction\":");
@@ -9702,7 +9750,7 @@ fn print_json(
         out.push_byte(b'}');
     }
     out.push_str("]}\n");
-    print("{}", out.as_str());
+    return out;
 }
 
 /// Read a `SC_BLOCK_PROFILE` file into a String, returning None on I/O failure.
