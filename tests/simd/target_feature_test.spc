@@ -192,7 +192,7 @@ fn x86_levels_and_c_flags() {
     assert(!cf::apply("x86-64-v9", 2, 0, true, &mut s, &mut err), "an unknown level");
     assert_eq(
         err.as_str(),
-        "unknown target CPU 'x86-64-v9'; the x86_64 levels are: x86-64, x86-64-v2, x86-64-v2+, x86-64-v3, x86-64-v3+, x86-64-v4, x86-64-v4+",
+        "unknown target CPU 'x86-64-v9'; valid values are: native, x86-64, x86-64-v2, x86-64-v2+, x86-64-v3, x86-64-v3+, x86-64-v4, x86-64-v4+",
     );
     let mut a = tgt::baseline(2, 1);
     assert(cf::apply("x86-64-v3", 2, 1, false, &mut a, &mut err) && cf::count(a) == 1, "a lenient list skips it");
@@ -652,4 +652,30 @@ fn register_types_in_inferred_storage() {
         "extern \"C\" \"stdint.h\" {\n    @value(8, 8)\n    pub type int64_t;\n}\n@noinline\nfn two(a: int64_t) (int64_t, int64_t) {\n    return (a, a);\n}\nfn main() i32 {\n    return 0;\n}\n",
         "`int64_t` is a register type; store it through `Simd<T, N>`",
     );
+}
+
+@test
+fn native_cpu_level_and_dispatch_guard() {
+    let mut err = String::new();
+    let mut s = cf::CpuFeatureSet { w: [0, 0] };
+    // Native on wasm32 (not host arch) fails under strict mode and succeeds as a no-op under lenient mode.
+    assert(!cf::level("native", 2, true, &mut s, &mut err), "strict cross native fails");
+    assert(err.contains("requires the host instruction set"), err.as_str());
+    err.truncate(0);
+    assert(cf::level("native", 2, false, &mut s, &mut err), "lenient cross native skips");
+    // Native is rejected by `--simd-dispatch`.
+    assert(!cf::dispatch_ok("native", &mut err), "dispatch rejects native");
+    assert(err.contains("not a fixed x86-64 dispatch level"), err.as_str());
+    // Native on the host arch succeeds and enables at least the host baseline (SSE2 on x86_64 or NEON on aarch64).
+    err.truncate(0);
+    let mut hs = cf::CpuFeatureSet { w: [0, 0] };
+    let host_is_x64 = cf::level("native", 0, true, &mut hs, &mut err);
+    if host_is_x64 {
+        assert(cf::has(hs, cf::F_SSE2), "x86_64 native has SSE2");
+    } else {
+        err.truncate(0);
+        let mut ha = cf::CpuFeatureSet { w: [0, 0] };
+        assert(cf::level("native", 1, true, &mut ha, &mut err), err.as_str());
+        assert(cf::has(ha, cf::F_NEON), "aarch64 native has NEON");
+    }
 }

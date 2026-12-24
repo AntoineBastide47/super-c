@@ -2849,6 +2849,8 @@ extend CommonOpts {
             self.target_cpu = String::from_str(arg[13..]);
         } else if arg.starts_with("-march=") {
             self.target_cpu = String::from_str(arg[7..]);
+        } else if arg.starts_with("-mcpu=") {
+            self.target_cpu = String::from_str(arg[6..]);
         } else if arg.starts_with("--simd-width=") {
             self.simd_width = pick(arg[13..] == "512", 512u32, pick(arg[13..] == "256", 256u32, 0));
             self.bad = self.bad || self.simd_width == 0;
@@ -3031,8 +3033,8 @@ OPTIONS:
     --target=T             target: windows|macos|linux|ios|android|wasm
     --arch=A               instruction set: x86_64|aarch64|wasm32 (default: the target's)
     --target-feature=L     CPU features: +name enables, -name disables (wasm32: simd128, relaxed-simd)
-    --target-cpu=C         x86_64 level whose features come first: x86-64, x86-64-v2[+], x86-64-v3[+], x86-64-v4[+]
-    -march=C               the same as --target-cpu=C
+    --target-cpu=C         CPU level whose features come first: native, or x86-64, x86-64-v2[+], x86-64-v3[+], x86-64-v4[+]
+    -march=C, -mcpu=C      the same as --target-cpu=C
     --simd-width=W         vector width the planner prefers on AVX-512: 256 (default) or 512
     --simd-dispatch=L      x86_64: override run-time copies' levels L (comma-separated x86-64-v2..v4+;
                            default x86-64-v2,x86-64-v3,x86-64-v4+ at opt-level 2+), or off

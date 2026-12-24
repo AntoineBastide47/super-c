@@ -745,6 +745,34 @@ const fn load_field_range(b: &Body, t: Inst) Option<Range> {
     return None;
 }
 
+// Match `Body.refs` (`REF_INNER | REF_BYTES`) slice length load at offset `sizeof(usize)`.
+const fn load_view_len_range(b: &Body, t: Inst) Option<Range> {
+    if b.refs.len() == 0 || t.op != O_LOAD || (t.aux & MEM_VOLATILE) != 0 {
+        return None;
+    }
+    if !(t.ty == T_I64 && t.c == 8 || t.ty == T_I32 && t.c == 4) {
+        return None;
+    }
+    if t.a == VNONE || (t.a & (VPARAM | VFLAG)) != VPARAM {
+        return None;
+    }
+    let e0 = b.blocks[0];
+    let q = t.a & ~VPARAM;
+    if q < e0.param_start || q >= e0.param_start + e0.param_len as u32 {
+        return None;
+    }
+    let pk = (q - e0.param_start) as usize;
+    if pk >= b.refs.len() || (b.refs[pk] & REF_INNER) == 0 || (b.refs[pk] & REF_BYTES) == 0 {
+        return None;
+    }
+    let elem = (b.refs[pk] & REF_BYTES) as u64;
+    let isize_max = mask_of(type_bits(t.ty, 8)) >> 1;
+    let mut r = r_top(t.ty);
+    r.ulo = 0;
+    r.uhi = isize_max / elem;
+    return Some(r_tighten(t.ty, r));
+}
+
 // Per-block refinement record (`val` tightened to `rng` from instruction `at_inst` onward in `blk`,
 // and in all blocks strictly dominated by `blk`). `at_inst == 0` for block-entry branch refinements.
 @derive(Copy)
@@ -1088,10 +1116,20 @@ extend Narrow {
             if (t.aux & MEM_BOOL) != 0 {
                 return Range { known: true, u_ok: true, s_ok: true, ulo: 0, uhi: 1, slo: 0, shi: 1 };
             }
-            if let Some(fr) = load_field_range(b, t) {
-                return fr;
+            let mut r = r_top(ty);
+            if (t.aux & MEM_RANGE) != 0 && ty != T_I128 {
+                let mut mr = r_top(ty);
+                mr.ulo = 0;
+                mr.uhi = (t.b as u64).min(mask_of(w));
+                r = r_meet(ty, r, r_tighten(ty, mr));
             }
-            return r_top(ty);
+            if let Some(fr) = load_field_range(b, t) {
+                r = r_meet(ty, r, fr);
+            }
+            if let Some(vr) = load_view_len_range(b, t) {
+                r = r_meet(ty, r, vr);
+            }
+            return r;
         }
         if t.op == O_CALL {
             if t.a as usize < has_csum.len() && has_csum[t.a as usize] {

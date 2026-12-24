@@ -1166,7 +1166,9 @@ fn write_exports(p: &loader::Package, gen: str) bool {
     let mut out = String::new();
     for m in 0..p.modules.len() {
         let md = &p.modules[m];
-        if !md.has_ast || md.prelude || md.path.as_str().starts_with("std::") {
+        if !md.has_ast || md.prelude || md.pkg == loader::PKG_STD || md.pkg == loader::PKG_FFI || md.path.as_str().starts_with(
+            "std::",
+        ) {
             continue;
         }
         let a = p.modules[m].ast.get_ref();

@@ -25173,3 +25173,570 @@ b0(v0: i32):
         same_as(&b, &a32, "drive", args);
     }
 }
+
+// `prove_nofull`: counted `Vector::push` loops after `with_capacity(n)` or `reserve(n)` delete the
+// in-loop `len == cap` grow branch (unblocking vectorization); insufficient capacity keeps the check.
+@test
+fn nofull_vector_push_eliminates_grow_branch() {
+    let src = M"(lir ptr 8
+sym @Vector__u64__grow_for fn global
+sym @push_with_cap fn global
+fn @push_with_cap
+  sig (ptr, ptr, i64) -> i64
+  ref p0 24 noalias
+  ref p1 8 noalias readonly
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = icmp.ne v2, v3
+  br v5, b1, b6(v3)
+b1:
+  v6 = load.ptr v0 align 3 tbaa 8
+  jmp b2(v3, v3, v2, v6)
+b2(v7: i64, v8: i64, v9: i64, v10: ptr):
+  v11 = icmp.eq v8, v9
+  br v11, b4, b3(v9, v10)
+b3(v12: i64, v13: ptr):
+  v14 = ptradd v1, v7 * 8 inbounds
+  v15 = load.i64 v14 align 3 tbaa 4
+  v16 = ptradd v13, v8 * 8 inbounds
+  store v15, v16 align 3 tbaa 4
+  v17 = add.nuw.i64 v8, v4
+  v18 = add.i64 v7, v4
+  v19 = icmp.ult v18, v2
+  br v19, b2(v18, v17, v12, v13), b5
+b4: cold unlikely
+  store v8, v0+8 align 3 tbaa 4
+  call @Vector__u64__grow_for(v0, v4) : (ptr, i64) -> void
+  v20 = load.i64 v0+16 align 3 tbaa 4
+  v21 = load.ptr v0 align 3 tbaa 8
+  jmp b3(v20, v21)
+b5:
+  store v17, v0+8 align 3 tbaa 4
+  jmp b6(v17)
+b6(v22: i64):
+  ret v22
+
+sym @push_after_reserve fn global
+fn @push_after_reserve
+  sig (ptr, ptr, i64) -> i64
+  ref p0 24 noalias
+  ref p1 8 noalias readonly
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = load.i64 v0+16 align 3 tbaa 4
+  v6 = load.i64 v0+8 align 3 tbaa 4
+  v7 = sub.i64 v5, v6
+  v8 = icmp.ugt v2, v7
+  br v8, b1, b2
+b1: unlikely
+  call @Vector__u64__grow_for(v0, v2) : (ptr, i64) -> void
+  jmp b2
+b2:
+  v9 = icmp.ne v2, v3
+  br v9, b3, b8(v3)
+b3:
+  v10 = load.i64 v0+8 align 3 tbaa 4
+  v11 = load.i64 v0+16 align 3 tbaa 4
+  v12 = load.ptr v0 align 3 tbaa 8
+  jmp b4(v3, v10, v11, v12)
+b4(v13: i64, v14: i64, v15: i64, v16: ptr):
+  v17 = icmp.eq v14, v15
+  br v17, b6, b5(v15, v16)
+b5(v18: i64, v19: ptr):
+  v20 = ptradd v1, v13 * 8 inbounds
+  v21 = load.i64 v20 align 3 tbaa 4
+  v22 = ptradd v19, v14 * 8 inbounds
+  store v21, v22 align 3 tbaa 4
+  v23 = add.nuw.i64 v14, v4
+  v24 = add.i64 v13, v4
+  v25 = icmp.ult v24, v2
+  br v25, b4(v24, v23, v18, v19), b7
+b6: cold unlikely
+  store v14, v0+8 align 3 tbaa 4
+  call @Vector__u64__grow_for(v0, v4) : (ptr, i64) -> void
+  v26 = load.i64 v0+16 align 3 tbaa 4
+  v27 = load.ptr v0 align 3 tbaa 8
+  jmp b5(v26, v27)
+b7:
+  store v23, v0+8 align 3 tbaa 4
+  jmp b8(v23)
+b8(v28: i64):
+  ret v28
+
+sym @push_insufficient_cap fn global
+fn @push_insufficient_cap
+  sig (ptr, ptr, i64) -> i64
+  ref p0 24 noalias
+  ref p1 8 noalias readonly
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = icmp.ne v2, v3
+  br v5, b1, b6(v3)
+b1:
+  v6 = load.i64 v0+8 align 3 tbaa 4
+  v7 = load.i64 v0+16 align 3 tbaa 4
+  v8 = load.ptr v0 align 3 tbaa 8
+  jmp b2(v3, v6, v7, v8)
+b2(v9: i64, v10: i64, v11: i64, v12: ptr):
+  v13 = icmp.eq v10, v11
+  br v13, b4, b3(v11, v12)
+b3(v14: i64, v15: ptr):
+  v16 = ptradd v1, v9 * 8 inbounds
+  v17 = load.i64 v16 align 3 tbaa 4
+  v18 = ptradd v15, v10 * 8 inbounds
+  store v17, v18 align 3 tbaa 4
+  v19 = add.nuw.i64 v10, v4
+  v20 = add.i64 v9, v4
+  v21 = icmp.ult v20, v2
+  br v21, b2(v20, v19, v14, v15), b5
+b4: cold unlikely
+  store v10, v0+8 align 3 tbaa 4
+  call @Vector__u64__grow_for(v0, v4) : (ptr, i64) -> void
+  v22 = load.i64 v0+16 align 3 tbaa 4
+  v23 = load.ptr v0 align 3 tbaa 8
+  jmp b3(v22, v23)
+b5:
+  store v19, v0+8 align 3 tbaa 4
+  jmp b6(v19)
+b6(v24: i64):
+  ret v24
+)";
+    let (_, after) = optimized_for(src, VECTOR, 16, VOPS_ALL);
+    let tw = text_of(&after, "push_with_cap");
+    assert(!tw.contains("grow_for"), tw.as_str());
+    let tr = text_of(&after, "push_after_reserve");
+    // Only the preheader `reserve` grow_for remains; the in-loop `grow_for` is gone.
+    let first = tr.as_str().find("grow_for");
+    assert(first >= 0, tr.as_str());
+    let rest = tr.as_str().slice((first + 8) as usize, tr.len());
+    assert(!rest.contains("grow_for"), tr.as_str());
+    // Negative case: no preheader capacity proof -> in-loop `grow_for` must stay!
+    let tn = text_of(&after, "push_insufficient_cap");
+    assert(tn.contains("grow_for"), tn.as_str());
+}
+
+@test
+fn hoist_div_reciprocal_u32_and_u64() {
+    let src = M"(lir ptr 8
+sym @sum_divmod_u32 fn global
+fn @sum_divmod_u32
+  sig (i32, i32, i32) -> i32
+b0(v0: i32, v1: i32, v2: i32):
+  v3 = iconst.i32 0
+  v4 = iconst.i32 1
+  v5 = iconst.i32 1664525
+  v6 = iconst.i32 1013904223
+  jmp b1(v3, v0, v3)
+b1(v7: i32, v8: i32, v9: i32):
+  v10 = icmp.ult v7, v1
+  br v10, b2, b3
+b2:
+  v11 = mul.i32 v8, v5
+  v12 = add.i32 v11, v6
+  v13 = udiv.i32 v12, v2
+  v14 = urem.i32 v12, v2
+  v15 = add.i32 v9, v13
+  v16 = add.i32 v15, v14
+  v17 = add.i32 v7, v4
+  jmp b1(v17, v12, v16)
+b3:
+  ret v9
+
+sym @sum_divmod_u64 fn global
+fn @sum_divmod_u64
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i64 6364136223846793005
+  v6 = iconst.i64 1442695040888963407
+  jmp b1(v3, v0, v3)
+b1(v7: i64, v8: i64, v9: i64):
+  v10 = icmp.ult v7, v1
+  br v10, b2, b3
+b2:
+  v11 = mul.i64 v8, v5
+  v12 = add.i64 v11, v6
+  v13 = udiv.i64 v12, v2
+  v14 = urem.i64 v12, v2
+  v15 = add.i64 v9, v13
+  v16 = add.i64 v15, v14
+  v17 = add.i64 v7, v4
+  jmp b1(v17, v12, v16)
+b3:
+  ret v9
+
+sym @const_trips_u64 fn global
+fn @const_trips_u64
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = iconst.i64 16
+  v5 = iconst.i64 6364136223846793005
+  v6 = icmp.eq v1, v2
+  br v6, b4, b1
+b1:
+  jmp b2(v2, v0, v2)
+b2(v7: i64, v8: i64, v9: i64):
+  v10 = mul.i64 v8, v5
+  v11 = add.i64 v10, v3
+  v12 = udiv.i64 v11, v1
+  v13 = add.i64 v9, v12
+  v14 = add.i64 v7, v3
+  v15 = icmp.ult v14, v4
+  br v15, b2(v14, v11, v13), b3
+b3:
+  ret v13
+b4: cold
+  ret v2
+
+sym @short_trips_u64 fn global
+fn @short_trips_u64
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = iconst.i64 4
+  v5 = iconst.i64 6364136223846793005
+  v6 = icmp.eq v1, v2
+  br v6, b4, b1
+b1:
+  jmp b2(v2, v0, v2)
+b2(v7: i64, v8: i64, v9: i64):
+  v10 = mul.i64 v8, v5
+  v11 = add.i64 v10, v3
+  v12 = udiv.i64 v11, v1
+  v13 = add.i64 v9, v12
+  v14 = add.i64 v7, v3
+  v15 = icmp.ult v14, v4
+  br v15, b2(v14, v11, v13), b3
+b3:
+  ret v13
+b4: cold
+  ret v2
+)";
+    let (before, after) = optimized_for(src, VECTOR, 16, VOPS_ALL);
+    let t32 = text_of(&after, "sum_divmod_u32");
+    assert(t32.contains("mulhu.i32"), t32.as_str());
+    let t64 = text_of(&after, "sum_divmod_u64");
+    assert(t64.contains("mulhu.i64"), t64.as_str());
+    let tc = text_of(&after, "const_trips_u64");
+    assert(tc.contains("mulhu.i64"), tc.as_str());
+    let ts = text_of(&after, "short_trips_u64");
+    assert(!ts.contains("mulhu.i64"), ts.as_str());
+    // Exhaustive semantic equivalence on edge divisors and trip counts for u32.
+    let divs32: []u64 = [1, 2, 3, 5, 7, 10, 255, 0x80000000u64, 0x80000001u64];
+    let trips: []u64 = [0, 1, 7, 8, 17];
+    for di in 0..divs32.len() {
+        for ti in 0..trips.len() {
+            let args: []u64 = [0xFFFFFFFFu64, trips[ti], divs32[di]];
+            same_as(&before, &after, "sum_divmod_u32", args);
+        }
+    }
+    let max32_args: []u64 = [0xFFFFFFFEu64, 16, 0xFFFFFFFFu64];
+    same_as(&before, &after, "sum_divmod_u32", max32_args);
+    // Exhaustive semantic equivalence on edge divisors and trip counts for u64.
+    let divs64: []u64 = [
+        1,
+        2,
+        3,
+        5,
+        7,
+        10,
+        255,
+        0xFFFFFFFFu64,
+        0x100000000u64,
+        0x8000000000000000u64,
+        0x8000000000000001u64,
+        0xFFFFFFFFFFFFFFFFu64,
+    ];
+    for di in 0..divs64.len() {
+        for ti in 0..trips.len() {
+            let args: []u64 = [0xFFFFFFFFFFFFFFFEu64, trips[ti], divs64[di]];
+            same_as(&before, &after, "sum_divmod_u64", args);
+        }
+        let cargs: []u64 = [0xFFFFFFFFFFFFFFFEu64, divs64[di]];
+        same_as(&before, &after, "const_trips_u64", cargs);
+        same_as(&before, &after, "short_trips_u64", cargs);
+    }
+    // Zero divisor with 0 trips must not trap; with >= 1 trips must preserve trap.
+    let z0: []u64 = [42, 0, 0];
+    same_as(&before, &after, "sum_divmod_u64", z0);
+    let z1: []u64 = [42, 10, 0];
+    let mut eb = leval::Eval::new(&before);
+    let ob = eb.run(before.find_symbol("sum_divmod_u64"), z1);
+    let mut ea = leval::Eval::new(&after);
+    let oa = ea.run(after.find_symbol("sum_divmod_u64"), z1);
+    assert(ob.kind != leval::EV_OK, "expected before to trap on div-by-zero");
+    assert_eq(ob.kind, oa.kind);
+}
+
+@test
+fn converging_two_pointer_reverse_and_palindrome() {
+    let src = M"(lir ptr 8
+sym @reverse_i32_zero fn global
+fn @reverse_i32_zero
+  sig (ptr, i64) -> void
+  ref p0 4 noalias
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = icmp.ule v1, v3
+  br v4, b4, b1
+b1:
+  v5 = sub.i64 v1, v3
+  jmp b2(v2, v5)
+b2(v6: i64, v7: i64):
+  v8 = icmp.ult v6, v7
+  br v8, b3, b4
+b3:
+  v9 = ptradd v0, v6 * 4
+  v10 = load.i32 v9 align 2
+  v11 = ptradd v0, v7 * 4
+  v12 = load.i32 v11 align 2
+  store v12, v9 align 2
+  store v10, v11 align 2
+  v13 = add.i64 v6, v3
+  v14 = sub.i64 v7, v3
+  jmp b2(v13, v14)
+b4:
+  ret
+
+sym @reverse_i32_subrange fn global
+fn @reverse_i32_subrange
+  sig (ptr, i64, i64) -> void
+  ref p0 4 noalias
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = iconst.i64 1
+  v4 = icmp.ule v2, v1
+  br v4, b4, b1
+b1:
+  v5 = sub.i64 v2, v3
+  jmp b2(v1, v5)
+b2(v6: i64, v7: i64):
+  v8 = icmp.ult v6, v7
+  br v8, b3, b4
+b3:
+  v9 = ptradd v0, v6 * 4
+  v10 = load.i32 v9 align 2
+  v11 = ptradd v0, v7 * 4
+  v12 = load.i32 v11 align 2
+  store v12, v9 align 2
+  store v10, v11 align 2
+  v13 = add.i64 v6, v3
+  v14 = sub.i64 v7, v3
+  jmp b2(v13, v14)
+b4:
+  ret
+
+sym @is_palindrome_u8 fn global
+fn @is_palindrome_u8
+  sig (ptr, i64) -> i64
+  ref p0 1 readonly
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = icmp.ule v1, v3
+  br v4, b5, b1
+b1:
+  v5 = sub.i64 v1, v3
+  jmp b2(v2, v5)
+b2(v6: i64, v7: i64):
+  v8 = icmp.ult v6, v7
+  br v8, b3, b5
+b3:
+  v9 = ptradd v0, v6 * 1
+  v10 = load.i8 v9 align 0
+  v11 = ptradd v0, v7 * 1
+  v12 = load.i8 v11 align 0
+  v13 = icmp.eq v10, v12
+  v14 = add.i64 v6, v3
+  v15 = sub.i64 v7, v3
+  br v13, b2(v14, v15), b4
+b4:
+  ret v2
+b5:
+  ret v3
+
+sym @check_rev_zero fn global
+fn @check_rev_zero
+  sig (i64) -> i64
+  slot s0 size 400 align 2
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  jmp b1(v2)
+b1(v4: i64):
+  v5 = icmp.ult v4, v0
+  br v5, b2, b3
+b2:
+  v6 = trunc.i32 v4
+  v7 = ptradd v1, v4 * 4
+  store v6, v7 align 2
+  v8 = add.i64 v4, v3
+  jmp b1(v8)
+b3:
+  call @reverse_i32_zero(v1, v0) : (ptr, i64) -> void
+  jmp b4(v2, v2)
+b4(v9: i64, v10: i64):
+  v11 = icmp.ult v9, v0
+  br v11, b5, b6
+b5:
+  v12 = ptradd v1, v9 * 4
+  v13 = load.i32 v12 align 2
+  v14 = zext.i64 v13
+  v15 = iconst.i64 131
+  v16 = mul.i64 v10, v15
+  v17 = add.i64 v16, v14
+  v18 = add.i64 v9, v3
+  jmp b4(v18, v17)
+b6:
+  ret v10
+
+sym @check_rev_sub fn global
+fn @check_rev_sub
+  sig (i64, i64, i64) -> i64
+  slot s0 size 400 align 2
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = slotaddr s0
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  jmp b1(v4)
+b1(v6: i64):
+  v7 = icmp.ult v6, v0
+  br v7, b2, b3
+b2:
+  v8 = trunc.i32 v6
+  v9 = ptradd v3, v6 * 4
+  store v8, v9 align 2
+  v10 = add.i64 v6, v5
+  jmp b1(v10)
+b3:
+  call @reverse_i32_subrange(v3, v1, v2) : (ptr, i64, i64) -> void
+  jmp b4(v4, v4)
+b4(v11: i64, v12: i64):
+  v13 = icmp.ult v11, v0
+  br v13, b5, b6
+b5:
+  v14 = ptradd v3, v11 * 4
+  v15 = load.i32 v14 align 2
+  v16 = zext.i64 v15
+  v17 = iconst.i64 131
+  v18 = mul.i64 v12, v17
+  v19 = add.i64 v18, v16
+  v20 = add.i64 v11, v5
+  jmp b4(v20, v19)
+b6:
+  ret v12
+
+sym @non_converging_step2 fn global
+fn @non_converging_step2
+  sig (ptr, i64) -> i64
+  ref p0 1 readonly
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = iconst.i64 2
+  v5 = icmp.ule v1, v3
+  br v5, b4(v2), b1
+b1:
+  v6 = sub.i64 v1, v3
+  jmp b2(v2, v6, v2)
+b2(v7: i64, v8: i64, v9: i64):
+  v10 = icmp.ult v7, v8
+  br v10, b3, b4(v9)
+b3:
+  v11 = ptradd v0, v7 * 1
+  v12 = load.i8 v11 align 0
+  v13 = zext.i64 v12
+  v14 = ptradd v0, v8 * 1
+  v15 = load.i8 v14 align 0
+  v16 = zext.i64 v15
+  v17 = add.i64 v13, v16
+  v18 = add.i64 v9, v17
+  v19 = add.i64 v7, v4
+  v20 = sub.i64 v8, v3
+  jmp b2(v19, v20, v18)
+b4(v21: i64):
+  ret v21
+
+sym @check_pal fn global
+fn @check_pal
+  sig (i64, i64) -> i64
+  slot s0 size 128 align 5
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i8 97
+  v6 = iconst.i8 122
+  jmp b1(v3)
+b1(v7: i64):
+  v8 = icmp.ult v7, v0
+  br v8, b2, b3
+b2:
+  v9 = ptradd v2, v7 * 1
+  store v5, v9 align 0
+  v10 = add.i64 v7, v4
+  jmp b1(v10)
+b3:
+  v11 = icmp.ult v1, v0
+  br v11, b4, b5
+b4:
+  v12 = ptradd v2, v1 * 1
+  store v6, v12 align 0
+  jmp b5
+b5:
+  v13 = call.i64 @is_palindrome_u8(v2, v0) : (ptr, i64) -> i64
+  v14 = call.i64 @non_converging_step2(v2, v0) : (ptr, i64) -> i64
+  v15 = iconst.i64 8
+  v16 = shl.i64 v14, v15
+  v17 = or.i64 v13, v16
+  ret v17
+)";
+    let (before, after) = optimized_for(src, VECTOR, 16, VOPS_ALL);
+    let tz = text_of(&after, "reverse_i32_zero");
+    assert(tz.contains("vop.swizzle") && tz.contains("load.v4i32") && !tz.contains("or.i8"), tz.as_str());
+    let ts = text_of(&after, "reverse_i32_subrange");
+    assert(ts.contains("vop.swizzle") && ts.contains("load.v4i32") && !ts.contains("or.i8"), ts.as_str());
+    let tp = text_of(&after, "is_palindrome_u8");
+    assert(tp.contains("vop.swizzle") && tp.contains("load.v16i8"), tp.as_str());
+    let tn = text_of(&after, "non_converging_step2");
+    assert(!tn.contains("lshr.i64") && !tn.contains("vop.swizzle"), tn.as_str());
+    let lens: []u64 = [0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 65];
+    for li in 0..lens.len() {
+        let a1: []u64 = [lens[li]];
+        same_as(&before, &after, "check_rev_zero", a1);
+        let a_ok: []u64 = [lens[li], 999];
+        same_as(&before, &after, "check_pal", a_ok);
+        if lens[li] > 0 {
+            let a_first: []u64 = [lens[li], 0];
+            same_as(&before, &after, "check_pal", a_first);
+            let a_mid: []u64 = [lens[li], lens[li] / 2];
+            same_as(&before, &after, "check_pal", a_mid);
+            let a_last: []u64 = [lens[li], lens[li] - 1];
+            same_as(&before, &after, "check_pal", a_last);
+        }
+        if lens[li] >= 32 {
+            let a_15: []u64 = [lens[li], 15];
+            same_as(&before, &after, "check_pal", a_15);
+            let a_16: []u64 = [lens[li], 16];
+            same_as(&before, &after, "check_pal", a_16);
+            let a_hi: []u64 = [lens[li], lens[li] - 17];
+            same_as(&before, &after, "check_pal", a_hi);
+        }
+    }
+    let sub1: []u64 = [65, 3, 62];
+    same_as(&before, &after, "check_rev_sub", sub1);
+    let sub2: []u64 = [65, 5, 5];
+    same_as(&before, &after, "check_rev_sub", sub2);
+    let sub3: []u64 = [65, 10, 6];
+    same_as(&before, &after, "check_rev_sub", sub3);
+    let sub4: []u64 = [65, 1, 34];
+    same_as(&before, &after, "check_rev_sub", sub4);
+}

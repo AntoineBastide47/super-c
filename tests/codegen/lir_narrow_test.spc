@@ -769,3 +769,102 @@ fn vector_max_len_and_alloc_idx_e2e() {
     // Compile-time-constant small allocation takes the pre-indexed slab allocator fast path.
     assert(s_box.find("@sc_lk_malloc_idx") >= 0, s_box);
 }
+
+// `Narrow` seeds ranges from `MEM_RANGE` and `Body.refs` (`REF_INNER | REF_BYTES`) slice length loads.
+@test
+fn narrow_seeds_view_len_and_mem_range() {
+    let src = M"(lir ptr 8
+sym @range_load fn global
+fn @range_load
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = load.i64 v0 align 3 range 100
+  v2 = load.i64 v0+8 align 3 range 100
+  v3 = iconst.i64 1
+  v4 = add.i64 v2, v3
+  v5 = udiv.i64 v1, v4
+  ret v5
+
+sym @view_len_addo fn global
+fn @view_len_addo
+  sig (ptr) -> i64
+  ref p0 4 inner readonly
+b0(v0: ptr):
+  v1 = load.i64 v0+8 align 3
+  v2 = iconst.i64 1
+  v3, v4 = addo.u.i64 v1, v2
+  br v4, b1, b2
+b1:
+  panic "overflow"
+b2:
+  ret v3
+)";
+    let (before, after) = opt_plain(src);
+    let t1 = print_fn(&after, "range_load");
+    assert(t1.contains("udiv.i8") && !t1.contains("udiv.i64"), t1.as_str());
+    let t2 = print_fn(&after, "view_len_addo");
+    assert(!t2.contains("addo.") && !t2.contains("panic"), t2.as_str());
+    let _ = before;
+}
+
+const E2E_SLICE_LEN_SEED: str = M"(
+@noinline
+pub fn e2e_slice_u32_idx(s: []u32) usize {
+    let mut sum: usize = 0;
+    for i in 0..s.len {
+        let j = 2 * i + 1;
+        sum = sum.wrapping_add(j ^ s[i] as usize);
+    }
+    return sum;
+}
+
+@noinline
+pub fn e2e_vec_u32_idx(v: &Vector<u32>) usize {
+    let mut sum: usize = 0;
+    for i in 0..v.len() {
+        let j = 2 * i + 1;
+        sum = sum.wrapping_add(j ^ v[i] as usize);
+    }
+    return sum;
+}
+
+pub struct Empty {}
+
+@noinline
+pub fn e2e_slice_zst_len(s: []Empty) usize {
+    return s.len;
+}
+
+pub fn main() i32 {
+    let a: [u32; 4] = [10, 20, 30, 40];
+    let mut v = Vector::<u32>::with_capacity(4);
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    v.push(40);
+    let z: [Empty; 3] = [Empty {}, Empty {}, Empty {}];
+    let r = e2e_slice_u32_idx(a[0..4]);
+    let rv = e2e_vec_u32_idx(&v);
+    let want = (1usize ^ 10) + (3usize ^ 20) + (5usize ^ 30) + (7usize ^ 40);
+    if r == want && rv == want && e2e_slice_zst_len(z[0..3]) == 3 {
+        return 0;
+    }
+    return 1;
+}
+)";
+
+@test
+fn slice_len_range_seeded_without_prover() {
+    let out = same_and_printed("slice_len_range_seeded_without_prover", E2E_SLICE_LEN_SEED, "e2e_");
+    let s_u32 = printed(&out, "e2e_slice_u32_idx");
+    let s_vec = printed(&out, "e2e_vec_u32_idx");
+    let s_zst = printed(&out, "e2e_slice_zst_len");
+    // By-value `[]u32` carries `ref p0 4 inner readonly` (zero-alloc) and folds checked `2 * i + 1`.
+    assert(s_u32.find("ref p0 4 inner readonly") >= 0, s_u32);
+    assert(s_u32.find("addo.") < 0 && s_u32.find("mulo.") < 0, s_u32);
+    // `&Vector<u32>` seeds `frange p0 +8 i64 u 0 (isize::MAX / 4)` and folds checked `2 * i + 1`.
+    assert(s_vec.find("frange p0 +8 i64 u 0 2305843009213693951") >= 0, s_vec);
+    assert(s_vec.find("addo.") < 0 && s_vec.find("mulo.") < 0, s_vec);
+    // ZST slice `[]Empty` must NOT emit a non-ZST `frange`.
+    assert(s_zst.find("frange ") < 0, s_zst);
+}

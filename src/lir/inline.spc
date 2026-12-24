@@ -1609,11 +1609,22 @@ extend Inliner {
                     }
                     // When an inlined call executes unconditionally in the caller's entry block (no earlier
                     // instruction in block 0 may trap or diverge), its parameter bool/range facts transfer.
-                    if k == 0 && (e.bools != 0 || e.ranges.len() != 0 || e.rels.len() != 0 || e.field_ranges.len() != 0 || e.field_rels.len() != 0) && Inliner::entry_reaches(
-                        c,
-                        i,
-                    ) {
-                        Inliner::merge_facts(c, e, &self.args, o);
+                    if k == 0 && (e.bools != 0 || e.ranges.len() != 0 || e.rels.len() != 0 || e.field_ranges.len() != 0 || e.field_rels.len() != 0) {
+                        let c0 = c.blocks[0];
+                        let mut any_ep = false;
+                        for qa in 0..self.args.len() {
+                            let av = self.args[qa];
+                            if (av & (VPARAM | VFLAG)) == VPARAM {
+                                let pv = av & ~VPARAM;
+                                if pv >= c0.param_start && pv < c0.param_start + c0.param_len as u32 {
+                                    any_ep = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if any_ep && Inliner::entry_reaches(c, i) {
+                            Inliner::merge_facts(c, e, &self.args, o);
+                        }
                     }
                     self.copy(e, &s, c.locs[i as usize], site, have_counts, ck, o);
                     // The continuation: the call's result as its parameter.

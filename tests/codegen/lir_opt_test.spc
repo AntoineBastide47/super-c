@@ -31331,3 +31331,481 @@ b0(v0: i64):
     same_result(&before, &after, "half_nested_split", arg1[0..1], 0xeeddccbb);
     same_result(&before, &after, "bytes_nested", arg1[0..1], 0xccbbaa99);
 }
+
+// `fold_mask_bitscans` lowers plain `ctz` (including zero input), `popcnt`, and all-ones comparisons
+// (`== 0xFFFF`) alongside bitscans to `SHRN.8B #4` nibble-masks when `!pk.cmp_bits`.
+@test
+fn mask_nibble_ctz_popcnt_all_ones() {
+    let src = M"(lir ptr 8
+sym @ga data global
+sym @gb data global
+sym @gc data global
+data @ga size 16 align 0 bytes 0102030405060708090a0b0c0d0e0f10
+data @gb size 16 align 0 bytes 01000300000600000000000000000010
+data @gc size 16 align 0 bytes 00000000000000000000000000000000
+sym @ctz_plain_u16 fn global
+fn @ctz_plain_u16
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = symaddr @ga
+  v2 = symaddr @gb
+  v3 = symaddr @gc
+  v4 = iconst.i64 0
+  v5 = icmp.eq v0, v4
+  v6 = select.ptr v5, v3, v2
+  v7 = load.v16i8 v1 align 0
+  v8 = load.v16i8 v6 align 0
+  v9 = vop.eq.i16 (v7, v8)
+  v10 = ctz.i16 v9
+  v11 = zext.i64 v10
+  ret v11
+
+sym @ctz_plain_u64 fn global
+fn @ctz_plain_u64
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = symaddr @ga
+  v2 = symaddr @gb
+  v3 = symaddr @gc
+  v4 = iconst.i64 0
+  v5 = icmp.eq v0, v4
+  v6 = select.ptr v5, v3, v2
+  v7 = load.v16i8 v1 align 0
+  v8 = load.v16i8 v6 align 0
+  v9 = vop.eq.i16 (v7, v8)
+  v10 = zext.i64 v9
+  v11 = ctz.i64 v10
+  ret v11
+
+sym @ctz_and_all fn global
+fn @ctz_and_all
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = symaddr @ga
+  v2 = symaddr @gb
+  v3 = iconst.i64 0
+  v4 = icmp.eq v0, v3
+  v5 = select.ptr v4, v1, v2
+  v6 = load.v16i8 v1 align 0
+  v7 = load.v16i8 v5 align 0
+  v8 = vop.eq.i16 (v6, v7)
+  v9 = zext.i64 v8
+  v10 = iconst.i64 65535
+  v11 = icmp.eq v9, v10
+  br v11, b1, b2
+b1:
+  v12 = iconst.i64 100
+  ret v12
+b2:
+  v13 = ctz.i64 v9
+  ret v13
+
+sym @popcnt_after_clear fn global
+fn @popcnt_after_clear
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = symaddr @ga
+  v2 = symaddr @gb
+  v3 = iconst.i64 0
+  v4 = icmp.eq v0, v3
+  v5 = select.ptr v4, v1, v2
+  v6 = load.v16i8 v1 align 0
+  v7 = load.v16i8 v5 align 0
+  v8 = vop.eq.i16 (v6, v7)
+  v9 = zext.i64 v8
+  v10 = iconst.i64 1
+  v11 = sub.i64 v9, v10
+  v12 = and.i64 v9, v11
+  v13 = popcnt.i64 v12
+  ret v13
+)";
+    let mut err = String::new();
+    let pb = lparse::parse(src, &mut err).unwrap();
+    let mut pa = lparse::parse(src, &mut err).unwrap();
+    pa.cmp_bits = false;
+    let none = Vector::<bool>::new();
+    let bu = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 0,
+        interleave: 0,
+        fin: 0,
+    };
+    lrun::optimize(&mut pa, &none, lopt::Config { inline: il::SPEED, loops: bu });
+    verified(&pa);
+    for nm in ["ctz_plain_u16", "ctz_plain_u64", "ctz_and_all", "popcnt_after_clear"] {
+        let t = text_of(&pa, nm);
+        assert(!t.contains("vop.eq") && t.contains("lshr.v8i16") && t.contains("trunc.v8i8"), t.as_str());
+    }
+    let z: [u64; 1] = [0];
+    let o: [u64; 1] = [1];
+    same_result(&pb, &pa, "ctz_plain_u16", z[0..1], 16);
+    same_result(&pb, &pa, "ctz_plain_u16", o[0..1], 0);
+    same_result(&pb, &pa, "ctz_plain_u64", z[0..1], 64);
+    same_result(&pb, &pa, "ctz_plain_u64", o[0..1], 0);
+    same_result(&pb, &pa, "ctz_and_all", z[0..1], 100);
+    same_result(&pb, &pa, "ctz_and_all", o[0..1], 0);
+    same_result(&pb, &pa, "popcnt_after_clear", z[0..1], 15);
+    same_result(&pb, &pa, "popcnt_after_clear", o[0..1], 3);
+}
+
+@test
+fn forward_tail_enum_result_option_and_guards() {
+    let src = M"(lir ptr 8
+sym @leaf_res fn global
+sym @leaf_opt fn global
+sym @leaf_big fn global
+sym @leaf_ptr fn global
+sym @drop_hook fn global
+sym @fwd_res_try fn global
+sym @fwd_opt_try fn global
+sym @fwd_big_try fn global
+sym @fwd_scalar_opt fn global
+sym @neg_swap_tags fn global
+sym @neg_mod_err fn global
+sym @neg_drop_before_ret fn global
+
+fn @fwd_res_try
+  layout l0 size 16 align 3 [0 i8, 8 i64]
+  sig (i64) -> l0
+  slot s0 size 16 align 3
+b0(v0: i64, v1: ptr):
+  v2 = slotaddr s0
+  v3 = iconst.i8 0
+  v4 = iconst.i8 1
+  call @leaf_res(v0, v2) : (i64) -> l0
+  v5 = load.i8 v2 align 0 range 1
+  v6 = icmp.eq v5, v3
+  br v6, b1, b2
+b1:
+  v7 = load.i64 v2+8 align 3
+  store v3, v1 align 0
+  store v7, v1+8 align 3
+  ret
+b2:
+  v8 = load.i64 v2+8 align 3
+  store v4, v1 align 0
+  store v8, v1+8 align 3
+  ret
+
+fn @fwd_opt_try
+  layout l0 size 16 align 3 [0 i8, 8 i64]
+  sig (i64) -> l0
+  slot s0 size 16 align 3
+b0(v0: i64, v1: ptr):
+  v2 = slotaddr s0
+  v3 = iconst.i8 0
+  v4 = iconst.i8 1
+  call @leaf_opt(v0, v2) : (i64) -> l0
+  v5 = load.i8 v2 align 0 range 1
+  v6 = icmp.eq v5, v3
+  br v6, b1, b2
+b1:
+  v7 = load.i64 v2+8 align 3
+  store v3, v1 align 0
+  store v7, v1+8 align 3
+  ret
+b2:
+  store v4, v1 align 0
+  ret
+
+fn @fwd_big_try
+  layout l0 size 40 align 3 [0 i8, 8 i64, 16 i64, 24 i64, 32 i64]
+  sig (i64) -> l0
+  slot s0 size 32 align 3
+  slot s1 size 40 align 3
+b0(v0: i64, v1: ptr):
+  v2 = slotaddr s0
+  v3 = slotaddr s1
+  v4 = iconst.i8 0
+  v5 = iconst.i8 1
+  v6 = iconst.i64 32
+  call @leaf_big(v0, v3) : (i64) -> l0
+  v7 = load.i8 v3 align 0 range 1
+  v8 = icmp.eq v7, v4
+  br v8, b1, b2
+b1:
+  v9 = ptradd v3+8 inbounds
+  memcpy v2, v9, v6
+  store v4, v1 align 0
+  v10 = ptradd v1+8 inbounds
+  memcpy v10, v2, v6
+  ret
+b2:
+  store v5, v1 align 0
+  v11 = load.i64 v3+8 align 3
+  store v11, v1+8 align 3
+  ret
+
+fn @fwd_scalar_opt
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = call.i64 @leaf_ptr(v0) : (i64) -> i64
+  v3 = icmp.eq v2, v1
+  br v3, b1, b2
+b1:
+  ret v1
+b2:
+  ret v2
+
+fn @neg_swap_tags
+  layout l0 size 16 align 3 [0 i8, 8 i64]
+  sig (i64) -> l0
+  slot s0 size 16 align 3
+b0(v0: i64, v1: ptr):
+  v2 = slotaddr s0
+  v3 = iconst.i8 0
+  v4 = iconst.i8 1
+  call @leaf_res(v0, v2) : (i64) -> l0
+  v5 = load.i8 v2 align 0 range 1
+  v6 = icmp.eq v5, v3
+  br v6, b1, b2
+b1:
+  v7 = load.i64 v2+8 align 3
+  store v4, v1 align 0
+  store v7, v1+8 align 3
+  ret
+b2:
+  v8 = load.i64 v2+8 align 3
+  store v3, v1 align 0
+  store v8, v1+8 align 3
+  ret
+
+fn @neg_mod_err
+  layout l0 size 16 align 3 [0 i8, 8 i64]
+  sig (i64) -> l0
+  slot s0 size 16 align 3
+b0(v0: i64, v1: ptr):
+  v2 = slotaddr s0
+  v3 = iconst.i8 0
+  v4 = iconst.i8 1
+  v5 = iconst.i64 1
+  call @leaf_res(v0, v2) : (i64) -> l0
+  v6 = load.i8 v2 align 0 range 1
+  v7 = icmp.eq v6, v3
+  br v7, b1, b2
+b1:
+  v8 = load.i64 v2+8 align 3
+  store v3, v1 align 0
+  store v8, v1+8 align 3
+  ret
+b2:
+  v9 = load.i64 v2+8 align 3
+  v10 = add.i64 v9, v5
+  store v4, v1 align 0
+  store v10, v1+8 align 3
+  ret
+
+fn @neg_drop_before_ret
+  layout l0 size 16 align 3 [0 i8, 8 i64]
+  sig (i64) -> l0
+  slot s0 size 16 align 3
+b0(v0: i64, v1: ptr):
+  v2 = slotaddr s0
+  v3 = iconst.i8 0
+  v4 = iconst.i8 1
+  call @leaf_res(v0, v2) : (i64) -> l0
+  v5 = load.i8 v2 align 0 range 1
+  v6 = icmp.eq v5, v3
+  br v6, b1, b2
+b1:
+  v7 = load.i64 v2+8 align 3
+  store v3, v1 align 0
+  store v7, v1+8 align 3
+  ret
+b2:
+  call @drop_hook() : () -> void
+  v8 = load.i64 v2+8 align 3
+  store v4, v1 align 0
+  store v8, v1+8 align 3
+  ret
+)";
+    let mut err = String::new();
+    let p_opt = lparse::parse(src, &mut err);
+    assert(p_opt.is_some(), err.as_str());
+    let mut pa = p_opt.unwrap();
+    let none = Vector::<bool>::new();
+    let bu = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 0,
+        interleave: 0,
+        fin: 0,
+    };
+    lrun::optimize(&mut pa, &none, lopt::Config { inline: il::SPEED, loops: bu });
+    verified(&pa);
+    for nm in ["fwd_res_try", "fwd_opt_try", "fwd_big_try", "fwd_scalar_opt"] {
+        let t = text_of(&pa, nm);
+        assert(!t.contains("slot s0") && !t.contains("br ") && !t.contains("memcpy"), t.as_str());
+        assert(t.contains("@leaf_"), t.as_str());
+        let s = pa.syms[pa.find_symbol(nm) as usize];
+        let b = &pa.bodies[s.def as usize];
+        assert(b.blocks.len() == 1 && b.blocks[0].len == 2, t.as_str());
+    }
+    for nm in ["neg_swap_tags", "neg_mod_err", "neg_drop_before_ret"] {
+        let t = text_of(&pa, nm);
+        assert(t.contains("slot s0"), t.as_str());
+    }
+}
+
+@test
+fn emplace_large_aggregate_dest_field_and_buf() {
+    let src = M"(lir ptr 8
+sym @make_64 fn global
+sym @make_48 fn global
+sym @set_big_field fn global
+sym @push_big_buf fn global
+sym @neg_small_48 fn global
+sym @neg_alias_read fn global
+sym @neg_panic_mid fn global
+sym @neg_no_noalias fn global
+
+fn @make_64
+  layout l0 size 64 align 3 [0 i64, 8 i64, 16 i64, 24 i64, 32 i64, 40 i64, 48 i64, 56 i64]
+  sig (i64) -> l0
+b0(v0: i64, v1: ptr):
+  store v0, v1 align 3
+  store v0, v1+8 align 3
+  store v0, v1+16 align 3
+  store v0, v1+24 align 3
+  store v0, v1+32 align 3
+  store v0, v1+40 align 3
+  store v0, v1+48 align 3
+  store v0, v1+56 align 3
+  ret
+
+fn @make_48
+  layout l0 size 48 align 3 [0 i64, 8 i64, 16 i64, 24 i64, 32 i64, 40 i64]
+  sig (i64) -> l0
+b0(v0: i64, v1: ptr):
+  store v0, v1 align 3
+  store v0, v1+8 align 3
+  store v0, v1+16 align 3
+  store v0, v1+24 align 3
+  store v0, v1+32 align 3
+  store v0, v1+40 align 3
+  ret
+
+fn @set_big_field
+  layout l0 size 64 align 3 [0 i64, 8 i64, 16 i64, 24 i64, 32 i64, 40 i64, 48 i64, 56 i64]
+  sig (ptr, i64) -> void
+  ref p0 128 noalias
+  slot s0 size 64 align 3
+b0(v0: ptr, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 64
+  call @make_64(v1, v2) : (i64) -> l0
+  v4 = ptradd v0+16
+  memcpy v4, v2, v3
+  ret
+
+fn @push_big_buf
+  layout l0 size 64 align 3 [0 i64, 8 i64, 16 i64, 24 i64, 32 i64, 40 i64, 48 i64, 56 i64]
+  sig (ptr, i64, i64) -> void
+  ref p0 24 noalias
+  owned p0 0
+  slot s0 size 64 align 3
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = slotaddr s0
+  v4 = iconst.i64 64
+  v5 = load.ptr v0 align 3
+  v6 = ptradd v5, v1 * 64
+  call @make_64(v2, v3) : (i64) -> l0
+  memcpy v6, v3, v4
+  ret
+
+fn @neg_small_48
+  layout l0 size 48 align 3 [0 i64, 8 i64, 16 i64, 24 i64, 32 i64, 40 i64]
+  sig (ptr, i64) -> void
+  ref p0 128 noalias
+  slot s0 size 48 align 3
+b0(v0: ptr, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 48
+  call @make_48(v1, v2) : (i64) -> l0
+  v4 = ptradd v0+16
+  memcpy v4, v2, v3
+  ret
+
+fn @neg_alias_read
+  layout l0 size 64 align 3 [0 i64, 8 i64, 16 i64, 24 i64, 32 i64, 40 i64, 48 i64, 56 i64]
+  sig (ptr, i64) -> i64
+  ref p0 128 noalias
+  slot s0 size 64 align 3
+b0(v0: ptr, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 64
+  call @make_64(v1, v2) : (i64) -> l0
+  v4 = load.i64 v0+16 align 3
+  store v4, v2+8 align 3
+  v5 = ptradd v0+16
+  memcpy v5, v2, v3
+  ret v4
+
+fn @neg_panic_mid
+  layout l0 size 64 align 3 [0 i64, 8 i64, 16 i64, 24 i64, 32 i64, 40 i64, 48 i64, 56 i64]
+  sig (ptr, i64) -> void
+  ref p0 128 noalias
+  slot s0 size 64 align 3
+b0(v0: ptr, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 64
+  v4 = iconst.i64 0
+  call @make_64(v1, v2) : (i64) -> l0
+  v5 = icmp.eq v1, v4
+  br v5, b1, b2
+b1: cold
+  panic "boom"
+b2:
+  v6 = ptradd v0+16
+  memcpy v6, v2, v3
+  ret
+
+fn @neg_no_noalias
+  layout l0 size 64 align 3 [0 i64, 8 i64, 16 i64, 24 i64, 32 i64, 40 i64, 48 i64, 56 i64]
+  sig (ptr, i64) -> void
+  slot s0 size 64 align 3
+b0(v0: ptr, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 64
+  call @make_64(v1, v2) : (i64) -> l0
+  v4 = ptradd v0+16
+  memcpy v4, v2, v3
+  ret
+)";
+    let mut err = String::new();
+    let p_opt = lparse::parse(src, &mut err);
+    assert(p_opt.is_some(), err.as_str());
+    let mut pa = p_opt.unwrap();
+    let none = Vector::<bool>::new();
+    let bu = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 0,
+        interleave: 0,
+        fin: 0,
+    };
+    lrun::optimize(&mut pa, &none, lopt::Config { inline: il::NONE_INLINES, loops: bu });
+    verified(&pa);
+    for nm in ["set_big_field", "push_big_buf"] {
+        let t = text_of(&pa, nm);
+        assert(!t.contains("slot s0") && !t.contains("memcpy"), t.as_str());
+    }
+    for nm in ["neg_small_48", "neg_alias_read", "neg_panic_mid", "neg_no_noalias"] {
+        let t = text_of(&pa, nm);
+        assert(t.contains("slot s0") && t.contains("memcpy"), t.as_str());
+    }
+}

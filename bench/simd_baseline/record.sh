@@ -13,6 +13,8 @@ cpu=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || sed -n 's/^model name[^:
 machine="$(uname -s | sed 's/[-_].*//') $(uname -m) $cpu"
 case " $* " in
 *" --target-cpu="*) machine="$machine, $(printf ' %s' "$*" | sed 's/.* --target-cpu=\([^ ]*\).*/\1/')" ;;
+*" -mcpu="*) machine="$machine, $(printf ' %s' "$*" | sed 's/.* -mcpu=\([^ ]*\).*/\1/')" ;;
+*" -march="*) machine="$machine, $(printf ' %s' "$*" | sed 's/.* -march=\([^ ]*\).*/\1/')" ;;
 esac
 case " $* " in
 *" --target=wasm "*)

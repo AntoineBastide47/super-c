@@ -3,6 +3,8 @@
 // `CpuFeatureSet`). A feature selects instructions only: no language result depends on it.
 
 import ast::ast as ast;
+import driver_shim as shim;
+import std::cpu::detect as detect;
 import target::table as tgt;
 import utils::persist as *;
 
@@ -438,11 +440,45 @@ pub(package) const fn find(name: str, arch: i32) i32 {
     return r;
 }
 
-/// Add the features of x86-64 level `name` (`x86-64`, `x86-64-v2`, `x86-64-v2+`, `x86-64-v3`,
-/// `x86-64-v3+`, `x86-64-v4`, `x86-64-v4+`; empty: none) to `s` (`--target-cpu`, the `target-cpu` key,
-/// a level in a feature list). Another instruction set skips a level, unless `strict` (the command
-/// line); another name is an error. On an error the diagnostic goes to `err` and the result is false.
+/// Add the features of CPU level `name` (`native`, or x86-64 levels `x86-64`, `x86-64-v2`, `x86-64-v2+`,
+/// `x86-64-v3`, `x86-64-v3+`, `x86-64-v4`, `x86-64-v4+`; empty: none) to `s` (`--target-cpu`, `-march`,
+/// `-mcpu`, the `target-cpu` key, or a level in a feature list). Another instruction set skips a level,
+/// unless `strict` (the command line); another name is an error. On an error the diagnostic goes to `err`
+/// and the result is false.
 pub(package) fn level(name: str, arch: i32, strict: bool, s: &mut CpuFeatureSet, err: &mut String) bool {
+    if name == "native" {
+        let host = unsafe shim::sc_host_arch();
+        if arch >= 0 && arch != host {
+            if strict {
+                err.format_into(
+                    "target CPU 'native' requires the host instruction set ({}); the build is for {}",
+                    isa_name(host),
+                    isa_name(arch),
+                );
+                return false;
+            }
+            return true;
+        }
+        let det = detect::features();
+        let mut never = NONE;
+        if let Some(r) = tgt::target_of(unsafe shim::sc_host_platform(), host) {
+            never = r.never;
+        }
+        let t: []CpuFeature = CPU_FEATURES;
+        let mut nat = NONE;
+        for i in 0..FEATURE_COUNT {
+            if t[i].arch != host {
+                continue;
+            }
+            let bit = det.bits[i >> 6] >> (i & 63) as u64 & 1;
+            let forbid = never.w[i >> 6] >> (i & 63) as u64 & 1;
+            if bit != 0 && forbid == 0 {
+                nat.w[i >> 6] |= 1u64 << (i & 63) as u64;
+            }
+        }
+        *s = join(*s, close(nat));
+        return true;
+    }
     let ns: []str<'static> = ["x86-64", "x86-64-v2", "x86-64-v2+", "x86-64-v3", "x86-64-v3+", "x86-64-v4", "x86-64-v4+"];
     let xl: []u64 = [0, X2, X2P, X3, X3P, X4, X4P];
     for i in 0..ns.len() {
@@ -460,7 +496,7 @@ pub(package) fn level(name: str, arch: i32, strict: bool, s: &mut CpuFeatureSet,
         return true;
     }
     err.format_into(
-        "unknown target CPU '{}'; the x86_64 levels are: x86-64, x86-64-v2, x86-64-v2+, x86-64-v3, x86-64-v3+, x86-64-v4, x86-64-v4+",
+        "unknown target CPU '{}'; valid values are: native, x86-64, x86-64-v2, x86-64-v2+, x86-64-v3, x86-64-v3+, x86-64-v4, x86-64-v4+",
         name,
     );
     return false;
@@ -479,9 +515,14 @@ pub(package) fn dispatch_ok(spec: str, err: &mut String) bool {
             end += 1;
         }
         let mut s = CpuFeatureSet { w: [0, 0] };
-        if end == at || !level(spec.slice(at, end), 0, true, &mut s, err) {
+        let part = spec.slice(at, end);
+        if end == at || part == "native" || !level(part, 0, true, &mut s, err) {
             if err.len() == 0 {
-                err.push_str("an empty level");
+                if part == "native" {
+                    err.push_str("'native' is not a fixed x86-64 dispatch level");
+                } else {
+                    err.push_str("an empty level");
+                }
             }
             err.insert_str(0, "simd dispatch: ");
             err.push_str(" (or `off`)");

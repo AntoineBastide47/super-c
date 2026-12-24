@@ -266,3 +266,20 @@ fn march_is_target_cpu() {
     let r = cli::superc_in(p.dir(), "build -march=no-such-cpu main.spc -o b");
     assert(r.exit != 0 && r.out_has("unknown target CPU 'no-such-cpu'"), "-march");
 }
+
+// `-mcpu` is an alias for `--target-cpu` and accepts `native` on the host architecture while rejecting
+// cross-architecture `native` and unknown CPU names.
+@test
+fn mcpu_and_native_target_cpu() {
+    let p = cli::proj_new();
+    p.mkfile("main.spc", "fn main() i32 {\n    return 0;\n}\n");
+    let bad = cli::superc_in(p.dir(), "build -mcpu=no-such-cpu main.spc -o b");
+    assert(bad.exit != 0 && bad.out_has("unknown target CPU 'no-such-cpu'"), "-mcpu unknown");
+    let nat = cli::superc_in(p.dir(), "build -mcpu=native main.spc -o b_nat");
+    assert(nat.ok(), "-mcpu=native");
+    let cross = cli::superc_in(p.dir(), "build --target=wasm --arch=wasm32 -mcpu=native main.spc -o b_wasm");
+    assert(
+        cross.exit != 0 && cross.out_has("target CPU 'native' requires the host instruction set"),
+        "-mcpu=native cross",
+    );
+}

@@ -14,7 +14,7 @@ default-profile = "debug"        # default profile for `super-c build`
 jobs = 8                         # default worker / jobserver slot count
 ldflags = ["-L/opt/lib"]         # build-level linker flags; `ldlibs = ["-lz"]` for libraries
 target-features = []             # CPU features (see CPU features below)
-target-cpu = "x86-64-v2"         # x86_64 psABI level (skipped on other ISAs)
+target-cpu = "x86-64-v2"         # "native" or x86_64 psABI level (skipped on other ISAs)
 simd-width = 256                 # preferred AVX-512 width: 256 | 512
 simd-dispatch = "x86-64-v3"      # x86_64 runtime copy levels | "off"
 std_internals = true             # allow std pub(package) items
@@ -82,7 +82,7 @@ target-features = ["+simd128"]   # replaces top-level list for this profile
 ## Optimization Levels and `-f` Flags
 
 `-O0`..`-O3`, `-Os`, `-Oz` override `opt-level`; `-f<flag>` / `-fno-<flag>` override profile
-keys (last wins). Both key the emit stamp and native object keys. `-march=C` aliases
+keys (last wins). Both key the emit stamp and native object keys. `-march=C` and `-mcpu=C` alias
 `--target-cpu=C`.
 
 | Flag | On at | Effect |
@@ -143,6 +143,7 @@ Source of truth: `src/ir/cpu_features.spc` (`CPU_FEATURES` / `std::cpu::Feature`
 - **aarch64:** baseline `neon` (wider on macOS/iOS); `fp16`, `dotprod`, `rdm`, `i8mm`, `bf16`,
   `aes`, `sha2`/`sha3`/`sha512`, `crc`, `lse`, `rcpc`, `cssc`, `sve`/`sve2`, `sme`/`sme2`.
 - **wasm32:** `simd128`, `relaxed-simd`.
+- **`native`:** detects host ISA features via `std::cpu::detect` (filtered by target `never` mask; rejected on cross-ISA targets in strict mode and in `--simd-dispatch`).
 
 Order: target baseline -> `target-cpu` / `--target-cpu=L` -> `target-features` (profile replaces
 build-level) -> `--target-feature=L` (`+name`/`-name`) -> implication closure.
@@ -161,7 +162,7 @@ build-level) -> `--target-feature=L` (`+name`/`-name`) -> implication closure.
 | `--emit-c` | Write C tree (`__units`, `__cflags`, `__ldflags`) and skip native compile/link |
 | `--opt-report[=PATH]` | Write deterministic JSONL optimization report (vectorize, inline, bounds checks) to `PATH` (default/`-`: stderr); compiled bytes stay unchanged |
 | `--layout-report[=PATH]` | Write deterministic JSONL struct layout report (size, alignment, holes, 64 B/128 B cache lines, field offsets) to `PATH` (default/`-`: stderr); compiled bytes stay unchanged |
-| `--target-feature=L`, `--target-cpu=L` | CPU feature list / x86_64 level |
+| `--target-feature=L`, `--target-cpu=L` (`-march=L`, `-mcpu=L`) | CPU feature list / `native` or x86_64 level |
 | `--simd-width=256\|512`, `--simd-dispatch=L\|off` | AVX-512 width / runtime vector+scalar dispatch levels |
 | `--bootstrap-tags` | Accept unknown attributes, std `@intrinsic`s, and `build.toml` keys (older compiler building newer source) |
 | `--no-lint` | Disable lint pass |

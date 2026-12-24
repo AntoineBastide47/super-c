@@ -318,6 +318,16 @@ pub(package) struct Lower {
     rs_body: Body,
     rs_lays: Map<u64, u32>,
     rs_offs: Vector<u32>,
+    // Cached prelude DefIds for `str`, `Slice`, `SliceMut`, `Vector` (avoids per-param map probes).
+    pre_defs_init: bool,
+    str_def_mod: ModuleId,
+    str_def_node: NodeId,
+    slice_def_mod: ModuleId,
+    slice_def_node: NodeId,
+    slicemut_def_mod: ModuleId,
+    slicemut_def_node: NodeId,
+    vec_def_mod: ModuleId,
+    vec_def_node: NodeId,
 }
 
 extend Lower {
@@ -342,6 +352,10 @@ extend Lower {
             fresh: NONE,
             hint: TyI { cls: VC_ZST, mty: T_NONE, size: 0, align: 1 },
             rs_body: Body::new(),
+            str_def_node: NODE_NONE,
+            slice_def_node: NODE_NONE,
+            slicemut_def_node: NODE_NONE,
+            vec_def_node: NODE_NONE,
         };
     }
 
@@ -3562,6 +3576,26 @@ extend Lower {
         return all;
     }
 
+    fn ensure_pre_defs(self: &mut Self, c: &cbe::CEmit) {
+        if self.pre_defs_init {
+            return;
+        }
+        self.pre_defs_init = true;
+        let p = Lower::p(c);
+        let hs = p.prelude_lookup("str", true);
+        self.str_def_mod = hs.mid;
+        self.str_def_node = hs.node;
+        let hsl = p.prelude_lookup("Slice", true);
+        self.slice_def_mod = hsl.mid;
+        self.slice_def_node = hsl.node;
+        let hsm = p.prelude_lookup("SliceMut", true);
+        self.slicemut_def_mod = hsm.mid;
+        self.slicemut_def_node = hsm.node;
+        let hv = p.prelude_lookup("Vector", true);
+        self.vec_def_mod = hv.mid;
+        self.vec_def_node = hv.node;
+    }
+
     // `Body.refs` of aggregate parameter local `l`: REF_INNER | REF_NOALIAS for a by-value `[]mut T` the
     // body does not rebind. The language makes it the only path to its elements during the call (it is
     // not `Copy`, a call's arguments reach no storage a mutable one reaches, and building one from raw
@@ -3576,18 +3610,19 @@ extend Lower {
         let mut rm = b.module;
         let mut rt = b.local(l).ty;
         let y = Lower::resolved(c, b.module, rt, &mut rm, &mut rt);
-        let text = y.kind == TypeKind::TYPE_STRUCT && Lower::p(c).is_prelude_item(
-            DefId { module: y.module, node: y.as_data.decl },
-            "str",
-        );
+        if y.kind != TypeKind::TYPE_INSTANCE && y.kind != TypeKind::TYPE_STRUCT {
+            return 0;
+        }
+        self.ensure_pre_defs(c);
+        let text = y.kind == TypeKind::TYPE_STRUCT && self.str_def_node != NODE_NONE && y.as_data.decl == self.str_def_node && y.module == self.str_def_mod;
         if y.kind != TypeKind::TYPE_INSTANCE && !text {
             return 0;
         }
         let mut excl = false;
         if !text {
             let it = *Lower::ast(c, rm).instance(y.as_data.inst);
-            excl = Lower::p(c).is_prelude_item(DefId { module: it.module, node: it.decl }, "SliceMut");
-            if !excl && !Lower::p(c).is_prelude_item(DefId { module: it.module, node: it.decl }, "Slice") {
+            excl = self.slicemut_def_node != NODE_NONE && it.decl == self.slicemut_def_node && it.module == self.slicemut_def_mod;
+            if !excl && !(self.slice_def_node != NODE_NONE && it.decl == self.slice_def_node && it.module == self.slice_def_mod) {
                 return 0;
             }
         }
@@ -3614,6 +3649,109 @@ extend Lower {
         } else {
             0u32
         };
+    }
+
+    // Merge unsigned `[lo, hi]` for parameter `pk_idx` field `(off, mty)` into `Body.field_ranges`.
+    fn add_u_field_range(self: &mut Self, pk_idx: u64, off: u32, mty: u8, lo: u64, hi: u64) {
+        let nhead = pk_idx << 40 | off as u64 << 8 | mty as u64 << 1;
+        if self.b.field_ranges.len() != 0 {
+            for x in 0..self.b.field_ranges.len() / 3 {
+                if self.b.field_ranges[3 * x] == nhead {
+                    let nlo = self.b.field_ranges[3 * x + 1].max(lo);
+                    let nhi = self.b.field_ranges[3 * x + 2].min(hi);
+                    if nlo <= nhi {
+                        self.b.field_ranges[3 * x + 1] = nlo;
+                        self.b.field_ranges[3 * x + 2] = nhi;
+                    }
+                    return;
+                }
+            }
+        }
+        self.b.field_ranges.push(nhead);
+        self.b.field_ranges.push(lo);
+        self.b.field_ranges.push(hi);
+    }
+
+    // Always seed `[0, isize::MAX / sizeof(T)]` in `Body.field_ranges` for slice (`[]T`, `[]mut T`,
+    // `Slice<T>`, `SliceMut<T>`, `str`) and `Vector<T>` parameters (by value or reference) that do not
+    // already carry `REF_INNER | REF_BYTES` in `Body.refs`, plus `cap` and `len <= cap` in `Body.field_rels`
+    // for `Vector<T>`. Holds unconditionally because no valid object exceeds `isize::MAX` bytes.
+    fn seed_len_range(self: &mut Self, c: &mut cbe::CEmit, pk_idx: u64, m: ModuleId, t: TypeId) {
+        if pk_idx >= FREL_K_MASK {
+            return;
+        }
+        let mut rm = m;
+        let mut rt = t;
+        let mut y = Lower::resolved(c, m, t, &mut rm, &mut rt);
+        if y.kind == TypeKind::TYPE_REFERENCE {
+            y = Lower::resolved(c, rm, y.as_data.elem, &mut rm, &mut rt);
+        }
+        if y.kind != TypeKind::TYPE_INSTANCE && y.kind != TypeKind::TYPE_SLICE && y.kind != TypeKind::TYPE_STRUCT {
+            return;
+        }
+        let mut is_vec = false;
+        let mut elem_size: u64 = 0;
+        if y.kind == TypeKind::TYPE_SLICE {
+            let err0 = self.err;
+            let mut ei = TyI { cls: 0, mty: T_NONE, size: 0, align: 1 };
+            let ok = self.ty(c, rm, y.as_data.elem, &mut ei);
+            self.err = err0;
+            if ok && ei.cls != VC_ZST && ei.size != 0 {
+                elem_size = ei.size;
+            }
+        } else {
+            self.ensure_pre_defs(c);
+            if y.kind == TypeKind::TYPE_STRUCT {
+                if self.str_def_node != NODE_NONE && y.as_data.decl == self.str_def_node && y.module == self.str_def_mod {
+                    elem_size = 1;
+                }
+            } else {
+                let it = *Lower::ast(c, rm).instance(y.as_data.inst);
+                let is_sl = self.slice_def_node != NODE_NONE && it.decl == self.slice_def_node && it.module == self.slice_def_mod || self.slicemut_def_node != NODE_NONE && it.decl == self.slicemut_def_node && it.module == self.slicemut_def_mod;
+                is_vec = !is_sl && self.vec_def_node != NODE_NONE && it.decl == self.vec_def_node && it.module == self.vec_def_mod;
+                if (is_sl || is_vec) && it.n >= 1 {
+                    let err0 = self.err;
+                    let mut ei = TyI { cls: 0, mty: T_NONE, size: 0, align: 1 };
+                    let ok = self.ty(c, rm, it.args[0], &mut ei);
+                    self.err = err0;
+                    if ok && ei.cls != VC_ZST && ei.size != 0 {
+                        elem_size = ei.size;
+                    }
+                }
+            }
+        }
+        if elem_size == 0 {
+            return;
+        }
+        let ptr_b = self.pkg.ptr_bytes;
+        let len_mty = self.ptr_int();
+        let isize_max = mask_of(type_bits(len_mty, ptr_b)) >> 1;
+        let hi = isize_max / elem_size;
+        // `[]T`, `Slice<T>`, `SliceMut<T>`, `str`, and `Vector<T, A>` all lay out `ptr` at `0`, `len: usize`
+        // at `ptr_bytes`, and (for `Vector`) `cap: usize` at `2 * ptr_bytes`.
+        let len_off = ptr_b;
+        self.add_u_field_range(pk_idx, len_off, len_mty, 0, hi);
+        if is_vec {
+            let cap_off = ptr_b * 2;
+            self.add_u_field_range(pk_idx, cap_off, len_mty, 0, hi);
+            if len_off as u64 <= FREL_OFF_MASK && cap_off as u64 <= FREL_OFF_MASK {
+                let w0 = FREL_IS_FIELD | pk_idx << FREL_K_SHIFT | len_off as u64 << FREL_OFF_SHIFT | len_mty as u64 << 9 | REL_LE;
+                let w1 = FREL_IS_FIELD | pk_idx << FREL_K_SHIFT | cap_off as u64 << FREL_OFF_SHIFT;
+                let mut dup = false;
+                if self.b.field_rels.len() != 0 {
+                    for x in 0..self.b.field_rels.len() / 2 {
+                        if self.b.field_rels[2 * x] == w0 && self.b.field_rels[2 * x + 1] == w1 {
+                            dup = true;
+                            break;
+                        }
+                    }
+                }
+                if !dup {
+                    self.b.field_rels.push(w0);
+                    self.b.field_rels.push(w1);
+                }
+            }
+        }
     }
 
     // The range parameter local `l` of `b` (signature parameter `k`) holds for the whole call
@@ -3985,6 +4123,22 @@ extend Lower {
                     self.b.field_ranges.push(lo);
                     self.b.field_ranges.push(hi);
                 }
+            }
+        }
+        // Always seed `[0, isize::MAX / sizeof(T)]` on slice/Vector parameters (even outside prover entries).
+        // By-value slices/str with `REF_INNER | REF_BYTES` already encode their element size in `Body.refs`
+        // (read directly by `Opt`, `Narrow`, and `LoopOpt` with zero `field_ranges` allocation).
+        for k in 0..pl.len() {
+            let l = pl[k];
+            if l == NONE {
+                continue;
+            }
+            if k < self.b.refs.len() && (self.b.refs[k] & REF_INNER) != 0 && (self.b.refs[k] & REF_BYTES) != 0 {
+                continue;
+            }
+            let info = self.li[l as usize];
+            if info.ti.cls == VC_MEM || info.ti.cls == VC_SCALAR && info.ti.mty == T_PTR {
+                self.seed_len_range(c, k as u64, b.module, b.local(l).ty);
             }
         }
         // Lower proved entry/return field relations (`entry_field_rels`) into `Body.field_rels`.

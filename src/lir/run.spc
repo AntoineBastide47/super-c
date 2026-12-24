@@ -671,10 +671,11 @@ extend Run {
         if lowered {
             sync_switch_counts(b, sw_nb1);
         }
-        if inlined || lowered {
+        let fwd0 = sc.o.forward_tail_enum(p, b);
+        if inlined || lowered || fwd0 {
             sc.o.forget();
         }
-        let _ = sc.o.run(p, b, inlined || lowered);
+        let _ = sc.o.run(p, b, inlined || lowered || fwd0);
         // The calls a callee's copy brought from a rare block of the callee that the walk left in a warm one
         // (a branch that folds with the caller's values: a vector known empty grows) inline as the caller's
         // own did. Two runs: the first folds the copies' branches and merges their blocks, the second forwards
@@ -747,6 +748,9 @@ extend Run {
         }
         // No walk follows: the rebuilt body is complete, and a walk after it made larger code.
         let _ = sc.o.results_in_place(p, b);
+        if sc.o.forward_tail_enum(p, b) {
+            let _ = sc.o.run(p, b, true);
+        }
         if sc.o.tail_self(p, b, j) {
             let _ = sc.o.run(p, b, true);
         }
