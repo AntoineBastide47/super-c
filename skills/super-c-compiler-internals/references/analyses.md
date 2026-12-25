@@ -80,7 +80,7 @@ pass returning `false` leaves the body unchanged and stamps its `cl_*` epoch):
 | `K_MEM`: private slots, alias classes, `@owned`/scope roots, block/loop writes & tags, per-inst slot escape events (`sl_ev_*`) | `Opt::memory`, `Opt::privates` | `Opt` (`pder`, `sclass`, `okeys`, `obits`, `bw`, `bt`, `sl_ev_*`, ...) | any change (`rebuild_with` keeps across `live_walk`) |
 | `K_SLOTS`: slot base, offset, escape (`slot_escapes` reuses `sl_ev_*`), copy writes | `Opt::slot_writes` | `Opt` (`sbase`, `soff`, `sl_*`; reused by `slot_read_val` during `live_walk`) | any change |
 | Rare blocks and loop weights | `Opt::estimate`, `Opt::weigh` | `BLOCK_RARE` on body, `Opt` | block/edge change |
-| Scoped order/range/known-zero/join facts and dominator-diamond `O_ICMP` jump-threading during walk | `Opt::order_facts`, `note_kzero`, `implied_icmp`, `param_bounds`, `join_out`/`join_in` | `Opt` scoped tables (`rel`, `ub`, `kzero`, `jfacts`) | scope / walk end |
+| Scoped order/range/`Tnum` (`known_zero` + `known_one` + carry-aware `tnum_add`)/`StridedCong` alignment/join facts and dominator-diamond `O_ICMP` jump-threading during walk | `Opt::order_facts`, `note_kzero`, `note_kone`, `tnum_add`, `tnum_of`, `implied_icmp`, `param_bounds`, `join_out`/`join_in` | `Opt` scoped tables (`rel`, `ub`, `kzero`/`kone`, `jfacts`) | scope / walk end |
 | Slot read/dead-write liveness (`path_dead`) | `Opt::slot_reads`, `path_dead` | `Opt.sread`, `strk`, `suse` | next rebuild |
 | Loop-transform shapes, latches, value read counts | `LoopOpt::shape`/`candidates`, `lu::loop_latches`, `lu::piv_count` | `LoopOpt` / pass locals | loop transform / pass |
 | Constant-time taint (`lir::ct`, post-opt) | `Check::violations`, `Check::strip` | `Check.taint`, `Check.rep` | body end |

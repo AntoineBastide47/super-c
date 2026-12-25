@@ -18,8 +18,10 @@ import json
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -622,6 +624,250 @@ def build_asm_diff_report(
     return "\n".join(lines)
 
 
+# ---- Interleaved A/A + A/B statistical gate, quiet-machine probe, and 3-field digest checks ----
+
+
+def parse_digest_line(stdout: str) -> tuple[int, int, int]:
+    """Parse strict 3-field `<work_units> <error_count> <digest_u64>` from last non-empty stdout line.
+
+    Fails closed (`ValueError`) on malformed lines, negative work units, non-zero `error_count`,
+    or out-of-range u64 digests.
+    """
+    lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+    if not lines:
+        raise ValueError("empty benchmark stdout; expected `<work_units> <error_count> <digest_u64>`")
+    parts = lines[-1].split()
+    if len(parts) != 3:
+        raise ValueError(f"malformed 3-field digest line (got {len(parts)} fields): {lines[-1]!r}")
+    work_units = int(parts[0], 10)
+    error_count = int(parts[1], 10)
+    digest_u64 = int(parts[2], 16) if parts[2].lower().startswith("0x") else int(parts[2], 10)
+    if work_units <= 0:
+        raise ValueError(f"work_units must be positive, got {work_units}")
+    if error_count != 0:
+        raise ValueError(f"benchmark reported non-zero error_count={error_count}")
+    if digest_u64 < 0 or digest_u64 > (1 << 64) - 1:
+        raise ValueError(f"digest_u64 out of uint64 range: {digest_u64}")
+    return work_units, error_count, digest_u64
+
+
+def verify_digest(expected: tuple[int, int, int], actual: tuple[int, int, int]) -> None:
+    """Fail-closed semantic invariance check between reference and candidate 3-field digests."""
+    if actual[1] != 0:
+        raise ValueError(f"candidate reported error_count={actual[1]}")
+    if expected[0] != actual[0] or expected[2] != actual[2]:
+        raise ValueError(
+            f"digest invariance failed: expected work={expected[0]} digest=0x{expected[2]:016x}, "
+            f"got work={actual[0]} digest=0x{actual[2]:016x}"
+        )
+
+
+def run_quiet_probe(iters: int = 80_000) -> int:
+    """Deterministic CPU micro-calibration probe returning elapsed nanoseconds."""
+    t0 = time.perf_counter_ns()
+    x = 0x9E3779B97F4A7C15
+    mask = 0xFFFFFFFFFFFFFFFF
+    for _ in range(iters):
+        x = (x + 0x9E3779B97F4A7C15) & mask
+        x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & mask
+    t1 = time.perf_counter_ns()
+    if x == 0:
+        # Prevent any hypothetical dead-loop elimination while staying deterministic.
+        return max(1, t1 - t0)
+    return max(1, t1 - t0)
+
+
+def check_quiet_machine(baseline_ns: int, sample_ns: int, max_jitter_permille: float = 80.0) -> tuple[bool, float]:
+    """Return `(is_quiet, drift_permille)` relative to calibrated baseline."""
+    if baseline_ns <= 0:
+        return True, 0.0
+    drift_permille = ((sample_ns - baseline_ns) / float(baseline_ns)) * 1000.0
+    return abs(drift_permille) <= max_jitter_permille, drift_permille
+
+
+def _quantile(sorted_vals: list[float], q: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    pos = q * (len(sorted_vals) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+def evaluate_ab_gate(
+    aa_pairs: list[tuple[float, float]],
+    ab_pairs: list[tuple[float, float]],
+    *,
+    min_pairs: int = 11,
+    margin_mult: float = 2.0,
+) -> dict[str, Any]:
+    """Evaluate interleaved A/A control spread vs alternating A/B gain.
+
+    Requires `len(aa_pairs) >= min_pairs`, `len(ab_pairs) >= min_pairs`, and
+    `ab_gain_permille >= margin_mult * aa_spread_permille` (strictly positive gain above 2x A/A noise floor).
+    """
+    if len(aa_pairs) < min_pairs or len(ab_pairs) < min_pairs:
+        return {
+            "passed": False,
+            "reason": f"insufficient samples: aa={len(aa_pairs)}, ab={len(ab_pairs)}, required>={min_pairs}",
+            "n_aa": len(aa_pairs),
+            "n_ab": len(ab_pairs),
+            "aa_spread_permille": 0.0,
+            "ab_gain_permille": 0.0,
+            "required_gain_permille": 0.0,
+        }
+    aa_diffs = sorted(((a1 - a2) / max(1e-12, 0.5 * (a1 + a2))) * 1000.0 for a1, a2 in aa_pairs)
+    aa_abs = sorted(abs(d) for d in aa_diffs)
+    aa_iqr = _quantile(aa_diffs, 0.75) - _quantile(aa_diffs, 0.25)
+    aa_med_abs = abs(statistics.median(aa_diffs))
+    aa_p75_abs = _quantile(aa_abs, 0.75)
+    aa_spread_permille = max(aa_iqr, aa_med_abs, aa_p75_abs)
+
+    ab_gains = sorted(((a - b) / max(1e-12, a)) * 1000.0 for a, b in ab_pairs)
+    ab_gain_permille = statistics.median(ab_gains)
+    ab_iqr_permille = _quantile(ab_gains, 0.75) - _quantile(ab_gains, 0.25)
+    required_gain = margin_mult * aa_spread_permille
+    passed = ab_gain_permille > 0.0 and ab_gain_permille >= required_gain
+    return {
+        "passed": passed,
+        "reason": "ok" if passed else f"ab_gain ({ab_gain_permille:.2f}‰) < {margin_mult:.1f}x aa_spread ({required_gain:.2f}‰)",
+        "n_aa": len(aa_pairs),
+        "n_ab": len(ab_pairs),
+        "aa_spread_permille": round(aa_spread_permille, 3),
+        "ab_gain_permille": round(ab_gain_permille, 3),
+        "ab_iqr_permille": round(ab_iqr_permille, 3),
+        "required_gain_permille": round(required_gain, 3),
+        "median_a_ns": round(statistics.median(a for a, _ in ab_pairs), 1),
+        "median_b_ns": round(statistics.median(b for _, b in ab_pairs), 1),
+    }
+
+
+def _time_shell_cmd(cmd: str) -> tuple[int, str]:
+    t0 = time.perf_counter_ns()
+    res = subprocess.run(cmd, shell=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    t1 = time.perf_counter_ns()
+    if res.returncode != 0:
+        raise RuntimeError(f"command failed ({res.returncode}): {cmd}\n{res.stderr}")
+    return max(1, t1 - t0), res.stdout
+
+
+def run_exec_ab(
+    *,
+    cmd_a: str,
+    cmd_b: str,
+    n_pairs: int = 11,
+    use_quiet_probe: bool = True,
+    check_digest: bool = False,
+    max_retries_per_pair: int = 3,
+) -> dict[str, Any]:
+    """Run N>=11 interleaved A/A control pairs and alternating A/B pairs with optional quiet-probe & digest check."""
+    if n_pairs < 11:
+        raise ValueError(f"--aa-runs must be >= 11, got {n_pairs}")
+    baseline_probe = 0
+    if use_quiet_probe:
+        probes = sorted(run_quiet_probe() for _ in range(5))
+        baseline_probe = probes[len(probes) // 2]
+
+    # Untimed warmup + reference digest capture.
+    _, out_a0 = _time_shell_cmd(cmd_a)
+    _, out_b0 = _time_shell_cmd(cmd_b)
+    ref_digest: tuple[int, int, int] | None = None
+    if check_digest:
+        ref_digest = parse_digest_line(out_a0)
+        verify_digest(ref_digest, parse_digest_line(out_b0))
+
+    aa_pairs: list[tuple[float, float]] = []
+    ab_pairs: list[tuple[float, float]] = []
+    discarded_noisy = 0
+
+    for i in range(n_pairs):
+        for attempt in range(max_retries_per_pair + 1):
+            p_pre = run_quiet_probe() if use_quiet_probe else baseline_probe
+            ta1, oa1 = _time_shell_cmd(cmd_a)
+            ta2, oa2 = _time_shell_cmd(cmd_a)
+            p_post = run_quiet_probe() if use_quiet_probe else baseline_probe
+            if check_digest and ref_digest is not None:
+                verify_digest(ref_digest, parse_digest_line(oa1))
+                verify_digest(ref_digest, parse_digest_line(oa2))
+            q1, _ = check_quiet_machine(baseline_probe, p_pre)
+            q2, _ = check_quiet_machine(baseline_probe, p_post)
+            if not use_quiet_probe or (q1 and q2) or attempt == max_retries_per_pair:
+                aa_pairs.append((float(ta1), float(ta2)))
+                break
+            discarded_noisy += 1
+
+        for attempt in range(max_retries_per_pair + 1):
+            p_pre = run_quiet_probe() if use_quiet_probe else baseline_probe
+            if i % 2 == 0:
+                ta, oa = _time_shell_cmd(cmd_a)
+                tb, ob = _time_shell_cmd(cmd_b)
+            else:
+                tb, ob = _time_shell_cmd(cmd_b)
+                ta, oa = _time_shell_cmd(cmd_a)
+            p_post = run_quiet_probe() if use_quiet_probe else baseline_probe
+            if check_digest and ref_digest is not None:
+                verify_digest(ref_digest, parse_digest_line(oa))
+                verify_digest(ref_digest, parse_digest_line(ob))
+            q1, _ = check_quiet_machine(baseline_probe, p_pre)
+            q2, _ = check_quiet_machine(baseline_probe, p_post)
+            if not use_quiet_probe or (q1 and q2) or attempt == max_retries_per_pair:
+                ab_pairs.append((float(ta), float(tb)))
+                break
+            discarded_noisy += 1
+
+    gate = evaluate_ab_gate(aa_pairs, ab_pairs, min_pairs=n_pairs)
+    gate["discarded_noisy_rounds"] = discarded_noisy
+    if ref_digest is not None:
+        gate["work_units"] = ref_digest[0]
+        gate["digest_u64"] = f"0x{ref_digest[2]:016x}"
+    return gate
+
+
+def run_self_test() -> None:
+    """Self-test all benchmark rigor primitives: 3-field digest, quiet-machine probe, and A/A+A/B gate."""
+    # 1. Strict 3-field digest parsing & fail-closed checks.
+    assert parse_digest_line("1048576 0 0x123456789abcdef0\n") == (1048576, 0, 0x123456789ABCDEF0)
+    assert parse_digest_line("header\n512 0 42\n") == (512, 0, 42)
+    for bad in ("", "100 0", "100 1 0xdeadbeef", "0 0 0x1", "100 0 0x10000000000000000"):
+        try:
+            parse_digest_line(bad)
+            raise AssertionError(f"expected ValueError for {bad!r}")
+        except ValueError:
+            pass
+    verify_digest((1000, 0, 0xCAFE), (1000, 0, 0xCAFE))
+    for mismatch in ((999, 0, 0xCAFE), (1000, 0, 0xCAFF), (1000, 1, 0xCAFE)):
+        try:
+            verify_digest((1000, 0, 0xCAFE), mismatch)
+            raise AssertionError(f"expected ValueError for mismatch {mismatch!r}")
+        except ValueError:
+            pass
+
+    # 2. Quiet-machine probe accept/reject.
+    q_ok, _ = check_quiet_machine(1_000_000, 1_030_000, max_jitter_permille=80.0)
+    q_bad, _ = check_quiet_machine(1_000_000, 1_250_000, max_jitter_permille=80.0)
+    assert q_ok and not q_bad, "quiet-machine threshold check failed"
+    assert run_quiet_probe(1000) > 0, "quiet probe returned non-positive time"
+
+    # 3. A/A + A/B gate: clean signal passes, noisy/weak signal fails, under-sampled fails.
+    aa_clean = [(1000.0, 1003.0), (1002.0, 999.0)] * 6  # 12 pairs, ~3‰ spread
+    ab_strong = [(1000.0, 950.0)] * 12  # +50‰ gain >> 2 * 3‰
+    g_pass = evaluate_ab_gate(aa_clean, ab_strong, min_pairs=11)
+    assert g_pass["passed"], f"expected clean signal to pass: {g_pass}"
+
+    aa_noisy = [(1000.0, 1020.0), (1020.0, 1000.0)] * 6  # ~20‰ spread
+    ab_weak = [(1000.0, 985.0)] * 12  # +15‰ gain < 2 * 20‰
+    g_weak = evaluate_ab_gate(aa_noisy, ab_weak, min_pairs=11)
+    assert not g_weak["passed"], f"expected weak signal below 2x A/A noise to fail: {g_weak}"
+
+    g_short = evaluate_ab_gate(aa_clean[:5], ab_strong[:5], min_pairs=11)
+    assert not g_short["passed"], f"expected N<11 to fail: {g_short}"
+
+    print("bench_ab self-test: PASS (digest, quiet-probe, A/A+A/B gate)")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Run before (git stash) vs after (unstashed) Super-C self-compile bench and compare stats."
@@ -672,8 +918,50 @@ def main() -> int:
         metavar=("BEFORE_BIN", "AFTER_BIN"),
         help="Skip running benchmarks; disassemble and diff two binaries directly",
     )
+    parser.add_argument(
+        "--exec-ab",
+        nargs=2,
+        metavar=("CMD_A", "CMD_B"),
+        help="Run N>=11 interleaved A/A control + alternating A/B timing gate on two commands",
+    )
+    parser.add_argument(
+        "--aa-runs",
+        type=int,
+        default=11,
+        help="Number of interleaved A/A and A/B pairs for --exec-ab (minimum 11, default: 11)",
+    )
+    parser.add_argument(
+        "--quiet-probe",
+        action="store_true",
+        help="Run a micro-calibration probe around each pair to discard disturbed noisy-neighbor rounds",
+    )
+    parser.add_argument(
+        "--check-digest",
+        action="store_true",
+        help="Require strict 3-field `<work_units> <error_count> <digest_u64>` stdout invariance (fail-closed)",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in unit tests for A/A+A/B gating, quiet-machine probe, and 3-field digest checks",
+    )
     parser.add_argument("extra_bench_args", nargs="*", help="Extra arguments forwarded to `super-c bench`")
     args = parser.parse_args()
+
+    if args.self_test:
+        run_self_test()
+        return 0
+
+    if args.exec_ab:
+        report_obj = run_exec_ab(
+            cmd_a=args.exec_ab[0],
+            cmd_b=args.exec_ab[1],
+            n_pairs=args.aa_runs,
+            use_quiet_probe=args.quiet_probe,
+            check_digest=args.check_digest,
+        )
+        print(json.dumps(report_obj, indent=2))
+        return 0 if report_obj["passed"] else 2
 
     sym_filters = (
         [s.strip() for s in args.diff_asm_symbols.split(",") if s.strip()]

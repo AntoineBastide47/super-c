@@ -219,6 +219,9 @@ const ALIGN_KEY: u64 = 1u64 << 51;
 const NONNULL_KEY: u64 = 1u64 << 52;
 const KZERO_LO_KEY: u64 = 1u64 << 53;
 const KZERO_HI_KEY: u64 = 1u64 << 54;
+const KONE_LO_KEY: u64 = 1u64 << 55;
+const KONE_HI_KEY: u64 = 1u64 << 56;
+const KBITS_KEYS: u64 = KZERO_LO_KEY | KZERO_HI_KEY | KONE_LO_KEY | KONE_HI_KEY;
 const UB_PLAIN_KEY: u64 = 1u64 << 63;
 const UB_PLAIN_TAG: u32 = (UB_PLAIN_KEY >> 40) as u32;
 // `Opt::overwrite` keeps at most PEND_MAX stores (PEND_FP_MAX in small FP-heavy bodies), and a fill of at most FILL_MAX bytes.
@@ -3540,8 +3543,15 @@ extend Opt {
         self.unr.has_grow_sym = false;
         self.unr.preempt_sym = NONE;
         self.unr.cancel_sym = NONE;
+        self.unr.alloc_fresh_mask = 0;
+        self.unr.alloc_free_mask = 0;
         for s in 0..b.syms.len() {
             let sy = pk.syms[b.syms[s] as usize];
+            if sy.alloc == ALLOC_FRESH && s < 64 {
+                self.unr.alloc_fresh_mask |= 1u64 << s as u64;
+            } else if sy.alloc == ALLOC_FREE && s < 64 {
+                self.unr.alloc_free_mask |= 1u64 << s as u64;
+            }
             let mut vs: u8 = lu::VSYM_NONE;
             if sy.kind == SK_FUNC {
                 let nm = pk.spell(sy.name);
@@ -11525,7 +11535,10 @@ extend Opt {
                                     changed = true;
                                 }
                                 if self.repl[i as usize] == VNONE && is_int(u.ty) && u.ty != T_PTR && u.ty != T_I128 {
-                                    changed = self.select_step(b, k as u32, i) || changed;
+                                    if self.select_step(b, k as u32, i) {
+                                        changed = true;
+                                        self.refold = true;
+                                    }
                                 }
                                 // A select on a condition the branches before the block decide is that side.
                                 if b.insts[i as usize].op == O_SELECT && self.repl[i as usize] == VNONE {
@@ -13147,7 +13160,7 @@ extend Opt {
             if table == LOG_UB {
                 if (key & (SLO_KEY | SHI_KEY)) != 0 {
                     self.nsigned -= 1;
-                } else if (key & (KZERO_LO_KEY | KZERO_HI_KEY)) != 0 {
+                } else if (key & KBITS_KEYS) != 0 {
                     self.nkzero -= 1;
                 }
             }
@@ -13171,7 +13184,7 @@ extend Opt {
                 self.sr_bloom |= bbit;
                 self.nsigned += 1;
             }
-            if (key & (KZERO_LO_KEY | KZERO_HI_KEY)) != 0 {
+            if (key & KBITS_KEYS) != 0 {
                 self.kzero_bloom |= bbit;
                 self.nkzero += 1;
             }
@@ -23831,16 +23844,56 @@ extend Opt {
         } else {
             switch t.op {
                 ir::O_LOAD | ir::O_STORE | ir::O_PTRADD => {
-                    // Item 7: upgrade `O_LOAD` / `O_STORE` alignment from dominating proved `ALIGN_KEY`
-                    // (not `MEM_BLOCK`, whose verifier invariant requires exact vector-byte alignment).
-                    if t.op != O_PTRADD && (t.aux & MEM_BLOCK) == 0 && self.ub_has(ALIGN_KEY) {
-                        let (base, off) = address(b, t);
-                        if let Some(al) = self.ub.get(&(ALIGN_KEY | base as u64)) {
-                            let a = al.min(6) as u16;
-                            let cur_a = t.aux & 0xF;
-                            if a > cur_a && (off & (1i64 << a as i64) - 1) == 0 {
-                                t.aux = t.aux & ~0xFu16 | a;
+                    // Item 7 + StridedCong: upgrade `O_LOAD` / `O_STORE` alignment from dominating
+                    // `ALIGN_KEY` or stack slot alignment combined with `Tnum` index trailing zeros.
+                    if t.op != O_PTRADD && (t.aux & MEM_BLOCK) == 0 {
+                        let mut best_a = (t.aux & 0xF) as u32;
+                        if self.ub_has(ALIGN_KEY) {
+                            let (base, off) = address(b, t);
+                            if let Some(al) = self.ub.get(&(ALIGN_KEY | base as u64)) {
+                                let a = al.min(6);
+                                if a > best_a && (off & (1i64 << a as i64) - 1) == 0 {
+                                    best_a = a;
+                                }
                             }
+                        }
+                        if (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && b.insts[t.a as usize].op == O_PTRADD && b.insts[t.a as usize].b != VNONE {
+                            let pa = b.insts[t.a as usize];
+                            let sc = scale_of(pa) as u64;
+                            if sc != 0 && (sc & sc - 1) == 0 {
+                                let mut base_al: u32 = 0;
+                                let mut base_off: i64 = 0;
+                                let s = slot_place(b, pa.a, &mut base_off);
+                                if s != NONE {
+                                    base_al = (b.slots[s as usize].align_log2 as u32).min(6);
+                                } else if self.ub_has(ALIGN_KEY) {
+                                    if let Some(al) = self.ub.get(&(ALIGN_KEY | pa.a as u64)) {
+                                        base_al = al.min(6);
+                                    }
+                                }
+                                if base_al > best_a {
+                                    let sc_tz = sc.trailing_zeros() as u32;
+                                    let idx_tz = if sc_tz < base_al && self.tnum_has_signal(b, pa.b) {
+                                        self.tnum_of(pk, b, pa.b, 3).0.trailing_ones() as u32
+                                    } else {
+                                        0u32
+                                    };
+                                    let step_al = (idx_tz + sc_tz).min(6);
+                                    let tot_off = base_off + (pa.c as i32) as i64 + (t.c as i32) as i64;
+                                    let off_al = if tot_off == 0 {
+                                        6u32
+                                    } else {
+                                        ((tot_off as u64).trailing_zeros() as u32).min(6)
+                                    };
+                                    let a = base_al.min(step_al).min(off_al);
+                                    if a > best_a {
+                                        best_a = a;
+                                    }
+                                }
+                            }
+                        }
+                        if best_a > (t.aux & 0xF) as u32 {
+                            t.aux = t.aux & ~0xFu16 | best_a as u16;
                         }
                     }
                     // A load or a store through a constant index of a slot's address, its bytes inside the slot and aligned
@@ -23932,16 +23985,20 @@ extend Opt {
                     b.insts[i as usize] = t;
                 },
                 ir::O_ICMP => {
-                    // Fold `x == c` / `x != c` when any 1-bit of `c` is known-zero on `x`.
-                    if self.nkzero != 0 && (t.aux == C_EQ || t.aux == C_NE) && !is_vec(t.ty) && (self.kzero_bloom & bloom_bit(
-                        t.a,
-                    )) != 0 {
+                    // Fold `x == c` / `x != c` from full tristate `Tnum` (`known_zero` + `known_one`).
+                    if (t.aux == C_EQ || t.aux == C_NE) && !is_vec(t.ty) {
                         let vty = b.type_of(t.a);
                         if is_int(vty) && vty != T_I128 {
                             if let Some(kc) = int_bits(b, t.b) {
-                                let m = width_mask(vty, pk.ptr_bytes);
-                                if (self.known_zero_bits(t.a) & (kc & m)) != 0 {
-                                    t = iconst(t.ty, (t.aux == C_NE) as u64);
+                                if self.tnum_has_signal(b, t.a) {
+                                    let m = width_mask(vty, pk.ptr_bytes);
+                                    let km = kc & m;
+                                    let (kz, ko) = self.tnum_of(pk, b, t.a, 3);
+                                    if (kz & km) != 0 || (ko & ~km & m) != 0 {
+                                        t = iconst(t.ty, (t.aux == C_NE) as u64);
+                                    } else if (kz | ko) == m {
+                                        t = iconst(t.ty, (ko == km == (t.aux == C_EQ)) as u64);
+                                    }
                                 }
                             }
                         }
@@ -24111,18 +24168,23 @@ extend Opt {
                     b.insts[i as usize] = t;
                 },
                 ir::O_AND => {
-                    // Item 9: fold `x & k` to `0` when all bits of `k` are proved known-zero on `x`,
-                    // or to `x` when every bit cleared by `& k` is already known-zero on `x`.
-                    if self.nkzero != 0 && !is_vec(t.ty) && t.ty != T_I128 && (self.kzero_bloom & bloom_bit(t.a)) != 0 {
+                    // Full `Tnum` (`known_zero` + `known_one`) fold for `x & k`:
+                    // all bits of `k` known-zero -> `0`; all bits of `k` known-one -> `k`;
+                    // all bits cleared by `& k` known-zero -> `x`.
+                    if !is_vec(t.ty) && is_int(t.ty) && t.ty != T_I128 {
                         if let Some(kc) = int_bits(b, t.b) {
-                            let kz = self.known_zero_bits(t.a);
-                            let m = width_mask(t.ty, pk.ptr_bytes);
-                            let km = kc & m;
-                            if (kz & km) == km {
-                                t = iconst(t.ty, 0);
-                            } else if (~kc & m & ~kz) == 0 {
-                                self.repl[i as usize] = t.a;
-                                return true;
+                            if self.tnum_has_signal(b, t.a) {
+                                let (kz, ko) = self.tnum_of(pk, b, t.a, 3);
+                                let m = width_mask(t.ty, pk.ptr_bytes);
+                                let km = kc & m;
+                                if (kz & km) == km {
+                                    t = iconst(t.ty, 0);
+                                } else if (ko & km) == km {
+                                    t = iconst(t.ty, km);
+                                } else if (~km & m & ~kz) == 0 {
+                                    self.repl[i as usize] = t.a;
+                                    return true;
+                                }
                             }
                         }
                     }
@@ -24458,6 +24520,26 @@ extend Opt {
                             }
                         },
                         ir::O_OR => {
+                            if !is_vec(t.ty) && is_int(t.ty) && t.ty != T_I128 {
+                                let ot = b.insts[i as usize];
+                                if ot.op == O_OR {
+                                    if let Some(kc) = int_bits(b, ot.b) {
+                                        if self.tnum_has_signal(b, ot.a) {
+                                            let m = width_mask(ot.ty, pk.ptr_bytes);
+                                            let km = kc & m;
+                                            let (kz, ko) = self.tnum_of(pk, b, ot.a, 3);
+                                            if (ko & km) == km {
+                                                self.repl[i as usize] = ot.a;
+                                                return true;
+                                            }
+                                            if (kz | ko | km) == m {
+                                                self.repl[i as usize] = self.constant(b, ot.ty, (ko | km) & m);
+                                                return true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if self.combine_loads(pk, b, k, i) || self.byte_perm(pk, b, i) {
                                 return true;
                             }
@@ -24470,12 +24552,72 @@ extend Opt {
                             }
                         },
                         ir::O_XOR => {
+                            if !is_vec(t.ty) && is_int(t.ty) && t.ty != T_I128 {
+                                let xt = b.insts[i as usize];
+                                if xt.op == O_XOR {
+                                    if let Some(kc) = int_bits(b, xt.b) {
+                                        if self.tnum_has_signal(b, xt.a) {
+                                            let m = width_mask(xt.ty, pk.ptr_bytes);
+                                            let km = kc & m;
+                                            let (kz, ko) = self.tnum_of(pk, b, xt.a, 3);
+                                            if (kz | ko) == m {
+                                                self.repl[i as usize] = self.constant(b, xt.ty, (ko ^ km) & m);
+                                                return true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if !in_loop && self.wide_trunc(b, k, i) {
                                 return true;
                             }
                         },
                         ir::O_SELECT => {
                             nonzero_arm(b, i);
+                            // Sink zero-extension out of `select(c, zext(x), 0)` / `select(c, 0, zext(x))` so
+                            // the select runs in narrow lanes and exposes `O_ZEXT` to widening reductions.
+                            if b.insts[i as usize].op == O_SELECT && !is_vec(t.ty) && is_int(t.ty) && t.ty != T_I128 {
+                                let st = b.insts[i as usize];
+                                let zb = int_bits(b, st.b) == Some(0u64);
+                                let zc = int_bits(b, st.c) == Some(0u64);
+                                if zb != zc {
+                                    let arm = ast::pick(zc, st.b, st.c);
+                                    if (arm & (VPARAM | VFLAG)) == 0 && arm != VNONE && arm as usize < self.icount.len() && b.insts[arm as usize].op == O_ZEXT && self.icount[arm as usize] == 1 {
+                                        let inner = b.insts[arm as usize].a;
+                                        let it = b.type_of(inner);
+                                        let is_flag = (inner & VFLAG) != 0 || (inner & VPARAM) == 0 && inner != VNONE && (b.insts[inner as usize].op == O_ICMP || b.insts[inner as usize].op == O_FCMP);
+                                        if !is_flag && is_int(it) && type_bits(it, pk.ptr_bytes) >= 8 && type_bits(
+                                            it,
+                                            pk.ptr_bytes,
+                                        ) < type_bits(st.ty, pk.ptr_bytes) {
+                                            let nz = self.constant(b, it, 0);
+                                            let nsel = self.before(
+                                                b,
+                                                k,
+                                                i,
+                                                Inst {
+                                                    op: O_SELECT,
+                                                    ty: it,
+                                                    aux: 0,
+                                                    a: st.a,
+                                                    b: ast::pick(zc, inner, nz),
+                                                    c: ast::pick(zc, nz, inner),
+                                                },
+                                            );
+                                            b.insts[i as usize] = Inst {
+                                                op: O_ZEXT,
+                                                ty: st.ty,
+                                                aux: 0,
+                                                a: nsel,
+                                                b: VNONE,
+                                                c: VNONE,
+                                            };
+                                            let _ = self.number(pk, b, k, i);
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
                             if !in_loop && self.wide_trunc(b, k, i) {
                                 return true;
                             }
@@ -26907,6 +27049,266 @@ extend Opt {
         return hi << 32 | lo;
     }
 
+    @noinline
+    fn note_kone(self: &mut Self, v: Value, mask: u64) {
+        if v == VNONE || (v & VFLAG) != 0 || mask == 0 {
+            return;
+        }
+        let lo = (mask & 0xFFFFFFFFu64) as u32;
+        let hi = (mask >> 32) as u32;
+        let hit = self.nkzero != 0 && (self.kzero_bloom & bloom_bit(v)) != 0;
+        if lo != 0 {
+            let prev = if hit && self.ub_has(KONE_LO_KEY) {
+                switch self.ub.get(&(KONE_LO_KEY | v as u64)) {
+                    Some(x) => *x,
+                    None => 0u32,
+                }
+            } else {
+                0u32
+            };
+            if (prev | lo) != prev {
+                self.enter(LOG_UB, KONE_LO_KEY | v as u64, prev | lo);
+            }
+        }
+        if hi != 0 {
+            let prev = if hit && self.ub_has(KONE_HI_KEY) {
+                switch self.ub.get(&(KONE_HI_KEY | v as u64)) {
+                    Some(x) => *x,
+                    None => 0u32,
+                }
+            } else {
+                0u32
+            };
+            if (prev | hi) != prev {
+                self.enter(LOG_UB, KONE_HI_KEY | v as u64, prev | hi);
+            }
+        }
+    }
+
+    const fn known_one_bits(self: &Self, v: Value) u64 {
+        if self.nkzero == 0 || v == VNONE || (v & VFLAG) != 0 || (self.kzero_bloom & bloom_bit(v)) == 0 {
+            return 0;
+        }
+        let lo = if self.ub_has(KONE_LO_KEY) {
+            switch self.ub.get(&(KONE_LO_KEY | v as u64)) {
+                Some(x) => (*x) as u64,
+                None => 0u64,
+            }
+        } else {
+            0u64
+        };
+        let hi = if self.ub_has(KONE_HI_KEY) {
+            switch self.ub.get(&(KONE_HI_KEY | v as u64)) {
+                Some(x) => (*x) as u64,
+                None => 0u64,
+            }
+        } else {
+            0u64
+        };
+        return hi << 32 | lo;
+    }
+
+    // Carry-aware tristate known-bit addition (Vishwanathan/eBPF `tnum_add`): exact for power-of-2
+    // strided congruences (`x ≡ r (mod 2^k)`) and carry propagation through unknown bits.
+    const fn tnum_add(kz_a: u64, ko_a: u64, kz_b: u64, ko_b: u64, m: u64) (u64, u64) {
+        let ma = m & ~(kz_a | ko_a);
+        let mb = m & ~(kz_b | ko_b);
+        let sm = ma.wrapping_add(mb);
+        let sv = ko_a.wrapping_add(ko_b);
+        let sigma = sm.wrapping_add(sv);
+        let chi = sigma ^ sv;
+        let mu = (chi | ma | mb) & m;
+        let ko = sv & ~mu & m;
+        let kz = m & ~mu & ~sv;
+        return (kz, ko);
+    }
+
+    // Fast O(1) leaf check for `tnum_has_signal`: true when `v` has scoped known-bit facts or is a
+    // bit-producing opcode (filtering out unfacted params, loads, calls, and unrelated ops).
+    const fn tnum_has_leaf(self: &Self, b: &Body, v: Value) bool {
+        if v == VNONE || (v & VFLAG) != 0 {
+            return false;
+        }
+        if self.nkzero != 0 && (self.kzero_bloom & bloom_bit(v)) != 0 {
+            return true;
+        }
+        if (v & VPARAM) != 0 {
+            return false;
+        }
+        let op = b.insts[v as usize].op;
+        return op == O_ICONST || op == O_AND || op == O_OR || op == O_XOR || op == O_SHL || op == O_LSHR || op == O_ASHR || op == O_ZEXT || op == O_TRUNC || op == O_NOT || op == O_ADD || op == O_SUB || op == O_MUL || op == O_SELECT || op == O_ICMP;
+    }
+
+    // Fast O(1) gate before recursing into `tnum_of`: rejects values that cannot yield known bits
+    // (such as unfacted params/loads or `add(param, 1)` loops) without recursive calls.
+    const fn tnum_has_signal(self: &Self, b: &Body, v: Value) bool {
+        if v == VNONE || (v & VFLAG) != 0 {
+            return false;
+        }
+        if self.nkzero != 0 && (self.kzero_bloom & bloom_bit(v)) != 0 {
+            return true;
+        }
+        if (v & VPARAM) != 0 {
+            return false;
+        }
+        let op = b.insts[v as usize].op;
+        if op == O_ICONST || op == O_AND || op == O_OR || op == O_XOR || op == O_SHL || op == O_LSHR || op == O_ZEXT || op == O_NOT || op == O_ICMP {
+            return true;
+        }
+        if op == O_TRUNC || op == O_ASHR {
+            return self.tnum_has_leaf(b, b.insts[v as usize].a);
+        }
+        if op == O_ADD || op == O_SUB {
+            let t = b.insts[v as usize];
+            return self.tnum_has_leaf(b, t.a) && self.tnum_has_leaf(b, t.b);
+        }
+        if op == O_MUL {
+            let t = b.insts[v as usize];
+            return self.tnum_has_leaf(b, t.a) || self.tnum_has_leaf(b, t.b);
+        }
+        if op == O_SELECT {
+            let t = b.insts[v as usize];
+            return self.tnum_has_leaf(b, t.b) && self.tnum_has_leaf(b, t.c);
+        }
+        return false;
+    }
+
+    // Full tristate known-bit (`Tnum`) transfer: returns `(known_zero, known_one)` masked to `v`'s width,
+    // merging scoped branch/assumption facts (`KZERO_*`, `KONE_*`) with bounded structural propagation.
+    fn tnum_of(self: &Self, pk: &Package, b: &Body, v: Value, depth: u32) (u64, u64) {
+        if v == VNONE || (v & VFLAG) != 0 {
+            return (0u64, 0u64);
+        }
+        let ty = b.type_of(v);
+        if !is_int(ty) || is_vec(ty) || ty == T_I128 {
+            return (0u64, 0u64);
+        }
+        let m = width_mask(ty, pk.ptr_bytes);
+        if let Some(kc) = int_bits(b, v) {
+            let km = kc & m;
+            return (m & ~km, km);
+        }
+        let mut kz = 0u64;
+        let mut ko = 0u64;
+        if self.nkzero != 0 && (self.kzero_bloom & bloom_bit(v)) != 0 {
+            kz = self.known_zero_bits(v) & m;
+            ko = self.known_one_bits(v) & m;
+        }
+        if depth != 0 && (v & VPARAM) == 0 {
+            let t = b.insts[v as usize];
+            let mut skz = 0u64;
+            let mut sko = 0u64;
+            if t.op == O_AND {
+                let (zb, ob) = self.tnum_of(pk, b, t.b, depth - 1);
+                let (za, oa) = self.tnum_of(pk, b, t.a, depth - 1);
+                skz = za | zb;
+                sko = oa & ob;
+            } else if t.op == O_OR {
+                let (zb, ob) = self.tnum_of(pk, b, t.b, depth - 1);
+                let (za, oa) = self.tnum_of(pk, b, t.a, depth - 1);
+                skz = za & zb;
+                sko = oa | ob;
+            } else if t.op == O_XOR {
+                let (zb, ob) = self.tnum_of(pk, b, t.b, depth - 1);
+                if (zb | ob) != 0 {
+                    let (za, oa) = self.tnum_of(pk, b, t.a, depth - 1);
+                    skz = za & zb | oa & ob;
+                    sko = za & ob | oa & zb;
+                }
+            } else if t.op == O_NOT {
+                let (za, oa) = self.tnum_of(pk, b, t.a, depth - 1);
+                skz = oa;
+                sko = za;
+            } else if t.op == O_ZEXT {
+                let st = b.type_of(t.a);
+                if is_int(st) && !is_vec(st) && st != T_I128 {
+                    let sm = width_mask(st, pk.ptr_bytes);
+                    let (za, oa) = self.tnum_of(pk, b, t.a, depth - 1);
+                    skz = za & sm | m & ~sm;
+                    sko = oa & sm;
+                }
+            } else if t.op == O_TRUNC {
+                let (za, oa) = self.tnum_of(pk, b, t.a, depth - 1);
+                skz = za & m;
+                sko = oa & m;
+            } else if t.op == O_SHL || t.op == O_LSHR || t.op == O_ASHR {
+                if let Some(ks) = int_bits(b, t.b) {
+                    let bits = type_bits(ty, pk.ptr_bytes) as u64;
+                    if ks < bits {
+                        let (za, oa) = self.tnum_of(pk, b, t.a, depth - 1);
+                        if t.op == O_SHL {
+                            let low = if ks == 0 {
+                                0u64
+                            } else {
+                                (1u64 << ks) - 1
+                            };
+                            skz = (za << ks | low) & m;
+                            sko = oa << ks & m;
+                        } else if t.op == O_LSHR {
+                            let top = m & ~(m >> ks);
+                            skz = (za >> ks | top) & m;
+                            sko = oa >> ks & m;
+                        } else {
+                            let top = m & ~(m >> ks);
+                            let sbit = 1u64 << bits - 1;
+                            skz = (za >> ks | ast::pick((za & sbit) != 0, top, 0u64)) & m;
+                            sko = (oa >> ks | ast::pick((oa & sbit) != 0, top, 0u64)) & m;
+                        }
+                    }
+                }
+            } else if t.op == O_ADD {
+                let (zb, ob) = self.tnum_of(pk, b, t.b, depth - 1);
+                if (zb | ob) != 0 {
+                    let (za, oa) = self.tnum_of(pk, b, t.a, depth - 1);
+                    if (za | oa) != 0 {
+                        let (rz, ro) = Opt::tnum_add(za, oa, zb, ob, m);
+                        skz = rz;
+                        sko = ro;
+                    }
+                }
+            } else if t.op == O_SUB {
+                let (zb, ob) = self.tnum_of(pk, b, t.b, depth - 1);
+                if (zb | ob) != 0 {
+                    let (za, oa) = self.tnum_of(pk, b, t.a, depth - 1);
+                    if (za | oa) != 0 {
+                        // `a - b = a + (~b) + 1`: compose two `tnum_add` steps.
+                        let (nz, no) = Opt::tnum_add(ob & m, zb & m, m & ~1u64, 1u64, m);
+                        let (rz, ro) = Opt::tnum_add(za, oa, nz, no, m);
+                        skz = rz;
+                        sko = ro;
+                    }
+                }
+            } else if t.op == O_MUL {
+                let (zb, ob) = self.tnum_of(pk, b, t.b, depth - 1);
+                let (za, oa) = self.tnum_of(pk, b, t.a, depth - 1);
+                let tz = (za.trailing_ones() as u64 + zb.trailing_ones() as u64).min(type_bits(ty, pk.ptr_bytes));
+                skz = if tz >= 64 {
+                    m
+                } else if tz == 0 {
+                    0u64
+                } else {
+                    (1u64 << tz) - 1 & m
+                };
+                sko = oa & ob & 1;
+            } else if t.op == O_SELECT {
+                let (zb, ob) = self.tnum_of(pk, b, t.b, depth - 1);
+                if (zb | ob) != 0 {
+                    let (zc, oc) = self.tnum_of(pk, b, t.c, depth - 1);
+                    skz = zb & zc;
+                    sko = ob & oc;
+                }
+            } else if t.op == O_ICMP && !is_vec(t.ty) {
+                skz = m & ~1u64;
+            }
+            kz = (kz | skz) & m;
+            ko = (ko | sko) & m;
+        }
+        if (kz & ko) != 0 {
+            return (0u64, 0u64);
+        }
+        return (kz, ko);
+    }
+
     fn note_align_ptr(self: &mut Self, b: &Body, v: Value, align: u64) {
         if align < 2 || (align & align - 1) != 0 {
             return;
@@ -26945,40 +27347,96 @@ extend Opt {
                     self.enter(LOG_UB, NONNULL_KEY | t.b as u64, 1);
                 }
             }
-            // Known-zero bits and alignment from `(x & mask) == 0` or `(x % k) == 0`.
+            // Known-zero / known-one bits and alignment from `(x & mask) == c`, `(x | mask) == c`,
+            // `(x % 2^k) == 0`, or direct `x == c`.
             if t.aux == C_EQ {
-                let lhs = if int_bits(b, t.b) == Some(0u64) {
-                    t.a
-                } else if int_bits(b, t.a) == Some(0u64) {
-                    t.b
+                let (lhs, rhs_c) = if let Some(kc) = int_bits(b, t.b) {
+                    (t.a, Some(kc))
+                } else if let Some(kc) = int_bits(b, t.a) {
+                    (t.b, Some(kc))
                 } else {
-                    VNONE
+                    (VNONE, Option::<u64>::None)
                 };
-                if lhs != VNONE && (lhs & (VPARAM | VFLAG)) == 0 {
-                    let lt = b.insts[lhs as usize];
-                    let m = width_mask(lt.ty, pk.ptr_bytes);
-                    if lt.op == O_AND {
-                        if let Some(km) = int_bits(b, lt.b) {
-                            let mk = km & m;
-                            self.note_kzero(lt.a, mk);
-                            if mk > 0 && (mk + 1 & mk) == 0 {
-                                self.note_align_ptr(b, lt.a, mk + 1);
+                if lhs != VNONE && rhs_c.is_some() && (lhs & VFLAG) == 0 && is_int(b.type_of(lhs)) && b.type_of(lhs) != T_I128 {
+                    let m = width_mask(b.type_of(lhs), pk.ptr_bytes);
+                    let cc = rhs_c.unwrap() & m;
+                    self.note_kzero(lhs, m & ~cc);
+                    self.note_kone(lhs, cc);
+                    if (lhs & VPARAM) == 0 {
+                        let lt = b.insts[lhs as usize];
+                        if lt.op == O_AND {
+                            if let Some(km) = int_bits(b, lt.b) {
+                                let mk = km & m;
+                                if (cc & ~mk) == 0 {
+                                    self.note_kzero(lt.a, mk & ~cc);
+                                    self.note_kone(lt.a, mk & cc);
+                                    if cc == 0 && mk > 0 && (mk + 1 & mk) == 0 {
+                                        self.note_align_ptr(b, lt.a, mk + 1);
+                                    }
+                                }
+                            } else if let Some(km) = int_bits(b, lt.a) {
+                                let mk = km & m;
+                                if (cc & ~mk) == 0 {
+                                    self.note_kzero(lt.b, mk & ~cc);
+                                    self.note_kone(lt.b, mk & cc);
+                                    if cc == 0 && mk > 0 && (mk + 1 & mk) == 0 {
+                                        self.note_align_ptr(b, lt.b, mk + 1);
+                                    }
+                                }
                             }
-                        } else if let Some(km) = int_bits(b, lt.a) {
-                            let mk = km & m;
-                            self.note_kzero(lt.b, mk);
-                            if mk > 0 && (mk + 1 & mk) == 0 {
-                                self.note_align_ptr(b, lt.b, mk + 1);
+                        } else if lt.op == O_OR {
+                            if let Some(km) = int_bits(b, lt.b) {
+                                let mk = km & m;
+                                if (mk & ~cc) == 0 {
+                                    let free = m & ~mk;
+                                    self.note_kzero(lt.a, free & ~cc);
+                                    self.note_kone(lt.a, free & cc);
+                                }
+                            } else if let Some(km) = int_bits(b, lt.a) {
+                                let mk = km & m;
+                                if (mk & ~cc) == 0 {
+                                    let free = m & ~mk;
+                                    self.note_kzero(lt.b, free & ~cc);
+                                    self.note_kone(lt.b, free & cc);
+                                }
+                            }
+                        } else if cc == 0 && (lt.op == O_UREM || lt.op == O_SREM) {
+                            if let Some(kd) = int_bits(b, lt.b) {
+                                let d = kd & m;
+                                if d >= 2 && (d & d - 1) == 0 {
+                                    self.note_kzero(lt.a, d - 1);
+                                    self.note_align_ptr(b, lt.a, d);
+                                }
                             }
                         }
-                    } else if lt.op == O_UREM || lt.op == O_SREM {
-                        if let Some(kd) = int_bits(b, lt.b) {
-                            let d = kd & m;
-                            if d >= 2 && (d & d - 1) == 0 {
-                                self.note_kzero(lt.a, d - 1);
-                                self.note_align_ptr(b, lt.a, d);
-                            }
+                    }
+                }
+            }
+            // Known-one high prefix from `x >=u c` / `x >u c`.
+            if (t.aux == C_UGE || t.aux == C_UGT) && (t.a & VFLAG) == 0 && is_int(b.type_of(t.a)) && b.type_of(t.a) != T_I128 {
+                if let Some(kc) = int_bits(b, t.b) {
+                    let m = width_mask(b.type_of(t.a), pk.ptr_bytes);
+                    let cc = kc & m;
+                    let lo = if t.aux == C_UGE {
+                        cc
+                    } else if cc == m {
+                        m
+                    } else {
+                        cc + 1
+                    };
+                    let diff = lo ^ m;
+                    let common = if diff == 0 {
+                        m
+                    } else {
+                        let lz = diff.leading_zeros() as u32;
+                        if lz == 0 {
+                            0u64
+                        } else {
+                            m & ~((1u64 << (64 - lz) as u64) - 1)
                         }
+                    };
+                    if common != 0 {
+                        self.note_kone(t.a, common & lo);
                     }
                 }
             }
@@ -51330,6 +51788,26 @@ lemma known_zero_and_fold(x: u64, kz: u64, m: u64, align: u64, off: u64)
     requires align >= 2 && (align & align - 1) == 0 && (x & align - 1) == 0 && (off & align - 1) == 0
     ensures (x & m) == 0
     ensures (x.wrapping_add(off) & align - 1) == 0
+{}
+
+// Proved known-one bit folds (`KONE_*`) and carry-aware `Tnum` addition (`Opt::tnum_add`).
+lemma tnum_kone_and_or_fold(x: u64, ko: u64, m: u64)
+    requires (x & ko) == ko && (ko & m) == m
+    ensures (x & m) == m
+    ensures (x | m) == x
+{}
+
+lemma tnum_add_sound(a: u64, b: u64, kz_a: u64, ko_a: u64, kz_b: u64, ko_b: u64)
+    requires (kz_a & ko_a) == 0 && (a & kz_a) == 0 && (a & ko_a) == ko_a
+    requires (kz_b & ko_b) == 0 && (b & kz_b) == 0 && (b & ko_b) == ko_b
+    ensures (a.wrapping_add(b) & Opt::tnum_add(kz_a, ko_a, kz_b, ko_b, ~0u64).0) == 0
+    ensures (a.wrapping_add(b) & Opt::tnum_add(kz_a, ko_a, kz_b, ko_b, ~0u64).1) == Opt::tnum_add(
+        kz_a,
+        ko_a,
+        kz_b,
+        ko_b,
+        ~0u64,
+    ).1
 {}
 
 // Whether body `b` has a run of stores of 0 `Opt::zero_fills` makes one fill, `w`, `z` and `out` scratch.

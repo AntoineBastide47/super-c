@@ -31981,3 +31981,85 @@ b2:
     let a_br: []u64 = [19, 23];
     same_result(&b, &a, "bounded_realloc", a_br, 42);
 }
+
+// Full tristate `Tnum` (`known_zero` + `known_one` + carry-aware `tnum_add`) and `StridedCong`
+// alignment propagation across `O_AND`/`O_OR`/`O_ICMP` folds and `ptradd` load alignment upgrades.
+@test
+fn tnum_known_bits_and_strided_align_fold() {
+    let (b, a) = optimized(
+        M"(lir ptr 8
+sym @kone_and_or fn global
+sym @tnum_add_align fn global
+sym @kone_icmp_impossible fn global
+sym @strided_slot_align fn global
+fn @kone_and_or
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 15
+  v2 = and.i64 v0, v1
+  v3 = iconst.i64 5
+  v4 = icmp.eq v2, v3
+  assume v4
+  v5 = or.i64 v0, v3
+  v6 = and.i64 v5, v3
+  v7 = add.i64 v5, v6
+  ret v7
+fn @tnum_add_align
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 2
+  v3 = shl.i64 v0, v2
+  v4 = iconst.i64 1
+  v5 = or.i64 v3, v4
+  v6 = shl.i64 v1, v2
+  v7 = iconst.i64 3
+  v8 = or.i64 v6, v7
+  v9 = add.i64 v5, v8
+  v10 = and.i64 v9, v7
+  ret v10
+fn @kone_icmp_impossible
+  sig (i64) -> i8
+b0(v0: i64):
+  v1 = iconst.i64 8
+  v2 = or.i64 v0, v1
+  v3 = iconst.i64 7
+  v4 = icmp.eq v2, v3
+  ret v4
+fn @strided_slot_align
+  sig (ptr, i64) -> i32
+b0(v0: ptr, v1: i64):
+  v2 = ptrtoint.i64 v0
+  v3 = iconst.i64 15
+  v4 = and.i64 v2, v3
+  v5 = iconst.i64 0
+  v6 = icmp.eq v4, v5
+  assume v6
+  v7 = iconst.i64 2
+  v8 = shl.i64 v1, v7
+  v9 = ptradd v0, v8 * 4
+  v10 = load.i32 v9 align 0
+  ret v10
+)",
+    );
+    verified(&a);
+    // `(x & 15) == 5` proves bits 0,2 known-one: `x | 5` folds to `x`, `(x | 5) & 5` folds to `5`.
+    let t_ko = text_of(&a, "kone_and_or");
+    assert(!t_ko.contains("or.i64"), t_ko.as_str());
+    assert(t_ko.contains("add.i64 v0, "), t_ko.as_str());
+    // `(4a + 1) + (4b + 3)` has bits 0..1 known-zero via carry-aware `tnum_add`: `sum & 3` folds to `0`.
+    let t_add = text_of(&a, "tnum_add_align");
+    assert(t_add.contains("ret ") && !t_add.contains("and.i64"), t_add.as_str());
+    // `(x | 8) == 7` is impossible because bit 3 is known-one on LHS and 0 on RHS: folds to `0`.
+    let t_imp = text_of(&a, "kone_icmp_impossible");
+    assert(!t_imp.contains("icmp.eq"), t_imp.as_str());
+    // `ptradd(p(align 4), (i << 2) * 4)` has 16-byte alignment (`align 4`) upgraded from `align 0`.
+    let t_al = text_of(&a, "strided_slot_align");
+    assert(t_al.contains("load.i32") && t_al.contains("align 4"), t_al.as_str());
+    // Exact runtime equivalence.
+    let a1: []u64 = [0x1235];
+    same_result(&b, &a, "kone_and_or", a1, 0x123A);
+    let a2: []u64 = [17, 29];
+    same_result(&b, &a, "tnum_add_align", a2, 0);
+    let a3: []u64 = [7];
+    same_result(&b, &a, "kone_icmp_impossible", a3, 0);
+}

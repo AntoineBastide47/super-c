@@ -941,6 +941,155 @@ pub fn reduce_with<T, A, MK: fn() A + Send + Sync, FOLD: fn(A, &T) A + Send + Sy
     return acc;
 }
 
+/// Associative algebraic monoid for ordered chunked parallel reductions: `empty()` is the two-sided
+/// identity and `combine(a, b)` must be associative (`combine(combine(a, b), c) == combine(a, combine(b, c))`),
+/// but need NOT be commutative (for example maximum-subarray summaries or matrix multiplication).
+pub interface Monoid {
+    fn empty() Self;
+    fn combine(self: Self, other: Self) Self;
+}
+
+/// `pub` for linkage.
+@no_const
+pub struct MonoidFoldShared<T, M, FOLD> {
+    pub fold: FOLD,
+    pub items: *const T,
+    pub out: *mut M,
+}
+
+/// Ordered chunk trampoline for `reduce_monoid_with`. `pub` for linkage.
+pub unsafe fn monoid_fold_chunk<T, M: Monoid + Send, FOLD: fn(M, &T) M + Send + Sync>(e: *mut void) {
+    let ce = e as *mut ChunkEnv;
+    let sh = (*(*ce).batch).shared as *mut MonoidFoldShared<T, M, FOLD>;
+    let fd = (*sh).fold;
+    let items = (*sh).items;
+    let mut acc = M::empty();
+    let mut lo: usize = 0;
+    let mut hi: usize = 0;
+    while next_range(ce, &mut lo, &mut hi) {
+        for i in lo..hi {
+            acc = fd(acc, &items[i]);
+        }
+    }
+    (*sh).out[(*ce).idx] = acc;
+    finish(ce);
+}
+
+/// `pub` for linkage.
+@no_const
+pub struct MonoidMapShared<T, M, MAP> {
+    pub map: MAP,
+    pub items: *const T,
+    pub out: *mut M,
+}
+
+/// Ordered chunk trampoline for `map_reduce_monoid_with`. `pub` for linkage.
+pub unsafe fn monoid_map_chunk<T, M: Monoid + Send, MAP: fn(&T) M + Send + Sync>(e: *mut void) {
+    let ce = e as *mut ChunkEnv;
+    let sh = (*(*ce).batch).shared as *mut MonoidMapShared<T, M, MAP>;
+    let mp = (*sh).map;
+    let items = (*sh).items;
+    let mut acc = M::empty();
+    let mut lo: usize = 0;
+    let mut hi: usize = 0;
+    while next_range(ce, &mut lo, &mut hi) {
+        for i in lo..hi {
+            acc = acc.combine(mp(&items[i]));
+        }
+    }
+    (*sh).out[(*ce).idx] = acc;
+    finish(ce);
+}
+
+/// Parallel left-to-right reduction over an associative `Monoid`: forces `Schedule::Static` so chunk `k`
+/// owns one contiguous ascending slice `[lo_k, hi_k)` (`partition_disjoint`) and combines chunk summaries
+/// strictly left-to-right, preserving exact sequential semantics even for non-commutative monoids.
+pub fn reduce_monoid<T, M: Monoid + Send, FOLD: fn(M, &T) M + Send + Sync>(items: []T, fold: FOLD) M
+    panics if true
+{
+    return reduce_monoid_with::<T, M, FOLD>(items, Options::default(), fold);
+}
+
+/// `reduce_monoid` with explicit tuning options (`schedule` is forced to `Schedule::Static` to preserve
+/// left-to-right chunk order).
+pub fn reduce_monoid_with<T, M: Monoid + Send, FOLD: fn(M, &T) M + Send + Sync>(items: []T, opts: Options, fold: FOLD) M
+    panics if true
+{
+    let mut ordered = opts;
+    ordered.schedule = Static;
+    let n = items.len();
+    let nslots = chunk_count(n, ordered);
+    if nslots == 0 {
+        return M::empty();
+    }
+    if nslots == 1 {
+        let mut acc = M::empty();
+        for i in 0..n {
+            acc = fold(acc, &items[i]);
+        }
+        return acc;
+    }
+    let mut g = Global {};
+    let out = (unsafe g.alloc(array_bytes::<M>(nslots), alignof(M))) as *mut M;
+    let mut sh = MonoidFoldShared::<T, M, FOLD> { fold: fold, items: items.as_ptr(), out: out };
+    unsafe dispatch(n, ordered, monoid_fold_chunk::<T, M, FOLD>, &mut sh);
+    let mut acc = unsafe {
+        out[0]
+    };
+    for k in 1..nslots {
+        let part = unsafe {
+            out[k]
+        };
+        acc = acc.combine(part);
+    }
+    unsafe g.dealloc(out, nslots * sizeof(M), alignof(M));
+    return acc;
+}
+
+/// Parallel left-to-right map-reduce over an associative `Monoid`: maps each element to `M`, folds each
+/// contiguous static chunk left-to-right, and combines chunk summaries strictly left-to-right.
+pub fn map_reduce_monoid<T, M: Monoid + Send, MAP: fn(&T) M + Send + Sync>(items: []T, map: MAP) M
+    panics if true
+{
+    return map_reduce_monoid_with::<T, M, MAP>(items, Options::default(), map);
+}
+
+/// `map_reduce_monoid` with explicit tuning options (`schedule` is forced to `Schedule::Static` to preserve
+/// left-to-right chunk order).
+pub fn map_reduce_monoid_with<T, M: Monoid + Send, MAP: fn(&T) M + Send + Sync>(items: []T, opts: Options, map: MAP) M
+    panics if true
+{
+    let mut ordered = opts;
+    ordered.schedule = Static;
+    let n = items.len();
+    let nslots = chunk_count(n, ordered);
+    if nslots == 0 {
+        return M::empty();
+    }
+    if nslots == 1 {
+        let mut acc = M::empty();
+        for i in 0..n {
+            acc = acc.combine(map(&items[i]));
+        }
+        return acc;
+    }
+    let mut g = Global {};
+    let out = (unsafe g.alloc(array_bytes::<M>(nslots), alignof(M))) as *mut M;
+    let mut sh = MonoidMapShared::<T, M, MAP> { map: map, items: items.as_ptr(), out: out };
+    unsafe dispatch(n, ordered, monoid_map_chunk::<T, M, MAP>, &mut sh);
+    let mut acc = unsafe {
+        out[0]
+    };
+    for k in 1..nslots {
+        let part = unsafe {
+            out[k]
+        };
+        acc = acc.combine(part);
+    }
+    unsafe g.dealloc(out, nslots * sizeof(M), alignof(M));
+    return acc;
+}
+
 // Independent one-shot sections.
 
 /// One registered section: a type-erased closure box and the trampoline that runs it. `pub` for linkage.

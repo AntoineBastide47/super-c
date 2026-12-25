@@ -25597,3 +25597,382 @@ b5:
     let sub4: []u64 = [65, 1, 34];
     same_as(&before, &after, "check_rev_sub", sub4);
 }
+
+// Blocked split-16 widening reductions (`VDR_HALF16`, `u32 -> u64`) on targets lacking native
+// `O_VSUMW(4, 8)` (x86-64 / wasm32), conditional widening (`if c { acc += x as u64 }`), and
+// `select(c, zext(x), 0)` -> `zext(select(c, x, 0))` canonicalization.
+@test
+fn blocked_split16_and_cond_widening_u32_to_u64() {
+    let src = M"(lir ptr 8
+sym @sum_u32_u64 fn global noinline
+sym @cond_add_u32_u64 fn global noinline
+sym @cond_sel_zext_u32_u64 fn global noinline
+sym @drive fn global
+fn @sum_u32_u64
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  jmp b1(v2, v2)
+b1(v4: i64, v5: i64):
+  v6 = icmp.ult v4, v1
+  br v6, b2, b3
+b2:
+  v7 = ptradd v0, v4 * 4 inbounds
+  v8 = load.i32 v7 align 2
+  v9 = zext.i64 v8
+  v10 = add.i64 v5, v9
+  v11 = add.i64 v4, v3
+  jmp b1(v11, v10)
+b3:
+  ret v5
+fn @cond_add_u32_u64
+  sig (ptr, i64, i32) -> i64
+b0(v0: ptr, v1: i64, v2: i32):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  jmp b1(v3, v3)
+b1(v5: i64, v6: i64):
+  v7 = icmp.ult v5, v1
+  br v7, b2, b3
+b2:
+  v8 = ptradd v0, v5 * 4 inbounds
+  v9 = load.i32 v8 align 2
+  v10 = icmp.ugt v9, v2
+  v11 = zext.i64 v9
+  v12 = add.i64 v6, v11
+  v13 = select.i64 v10, v12, v6
+  v14 = add.i64 v5, v4
+  jmp b1(v14, v13)
+b3:
+  ret v6
+fn @cond_sel_zext_u32_u64
+  sig (ptr, i64, i32) -> i64
+b0(v0: ptr, v1: i64, v2: i32):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  jmp b1(v3, v3)
+b1(v5: i64, v6: i64):
+  v7 = icmp.ult v5, v1
+  br v7, b2, b3
+b2:
+  v8 = ptradd v0, v5 * 4 inbounds
+  v9 = load.i32 v8 align 2
+  v10 = icmp.ugt v9, v2
+  v11 = zext.i64 v9
+  v12 = select.i64 v10, v11, v3
+  v13 = add.i64 v6, v12
+  v14 = add.i64 v5, v4
+  jmp b1(v14, v13)
+b3:
+  ret v6
+fn @drive
+  sig (i64, i32, i32) -> i64
+  slot s0 size 256 align 4
+b0(v0: i64, v1: i32, v2: i32):
+  v3 = slotaddr s0
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  v6 = iconst.i32 100003
+  jmp b1(v4)
+b1(v7: i64):
+  v8 = icmp.ult v7, v0
+  br v8, b2, b3
+b2:
+  v9 = trunc.i32 v7
+  v10 = mul.i32 v9, v6
+  v11 = xor.i32 v10, v1
+  v12 = ptradd v3, v7 * 4
+  store v11, v12 align 2
+  v13 = add.i64 v7, v5
+  jmp b1(v13)
+b3:
+  v14 = call.i64 @sum_u32_u64(v3, v0) : (ptr, i64) -> i64
+  v15 = call.i64 @cond_add_u32_u64(v3, v0, v2) : (ptr, i64, i32) -> i64
+  v16 = call.i64 @cond_sel_zext_u32_u64(v3, v0, v2) : (ptr, i64, i32) -> i64
+  v17 = add.i64 v14, v15
+  v18 = xor.i64 v17, v16
+  ret v18
+)";
+    // Target without `sumw_bit(4, 8)` (x86-64 `vec_sumw = 0x8` / wasm32 `0`): split-16 blocked widening.
+    let (b_no, a_no) = optimized_with(src, VECTOR, 16, VOPS_ALL, 0, true);
+    let ts_no = text_of(&a_no, "sum_u32_u64");
+    assert(
+        ts_no.contains("load.v4i32") && ts_no.contains("and.v4i32") && ts_no.contains("lshr.v4i32") && ts_no.contains(
+            "add.v4i32",
+        ) && ts_no.contains("shl.i64") && !ts_no.contains("vsumw"),
+        ts_no.as_str(),
+    );
+    let tca_no = text_of(&a_no, "cond_add_u32_u64");
+    assert(
+        tca_no.contains("load.v4i32") && tca_no.contains("vcmp.ugt.v4i32") && tca_no.contains("lshr.v4i32") && tca_no.contains(
+            "shl.i64",
+        ) && !tca_no.contains("vsumw"),
+        tca_no.as_str(),
+    );
+    let tcs_no = text_of(&a_no, "cond_sel_zext_u32_u64");
+    assert(
+        tcs_no.contains("load.v4i32") && tcs_no.contains("vcmp.ugt.v4i32") && tcs_no.contains("lshr.v4i32") && tcs_no.contains(
+            "shl.i64",
+        ) && !tcs_no.contains("vsumw"),
+        tcs_no.as_str(),
+    );
+    // Target with native `sumw_bit(4, 8)` (arm64 `vec_sumw = 0x8CE`): uses native `vsumw.v2i64`.
+    let (b_yes, a_yes) = optimized_with(src, VECTOR, 16, VOPS_ALL, 0, false);
+    assert(text_of(&a_yes, "sum_u32_u64").contains("vsumw.v2i64"), text_of(&a_yes, "sum_u32_u64").as_str());
+    assert(
+        text_of(&a_yes, "cond_add_u32_u64").contains("vsumw.v2i64") && text_of(&a_yes, "cond_add_u32_u64").contains(
+            "vcmp.ugt.v4i32",
+        ),
+        text_of(&a_yes, "cond_add_u32_u64").as_str(),
+    );
+    assert(
+        text_of(&a_yes, "cond_sel_zext_u32_u64").contains("vsumw.v2i64") && text_of(&a_yes, "cond_sel_zext_u32_u64").contains(
+            "vcmp.ugt.v4i32",
+        ),
+        text_of(&a_yes, "cond_sel_zext_u32_u64").as_str(),
+    );
+    // Exact equivalence across edge counts and near-`u32::MAX` values (testing low & high 16-bit carries).
+    let seeds: []u64 = [0xFFFF_FFF0, 0x8000_0001, 0x0001_FFFF];
+    for si in 0..seeds.len() {
+        for n in [0u64, 1, 3, 4, 7, 8, 9, 15, 16, 17, 33, 64] {
+            let args: []u64 = [n, seeds[si], 0x4000_0000];
+            same_as(&b_no, &a_no, "drive", args);
+            same_as(&b_yes, &a_yes, "drive", args);
+        }
+    }
+}
+
+@test
+fn cross_loop_producer_consumer_fusion() {
+    let src = M"(lir ptr 8
+sym @map_sum_fused fn global noinline
+sym @map_filter_sum_fused fn global noinline
+sym @no_fuse_live_after fn global noinline
+sym @no_fuse_reverse_idx fn global noinline
+sym @no_fuse_mismatch_bound fn global noinline
+sym @drive fn global
+
+fn @map_sum_fused
+  sig (ptr, i64) -> i64
+  slot s0 size 512 align 8
+b0(v0: ptr, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  jmp b1(v3)
+b1(v5: i64):
+  v6 = icmp.ult v5, v1
+  br v6, b2, b3
+b2:
+  v7 = ptradd v0, v5 * 8
+  v8 = load.i64 v7 align 3
+  v9 = add.i64 v8, v8
+  v10 = add.i64 v9, v4
+  v11 = ptradd v2, v5 * 8
+  store v10, v11 align 3
+  v12 = add.i64 v5, v4
+  jmp b1(v12)
+b3:
+  jmp b4(v3, v3)
+b4(v13: i64, v14: i64):
+  v15 = icmp.ult v13, v1
+  br v15, b5, b6
+b5:
+  v16 = ptradd v2, v13 * 8
+  v17 = load.i64 v16 align 3
+  v18 = add.i64 v14, v17
+  v19 = add.i64 v13, v4
+  jmp b4(v19, v18)
+b6:
+  ret v14
+
+fn @map_filter_sum_fused
+  sig (ptr, i64, i64) -> i64
+  slot s0 size 512 align 8
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = slotaddr s0
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  v6 = iconst.i64 3
+  jmp b1(v4)
+b1(v7: i64):
+  v8 = icmp.ult v7, v1
+  br v8, b2, b3
+b2:
+  v9 = ptradd v0, v7 * 8
+  v10 = load.i64 v9 align 3
+  v11 = add.i64 v10, v6
+  v12 = ptradd v3, v7 * 8
+  store v11, v12 align 3
+  v13 = add.i64 v7, v5
+  jmp b1(v13)
+b3:
+  jmp b4(v4, v4)
+b4(v14: i64, v15: i64):
+  v16 = icmp.ult v14, v1
+  br v16, b5, b6
+b5:
+  v17 = ptradd v3, v14 * 8
+  v18 = load.i64 v17 align 3
+  v19 = icmp.sgt v18, v2
+  v20 = add.i64 v15, v18
+  v21 = select.i64 v19, v20, v15
+  v22 = add.i64 v14, v5
+  jmp b4(v22, v21)
+b6:
+  ret v15
+
+fn @no_fuse_live_after
+  sig (ptr, i64) -> i64
+  slot s0 size 512 align 8
+b0(v0: ptr, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  jmp b1(v3)
+b1(v5: i64):
+  v6 = icmp.ult v5, v1
+  br v6, b2, b3
+b2:
+  v7 = ptradd v0, v5 * 8
+  v8 = load.i64 v7 align 3
+  v9 = add.i64 v8, v4
+  v10 = ptradd v2, v5 * 8
+  store v9, v10 align 3
+  v11 = add.i64 v5, v4
+  jmp b1(v11)
+b3:
+  jmp b4(v3, v3)
+b4(v12: i64, v13: i64):
+  v14 = icmp.ult v12, v1
+  br v14, b5, b6
+b5:
+  v15 = ptradd v2, v12 * 8
+  v16 = load.i64 v15 align 3
+  v17 = add.i64 v13, v16
+  v18 = add.i64 v12, v4
+  jmp b4(v18, v17)
+b6:
+  v19 = load.i64 v2 align 3
+  v20 = add.i64 v13, v19
+  ret v20
+
+fn @no_fuse_reverse_idx
+  sig (ptr, i64) -> i64
+  slot s0 size 512 align 8
+b0(v0: ptr, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  jmp b1(v3)
+b1(v5: i64):
+  v6 = icmp.ult v5, v1
+  br v6, b2, b3
+b2:
+  v7 = ptradd v0, v5 * 8
+  v8 = load.i64 v7 align 3
+  v9 = add.i64 v8, v4
+  v10 = ptradd v2, v5 * 8
+  store v9, v10 align 3
+  v11 = add.i64 v5, v4
+  jmp b1(v11)
+b3:
+  jmp b4(v3, v3)
+b4(v12: i64, v13: i64):
+  v14 = icmp.ult v12, v1
+  br v14, b5, b6
+b5:
+  v15 = sub.i64 v1, v4
+  v16 = sub.i64 v15, v12
+  v17 = ptradd v2, v16 * 8
+  v18 = load.i64 v17 align 3
+  v19 = add.i64 v13, v18
+  v20 = add.i64 v12, v4
+  jmp b4(v20, v19)
+b6:
+  ret v13
+
+fn @no_fuse_mismatch_bound
+  sig (ptr, i64, i64) -> i64
+  slot s0 size 512 align 8
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = slotaddr s0
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  jmp b1(v4)
+b1(v6: i64):
+  v7 = icmp.ult v6, v1
+  br v7, b2, b3
+b2:
+  v8 = ptradd v0, v6 * 8
+  v9 = load.i64 v8 align 3
+  v10 = add.i64 v9, v5
+  v11 = ptradd v3, v6 * 8
+  store v10, v11 align 3
+  v12 = add.i64 v6, v5
+  jmp b1(v12)
+b3:
+  jmp b4(v4, v4)
+b4(v13: i64, v14: i64):
+  v15 = icmp.ult v13, v2
+  br v15, b5, b6
+b5:
+  v16 = ptradd v3, v13 * 8
+  v17 = load.i64 v16 align 3
+  v18 = add.i64 v14, v17
+  v19 = add.i64 v13, v5
+  jmp b4(v19, v18)
+b6:
+  ret v14
+
+fn @drive
+  sig (i64, i64) -> i64
+  slot s0 size 512 align 8
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i64 7
+  jmp b1(v3)
+b1(v6: i64):
+  v7 = icmp.ult v6, v0
+  br v7, b2, b3
+b2:
+  v8 = mul.i64 v6, v5
+  v9 = add.i64 v8, v1
+  v10 = ptradd v2, v6 * 8
+  store v9, v10 align 3
+  v11 = add.i64 v6, v4
+  jmp b1(v11)
+b3:
+  v12 = call.i64 @map_sum_fused(v2, v0) : (ptr, i64) -> i64
+  v13 = call.i64 @map_filter_sum_fused(v2, v0, v1) : (ptr, i64, i64) -> i64
+  v14 = call.i64 @no_fuse_live_after(v2, v0) : (ptr, i64) -> i64
+  v15 = call.i64 @no_fuse_reverse_idx(v2, v0) : (ptr, i64) -> i64
+  v16 = call.i64 @no_fuse_mismatch_bound(v2, v0, v0) : (ptr, i64, i64) -> i64
+  v17 = add.i64 v12, v13
+  v18 = xor.i64 v17, v14
+  v19 = add.i64 v18, v15
+  v20 = xor.i64 v19, v16
+  ret v20
+)";
+    let (before, after) = optimized_with(src, VECTOR, 16, VOPS_ALL, 0, false);
+    // Positive cases: intermediate stack slot is completely eliminated and the fused loop vectorizes!
+    let t_ms = text_of(&after, "map_sum_fused");
+    assert(!t_ms.contains("slotaddr") && !t_ms.contains("store ") && t_ms.contains("load.v2i64"), t_ms.as_str());
+    let t_mfs = text_of(&after, "map_filter_sum_fused");
+    assert(!t_mfs.contains("slotaddr") && !t_mfs.contains("store ") && t_mfs.contains("load.v2i64"), t_mfs.as_str());
+    // Negative cases: must NOT drop the intermediate stack slot.
+    let t_live = text_of(&after, "no_fuse_live_after");
+    assert(t_live.contains("slotaddr"), t_live.as_str());
+    let t_rev = text_of(&after, "no_fuse_reverse_idx");
+    assert(t_rev.contains("slotaddr"), t_rev.as_str());
+    let t_bnd = text_of(&after, "no_fuse_mismatch_bound");
+    assert(t_bnd.contains("slotaddr"), t_bnd.as_str());
+    // Exact semantic equivalence across edge lengths (note `no_fuse_live_after` reads `s0[0]` so test n >= 1).
+    for n in [1u64, 2, 3, 4, 7, 16, 33, 64] {
+        let args: []u64 = [n, 15];
+        same_as(&before, &after, "drive", args);
+    }
+}

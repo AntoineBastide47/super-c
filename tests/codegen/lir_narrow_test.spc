@@ -842,3 +842,30 @@ fn slice_len_range_seeded_without_prover() {
     // ZST slice `[]Empty` must NOT emit a non-ZST `frange`.
     assert(s_zst.find("frange ") < 0, s_zst);
 }
+
+// Reduced-product `Range` <-> `Tnum` tightening in `lir::narrow`: `(x & 0xF0) ^ 0x05` on a `u64`
+// in `[0x10, 0x1F]` narrows to `i8` (`[0x15, 0x15]` -> u8) without overflowing.
+@test
+fn narrow_tnum_reduced_product_tightens_bitwise() {
+    let src = M"(lir ptr 8
+sym @xor_tnum_u8 fn global
+fn @xor_tnum_u8
+  sig (i64, i64) -> i64
+  range p0 u 16 31
+  range p1 u 1 255
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 5
+  v3 = xor.i64 v0, v2
+  v4 = udiv.i64 v3, v1
+  ret v4
+)";
+    let (before, after) = opt_plain(src);
+    let p = print_fn(&after, "xor_tnum_u8");
+    assert(p.contains("udiv.i8"), p.as_str());
+    for x in [16u64, 17, 21, 31] {
+        for d in [1u64, 3, 7, 255] {
+            let args: []u64 = [x, d];
+            same_eval(&before, &after, "xor_tnum_u8", args, (x ^ 5) / d);
+        }
+    }
+}

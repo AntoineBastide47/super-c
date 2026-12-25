@@ -315,6 +315,14 @@ const fn bit_cover(x: u64) u64 {
     return ~0u64 >> lz;
 }
 
+// Reduced-product `Tnum` extraction from an unsigned interval `[ulo, uhi]` masked to `m`:
+// every bit above the highest differing bit of `ulo ^ uhi` is exact across `[ulo, uhi]`.
+const fn tnum_from_urange(ulo: u64, uhi: u64, m: u64) (u64, u64) {
+    let diff = bit_cover(ulo ^ uhi);
+    let known = m & ~diff;
+    return (known & ~ulo, known & ulo);
+}
+
 const fn add_u64_ov(a: u64, b: u64) (bool, u64) {
     if a > ~0u64 - b {
         return (true, 0);
@@ -1217,14 +1225,23 @@ extend Narrow {
                 return r_bottom();
             }
             let mut out = r_top(ty);
+            let um = if ty == T_I128 {
+                ~0u64
+            } else {
+                umask(w)
+            };
             if ra.u_ok && rb_.u_ok {
+                let (za, oa) = tnum_from_urange(ra.ulo, ra.uhi, um);
+                let (zb, ob) = tnum_from_urange(rb_.ulo, rb_.uhi, um);
+                let ko = oa & ob;
+                let kz = za | zb;
                 out.u_ok = true;
                 out.ulo = if ra.ulo == ra.uhi && rb_.ulo == rb_.uhi {
                     ra.ulo & rb_.ulo
                 } else {
-                    0
+                    ko
                 };
-                out.uhi = ra.uhi.min(rb_.uhi);
+                out.uhi = ra.uhi.min(rb_.uhi).min(um & ~kz);
             } else if ra.u_ok {
                 out.u_ok = true;
                 out.ulo = 0;
@@ -1249,9 +1266,13 @@ extend Narrow {
                 } else {
                     umask(w)
                 };
+                let (za, oa) = tnum_from_urange(ra.ulo, ra.uhi, um);
+                let (zb, ob) = tnum_from_urange(rb_.ulo, rb_.uhi, um);
+                let ko = oa | ob;
+                let kz = za & zb;
                 out.u_ok = true;
-                out.ulo = ra.ulo.max(rb_.ulo);
-                out.uhi = bit_cover(ra.uhi | rb_.uhi).min(um);
+                out.ulo = ra.ulo.max(rb_.ulo).max(ko);
+                out.uhi = bit_cover(ra.uhi | rb_.uhi).min(um & ~kz);
             }
             return r_tighten(ty, out);
         }
@@ -1268,13 +1289,17 @@ extend Narrow {
                 } else {
                     umask(w)
                 };
+                let (za, oa) = tnum_from_urange(ra.ulo, ra.uhi, um);
+                let (zb, ob) = tnum_from_urange(rb_.ulo, rb_.uhi, um);
+                let ko = za & ob | oa & zb;
+                let kz = za & zb | oa & ob;
                 out.u_ok = true;
                 out.ulo = if ra.ulo == ra.uhi && rb_.ulo == rb_.uhi {
                     ra.ulo ^ rb_.ulo
                 } else {
-                    0
+                    ko
                 };
-                out.uhi = bit_cover(ra.uhi | rb_.uhi).min(um);
+                out.uhi = bit_cover(ra.uhi | rb_.uhi).min(um & ~kz);
             }
             return r_tighten(ty, out);
         }

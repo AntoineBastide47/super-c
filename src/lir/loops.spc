@@ -144,9 +144,11 @@ pub(package) const VSYM_WITH_CAP: u8 = 3;
 
 // No condition (`LoopOpt::minmax`).
 const NONE16: u16 = 0xFFFF;
-// Sentinel `vdr` entries for widening sums emitted as `O_VDOT(acc, x, splat(1))`.
+// Sentinel `vdr` entries for widening sums emitted as `O_VDOT(acc, x, splat(1))` or blocked
+// split-16 half-lane sums (`VDR_HALF16`: `u32 -> u64` accumulated in two `u32` vectors).
 const VDR_SUM_U: u32 = 0x80000000;
 const VDR_SUM_S: u32 = 0x80000001;
+const VDR_HALF16: u32 = 0x80000002;
 
 // How the copies of a partially unrolled loop keep a header parameter (`LoopOpt.ured`).
 const RED_NONE: u8 = 0; // each copy takes the value the copy before passes back
@@ -521,6 +523,9 @@ pub(package) struct LoopOpt {
     pub(package) preempt_sym: u32,
     /// Body-local symbol index of `__sc_cancel_tick`, or `NONE` when the body has no such symbol.
     pub(package) cancel_sym: u32,
+    /// Bitset of body-local `ALLOC_FRESH` / `ALLOC_FREE` symbols (`b.syms[0..64]`) for `fuse_adjacent`.
+    pub(package) alloc_fresh_mask: u64,
+    pub(package) alloc_free_mask: u64,
     /// The target computes fused multiply-adds of float vectors in registers (`Package.vfloat` and
     /// `Package.fma`): an `O_FMA` is a lane operation (SIMD_FMA).
     pub(package) vfma: bool,
@@ -630,6 +635,11 @@ pub(package) struct LoopOpt {
     vmd_sv: Vector<Value>,
     vmd_cur: Vector<Value>,
     vmd_next: Vector<Value>,
+    // Per blocked split-16 `u32 -> u64` reduction (`VDR_HALF16`): index into trailing hi-accumulator
+    // block params (`NONE` for non-half16 reductions), plus current/updated hi-accumulator vectors.
+    vhalf_idx: Vector<u32>,
+    vhalf_cur: Vector<Value>,
+    vhalf_next: Vector<Value>,
     vgat: Vector<u32>, // the gathered loads and scattered stores (`vgather`)
     vmap: Vector<Value>,
     vinv: Vector<Value>,
@@ -721,6 +731,8 @@ pub(package) struct LoopOpt {
     ucur: Vector<Value>,
     uchain: Vector<u32>,
     vinvp: Vector<(Value, Value)>,
+    // Scratch predecessor counts reused across `fuse_adjacent` calls (avoids per-body heap allocs).
+    fuse_pred: Vector<u32>,
 }
 
 /// The optimizer's alias classes (`lir::opt::Opt::classes`) for the loop transforms: per instruction its
@@ -809,6 +821,8 @@ extend LoopOpt {
             jiv: VNONE,
             preempt_sym: NONE,
             cancel_sym: NONE,
+            alloc_fresh_mask: 0,
+            alloc_free_mask: 0,
         };
     }
 
@@ -855,6 +869,11 @@ extend LoopOpt {
             return true;
         }
         if bu.unswitch != 0 && self.hoist_header_traps(b, preh, iblk, pblk, dpre, dpost) {
+            self.exposed = true;
+            self.no_dup = true;
+            return true;
+        }
+        if (bu.fin != 0 || bu.vector != 0) && self.fuse_adjacent(b, ptr, inner, lparent, preh, lb_at, lbs, dpre, cl) {
             self.exposed = true;
             self.no_dup = true;
             return true;
@@ -1978,6 +1997,534 @@ extend LoopOpt {
     // targeting one block whose live edge arguments are identical loop-invariant values (dead/unused exit
     // block parameters receive zero constants) and no loop-defined value used outside: jump from its
     // preheader straight to that exit.
+    // Cross-loop producer-consumer array fusion: when counted loop `L1` computes `buf[i] = f(i)` into a
+    // local non-escaping stack slot or fresh allocation and flows directly into adjacent counted loop `L2`
+    // over the identical range `init..n` that consumes `buf[i]` (with no other readers of `buf` and no
+    // aliasing write in `L2` against any load in `L1`), inline `L1`'s pure computation before `L2`'s load
+    // and bypass `L1`, leaving `L1` and `buf` dead for `Opt::run` / `dead_allocs` and exposing the fused
+    // single loop to vectorization on the next round.
+    fn fuse_adjacent(
+        self: &mut Self,
+        b: &mut Body,
+        ptr: u32,
+        inner: []u32,
+        lparent: []u32,
+        preh: []u32,
+        lb_at: []u64,
+        lbs: []u32,
+        dpre: []u32,
+        cl: Classes,
+    ) bool {
+        if self.cand_buf.len() < 2 || b.slots.len() == 0 && self.alloc_fresh_mask == 0 {
+            return false;
+        }
+        let nb = b.blocks.len();
+        let mut pred_ready = false;
+        for c1 in 0..self.cand_buf.len() {
+            let h1 = self.cand_buf[c1];
+            let p1 = preh[h1 as usize];
+            if p1 == NONE {
+                continue;
+            }
+            let r1 = lb_at[h1 as usize];
+            let r1_lo = (r1 >> 32) as u32;
+            if r1 as u32 - r1_lo != 2 {
+                continue;
+            }
+            let hb1 = b.blocks[h1 as usize];
+            if hb1.param_len != 1 {
+                continue;
+            }
+            let tp1 = term(b, p1);
+            if tp1.op != O_JMP || b.edge_target(tp1.a) != h1 {
+                continue;
+            }
+            let u1_peek = ast::pick(lbs[r1_lo as usize] == h1, lbs[(r1_lo + 1) as usize], lbs[r1_lo as usize]);
+            let u1b_peek = b.blocks[u1_peek as usize];
+            if u1b_peek.param_len != 0 || u1b_peek.len < 2 || u1b_peek.len > 64 {
+                continue;
+            }
+            let mut has_store = false;
+            for i in u1b_peek.start..u1b_peek.start + u1b_peek.len - 1 {
+                if b.insts[i as usize].op == O_STORE {
+                    has_store = true;
+                    break;
+                }
+            }
+            if !has_store {
+                continue;
+            }
+            let size1 = self.shape(b, lb_at, lbs, h1);
+            if size1 == 0 || self.lblocks.len() != 2 {
+                continue;
+            }
+            let u1 = ast::pick(self.lblocks[0] == h1, self.lblocks[1], self.lblocks[0]);
+            if !self.counted(b, h1, u1) || self.vrev || self.vexit {
+                continue;
+            }
+            let iv1 = self.viv;
+            let n1 = self.vn;
+            let sg1 = self.vsigned;
+            let ne1 = self.vne;
+            let qt1 = b.params[(iv1 & ~VPARAM) as usize];
+            let init1 = b.edge_arg(tp1.a, 0);
+            let tu1 = term(b, u1);
+            if tu1.op != O_JMP || b.edge_target(tu1.a) != h1 || !fuse_step_one(b, b.edge_arg(tu1.a, 0), iv1) {
+                continue;
+            }
+            let th1 = term(b, h1);
+            let out1_edge = ast::pick(b.edge_target(th1.b) == u1, th1.c, th1.b);
+            if b.edge_nargs(out1_edge) != 0 {
+                continue;
+            }
+            if !pred_ready {
+                fill(&mut self.fuse_pred, nb, 0u32);
+                for k in 0..nb {
+                    b.succ_edges(term(b, k as u32), &mut self.edges);
+                    for e in 0..self.edges.len() {
+                        let tg = b.edge_target(self.edges[e]) as usize;
+                        if tg < nb {
+                            self.fuse_pred[tg] += 1;
+                        }
+                    }
+                }
+                pred_ready = true;
+            }
+            let exit1 = b.edge_target(out1_edge);
+            // Walk unconditional pure single-predecessor chain `exit1 -> ... -> p2 -> h2`.
+            let mut cur = exit1;
+            let mut p2 = NONE;
+            let mut h2 = NONE;
+            for _ in 0..5 {
+                if cur as usize >= nb || self.fuse_pred[cur as usize] != 1 {
+                    break;
+                }
+                let cb = b.blocks[cur as usize];
+                if cb.param_len != 0 {
+                    break;
+                }
+                let mut pure_ok = true;
+                for i in cb.start..cb.start + cb.len - 1 {
+                    if !cf_pure(b, b.insts[i as usize]) {
+                        pure_ok = false;
+                        break;
+                    }
+                }
+                if !pure_ok {
+                    break;
+                }
+                let tc = term(b, cur);
+                if tc.op != O_JMP {
+                    break;
+                }
+                let nxt = b.edge_target(tc.a);
+                if nxt != h1 && nxt as usize < nb && inner[nxt as usize] == nxt && preh[nxt as usize] == cur && lparent[nxt as usize] == lparent[h1 as usize] {
+                    // Confirm `nxt` is an innermost candidate loop.
+                    let mut is_cand = false;
+                    for c2 in 0..self.cand_buf.len() {
+                        if self.cand_buf[c2] == nxt {
+                            is_cand = true;
+                            break;
+                        }
+                    }
+                    if is_cand {
+                        p2 = cur;
+                        h2 = nxt;
+                    }
+                    break;
+                }
+                if b.edge_nargs(tc.a) != 0 {
+                    break;
+                }
+                cur = nxt;
+            }
+            if h2 == NONE || p2 == NONE {
+                continue;
+            }
+            // Inspect `u1`: must have exactly one non-volatile scalar `O_STORE` to `buf[i1]`, plus pure/load ops.
+            let u1b = b.blocks[u1 as usize];
+            if u1b.param_len != 0 || u1b.len < 2 || u1b.len > 64 {
+                continue;
+            }
+            let mut st_idx = NONE;
+            let mut u1_loads = StaticVector::<u32, 16>::new();
+            let mut u1_ok = true;
+            for i in u1b.start..u1b.start + u1b.len - 1 {
+                let t = b.insts[i as usize];
+                if t.op == O_STORE {
+                    if st_idx != NONE || (t.aux & MEM_VOLATILE) != 0 {
+                        u1_ok = false;
+                        break;
+                    }
+                    st_idx = i;
+                } else if t.op == O_LOAD {
+                    if (t.aux & MEM_VOLATILE) != 0 || u1_loads.len() >= 16 {
+                        u1_ok = false;
+                        break;
+                    }
+                    u1_loads.push(i);
+                } else if !cf_pure(b, t) {
+                    u1_ok = false;
+                    break;
+                }
+            }
+            if !u1_ok || st_idx == NONE {
+                continue;
+            }
+            let st = b.insts[st_idx as usize];
+            let elem_ty = b.type_of(st.b);
+            if !(is_int(elem_ty) && elem_ty != T_I128 || is_float(elem_ty)) {
+                continue;
+            }
+            let st_addr = st.a;
+            if st_addr == VNONE || (st_addr & (VPARAM | VFLAG)) != 0 || st_addr < u1b.start || st_addr >= u1b.start + u1b.len - 1 {
+                continue;
+            }
+            let sa = b.insts[st_addr as usize];
+            if sa.op != O_PTRADD || scale_of(sa) != type_bytes(elem_ty, ptr) {
+                continue;
+            }
+            let buf = sa.a;
+            if buf == VNONE || (buf & (VPARAM | VFLAG)) != 0 {
+                continue;
+            }
+            if buf >= u1b.start && buf < u1b.start + u1b.len || buf >= hb1.start && buf < hb1.start + hb1.len {
+                continue;
+            }
+            let buf_inst = b.insts[buf as usize];
+            let is_slot = buf_inst.op == O_SLOTADDR;
+            let slot_id = ast::pick(is_slot, buf_inst.a, NONE);
+            if !is_slot {
+                if buf_inst.op != O_CALL || buf_inst.ty != T_PTR || buf_inst.a >= 64 || (self.alloc_fresh_mask >> buf_inst.a as u64 & 1) == 0 {
+                    continue;
+                }
+            }
+            let idx1 = sa.b;
+            if idx1 != iv1 {
+                if idx1 == VNONE || (idx1 & (VPARAM | VFLAG)) != 0 {
+                    continue;
+                }
+                let ix1 = b.insts[idx1 as usize];
+                if ix1.op != O_ZEXT && ix1.op != O_SEXT || ix1.a != iv1 {
+                    continue;
+                }
+            }
+            let scale1 = scale_of(sa);
+            let st_off = (sa.c as i32) as i64 + (st.c as i32) as i64;
+            // Inspect `L2` (`h2`, `p2`): counted loop with matching `init`, `n`, `signed`, `ne`, sole exit `h2`.
+            let r2 = lb_at[h2 as usize];
+            let n_l2 = r2 as u32 - (r2 >> 32) as u32;
+            if n_l2 < 2 || n_l2 > 8 {
+                continue;
+            }
+            let mut l2_blks = StaticVector::<u32, 8>::new();
+            for q in (r2 >> 32) as u32..r2 as u32 {
+                l2_blks.push(lbs[q as usize]);
+            }
+            if !self.header_counts(b, h2) {
+                continue;
+            }
+            let hb2 = b.blocks[h2 as usize];
+            let th2 = term(b, h2);
+            let in2_b = fuse_in_slice(&l2_blks, b.edge_target(th2.b));
+            let in2_c = fuse_in_slice(&l2_blks, b.edge_target(th2.c));
+            if in2_b == in2_c {
+                continue;
+            }
+            let in2_edge = ast::pick(in2_b, th2.b, th2.c);
+            if b.edge_nargs(in2_edge) != 0 {
+                continue;
+            }
+            let e2 = b.edge_target(in2_edge);
+            if e2 == h2 || b.blocks[e2 as usize].param_len != 0 {
+                continue;
+            }
+            let ci2 = b.insts[th2.a as usize];
+            let pa2 = (ci2.a & VPARAM) != 0 && (ci2.a & ~VPARAM) >= hb2.param_start && (ci2.a & ~VPARAM) < hb2.param_start + hb2.param_len as u32;
+            let ne2 = in2_b && ci2.aux == C_NE || !in2_b && ci2.aux == C_EQ;
+            let (iv2, n2, cond2) = loop_lt_cmp(ci2, in2_b, ne2, pa2);
+            if iv2 == VNONE || (iv2 & VPARAM) == 0 || (iv2 & ~VPARAM) < hb2.param_start || (iv2 & ~VPARAM) >= hb2.param_start + hb2.param_len as u32 {
+                continue;
+            }
+            let sg2 = cond2 == C_SLT;
+            let qt2 = b.params[(iv2 & ~VPARAM) as usize];
+            if qt2 != qt1 || sg2 != sg1 || ne2 != ne1 || !fuse_same_val(b, n1, n2) {
+                continue;
+            }
+            let iv2_pos = (iv2 & ~VPARAM) - hb2.param_start;
+            let tp2 = term(b, p2);
+            let init2 = b.edge_arg(tp2.a, iv2_pos);
+            if !fuse_same_val(b, init1, init2) {
+                continue;
+            }
+            // Verify `h2` is the sole exit of `L2`, every back-edge steps `iv2 + 1`, and check `L2` writes.
+            let mut l2_ok = true;
+            let mut l2_back = 0u32;
+            let mut l2_stores = StaticVector::<u32, 16>::new();
+            let mut l2_unknown_write = false;
+            for j in 0..l2_blks.len() {
+                let k = l2_blks[j];
+                let bk = b.blocks[k as usize];
+                for i in bk.start..bk.start + bk.len - 1 {
+                    let t = b.insts[i as usize];
+                    if t.op == O_STORE {
+                        if (t.aux & MEM_VOLATILE) != 0 || l2_stores.len() >= 16 {
+                            l2_unknown_write = true;
+                        } else {
+                            l2_stores.push(i);
+                        }
+                    } else if t.op == O_CALL || t.op == O_CALLIND || t.op == O_MEMCPY || t.op == O_MEMSET || t.op == O_ASM || t.op == O_ARMW || t.op == O_ACAS || t.op == O_FENCE {
+                        l2_unknown_write = true;
+                    }
+                }
+                if k == h2 {
+                    continue;
+                }
+                let tk = term(b, k);
+                if tk.op != O_JMP && tk.op != O_BR && tk.op != O_SWITCH {
+                    l2_ok = false;
+                    break;
+                }
+                b.succ_edges(tk, &mut self.edges);
+                for e in 0..self.edges.len() {
+                    let ed = self.edges[e];
+                    let tg = b.edge_target(ed);
+                    if !fuse_in_slice(&l2_blks, tg) {
+                        l2_ok = false;
+                        break;
+                    }
+                    if tg == h2 {
+                        l2_back += 1;
+                        if !fuse_step_one(b, b.edge_arg(ed, iv2_pos), iv2) {
+                            l2_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !l2_ok {
+                    break;
+                }
+            }
+            if !l2_ok || l2_back == 0 {
+                continue;
+            }
+            if u1_loads.len() > 0 && l2_unknown_write {
+                continue;
+            }
+            // Check alias safety between `u1_loads` and `l2_stores` using `self.apart(cl, ...)`.
+            if u1_loads.len() > 0 && l2_stores.len() > 0 {
+                if cl.acc.len() == 0 {
+                    continue;
+                }
+                fill(&mut self.inl, nb, false);
+                self.inl_at.truncate(0);
+                self.inl[h1 as usize] = true;
+                self.inl_at.push(h1);
+                self.inl[u1 as usize] = true;
+                self.inl_at.push(u1);
+                for j in 0..l2_blks.len() {
+                    let k = l2_blks[j];
+                    self.inl[k as usize] = true;
+                    self.inl_at.push(k);
+                }
+                let mut alias_ok = true;
+                for s in 0..l2_stores.len() {
+                    for l in 0..u1_loads.len() {
+                        if !self.apart(cl, l2_stores[s], u1_loads[l]) {
+                            alias_ok = false;
+                            break;
+                        }
+                    }
+                    if !alias_ok {
+                        break;
+                    }
+                }
+                for z in 0..self.inl_at.len() {
+                    self.inl[self.inl_at[z] as usize] = false;
+                }
+                self.inl_at.truncate(0);
+                if !alias_ok {
+                    continue;
+                }
+            }
+            // Locate all `buf[i2]` `ptradd`s and `load`s in `e2`.
+            let e2b = b.blocks[e2 as usize];
+            if e2b.len < 2 {
+                continue;
+            }
+            let mut ld_addrs = StaticVector::<u32, 8>::new();
+            let mut ld_insts = StaticVector::<u32, 8>::new();
+            let mut first_ld = NONE;
+            let mut e2_ok = true;
+            for i in e2b.start..e2b.start + e2b.len - 1 {
+                let t = b.insts[i as usize];
+                if t.op == O_PTRADD && fuse_is_buf(b, t.a, buf, is_slot, slot_id) {
+                    if scale_of(t) != scale1 || !fuse_idx_match(b, idx1, iv1, t.b, iv2) || ld_addrs.len() >= 8 {
+                        e2_ok = false;
+                        break;
+                    }
+                    ld_addrs.push(i);
+                } else if t.op == O_LOAD && fuse_in_slice(&ld_addrs, t.a) {
+                    let pa = b.insts[t.a as usize];
+                    let off = (pa.c as i32) as i64 + (t.c as i32) as i64;
+                    if (t.aux & MEM_VOLATILE) != 0 || t.ty != elem_ty || off != st_off || ld_insts.len() >= 8 {
+                        e2_ok = false;
+                        break;
+                    }
+                    if first_ld == NONE {
+                        first_ld = i;
+                    }
+                    ld_insts.push(i);
+                }
+            }
+            if !e2_ok || first_ld == NONE || ld_addrs.len() == 0 {
+                continue;
+            }
+            // Whole-function exclusivity scan:
+            // - no block outside `{h1, u1}` uses `iv1` or any inst in `h1`/`u1`,
+            // - `st_addr` is only used by `st_idx`,
+            // - every `ld_addr` is only used by `ld_insts`,
+            // - `buf` (and any `O_SLOTADDR slot_id`) is only used by `st_addr`, `ld_addrs`, pre-loop `O_MEMSET`,
+            //   or (for heap `ALLOC_FRESH`) `ALLOC_FREE` / null `O_ICMP`.
+            let mut excl_ok = true;
+            for k in 0..nb {
+                let bk = b.blocks[k];
+                let ku = k as u32;
+                let in_l1 = ku == h1 || ku == u1;
+                let in_l2 = fuse_in_slice(&l2_blks, ku);
+                for i in bk.start..bk.start + bk.len {
+                    let t = b.insts[i as usize];
+                    self.outside_uses(b, t);
+                    for u in 0..self.uses.len() {
+                        let v = self.uses[u];
+                        if !in_l1 {
+                            if v == iv1 {
+                                excl_ok = false;
+                                break;
+                            }
+                            if (v & VPARAM) == 0 && v != VNONE {
+                                let id = v & ~VFLAG;
+                                if id >= hb1.start && id < hb1.start + hb1.len || id >= u1b.start && id < u1b.start + u1b.len {
+                                    excl_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if v == st_addr && i != st_idx {
+                            excl_ok = false;
+                            break;
+                        }
+                        if fuse_in_slice(&ld_addrs, v) && !fuse_in_slice(&ld_insts, i) {
+                            excl_ok = false;
+                            break;
+                        }
+                        if fuse_is_buf(b, v, buf, is_slot, slot_id) {
+                            let ok_st = i == st_addr;
+                            let ok_ld = fuse_in_slice(&ld_addrs, i);
+                            let ok_ms = t.op == O_MEMSET && t.a == v && (t.aux & MEM_VOLATILE) == 0 && !in_l1 && !in_l2 && k < dpre.len() && dpre[k] != 0 && dpre[k] < dpre[h1 as usize];
+                            let ok_free = !is_slot && t.op == O_CALL && t.aux >= 1 && b.pool[t.c as usize] == v && t.a < 64 && (self.alloc_free_mask >> t.a as u64 & 1) != 0 && !in_l1 && !in_l2;
+                            let ok_null = !is_slot && t.op == O_ICMP && (t.aux == C_EQ || t.aux == C_NE) && (is_const(
+                                b,
+                                t.a,
+                            ) && raw_const(b, t.a) == 0 || is_const(b, t.b) && raw_const(b, t.b) == 0);
+                            if !ok_st && !ok_ld && !ok_ms && !ok_free && !ok_null {
+                                excl_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !excl_ok {
+                        break;
+                    }
+                }
+                if !excl_ok {
+                    break;
+                }
+            }
+            if !excl_ok {
+                continue;
+            }
+            // Rewrite: build `e2_new` with `u1`'s pure body inlined before `first_ld`, replace `ld_insts` with
+            // the fused value, remap any other blocks in `L2`, redirect `h2 -> e2_new`, and bypass `L1`.
+            let e2_new = b.blocks.len() as u32;
+            let new_start = b.insts.len() as u32;
+            let mut u1_map = Vector::<Value>::new();
+            fill(&mut u1_map, u1b.len as usize, VNONE);
+            let mut e2_map = Vector::<Value>::new();
+            fill(&mut e2_map, e2b.len as usize, VNONE);
+            let mut fused_val = VNONE;
+            for i in e2b.start..e2b.start + e2b.len {
+                if i == first_ld {
+                    for j in u1b.start..u1b.start + u1b.len - 1 {
+                        if j == st_idx || j == st_addr {
+                            continue;
+                        }
+                        let mut nj = fuse_rw_inst(b, b.insts[j as usize], u1b.start, u1b.len - 1, &u1_map, iv1, iv2);
+                        if nj.op == O_LOAD {
+                            nj = unguarded(nj);
+                        }
+                        u1_map[(j - u1b.start) as usize] = b.push_at(nj, j);
+                    }
+                    fused_val = fuse_map_val(st.b, u1b.start, u1b.len - 1, &u1_map, iv1, iv2);
+                }
+                if fuse_in_slice(&ld_addrs, i) {
+                    e2_map[(i - e2b.start) as usize] = VNONE;
+                    continue;
+                }
+                if fuse_in_slice(&ld_insts, i) {
+                    e2_map[(i - e2b.start) as usize] = fused_val;
+                    continue;
+                }
+                let ni = fuse_rw_inst(b, b.insts[i as usize], e2b.start, e2b.len, &e2_map, VNONE, VNONE);
+                e2_map[(i - e2b.start) as usize] = b.push_at(ni, i);
+            }
+            b.blocks.push(
+                Block {
+                    start: new_start,
+                    len: b.insts.len() as u32 - new_start,
+                    param_start: e2b.param_start,
+                    param_len: e2b.param_len,
+                    flags: e2b.flags,
+                },
+            );
+            push_count(b, e2);
+            // Redirect `h2`'s in-loop branch edge from `e2` to `e2_new`.
+            let noargs: []Value = [];
+            let new_in2 = b.edge(e2_new, noargs);
+            let h2_ti = hb2.start + hb2.len - 1;
+            if in2_b {
+                b.insts[h2_ti as usize].b = new_in2;
+            } else {
+                b.insts[h2_ti as usize].c = new_in2;
+            }
+            // Remap any remaining blocks in `L2` that reference instructions from `e2` (including `ld_insts`).
+            for j in 0..l2_blks.len() {
+                let k = l2_blks[j];
+                if k == h2 || k == e2 {
+                    continue;
+                }
+                let bk = b.blocks[k as usize];
+                for i in bk.start..bk.start + bk.len {
+                    let ni = fuse_rw_inst(b, b.insts[i as usize], e2b.start, e2b.len, &e2_map, VNONE, VNONE);
+                    b.insts[i as usize] = ni;
+                }
+            }
+            // Bypass `L1`: `p1` jumps directly to `exit1`.
+            let p1b = b.blocks[p1 as usize];
+            let p1_ti = p1b.start + p1b.len - 1;
+            let skip_edge = b.edge(exit1, noargs);
+            b.insts[p1_ti as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: skip_edge, b: VNONE, c: VNONE };
+            fill(&mut self.inl, nb, false);
+            self.inl_at.truncate(0);
+            self.lblocks.truncate(0);
+            return true;
+        }
+        fill(&mut self.inl, nb, false);
+        self.inl_at.truncate(0);
+        self.lblocks.truncate(0);
+        return false;
+    }
+
     // Collapse single-trip outer strip-mine wrappers (e.g. a bounded `for i in 0..32` whose preemption
     // chunk budget covers all remaining iterations on entry): when constant preheader arguments fold the
     // entry chain into an inner loop and every reachable back-edge to the outer header is proven to exit
@@ -5021,10 +5568,32 @@ extend LoopOpt {
                 self.vfr.push(0);
                 self.vcw.push(w);
                 self.vbo.push(0);
-                self.vwa.push(0);
-                self.vrn.push(VNONE);
-                self.vwn.push(0);
-                self.vdr.push(0);
+                let mut cwa: u32 = 0;
+                let mut cwn: Value = VNONE;
+                let mut cwb: u32 = 0;
+                let mut cdr: u32 = 0;
+                if w != VNONE && is_int(ty) && !self.vexit {
+                    let wt = b.insts[w as usize];
+                    if wt.op == O_ADD && wt.a == pv != (wt.b == pv) {
+                        let wo = ast::pick(wt.a == pv, wt.b, wt.a);
+                        if self.in_body(b, u, wo) && self.count_bytes(b, u, wo) == 0 {
+                            let (wa0, wn0, wb0) = self.widening(b, u, wt, pv, ty);
+                            if wa0 != 0 && (wa0 != wb0 || self.vdot_at == VDR_HALF16) {
+                                cwa = wa0;
+                                cwn = wn0;
+                                cwb = wb0;
+                                cdr = self.vdot_at;
+                            }
+                        }
+                    }
+                }
+                if w != VNONE && cwa == 0 && !self.lane_size(ty, ptr) {
+                    return self.no("a value it carries is no reduction it widens", at.op);
+                }
+                self.vwa.push(cwa);
+                self.vrn.push(cwn);
+                self.vwn.push(cwb);
+                self.vdr.push(cdr);
                 continue;
             }
             let fr = if fi != 0 {
@@ -5515,10 +6084,14 @@ extend LoopOpt {
             }
         }
         // A widening sum's narrow lanes fill a vector of the plan's bytes, a whole number of accumulator lanes
-        // (a count's accumulator is its mask's vector).
+        // (a count's accumulator is its mask's vector; a blocked split-16 sum needs at least 4 `u32` lanes).
         for r in 0..self.vwa.len() {
             let wa = self.vwa[r];
-            if wa != self.vwn[r] && (self.vlanes * self.vwn[r] != self.vbytes || self.vbytes % wa != 0) {
+            if self.half16_red(r as u32) {
+                if self.vlanes < 4 || self.vlanes * 4 != self.vbytes || self.vbytes < VBYTES || self.vbytes > self.vmax {
+                    return self.no("a split-16 widening sum needs a full vector of u32 lanes", O_ADD);
+                }
+            } else if wa != self.vwn[r] && (self.vlanes * self.vwn[r] != self.vbytes || self.vbytes % wa != 0) {
                 return self.no("a widening sum's lanes do not fill a vector", O_ADD);
             }
         }
@@ -5592,7 +6165,8 @@ extend LoopOpt {
         let mut regs: u32 = 0;
         for r in 0..self.vred.len() {
             if !self.vord[r] {
-                regs += (type_bytes(self.acc_ty(b, r as u32), 8) + self.vmax - 1) / self.vmax;
+                let rregs = (type_bytes(self.acc_ty(b, r as u32), 8) + self.vmax - 1) / self.vmax;
+                regs += ast::pick(self.half16_red(r as u32), 2 * rregs, rregs);
             }
         }
         regs += 2 * self.vlmp.len() as u32 + 2 * self.vpsp.len() as u32 + self.vmdp.len() as u32;
@@ -6899,6 +7473,14 @@ extend LoopOpt {
         }
         let wa = self.wide_lanes(type_bytes(nt, 8), type_bytes(ty, 8));
         if wa == 0 {
+            // Blocked split-16 widening for `u32 -> u64` on targets without native `O_VSUMW(4, 8)`:
+            // accumulate low and high 16-bit halves in two `u32` vectors for up to 65,535 vector steps.
+            if ot.op == O_ZEXT && type_bytes(nt, 8) == 4 && type_bytes(ty, 8) == 8 && !self.vexit {
+                self.vk[x] = VK_IDI;
+                self.vtried = true;
+                self.vdot_at = VDR_HALF16;
+                return (4u32, y, 4u32);
+            }
             return (0u32, VNONE, 0u32);
         }
         if y != o {
@@ -7032,10 +7614,15 @@ extend LoopOpt {
         return self.flag_bytes(b, u, t.a, depth - 1);
     }
 
+    // Whether reduction `r` is a blocked split-16 `u32 -> u64` widening sum (`VDR_HALF16`).
+    const fn half16_red(self: &Self, r: u32) bool {
+        return self.vdr[r as usize] == VDR_HALF16;
+    }
+
     // Whether reduction `r` is a count (`widening`): each of its accumulators the sum of its flag's masks, in
     // each lane the count negated, which holds no more masks than the lane's greatest value (`lane_cap`).
     const fn count_red(self: &Self, r: u32) bool {
-        return self.vwa[r as usize] != 0 && self.vwa[r as usize] == self.vwn[r as usize];
+        return self.vdr[r as usize] == 0 && self.vwa[r as usize] != 0 && self.vwa[r as usize] == self.vwn[r as usize];
     }
 
     // The type of reduction `r`'s accumulators: its lanes' vector (a scalar when ordered), or for a widening
@@ -8702,9 +9289,20 @@ extend LoopOpt {
         // counter's type holds no more iterations, or the loop runs no more: at most its bound's greatest
         // value counting up (from 0 or above when signed, `vplan`), its start's counting down (`top_of`).
         let mut cap: u64 = 0;
+        let mut nhalf: u32 = 0;
+        self.vhalf_idx.truncate(0);
         for r in 0..nred {
-            if self.count_red(r) {
-                cap = lane_cap(cap, self.acc_ty(b, r), b.params[(self.vred[r as usize] & ~VPARAM) as usize]);
+            if self.half16_red(r) {
+                self.vhalf_idx.push(nhalf);
+                nhalf += 1;
+                if cap == 0 || 65535u64 < cap {
+                    cap = 65535u64;
+                }
+            } else {
+                self.vhalf_idx.push(NONE);
+                if self.count_red(r) {
+                    cap = lane_cap(cap, self.acc_ty(b, r), b.params[(self.vred[r as usize] & ~VPARAM) as usize]);
+                }
             }
         }
         let mut most = cap * step as u64;
@@ -8778,7 +9376,7 @@ extend LoopOpt {
         if fuse_epi {
             for r in 0..nred {
                 let pv = self.vred[r as usize];
-                if self.vord[r as usize] || self.count_red(r) || self.vzr[r as usize] || self.vfr[r as usize] != 0 || self.vam.contains(
+                if self.vord[r as usize] || self.count_red(r) || self.half16_red(r) || self.vzr[r as usize] || self.vfr[r as usize] != 0 || self.vam.contains(
                     &pv,
                 ) || self.vak.contains(&pv) {
                     fuse_epi = false;
@@ -9245,6 +9843,16 @@ extend LoopOpt {
                 self.args.push(init_c);
             }
         }
+        // Blocked split-16 hi-half accumulators (`VDR_HALF16`): initialized to 0 per copy.
+        for r in 0..nred {
+            if self.half16_red(r) {
+                let vt = self.acc_ty(b, r);
+                let z0 = self.vsplat_const(b, vt, 0u64, l0);
+                for _ in 0..nv {
+                    self.args.push(z0);
+                }
+            }
+        }
         let to_vl = b.edge(vl, &self.args);
         if self.vmt {
             // Fewer iterations than one vector's lanes: the masked one alone (`sp + 2`), past the test of
@@ -9308,6 +9916,16 @@ extend LoopOpt {
             for _ in 0..nv {
                 self.vmd_cur.push(VPARAM | b.params.len() as u32);
                 b.params.push(self.lane_ty(rt));
+            }
+        }
+        self.vhalf_cur.truncate(0);
+        for r in 0..nred {
+            if self.half16_red(r) {
+                let pt = self.acc_ty(b, r);
+                for _ in 0..nv {
+                    self.vhalf_cur.push(VPARAM | b.params.len() as u32);
+                    b.params.push(pt);
+                }
             }
         }
         let lstart = b.insts.len() as u32;
@@ -9437,6 +10055,9 @@ extend LoopOpt {
         for q in 0..self.vmd_next.len() {
             self.args.push(self.vmd_next[q]);
         }
+        for q in 0..self.vhalf_next.len() {
+            self.args.push(self.vhalf_next[q]);
+        }
         let back = b.edge(vl, &self.args);
         // Out of the loop the counter is the vectors' end; past the overlapping iteration's tail block, `n`;
         // the masked iteration's test (`sp + 1`) takes the vectors' values.
@@ -9451,7 +10072,7 @@ extend LoopOpt {
                 vl,
                 lstart,
                 vps,
-                (1 + nred * nv + nfo + ncar * nv + 2 * nlm * nv + nps + nmd * nv) as u16,
+                (1 + nred * nv + nfo + ncar * nv + 2 * nlm * nv + nps + nmd * nv + nhalf * nv) as u16,
                 hf | BLOCK_NOVEC,
                 vp,
             );
@@ -9495,6 +10116,15 @@ extend LoopOpt {
             let rt = b.params[(self.vmdp[m as usize] & ~VPARAM) as usize];
             for _ in 0..nv {
                 b.params.push(self.lane_ty(rt));
+            }
+        }
+        let xhalf = b.params.len() as u32;
+        for r in 0..nred {
+            if self.half16_red(r) {
+                let pt = self.acc_ty(b, r);
+                for _ in 0..nv {
+                    b.params.push(pt);
+                }
             }
         }
         let xstart = b.insts.len() as u32;
@@ -9669,6 +10299,14 @@ extend LoopOpt {
                     self.args.push(VPARAM | xps + r * nv);
                     continue;
                 }
+                if self.half16_red(r) {
+                    let r0 = VPARAM | gps + (pv & ~VPARAM) - hb.param_start;
+                    let hi_idx = self.vhalf_idx[r as usize];
+                    self.args.push(
+                        self.lanes_sum_half16(b, r0, VPARAM | xps + r * nv, VPARAM | xhalf + hi_idx * nv, nv, l0),
+                    );
+                    continue;
+                }
                 if self.count_red(r) {
                     let r0 = VPARAM | gps + (pv & ~VPARAM) - hb.param_start;
                     let minus = self.count_how(b, r).1;
@@ -9738,7 +10376,7 @@ extend LoopOpt {
                 vx,
                 xstart,
                 xq,
-                (1 + nred * nv + nfo + ncar * nv + 2 * nlm * nv + nps + nmd * nv) as u16,
+                (1 + nred * nv + nfo + ncar * nv + 2 * nlm * nv + nps + nmd * nv + nhalf * nv) as u16,
                 hf,
                 vl,
             );
@@ -9960,6 +10598,7 @@ extend LoopOpt {
         fill(&mut self.vps_agg, self.vpsp.len(), VNONE);
         fill(&mut self.vpxv, (self.vpsp.len() as u32 * nv) as usize, VNONE);
         fill(&mut self.vmd_next, (self.vmdp.len() as u32 * nv) as usize, VNONE);
+        fill(&mut self.vhalf_next, self.vhalf_cur.len(), VNONE);
         for r in 0..self.vivp.len() {
             let pv = self.vivp[r];
             let ty = b.params[(pv & ~VPARAM) as usize];
@@ -10093,6 +10732,38 @@ extend LoopOpt {
                     self.vmap[at] = self.vidiom(b, u, c, x, b.locs[i as usize]);
                 } else if k == VK_TLANE {
                     self.vmap[at] = self.vval(b, u, c, t.a);
+                } else if k == VK_RED && self.half16_red(self.red_of(i)) {
+                    // Blocked split-16 widening sum (`u32 -> u64`): accumulate `x & 0xFFFF` and `x >> 16`
+                    // in two `u32` vector accumulators without widening each iteration.
+                    let r = self.red_of(i);
+                    let l = b.locs[i as usize];
+                    let vt = self.acc_ty(b, r);
+                    let lo_acc = VPARAM | vps + 1 + r * nv + c;
+                    let hi_slot = (self.vhalf_idx[r as usize] * nv + c) as usize;
+                    let hi_acc = self.vhalf_cur[hi_slot];
+                    let mut xv = self.vval(b, u, c, self.vrn[r as usize]);
+                    let cw = self.vcw[r as usize];
+                    if cw != VNONE {
+                        let mv = self.vval(b, u, c, t.a);
+                        let m = self.vmask(b, mv, mask_type(vt), l);
+                        let z = self.vsplat_const(b, vt, 0u64, l);
+                        let on = t.b == cw;
+                        xv = self.vi(
+                            b,
+                            Inst { op: O_VSEL, ty: vt, aux: 0, a: m, b: ast::pick(on, xv, z), c: ast::pick(on, z, xv) },
+                            l,
+                        );
+                    }
+                    let mask16 = self.vsplat_const(b, vt, 0xFFFFu64, l);
+                    let sh16 = self.vsplat_const(b, vt, 16u64, l);
+                    let lo_part = self.vi(b, Inst { op: O_AND, ty: vt, aux: 0, a: xv, b: mask16, c: 0 }, l);
+                    let hi_part = self.vi(b, Inst { op: O_LSHR, ty: vt, aux: 0, a: xv, b: sh16, c: 0 }, l);
+                    self.vmap[at] = self.vi(b, Inst { op: O_ADD, ty: vt, aux: 0, a: lo_acc, b: lo_part, c: 0 }, l);
+                    self.vhalf_next[hi_slot] = self.vi(
+                        b,
+                        Inst { op: O_ADD, ty: vt, aux: 0, a: hi_acc, b: hi_part, c: 0 },
+                        l,
+                    );
                 } else if k == VK_RED && self.vdr[self.red_of(i) as usize] != 0 {
                     // A dot product: the accumulator plus the narrow lanes' products, summed by runs.
                     let r = self.red_of(i);
@@ -10100,10 +10771,30 @@ extend LoopOpt {
                     let d = self.vdr[r as usize];
                     let (xv, yv, aux) = if d >= VDR_SUM_U {
                         let rn = self.vrn[r as usize];
-                        let xv = self.vval(b, u, c, rn);
-                        let nt = b.type_of(xv);
+                        let mut xv0 = self.vval(b, u, c, rn);
+                        let nt = b.type_of(xv0);
+                        let cw = self.vcw[r as usize];
+                        if cw != VNONE {
+                            let l = b.locs[i as usize];
+                            let mv = self.vval(b, u, c, t.a);
+                            let m = self.vmask(b, mv, mask_type(nt), l);
+                            let z = self.vsplat_const(b, nt, 0u64, l);
+                            let on = t.b == cw;
+                            xv0 = self.vi(
+                                b,
+                                Inst {
+                                    op: O_VSEL,
+                                    ty: nt,
+                                    aux: 0,
+                                    a: m,
+                                    b: ast::pick(on, xv0, z),
+                                    c: ast::pick(on, z, xv0),
+                                },
+                                l,
+                            );
+                        }
                         (
-                            xv,
+                            xv0,
                             self.vsplat_const(b, nt, 1, b.locs[i as usize]),
                             ast::pick(d == VDR_SUM_S, DOT_SIGNED, 0u16)
                         )
@@ -10139,7 +10830,27 @@ extend LoopOpt {
                         }
                         self.vi(b, Inst { op: O_ADD, ty: vt, aux: 0, a: acc, b: m, c: 0 }, l)
                     } else {
-                        let xv = self.vval(b, u, c, self.vrn[r as usize]);
+                        let mut xv = self.vval(b, u, c, self.vrn[r as usize]);
+                        let cw = self.vcw[r as usize];
+                        if cw != VNONE {
+                            let nt = b.type_of(xv);
+                            let mv = self.vval(b, u, c, t.a);
+                            let m = self.vmask(b, mv, mask_type(nt), l);
+                            let z = self.vsplat_const(b, nt, 0u64, l);
+                            let on = t.b == cw;
+                            xv = self.vi(
+                                b,
+                                Inst {
+                                    op: O_VSEL,
+                                    ty: nt,
+                                    aux: 0,
+                                    a: m,
+                                    b: ast::pick(on, xv, z),
+                                    c: ast::pick(on, z, xv),
+                                },
+                                l,
+                            );
+                        }
                         self.vi(b, Inst { op: O_VSUMW, ty: vt, aux: 0, a: acc, b: xv, c: VNONE }, l)
                     };
                 } else if k == VK_LANE && self.vind.contains(&i) {
@@ -10778,7 +11489,7 @@ extend LoopOpt {
             }
         }
         for r in 0..self.vred.len() {
-            if self.vwa[r] != self.vwn[r] || self.vord[r] {
+            if self.vwa[r] != self.vwn[r] || self.half16_red(r as u32) || self.vord[r] {
                 return false;
             }
         }
@@ -12559,6 +13270,31 @@ extend LoopOpt {
             x = self.vi(b, Inst { op: O_TRUNC, ty: ct, aux: 0, a: x, b: VNONE, c: VNONE }, l);
         }
         return self.vi(b, Inst { op: ast::pick(wrap == minus, O_ADD, O_SUB), ty: ct, aux: 0, a: c, b: x, c: 0 }, l);
+    }
+
+    // Sum `c` (`u64`) plus the `n` low-half and high-half `u32` vector accumulators of a blocked split-16
+    // widening reduction (`VDR_HALF16`, <= 65535 iterations per block so no `u32` lane overflows).
+    fn lanes_sum_half16(self: &mut Self, b: &mut Body, c: Value, lo_acc: Value, hi_acc: Value, n: u32, l: u32) Value {
+        let vt = b.type_of(lo_acc);
+        let vb = type_bytes(vt, 8);
+        let st = vec_type(T_I64, vb / 8);
+        let mut s_lo = self.vsplat_const(b, st, 0u64, l);
+        let mut s_hi = self.vsplat_const(b, st, 0u64, l);
+        for j in 0..n {
+            s_lo = self.lanes_wide(b, s_lo, lo_acc + j, l);
+            s_hi = self.lanes_wide(b, s_hi, hi_acc + j, l);
+        }
+        let code = (core::OP_SIMD + core::SIMD_REDUCE_ADD as u32) as u16;
+        let one_lo = [s_lo];
+        let pl_lo = b.pool_list(one_lo[0..1]);
+        let red_lo = self.vi(b, Inst { op: O_VOP, ty: T_I64, aux: code, a: pl_lo, b: 1, c: VNONE }, l);
+        let one_hi = [s_hi];
+        let pl_hi = b.pool_list(one_hi[0..1]);
+        let red_hi = self.vi(b, Inst { op: O_VOP, ty: T_I64, aux: code, a: pl_hi, b: 1, c: VNONE }, l);
+        let sh = self.vconst(b, T_I64, 16u64, l);
+        let hi_shifted = self.vi(b, Inst { op: O_SHL, ty: T_I64, aux: 0, a: red_hi, b: sh, c: 0 }, l);
+        let tot = self.vi(b, Inst { op: O_ADD, ty: T_I64, aux: 0, a: red_lo, b: hi_shifted, c: 0 }, l);
+        return self.vi(b, Inst { op: O_ADD, ty: T_I64, aux: 0, a: c, b: tot, c: 0 }, l);
     }
 
     // The lesser of unsigned integer `v` and constant `k`, at location `l`.
@@ -16297,7 +17033,7 @@ extend LoopOpt {
             b,
             u,
             pv,
-        ) != 2 || self.reads(b, u, w) != 1 || self.reads(b, u, a) != 1 || !self.lane_size(ty, ptr) {
+        ) != 2 || self.reads(b, u, w) != 1 || self.reads(b, u, a) != 1 {
             return VNONE;
         }
         return w;
@@ -33347,4 +34083,173 @@ const fn ctr_derived(b: &Body, v: Value, ctr: Value) bool {
     }
     let t = b.insts[v as usize];
     return t.a == ctr || t.b == ctr;
+}
+
+// Helpers for `LoopOpt::fuse_adjacent`.
+const fn fuse_same_val(b: &Body, x: Value, y: Value) bool {
+    if x == y {
+        return true;
+    }
+    if is_const(b, x) && is_const(b, y) && b.type_of(x) == b.type_of(y) {
+        return raw_const(b, x) == raw_const(b, y);
+    }
+    return false;
+}
+
+const fn fuse_step_one(b: &Body, next_v: Value, iv: Value) bool {
+    if next_v == VNONE || (next_v & (VPARAM | VFLAG)) != 0 {
+        return false;
+    }
+    let t = b.insts[next_v as usize];
+    if t.op != O_ADD {
+        return false;
+    }
+    return t.a == iv && is_const(b, t.b) && raw_const(b, t.b) == 1 || t.b == iv && is_const(b, t.a) && raw_const(b, t.a) == 1;
+}
+
+const fn fuse_idx_match(b: &Body, i1: Value, iv1: Value, i2: Value, iv2: Value) bool {
+    if i1 == iv1 && i2 == iv2 {
+        return true;
+    }
+    if i1 == VNONE || i2 == VNONE || ((i1 | i2) & (VPARAM | VFLAG)) != 0 {
+        return false;
+    }
+    let t1 = b.insts[i1 as usize];
+    let t2 = b.insts[i2 as usize];
+    return (t1.op == O_ZEXT || t1.op == O_SEXT) && t1.op == t2.op && t1.ty == t2.ty && t1.a == iv1 && t2.a == iv2;
+}
+
+const fn fuse_in_slice(xs: []u32, x: u32) bool {
+    for i in 0..xs.len() {
+        if xs[i] == x {
+            return true;
+        }
+    }
+    return false;
+}
+
+const fn fuse_is_buf(b: &Body, v: Value, buf: Value, is_slot: bool, slot_id: u32) bool {
+    if v == buf {
+        return true;
+    }
+    if !is_slot || v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+        return false;
+    }
+    let t = b.insts[v as usize];
+    return t.op == O_SLOTADDR && t.a == slot_id;
+}
+
+const fn fuse_map_val(v: Value, base: u32, len: u32, tbl: []Value, iv1: Value, iv2: Value) Value {
+    if v == VNONE {
+        return v;
+    }
+    if iv1 != VNONE && v == iv1 {
+        return iv2;
+    }
+    if (v & VPARAM) == 0 {
+        let fl = v & VFLAG;
+        let id = v & ~VFLAG;
+        if id >= base && id < base + len {
+            let r = tbl[(id - base) as usize];
+            if r != VNONE {
+                return r | fl;
+            }
+        }
+    }
+    return v;
+}
+
+fn fuse_rw_edge(b: &mut Body, e: u32, base: u32, len: u32, tbl: []Value, iv1: Value, iv2: Value) u32 {
+    let na = b.edge_nargs(e);
+    let mut ch = false;
+    for q in 0..na {
+        let a = b.edge_arg(e, q);
+        if fuse_map_val(a, base, len, tbl, iv1, iv2) != a {
+            ch = true;
+            break;
+        }
+    }
+    if !ch {
+        return e;
+    }
+    let mut args = Vector::<Value>::new();
+    for q in 0..na {
+        args.push(fuse_map_val(b.edge_arg(e, q), base, len, tbl, iv1, iv2));
+    }
+    return b.edge(b.edge_target(e), &args);
+}
+
+fn fuse_rw_inst(b: &mut Body, t0: Inst, base: u32, len: u32, tbl: []Value, iv1: Value, iv2: Value) Inst {
+    let mut t = t0;
+    let f = op_form(t.op);
+    if lv::operand_a(f) {
+        t.a = fuse_map_val(t.a, base, len, tbl, iv1, iv2);
+    }
+    if lv::operand_b(f) {
+        t.b = fuse_map_val(t.b, base, len, tbl, iv1, iv2);
+    }
+    if lv::operand_c(f) {
+        t.c = fuse_map_val(t.c, base, len, tbl, iv1, iv2);
+    }
+    if f == F_CALL || f == F_CALLIND {
+        let mut ch = false;
+        for q in 0..t.aux as u32 {
+            let a = b.pool[(t.c + q) as usize];
+            if fuse_map_val(a, base, len, tbl, iv1, iv2) != a {
+                ch = true;
+                break;
+            }
+        }
+        if ch {
+            let at = b.pool.len() as u32;
+            for q in 0..t.aux as u32 {
+                let a = fuse_map_val(b.pool[(t.c + q) as usize], base, len, tbl, iv1, iv2);
+                b.pool.push(a);
+            }
+            t.c = at;
+        }
+    } else if f == F_VOP || f == F_ASM {
+        let mut ch = false;
+        for q in 0..t.b {
+            let a = b.pool[(t.a + q) as usize];
+            if fuse_map_val(a, base, len, tbl, iv1, iv2) != a {
+                ch = true;
+                break;
+            }
+        }
+        if ch {
+            let at = b.pool.len() as u32;
+            for q in 0..t.b {
+                let a = fuse_map_val(b.pool[(t.a + q) as usize], base, len, tbl, iv1, iv2);
+                b.pool.push(a);
+            }
+            t.a = at;
+        }
+    } else if f == F_JMP {
+        t.a = fuse_rw_edge(b, t.a, base, len, tbl, iv1, iv2);
+    } else if f == F_BR {
+        t.b = fuse_rw_edge(b, t.b, base, len, tbl, iv1, iv2);
+        t.c = fuse_rw_edge(b, t.c, base, len, tbl, iv1, iv2);
+    } else if f == F_SWITCH {
+        let mut ch = false;
+        for s in 0..t.aux as u32 + 1 {
+            let old_e = b.pool[(t.c + s) as usize];
+            if fuse_rw_edge(b, old_e, base, len, tbl, iv1, iv2) != old_e {
+                ch = true;
+                break;
+            }
+        }
+        if ch {
+            let at = b.pool.len() as u32;
+            for _ in 0..t.aux as u32 + 1 {
+                b.pool.push(0);
+            }
+            for s in 0..t.aux as u32 + 1 {
+                let old_e = b.pool[(t.c + s) as usize];
+                b.pool[(at + s) as usize] = fuse_rw_edge(b, old_e, base, len, tbl, iv1, iv2);
+            }
+            t.c = at;
+        }
+    }
+    return t;
 }

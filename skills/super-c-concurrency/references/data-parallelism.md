@@ -14,6 +14,10 @@ parallel::each_mut(v.index_range_mut(0..n), fn(x: &mut i64) { *x += 1; });
 let total = parallel::reduce(v[0..n], fn() i64 { return 0; },
     fn(a: i64, x: &i64) i64 { return a + *x; },
     fn(a: i64, b: i64) i64 { return a + b; });
+
+// Ordered monoid reduction: forces `Schedule::Static` for non-commutative associative monoids
+let summary = parallel::reduce_monoid(v[0..n], fold_fn);
+let mapped = parallel::map_reduce_monoid(v[0..n], map_fn);
 ```
 
 `parallel for` lowers to `std::parallel::data::range(...)` (`import std::parallel::data as
@@ -33,7 +37,10 @@ borrowck accepts race-free parallel mutation while still rejecting aliasing borr
 - **Disjoint ranges (`DisjointRanges<usize>`):** `let (lo, hi) = rs[i]; for j in lo..hi { buf[j] = ...; }` where `rs` is a verified `DisjointRanges<usize>`.
 - **Combinators:** `disjoint::scatter`, `disjoint::for_ranges`, and `disjoint::for_tiles` expose the same patterns as library helpers.
 
-Also available: `parallel::chunks_mut`, `parallel::sections` (fork-join via `Sections::add`),
+Also available: `parallel::Monoid` (`empty()` and `combine(self, other)`), ordered chunked
+`parallel::reduce_monoid`/`map_reduce_monoid` (and `*_with`, which force `Schedule::Static` so
+non-commutative associative monoids match sequential left-to-right folds bit-for-bit),
+`parallel::chunks_mut`, `parallel::sections` (fork-join via `Sections::add`),
 and `*_with` variants taking `Options` (`grain_size`, `schedule`, `max_workers`, plus
 `Options::physical_cores()` and `Options::llc_blocked(bytes_per_elem)`). `Static` splits into at
 most 4 chunks per worker (`Dynamic` and `Guided` into at most 1 chunk per worker) and 1 chunk per

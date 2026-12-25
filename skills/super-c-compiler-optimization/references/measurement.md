@@ -28,9 +28,12 @@ super-c build
    re-runs, and prints + saves a full corpus/summary/per-phase Markdown table), use
    `python3 scripts/bench_ab.py` (add `--fast` for `--jobs=max --rounds=2 --no-fresh`,
    `--repo <worktree>` for worktrees, `--reuse-before <file>` to skip re-running baseline,
-   `--compare-only <before> <after>` to reformat saved outputs, or `--diff-asm` /
+   `--compare-only <before> <after>` to reformat saved outputs, `--diff-asm` /
    `--diff-asm-only <before-bin> <after-bin>` with `--diff-asm-symbols=<pat>` to diff disassembled
-   functions).
+   functions, or `--exec-ab <cmd_a> <cmd_b>` with `--aa-runs <N>=11`, `--quiet-probe`, and
+   `--check-digest` for `N >= 11` interleaved A/A + alternating A/B statistical gating against
+   3-field `<work_units> <error_count> <digest_u64>` invariance; verify the harness with
+   `--self-test`).
 8. Check byte identity locally between steps using the protocol in `super-c-self-hosting`
    ([fixpoint-verification.md](../../super-c-self-hosting/references/fixpoint-verification.md)).
 
@@ -86,6 +89,15 @@ implementations (`sse2.c`, `avx2.c`, `avx512.c`, `neon.c`, `simd128.c`).
   (pass `--target=wasm` for SIMD128).
 - `sh bench/simd_baseline/record.sh` updates `baseline.tsv` for the host machine;
   `.github/workflows/simd.yml` runs on dispatch across CI platforms.
+
+## Native Kernel Suite and Verification Observatory
+
+- `bench/native_suite/` holds 13 standalone Super-C compute kernels (`run.py --verify-only` builds
+  each with `super-c release` and enforces exact 3-field reference digests; omit `--verify-only`
+  with `--rounds >= 11 --quiet-probe` for timing).
+- `python3 scripts/observatory.py` collects separate machine-checked denominators from
+  `super-c audit --json --std`, `src/`/`std/`/`src/prove/`, `SC_LIR_TV=1`, and
+  `src/target/table.spc` (`--format=md|json`, `--check`, `--self-test`).
 
 ## Probe Budgets
 
