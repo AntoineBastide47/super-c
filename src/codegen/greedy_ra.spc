@@ -2375,7 +2375,20 @@ fn enforce_tied_ops(
             }
         }
         if collides {
-            let no_upper_t = is_fp && f.vreg_no_upper.len() == f.nvregs as usize && (inst.wr[0] >= VREG_BASE && inst.wr[0] != NO_REG && f.vreg_no_upper[(inst.wr[0] - VREG_BASE) as usize] || inst.rd[0] >= VREG_BASE && inst.rd[0] != NO_REG && f.vreg_no_upper[(inst.rd[0] - VREG_BASE) as usize]);
+            let nv = f.nvregs as usize;
+            let mut no_upper_t = is_fp && f.vreg_no_upper.len() == nv && (inst.wr[0] >= VREG_BASE && inst.wr[0] != NO_REG && f.vreg_no_upper[(inst.wr[0] - VREG_BASE) as usize] || inst.rd[0] >= VREG_BASE && inst.rd[0] != NO_REG && f.vreg_no_upper[(inst.rd[0] - VREG_BASE) as usize]);
+            let mut no_csr_t = f.vreg_no_csr.len() == nv && inst.wr[0] >= VREG_BASE && inst.wr[0] != NO_REG && f.vreg_no_csr[(inst.wr[0] - VREG_BASE) as usize];
+            for m in 1..inst.nrd as usize {
+                if out.inst_rd[i][m] == dst_p && inst.rd[m] >= VREG_BASE && inst.rd[m] != NO_REG {
+                    let vm = (inst.rd[m] - VREG_BASE) as usize;
+                    if is_fp && f.vreg_no_upper.len() == nv && f.vreg_no_upper[vm] {
+                        no_upper_t = true;
+                    }
+                    if f.vreg_no_csr.len() == nv && f.vreg_no_csr[vm] {
+                        no_csr_t = true;
+                    }
+                }
+            }
             let pool = if is_fp {
                 if no_upper_t {
                     cfg.fp_alloc & ~0xFFFF00000000u64
@@ -2390,11 +2403,13 @@ fn enforce_tied_ops(
             } else {
                 cfg.gp_caller
             } & pool;
-            let callee = if is_fp {
-                cfg.fp_callee
+            let callee = if no_csr_t {
+                0u64
+            } else if is_fp {
+                cfg.fp_callee & pool
             } else {
-                cfg.gp_callee
-            } & pool;
+                cfg.gp_callee & pool
+            };
             let mut busy_mask: u64 = 0;
             for k in 0..inst.nrd as usize {
                 if out.inst_rd[i][k] < 48 {
@@ -2946,6 +2961,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
     // Stage 2: Two-address & copy coalescing + physical-register hinting.
     let has_no_csr = f.vreg_no_csr.len() == nv;
     let has_no_upper = f.vreg_no_upper.len() == nv && (cfg.fp_alloc & 0xFFFF00000000u64) != 0;
+    let has_vsize = f.vreg_size.len() == nv;
     let mut uf_parent = Vector::<u32>::new();
     let mut vreg_range = Vector::<Range>::new();
     let mut vreg_remat_cur = Vector::<bool>::new();
@@ -3025,6 +3041,9 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             continue;
         }
         if has_no_upper && f.vreg_no_upper[vd as usize] != f.vreg_no_upper[vs as usize] {
+            continue;
+        }
+        if has_vsize && f.vreg_size[vd as usize] != f.vreg_size[vs as usize] {
             continue;
         }
         // Preserve `vreg_remat` invariant.
@@ -3505,7 +3524,15 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     if cv.is_split_local || cv.raw_cost <= cfg.csr_cost as u64 {
                         continue;
                     }
-                    let mut cm = callee & ~used_csr;
+                    if has_no_csr && cv.orig_vreg as usize < nv && f.vreg_no_csr[cv.orig_vreg as usize] {
+                        continue;
+                    }
+                    let cv_no_upper = has_no_upper && cv.is_fp && cv.orig_vreg as usize < nv && f.vreg_no_upper[cv.orig_vreg as usize];
+                    let mut cm = if cv_no_upper {
+                        callee & 0xFFFFFFFFu64
+                    } else {
+                        callee
+                    } & ~used_csr;
                     while cm != 0 {
                         let c = cm.trailing_zeros() as u8;
                         cm &= cm - 1;
@@ -5586,9 +5613,23 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
                     if (pool >> p & 1u64) == 0 {
                         return 24;
                     }
+                    let tied_cold_dst = (inst.fl & RAF_TIED) != 0 && k == 0 && inst.wr[0] >= VREG_BASE && inst.wr[0] != NO_REG && f.vreg_no_csr.len() == nv && !f.vreg_no_csr[(inst.wr[0] - VREG_BASE) as usize];
+                    if !tied_cold_dst && f.vreg_no_csr.len() == nv && f.vreg_no_csr[v] {
+                        let callee_m = if f.vreg_fp[v] {
+                            cfg.fp_callee
+                        } else {
+                            cfg.gp_callee
+                        };
+                        if (callee_m >> p & 1u64) != 0 {
+                            return 41;
+                        }
+                    }
+                    if f.vreg_no_upper.len() == nv && f.vreg_fp[v] && f.vreg_no_upper[v] && p >= 32 {
+                        return 42;
+                    }
                 } else {
-                    // Fixed physical read must match `orig` unless rewritten by a tied `EDIT_COPY`.
-                    if p != orig as u8 && (inst.fl & RAF_TIED) == 0 {
+                    // Fixed physical read must match `orig` unless rewritten by a tied `EDIT_COPY` on `k == 0`.
+                    if p != orig as u8 && !((inst.fl & RAF_TIED) != 0 && k == 0) {
                         return 25;
                     }
                 }
@@ -5616,6 +5657,19 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
                 if (pool >> p & 1u64) == 0 {
                     return 28;
                 }
+                if f.vreg_no_csr.len() == nv && f.vreg_no_csr[v] {
+                    let callee_m = if f.vreg_fp[v] {
+                        cfg.fp_callee
+                    } else {
+                        cfg.gp_callee
+                    };
+                    if (callee_m >> p & 1u64) != 0 {
+                        return 41;
+                    }
+                }
+                if f.vreg_no_upper.len() == nv && f.vreg_fp[v] && f.vreg_no_upper[v] && p >= 32 {
+                    return 42;
+                }
                 has_def[v] = true;
             } else if p != orig as u8 {
                 return 29;
@@ -5627,7 +5681,7 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
             }
         }
         if (inst.fl & RAF_EARLY_CLOB) != 0 {
-            let mut forbid: u64 = inst.clob & PHYS_MASK;
+            let mut forbid: u64 = (inst.clob | inst.fix_wr) & PHYS_MASK;
             for kw in 0..inst.nwr as usize {
                 let pw = res.inst_wr[i][kw];
                 if pw < 48 {
@@ -5871,7 +5925,11 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
                 } else if e.kind == EDIT_REMAT {
                     cur[e.phys as usize] = VREG_BASE + e.vreg;
                 } else if e.kind == EDIT_COPY {
-                    cur[e.phys as usize] = cur[e.phys2 as usize];
+                    let cv = cur[e.phys2 as usize];
+                    if cv == VAL_EMPTY || cv == VAL_CONFLICT || cv == VAL_UNVISITED {
+                        return 43;
+                    }
+                    cur[e.phys as usize] = cv;
                 }
             }
 

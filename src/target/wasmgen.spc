@@ -714,7 +714,7 @@ extend Gen {
         self.ret_end = NONE;
         self.tail_end = NONE;
         self.tail_ret = NONE;
-        self.tail_ok = b.tail_call && !self.me.variadic && !lver::frame_escapes(self.p(), b, []);
+        self.tail_ok = b.tail_call && !self.me.variadic && !self.wasm_frame_escapes();
         self.loop_end = NONE;
         self.held.truncate(0);
         self.tasks.truncate(0);
@@ -2908,6 +2908,11 @@ extend Gen {
         let mut fl = ast::pick(ps.linkage == SL_GLOBAL && !self.local, wo::F_HIDDEN, wo::F_LOCAL);
         if ps.used && !ps.no_retain {
             fl |= wo::F_NO_STRIP;
+            if ps.linkage == SL_GLOBAL && !self.local && ps.sect == NONE && !self.p().spell(ps.name).starts_with(
+                "__sc_",
+            ) {
+                fl = fl & ~wo::F_HIDDEN | wo::F_EXPORTED;
+            }
         }
         let mut f = wo::WFunc {
             sym: k,
@@ -3936,7 +3941,7 @@ extend Gen {
             self.c.op(w::I32_OR);
             self.c.i32_const(0xFFFF);
             self.c.op(w::I32_AND);
-        } else if t.ty == T_I32 {
+        } else if t.ty == T_I32 || t.ty == T_PTR {
             let x = self.copy_of(t.a, own);
             self.c.i32_const(0x00FF00FF);
             self.c.op(w::I32_AND);
@@ -4269,6 +4274,9 @@ extend Gen {
         self.c.local(w::LOCAL_GET, lb);
         self.c.op(w::I64_MUL);
         self.c.local(w::LOCAL_SET, lp);
+        if lp == dst {
+            self.value_write(i);
+        }
         if signed {
             // If both operands fit in signed i32, |a * b| <= 2^62 < 2^63: overflow is impossible.
             self.c.local(w::LOCAL_GET, la);
@@ -4344,11 +4352,9 @@ extend Gen {
         }
         self.c.local(w::LOCAL_SET, fl);
         self.value_write(fx);
-        if dst != NONE {
-            if lp != dst {
-                self.c.local(w::LOCAL_GET, lp);
-                self.c.local(w::LOCAL_SET, dst);
-            }
+        if dst != NONE && lp != dst {
+            self.c.local(w::LOCAL_GET, lp);
+            self.c.local(w::LOCAL_SET, dst);
             self.value_write(i);
         }
         return true;
@@ -4584,6 +4590,7 @@ extend Gen {
             self.get(t.a);
             self.c.op(0xFC);
             self.c.uleb(ast::pick(tb == 64, 4u8, 0) + ast::pick(fd, 2u8, 0) + ast::pick(t.op == O_FPTOSI, 0u8, 1));
+            self.obj().nontrapping_fptoint = true;
             self.put(i);
             return true;
         }
@@ -5068,7 +5075,11 @@ extend Gen {
     // Push the value of scalar load `t`.
     fn load_push(self: &mut Self, t: Inst) {
         let off = t.c as i32;
-        let al = (t.aux & 15) as u32;
+        let al = if t.op == O_LOAD {
+            (t.aux & 15) as u32
+        } else {
+            15u32
+        };
         let mo = self.addr_push(t.a, off);
         self.load_al(t.ty, mo, al);
     }
@@ -5595,7 +5606,8 @@ extend Gen {
         // The previous instruction's code without control instructions, for `pre_push` (NONE: none).
         let mut pa0 = NONE;
         let mut ps0 = NONE;
-        for i in blk.start..blk.start + blk.len - 1 {
+        let ti = blk.start + blk.len - 1;
+        for i in blk.start..ti {
             if dbg {
                 self.row(self.b().locs[i as usize]);
             }
@@ -5605,13 +5617,16 @@ extend Gen {
             }
             assert(self.lazy.0 == NONE || self.lazy.0 == i, "wasmgen: a sum's flag its reader did not read");
             self.end_inst();
-            let ctl = self.c.ctl.len() != o0 || self.tail_ret == i + 1;
+            let ctl = self.c.ctl.len() != o0 || self.tail_ret == ti;
             let (a0, s0) = if !ctl && ps0 != NONE && ps0 < s00 {
                 self.pre_push(pa0, ps0, a00, s00)
             } else {
                 (a00, s00)
             };
             self.stack_order(a0, s0, ctl);
+            if self.tail_ret == ti {
+                break;
+            }
             // When `pre_push` moved an operand before the previous instruction (`s0 != s00`), the operand
             // stack is non-empty at `s0`, so the next instruction must not pre-push at `s0` above it.
             if ctl || s0 != s00 {
@@ -5622,7 +5637,6 @@ extend Gen {
                 ps0 = s0;
             }
         }
-        let ti = blk.start + blk.len - 1;
         if self.tail_ret == ti {
             self.tail_ret = NONE;
             return true;
@@ -6007,6 +6021,47 @@ extend Gen {
         }
     }
 
+    // Whether evaluating edge argument `a` (including any `pfold` / sunk operand tree or pending lazy
+    // overflow flag) reads a local in `wr`.
+    fn edge_arg_reads_wr(self: &Self, a: Value, wr: u64) bool {
+        let b = self.b();
+        let mut work = Vector::<Value>::new();
+        work.push(a);
+        let mut steps: u32 = 0;
+        while let Some(raw) = work.pop() {
+            let u = self.lv.seen(raw);
+            if (u & VFLAG) != 0 && (u & VPARAM) == 0 && (u & ~VFLAG) == self.lazy.0 {
+                let ls: [u32; 3] = [self.lazy.1, self.lazy.2, self.lazy.3];
+                for j in 0..3usize {
+                    let l = ls[j];
+                    if l != NONE && l < 64 && (wr >> l as u64 & 1) != 0 {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            if (u & (VPARAM | VFLAG)) == 0 && self.lv.pfold[u as usize] {
+                steps += 1;
+                if steps > 64 {
+                    return true;
+                }
+                lver::uses_into(b, b.insts[u as usize], &mut work);
+                continue;
+            }
+            if (u & (VPARAM | VFLAG)) == 0 && self.remat[u as usize] {
+                continue;
+            }
+            let ux = self.vx(u);
+            if ux != NONE {
+                let ul = self.local_of[ux as usize];
+                if ul != NONE && ul < 64 && (wr >> ul as u64 & 1) != 0 {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     // Whether the moves of edge `e` (no memory value among its arguments) may run before the branch on the
     // path of edge `o` too: no value of a local they write is an argument of `o` or read in code its target
     // reaches (`dead_from`) where it may hold that local: a value whose definition does not strictly dominate
@@ -6031,16 +6086,16 @@ extend Gen {
         if wr == 0 {
             return ast::pick(n != 0, 0, NONE);
         }
+        for k in 0..b.edge_nargs(o) {
+            if self.edge_arg_reads_wr(b.edge_arg(o, k), wr) {
+                return NONE;
+            }
+        }
         let tg = b.edge_target(o);
         for v in 0..self.local_of.len() {
             let l = self.local_of[v];
             if l == NONE || l >= 64 || (wr >> l as u64 & 1) == 0 {
                 continue;
-            }
-            for k in 0..b.edge_nargs(o) {
-                if self.vx(b.edge_arg(o, k)) == v as u32 {
-                    return NONE;
-                }
             }
             let d = self.lv.def_blk[v];
             if d != NONE && d != tg && self.dominates(d, tg) && !self.dead_from(tg, v as u32) {
@@ -6392,9 +6447,314 @@ extend Gen {
     }
 }
 
+// Peel constant-offset `O_PTRADD` chains (up to 8 steps) to `(base, total_offset)`.
+const fn peel_ptr(b: &Body, v: Value) (Value, i64) {
+    let mut x = v;
+    let mut off: i64 = 0;
+    for _ in 0..8 {
+        if x == VNONE || (x & (VPARAM | VFLAG)) != 0 {
+            break;
+        }
+        let t = b.insts[x as usize];
+        if t.op != O_PTRADD || t.b != VNONE {
+            break;
+        }
+        off += t.c as i32;
+        x = t.a;
+    }
+    return (x, off);
+}
+
+// Whether two LIR return types (scalars or aggregate layout descriptors in `b.pool`) are identical.
+const fn same_ret_type(b: &Body, a: u32, c: u32) bool {
+    if a == c {
+        return true;
+    }
+    if (a & AGG) == 0 || (c & AGG) == 0 {
+        return false;
+    }
+    let la = (a & ~AGG) as usize;
+    let lc = (c & ~AGG) as usize;
+    if b.pool[la] != b.pool[lc] || b.pool[la + 1] != b.pool[lc + 1] || b.pool[la + 2] != b.pool[lc + 2] {
+        return false;
+    }
+    let nl = b.pool[la + 2] as usize;
+    for q in 0..nl {
+        if b.pool[la + 3 + 2 * q] != b.pool[lc + 3 + 2 * q] || b.pool[la + 4 + 2 * q] != b.pool[lc + 4 + 2 * q] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether call `i` (`t`) in `blk` is in tail-return position:
+// 0: not a tail return;
+// 1: directly followed by `O_RET` (including zero-offset `ptradd` aliases of caller's `sret`);
+// 2: followed only by a copy from a temporary result slot into caller's `sret` and then `O_RET`.
+fn tail_call_kind(b: &Body, blk: Block, i: u32, t: Inst) u8 {
+    if blk.len < 2 {
+        return 0;
+    }
+    let ti = blk.start + blk.len - 1;
+    if i >= ti {
+        return 0;
+    }
+    let r = b.insts[ti as usize];
+    if r.op != O_RET {
+        return 0;
+    }
+    let np = b.pool[t.b as usize];
+    let rt = b.pool[t.b as usize + 2];
+    let mrt = b.pool[b.sig as usize + 2];
+    if i + 1 == ti {
+        if r.a == i && t.ty != T_NONE || r.a == VNONE && t.ty == T_NONE && (rt & AGG) == 0 && mrt == T_NONE as u32 {
+            return 1;
+        }
+        if r.a == VNONE && t.ty == T_NONE && (rt & AGG) != 0 && same_ret_type(b, rt, mrt) {
+            let own = VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize];
+            let (base, off) = peel_ptr(b, b.pool[(t.c + np) as usize]);
+            if base == own && off == 0 {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if r.a != VNONE || t.ty != T_NONE || (rt & AGG) == 0 || !same_ret_type(b, rt, mrt) {
+        return 0;
+    }
+    let own = VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize];
+    let (dbase, doff) = peel_ptr(b, b.pool[(t.c + np) as usize]);
+    if dbase == VNONE || (dbase & (VPARAM | VFLAG)) != 0 || b.insts[dbase as usize].op != O_SLOTADDR || doff != 0 {
+        return 0;
+    }
+    let sl = b.insts[dbase as usize].a;
+    for k in 0..np {
+        if slot_of(b, b.pool[(t.c + k) as usize]) == sl {
+            return 0;
+        }
+    }
+    let l = (rt & ~AGG) as usize;
+    let size = b.pool[l];
+    let nleaf = b.pool[l + 2];
+    let mut copied_all = false;
+    let mut cov: u64 = 0;
+    let mut lds = Vector::<(u32, u32, u32)>::new();
+    for j in i + 1..ti {
+        let u = b.insts[j as usize];
+        if u.op == O_ICONST || u.op == O_PTRADD || u.op == O_SLOTADDR {
+            continue;
+        }
+        if u.op == O_MEMCPY {
+            let (da, do1) = peel_ptr(b, u.a);
+            let (sa, so1) = peel_ptr(b, u.b);
+            let cb = const_bits(b, u.c);
+            if da == own && do1 == 0 && (sa & (VPARAM | VFLAG)) == 0 && b.insts[sa as usize].op == O_SLOTADDR && b.insts[sa as usize].a == sl && so1 == 0 && cb.is_some() && cb.unwrap() == size as u64 {
+                copied_all = true;
+                continue;
+            }
+            return 0;
+        }
+        if u.op == O_LOAD {
+            let (lb, lo) = peel_ptr(b, u.a);
+            let off = lo + u.c as i32;
+            let nb = type_bytes(u.ty, 4);
+            if (lb & (VPARAM | VFLAG)) != 0 || b.insts[lb as usize].op != O_SLOTADDR || b.insts[lb as usize].a != sl || off < 0 || off + nb as i64 > size as i64 {
+                return 0;
+            }
+            lds.push((j, off as u32, nb));
+            continue;
+        }
+        if u.op == O_STORE {
+            let (sb, so) = peel_ptr(b, u.a);
+            let off = so + u.c as i32;
+            if sb != own || off < 0 {
+                return 0;
+            }
+            let nb = type_bytes(b.type_of(u.b), 4);
+            let mut found = false;
+            for q in 0..lds.len() {
+                if lds[q].0 == u.b && lds[q].1 == off as u32 && lds[q].2 == nb {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return 0;
+            }
+            if size <= 64 {
+                for q in 0..nb {
+                    cov |= 1u64 << (off as u32 + q) as u64;
+                }
+            }
+            continue;
+        }
+        return 0;
+    }
+    if copied_all {
+        return 2;
+    }
+    if size == 0 || size > 64 {
+        return 0;
+    }
+    if nleaf != 0 {
+        for q in 0..nleaf as usize {
+            let loff = b.pool[l + 3 + 2 * q];
+            let lb = type_bytes(b.pool[l + 4 + 2 * q] as u8, 4);
+            for k in 0..lb {
+                if (cov >> (loff + k) as u64 & 1) == 0 {
+                    return 0;
+                }
+            }
+        }
+        return 2;
+    }
+    for k in 0..size {
+        if (cov >> k as u64 & 1) == 0 {
+            return 0;
+        }
+    }
+    return 2;
+}
+
+const fn wasm_derived(d: &Vector<bool>, ni: usize, v: Value) bool {
+    if v == VNONE || (v & VFLAG) != 0 {
+        return false;
+    }
+    if (v & VPARAM) != 0 {
+        return d[ni + (v & ~VPARAM) as usize];
+    }
+    return d[v as usize];
+}
+
 // ---- Calls ----
 
 extend Gen {
+    // Like `lver::frame_escapes(self.p(), b, [])`, excluding tail-call arguments whose bytes wasm loads onto
+    // the operand stack before `epilogue()` (`P_SKIP`/`P_DIRECT`/`P_I128` aggregates) and temp return slots
+    // elided or forwarded to caller's `sret` (`tail_call_kind == 2`).
+    fn wasm_frame_escapes(self: &Self) bool {
+        let pk = self.p();
+        let b = self.b();
+        if b.slots.len() == 0 {
+            return false;
+        }
+        let ni = b.insts.len();
+        let mut d = Vector::<bool>::new();
+        d.resize_default(ni + b.params.len());
+        let mut uses_ = Vector::<Value>::new();
+        let mut edges = Vector::<u32>::new();
+        for round in 0..9u32 {
+            if round == 8 {
+                return true;
+            }
+            let mut changed = false;
+            for k in 0..b.blocks.len() {
+                let bk = b.blocks[k];
+                for i in bk.start..bk.start + bk.len {
+                    let t = b.insts[i as usize];
+                    let der = t.op == O_SLOTADDR || t.op == O_PTRADD && wasm_derived(&d, ni, t.a) || t.op == O_SELECT && (wasm_derived(
+                        &d,
+                        ni,
+                        t.b,
+                    ) || wasm_derived(&d, ni, t.c));
+                    if der && !d[i as usize] {
+                        d[i as usize] = true;
+                        changed = true;
+                    }
+                }
+                b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut edges);
+                for e in 0..edges.len() {
+                    let tb = b.blocks[b.edge_target(edges[e]) as usize];
+                    for q in 0..b.edge_nargs(edges[e]) {
+                        let p = ni + (tb.param_start + q) as usize;
+                        if wasm_derived(&d, ni, b.edge_arg(edges[e], q)) && !d[p] {
+                            d[p] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut csg = wa::WSig::new();
+        for k in 0..b.blocks.len() {
+            let bk = b.blocks[k];
+            let end = b.insts[(bk.start + bk.len - 1) as usize].op;
+            if end == O_PANIC || end == O_UNREACHABLE {
+                continue;
+            }
+            for i in bk.start..bk.start + bk.len {
+                let t = b.insts[i as usize];
+                if t.op == O_PTRADD || t.op == O_SELECT || t.op == O_ICMP || t.op == O_LOAD || t.op == O_JMP || t.op == O_BR || t.op == O_SWITCH {
+                    continue;
+                }
+                if t.op == O_STORE && wasm_derived(&d, ni, t.b) || (t.op == O_MEMCPY || t.op == O_MEMSET) && wasm_derived(
+                    &d,
+                    ni,
+                    t.c,
+                ) {
+                    return true;
+                }
+                if t.op == O_STORE || t.op == O_MEMCPY || t.op == O_MEMSET {
+                    continue;
+                }
+                if t.op == O_CALL || t.op == O_CALLIND {
+                    let tpl = if t.op == O_CALL {
+                        self.intrinsic(t.a)
+                    } else {
+                        ""
+                    };
+                    let tck = if b.tail_call && tpl.len() == 0 {
+                        tail_call_kind(b, bk, i, t)
+                    } else {
+                        0u8
+                    };
+                    if tck != 0 {
+                        let mv = t.op == O_CALL && self.is_mv(b.syms[t.a as usize] as usize);
+                        wa::classify_mv(b, t.b, self.vregs, mv, &mut csg);
+                        if t.op == O_CALLIND && wasm_derived(&d, ni, t.a) {
+                            return true;
+                        }
+                        let np = b.pool[t.b as usize];
+                        for q in 0..np {
+                            let v = b.pool[(t.c + q) as usize];
+                            if wasm_derived(&d, ni, v) {
+                                if q >= csg.nfixed {
+                                    return true;
+                                }
+                                let pa = csg.params[q as usize];
+                                let pt = b.pool[(t.b + 3 + q) as usize];
+                                if !((pt & AGG) != 0 && (pa.kind == wa::P_SKIP || pa.kind == wa::P_DIRECT || pa.kind == wa::P_I128)) {
+                                    return true;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if t.op == O_CALL {
+                        let esc = pk.syms[b.syms[t.a as usize] as usize].esc;
+                        for q in 0..t.aux as u32 {
+                            let v = b.pool[(t.c + q) as usize];
+                            if wasm_derived(&d, ni, v) && (q >= 64 || (esc & 1u64 << q as u64) != 0) {
+                                return true;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                lver::uses(b, t, &mut uses_);
+                for u in 0..uses_.len() {
+                    if wasm_derived(&d, ni, uses_[u]) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     // The instructions of the intrinsic body symbol `s` names (`target::intrin`, `itpl`); empty for another
     // function.
     const fn intrinsic(self: &Self, s: u32) str<'static> {
@@ -6608,9 +6968,35 @@ extend Gen {
                 pos += sz;
             }
         }
+        let blk = b.blocks[self.lv.def_blk[i as usize] as usize];
+        let tck = if b.tail_call && tpl.len() == 0 {
+            tail_call_kind(b, blk, i, t)
+        } else {
+            0u8
+        };
+        let want_tail = tck != 0;
+        let mut can_tail = false;
+        let mut fwd_sret = false;
+        if want_tail {
+            let same_rt = same_ret_type(b, rt, b.pool[b.sig as usize + 2]);
+            let same_ret = self.cs.ret.kind == self.me.ret.kind && self.cs.ret.ty == self.me.ret.ty && self.cs.ret.sext == self.me.ret.sext && self.cs.ret.leaf == self.me.ret.leaf && (!self.cs.ret.leaf || (rt & AGG) != 0 && same_rt);
+            let mut same_mv = self.cs.ret.kind == wa::P_MULTI && self.me.ret.kind == wa::P_MULTI && self.cs.ret.leaf == self.me.ret.leaf && self.cs.mret_n == self.me.mret_n && (self.cs.ret.leaf && (rt & AGG) != 0 && same_rt || !self.cs.ret.leaf && rt == T_I128);
+            if same_mv {
+                for q in 0..self.cs.mret_n as usize {
+                    same_mv = same_mv && self.cs.mret_ty[q] == self.me.mret_ty[q] && self.cs.mret_off[q] == self.me.mret_off[q];
+                }
+            }
+            fwd_sret = self.cs.sret() && self.me.sret() && same_rt;
+            can_tail = self.tail_ok && at == 0 && !self.cs.variadic && ((same_ret || same_mv) && !self.cs.sret() && !self.me.sret() || fwd_sret);
+            if !can_tail {
+                return self.refuse("tail call in '@tail_call' function cannot lower to wasm return_call");
+            }
+        }
         // The wasm arguments.
         if self.cs.sret() {
-            if (rt & AGG) != 0 {
+            if can_tail && fwd_sret {
+                self.c.local(w::LOCAL_GET, self.sret_local);
+            } else if (rt & AGG) != 0 {
                 self.get(b.pool[(t.c + np) as usize]);
             } else {
                 self.maddr(i);
@@ -6661,27 +7047,6 @@ extend Gen {
                 }
             }
         }
-        let want_tail = b.tail_call && tpl.len() == 0 && gc::is_lir_tail_ret(
-            b,
-            b.blocks[self.lv.def_blk[i as usize] as usize],
-            i,
-            t,
-        );
-        let mut can_tail = false;
-        if want_tail {
-            let same_ret = self.cs.ret.kind == self.me.ret.kind && self.cs.ret.ty == self.me.ret.ty && self.cs.ret.sext == self.me.ret.sext && self.cs.ret.leaf == self.me.ret.leaf && !self.cs.ret.leaf;
-            let mut same_mv = self.cs.ret.kind == wa::P_MULTI && self.me.ret.kind == wa::P_MULTI && self.cs.ret.leaf == self.me.ret.leaf && self.cs.mret_n == self.me.mret_n && (self.cs.ret.leaf && (rt & AGG) != 0 && rt == b.pool[b.sig as usize + 2] || !self.cs.ret.leaf && rt == T_I128);
-            if same_mv {
-                for q in 0..self.cs.mret_n as usize {
-                    same_mv = same_mv && self.cs.mret_ty[q] == self.me.mret_ty[q] && self.cs.mret_off[q] == self.me.mret_off[q];
-                }
-            }
-            let fwd_sret = self.cs.sret() && self.me.sret() && (rt & AGG) != 0 && rt == b.pool[b.sig as usize + 2];
-            can_tail = self.tail_ok && at == 0 && !self.cs.variadic && ((same_ret || same_mv) && !self.cs.sret() && !self.me.sret() || fwd_sret);
-            if !can_tail {
-                return self.refuse("tail call in '@tail_call' function cannot lower to wasm return_call");
-            }
-        }
         if tpl.len() != 0 {
             if !self.intrinsic_call(t, tpl) {
                 return false;
@@ -6709,7 +7074,7 @@ extend Gen {
                 self.reloc(w::R_TABLE_NUMBER_LEB, self.table_sym, 0);
                 self.c.uleb5(0);
             }
-            self.tail_ret = i + 1;
+            self.tail_ret = blk.start + blk.len - 1;
             self.tail_end = self.c.len();
             return true;
         } else if t.op == O_CALL {
@@ -7401,6 +7766,9 @@ extend Gen {
     fn sop(self: &mut Self, code: u32) {
         self.c.simd(code);
         self.obj().simd = true;
+        if code >= 0x100 {
+            self.obj().relaxed_simd = true;
+        }
     }
 
     // `v128.const` of the words `lo`, `hi`.
@@ -8727,6 +9095,35 @@ extend Gen {
             if !wasm_asm::assemble(body, &mut self.c.bytes, &mut fx, &mut e) {
                 self.err.format_into("inline assembly: {}", e.as_str());
                 return false;
+            }
+            if self.c.len() > at {
+                let b0 = self.c.bytes[at as usize];
+                if b0 == 0xFD || b0 == 0xFC {
+                    let mut p = at as usize + 1;
+                    let mut sub: u32 = 0;
+                    let mut sh: u32 = 0;
+                    while p < self.c.bytes.len() && sh < 28 {
+                        let c = self.c.bytes[p];
+                        p += 1;
+                        sub |= (c & 0x7F) as u32 << sh;
+                        if (c & 0x80) == 0 {
+                            break;
+                        }
+                        sh += 7;
+                    }
+                    if b0 == 0xFD {
+                        self.obj().simd = true;
+                        if sub >= 0x100 {
+                            self.obj().relaxed_simd = true;
+                        }
+                    } else if sub <= 7 {
+                        self.obj().nontrapping_fptoint = true;
+                    } else if sub >= 8 && sub <= 14 {
+                        self.obj().bulk = true;
+                    }
+                } else if b0 == w::RETURN_CALL || b0 == w::RETURN_CALL_INDIRECT {
+                    self.obj().tail_call = true;
+                }
             }
             for q in 0..fx.len() {
                 let mut rel = wo::WRel { kind: 0, off: 0, sym: 0, addend: 0 };

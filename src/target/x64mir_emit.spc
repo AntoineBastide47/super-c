@@ -962,7 +962,7 @@ const fn inst_reads_mask_slow(mf: &m::MirFn, ins: &m::MInst, cfg: &m::MirCfg, rd
 
 const READS_DST_MASK: u64 = 1u64 << m::MI_CMOV_RR | 1u64 << m::MI_CMOV_RM | 1u64 << m::MI_ALU_RM | 1u64 << m::MI_IMUL_RM | 1u64 << m::MI_UNARY | 1u64 << m::MI_SHIFT_RI | 1u64 << m::MI_SHIFT_CL;
 const READS_SLOW_MASK: u64 = 1u64 << m::MI_SHIFT_CL | 1u64 << m::MI_IDIV | 1u64 << m::MI_ATOMIC | 1u64 << m::MI_SYS | 1u64 << m::MI_CANARY_ST | 1u64 << m::MI_ASM | 1u64 << m::MI_CALL | 1u64 << m::MI_TAILCALL | 1u64 << m::MI_RET | 1u64 << m::MI_SPILL_LD | 1u64 << m::MI_SPILL_ST;
-const WRITES_SLOW_MASK: u64 = 1u64 << m::MI_IDIV | 1u64 << m::MI_ATOMIC | 1u64 << m::MI_SYS | 1u64 << m::MI_CANARY_ST | 1u64 << m::MI_ASM | 1u64 << m::MI_SIMD | 1u64 << m::MI_CALL | 1u64 << m::MI_TAILCALL | 1u64 << m::MI_JTBL | 1u64 << m::MI_SYMADDR | 1u64 << m::MI_FP_CVT;
+const WRITES_SLOW_MASK: u64 = 1u64 << m::MI_IDIV | 1u64 << m::MI_ATOMIC | 1u64 << m::MI_SYS | 1u64 << m::MI_CANARY_ST | 1u64 << m::MI_ASM | 1u64 << m::MI_SIMD | 1u64 << m::MI_CALL | 1u64 << m::MI_TAILCALL | 1u64 << m::MI_JTBL | 1u64 << m::MI_SYMADDR | 1u64 << m::MI_FP_CVT | 1u64 << m::MI_BIT | 1u64 << m::MI_FP_ALU_RR;
 const WFLAGS_ALWAYS_MASK: u64 = 1u64 << m::MI_ALU_RR | 1u64 << m::MI_ALU_RI | 1u64 << m::MI_ALU_RM | 1u64 << m::MI_RMW_MR | 1u64 << m::MI_RMW_MI | 1u64 << m::MI_CMP_RR | 1u64 << m::MI_CMP_RI | 1u64 << m::MI_CMP_RM | 1u64 << m::MI_TEST_RR | 1u64 << m::MI_TEST_RI | 1u64 << m::MI_TEST_RM | 1u64 << m::MI_BT_RR | 1u64 << m::MI_BT_RI | 1u64 << m::MI_SHIFT_RI | 1u64 << m::MI_SHIFT_CL | 1u64 << m::MI_IMUL_RR | 1u64 << m::MI_IMUL_RM | 1u64 << m::MI_IMUL_RRI | 1u64 << m::MI_IDIV | 1u64 << m::MI_FP_CMP_RR | 1u64 << m::MI_FP_CMP_RM | 1u64 << m::MI_FENCE | 1u64 << m::MI_CALL | 1u64 << m::MI_TAILCALL | 1u64 << m::MI_JTBL;
 const PURE_WRITE_MASK: u64 = 1u64 << m::MI_COPY | 1u64 << m::MI_MOVI | 1u64 << m::MI_MOVSX | 1u64 << m::MI_MOVZX | 1u64 << m::MI_LEA | 1u64 << m::MI_SPILL_LD | 1u64 << m::MI_FP_MOVI | 1u64 << m::MI_SETCC | 1u64 << m::MI_CMOV_RR | 1u64 << m::MI_UNARY | 1u64 << m::MI_SHIFT_RI | 1u64 << m::MI_SHIFT_CL | 1u64 << m::MI_IMUL_RR | 1u64 << m::MI_IMUL_RRI | 1u64 << m::MI_ALU_RR | 1u64 << m::MI_ALU_RI | 1u64 << m::MI_BIT | 1u64 << m::MI_SHX | 1u64 << m::MI_FP_ALU_RR | 1u64 << m::MI_FP_CVT;
 const FULL_WRITE_ALWAYS_MASK: u64 = 1u64 << m::MI_COPY | 1u64 << m::MI_MOVI | 1u64 << m::MI_MOVSX | 1u64 << m::MI_MOVZX | 1u64 << m::MI_MOVSX_M | 1u64 << m::MI_MOVZX_M | 1u64 << m::MI_LEA | 1u64 << m::MI_SYMADDR | 1u64 << m::MI_LOAD | 1u64 << m::MI_SPILL_LD | 1u64 << m::MI_SETCC | 1u64 << m::MI_FP_CVT;
@@ -1027,8 +1027,21 @@ const fn inst_writes_mask_slow(mf: &m::MirFn, ins: &m::MInst, wr0: u64) u64 {
         wr |= rbit(x::R10) | rbit(x::R11);
     } else if ins.op == m::MI_SYMADDR && ins.sub == 1 {
         wr |= rbit(x::R10);
-    } else if ins.op == m::MI_FP_CVT && (ins.sub == m::CVT_F2SI || ins.sub == m::CVT_F2UI) && ins.disp != 0 {
-        wr |= rbit(x::R11);
+    } else if ins.op == m::MI_BIT && ins.sub == m::BIT_POPCNT && (ins.fl & m::MIF_EARLY_CLOB) != 0 {
+        wr |= rbit(x::R10) | rbit(x::R11);
+    } else if ins.op == m::MI_FP_ALU_RR && ins.sub == m::FP_ROUND {
+        wr |= rbit(m::FP_BASE + xsimd::SV0 as u32);
+    } else if ins.op == m::MI_FP_CVT {
+        if (ins.sub == m::CVT_F2SI || ins.sub == m::CVT_F2UI) && ins.disp != 0 {
+            wr |= rbit(x::R11);
+        }
+        if ins.sub == m::CVT_SI2F && ins.scale < 4 || ins.sub == m::CVT_UI2F && ins.scale < 8 {
+            wr |= rbit(x::R10);
+        } else if ins.sub == m::CVT_UI2F && ins.scale == 8 {
+            wr |= rbit(x::R10) | rbit(x::R11);
+        } else if ins.sub == m::CVT_F2UI && ins.sz == 8 {
+            wr |= rbit(m::FP_BASE + xsimd::SV0 as u32);
+        }
     }
     return wr;
 }
@@ -4448,10 +4461,14 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                             if need_live {
                                 let rb = rbit(sr);
                                 let mut cur_b = b;
-                                for _hop in 0..8u32 {
+                                for _hop in 0..nblk_l {
+                                    let was_in = (live_in[cur_b] & rb) != 0;
                                     live_in[cur_b] |= rb;
                                     let pb = sp_sole[cur_b];
                                     if cur_b == 0 || sp_pred[cur_b] != 1 || pb == m::NONE_BLK || pb as usize >= cur_b {
+                                        break;
+                                    }
+                                    if was_in && (live_out[pb as usize] & rb) != 0 {
                                         break;
                                     }
                                     live_out[pb as usize] |= rb;
@@ -5375,19 +5392,22 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         order.sort();
         let mut next_off: u32 = 0;
         let mut hole8: u32 = NONE;
+        let mut max_spill_sz: u32 = 8;
         for oi in 0..order.len() {
             let s = (order[oi] & 0xFFFFFFFFu64) as usize;
             let sz = slot_sz[s] as u32;
+            if sz > max_spill_sz {
+                max_spill_sz = sz;
+            }
             if sz == 8 && hole8 != NONE {
                 mf.slot_off[s] = hole8;
                 hole8 = NONE;
             } else if sz >= 16 {
-                if (next_off & 8) != 0 {
-                    if hole8 == NONE {
-                        hole8 = next_off;
-                    }
-                    next_off += 8;
+                let aligned = next_off + sz - 1 & ~(sz - 1);
+                if aligned > next_off && hole8 == NONE && aligned - next_off >= 8 {
+                    hole8 = next_off;
                 }
+                next_off = aligned;
                 mf.slot_off[s] = next_off;
                 next_off += sz;
             } else {
@@ -5395,8 +5415,14 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 next_off += 8;
             }
         }
+        if max_spill_sz > mf.max_slot_align {
+            mf.max_slot_align = max_spill_sz;
+        }
+        if max_spill_sz > 16 && (mf.spill_base & max_spill_sz - 1) != 0 {
+            mf.spill_base = mf.spill_base + max_spill_sz - 1 & ~(max_spill_sz - 1);
+        }
         mf.spill_bytes = next_off;
-        if next_off > 0 && mf.frame_bytes == 0 && !has_canary_st && mf.va_save_off < 0 && cfg.max_align <= 16 && (cfg.out_size & 15) == 0 && mf.spill_base > cfg.out_size && mf.spill_base + next_off > 128 {
+        if next_off > 0 && mf.frame_bytes == 0 && !has_canary_st && mf.va_save_off < 0 && mf.asms.len() == 0 && cfg.max_align <= 16 && max_spill_sz <= 16 && (cfg.out_size & 15) == 0 && mf.spill_base > cfg.out_size && mf.spill_base + next_off > 128 {
             let sp_al = next_off + 15 & ~15u32;
             let mut disp8_gain: u64 = 0;
             if max_rsp_disp + sp_al as i64 <= 0x7FFFFFFFi64 {
@@ -7117,28 +7143,47 @@ pub(package) fn ensure_mem_stub(cr: &mut place::Core, win: bool, mem_stubs: &mut
     sc.ret();
     sc.land(b_slow, sc.len());
     let mut ats = Vector::<u32>::new();
-    if kind == 0 && !win {
+    let mut cfi_pts: [u32; 14] = [0; 14];
+    let has_slow_cfi = kind == 0 && !win;
+    if has_slow_cfi {
         // Preserve caller-saved GP regs (`rcx, rdx, rsi, r8, r9, r10`) across the rare `> lim` libc
         // `memset` fallback so callers keep live GP scratch registers across `__sc_out.mset0`.
         sc.push(x::RCX);
+        cfi_pts[0] = sc.len();
         sc.push(x::RDX);
+        cfi_pts[1] = sc.len();
         sc.push(x::RSI);
+        cfi_pts[2] = sc.len();
         sc.push(x::R8);
+        cfi_pts[3] = sc.len();
         sc.push(x::R9);
+        cfi_pts[4] = sc.len();
         sc.push(x::R10);
+        cfi_pts[5] = sc.len();
         sc.alu_ri(x::SUB, 8, x::RSP, 8);
+        cfi_pts[6] = sc.len();
         sc.alu_rr(x::XOR, 4, x::RSI, x::RSI);
         sc.byte(0xE8);
         ats.push(sc.len());
         sc.d32(0);
         sc.alu_ri(x::ADD, 8, x::RSP, 8);
+        cfi_pts[7] = sc.len();
         sc.pop(x::R10);
+        cfi_pts[8] = sc.len();
         sc.pop(x::R9);
+        cfi_pts[9] = sc.len();
         sc.pop(x::R8);
+        cfi_pts[10] = sc.len();
         sc.pop(x::RSI);
+        cfi_pts[11] = sc.len();
         sc.pop(x::RDX);
+        cfi_pts[12] = sc.len();
         sc.pop(x::RCX);
+        cfi_pts[13] = sc.len();
         sc.ret();
+        for ci in 0..14usize {
+            ats.push(cfi_pts[ci]);
+        }
     } else {
         if kind == 0 {
             sc.alu_rr(x::XOR, 4, val, val);
@@ -7181,7 +7226,31 @@ pub(package) fn ensure_mem_stub(cr: &mut place::Core, win: bool, mem_stubs: &mut
     o_e.put(ob::S_TEXT, sc.b[0..sc.b.len()]);
     o_e.reloc(ob::S_TEXT, x::R_PLT32, at as u32 + ats[0], ext, -4);
     if !win {
-        o_e.frames.push(ob::OFrame { sym: esym, size: sz, cfi_at: 0, cfi_len: 0 });
+        let c0 = o_e.cfi.len() as u32;
+        if has_slow_cfi {
+            let cfa_offs: [u32; 14] = [16, 24, 32, 40, 48, 56, 64, 56, 48, 40, 32, 24, 16, 8];
+            let mut prev: u32 = 0;
+            for ci in 0..14usize {
+                let cur = ats[1 + ci];
+                let d = cur - prev;
+                if d != 0 {
+                    if d < 64 {
+                        o_e.cfi.push(0x40 | d as u8);
+                    } else if d < 256 {
+                        o_e.cfi.push(0x02);
+                        o_e.cfi.push(d as u8);
+                    } else {
+                        o_e.cfi.push(0x03);
+                        o_e.cfi.push((d & 0xFF) as u8);
+                        o_e.cfi.push((d >> 8 & 0xFF) as u8);
+                    }
+                    prev = cur;
+                }
+                o_e.cfi.push(0x0E);
+                ob::uleb(&mut o_e.cfi, cfa_offs[ci]);
+            }
+        }
+        o_e.frames.push(ob::OFrame { sym: esym, size: sz, cfi_at: c0, cfi_len: o_e.cfi.len() as u32 - c0 });
     }
     sym = esym + 1;
     mem_stubs[kind] = sym;
@@ -7201,7 +7270,7 @@ fn resolve_call_sym(cr: &mut place::Core, cfg: &m::MirCfg, mc: &m::MirCall, mem_
     if mc.ext_kind == 17 {
         return (true, lane_panic_thunk_sym(cr, cfg, mc.sym));
     }
-    if mc.ext_kind == 19 {
+    if mc.ext_kind == 28 {
         return (true, const_call_thunk_sym(cr, cfg, mc.sym));
     }
     if mc.ext_kind == 27 {
@@ -7399,15 +7468,21 @@ const fn pick_two_gp(avoid0: u8, avoid1: u8) (u8, u8) {
     return (t0, t1);
 }
 
-fn emit_popcount_sw(c: &mut x::Code, dst: u8, src: u8, sz: u32) {
-    let (t0, t1) = pick_two_gp(dst, src);
+fn emit_popcount_sw(c: &mut x::Code, dst: u8, src: u8, sz: u32, use_scratch: bool) {
+    let (t0, t1) = if use_scratch {
+        (x::R10, x::R11)
+    } else {
+        pick_two_gp(dst, src)
+    };
     let wsz = if sz <= 4 {
         4u32
     } else {
         8u32
     };
-    c.push(t0);
-    c.push(t1);
+    if !use_scratch {
+        c.push(t0);
+        c.push(t1);
+    }
     if sz < 4 {
         c.ext(sz, 4, false, dst, src);
     } else if dst != src || sz == 4 {
@@ -7432,8 +7507,10 @@ fn emit_popcount_sw(c: &mut x::Code, dst: u8, src: u8, sz: u32) {
     c.mov_ri(t1, 0x0101010101010101u64);
     c.imul_rr(8, dst, t1);
     c.shift_ri(x::SHR, 8, dst, 56);
-    c.pop(t1);
-    c.pop(t0);
+    if !use_scratch {
+        c.pop(t1);
+        c.pop(t0);
+    }
 }
 
 fn emit_bit_op(c: &mut x::Code, ins: &m::MInst, cfg: &m::MirCfg) bool {
@@ -7527,7 +7604,7 @@ fn emit_bit_op(c: &mut x::Code, ins: &m::MInst, cfg: &m::MirCfg) bool {
                 c.rr(0xF3, 0x0FB8, wsz == 8, dst, src, false);
             }
         } else {
-            emit_popcount_sw(c, dst, src, sz);
+            emit_popcount_sw(c, dst, src, sz, (ins.fl & m::MIF_EARLY_CLOB) != 0);
         }
         return true;
     }
@@ -7559,8 +7636,7 @@ fn emit_bit_op(c: &mut x::Code, ins: &m::MInst, cfg: &m::MirCfg) bool {
         return true;
     }
     if ins.sub == m::BIT_CTZ {
-        if sz >= 4 && dst != src {
-            c.mov_ri(dst, bits);
+        if cfg.cpu.bmi1 && sz >= 4 {
             c.rr(0xF3, 0x0FBC, wsz == 8, dst, src, false);
             return true;
         }
@@ -7615,7 +7691,7 @@ fn emit_saturate_indefinite(c: &mut x::Code, d: bool, sz: u32, rd: u8, xs: u8) {
     c.land(ok, c.len());
 }
 
-fn emit_fp_cvt(cr: &mut place::Core, c: &mut x::Code, ins: &m::MInst, vw: u32) bool {
+fn emit_fp_cvt(cr: &mut place::Core, c: &mut x::Code, ins: &m::MInst) bool {
     if ins.sub == m::CVT_SI2F {
         if !is_fp(ins.dst) || !is_gp(ins.src0) {
             return false;
@@ -7627,15 +7703,8 @@ fn emit_fp_cvt(cr: &mut place::Core, c: &mut x::Code, ins: &m::MInst, vw: u32) b
         if src_sz >= 4 {
             c.cvtsi2f(d, src_sz, xd, gp);
         } else {
-            let t: u8 = if gp == x::RAX {
-                x::RCX
-            } else {
-                x::RAX
-            };
-            c.push(t);
-            c.ext(src_sz, 4, true, t, gp);
-            c.cvtsi2f(d, 4, xd, t);
-            c.pop(t);
+            c.ext(src_sz, 4, true, x::R10, gp);
+            c.cvtsi2f(d, 4, xd, x::R10);
         }
         return true;
     }
@@ -7648,31 +7717,21 @@ fn emit_fp_cvt(cr: &mut place::Core, c: &mut x::Code, ins: &m::MInst, vw: u32) b
         let xd = (ins.dst - m::FP_BASE) as u8;
         let gp = ins.src0 as u8;
         if src_sz < 8 {
-            let t: u8 = if gp == x::RAX {
-                x::RCX
-            } else {
-                x::RAX
-            };
-            c.push(t);
-            c.ext(src_sz, 4, false, t, gp);
-            c.cvtsi2f(d, 8, xd, t);
-            c.pop(t);
+            c.ext(src_sz, 4, false, x::R10, gp);
+            c.cvtsi2f(d, 8, xd, x::R10);
             return true;
         }
-        let (t0, t1) = pick_two_gp(gp, gp);
         c.test_rr(8, gp, gp);
         let neg = c.jcc32(x::CC_S);
         c.cvtsi2f(d, 8, xd, gp);
         let done = c.jmp32();
         c.land(neg, c.len());
-        c.push(t0);
-        c.push(t1);
-        c.mov_rr(8, t0, gp);
-        c.shift_ri(x::SHR, 8, t0, 1);
-        c.mov_rr(4, t1, gp);
-        c.alu_ri(x::AND, 4, t1, 1);
-        c.alu_rr(x::OR, 8, t0, t1);
-        c.cvtsi2f(d, 8, xd, t0);
+        c.mov_rr(8, x::R10, gp);
+        c.shift_ri(x::SHR, 8, x::R10, 1);
+        c.mov_rr(4, x::R11, gp);
+        c.alu_ri(x::AND, 4, x::R11, 1);
+        c.alu_rr(x::OR, 8, x::R10, x::R11);
+        c.cvtsi2f(d, 8, xd, x::R10);
         c.sse_rr(
             if d {
                 0xF2u32
@@ -7683,8 +7742,6 @@ fn emit_fp_cvt(cr: &mut place::Core, c: &mut x::Code, ins: &m::MInst, vw: u32) b
             xd,
             xd,
         );
-        c.pop(t1);
-        c.pop(t0);
         c.land(done, c.len());
         return true;
     }
@@ -7779,13 +7836,7 @@ fn emit_fp_cvt(cr: &mut place::Core, c: &mut x::Code, ins: &m::MInst, vw: u32) b
         }
         let done = c.jmp32();
         c.land(big, c.len());
-        let tx: u8 = if xs == 0 {
-            1
-        } else {
-            0
-        };
-        c.alu_ri(x::SUB, 8, x::RSP, vw as i32);
-        c.vstore(vw, tx, x::at(x::RSP, 0));
+        let tx = xsimd::SV0;
         c.vmov(tx, xs);
         c.rm(
             if d {
@@ -7801,8 +7852,6 @@ fn emit_fp_cvt(cr: &mut place::Core, c: &mut x::Code, ins: &m::MInst, vw: u32) b
         );
         reloc_rip(cr, c, x::R_PC32, k, 0);
         c.cvtf2si(d, 8, gp, tx);
-        c.vload(vw, tx, x::at(x::RSP, 0));
-        c.alu_ri(x::ADD, 8, x::RSP, vw as i32);
         if checked {
             c.alu_ri(x::CMP, 8, gp, 1);
             let ok = c.jcc32(x::CC_NO);
@@ -7961,13 +8010,6 @@ pub(package) fn emit(
     out: &mut m::MirOut,
 ) bool {
     let nblk = mf.blocks.len();
-    let scratch_vw: u32 = if mf.uses_zmm {
-        64
-    } else if mf.uses_ymm {
-        32
-    } else {
-        16
-    };
     c.vex = cfg.avx;
     out.uses_ymm = mf.uses_ymm;
     let blk_cap = if cr.blk_at.len() > nblk {
@@ -7993,6 +8035,7 @@ pub(package) fn emit(
     } else {
         mf.spill_base + mf.spill_bytes
     };
+    out.max_slot_align = mf.max_slot_align;
 
     let mut flags_live = Vector::<bool>::new();
     let mut cf_live = Vector::<bool>::new();
@@ -8273,7 +8316,11 @@ pub(package) fn emit(
                     } else {
                         ins.sub as u32
                     };
-                    c.load(from, from < 8, ins.dst as u8, mem);
+                    if ins.sz <= 4 && from < 4 {
+                        c.load_sx32(from, ins.dst as u8, mem);
+                    } else {
+                        c.load(from, from < 8 && (from != 4 || ins.sz == 8), ins.dst as u8, mem);
+                    }
                     if rel.has {
                         reloc_rip(cr, c, rel.kind, rel.sym, rel.addend);
                     }
@@ -8541,7 +8588,7 @@ pub(package) fn emit(
                                 at: c.len() - 4 - isz,
                                 kind: rel.kind,
                                 sym: rel.sym,
-                                addend: rel.addend - isz as i32,
+                                addend: rel.addend - (4 + isz) as i32,
                             },
                         );
                     }
@@ -9074,13 +9121,7 @@ pub(package) fn emit(
                         } else {
                             0u32
                         };
-                        let tx: u8 = if xd == 0 {
-                            1
-                        } else {
-                            0
-                        };
-                        c.alu_ri(x::SUB, 8, x::RSP, scratch_vw as i32);
-                        c.vstore(scratch_vw, tx, x::at(x::RSP, 0));
+                        let tx = xsimd::SV0;
                         let ks = cr.const_sym("__sc_tab.", [sb, sb]);
                         c.vload(16, tx, x::rip());
                         reloc_rip(cr, c, x::R_PC32, ks, 0);
@@ -9100,8 +9141,6 @@ pub(package) fn emit(
                             tx,
                         );
                         c.byte(11);
-                        c.vload(scratch_vw, tx, x::at(x::RSP, 0));
-                        c.alu_ri(x::ADD, 8, x::RSP, scratch_vw as i32);
                     } else if ins.sub == m::FP_SQRT {
                         if !is_fp(ins.src0) {
                             return false;
@@ -9271,7 +9310,7 @@ pub(package) fn emit(
                     }
                 },
                 m::MI_FP_CVT => {
-                    if !emit_fp_cvt(cr, c, &ins, scratch_vw) {
+                    if !emit_fp_cvt(cr, c, &ins) {
                         return false;
                     }
                 },
@@ -9298,6 +9337,9 @@ pub(package) fn emit(
                             c.mov_ri(x::RAX, mc.al_count);
                         }
                     }
+                    if mf.uses_ymm && (ins.fl & m::MIF_YMM_CALL) == 0 {
+                        c.vzeroupper();
+                    }
                     if mc.ext_kind == 18 {
                         let os = cr.osym_of(mc.sym);
                         cr.obj().syms.index_mut(os as usize).flags |= ob::SF_TLS;
@@ -9313,9 +9355,6 @@ pub(package) fn emit(
                         cr.rels.push(place::CRel { at: at, kind: x::R_PLT32, sym: g, addend: -4 });
                         out.called = true;
                         continue;
-                    }
-                    if mf.uses_ymm && (ins.fl & m::MIF_YMM_CALL) == 0 {
-                        c.vzeroupper();
                     }
                     if mc.is_indirect {
                         out.has_ind_call = true;
@@ -9334,7 +9373,7 @@ pub(package) fn emit(
                         } else {
                             let at = c.call32();
                             c.set_last_call(mc.arg_mask, mc.clob_mask);
-                            let rkind = if mc.ext_kind == 4 || mc.ext_kind == 17 || mc.ext_kind == 19 {
+                            let rkind = if mc.ext_kind == 4 || mc.ext_kind == 17 || mc.ext_kind == 28 {
                                 x::R_PC32
                             } else {
                                 x::R_PLT32
@@ -9629,12 +9668,12 @@ pub(package) fn emit(
                             return false;
                         }
                         let ra = ins.src0 as u8;
-                        if s == SYS_PREFETCH_W0 {
+                        if s == SYS_PREFETCH_W0 && cfg.cpu.vector >= 64 {
                             c.rm(0, 0x0F0D, false, 1, x::at(ra, 0), false);
                         } else {
                             let reg_op = if s == SYS_PREFETCH_RNTA || s == SYS_PREFETCH_WNTA {
                                 0u8
-                            } else if s == SYS_PREFETCH_R0 {
+                            } else if s == SYS_PREFETCH_R0 || s == SYS_PREFETCH_W0 {
                                 1u8
                             } else if s == SYS_PREFETCH_R1 || s == SYS_PREFETCH_W1 {
                                 2u8

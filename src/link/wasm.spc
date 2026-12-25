@@ -1091,7 +1091,7 @@ fn collect(l: &mut L, o: &Opts, b: []u8, fold: bool) {
             gc.root(item_of(l, l.st.gs[sg as usize].sym));
         }
         for k in 0..l.syms.len() {
-            if (l.syms[k].flags & (F_NO_STRIP | F_UNDEFINED)) == F_NO_STRIP {
+            if (l.syms[k].flags & F_UNDEFINED) == 0 && (l.syms[k].flags & (F_NO_STRIP | F_EXPORTED)) != 0 {
                 gc.root(item_of(l, k as u32));
             }
         }
@@ -1877,13 +1877,19 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
             return false;
         }
         exp_fns.push((String::from_str("_start"), l.st.gs[start as usize].index));
-        if o.exports.is_some() {
-            for g in 0..l.st.gs.len() {
-                let gy = l.st.gs[g];
-                let nm = l.st.spell(gy.name);
-                if gy.index != lu::NONE && nm != "_start" && lu::listed(&o.exports, nm) {
-                    exp_fns.push((String::from_str(nm), gy.index));
-                }
+        for g in 0..l.st.gs.len() {
+            let gy = l.st.gs[g];
+            if gy.index == lu::NONE {
+                continue;
+            }
+            let nm = l.st.spell(gy.name);
+            if nm == "_start" || nm == "memory" {
+                continue;
+            }
+            let listed = o.exports.is_some() && lu::listed(&o.exports, nm);
+            let exported_fn = gy.kind == lu::G_DEF && l.syms[gy.sym as usize].kind == K_FUNC && (l.syms[gy.sym as usize].flags & F_EXPORTED) != 0;
+            if listed || exported_fn {
+                exp_fns.push((String::from_str(nm), gy.index));
             }
         }
     } else {

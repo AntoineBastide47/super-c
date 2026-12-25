@@ -218,10 +218,10 @@ fn target_layouts() {
         assert(ltup.ok && ltup.size == 16 && ltup.align == 8, "tuple (u8, i64, u16) packs by alignment to 16/8");
         let ti128 = probe_ty(&p, "p_i128", &mut m);
         let li128 = svc.layout(m, ti128);
-        assert(li128.ok && li128.size == 16 && li128.align == 8, "i128 is 16/8");
+        assert(li128.ok && li128.size == 16 && li128.align == 16, "i128 is 16/16");
         let tu128 = probe_ty(&p, "p_u128", &mut m);
         let lu128 = svc.layout(m, tu128);
-        assert(lu128.ok && lu128.size == 16 && lu128.align == 8, "u128 is 16/8");
+        assert(lu128.ok && lu128.size == 16 && lu128.align == 16, "u128 is 16/16");
         let tsl = probe_ty(&p, "p_slice", &mut m);
         let lsl = svc.layout(m, tsl);
         assert(lsl.ok && lsl.size == 16 && lsl.align == 8, "slice is 2 pointers on 64-bit");

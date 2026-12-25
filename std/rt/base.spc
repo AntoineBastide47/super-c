@@ -495,12 +495,15 @@ type sigset_t = u32;
 
 @platform(macos | ios | linux | android)
 extern "C" "signal.h" {
-    @platform(linux | android)
+    @platform(linux)
     @import("sigset_t")
     struct sigset_t {
         @import("__val")
         pub val: [u64; 16],
     }
+    @platform(android)
+    @layout(8, 8)
+    type sigset_t;
     // `sa_handler` is the header's macro over the handler union's first member; `sa_sigaction` is the
     // same storage.
     @platform(macos | ios)
@@ -510,12 +513,21 @@ extern "C" "signal.h" {
         pub sa_mask: sigset_t,
         pub sa_flags: i32,
     }
-    @platform(linux | android)
+    @platform(linux)
     struct sigaction {
         @import("sa_handler")
         pub handler: fn(i32),
         pub sa_mask: sigset_t,
         pub sa_flags: i32,
+        pub sa_restorer: fn(),
+    }
+    // Bionic LP64 orders `sa_flags` before the handler union and uses an 8-byte `sigset_t`.
+    @platform(android)
+    struct sigaction {
+        pub sa_flags: i32,
+        @import("sa_handler")
+        pub handler: fn(i32),
+        pub sa_mask: sigset_t,
         pub sa_restorer: fn(),
     }
     @platform(macos | ios)
@@ -2025,7 +2037,8 @@ unsafe fn lk_malloc_idx(n: usize, idx: usize) *mut void {
 @noinline
 unsafe fn lk_calloc(count: usize, n: usize) *mut void {
     if likely(lk_fast()) {
-        if count <= MED_MAX_BLOCK && n <= MED_MAX_BLOCK {
+        // Strict `<` keeps `count * n <= 65535 * 65535 <= u32::MAX` overflow-free on 32-bit targets.
+        if count < MED_MAX_BLOCK && n < MED_MAX_BLOCK {
             let total = count * n;
             if total <= SLAB_MAX_BLOCK {
                 let p = slab_alloc_fast(total);
@@ -2043,8 +2056,16 @@ unsafe fn lk_calloc(count: usize, n: usize) *mut void {
             }
             return large_alloc(total, 16);
         }
-        if count != 0 && n <= ~0usize / count {
-            return large_alloc(count * n, 16);
+        if count != 0 && n != 0 && n <= ~0usize / count {
+            let total = count * n;
+            if total <= MED_MAX_BLOCK {
+                let p = slab_med_alloc(total, 16);
+                if p != null {
+                    c_memset(p, 0, total);
+                }
+                return p;
+            }
+            return large_alloc(total, 16);
         }
         return c_calloc(count, n);
     }

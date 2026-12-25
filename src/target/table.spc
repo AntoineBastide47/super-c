@@ -165,6 +165,8 @@ pub(package) struct Isa {
     /// `intrin::constant_time`). Space-separated, lowercase; an x86-64 VEX form is its legacy mnemonic
     /// with `v` before it.
     pub(package) const_time: str<'static>,
+    /// Whether `O_CLZ`/`O_CTZ` lower to branchless constant-time instructions on this ISA (`lir::ct`).
+    pub(package) bit_ct: bool,
     /// The widening sums of lanes into wider lanes the native backend computes in registers, a bit per pair
     /// of sizes (`lir::loops::sumw_bit`): `lir::ir::Package::vec_sumw`. arm64 widens any lanes (UADDLP,
     /// UADALP); x86-64 bytes into 8-byte lanes (PSADBW).
@@ -417,6 +419,7 @@ pub(package) const ISAS: [Isa; 3] = [
         vector_perm3: 0,
         vector_ld3: 0,
         const_time: "aesdec aesdeclast aesenc aesenclast aesimc aeskeygenassist pclmulqdq sha1msg1 sha1msg2 sha1nexte sha1rnds4 sha256msg1 sha256msg2 sha256rnds2 vsha512msg1 vsha512msg2 vsha512rnds2 movdqu palignr movaps",
+        bit_ct: false,
         vector_sumw: 0x8,
         vector_mulw: 0x4,
         vector_dot: 0x200,
@@ -477,6 +480,7 @@ pub(package) const ISAS: [Isa; 3] = [
         vector_perm3: 9,
         vector_ld3: 3,
         const_time: "abs adc adcs add addhn addhn2 addp adds addv aesd aese aesimc aesmc and ands asrv bcax bfm bic bics bif bit bsl ccmn ccmp cfinv cls clz cmeq cmge cmgt cmhi cmhs cmle cmlt cmtst cnt crc32b crc32cb crc32ch crc32cw crc32cx crc32h crc32w crc32x csel csinc csinv csneg ctz dup eon eor eor3 ext extr fcsel ins ld1 ld1r ld2 ld2r ld3 ld3r ld4 ld4r ldnp ldp ldpsw ldr ldrb ldrh ldrsb ldrsh ldrsw ldur ldurb ldurh ldursb ldursh ldursw lslv lsrv luti2 luti4 madd mla mls movk msub mul neg not orn orr pmul pmull pmull2 raddhn raddhn2 rax1 rbit rev rev16 rev32 rev64 rmif rorv rshrn rshrn2 rsubhn rsubhn2 saba sabal sabal2 sabd sabdl sabdl2 sadalp saddl saddl2 saddlp saddlv saddw saddw2 sbc sbcs sbfm sdot setf16 setf8 sha1c sha1h sha1m sha1p sha1su0 sha1su1 sha256h sha256h2 sha256su0 sha256su1 sha512h sha512h2 sha512su0 sha512su1 shadd shl shll shll2 shrn shrn2 shsub sli sm3partw1 sm3partw2 sm3ss1 sm3tt1a sm3tt1b sm3tt2a sm3tt2b sm4e sm4ekey smaddl smax smaxp smaxv smin sminp sminv smlal smlal2 smlsl smlsl2 smmla smov smsubl smulh smull smull2 sqdmulh sqrdmlah sqrdmulh sri srshr srsra sshl sshll sshll2 sshr ssra ssubl ssubl2 ssubw ssubw2 st1 st2 st3 st4 stnp stp str strb strh stur sturb sturh sub subhn subhn2 subs sudot tbl tbx trn1 trn2 uaba uabal uabal2 uabd uabdl uabdl2 uadalp uaddl uaddl2 uaddlp uaddlv uaddw uaddw2 ubfm udot uhadd uhsub umaddl umax umaxp umaxv umin uminp uminv umlal umlal2 umlsl umlsl2 ummla umov umsubl umulh umull umull2 urshr ursra usdot ushl ushll ushll2 ushr usmmla usra usubl usubl2 usubw usubw2 uzp1 uzp2 xar xtn xtn2 zip1 zip2 mov mvn cmp cmn tst lsl lsr asr ror sxtb sxth sxtw uxtb uxth cset csetm cinc cinv cneg",
+        bit_ct: true,
         vector_sumw: 0x8CE,
         vector_mulw: 0x707,
         vector_dot: 0,
@@ -537,6 +541,7 @@ pub(package) const ISAS: [Isa; 3] = [
         vector_perm3: 2,
         vector_ld3: 0,
         const_time: "",
+        bit_ct: true,
         vector_sumw: 0x8CE,
         vector_mulw: 0x707,
         vector_dot: 0x301,
@@ -709,7 +714,7 @@ const CC_WASM: u8 = 5;
 const OBJ_ELF: u8 = 0;
 const OBJ_MACHO: u8 = 1;
 const OBJ_COFF: u8 = 2;
-const OBJ_WASM: u8 = 3;
+pub(package) const OBJ_WASM: u8 = 3;
 const OS_WINDOWS: u8 = 0;
 const OS_MACOS: u8 = 1;
 const OS_LINUX: u8 = 2;
@@ -948,6 +953,7 @@ const UNKNOWN_ISA: Isa = Isa {
     vector_perm3: 0,
     vector_ld3: 0,
     const_time: "",
+    bit_ct: false,
     vector_sumw: 0,
     vector_mulw: 0,
     vector_dot: 0,

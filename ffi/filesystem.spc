@@ -14,6 +14,7 @@ extern "C" "sys/stat.h" {
     /// Fill `buf` (a platform stat struct) for `path`, following links; 0 or -1 and errno.
     pub fn stat(path: *const char, buf: *mut void) i32;
     /// Like stat without following a final symlink.
+    @platform(!windows)
     pub fn lstat(path: *const char, buf: *mut void) i32;
     /// Like stat for an open descriptor.
     pub fn fstat(fd: i32, buf: *mut void) i32;
@@ -35,6 +36,12 @@ extern "C" "sys/stat.h" {
 @platform(windows)
 extern "C" "direct.h" {
     fn _mkdir(path: *const char) i32;
+    fn _rmdir(path: *const char) i32;
+}
+
+@platform(windows)
+extern "C" "stdio.h" {
+    fn _unlink(path: *const char) i32;
 }
 
 @platform(windows)
@@ -42,6 +49,17 @@ pub unsafe fn mkdir(path: *const char, _mode: stdlib::mode_t) i32 {
     return _mkdir(path);
 }
 
+@platform(windows)
+pub unsafe fn rmdir(path: *const char) i32 {
+    return _rmdir(path);
+}
+
+@platform(windows)
+pub unsafe fn unlink(path: *const char) i32 {
+    return _unlink(path);
+}
+
+@platform(!windows)
 extern "C" "unistd.h" {
     /// Remove an EMPTY directory; 0 or -1 and errno.
     pub fn rmdir(path: *const char) i32;

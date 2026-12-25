@@ -273,6 +273,7 @@ pub(package) fn frame_layout_scan<G: RegGen + NativeGen>(
 ) (u32, u32) {
     let b = g.cr_ref().b();
     let mut out: u32 = 0;
+    let mut out_align: u32 = 16;
     if mark_a16 {
         fill(a16, b.slots.len(), false);
     }
@@ -288,15 +289,21 @@ pub(package) fn frame_layout_scan<G: RegGen + NativeGen>(
                 if g.cr_ref().lay.stack_bytes > out {
                     out = g.cr_ref().lay.stack_bytes;
                 }
-                if mark_a16 {
-                    for j in 0..b.pool[t.b as usize] {
+                for j in 0..b.pool[t.b as usize] {
+                    let kd = g.cr_ref().lay.locs[j as usize].kind;
+                    let pt = b.pool[(t.b + 3 + j) as usize];
+                    if kd == ab::L_STACK {
+                        let (_, al) = ab::size_align(b, pt, g.cr_ref().ptr);
+                        if al > out_align {
+                            out_align = al;
+                        }
+                    }
+                    if mark_a16 && (kd == ab::L_REF_REG || kd == ab::L_REF_STACK) && (pt & AGG) != 0 && ab::int128(
+                        b,
+                        (pt & ~AGG) as usize,
+                    ) {
                         let v = b.pool[(t.c + j) as usize];
-                        let kd = g.cr_ref().lay.locs[j as usize].kind;
-                        let pt = b.pool[(t.b + 3 + j) as usize];
-                        if (kd == ab::L_REF_REG || kd == ab::L_REF_STACK) && (pt & AGG) != 0 && ab::int128(
-                            b,
-                            (pt & ~AGG) as usize,
-                        ) && (v & (VPARAM | VFLAG)) == 0 && b.insts[v as usize].op == O_SLOTADDR {
+                        if (v & (VPARAM | VFLAG)) == 0 && b.insts[v as usize].op == O_SLOTADDR {
                             a16[b.insts[v as usize].a as usize] = true;
                         }
                     }
@@ -309,7 +316,7 @@ pub(package) fn frame_layout_scan<G: RegGen + NativeGen>(
     }
     {
         let cr = g.cr_mut();
-        cr.max_align = 16;
+        cr.max_align = out_align;
         cr.sret_off = -1;
     }
     res_relays(g);
@@ -392,8 +399,8 @@ pub(package) fn entry_params<G: RegGen + NativeGen>(
         } else if agg && (g.cr_ref().va[x as usize].home == H_PASSED || parts_taken(g, x, loc, clobbers)) {
             continue;
         } else if agg || in_mem(t) && !g.cr_ref().self_lay.whole_vreg(loc, t) {
-            let (size, _) = ab::size_align(b, pt, g.cr_ref().ptr);
-            let off = g.cr_mut().slot_alloc(size + 7 & ~7u32, 16);
+            let (size, al) = ab::size_align(b, pt, g.cr_ref().ptr);
+            let off = g.cr_mut().slot_alloc(size + 7 & ~7u32, ast::pick(al > 16, al, 16u32));
             for q in 0..loc.n as u32 {
                 let pa = g.cr_ref().self_lay.parts[(loc.p0 + q) as usize];
                 g.part_mem_x(false, pa, sp, off + pa.off);
@@ -420,8 +427,8 @@ pub(package) fn entry_ret_agg<G: RegGen + NativeGen>(g: &mut G, sret_reg: u8) {
     if g.cr_ref().self_lay.ret.kind == ab::L_SRET {
         g.entry_reg_x(x, sret_reg);
     } else if !g.cr_ref().ret_moved() {
-        let (size, _) = ab::size_align(b, rt, g.cr_ref().ptr);
-        let off = g.cr_mut().slot_alloc(size + 7 & ~7u32, 16);
+        let (size, al) = ab::size_align(b, rt, g.cr_ref().ptr);
+        let off = g.cr_mut().slot_alloc(size + 7 & ~7u32, ast::pick(al > 16, al, 16u32));
         let va = g.cr_mut().va.index_mut(x as usize);
         va.home = H_SPADDR;
         va.off = off as i32;
@@ -430,20 +437,46 @@ pub(package) fn entry_ret_agg<G: RegGen + NativeGen>(g: &mut G, sret_reg: u8) {
 
 /// Whether call `i` (`t`) is immediately followed by `O_RET` returning its result (a LIR tail call).
 pub(package) const fn is_lir_tail_ret(b: &Body, blk: Block, i: u32, t: Inst) bool {
-    if i + 2 != blk.start + blk.len {
+    let end = blk.start + blk.len;
+    if i + 2 > end {
         return false;
     }
-    let r = b.insts[i as usize + 1];
+    let r = b.insts[end as usize - 1];
     if r.op != O_RET {
         return false;
     }
-    if r.a == i && t.ty != T_NONE || r.a == VNONE && t.ty == T_NONE {
-        return true;
+    if i + 2 == end {
+        if r.a == i && t.ty != T_NONE || r.a == VNONE && t.ty == T_NONE {
+            return true;
+        }
+        // Aggregate result written directly into caller's sret parameter (`fwd`).
+        let rt = b.pool[t.b as usize + 2];
+        let own = VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize];
+        return (rt & AGG) != 0 && rt == b.pool[b.sig as usize + 2] && t.ty == T_NONE && b.pool[(t.c + b.pool[t.b as usize]) as usize] == own;
     }
-    // Aggregate result written directly into caller's sret parameter (`fwd`).
     let rt = b.pool[t.b as usize + 2];
     let own = VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize];
-    return (rt & AGG) != 0 && rt == b.pool[b.sig as usize + 2] && t.ty == T_NONE && b.pool[(t.c + b.pool[t.b as usize]) as usize] == own;
+    if (rt & AGG) == 0 || rt != b.pool[b.sig as usize + 2] || t.ty != T_NONE || r.a != VNONE {
+        return false;
+    }
+    let dst = b.pool[(t.c + b.pool[t.b as usize]) as usize];
+    let mut copied = false;
+    for k in i + 1..end - 1 {
+        let tk = b.insts[k as usize];
+        if tk.op == O_MEMCPY && tk.a == own && tk.b == dst {
+            copied = true;
+            continue;
+        }
+        if tk.op == O_LOAD && tk.a == dst {
+            continue;
+        }
+        if tk.op == O_STORE && tk.a == own && (tk.b & (VPARAM | VFLAG)) == 0 && tk.b > i && tk.b < k && b.insts[tk.b as usize].op == O_LOAD && b.insts[tk.b as usize].a == dst {
+            copied = true;
+            continue;
+        }
+        return false;
+    }
+    return copied;
 }
 
 /// Whether call `i` (`t`) has sibling-call shape (without marking `tail_ret`).
@@ -498,7 +531,11 @@ pub(package) fn result_in<G: RegGen + NativeGen>(g: &mut G, i: u32, r: u8) {
     if !g.cr_ref().live_on(x) {
         return;
     }
-    if g.cr_ref().va[x as usize].home == H_FIXED || g.cr_ref().homed(x) {
+    let old = g.cr_ref().owner[r as usize];
+    let fixed_busy = old != NONE && old != x && old as usize < g.cr_ref().va.len() && g.cr_ref().va[old as usize].home == H_FIXED && g.cr_ref().va[old as usize].reg == r && g.cr_ref().live_on(
+        old,
+    );
+    if fixed_busy || g.cr_ref().va[x as usize].home == H_FIXED || g.cr_ref().homed(x) {
         let rd = g.def(i);
         let ty = g.cr_ref().vt(i);
         g.move_reg(ty, rd, r);
@@ -2120,7 +2157,7 @@ pub(package) fn call_result<G: RegGen + NativeGen>(
     g: &mut G,
     i: u32,
     t: Inst,
-    a64: bool,
+    _a64: bool,
     rreg: u32,
     rres: u8,
     stepped: u32,
@@ -2163,14 +2200,7 @@ pub(package) fn call_result<G: RegGen + NativeGen>(
         } else {
             v0 + rreg as u8
         };
-        if a64 {
-            let x = g.cr_ref().vx(i);
-            if g.cr_ref().live_on(x) {
-                g.cr_mut().bind(x, r);
-            }
-        } else {
-            result_in(g, i, r);
-        }
+        result_in(g, i, r);
         return;
     }
     if in_mem(t.ty) {
@@ -2209,7 +2239,15 @@ pub(package) fn asm_inst<G: RegGen + NativeGen>(
     let n = no + asm_nin(b, r);
     let mut clob: u64 = 0;
     for k in 0..asm_nclob(b, r) {
-        let cr = clob_fn(p.spell(p.msgs[b.msgs[asm_clob(b, r, k) as usize] as usize]));
+        let cname = p.spell(p.msgs[b.msgs[asm_clob(b, r, k) as usize] as usize]);
+        if !x64 {
+            if cname == "sp" || cname == "wsp" || cname == "fp" || cname == "x29" || cname == "w29" || cname == "x31" || cname == "w31" || (cname == "x18" || cname == "w18") && (gp_pool & bit(
+                18,
+            )) == 0 {
+                return g.cr_mut().refuse("an asm clobber names a reserved register");
+            }
+        }
+        let cr = clob_fn(cname);
         if cr != NOREG {
             clob |= bit(cr);
         }
@@ -2279,7 +2317,7 @@ pub(package) fn asm_inst<G: RegGen + NativeGen>(
         if c == 0xFF {
             return g.cr_mut().refuse("an asm constraint this generator does not take");
         }
-        if c == AK_FP && !is_float(ty) || k < no && c == AK_IMM || x64 && c == AK_GP && is_float(ty) {
+        if c == AK_FP && !is_float(ty) || k < no && c == AK_IMM || c == AK_GP && is_float(ty) {
             return g.cr_mut().refuse("an asm operand of the wrong class for its type");
         }
         if x64 {
@@ -3499,7 +3537,7 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
     let mut min_loc: i32 = 0x7FFFFFFF;
     let mut max_loc: i32 = 0;
     for s in 0..ns {
-        if !escaped[s] && s < cr.slot_off.len() {
+        if !escaped[s] && s < cr.slot_off.len() && s < cr.lv.slot_al.len() && cr.lv.slot_al[s] != 0 {
             let o = cr.slot_off[s] as i32;
             let e = (cr.slot_off[s] + b.slots[s].size + 7) as i32 & ~7i32;
             if o < min_loc {
@@ -3550,7 +3588,7 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
     }
     // Mark provably non-escaped local slots valid (and track nocapture call-addressed slots in `call_bad`).
     for s in 0..ns {
-        if !escaped[s] && s < cr.slot_off.len() {
+        if !escaped[s] && s < cr.slot_off.len() && s < cr.lv.slot_al.len() && cr.lv.slot_al[s] != 0 {
             let slo = (cr.slot_off[s] as i32).max(win_lo);
             let shi = ((cr.slot_off[s] + b.slots[s].size + 7) as i32 & ~7i32).min(win_hi);
             let mut off = slo;
@@ -3568,7 +3606,7 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
     }
     // Re-mark any escaped slot (in case `place_slots` overlapped lifetimes at the same offset) as bad.
     for s in 0..ns {
-        if escaped[s] && s < cr.slot_off.len() && b.slots[s].size != 0 {
+        if escaped[s] && s < cr.slot_off.len() && s < cr.lv.slot_al.len() && cr.lv.slot_al[s] != 0 && b.slots[s].size != 0 {
             let slo = (cr.slot_off[s] as i32 & ~7i32).max(win_lo);
             let shi = ((cr.slot_off[s] + b.slots[s].size + 7) as i32 & ~7i32).min(win_hi);
             let mut off = slo;
@@ -3578,6 +3616,47 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
                     pre_bad |= 1u64 << bit;
                 }
                 off += 8;
+            }
+        }
+    }
+    // Mark by-value register-passed aggregate parameter and aggregate return home slots (`H_SPADDR`) as
+    // bad: their addresses are formed via `add r, sp, #off` and passed to callees or indexed dynamically.
+    if b.sig != NONE {
+        let np = b.pool[b.sig as usize];
+        let ni = b.insts.len() as u32;
+        let e0 = b.blocks[0].param_start;
+        for k in 0..np {
+            let x = (ni + e0 + k) as usize;
+            if x < cr.va.len() && cr.va[x].home == H_SPADDR && cr.va[x].off >= 0 {
+                let pt = b.pool[(b.sig + 3 + k) as usize];
+                let (sz, _) = ab::size_align(b, pt, cr.ptr);
+                let slo = (cr.va[x].off & ~7i32).max(win_lo);
+                let shi = (cr.va[x].off + sz as i32 + 7 & ~7i32).min(win_hi);
+                let mut off = slo;
+                while off < shi {
+                    let bit = (off - win_lo >> 3) as u64;
+                    if bit < 64 {
+                        pre_bad |= 1u64 << bit;
+                    }
+                    off += 8;
+                }
+            }
+        }
+        let rt = b.pool[b.sig as usize + 2];
+        if (rt & AGG) != 0 {
+            let x = (ni + e0 + np) as usize;
+            if x < cr.va.len() && cr.va[x].home == H_SPADDR && cr.va[x].off >= 0 {
+                let (sz, _) = ab::size_align(b, rt, cr.ptr);
+                let slo = (cr.va[x].off & ~7i32).max(win_lo);
+                let shi = (cr.va[x].off + sz as i32 + 7 & ~7i32).min(win_hi);
+                let mut off = slo;
+                while off < shi {
+                    let bit = (off - win_lo >> 3) as u64;
+                    if bit < 64 {
+                        pre_bad |= 1u64 << bit;
+                    }
+                    off += 8;
+                }
             }
         }
     }

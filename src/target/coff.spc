@@ -61,7 +61,7 @@ struct CSec {
 extend CSec as Copy {}
 
 // The name of file section `s` of `o`.
-fn csec_name<'a>(o: &'a ob::Obj, parts: &Vector<ob::Part>, s: CSec) str<'a> {
+fn csec_name<'a>(o: &'a ob::Obj, parts: &Vector<ob::Part>, has_tls: &Vector<bool>, s: CSec) str<'a> {
     if s.kind == CS_XDATA {
         return ".xdata";
     }
@@ -73,7 +73,11 @@ fn csec_name<'a>(o: &'a ob::Obj, parts: &Vector<ob::Part>, s: CSec) str<'a> {
     }
     let k = parts[s.q as usize].k;
     if k >= ob::S_COUNT {
-        return o.secs[k as usize].name.as_str();
+        let name = o.secs[k as usize].name.as_str();
+        if has_tls[s.q as usize] && !name.starts_with(".tls$") {
+            return ".tls$";
+        }
+        return name;
     }
     if k == ob::S_TEXT {
         return ".text";
@@ -239,6 +243,7 @@ pub(package) struct CoffScratch {
     first: Vector<u32>,
     sp: Vector<u32>,
     kept: Vector<bool>,
+    has_tls: Vector<bool>,
     secs: Vector<CSec>,
     fxs: Vector<u32>,
     fps: Vector<u32>,
@@ -287,15 +292,20 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
         );
     }
     // A part with a symbol the link must keep stays plain: the linker keeps every section but a COMDAT one
-    // nothing reaches.
+    // nothing reaches. Track parts holding TLS symbols so custom `link_section` names still merge into `.tls`.
     let kept = &mut sc.kept;
     kept.assign_fill(parts.len(), false);
+    let has_tls = &mut sc.has_tls;
+    has_tls.assign_fill(parts.len(), false);
     for y in 0..o.syms.len() {
         let sy = o.syms[y];
-        if (sy.flags & ob::SF_USED) != 0 {
-            let q = sp[y];
-            if q != ob::NONE32 {
+        let q = sp[y];
+        if q != ob::NONE32 {
+            if (sy.flags & ob::SF_USED) != 0 {
                 kept[q as usize] = true;
+            }
+            if (sy.flags & ob::SF_TLS) != 0 {
+                has_tls[q as usize] = true;
             }
         }
     }
@@ -382,6 +392,22 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
             },
         );
     }
+    // Standard COFF limits NumberOfSections to 65279 (0xFEFF). When section splitting overflows it and
+    // no weak COMDAT symbols require per-symbol sections, retry without splitting.
+    if secs.len() > 0xFEFF && split != 0 {
+        let mut has_weak = false;
+        for y in 0..o.syms.len() {
+            if (o.syms[y].flags & ob::SF_WEAK) != 0 && o.syms[y].sec != ob::NOSEC {
+                has_weak = true;
+                break;
+            }
+        }
+        if !has_weak {
+            write_with(o, 0, out, sc);
+            return;
+        }
+    }
+    assert(secs.len() <= 0xFEFF, "coff: object exceeds 65279 COFF sections");
     // Symbol table indexes: a section symbol (with its auxiliary entry) per file section, then the
     // object's symbols: in their order, or with the sections split each part's first one before its
     // others, as a COMDAT section's symbol is the first that names it.
@@ -446,7 +472,7 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
     let mut nstr: u32 = 4;
     for k in 0..nsec as usize {
         // The long name: once for the header, once for the section symbol.
-        nstr += 2 * str_len(csec_name(o, parts, secs[k]));
+        nstr += 2 * str_len(csec_name(o, parts, has_tls, secs[k]));
         let s = secs.index_mut(k);
         let n = if (s.flags & SCN_BSS) != 0 {
             0u32
@@ -483,7 +509,7 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
     let mut soff: u32 = 4;
     for k in 0..nsec as usize {
         let s = secs[k];
-        put_name(out, &mut soff, csec_name(o, parts, s), true);
+        put_name(out, &mut soff, csec_name(o, parts, has_tls, s), true);
         let ovf = s.nrel > 0xFFFF;
         ob::w32(out, 0);
         ob::w32(out, 0);
@@ -576,7 +602,7 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
     // Section symbols, each with its auxiliary entry: the length and the relocation count.
     for k in 0..nsec as usize {
         let s = secs[k];
-        put_sym(out, &mut soff, csec_name(o, parts, s), 0, k as u32 + 1, 0, CLASS_STATIC, 1);
+        put_sym(out, &mut soff, csec_name(o, parts, has_tls, s), 0, k as u32 + 1, 0, CLASS_STATIC, 1);
         ob::w32(out, s.size as u32);
         ob::w16(out, ast::pick(s.nrel > 0xFFFF, 0xFFFF, s.nrel));
         ob::w16(out, 0);
@@ -613,10 +639,10 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
     // The string table: its size, then the long names in the order the offsets named them.
     ob::w32(out, nstr);
     for k in 0..nsec as usize {
-        put_str(out, csec_name(o, parts, secs[k]));
+        put_str(out, csec_name(o, parts, has_tls, secs[k]));
     }
     for k in 0..nsec as usize {
-        put_str(out, csec_name(o, parts, secs[k]));
+        put_str(out, csec_name(o, parts, has_tls, secs[k]));
     }
     for i in 0..order.len() {
         put_str(out, o.name_of((order[i] & 0xFFFFFFFF) as u32));

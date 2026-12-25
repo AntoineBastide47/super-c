@@ -283,7 +283,7 @@ pub(package) const fn cg_effective(opt: i32, on: u64, off: u64) u64 {
     if opt > 0 {
         f |= CG_OMIT_FRAME_POINTER | CG_INLINE | CG_FUNCTION_SECTIONS | CG_DATA_SECTIONS | CG_FOLD_FUNCTIONS;
     }
-    if opt >= 2 && opt != OPT_Z {
+    if opt >= 2 {
         f |= CG_INLINE_FUNCTIONS;
     }
     if opt == 2 || opt == 3 {
@@ -301,10 +301,11 @@ pub(package) const fn cg_effective(opt: i32, on: u64, off: u64) u64 {
     if opt >= 2 {
         f |= CG_STRICT_ALIASING | CG_SIBLING_CALLS;
     }
-    if (on & CG_SAMPLE_PROFILE) != 0 && (on & CG_OMIT_FRAME_POINTER) == 0 {
-        f &= ~CG_OMIT_FRAME_POINTER;
+    let mut res = (f | on) & ~off;
+    if (res & CG_SAMPLE_PROFILE) != 0 {
+        res &= ~CG_OMIT_FRAME_POINTER;
     }
-    return (f | on) & ~off;
+    return res;
 }
 
 /// The link flag that drops what nothing reaches (Mach-O's spelling when `macho`), when the effective

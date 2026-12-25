@@ -34,10 +34,11 @@ pub(package) const R_CALL_SEC: u8 = 10;
 pub(package) const R_RET: u8 = 11;
 pub(package) const R_OUTSIDE: u8 = 12;
 pub(package) const R_ASM: u8 = 13;
-pub(package) const RULE_COUNT: u8 = 14;
+pub(package) const R_BIT: u8 = 14;
+pub(package) const RULE_COUNT: u8 = 15;
 
 // Per rule, its message (`message`).
-const MESSAGES: [str<'static>; 14] = [
+const MESSAGES: [str<'static>; 15] = [
     "a branch depends on a secret value",
     "a memory address depends on a secret value",
     "a division or remainder of a secret value: its time depends on the operands",
@@ -52,6 +53,7 @@ const MESSAGES: [str<'static>; 14] = [
     "a function returns a secret value: a secret leaves a function only inside a 'Secret'",
     "a secret is read outside a '@constant_time' function",
     "inline assembly with a secret value",
+    "a bit-count operation on a secret value: its code may branch or vary in time on this target",
 ];
 
 /// The message of rule `r`.
@@ -127,7 +129,14 @@ pub(package) fn loaded(p: &loader::Package) bool {
 pub(package) struct Check {
     taint: Vector<bool>, // per instruction, then per block parameter: the value is secret
     own: Vector<bool>, // the same for the secrets the body reads itself (`O_SECRET`), not its parameters'
+    slot_taint: Vector<bool>, // per stack slot: the slot holds a secret value
+    slot_own: Vector<bool>, // per stack slot: the slot holds an owned secret
+    slot_ptr_sec: Vector<bool>, // per stack slot: the slot holds a pointer to secret memory
+    slot_ptr_own: Vector<bool>, // per stack slot: the slot holds a pointer to owned secret memory
+    ptr_sec: Vector<bool>, // per instruction, then per block parameter: pointer to secret memory
+    ptr_own: Vector<bool>, // per instruction, then per block parameter: pointer to owned secret memory
     sp: Vector<u64>, // per body, the parameters (below 64) some caller passes a secret (`masks`)
+    sp_ptr: Vector<u64>, // per body, the pointer parameters (below 64) some caller passes pointing to secret memory
     us: Vector<Value>,
     rep: Vector<Value>, // `strip`: per instruction, the value that replaces it
     fmod: Map<u32, u32>, // file id to module
@@ -162,6 +171,75 @@ extend Check {
         return self.own[(v & ~VFLAG) as usize];
     }
 
+    const fn ptr_is_sec(self: &Self, n: usize, v: Value) bool {
+        if v == VNONE {
+            return false;
+        }
+        if (v & VPARAM) != 0 {
+            return self.ptr_sec[n + (v & ~VPARAM) as usize];
+        }
+        return self.ptr_sec[(v & ~VFLAG) as usize];
+    }
+
+    const fn ptr_is_own(self: &Self, n: usize, v: Value) bool {
+        if v == VNONE {
+            return false;
+        }
+        if (v & VPARAM) != 0 {
+            return self.ptr_own[n + (v & ~VPARAM) as usize];
+        }
+        return self.ptr_own[(v & ~VFLAG) as usize];
+    }
+
+    // Stack slot index that pointer value `v` derives from (`O_SLOTADDR` through `O_PTRADD`/`O_BITCAST`),
+    // or NONE when `v` does not trace to a single stack slot.
+    const fn ptr_slot(b: &Body, v0: Value) u32 {
+        let mut v = v0;
+        for _ in 0..32u32 {
+            if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+                return NONE;
+            }
+            let t = b.insts[v as usize];
+            if t.op == O_SLOTADDR {
+                return t.a;
+            }
+            if t.op == O_PTRADD || t.op == O_BITCAST {
+                v = t.a;
+                continue;
+            }
+            return NONE;
+        }
+        return NONE;
+    }
+
+    // Root SSA index in `[0, n + params.len())` for pointer value `v` through `O_PTRADD`/`O_BITCAST`,
+    // or `usize::MAX` if `v == VNONE`.
+    const fn ptr_root_idx(b: &Body, n: usize, v0: Value) usize {
+        let mut v = v0;
+        for _ in 0..32u32 {
+            if v == VNONE {
+                return usize::MAX;
+            }
+            if (v & VPARAM) != 0 {
+                return n + (v & ~VPARAM) as usize;
+            }
+            if (v & VFLAG) != 0 {
+                return (v & ~VFLAG) as usize;
+            }
+            let t = b.insts[v as usize];
+            if t.op == O_PTRADD || t.op == O_BITCAST {
+                v = t.a;
+                continue;
+            }
+            return v as usize;
+        }
+        return if (v & VPARAM) != 0 {
+            n + (v & ~VPARAM) as usize
+        } else {
+            (v & ~VFLAG) as usize
+        };
+    }
+
     // Whether a value instruction `t` of `b` uses (its edges' arguments aside) is secret.
     fn any_secret(self: &mut Self, b: &Body, n: usize, t: Inst) bool {
         lv::uses(b, t, &mut self.us);
@@ -192,23 +270,25 @@ extend Check {
         return pk.syms[b.syms[t.a as usize] as usize].def;
     }
 
-    /// Per body of `pk` (`sp`), the parameters (the first 64) some checked caller passes a secret: each
-    /// call of a body with a secret argument marks that parameter, and the callee is then checked with it
-    /// secret; repeated until no mark changes (each sweep that changes one marks one more bit).
+    /// Per body of `pk` (`sp`, `sp_ptr`), the parameters (the first 64) some checked caller passes a secret
+    /// (or a pointer to secret memory): each call of a body with a secret argument marks that parameter, and
+    /// the callee is then checked with it secret; repeated until no mark changes (each sweep that changes one
+    /// marks one more bit).
     pub(package) fn masks(self: &mut Self, pk: &Package) {
         fill(&mut self.sp, pk.bodies.len(), 0);
+        fill(&mut self.sp_ptr, pk.bodies.len(), 0);
         let mut changed = true;
         let mut sweeps: usize = 0;
         while changed {
-            assert(sweeps <= 64 * pk.bodies.len() + 1, "ct: the secret parameters do not settle");
+            assert(sweeps <= 128 * pk.bodies.len() + 1, "ct: the secret parameters do not settle");
             sweeps += 1;
             changed = false;
             for k in 0..pk.bodies.len() {
                 let b = &pk.bodies[k];
-                if !b.ct && self.sp[k] == 0 {
+                if !b.ct && self.sp[k] == 0 && self.sp_ptr[k] == 0 {
                     continue;
                 }
-                self.settle(b, self.sp[k]);
+                self.settle(b, self.sp[k], self.sp_ptr[k]);
                 let n = b.insts.len();
                 for i in 0..n {
                     let t = b.insts[i];
@@ -217,13 +297,22 @@ extend Check {
                         continue;
                     }
                     let mut m = self.sp[d as usize];
+                    let mut mp = self.sp_ptr[d as usize];
                     for q in 0..(t.aux as u32).min(64) {
-                        if self.secret(n, b.pool[(t.c + q) as usize]) {
+                        let av = b.pool[(t.c + q) as usize];
+                        if self.secret(n, av) {
                             m |= 1u64 << q as u64;
+                        }
+                        if self.ptr_is_sec(n, av) {
+                            mp |= 1u64 << q as u64;
                         }
                     }
                     if m != self.sp[d as usize] {
                         self.sp.set(d as usize, m);
+                        changed = true;
+                    }
+                    if mp != self.sp_ptr[d as usize] {
+                        self.sp_ptr.set(d as usize, mp);
                         changed = true;
                     }
                 }
@@ -231,45 +320,188 @@ extend Check {
         }
     }
 
-    // The secret values of constant-time body `b` (`taint`, `own`), its entry's parameters of `mask`
-    // secret.
-    fn settle(self: &mut Self, b: &Body, mask: u64) {
+    // The secret values and tainted memory locations of constant-time body `b` (`taint`, `own`,
+    // `slot_taint`, `slot_own`, `ptr_sec`, `ptr_own`), its entry's parameters of `mask` secret and
+    // `pmask` pointing to secret memory.
+    fn settle(self: &mut Self, b: &Body, mask: u64, pmask: u64) {
         let n = b.insts.len();
         let total = n + b.params.len();
+        let ns = b.slots.len();
         fill(&mut self.taint, total, false);
         fill(&mut self.own, total, false);
+        fill(&mut self.slot_taint, ns, false);
+        fill(&mut self.slot_own, ns, false);
+        fill(&mut self.slot_ptr_sec, ns, false);
+        fill(&mut self.slot_ptr_own, ns, false);
+        fill(&mut self.ptr_sec, total, false);
+        fill(&mut self.ptr_own, total, false);
         let e = b.blocks[0];
         for q in 0..(e.param_len as u32).min(64) {
-            self.taint[n + (e.param_start + q) as usize] = (mask >> q as u64 & 1) != 0;
+            let pidx = (e.param_start + q) as usize;
+            if (mask >> q as u64 & 1) != 0 {
+                self.taint[n + pidx] = true;
+            }
+            if (pmask >> q as u64 & 1) != 0 {
+                self.ptr_sec[n + pidx] = true;
+            }
+            if b.ct && (b.sec_params >> q as u64 & 1) != 0 {
+                if b.params[pidx] == T_PTR {
+                    self.ptr_sec[n + pidx] = true;
+                    self.ptr_own[n + pidx] = true;
+                } else {
+                    self.taint[n + pidx] = true;
+                    self.own[n + pidx] = true;
+                }
+            }
         }
-        // Each sweep that changes marks one more value, so at most one sweep per value and a last one.
+        // Each sweep that changes marks at least one more bit across taint/own/ptr/slot lattices.
         let mut changed = true;
         let mut sweeps: usize = 0;
+        let cap = 4 * total + 4 * ns + 1;
         while changed {
-            assert(sweeps <= 2 * total + 1, "ct: the secret values do not settle");
+            assert(sweeps <= cap, "ct: the secret values do not settle");
             sweeps += 1;
             changed = false;
             for i in 0..n {
                 let t = b.insts[i];
-                let any_s = if !self.taint[i] && t.op != O_SECRET && t.op != O_PUBLIC {
+                let mut any_s = if !self.taint[i] && t.op != O_SECRET && t.op != O_PUBLIC {
                     self.any_secret(b, n, t)
                 } else {
                     false
                 };
+                let mut any_o = if !self.own[i] && t.op != O_SECRET && t.op != O_PUBLIC {
+                    self.any_owned(b, n, t)
+                } else {
+                    false
+                };
+                if t.op == O_LOAD {
+                    let sl = Check::ptr_slot(b, t.a);
+                    if self.ptr_is_sec(n, t.a) || sl != NONE && sl as usize < ns && self.slot_taint[sl as usize] {
+                        any_s = true;
+                    }
+                    if self.ptr_is_own(n, t.a) || sl != NONE && sl as usize < ns && self.slot_own[sl as usize] {
+                        any_o = true;
+                    }
+                }
                 let nt = inst_taint_next(t.op, self.taint[i], any_s);
                 if nt != self.taint[i] {
                     self.taint[i] = nt;
                     changed = true;
                 }
-                let any_o = if !self.own[i] && t.op != O_SECRET && t.op != O_PUBLIC {
-                    self.any_owned(b, n, t)
-                } else {
-                    false
-                };
                 let no = inst_own_next(t.op, self.own[i], any_o);
                 if no != self.own[i] {
                     self.own[i] = no;
                     changed = true;
+                }
+                // Pointer-to-secret propagation across slot addresses, pointer arithmetic, bitcasts, selects,
+                // and pointer loads from slots that hold pointers to secret memory (e.g. slice headers).
+                let mut ps = self.ptr_sec[i];
+                let mut po = self.ptr_own[i];
+                if t.op == O_SLOTADDR && t.a as usize < ns {
+                    ps = ps || self.slot_taint[t.a as usize];
+                    po = po || self.slot_own[t.a as usize];
+                } else if t.op == O_LOAD && t.ty == T_PTR {
+                    let sl = Check::ptr_slot(b, t.a);
+                    if sl != NONE && sl as usize < ns {
+                        ps = ps || self.slot_ptr_sec[sl as usize];
+                        po = po || self.slot_ptr_own[sl as usize];
+                    }
+                } else if t.op == O_PTRADD || t.op == O_BITCAST {
+                    ps = ps || self.ptr_is_sec(n, t.a);
+                    po = po || self.ptr_is_own(n, t.a);
+                } else if t.op == O_SELECT {
+                    ps = ps || self.ptr_is_sec(n, t.b) || self.ptr_is_sec(n, t.c);
+                    po = po || self.ptr_is_own(n, t.b) || self.ptr_is_own(n, t.c);
+                }
+                if ps != self.ptr_sec[i] {
+                    self.ptr_sec[i] = ps;
+                    changed = true;
+                }
+                if po != self.ptr_own[i] {
+                    self.ptr_own[i] = po;
+                    changed = true;
+                }
+                // Propagate secrets written into stack slots or pointer-addressed memory. Storing a public
+                // pointer that points to secret memory marks `slot_ptr_sec`, never `slot_taint`, so loading
+                // that pointer back preserves pointee taint without tainting the pointer address itself.
+                if t.op == O_STORE || t.op == O_MEMSET {
+                    if self.secret(n, t.b) {
+                        let wo = self.owned(n, t.b);
+                        let sl = Check::ptr_slot(b, t.a);
+                        if sl != NONE && sl as usize < ns {
+                            if !self.slot_taint[sl as usize] {
+                                self.slot_taint[sl as usize] = true;
+                                changed = true;
+                            }
+                            if wo && !self.slot_own[sl as usize] {
+                                self.slot_own[sl as usize] = true;
+                                changed = true;
+                            }
+                        } else {
+                            let r = Check::ptr_root_idx(b, n, t.a);
+                            if r < total {
+                                if !self.ptr_sec[r] {
+                                    self.ptr_sec[r] = true;
+                                    changed = true;
+                                }
+                                if wo && !self.ptr_own[r] {
+                                    self.ptr_own[r] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    } else if t.op == O_STORE && self.ptr_is_sec(n, t.b) {
+                        let sl = Check::ptr_slot(b, t.a);
+                        if sl != NONE && sl as usize < ns {
+                            if !self.slot_ptr_sec[sl as usize] {
+                                self.slot_ptr_sec[sl as usize] = true;
+                                changed = true;
+                            }
+                            if self.ptr_is_own(n, t.b) && !self.slot_ptr_own[sl as usize] {
+                                self.slot_ptr_own[sl as usize] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                } else if t.op == O_MEMCPY {
+                    let s_sl = Check::ptr_slot(b, t.b);
+                    let src_s = self.ptr_is_sec(n, t.b) || s_sl != NONE && s_sl as usize < ns && self.slot_taint[s_sl as usize];
+                    let d_sl = Check::ptr_slot(b, t.a);
+                    if src_s {
+                        let src_o = self.ptr_is_own(n, t.b) || s_sl != NONE && s_sl as usize < ns && self.slot_own[s_sl as usize];
+                        if d_sl != NONE && d_sl as usize < ns {
+                            if !self.slot_taint[d_sl as usize] {
+                                self.slot_taint[d_sl as usize] = true;
+                                changed = true;
+                            }
+                            if src_o && !self.slot_own[d_sl as usize] {
+                                self.slot_own[d_sl as usize] = true;
+                                changed = true;
+                            }
+                        } else {
+                            let r = Check::ptr_root_idx(b, n, t.a);
+                            if r < total {
+                                if !self.ptr_sec[r] {
+                                    self.ptr_sec[r] = true;
+                                    changed = true;
+                                }
+                                if src_o && !self.ptr_own[r] {
+                                    self.ptr_own[r] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    if s_sl != NONE && s_sl as usize < ns && self.slot_ptr_sec[s_sl as usize] && d_sl != NONE && d_sl as usize < ns {
+                        if !self.slot_ptr_sec[d_sl as usize] {
+                            self.slot_ptr_sec[d_sl as usize] = true;
+                            changed = true;
+                        }
+                        if self.slot_ptr_own[s_sl as usize] && !self.slot_ptr_own[d_sl as usize] {
+                            self.slot_ptr_own[d_sl as usize] = true;
+                            changed = true;
+                        }
+                    }
                 }
                 for e2 in 0..edge_count(t) {
                     let ed = edge_of(b, t, e2);
@@ -282,9 +514,19 @@ extend Check {
                             self.taint[pidx] = pt;
                             changed = true;
                         }
-                        let po = edge_taint_next(self.own[pidx], self.owned(n, a));
-                        if po != self.own[pidx] {
-                            self.own[pidx] = po;
+                        let po2 = edge_taint_next(self.own[pidx], self.owned(n, a));
+                        if po2 != self.own[pidx] {
+                            self.own[pidx] = po2;
+                            changed = true;
+                        }
+                        let pps = edge_taint_next(self.ptr_sec[pidx], self.ptr_is_sec(n, a));
+                        if pps != self.ptr_sec[pidx] {
+                            self.ptr_sec[pidx] = pps;
+                            changed = true;
+                        }
+                        let ppo = edge_taint_next(self.ptr_own[pidx], self.ptr_is_own(n, a));
+                        if ppo != self.ptr_own[pidx] {
+                            self.ptr_own[pidx] = ppo;
                             changed = true;
                         }
                     }
@@ -303,12 +545,17 @@ extend Check {
         } else {
             0
         };
-        if !b.ct && mask == 0 {
+        let pmask = if k as usize < self.sp_ptr.len() {
+            self.sp_ptr[k as usize]
+        } else {
+            0
+        };
+        if !b.ct && mask == 0 && pmask == 0 {
             outside(pk, b, out);
             return;
         }
         let n = b.insts.len();
-        self.settle(b, mask);
+        self.settle(b, mask, pmask);
         for i in 0..n {
             let r = self.rule(pk, b, n, b.insts[i]);
             if r != NONE {
@@ -341,7 +588,10 @@ extend Check {
         let vcmp_fl = op == O_VCMP && is_vec(b.type_of(t.a)) && is_float(lane_type(b.type_of(t.a)));
         let call_ok = tracked || intrin_ct;
         let narrow = is_int(t.ty) && t.ty != T_I128 || t.ty == T_PTR;
-        return op_rule(op, narrow, b.ct, sec_a, sec_b, sec_c, any_sec, own_a, takes_sec, call_ok, pvop, vcmp_fl);
+        // On ISAs whose `O_CLZ`/`O_CTZ` lower to secret-dependent branches (e.g. `bsr`/`bsf` zero checks)
+        // or are not documented constant-time, reject secret bit counts.
+        let bit_ct = tgt::isa(tgt::axis_index(pk.isa, true)).bit_ct;
+        return op_rule(op, narrow, b.ct, sec_a, sec_b, sec_c, any_sec, own_a, takes_sec, call_ok, pvop, vcmp_fl, bit_ct);
     }
 
     // Whether call `t` of `b` calls a body and passes a secret in none of its arguments past the 64th.
@@ -625,6 +875,7 @@ const fn op_rule(
     call_ok: bool,
     plain_vop: bool,
     vcmp_fl: bool,
+    bit_ct: bool,
 ) u32 {
     if op == O_BR || op == O_SWITCH {
         return if sec_a {
@@ -701,6 +952,8 @@ const fn op_rule(
         R_INDIRECT as u32
     } else if op == O_ASM {
         R_ASM as u32
+    } else if (op == O_CLZ || op == O_CTZ) && !bit_ct {
+        R_BIT as u32
     } else {
         return NONE;
     };
@@ -730,8 +983,8 @@ spec fn mask_join(a: u64, b: u64) u64 {
 }
 
 // Pure integer/bitwise/vector-lane ops that are always data-independent on secret operands.
-const fn ct_pure_op(op: u8, vcmp_fl: bool) bool {
-    return op >= O_ADD && op <= O_MUL || op >= O_AND && op <= O_ICMP || op >= O_FNEG && op <= O_TRUNC || op >= O_BITCAST && op <= O_PTRADD || op >= O_CLZ && op <= O_POPCNT || op >= O_MULHU && op <= O_VUNZIP && !(op == O_VCMP && vcmp_fl) || op >= O_VZIPLO && op <= O_VMULW || op >= O_PUBLIC && op <= O_ASSUME;
+const fn ct_pure_op(op: u8, vcmp_fl: bool, bit_ct: bool) bool {
+    return op >= O_ADD && op <= O_MUL || op >= O_AND && op <= O_ICMP || op >= O_FNEG && op <= O_TRUNC || op >= O_BITCAST && op <= O_PTRADD || (op == O_CLZ || op == O_CTZ) && bit_ct || op == O_POPCNT || op >= O_MULHU && op <= O_VUNZIP && !(op == O_VCMP && vcmp_fl) || op >= O_VZIPLO && op <= O_VMULW || op >= O_PUBLIC && op <= O_ASSUME;
 }
 
 // Exhaustive rule soundness and completeness across all 93 LIR opcodes and flag combinations.
@@ -745,10 +998,11 @@ lemma op_rule_any_sec_complete(
     call_ok: bool,
     plain_vop: bool,
     vcmp_fl: bool,
+    bit_ct: bool,
 )
     requires op >= 1 && op < OP_COUNT
     requires !takes_sec || op == O_CALL || op == O_SYMADDR
-    ensures op_rule_check_all(op, narrow, ct, own_a, takes_sec, call_ok, plain_vop, vcmp_fl)
+    ensures op_rule_check_all(op, narrow, ct, own_a, takes_sec, call_ok, plain_vop, vcmp_fl, bit_ct)
 {}
 
 const fn op_rule_check_all(
@@ -760,10 +1014,11 @@ const fn op_rule_check_all(
     call_ok: bool,
     plain_vop: bool,
     vcmp_fl: bool,
+    bit_ct: bool,
 ) bool {
     let sec_a = op == O_BR || op == O_SWITCH || op == O_LOAD || op == O_VASTART || op == O_VAARG || op == O_VAEND || op == O_MEMCPY || op == O_MEMSET || op == O_SELECT;
     let sec_b = op == O_PANIC;
-    let r = op_rule(op, narrow, ct, sec_a, sec_b, false, true, own_a, takes_sec, call_ok, plain_vop, vcmp_fl);
+    let r = op_rule(op, narrow, ct, sec_a, sec_b, false, true, own_a, takes_sec, call_ok, plain_vop, vcmp_fl, bit_ct);
     let mut ok = r == NONE || r < RULE_COUNT as u32;
     if op == O_BR || op == O_SWITCH {
         ok = ok && r == R_BRANCH as u32;
@@ -807,10 +1062,13 @@ const fn op_rule_check_all(
     if op == O_ASM {
         ok = ok && r == R_ASM as u32;
     }
+    if (op == O_CLZ || op == O_CTZ) && !bit_ct {
+        ok = ok && r == R_BIT as u32;
+    }
     let no_val_op = op <= O_SLOTADDR || op == O_FENCE || op == O_RETADDR || op == O_JMP || op == O_UNREACHABLE;
     let cond_ok = op == O_SECRET && ct || op == O_STORE || op == O_SELECT && narrow || op == O_CALL && !takes_sec && call_ok || op == O_RET && !own_a || op == O_VOP && plain_vop;
     if r == NONE && !no_val_op {
-        ok = ok && (ct_pure_op(op, vcmp_fl) || cond_ok);
+        ok = ok && (ct_pure_op(op, vcmp_fl, bit_ct) || cond_ok);
     }
     return ok;
 }
@@ -824,7 +1082,7 @@ lemma op_rule_operand_positions(op: u8, narrow: bool, sec_a: bool, sec_b: bool, 
 
 const fn op_rule_check_pos(op: u8, narrow: bool, sec_a: bool, sec_b: bool, sec_c: bool) bool {
     let any_sec = sec_a || sec_b || sec_c;
-    let r = op_rule(op, narrow, true, sec_a, sec_b, sec_c, any_sec, false, false, true, true, false);
+    let r = op_rule(op, narrow, true, sec_a, sec_b, sec_c, any_sec, false, false, true, true, false, true);
     let mut ok = r == NONE || r < RULE_COUNT as u32;
     if (op == O_BR || op == O_SWITCH) && sec_a {
         ok = ok && r == R_BRANCH as u32;

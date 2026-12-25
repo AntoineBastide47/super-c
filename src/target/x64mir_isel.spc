@@ -503,6 +503,62 @@ const fn is_supported_vcmp_cond(eb: u32, cond: u16) bool {
     return (eb == 1 || eb == 2 || eb == 4) && cond >= C_EQ && cond <= C_UGE;
 }
 
+const fn unwrap_ptradd0(b: &Body, mut v: Value) Value {
+    for _ in 0..8 {
+        if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
+            break;
+        }
+        let inst = b.insts[v as usize];
+        if inst.op == O_PTRADD && inst.b == VNONE && inst.c == 0 {
+            v = inst.a;
+        } else {
+            break;
+        }
+    }
+    return v;
+}
+
+const fn is_tail_position_call(b: &Body, bk: Block, i: u32, t: Inst) bool {
+    if gc::is_lir_tail_ret(b, bk, i, t) {
+        return true;
+    }
+    let end = bk.start + bk.len;
+    if i + 1 >= end {
+        return false;
+    }
+    let last = b.insts[(end - 1) as usize];
+    if last.op != O_RET {
+        return false;
+    }
+    for j in i + 1..end - 1 {
+        let u = b.insts[j as usize];
+        let ok = u.op == O_LOAD || u.op == O_STORE || u.op == O_MEMCPY || u.op == O_PTRADD || u.op == O_SLOTADDR || u.op == O_BITCAST || u.op == O_TRUNC || u.op == O_ZEXT || u.op == O_SEXT || u.op == O_VAEND || u.op == O_SYS && (u.aux == SYS_BARRIER || u.aux == SYS_KEEP);
+        if !ok {
+            return false;
+        }
+    }
+    if t.ty != T_NONE {
+        return last.a == i;
+    }
+    let rt = b.pool[t.b as usize + 2];
+    let self_rt = b.pool[b.sig as usize + 2];
+    return (rt & AGG) != 0 && (self_rt & AGG) != 0 && last.a == VNONE || last.a == VNONE && self_rt == T_NONE as u32;
+}
+
+const fn alloc_slot(cr: &mut place::Core, mf: &mut m::MirFn, size: u32, al0: u32) u32 {
+    let al = al0.max(8);
+    if al > mf.max_slot_align {
+        mf.max_slot_align = al;
+    }
+    if al <= 16 {
+        return cr.slot_alloc(size, al);
+    }
+    let sz = size.max(8);
+    let at = cr.spill_base + cr.spill_top + al - 1 & ~(al - 1);
+    cr.spill_top = at + sz - cr.spill_base;
+    return at;
+}
+
 pub(package) const fn is_tail_shape(
     b: &Body,
     cr: &place::Core,
@@ -537,8 +593,13 @@ pub(package) const fn is_tail_shape(
     let self_np = b.pool[b.sig as usize];
     let na = b.pool[sig as usize];
     let sret_param = VPARAM | b.blocks[0].param_start + self_np;
-    let sret_fwd = (rt & AGG) != 0 && rt == self_rt && lay.ret.kind == ab::L_SRET && cr.self_lay.ret.kind == ab::L_SRET && t.ty == T_NONE && b.pool[(t.c + na) as usize] == sret_param;
-    let mut reg_agg_fwd = (rt & AGG) != 0 && rt == self_rt && lay.ret.kind == ab::L_REG && cr.self_lay.ret.kind == ab::L_REG && lay.ret.n == cr.self_lay.ret.n && t.ty == T_NONE && b.pool[(t.c + na) as usize] == sret_param;
+    let call_sret = if (rt & AGG) != 0 && t.ty == T_NONE {
+        unwrap_ptradd0(b, b.pool[(t.c + na) as usize])
+    } else {
+        VNONE
+    };
+    let sret_fwd = (rt & AGG) != 0 && rt == self_rt && lay.ret.kind == ab::L_SRET && cr.self_lay.ret.kind == ab::L_SRET && t.ty == T_NONE && call_sret == sret_param;
+    let mut reg_agg_fwd = (rt & AGG) != 0 && rt == self_rt && lay.ret.kind == ab::L_REG && cr.self_lay.ret.kind == ab::L_REG && lay.ret.n == cr.self_lay.ret.n && t.ty == T_NONE && call_sret == sret_param;
     if reg_agg_fwd {
         for q in 0..lay.ret.n as u32 {
             let a = lay.parts[(lay.ret.p0 + q) as usize];
@@ -1309,7 +1370,7 @@ extend Isel {
             return self.val_vec_slot(v) as i32;
         }
         let nb = type_bytes(ty, 8);
-        let off = cr.slot_alloc(nb, nb.min(64)) as i32;
+        let off = alloc_slot(cr, mf, nb, nb.min(64)) as i32;
         self.store_vec_to_mem(cfg, mf, v, ty, MemOp { base: m::MEM_RSP, idx: m::NO_REG, scale: 0, disp: off }, 0);
         return off;
     }
@@ -1319,7 +1380,13 @@ extend Isel {
             return self.inst_vec_slot[i as usize] as i32;
         }
         let nb = type_bytes(ty, 8);
-        return cr.slot_alloc(nb, nb.min(64)) as i32;
+        let al = nb.min(64).max(8);
+        if al <= 16 {
+            return cr.slot_alloc(nb, al) as i32;
+        }
+        let at = cr.spill_base + cr.spill_top + al - 1 & ~(al - 1);
+        cr.spill_top = at + nb.max(8) - cr.spill_base;
+        return at as i32;
     }
 
     fn vec_from_slot(self: &mut Self, cfg: &m::MirCfg, mf: &mut m::MirFn, i: u32, ty: u8, off: i32) {
@@ -2551,116 +2618,8 @@ extend Isel {
                 }
             }
         }
-        // Pass 3b: multi-use O_ICMP fusion when all uses are same-block flag-preserving O_SELECT/O_BR
-        // (e.g. `str` SSO `cmpb $-0x80; cmovaeq; cmovaeq` — eliminates setcc + movzbl + 2x testb!).
-        for q in 0..cr.lv.order.len() {
-            let k = cr.lv.order[q];
-            let bk = b.blocks[k as usize];
-            for c in bk.start..bk.start + bk.len {
-                let ct = b.insts[c as usize];
-                if ct.op != O_ICMP || self.fold_cmp[c as usize] != NONE || self.use_cnt[c as usize] < 2 || self.use_cnt[c as usize] > 4 {
-                    continue;
-                }
-                let need = self.use_cnt[c as usize];
-                let mut seen: u32 = 0;
-                let mut ok = true;
-                for u in c + 1..bk.start + bk.len {
-                    let ut = b.insts[u as usize];
-                    let uop = ut.op;
-                    let uses_c = if uop == O_SELECT {
-                        ut.a == c || ut.b == c || ut.c == c
-                    } else if uop == O_BR {
-                        ut.a == c || edge_uses_val(b, ut, c)
-                    } else {
-                        ut.a == c || ut.b == c || ut.c == c
-                    };
-                    if uses_c {
-                        if uop == O_SELECT && !is_xmm_ty(ut.ty) && ut.ty != T_I128 && ut.a == c && ut.b != c && ut.c != c {
-                            seen += 1;
-                            if seen == need {
-                                break;
-                            }
-                            continue;
-                        }
-                        if uop == O_BR && ut.a == c && !edge_uses_val(b, ut, c) {
-                            seen += 1;
-                            if seen == need {
-                                break;
-                            }
-                            continue;
-                        }
-                        ok = false;
-                        break;
-                    }
-                    // Verify intervening instruction does not clobber EFLAGS.
-                    let is_ret_store = self.ret_direct && uop == O_STORE && ut.a == (VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize]);
-                    let is_sroa_shift = uop == O_LOAD && self.res_sroa_load_slot[u as usize] != NONE && self.res_sroa_load_sh[u as usize] > 0;
-                    let safe_flags = !is_ret_store && !is_sroa_shift && (uop == O_ICONST || uop == O_FCONST || uop == O_SLOTADDR || uop == O_SYMADDR || uop == O_LOAD || uop == O_STORE || uop == O_TRUNC || uop == O_ZEXT || uop == O_SEXT && ut.ty != T_I128 || uop == O_PTRTOINT || uop == O_INTTOPTR || uop == O_ASSUME || uop == O_PTRADD && (ut.b == VNONE || {
-                        let sc = scale_of(ut);
-                        sc == 0 || sc == 1 || sc == 2 || sc == 4 || sc == 8
-                    }));
-                    if !safe_flags {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok && seen == need {
-                    self.fold_cmp_multi[c as usize] = true;
-                }
-            }
-        }
-        // Pass 3b2: cross-block multi-use O_ICMP sinking when every use (2..=4) is an O_BR/O_SELECT
-        // condition and one operand is an immediate (replaces spilled boolean slots with `cmp $imm`).
-        for q in 0..cr.lv.order.len() {
-            let k = cr.lv.order[q];
-            let bk = b.blocks[k as usize];
-            for c in bk.start..bk.start + bk.len {
-                let ct = b.insts[c as usize];
-                if ct.op != O_ICMP || self.fold_cmp[c as usize] != NONE || self.fold_cmp_multi[c as usize] || self.skip_inst[c as usize] || self.use_cnt[c as usize] < 2 || self.use_cnt[c as usize] > 12 || br_sel_uses[c as usize] != self.use_cnt[c as usize] || b.type_of(
-                    ct.a,
-                ) == T_I128 {
-                    continue;
-                }
-                let bits = type_bits(b.type_of(ct.a), 8);
-                let mut imm: i32 = 0;
-                if !(imm32_of(b, ct.b, bits, &mut imm) || imm32_of(b, ct.a, bits, &mut imm)) {
-                    continue;
-                }
-                let and_ok = !((ct.a & (VPARAM | VFLAG)) == 0 && ct.a != VNONE && self.skip_inst[ct.a as usize] && {
-                    let at = b.insts[ct.a as usize];
-                    let mut mk: i32 = 0;
-                    let sub_sk = (at.a & (VPARAM | VFLAG)) == 0 && at.a != VNONE && self.skip_inst[at.a as usize] || (at.b & (VPARAM | VFLAG)) == 0 && at.b != VNONE && self.skip_inst[at.b as usize];
-                    sub_sk || !(at.op == O_AND && (imm32_of(b, at.b, bits, &mut mk) || imm32_of(b, at.a, bits, &mut mk)))
-                }) && !((ct.b & (VPARAM | VFLAG)) == 0 && ct.b != VNONE && self.skip_inst[ct.b as usize] && {
-                    let at = b.insts[ct.b as usize];
-                    let mut mk: i32 = 0;
-                    let sub_sk = (at.a & (VPARAM | VFLAG)) == 0 && at.a != VNONE && self.skip_inst[at.a as usize] || (at.b & (VPARAM | VFLAG)) == 0 && at.b != VNONE && self.skip_inst[at.b as usize];
-                    sub_sk || !(at.op == O_AND && (imm32_of(b, at.b, bits, &mut mk) || imm32_of(b, at.a, bits, &mut mk)))
-                });
-                if and_ok {
-                    self.fold_cmp[c as usize] = FOLD_CMP_CROSS;
-                }
-            }
-        }
-        // Pass 3c: fold single-use `O_AND` of `T_I8` into `O_SELECT` condition -> `MI_TEST_RR(sz=1)`.
-        for q in 0..cr.lv.order.len() {
-            let k = cr.lv.order[q];
-            let bk = b.blocks[k as usize];
-            for i in bk.start..bk.start + bk.len {
-                let t = b.insts[i as usize];
-                if t.op != O_SELECT || t.a == VNONE || (t.a & (VPARAM | VFLAG)) != 0 {
-                    continue;
-                }
-                let av = t.a;
-                if def_blk[av as usize] == k && self.use_cnt[av as usize] == 1 && !self.skip_inst[av as usize] && self.fold_cmp[av as usize] == NONE && t.b != av && t.c != av {
-                    let at = b.insts[av as usize];
-                    if at.op == O_AND && at.ty == T_I8 {
-                        self.skip_inst[av as usize] = true;
-                    }
-                }
-            }
-        }
         // Pass 3e: fold same-address read-modify-write `store(op(load(p+off), rhs), p+off)` -> `MI_RMW_M{R,I}`.
+        // Must run before Pass 3b (`fold_cmp_multi`) because `MI_RMW_M*` clobbers EFLAGS across `O_STORE`.
         let ret_v_rmw = if self.ret_direct {
             VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize]
         } else {
@@ -2737,6 +2696,115 @@ extend Isel {
                 self.rmw_alu[s as usize] = av;
                 self.skip_inst[lv_i as usize] = true;
                 self.skip_inst[av as usize] = true;
+            }
+        }
+        // Pass 3b: multi-use O_ICMP fusion when all uses are same-block flag-preserving O_SELECT/O_BR
+        // (e.g. `str` SSO `cmpb $-0x80; cmovaeq; cmovaeq` — eliminates setcc + movzbl + 2x testb!).
+        for q in 0..cr.lv.order.len() {
+            let k = cr.lv.order[q];
+            let bk = b.blocks[k as usize];
+            for c in bk.start..bk.start + bk.len {
+                let ct = b.insts[c as usize];
+                if ct.op != O_ICMP || self.fold_cmp[c as usize] != NONE || self.use_cnt[c as usize] < 2 || self.use_cnt[c as usize] > 4 {
+                    continue;
+                }
+                let need = self.use_cnt[c as usize];
+                let mut seen: u32 = 0;
+                let mut ok = true;
+                for u in c + 1..bk.start + bk.len {
+                    let ut = b.insts[u as usize];
+                    let uop = ut.op;
+                    let uses_c = if uop == O_SELECT {
+                        ut.a == c || ut.b == c || ut.c == c
+                    } else if uop == O_BR {
+                        ut.a == c || edge_uses_val(b, ut, c)
+                    } else {
+                        ut.a == c || ut.b == c || ut.c == c
+                    };
+                    if uses_c {
+                        if uop == O_SELECT && !is_xmm_ty(ut.ty) && ut.ty != T_I128 && ut.a == c && ut.b != c && ut.c != c {
+                            seen += 1;
+                            if seen == need {
+                                break;
+                            }
+                            continue;
+                        }
+                        if uop == O_BR && ut.a == c && !edge_uses_val(b, ut, c) {
+                            seen += 1;
+                            if seen == need {
+                                break;
+                            }
+                            continue;
+                        }
+                        ok = false;
+                        break;
+                    }
+                    // Verify intervening instruction does not clobber EFLAGS.
+                    let is_ret_store = self.ret_direct && uop == O_STORE && ut.a == (VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize]);
+                    let is_sroa_shift = uop == O_LOAD && self.res_sroa_load_slot[u as usize] != NONE && self.res_sroa_load_sh[u as usize] > 0;
+                    let safe_flags = !is_ret_store && !is_sroa_shift && self.rmw_alu[u as usize] == NONE && (uop == O_ICONST || uop == O_FCONST || uop == O_SLOTADDR || uop == O_SYMADDR || uop == O_LOAD || uop == O_STORE || uop == O_TRUNC || uop == O_ZEXT || uop == O_SEXT && ut.ty != T_I128 || uop == O_PTRTOINT || uop == O_INTTOPTR || uop == O_ASSUME || uop == O_PTRADD && (ut.b == VNONE || {
+                        let sc = scale_of(ut);
+                        sc == 0 || sc == 1 || sc == 2 || sc == 4 || sc == 8
+                    }));
+                    if !safe_flags {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && seen == need {
+                    self.fold_cmp_multi[c as usize] = true;
+                }
+            }
+        }
+        // Pass 3b2: cross-block multi-use O_ICMP sinking when every use (2..=4) is an O_BR/O_SELECT
+        // condition and one operand is an immediate (replaces spilled boolean slots with `cmp $imm`).
+        for q in 0..cr.lv.order.len() {
+            let k = cr.lv.order[q];
+            let bk = b.blocks[k as usize];
+            for c in bk.start..bk.start + bk.len {
+                let ct = b.insts[c as usize];
+                if ct.op != O_ICMP || self.fold_cmp[c as usize] != NONE || self.fold_cmp_multi[c as usize] || self.skip_inst[c as usize] || self.use_cnt[c as usize] < 2 || self.use_cnt[c as usize] > 12 || br_sel_uses[c as usize] != self.use_cnt[c as usize] || b.type_of(
+                    ct.a,
+                ) == T_I128 {
+                    continue;
+                }
+                let bits = type_bits(b.type_of(ct.a), 8);
+                let mut imm: i32 = 0;
+                if !(imm32_of(b, ct.b, bits, &mut imm) || imm32_of(b, ct.a, bits, &mut imm)) {
+                    continue;
+                }
+                let and_ok = !((ct.a & (VPARAM | VFLAG)) == 0 && ct.a != VNONE && self.skip_inst[ct.a as usize] && {
+                    let at = b.insts[ct.a as usize];
+                    let mut mk: i32 = 0;
+                    let sub_sk = (at.a & (VPARAM | VFLAG)) == 0 && at.a != VNONE && self.skip_inst[at.a as usize] || (at.b & (VPARAM | VFLAG)) == 0 && at.b != VNONE && self.skip_inst[at.b as usize];
+                    sub_sk || !(at.op == O_AND && (imm32_of(b, at.b, bits, &mut mk) || imm32_of(b, at.a, bits, &mut mk)))
+                }) && !((ct.b & (VPARAM | VFLAG)) == 0 && ct.b != VNONE && self.skip_inst[ct.b as usize] && {
+                    let at = b.insts[ct.b as usize];
+                    let mut mk: i32 = 0;
+                    let sub_sk = (at.a & (VPARAM | VFLAG)) == 0 && at.a != VNONE && self.skip_inst[at.a as usize] || (at.b & (VPARAM | VFLAG)) == 0 && at.b != VNONE && self.skip_inst[at.b as usize];
+                    sub_sk || !(at.op == O_AND && (imm32_of(b, at.b, bits, &mut mk) || imm32_of(b, at.a, bits, &mut mk)))
+                });
+                if and_ok {
+                    self.fold_cmp[c as usize] = FOLD_CMP_CROSS;
+                }
+            }
+        }
+        // Pass 3c: fold single-use `O_AND` of `T_I8` into `O_SELECT` condition -> `MI_TEST_RR(sz=1)`.
+        for q in 0..cr.lv.order.len() {
+            let k = cr.lv.order[q];
+            let bk = b.blocks[k as usize];
+            for i in bk.start..bk.start + bk.len {
+                let t = b.insts[i as usize];
+                if t.op != O_SELECT || t.a == VNONE || (t.a & (VPARAM | VFLAG)) != 0 {
+                    continue;
+                }
+                let av = t.a;
+                if def_blk[av as usize] == k && self.use_cnt[av as usize] == 1 && !self.skip_inst[av as usize] && self.fold_cmp[av as usize] == NONE && t.b != av && t.c != av {
+                    let at = b.insts[av as usize];
+                    if at.op == O_AND && at.ty == T_I8 {
+                        self.skip_inst[av as usize] = true;
+                    }
+                }
             }
         }
         // Pass 3f: fuse same-block 64-bit `O_MUL` + `O_MULHU`/`O_MULHS` on the same operands into one `mul`/`imul`.
@@ -3871,7 +3939,7 @@ extend Isel {
                     self.emit(st);
                 }
             } else {
-                let off = cr.slot_alloc(176, 16) as i32;
+                let off = alloc_slot(cr, mf, 176, 16) as i32;
                 mf.va_save_off = off;
                 for k in 0..6u32 {
                     let mut st = m::minit(m::MI_STORE, 8);
@@ -3939,7 +4007,7 @@ extend Isel {
                         let off = if vec_in_mem(cfg.cpu, ty) {
                             self.param_vec_slot[p_idx]
                         } else {
-                            cr.slot_alloc(nb, nb.min(64))
+                            alloc_slot(cr, mf, nb, nb.min(64))
                         };
                         agg_reg_offs[k as usize] = off;
                         for q in 0..loc.n as u32 {
@@ -4019,8 +4087,8 @@ extend Isel {
                     }
                     continue;
                 }
-                let (size, _) = ab::size_align(b, pt, 8);
-                let off = cr.slot_alloc(ab::align_up(size.max(8), 8), 16);
+                let (size, al) = ab::size_align(b, pt, 8);
+                let off = alloc_slot(cr, mf, ab::align_up(size.max(8), 8), al.max(16));
                 agg_reg_offs[k as usize] = off;
                 for q in 0..loc.n as u32 {
                     let pa = cr.self_lay.parts[(loc.p0 + q) as usize];
@@ -4206,8 +4274,8 @@ extend Isel {
         }
         // 4. Local buffer (or direct part vregs) for aggregate returned in registers (`L_REG` with `(rt & AGG) != 0`).
         if (rt & AGG) != 0 && cr.self_lay.ret.kind == ab::L_REG && !self.ret_direct {
-            let (size, _) = ab::size_align(b, rt, 8);
-            let off = cr.slot_alloc(ab::align_up(size.max(8), 8), 16);
+            let (size, al) = ab::size_align(b, rt, 8);
+            let off = alloc_slot(cr, mf, ab::align_up(size.max(8), 8), al.max(16));
             self.ret_agg_buf_off = off;
             let p_idx = (e0 + np) as usize;
             let ret_v = self.param_vreg[p_idx];
@@ -4618,7 +4686,7 @@ extend Isel {
         let sc_wide = !is_ind && place::sc_wide_ret(p, b.syms[t.a as usize], b.pool[sig as usize + 1]);
         classify_sig(cfg.win, sc, sc_wide, b, sig, cr.ptr, cr.vregs, &mut self.call_lay);
         let is_tail = is_tail_shape(b, cr, cfg.win, cfg.tail_ok, bk, i, t, &self.call_lay);
-        if !is_tail && b.tail_call && gc::is_lir_tail_ret(b, bk, i, t) {
+        if !is_tail && b.tail_call && is_tail_position_call(b, bk, i, t) {
             let _ = cr.refuse("tail call in '@tail_call' function cannot lower to a sibling jump");
             return false;
         }
@@ -4662,7 +4730,7 @@ extend Isel {
             mf.calls.push(
                 m::MirCall {
                     sym: i,
-                    ext_kind: 19,
+                    ext_kind: 28,
                     is_indirect: false,
                     is_tail: false,
                     is_noret: is_noret,
@@ -5776,6 +5844,7 @@ extend Isel {
         sa.sub = 3;
         sa.dst = tbl_v;
         sa.disp = sym_idx;
+        sa.fl |= m::MIF_REMAT;
         self.emit(sa);
         let multi_p = tb.param_len > 1;
         let mut tmp_p = Vector::<u32>::new();
@@ -6378,6 +6447,9 @@ extend Isel {
         let mut clob: u64 = 0;
         for k in 0..asm_nclob(b, r) {
             let creg = mir_x64_clobber(p.spell(p.msgs[b.msgs[asm_clob(b, r, k) as usize] as usize]));
+            if creg == x::RBP {
+                return cr.refuse("inline assembly cannot clobber the frame pointer register 'rbp'");
+            }
             if creg != place::NOREG {
                 clob |= bit(creg);
             }
@@ -6409,6 +6481,10 @@ extend Isel {
             let mut pl = false;
             let mut ec = false;
             let mut tie: u32 = NONE;
+            let mut can_gp = false;
+            let mut can_fp = false;
+            let mut can_mem = false;
+            let mut can_imm = false;
             for j in 0..con.len() {
                 let ch = con.byte_at(j);
                 if ch == b'+' {
@@ -6416,7 +6492,7 @@ extend Isel {
                 } else if ch == b'&' {
                     ec = true;
                 } else if ch == b'a' || ch == b'b' || ch == b'c' || ch == b'd' || ch == b'S' || ch == b'D' {
-                    c = gc::AK_GP;
+                    can_gp = true;
                     rg = (switch ch {
                         b'a' => 0u8,
                         b'b' => 3u8,
@@ -6425,24 +6501,49 @@ extend Isel {
                         b'S' => 6u8,
                         _ => 7u8,
                     });
-                } else if ch == b'r' || ch == b'q' || ch == b'Q' || ch == b'R' || ch == b'g' {
-                    c = gc::AK_GP;
+                } else if ch == b'r' || ch == b'q' || ch == b'Q' || ch == b'R' {
+                    can_gp = true;
+                } else if ch == b'g' {
+                    can_gp = true;
+                    can_mem = true;
+                    can_imm = true;
                 } else if ch == b'x' || ch == b'v' {
-                    c = gc::AK_FP;
+                    can_fp = true;
                 } else if ch == b'm' || ch == b'o' {
-                    c = gc::AK_MEM;
+                    can_mem = true;
                 } else if ch == b'i' || ch == b'n' || ch == b'e' || ch >= b'I' && ch <= b'N' {
-                    c = gc::AK_IMM;
+                    can_imm = true;
                 } else if ch >= b'0' && ch <= b'9' && k >= no {
                     tie = ch - b'0';
                 }
             }
+            let mut kv: u64 = 0;
             if tie != NONE {
                 if tie >= no || cls[tie as usize] == gc::AK_MEM {
                     return cr.refuse("an asm input matches no register output");
                 }
                 c = cls[tie as usize];
                 rg = reg[tie as usize];
+            } else {
+                let has_imm = k >= no && can_imm && lv::const_of(b, v, &mut kv);
+                let imm_fits = has_imm && (kv as i64 >= -0x80000000i64 && kv as i64 <= 0x7FFFFFFFi64 || !can_gp && !can_mem);
+                if imm_fits {
+                    c = gc::AK_IMM;
+                    rg = place::NOREG;
+                } else if is_float(ty) && can_fp {
+                    c = gc::AK_FP;
+                } else if !is_float(ty) && can_gp {
+                    c = gc::AK_GP;
+                } else if can_mem {
+                    c = gc::AK_MEM;
+                    rg = place::NOREG;
+                } else if can_imm {
+                    c = gc::AK_IMM;
+                } else if can_fp {
+                    c = gc::AK_FP;
+                } else if can_gp {
+                    c = gc::AK_GP;
+                }
             }
             if c == 0xFF {
                 return cr.refuse("an asm constraint this generator does not take");
@@ -6466,7 +6567,6 @@ extend Isel {
                     in_named |= bit(rg);
                 }
             }
-            let mut kv: u64 = 0;
             if c == gc::AK_IMM && !lv::const_of(b, v, &mut kv) {
                 return cr.refuse("an asm immediate operand of no constant value");
             }
@@ -10258,8 +10358,8 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             cx.slot_off[s] = cr.slot_off[s];
         } else {
             let sl = b.slots[s];
-            let al = 1u32 << (sl.align_log2 as u32).min(4);
-            cx.slot_off[s] = cr.slot_alloc(sl.size.max(1), al);
+            let al = 1u32 << (sl.align_log2 as u32).min(12);
+            cx.slot_off[s] = alloc_slot(cr, mf, sl.size.max(1), al);
         }
     }
     // 2. Analyze exact uses, load folding, comparison fusion, overflow fusion, and rotations.
@@ -12106,6 +12206,9 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     bi.dst = dst;
                     bi.src0 = s0;
                     bi.fl |= m::MIF_WFLAGS;
+                    if !cfg.cpu.popcnt {
+                        bi.fl |= m::MIF_EARLY_CLOB;
+                    }
                     cx.emit(bi);
                 } else {
                     // O_BSWAP
@@ -12227,6 +12330,34 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                         cx.use_vreg(t.a)
                     };
                     cx.emit_copy(cx.inst_vreg[i as usize], src, wsz(type_bits(t.ty, 8)), false);
+                    continue;
+                }
+                if (op == O_SECRET || op == O_PUBLIC) && t.ty == T_I128 {
+                    cx.emit_copy(cx.inst_vreg[i as usize], cx.use_vreg(t.a), 8, false);
+                    cx.emit_copy(cx.inst_vreg_hi[i as usize], cx.use_vreg_hi(t.a), 8, false);
+                    continue;
+                }
+                if (op == O_SECRET || op == O_PUBLIC) && is_vec(t.ty) {
+                    if vec_in_mem(cfg.cpu, t.ty) {
+                        let nb = type_bytes(t.ty, 8);
+                        cx.copy_mem_inline(
+                            mf,
+                            MemOp {
+                                base: m::MEM_RSP,
+                                idx: m::NO_REG,
+                                scale: 0,
+                                disp: cx.inst_vec_slot[i as usize] as i32,
+                            },
+                            MemOp { base: m::MEM_RSP, idx: m::NO_REG, scale: 0, disp: cx.val_vec_slot(t.a) as i32 },
+                            nb,
+                            false,
+                        );
+                    } else if vec_is_pair(cfg.cpu, t.ty) {
+                        cx.emit_copy(cx.inst_vreg[i as usize], cx.use_vreg(t.a), 16, true);
+                        cx.emit_copy(cx.inst_vreg_hi[i as usize], cx.use_vreg_hi(t.a), 16, true);
+                    } else {
+                        cx.emit_copy(cx.inst_vreg[i as usize], cx.use_vreg(t.a), type_bytes(t.ty, 8) as u8, true);
+                    }
                     continue;
                 }
                 let fp = is_float(t.ty);
@@ -12400,6 +12531,9 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 continue;
             }
             if op == O_HTOF {
+                if cfg.cpu.half == HALF_NONE {
+                    return cr.refuse("half-precision float conversion requires +f16c");
+                }
                 let mut ins = m::minit(m::MI_FP_CVT, 4);
                 ins.sub = m::CVT_HTOF;
                 ins.dst = cx.inst_vreg[i as usize];
@@ -12409,6 +12543,9 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 continue;
             }
             if op == O_FTOH {
+                if cfg.cpu.half == HALF_NONE {
+                    return cr.refuse("half-precision float conversion requires +f16c");
+                }
                 let tv = mf.new_vreg(true);
                 let mut c1 = m::minit(m::MI_FP_CVT, 4);
                 c1.sub = m::CVT_FTOH;
@@ -12730,6 +12867,8 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     cx.emit_copy(x::RCX, cx.use_vreg(t.c), 4, false);
                     si.src0 = va;
                     cx.emit(si);
+                } else {
+                    return cr.refuse("a system operation of another processor");
                 }
                 continue;
             }
@@ -13611,7 +13750,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             if op == O_FENCE {
                 if (t.aux & 7) == MO_SEQ_CST {
                     let mut fi = m::minit(m::MI_FENCE, 0);
-                    fi.fl |= m::MIF_VOLATILE;
+                    fi.fl |= m::MIF_VOLATILE | m::MIF_WFLAGS;
                     cx.emit(fi);
                 }
                 continue;
@@ -14369,7 +14508,12 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 cx.end_sb(m::NONE_BLK, m::NONE_BLK);
                 continue;
             }
+            return cr.refuse("an instruction the x86-64 generator does not compile");
         }
+    }
+    // Any ISel-allocated stack slots beyond spill_base may require 16-byte stack parity alignment.
+    if cr.spill_top > 0 && mf.max_slot_align < 16 {
+        mf.max_slot_align = 16;
     }
     // Align any ISel-allocated local stack slots before RA spill area begins.
     let aligned_top = ab::align_up(cr.spill_top, 16);
@@ -14961,7 +15105,7 @@ const fn pre_ra_flags_dead(mf: &m::MirFn, idx: usize, hi: usize) bool {
         if (u.fl & m::MIF_DEAD) != 0 {
             continue;
         }
-        if u.op == m::MI_JCC || u.op == m::MI_SETCC || u.op == m::MI_CMOV_RR || u.op == m::MI_CMOV_RM {
+        if u.op == m::MI_JCC || u.op == m::MI_SETCC || u.op == m::MI_CMOV_RR || u.op == m::MI_CMOV_RM || (u.fl & m::MIF_RFLAGS) != 0 || (u.op == m::MI_ALU_RR || u.op == m::MI_ALU_RI || u.op == m::MI_ALU_RM) && (u.sub == x::ADC as u8 || u.sub == x::SBB as u8) {
             return false;
         }
         if (u.fl & m::MIF_WFLAGS) != 0 || u.op == m::MI_CALL || u.op == m::MI_TAILCALL || u.op == m::MI_RET || u.op == m::MI_TRAP || u.op == m::MI_JMP || u.op == m::MI_JTBL {
@@ -15073,7 +15217,8 @@ fn pre_ra_cse(mf: &mut m::MirFn) bool {
                     oimm = 0;
                 }
             } else if ins.op == m::MI_SHIFT_RI || ins.op == m::MI_ALU_RI {
-                if is_vreg(ins.src0) && (ins.src0 - m::VREG_BASE) as usize < nv && def_cnt[(ins.src0 - m::VREG_BASE) as usize] == 1 {
+                let reads_fl = (ins.fl & m::MIF_RFLAGS) != 0 || ins.op == m::MI_ALU_RI && (ins.sub == x::ADC as u8 || ins.sub == x::SBB as u8);
+                if !reads_fl && is_vreg(ins.src0) && (ins.src0 - m::VREG_BASE) as usize < nv && def_cnt[(ins.src0 - m::VREG_BASE) as usize] == 1 {
                     elig = true;
                     oa = ins.src0;
                     if ins.op == m::MI_ALU_RI && ins.imm_idx as usize < mf.imm_pool.len() {
@@ -17416,15 +17561,32 @@ pub(package) fn build_ra_func(mf: &m::MirFn, ra: &mut gra::RaFunc) {
                     ri.fold_idx = 0;
                 }
             },
-            m::MI_ALU_RI | m::MI_UNARY | m::MI_SHIFT_RI | m::MI_IMUL_RRI | m::MI_BIT => {
+            m::MI_ALU_RI | m::MI_UNARY | m::MI_SHIFT_RI | m::MI_IMUL_RRI => {
                 push_wr(&mut ri, ins.dst);
                 push_rd(&mut ri, ins.src0);
+            },
+            m::MI_BIT => {
+                push_wr(&mut ri, ins.dst);
+                push_rd(&mut ri, ins.src0);
+                if ins.sub == m::BIT_POPCNT && (ins.fl & m::MIF_EARLY_CLOB) != 0 {
+                    ri.clob |= bit(x::R10) | bit(x::R11);
+                    ri.fl |= gra::RAF_EARLY_CLOB;
+                }
             },
             m::MI_FP_CVT => {
                 push_wr(&mut ri, ins.dst);
                 push_rd(&mut ri, ins.src0);
                 if (ins.sub == m::CVT_F2SI || ins.sub == m::CVT_F2UI) && ins.disp != 0 {
                     ri.clob |= 1u64 << x::R11 as u64;
+                }
+                if ins.sub == m::CVT_SI2F && ins.scale < 4 || ins.sub == m::CVT_UI2F && ins.scale < 8 {
+                    ri.clob |= bit(x::R10);
+                } else if ins.sub == m::CVT_UI2F && ins.scale == 8 {
+                    ri.clob |= bit(x::R10) | bit(x::R11);
+                    ri.fl |= gra::RAF_EARLY_CLOB;
+                } else if ins.sub == m::CVT_F2UI && ins.sz == 8 {
+                    ri.clob |= 1u64 << (m::FP_BASE + xsimd::SV0) as u64;
+                    ri.fl |= gra::RAF_EARLY_CLOB;
                 }
             },
             m::MI_SHX => {
@@ -17501,7 +17663,9 @@ pub(package) fn build_ra_func(mf: &m::MirFn, ra: &mut gra::RaFunc) {
                 push_wr(&mut ri, ins.dst);
                 push_rd(&mut ri, ins.src0);
                 push_rd(&mut ri, ins.src1);
-                if ins.sub <= m::FP_DIV && ri.nrd >= 2 && is_vreg(ri.rd[1]) {
+                if ins.sub == m::FP_ROUND {
+                    ri.clob |= 1u64 << (m::FP_BASE + xsimd::SV0) as u64;
+                } else if ins.sub <= m::FP_DIV && ri.nrd >= 2 && is_vreg(ri.rd[1]) {
                     ri.fold_idx = 1;
                 } else if ins.sub == m::FP_SQRT && (ri.fl & gra::RAF_TIED) == 0 && ri.nrd >= 1 && is_vreg(ri.rd[0]) {
                     ri.fold_idx = 0;

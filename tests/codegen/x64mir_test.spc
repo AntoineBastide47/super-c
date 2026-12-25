@@ -4148,7 +4148,7 @@ sym @mk_opt32 fn local
 sym @mk_pair32_64 fn local
 sym @opt_driver fn global
 fn @mk_opt64
-  layout l0 size 16 align 8 [0 i8, 8 i64]
+  layout l0 size 16 align 3 [0 i8, 8 i64]
   sig (i64, i64) -> l0
 b0(v0: i64, v1: i64, v2: ptr):
   v3 = iconst.i64 0
@@ -4165,7 +4165,7 @@ b2:
   store v7, v2 align 0
   ret
 fn @mk_opt32
-  layout l0 size 8 align 4 [0 i8, 4 i32]
+  layout l0 size 8 align 2 [0 i8, 4 i32]
   sig (i64, i32) -> l0
 b0(v0: i64, v1: i32, v2: ptr):
   v3 = iconst.i64 0
@@ -4183,16 +4183,16 @@ b2:
   store v8, v2 align 0
   ret
 fn @mk_pair32_64
-  layout l0 size 16 align 8 [0 i32, 8 i64]
+  layout l0 size 16 align 3 [0 i32, 8 i64]
   sig (i32, i64) -> l0
 b0(v0: i32, v1: i64, v2: ptr):
   store v0, v2 align 2
   store v1, v2 +8 align 3
   ret
 fn @opt_driver
-  layout l0 size 16 align 8 [0 i8, 8 i64]
-  layout l1 size 8 align 4 [0 i8, 4 i32]
-  layout l2 size 16 align 8 [0 i32, 8 i64]
+  layout l0 size 16 align 3 [0 i8, 8 i64]
+  layout l1 size 8 align 2 [0 i8, 4 i32]
+  layout l2 size 16 align 3 [0 i32, 8 i64]
   sig (i64, i64) -> i64
   slot s0 size 16 align 3
   slot s1 size 8 align 2
@@ -7218,9 +7218,9 @@ b0:
 
 @test
 fn mir_cvt_f2ui_preserves_full_ymm_zmm_scratch() {
-    // Regression test: `CVT_F2UI` 64-bit slow path spills temporary `xmm0`/`xmm1` across a VEX
-    // `vsubsd` + `vcvttsd2si`. When `uses_ymm` or `uses_zmm` is set, the save/restore must cover
-    // the full 32B/64B vector width so the upper lanes of a live `ymm`/`zmm` are not zeroed.
+    // Regression test: `CVT_F2UI` 64-bit slow path uses RA-clobbered scratch `SV0` (`xmm3`) rather than
+    // spilling a live `xmm0`/`xmm1` onto the stack (which would otherwise zero upper YMM/ZMM lanes or
+    // touch RSP in a red-zone / frame-pointerless function).
     let src = M"(lir ptr 8
 sym @f2ui_dummy fn global
 fn @f2ui_dummy
@@ -7248,7 +7248,7 @@ b0:
         ins.sub = m::CVT_F2UI;
         ins.scale = 8;
         ins.dst = x::R8;
-        ins.src0 = m::FP_BASE + 3;
+        ins.src0 = m::FP_BASE + 2;
         ins.disp = 1;
         mf.insts.push(ins);
         mf.insts.push(m::minit(m::MI_RET, 0));
@@ -7297,6 +7297,7 @@ b0:
             warm_csr: 0,
             spill_top: 0,
             frame_bytes: 0,
+            max_slot_align: 0,
         };
         assert(
             emit::emit(
@@ -7314,20 +7315,15 @@ b0:
             "CVT_F2UI emission failed",
         );
         let bs = code.b[0..code.b.len()];
-        // Scan for `sub $vw, %rsp` (`48 83 EC <vw>`) and `add $vw, %rsp` (`48 83 C4 <vw>`).
-        let mut saw_sub = false;
-        let mut saw_add = false;
+        // Verify no `sub $imm8, %rsp` (`48 83 EC`) or `add $imm8, %rsp` (`48 83 C4`) scratch spill is emitted.
+        let mut saw_rsp_adj = false;
         let mut off: usize = 0;
-        while off + 4 <= bs.len() {
-            if bs[off] == 0x48u8 && bs[off + 1] == 0x83u8 && bs[off + 2] == 0xECu8 && bs[off + 3] == vw as u8 {
-                saw_sub = true;
-            }
-            if bs[off] == 0x48u8 && bs[off + 1] == 0x83u8 && bs[off + 2] == 0xC4u8 && bs[off + 3] == vw as u8 {
-                saw_add = true;
+        while off + 3 <= bs.len() {
+            if bs[off] == 0x48u8 && bs[off + 1] == 0x83u8 && (bs[off + 2] == 0xECu8 || bs[off + 2] == 0xC4u8) {
+                saw_rsp_adj = true;
             }
             off += 1;
         }
-        assert(saw_sub, "expected full-width sub rsp for CVT_F2UI scratch spill");
-        assert(saw_add, "expected full-width add rsp for CVT_F2UI scratch restore");
+        assert(!saw_rsp_adj, "CVT_F2UI should use SV0 scratch without touching rsp");
     }
 }

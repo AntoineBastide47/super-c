@@ -1094,11 +1094,16 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                                 changed = true;
                                 continue;
                             }
+                            let trunc_st = s_fr[s] == 0 && ((op.fl & RF_FP) == 0 && op_w < 8 || (op.fl & RF_FP) != 0 && op_w < 16);
                             buf.act.set(i, ast::pick(s_fr[s] != 0, ACT_FWD_LD, ACT_FWD_ST));
                             buf.act_reg.set(i, cur);
                             // Update `RegOp` in place so downstream backward spill liveness drops this load.
                             let mut nop = op;
-                            nop.fl = nop.fl & ~RF_SPILL_LD | RF_COPY;
+                            nop.fl = nop.fl & ~(RF_SPILL_LD | RF_COPY | RF_FULL_COPY) | ast::pick(
+                                trunc_st,
+                                0u16,
+                                RF_COPY,
+                            );
                             nop.rd = if cur < 64 {
                                 1u64 << cur as u64
                             } else {

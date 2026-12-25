@@ -218,10 +218,13 @@ const WIN_SWAP: str<'static> = M"(  subq $264, %rsp
   ret
   .seh_endproc)";
 
-const WIN_ENTRY: str<'static> = M"(  movq %r13, %rcx
-  subq $32, %rsp
+const WIN_ENTRY: str<'static> = M"(  subq $32, %rsp
+  .seh_stackalloc 32
+  .seh_endprologue
+  movq %r13, %rcx
   callq *%r12
-  ud2)";
+  ud2
+  .seh_endproc)";
 
 // The instructions of context operation `op` for x86-64 (`x64`; `win`: the Microsoft x64 convention) or
 // arm64, with their unwind directives, after the label.
@@ -249,7 +252,7 @@ pub(package) fn text(op: u16, isa: i32, fmt: u8, name: str, out: &mut String) {
     };
     out.push_str(".text\n");
     let win = fmt == asmr::FMT_COFF;
-    if win && op == ir::SYS_CTXSWAP {
+    if win && x64 {
         out.format_into(".seh_proc {}\n", lab.as_str());
     }
     out.format_into(".globl {}\n", lab.as_str());

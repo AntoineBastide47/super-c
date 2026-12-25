@@ -1560,6 +1560,23 @@ const fn fix_kinds(r: t::Row, q: u32, v: &mut t::Vals, f: &Facts) bool {
             }
             v[at + 3] = ast::pick(amt == sc, 1i64, 0i64);
         }
+        if k == t::K::MPRE9 || k == t::K::MPOST9 {
+            let k0 = t::kind_at(r.ops, 0);
+            let is_gp = k0 == t::K::RD || k0 == t::K::WD || k0 == t::K::XD;
+            if is_gp && v[0] == v[at] && v[0] != 31 {
+                return false;
+            }
+        }
+        if k == t::K::MP7 || k == t::K::MPRE7 || k == t::K::MPOST7 {
+            let k0 = t::kind_at(r.ops, 0);
+            let is_gp = k0 == t::K::RD || k0 == t::K::XD;
+            if (k == t::K::MPRE7 || k == t::K::MPOST7) && is_gp && (v[0] == v[at] && v[0] != 31 || v[1] == v[at] && v[1] != 31) {
+                return false;
+            }
+            if (r.mn == "ldp" || r.mn == "ldpsw") && v[0] == v[1] {
+                return false;
+            }
+        }
         if k == t::K::TBIT && f.rtb >= 0 && f.rtb == 1 != v[at] >= 32 && f.rtb == 0 {
             return false;
         }
@@ -1567,6 +1584,11 @@ const fn fix_kinds(r: t::Row, q: u32, v: &mut t::Vals, f: &Facts) bool {
             return false;
         }
         at += t::slots(k) as usize;
+    }
+    if r.mn == "stxr" || r.mn == "stlxr" || r.mn == "stxrb" || r.mn == "stxrh" || r.mn == "stlxrb" || r.mn == "stlxrh" {
+        if v[0] != 31 && (v[0] == v[1] || v[0] == v[2]) {
+            return false;
+        }
     }
     return true;
 }

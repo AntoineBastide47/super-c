@@ -108,7 +108,7 @@ pub(package) struct MirBuf {
     pub(package) stats: MirStats,
     // Reusable list-scheduler scratch buffers.
     pub(package) s_live: Vector<u32>,
-    pub(package) s_uhead: Vector<u16>,
+    pub(package) s_uhead: Vector<u32>,
     pub(package) s_ulen: Vector<u8>,
     pub(package) s_urd: Vector<u64>,
     pub(package) s_uwr: Vector<u64>,
@@ -179,7 +179,7 @@ extend MirBuf {
             dead_at_ret: 0xFFF0u64,
             stats: MirStats::zero(),
             s_live: Vector::<u32>::new(),
-            s_uhead: Vector::<u16>::new(),
+            s_uhead: Vector::<u32>::new(),
             s_ulen: Vector::<u8>::new(),
             s_urd: Vector::<u64>::new(),
             s_uwr: Vector::<u64>::new(),
@@ -3545,6 +3545,7 @@ const CC_NZV0_ONLY: u32 = CC_NZ_ONLY | 1u32 << 10 | 1u32 << 11 | 1u32 << 12 | 1u
 const fn reg_zbits_before_d(insts: &Vector<MInst>, flags: []u8, p: usize, reg: u32, depth: u8) u8 {
     let mut cur = reg;
     let mut cap: u8 = 0;
+    let mut min_z: u8 = 0;
     let mut k = p;
     for _ in 0..32u32 {
         if k == 0 || (flags[k] & 1) != 0 {
@@ -3581,7 +3582,12 @@ const fn reg_zbits_before_d(insts: &Vector<MInst>, flags: []u8, p: usize, reg: u
                 mk.w >> 5 & 31
             };
             if src_r == 31 {
-                return 8;
+                let z0 = ast::pick(min_z > 8, min_z, 8u8);
+                return if cap != 0 && cap < z0 {
+                    cap
+                } else {
+                    z0
+                };
             }
             if (mk.fl & MF_SF64) == 0 {
                 cap = 32;
@@ -3590,10 +3596,21 @@ const fn reg_zbits_before_d(insts: &Vector<MInst>, flags: []u8, p: usize, reg: u
             continue;
         }
         if mk.op == MO_ALU_IMM && mk.sub == 2 && (mk.sz == 1 || mk.sz == 2) && cur == mk.dst as u32 && mk.rn < 31 {
-            // `orr`/`eor rD, rN, #mask`: if `mask` fits in 8/16 bits, preserve narrow width of `rN`.
+            // `orr`/`eor rD, rN, #mask`: if `mask` fits in 8/16 bits, preserve narrow width of `rN`,
+            // floored by the mask's own active bit width (`min_z`).
             let sf = (mk.fl & MF_SF64) != 0;
             let (ok, mask) = a::logical_imm_value(mk.w >> 10 & 0x1FFF, sf);
-            if ok && mask <= 0xFF {
+            if ok && mask <= 0xFFFF {
+                let mw: u8 = if mask <= 1 {
+                    1u8
+                } else if mask <= 0xFF {
+                    8u8
+                } else {
+                    16u8
+                };
+                if mw > min_z {
+                    min_z = mw;
+                }
                 if !sf && (cap == 0 || 32 < cap) {
                     cap = 32;
                 }
@@ -3616,7 +3633,10 @@ const fn reg_zbits_before_d(insts: &Vector<MInst>, flags: []u8, p: usize, reg: u
                 reg_zbits_before_d(insts, flags, k, rm, depth - 1)
             };
             if zn != 0 && zm != 0 {
-                let z = ast::pick(zn > zm, zn, zm);
+                let mut z = ast::pick(zn > zm, zn, zm);
+                if min_z > z {
+                    z = min_z;
+                }
                 if cap == 0 || z < cap {
                     return z;
                 }
@@ -3638,7 +3658,7 @@ const fn reg_zbits_before_d(insts: &Vector<MInst>, flags: []u8, p: usize, reg: u
             } else {
                 reg_zbits_before_d(insts, flags, k, rm, depth - 1)
             };
-            let z = if opc == 0 {
+            let mut z = if opc == 0 {
                 if zn != 0 && zm != 0 {
                     ast::pick(zn < zm, zn, zm)
                 } else if zn != 0 {
@@ -3651,15 +3671,25 @@ const fn reg_zbits_before_d(insts: &Vector<MInst>, flags: []u8, p: usize, reg: u
             } else {
                 0u8
             };
-            if z != 0 && (cap == 0 || z < cap) {
-                return z;
+            if z != 0 {
+                if min_z > z {
+                    z = min_z;
+                }
+                if cap == 0 || z < cap {
+                    return z;
+                }
             }
             return cap;
         }
         let empty_z: [u8; 32] = [0; 32];
-        let z = inst_zbits(mk, &empty_z);
-        if z != 0 && (cap == 0 || z < cap) {
-            return z;
+        let mut z = inst_zbits(mk, &empty_z);
+        if z != 0 {
+            if min_z > z {
+                z = min_z;
+            }
+            if cap == 0 || z < cap {
+                return z;
+            }
         }
         return cap;
     }
@@ -4584,6 +4614,7 @@ fn pass2_segment(
                                             let mut used = false;
                                             let mut ovw = false;
                                             let mut wfl_after = false;
+                                            let mut alt_ovw_bt = false;
                                             for k in j + 1..hi {
                                                 let mk = insts[k];
                                                 if (mk.fl & MF_DEAD) != 0 {
@@ -4591,6 +4622,9 @@ fn pass2_segment(
                                                 }
                                                 if (mk.fl & MF_WFLAGS) != 0 {
                                                     wfl_after = true;
+                                                }
+                                                if (mk.wr & abit) != 0 || (mk.fl & MF_CALL) != 0 && alt < 19 {
+                                                    alt_ovw_bt = true;
                                                 }
                                                 if !used && !ovw {
                                                     if (mk.rd & dbit) != 0 {
@@ -4611,7 +4645,33 @@ fn pass2_segment(
                                             let mut fire = !used && (ovw || (live_at_hi & dbit) == 0);
                                             let mut fpatches: [usize; 8] = [0; 8];
                                             let mut nfp: usize = 0;
-                                            if !fire && !used && !ovw && !wfl_after && (csf || zb[alt as usize] != 0 && zb[alt as usize] <= 32) && hi < n && (flags[hi] & 1) == 0 && insts[hi].op == MO_BR && insts[hi].sub == 1 {
+                                            let mut alt_z32 = csf;
+                                            if !alt_z32 && !fire && !used && !ovw && !wfl_after {
+                                                if sd != alt {
+                                                    alt_z32 = zb[alt as usize] != 0 && zb[alt as usize] <= 32;
+                                                } else {
+                                                    let za = reg_zbits_before_d(insts, flags, p, alt, 4);
+                                                    if za != 0 && za <= 32 {
+                                                        alt_z32 = true;
+                                                    } else if zbits_in[alt as usize] != 0 && zbits_in[alt as usize] <= 32 {
+                                                        let mut clob_before_p = false;
+                                                        let mut bk = p;
+                                                        while bk > lo {
+                                                            bk -= 1;
+                                                            let mbk = insts[bk];
+                                                            if (mbk.fl & MF_DEAD) != 0 {
+                                                                continue;
+                                                            }
+                                                            if (mbk.wr & abit) != 0 || (mbk.fl & MF_CALL) != 0 && alt < 19 {
+                                                                clob_before_p = true;
+                                                                break;
+                                                            }
+                                                        }
+                                                        alt_z32 = !clob_before_p;
+                                                    }
+                                                }
+                                            }
+                                            if !fire && !used && !ovw && !wfl_after && alt_z32 && hi < n && (flags[hi] & 1) == 0 && insts[hi].op == MO_BR && insts[hi].sub == 1 {
                                                 let b_cc = insts[hi].sz as u32;
                                                 let taken_on_eq = b_cc == 0 || b_cc == 2 || b_cc == 5 || b_cc == 7 || b_cc == 9 || b_cc == 10 || b_cc == 13;
                                                 let tgt = branch_target(insts, flags, fix_tgt, hi);
@@ -4628,7 +4688,7 @@ fn pass2_segment(
                                                 if taken_on_eq && (live_tgt & dbit) == 0 {
                                                     if sd == alt {
                                                         fire = true;
-                                                    } else if hi + 1 < n && (flags[hi + 1] & 1) == 0 {
+                                                    } else if !alt_ovw_bt && hi + 1 < n && (flags[hi + 1] & 1) == 0 {
                                                         let fblk = z_iblk[hi + 1] as usize;
                                                         let fhi = z_bhi[fblk] as usize;
                                                         let mut fok = true;
@@ -5002,10 +5062,13 @@ fn pass2_segment(
                                     let is_cset0 = (wr0 & 0x7FFF0FE0) == 0x1A9F07E0 && (wr0 & 31) == r_arm && (wr0 >> 12 & 15) < 14;
                                     let q_creg = (wq & 0x7FE0FC1F) == 0x6B00001F;
                                     let q_cimm = (wq & 0x7FC0001F) == 0x7100001F && (wq >> 10 & 0xFFF) <= 31;
-                                    if is_cset0 && (q_creg || q_cimm) && (insts[q].rd & gbit(r_arm, false)) == 0 {
+                                    let qn = wq >> 5 & 31;
+                                    if is_cset0 && (q_creg || q_cimm) && qn < 31 && eff_cc < 14 && (insts[q].rd & gbit(
+                                        r_arm,
+                                        false,
+                                    )) == 0 {
                                         let cc0 = a::invert(wr0 >> 12 & 15);
                                         let qsf = (wq & 0x80000000) != 0;
-                                        let qn = wq >> 5 & 31;
                                         let qm: u32 = ast::pick(q_creg, wq >> 16 & 31, wq >> 10 & 31);
                                         let keep_cc = ast::pick(is_csel_p, cc0, a::invert(cc0));
                                         let nzcv = nzcv_fail(eff_cc);
@@ -5579,10 +5642,10 @@ const fn fwd_store_word(m1: u32, r1: u32, r2: u32) u32 {
         return ast::pick(r1 == r2, 0u32, a::vmov(true, r2, r1));
     }
     if m1 == a::M_VD {
-        return ast::pick(r1 == r2, 0u32, a::fmov(true, r2, r1));
+        return a::fmov(true, r2, r1);
     }
     if m1 == a::M_VS {
-        return ast::pick(r1 == r2, 0u32, a::fmov(false, r2, r1));
+        return a::fmov(false, r2, r1);
     }
     return 0xFFFFFFFF;
 }
@@ -5597,10 +5660,10 @@ const fn cse_load_word(m1: u32, r1: u32, r2: u32) u32 {
         return ast::pick(r1 == r2, 0u32, a::vmov(true, r2, r1));
     }
     if m1 == a::M_VD {
-        return ast::pick(r1 == r2, 0u32, a::fmov(true, r2, r1));
+        return a::fmov(true, r2, r1);
     }
     if m1 == a::M_VS {
-        return ast::pick(r1 == r2, 0u32, a::fmov(false, r2, r1));
+        return a::fmov(false, r2, r1);
     }
     return 0xFFFFFFFF;
 }
@@ -6880,9 +6943,28 @@ fn pass4_hoist_sp_oob(
 
 // Whether a live store in the 16 instructions before `at` in `insts[lo..at]` writes part of
 // `[off_lo, off_lo + pair_size)` off `rn` without writing the exact same full range (`stp` / wide `str`).
-const fn mir_store_fwd_hazard(insts: &Vector<MInst>, lo: usize, at: usize, rn: u32, off_lo: i32, pair_size: i32) bool {
-    let hi = off_lo + pair_size;
-    let bbit = gbit(rn, true);
+const fn mir_store_fwd_hazard(
+    insts: &Vector<MInst>,
+    lo: usize,
+    at: usize,
+    rn: u32,
+    off_lo: i32,
+    pair_size: i32,
+    fp_delta: i32,
+) bool {
+    let sp_fp = fp_delta > 0 && (rn == a::SP || rn == a::FP);
+    let base = ast::pick(sp_fp, a::SP, rn);
+    let base_lo = if fp_delta > 0 && rn == a::FP {
+        off_lo + fp_delta
+    } else {
+        off_lo
+    };
+    let hi = base_lo + pair_size;
+    let bbit = if sp_fp {
+        gbit(a::SP, true) | gbit(a::FP, true)
+    } else {
+        gbit(rn, true)
+    };
     let mut k = at;
     let mut budget: u32 = 16;
     while k > lo && budget != 0 {
@@ -6896,21 +6978,35 @@ const fn mir_store_fwd_hazard(insts: &Vector<MInst>, lo: usize, at: usize, rn: u
             return false;
         }
         if (mk.fl & MF_STORE) != 0 {
-            let (sok, sm, sload, _, srn, soff) = decode_single_ldst(mk.w);
+            let (sok, sm, sload, _, srn, soff0) = decode_single_ldst(mk.w);
             if sok && !sload {
-                if srn == rn {
+                let sbase = ast::pick(fp_delta > 0 && srn == a::FP, a::SP, srn);
+                let soff = if fp_delta > 0 && srn == a::FP {
+                    soff0 + fp_delta
+                } else {
+                    soff0
+                };
+                if sbase == base {
                     let ssz = 1i32 << a::msize(sm) as i32;
-                    if soff < hi && off_lo < soff + ssz {
-                        return !(soff == off_lo && ssz == pair_size);
+                    if soff < hi && base_lo < soff + ssz {
+                        return !(soff == base_lo && ssz == pair_size);
                     }
                 }
                 continue;
             }
-            let (pok, pm, pload, _, _, prn, poff) = decode_pair_ldst(mk.w);
-            if pok && !pload && prn == rn {
-                let psz = 2 * (1i32 << a::msize(pm) as i32);
-                if poff < hi && off_lo < poff + psz {
-                    return !(poff == off_lo && psz == pair_size);
+            let (pok, pm, pload, _, _, prn, poff0) = decode_pair_ldst(mk.w);
+            if pok && !pload {
+                let pbase = ast::pick(fp_delta > 0 && prn == a::FP, a::SP, prn);
+                let poff = if fp_delta > 0 && prn == a::FP {
+                    poff0 + fp_delta
+                } else {
+                    poff0
+                };
+                if pbase == base {
+                    let psz = 2 * (1i32 << a::msize(pm) as i32);
+                    if poff < hi && base_lo < poff + psz {
+                        return !(poff == base_lo && psz == pair_size);
+                    }
                 }
             }
         }
@@ -7004,7 +7100,7 @@ fn pass4_pair_segment(
                                     break;
                                 }
                             }
-                            if can_hoist && !mir_store_fwd_hazard(insts, lo, i, use_rn, use_off, 2 * scale) {
+                            if can_hoist && !mir_store_fwd_hazard(insts, lo, i, use_rn, use_off, 2 * scale, fp_delta) {
                                 let nw = a::ldstp(m1, true, 2, rt1, rt2, use_rn, use_off);
                                 insts[i] = decode_minst(nw, insts[i].src, false);
                                 insts.index_mut(j).fl |= MF_DEAD;
@@ -7032,7 +7128,7 @@ fn pass4_pair_segment(
                                     break;
                                 }
                             }
-                            if can_sink && !mir_store_fwd_hazard(insts, lo, j, use_rn, use_off, 2 * scale) {
+                            if can_sink && !mir_store_fwd_hazard(insts, lo, j, use_rn, use_off, 2 * scale, fp_delta) {
                                 let nw = a::ldstp(m1, true, 2, rt1, rt2, use_rn, use_off);
                                 insts[j] = decode_minst(nw, insts[j].src, false);
                                 insts.index_mut(i).fl |= MF_DEAD;
@@ -7118,6 +7214,7 @@ fn pass4_pair_segment(
                         use_rn,
                         use_off,
                         2 * scale,
+                        fp_delta,
                     ) {
                         let mut mem_ok = true;
                         for k in i + 1..j {
@@ -7657,7 +7754,7 @@ fn schedule_chunk(buf: &mut MirBuf, live_lo: usize, live_hi: usize, tail_bcond: 
             }
             p += 1;
         }
-        buf.s_uhead.push(h as u16);
+        buf.s_uhead.push(h as u32);
         buf.s_ulen.push((p - h) as u8);
         buf.s_urd.push(urd);
         buf.s_uwr.push(uwr);
@@ -8130,6 +8227,7 @@ fn compute_cfg_zbits(buf: &mut MirBuf, flags: []u8) {
                     // Narrow proven upper-zero width along edges after `cmp wR, wR, uxtb/uxth` or
                     // `cmp wR/xR, #imm` when upper 32 bits are already known zero.
                     let mut p = last_i;
+                    let mut wr_mask: u64 = 0;
                     while p > lo {
                         p -= 1;
                         let mp = insts[p];
@@ -8143,7 +8241,7 @@ fn compute_cfg_zbits(buf: &mut MirBuf, flags: []u8) {
                                 let opt = wp >> 13 & 7;
                                 let rn = wp >> 5 & 31;
                                 let rm = wp >> 16 & 31;
-                                if rn == rm && rn < 31 && (opt == 0 || opt == 1) && z[rn as usize] != 0 && z[rn as usize] <= 32 {
+                                if rn == rm && rn < 31 && (wr_mask & 1u64 << rn as u64) == 0 && (opt == 0 || opt == 1) && z[rn as usize] != 0 && z[rn as usize] <= 32 {
                                     let nw: u8 = ast::pick(opt == 0, 8u8, 16u8);
                                     if bcc == 1 && z_fall[rn as usize] > nw {
                                         z_fall[rn as usize] = nw;
@@ -8155,7 +8253,7 @@ fn compute_cfg_zbits(buf: &mut MirBuf, flags: []u8) {
                                 let sf64 = (wp & 0x80000000) != 0;
                                 let rn = wp >> 5 & 31;
                                 let imm = wp >> 10 & 0xFFF;
-                                if rn < 31 && (sf64 || z[rn as usize] != 0 && z[rn as usize] <= 32) {
+                                if rn < 31 && (wr_mask & 1u64 << rn as u64) == 0 && (sf64 || z[rn as usize] != 0 && z[rn as usize] <= 32) {
                                     let mut nw: u8 = 0;
                                     let mut on_taken = false;
                                     let mut on_fall = false;
@@ -8179,6 +8277,10 @@ fn compute_cfg_zbits(buf: &mut MirBuf, flags: []u8) {
                                 }
                             }
                             break;
+                        }
+                        wr_mask |= mp.wr;
+                        if (mp.fl & MF_CALL) != 0 {
+                            wr_mask |= 0x4007FFFFu64;
                         }
                     }
                 }
@@ -8242,8 +8344,8 @@ const fn pair_round_csr(m: u64) u64 {
     return out;
 }
 
-const fn decode_sp_reg_off(insts: &Vector<MInst>, i: usize, rm: u32) (bool, i32) {
-    if i == 0 || rm >= 31 {
+const fn decode_sp_reg_off(insts: &Vector<MInst>, flags: []u8, i: usize, rm: u32) (bool, i64) {
+    if i == 0 || rm >= 31 || (flags[i] & 1) != 0 {
         return (false, 0);
     }
     let mut p = i;
@@ -8251,28 +8353,34 @@ const fn decode_sp_reg_off(insts: &Vector<MInst>, i: usize, rm: u32) (bool, i32)
         p -= 1;
         let mp = insts[p];
         if (mp.fl & MF_DEAD) != 0 {
+            if (flags[p] & 1) != 0 {
+                break;
+            }
             continue;
         }
         let (ck, cv, csh) = decode_mov_const(mp);
         if ck == 1 && mp.dst == rm as u8 {
             if cv <= 0x7FFFFFFFu64 {
-                return (true, cv as i32);
+                return (true, cv as i64);
             }
             return (false, 0);
         }
-        if ck == 2 && mp.dst == rm as u8 && csh == 16 && p > 0 {
+        if ck == 2 && mp.dst == rm as u8 && csh == 16 && p > 0 && (flags[p] & 1) == 0 {
             let mut q = p;
             while q > 0 {
                 q -= 1;
                 let mq = insts[q];
                 if (mq.fl & MF_DEAD) != 0 {
+                    if (flags[q] & 1) != 0 {
+                        break;
+                    }
                     continue;
                 }
                 let (ck0, cv0, _) = decode_mov_const(mq);
                 if ck0 == 1 && mq.dst == rm as u8 {
                     let full = cv0 & ~(0xFFFFu64 << 16) | cv << 16;
                     if full <= 0x7FFFFFFFu64 {
-                        return (true, full as i32);
+                        return (true, full as i64);
                     }
                 }
                 break;
@@ -9060,13 +9168,33 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
                 continue;
             }
             if mi.sub == MS_REG && mi.rn == a::SP as u8 && mi.rm < 31 {
-                let (kok, kval) = decode_sp_reg_off(&buf.insts, i, mi.rm);
-                if kok {
-                    if kval >= hi || kval + 16 <= lo {
-                        continue;
+                let opt = mi.w >> 13 & 7;
+                if opt == 2 || opt == 3 || opt == 6 {
+                    let (kok, kval0) = decode_sp_reg_off(&buf.insts, flags, i, mi.rm);
+                    if kok {
+                        let ext_v: i64 = if opt == 6 {
+                            (kval0 as u32) as i32
+                        } else if opt == 2 {
+                            kval0 as u32
+                        } else {
+                            kval0
+                        };
+                        let sh = if (mi.w & 0x1000) != 0 {
+                            a::msize(mi.sz) as i64
+                        } else {
+                            0i64
+                        };
+                        let sc = ext_v << sh;
+                        let sz = 1i32 << a::msize(mi.sz) as i32;
+                        if sc >= -0x40000000 && sc <= 0x40000000 {
+                            let kval = sc as i32;
+                            if kval >= hi || kval + sz <= lo {
+                                continue;
+                            }
+                            bad_slots |= spill_slot_mask(kval.max(lo), (kval + sz).min(hi) - kval.max(lo), lo, hi);
+                            continue;
+                        }
                     }
-                    bad_slots |= spill_slot_mask(kval.max(lo), (kval + 16).min(hi) - kval.max(lo), lo, hi);
-                    continue;
                 }
             }
             sp_win_ok = false;
@@ -10039,6 +10167,9 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
         let mut mi = decode_minst(code[i], i as u32, pinned);
         if (flags[i] & 64) != 0 {
             mi.fl |= MF_NO_LDP;
+        }
+        if (flags[i] & 128) != 0 {
+            mi.fl |= MF_VOL;
         }
         if (mi.wr & (SP_BIT | 1u64 << a::FP as u64)) != 0 {
             sp_or_fp_wr = true;

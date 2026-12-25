@@ -95,7 +95,7 @@ pub(package) const fn configure_target(
     let cc = tgt::callconv_of(os, arch);
     pkg.pic = pic;
     pkg.no_plt = (cg & bman::CG_NO_PLT) != 0;
-    pkg.omit_fp = (cg & bman::CG_OMIT_FRAME_POINTER) != 0;
+    pkg.omit_fp = (cg & bman::CG_OMIT_FRAME_POINTER) != 0 && (cg & bman::CG_SAMPLE_PROFILE) == 0;
     pkg.tail = (cg & bman::CG_SIBLING_CALLS) != 0;
     pkg.fmath |= ast::pick((cg & bman::CG_ASSOC_MATH) != 0, lir_ir::FM_ASSOC, 0u8) | ast::pick(
         (cg & bman::CG_RECIP_MATH) != 0,

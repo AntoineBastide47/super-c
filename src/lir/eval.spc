@@ -2904,7 +2904,12 @@ fn lane_float(c: u8, num: bool, a0: u64, c20: u64, c30: u64, lt: u8, bit: &mut b
             // Two NaNs: `a` with its quiet bit set (IEEE 754 minimumNumber).
             return a0 | ast::pick(f32l, 1u64 << 22, 1u64 << 51);
         }
-        return ast::pick(fminmax(a, c2, lo, nan), a0, c20);
+        let pick_a = fminmax(a, c2, lo, nan);
+        let res = ast::pick(pick_a, a0, c20);
+        if nan && (pick_a && a != a || !pick_a && c2 != c2) {
+            return res | ast::pick(f32l, 1u64 << 22, 1u64 << 51);
+        }
+        return res;
     }
     let minn = ast::pick(f32l, 1.1754943508222875e-38, 2.2250738585072014e-308);
     let maxf = ast::pick(f32l, 3.4028234663852886e38, 1.7976931348623157e308);

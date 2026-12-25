@@ -305,7 +305,7 @@ fn code_generation_flags_follow_the_level_then_the_profile_then_the_command_line
     assert_eq(manifest::cg_effective(2, 0, 0), fp | inl | sec | fun | unr | manifest::CG_VERSION_LOOPS | vec | sa);
     assert_eq(manifest::cg_effective(3, 0, 0), fp | inl | sec | fun | unr | vers | vec | sa);
     assert_eq(manifest::cg_effective(manifest::OPT_S, 0, 0), fp | inl | sec | fun | vec | sa);
-    assert_eq(manifest::cg_effective(manifest::OPT_Z, 0, 0), fp | inl | sec | sa);
+    assert_eq(manifest::cg_effective(manifest::OPT_Z, 0, 0), fp | inl | sec | fun | sa);
     let (m, errs) = manifest::parse_check(
         "bin = \"a\"\nroot = \"m.spc\"\n[profile.release]\nomit-frame-pointer = false\nunroll-loops = false\n[profile.small]\nopt-level = \"s\"\nunroll-loops = true\n",
         "",

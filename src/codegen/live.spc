@@ -2918,8 +2918,14 @@ extend Live {
             }
             return true;
         }
-        if t.op == O_ZEXT || t.op == O_ICMP || t.op == O_FCMP || self.xtrunc[v as usize] {
+        if t.op == O_ICMP || t.op == O_FCMP || self.xtrunc[v as usize] {
             return true;
+        }
+        if t.op == O_ZEXT {
+            if !self.ext_args || word_bits(t.ty) >= 64 {
+                return true;
+            }
+            return d != 0 && self.zero_above(b, t.a, d - 1);
         }
         let bits = word_bits(t.ty);
         if d == 0 || bits == 0 || !is_int(t.ty) {

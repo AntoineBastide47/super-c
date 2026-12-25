@@ -791,12 +791,21 @@ extend Lower {
         return c.mg.c128_kind(gm, gt) != 0;
     }
 
+    // Whether `(m, t)` is `va_list` on System V AMD64, where C defines `va_list` as a 1-element array
+    // (`struct __va_list_tag[1]`) that decays to a pointer when passed as a function parameter.
+    fn is_sysv_valist(c: &cbe::CEmit, m: ModuleId, t: TypeId) bool {
+        return Lower::builtin(c, m, t) == BuiltinType::BT_VALIST && tgt::callconv_of(
+            Lower::p(c).build_target,
+            Lower::p(c).arch,
+        ).name == "sysv";
+    }
+
     // The layout record of memory type `ti` of `(m, t)` in the body's pool: its size, alignment and,
     // up to 64 bytes, its scalar leaves.
-    // The signature type of a parameter of memory class `ti` of `(m, t)`: an array passes as a pointer to
-    // its elements (a C array parameter), any other aggregate as itself.
+    // The signature type of a parameter of memory class `ti` of `(m, t)`: an array (and SysV AMD64
+    // `va_list`) passes as a pointer to its elements, any other aggregate as itself.
     fn param_sig(self: &mut Self, c: &mut cbe::CEmit, m: ModuleId, t: TypeId, ti: TyI) u32 {
-        if Lower::is_array(c, m, t) {
+        if Lower::is_array(c, m, t) || Lower::is_sysv_valist(c, m, t) {
             return T_PTR;
         }
         return AGG | self.layout_of(c, m, t, ti);
@@ -1042,10 +1051,11 @@ extend Lower {
         let mut rm = m;
         let mut rt = t;
         let y = Lower::resolved(c, m, t, &mut rm, &mut rt);
-        if depth == 0 && ti.size == 16 && self.int128(c, rm, rt) {
+        if (depth == 0 || self.pkg.ptr_bytes == 4) && ti.size == 16 && self.int128(c, rm, rt) {
             // `i128` and `u128` pass as C's 128-bit integer (`abi::int128`), as every C signature spells
-            // them (`Mangler::param_ctype`); an aggregate that holds one passes as the aggregate of its
-            // limbs, as its C struct does.
+            // them (`Mangler::param_ctype`); on wasm32, single-field aggregates wrapping `i128`/`u128`
+            // unwrap to `T_I128` per Basic C ABI (`wasmabi::pass`), while 64-bit targets pass aggregates
+            // holding one as their 16-byte-aligned 8-byte limbs.
             Lower::push_leaf(out, off, T_I128);
             return true;
         }
@@ -3936,6 +3946,7 @@ extend Lower {
         self.b.refs.truncate(0);
         self.b.owned.truncate(0);
         self.b.bools = 0;
+        self.b.sec_params = 0;
         self.b.ranges.truncate(0);
         self.b.rels.truncate(0);
         self.b.field_ranges.truncate(0);
@@ -3963,6 +3974,9 @@ extend Lower {
             }
             if info.ti.cls == VC_SCALAR && is_int(info.ti.mty) {
                 self.param_range(c, b, l, ptys.len() as u64);
+            }
+            if self.b.ct && ptys.len() < 64 && self.is_secret_param(c, b.module, b.local(l).ty) {
+                self.b.sec_params |= 1u64 << ptys.len() as u64;
             }
             let pk_idx = ptys.len() as u64;
             ptys.push(self.param_code(c, b.module, b.local(l).ty, info.ti));
@@ -5142,7 +5156,7 @@ extend Lower {
                     self.iconst(self.ptr_int(), pj.data)
                 } else {
                     let v = self.operand(c, b, pj.data);
-                    self.int_to(v, self.ptr_int(), false)
+                    self.int_to(v, self.ptr_int(), Lower::signed(c, b.module, Lower::op_ty(b, pj.data)))
                 };
                 cur.addr = self.ptradd(base, ix, eti.size, 0);
                 cur.packed = false;
@@ -5427,9 +5441,9 @@ extend Lower {
         if c.is_tls(item) {
             let k = self.sym(&sym, SK_TLS);
             *addr = self.inst(O_SYMADDR, T_PTR, 0, k, 0, VNONE);
-            return true;
+        } else {
+            *addr = self.symaddr(&sym, SK_DATA);
         }
-        *addr = self.symaddr(&sym, SK_DATA);
         if ia.kind == NodeKind::NODE_CONST && ia.as_const_def().is_extern {
             self.mark_ext(&sym);
         }
@@ -5478,6 +5492,71 @@ extend Lower {
         }
         let it = Lower::ast(c, rm).instance(y.as_data.inst);
         return it.module == c.mg.secret.mid && it.decl == c.mg.secret.node;
+    }
+
+    // Whether every non-ZST byte of `(m, t)` is secret data (`Secret<T>`, array of secret data, or a
+    // struct/tuple whose non-ZST fields are all secret data — never slices, pointers, or mixed structs).
+    fn is_secret_value(self: &mut Self, c: &mut cbe::CEmit, m: ModuleId, t: TypeId, depth: u32) bool {
+        if c.mg.secret.node == NODE_NONE || t == TYPE_NONE || depth > 32 {
+            return false;
+        }
+        let mut rm: ModuleId = 0;
+        let mut rt = TYPE_NONE;
+        let y = Lower::resolved(c, m, t, &mut rm, &mut rt);
+        if Lower::is_secret(c, rm, rt) {
+            return true;
+        }
+        if y.kind == TypeKind::TYPE_ARRAY {
+            return self.is_secret_value(c, rm, y.as_data.arr.elem, depth + 1);
+        }
+        if y.kind == TypeKind::TYPE_INSTANCE {
+            let it = Lower::ast(c, rm).instance(y.as_data.inst);
+            if Lower::ast(c, it.module).at_const(it.decl).kind != NodeKind::NODE_STRUCT {
+                return false;
+            }
+        } else if y.kind != TypeKind::TYPE_STRUCT {
+            return false;
+        }
+        let mut fl = self.take_fields();
+        if !self.fields_of(c, rm, rt, &mut fl) {
+            self.give_fields(fl);
+            return false;
+        }
+        let mut any = false;
+        let mut all = true;
+        for k in 0..fl.len() {
+            let f = fl[k];
+            if f.t == TYPE_NONE {
+                all = false;
+                break;
+            }
+            let mut fti = TyI { cls: 0 };
+            if self.ty(c, f.m, f.t, &mut fti) && fti.cls == VC_ZST {
+                continue;
+            }
+            any = true;
+            if !self.is_secret_value(c, f.m, f.t, depth + 1) {
+                all = false;
+                break;
+            }
+        }
+        self.give_fields(fl);
+        return any && all;
+    }
+
+    // Whether parameter type `(m, t)` has pure secret storage (or a single-level reference/pointer to it)
+    // so loads from the parameter carry secret taint in `@constant_time` checking.
+    fn is_secret_param(self: &mut Self, c: &mut cbe::CEmit, m: ModuleId, t: TypeId) bool {
+        if c.mg.secret.node == NODE_NONE || t == TYPE_NONE {
+            return false;
+        }
+        let mut rm: ModuleId = 0;
+        let mut rt = TYPE_NONE;
+        let y = Lower::resolved(c, m, t, &mut rm, &mut rt);
+        if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER {
+            return self.is_secret_value(c, rm, y.as_data.elem, 0);
+        }
+        return self.is_secret_value(c, rm, rt, 0);
     }
 
     fn write(self: &mut Self, c: &cbe::CEmit, p: PlaceRef, v: Value) bool {
@@ -8291,8 +8370,348 @@ extend Lower {
             self.memcpy(dst, a, ti.size);
             return true;
         }
+        if rv.kind == irc::RV_INTRINSIC && rv.c == irc::IN_VA_ARG {
+            let ap = self.place_addr_op(c, b, b.oper_arg(rv.a as usize));
+            if ap == VNONE {
+                return false;
+            }
+            return self.va_arg_into(c, b, ap, dst, ti, place_ty);
+        }
         if rv.kind == irc::RV_SIMD {
             return self.simd(c, b, rv, ti, dst) != VNONE || self.err.len() == 0;
+        }
+        return self.fail("rvalue-memory");
+    }
+
+    // Align pointer `p` up to power-of-two byte boundary `a`.
+    fn align_ptr(self: &mut Self, p: Value, a: u32) Value {
+        if a <= 1 {
+            return p;
+        }
+        let pi = self.ptr_int();
+        let x = self.inst(O_PTRTOINT, pi, 0, p, VNONE, VNONE);
+        let add_c = self.iconst(pi, a - 1);
+        let sum = self.inst(O_ADD, pi, 0, x, add_c, VNONE);
+        let mask_c = self.iconst(pi, ~((a - 1) as u64));
+        let al = self.inst(O_AND, pi, 0, sum, mask_c, VNONE);
+        return self.inst(O_INTTOPTR, T_PTR, 0, al, VNONE, VNONE);
+    }
+
+    // Whether leaf list `lf` (pairs of `(offset, mty)`) of aggregate size `sz` is an AAPCS64 HFA/HVA
+    // (1..4 contiguous uniform f32/f64 or 8/16-byte vector leaves filling `sz`): returns `(count, elem_bytes)`.
+    const fn va_hfa(self: &Self, lf: &Vector<(u32, u8)>, sz: u32) (u32, u32) {
+        let nl = lf.len() as u32;
+        if nl == 0 || nl > 4 {
+            return (0, 0);
+        }
+        let t0 = lf[0].1;
+        let eb = type_bytes(t0, self.pkg.ptr_bytes);
+        if !(t0 == T_F32 || t0 == T_F64 || is_vec(t0) && (eb == 8 || eb == 16)) {
+            return (0, 0);
+        }
+        if nl * eb != sz {
+            return (0, 0);
+        }
+        for k in 0..nl {
+            if lf[k as usize].0 != k * eb || lf[k as usize].1 != t0 {
+                return (0, 0);
+            }
+        }
+        return (nl, eb);
+    }
+
+    // Lower `va_arg(ap, T)` for memory-represented types (`i128`, `u128`, and aggregate structs) into `dst`.
+    fn va_arg_into(
+        self: &mut Self,
+        c: &mut cbe::CEmit,
+        b: &irc::CoreBody,
+        ap: Value,
+        dst: Value,
+        ti: TyI,
+        place_ty: TypeId,
+    ) bool {
+        if ti.cls == VC_ZST || ti.size == 0 {
+            return true;
+        }
+        let mut rm = b.module;
+        let mut rt = place_ty;
+        let _ = Lower::resolved(c, b.module, place_ty, &mut rm, &mut rt);
+        if ti.size == 16 && self.int128(c, rm, rt) {
+            let v = self.inst(O_VAARG, T_I128, 0, ap, VNONE, VNONE);
+            let _ = self.inst(O_STORE, T_NONE, log2(ti.align.min(16)) as u16, dst, v, 0);
+            return true;
+        }
+        let cc = tgt::callconv_of(Lower::p(c).build_target, Lower::p(c).arch).name;
+        let al = ti.align;
+        let mut lf = Vector::<(u32, u8)>::new();
+        if !self.leaves(c, rm, rt, 0, &mut lf, 0) {
+            return self.fail("va-arg-leaves");
+        }
+        let nl = lf.len() as u32;
+        if cc == "win64" {
+            if ti.size == 1 || ti.size == 2 || ti.size == 4 || ti.size == 8 {
+                let p = self.load(T_PTR, ap, 0, false);
+                let nxt = self.ptradd(p, VNONE, 0, 8);
+                self.store(nxt, ap, 0, false);
+                self.memcpy(dst, p, ti.size);
+                return true;
+            }
+            let src = self.inst(O_VAARG, T_PTR, 0, ap, VNONE, VNONE);
+            self.memcpy(dst, src, ti.size);
+            return true;
+        }
+        if cc == "wasm-c" {
+            if nl == 1 {
+                let a = al.max(4);
+                let step = ti.size + 3 & ~3u32;
+                let p0 = self.load(T_PTR, ap, 0, false);
+                let p = if a > 4 {
+                    self.align_ptr(p0, a)
+                } else {
+                    p0
+                };
+                let nxt = self.ptradd(p, VNONE, 0, step);
+                self.store(nxt, ap, 0, false);
+                self.memcpy(dst, p, ti.size);
+                return true;
+            }
+            let src = self.inst(O_VAARG, T_PTR, 0, ap, VNONE, VNONE);
+            self.memcpy(dst, src, ti.size);
+            return true;
+        }
+        if cc == "apple-aapcs64" || cc == "win-aapcs64" {
+            let (hfa_n, _) = self.va_hfa(&lf, ti.size);
+            if ti.size > 16 && hfa_n == 0 {
+                let src = self.inst(O_VAARG, T_PTR, 0, ap, VNONE, VNONE);
+                self.memcpy(dst, src, ti.size);
+                return true;
+            }
+            let a = al.max(8);
+            let step = ti.size + 7 & ~7u32;
+            let p0 = self.load(T_PTR, ap, 0, false);
+            let p = if a > 8 {
+                self.align_ptr(p0, a)
+            } else {
+                p0
+            };
+            let nxt = self.ptradd(p, VNONE, 0, step);
+            self.store(nxt, ap, 0, false);
+            self.memcpy(dst, p, ti.size);
+            return true;
+        }
+        if cc == "sysv" {
+            // System V AMD64: va_list = { gp_offset: u32 @0, fp_offset: u32 @4, overflow_arg_area: ptr @8, reg_save_area: ptr @16 }.
+            let step = ti.size + 7 & ~7u32;
+            let a = al.max(8);
+            let mut reg_ok = ti.size <= 16 && nl > 0;
+            let mut eb_any: [bool; 2] = [false; 2];
+            let mut eb_gp: [bool; 2] = [false; 2];
+            if reg_ok {
+                for k in 0..nl {
+                    let off = lf[k as usize].0;
+                    let mt = lf[k as usize].1;
+                    let mb = type_bytes(mt, self.pkg.ptr_bytes);
+                    let ma = type_align(mt, self.pkg.ptr_bytes);
+                    if ma > 1 && (off & ma - 1) != 0 || off + mb > 16 {
+                        reg_ok = false;
+                        break;
+                    }
+                    let e0 = (off / 8) as usize;
+                    let e1 = ((off + mb - 1) / 8) as usize;
+                    for eb in e0..e1 + 1 {
+                        eb_any[eb] = true;
+                        if mt != T_F32 && mt != T_F64 {
+                            eb_gp[eb] = true;
+                        }
+                    }
+                }
+            }
+            if !reg_ok {
+                let p0 = self.load(T_PTR, ap, 8, false);
+                let p = if a > 8 {
+                    self.align_ptr(p0, a)
+                } else {
+                    p0
+                };
+                let nxt = self.ptradd(p, VNONE, 0, step);
+                self.store(nxt, ap, 8, false);
+                self.memcpy(dst, p, ti.size);
+                return true;
+            }
+            let n_eb: usize = if ti.size > 8 {
+                2
+            } else {
+                1
+            };
+            let mut ngp: u32 = 0;
+            let mut nfp: u32 = 0;
+            for eb in 0..n_eb {
+                if eb_any[eb] && !eb_gp[eb] {
+                    nfp += 1;
+                } else {
+                    ngp += 1;
+                }
+            }
+            let mut cond = self.iconst(T_I8, 1);
+            let mut gp = VNONE;
+            let mut fp = VNONE;
+            if ngp > 0 {
+                gp = self.load(T_I32, ap, 0, false);
+                let lim = self.iconst(T_I32, 48 - ngp * 8);
+                cond = self.icmp(C_ULE, gp, lim);
+            }
+            if nfp > 0 {
+                fp = self.load(T_I32, ap, 4, false);
+                let lim = self.iconst(T_I32, 176 - nfp * 16);
+                let fc = self.icmp(C_ULE, fp, lim);
+                cond = if ngp > 0 {
+                    self.inst(O_AND, T_I8, 0, cond, fc, VNONE)
+                } else {
+                    fc
+                };
+            }
+            let reg_b = self.block();
+            let ovf_b = self.block();
+            let done_b = self.block();
+            let er = self.edge(reg_b, NONE, NONE);
+            let eo = self.edge(ovf_b, NONE, NONE);
+            let _ = self.inst(O_BR, T_NONE, 0, cond, er, eo);
+            self.b.begin(reg_b);
+            let rsa = self.load(T_PTR, ap, 16, false);
+            let mut cur_gp = gp;
+            let mut cur_fp = fp;
+            let c8 = self.iconst(T_I32, 8);
+            let c16 = self.iconst(T_I32, 16);
+            for eb in 0..n_eb {
+                let copy_sz = (ti.size - eb as u32 * 8).min(8);
+                let d_eb = if eb == 0 {
+                    dst
+                } else {
+                    self.ptradd(dst, VNONE, 0, 8)
+                };
+                if eb_any[eb] && !eb_gp[eb] {
+                    let off64 = self.inst(O_ZEXT, T_I64, 0, cur_fp, VNONE, VNONE);
+                    let src = self.ptradd(rsa, off64, 1, 0);
+                    self.memcpy(d_eb, src, copy_sz);
+                    cur_fp = self.inst(O_ADD, T_I32, 0, cur_fp, c16, VNONE);
+                } else {
+                    let off64 = self.inst(O_ZEXT, T_I64, 0, cur_gp, VNONE, VNONE);
+                    let src = self.ptradd(rsa, off64, 1, 0);
+                    self.memcpy(d_eb, src, copy_sz);
+                    cur_gp = self.inst(O_ADD, T_I32, 0, cur_gp, c8, VNONE);
+                }
+            }
+            if ngp > 0 {
+                self.store(cur_gp, ap, 0, false);
+            }
+            if nfp > 0 {
+                self.store(cur_fp, ap, 4, false);
+            }
+            let ed1 = self.edge(done_b, NONE, NONE);
+            let _ = self.inst(O_JMP, T_NONE, 0, ed1, VNONE, VNONE);
+            self.b.begin(ovf_b);
+            let p0 = self.load(T_PTR, ap, 8, false);
+            let p = if a > 8 {
+                self.align_ptr(p0, a)
+            } else {
+                p0
+            };
+            let nxt = self.ptradd(p, VNONE, 0, step);
+            self.store(nxt, ap, 8, false);
+            self.memcpy(dst, p, ti.size);
+            let ed2 = self.edge(done_b, NONE, NONE);
+            let _ = self.inst(O_JMP, T_NONE, 0, ed2, VNONE, VNONE);
+            self.b.begin(done_b);
+            return true;
+        }
+        if cc == "aapcs64" {
+            // Standard AAPCS64 (Linux): va_list = { __stack: ptr @0, __gr_top: ptr @8, __vr_top: ptr @16, __gr_offs: i32 @24, __vr_offs: i32 @28 }.
+            let (hfa_n, hfa_sz) = self.va_hfa(&lf, ti.size);
+            if ti.size > 16 && hfa_n == 0 {
+                let src = self.inst(O_VAARG, T_PTR, 0, ap, VNONE, VNONE);
+                self.memcpy(dst, src, ti.size);
+                return true;
+            }
+            let step = ti.size + 7 & ~7u32;
+            let a = al.max(8);
+            let zero = self.iconst(T_I32, 0);
+            let reg_b = self.block();
+            let stk_b = self.block();
+            let done_b = self.block();
+            if hfa_n > 0 {
+                let offs = self.load(T_I32, ap, 28, false);
+                let in_reg = self.icmp(C_SLT, offs, zero);
+                let inc = self.iconst(T_I32, hfa_n * 16);
+                let noffs = self.inst(O_ADD, T_I32, 0, offs, inc, VNONE);
+                let fits = self.icmp(C_SLE, noffs, zero);
+                let ok = self.inst(O_AND, T_I8, 0, in_reg, fits, VNONE);
+                let er = self.edge(reg_b, NONE, NONE);
+                let es = self.edge(stk_b, NONE, NONE);
+                let _ = self.inst(O_BR, T_NONE, 0, ok, er, es);
+                self.b.begin(reg_b);
+                self.store(noffs, ap, 28, false);
+                let vtop = self.load(T_PTR, ap, 16, false);
+                let o64 = self.inst(O_SEXT, T_I64, 0, offs, VNONE, VNONE);
+                let base = self.ptradd(vtop, o64, 1, 0);
+                for q in 0..hfa_n {
+                    let dq = if q == 0 {
+                        dst
+                    } else {
+                        self.ptradd(dst, VNONE, 0, q * hfa_sz)
+                    };
+                    let sq = if q == 0 {
+                        base
+                    } else {
+                        self.ptradd(base, VNONE, 0, q * 16)
+                    };
+                    self.memcpy(dq, sq, hfa_sz);
+                }
+                let ed1 = self.edge(done_b, NONE, NONE);
+                let _ = self.inst(O_JMP, T_NONE, 0, ed1, VNONE, VNONE);
+                self.b.begin(stk_b);
+                self.store(zero, ap, 28, false);
+            } else {
+                let offs0 = self.load(T_I32, ap, 24, false);
+                let in_reg = self.icmp(C_SLT, offs0, zero);
+                let offs = if al >= 16 {
+                    let c15 = self.iconst(T_I32, 15);
+                    let cm16 = self.iconst(T_I32, 0xFFFFFFF0u64);
+                    let sum = self.inst(O_ADD, T_I32, 0, offs0, c15, VNONE);
+                    self.inst(O_AND, T_I32, 0, sum, cm16, VNONE)
+                } else {
+                    offs0
+                };
+                let inc = self.iconst(T_I32, step);
+                let noffs = self.inst(O_ADD, T_I32, 0, offs, inc, VNONE);
+                let fits = self.icmp(C_SLE, noffs, zero);
+                let ok = self.inst(O_AND, T_I8, 0, in_reg, fits, VNONE);
+                let er = self.edge(reg_b, NONE, NONE);
+                let es = self.edge(stk_b, NONE, NONE);
+                let _ = self.inst(O_BR, T_NONE, 0, ok, er, es);
+                self.b.begin(reg_b);
+                self.store(noffs, ap, 24, false);
+                let gtop = self.load(T_PTR, ap, 8, false);
+                let o64 = self.inst(O_SEXT, T_I64, 0, offs, VNONE, VNONE);
+                let base = self.ptradd(gtop, o64, 1, 0);
+                self.memcpy(dst, base, ti.size);
+                let ed1 = self.edge(done_b, NONE, NONE);
+                let _ = self.inst(O_JMP, T_NONE, 0, ed1, VNONE, VNONE);
+                self.b.begin(stk_b);
+                self.store(zero, ap, 24, false);
+            }
+            let p0 = self.load(T_PTR, ap, 0, false);
+            let p = if a > 8 {
+                self.align_ptr(p0, a)
+            } else {
+                p0
+            };
+            let nxt = self.ptradd(p, VNONE, 0, step);
+            self.store(nxt, ap, 0, false);
+            self.memcpy(dst, p, ti.size);
+            let ed2 = self.edge(done_b, NONE, NONE);
+            let _ = self.inst(O_JMP, T_NONE, 0, ed2, VNONE, VNONE);
+            self.b.begin(done_b);
+            return true;
         }
         return self.fail("rvalue-memory");
     }
@@ -9174,7 +9593,10 @@ extend Lower {
                 } else {
                     b.place(op.data)
                 };
-                if op.kind == irc::OP_MOVE && pl.proj_len == 0 && self.li[pl.base as usize].kind == LK_MEM && !self.escaped[pl.base as usize] && pl.base >= b.returns + b.args {
+                if Lower::is_sysv_valist(c, b.module, aty) && op.kind != irc::OP_CONST {
+                    // On System V AMD64, `va_list` decays to a pointer to the caller's `struct __va_list_tag[1]`.
+                    v = self.operand_addr(c, b, opid, ti);
+                } else if op.kind == irc::OP_MOVE && pl.proj_len == 0 && self.li[pl.base as usize].kind == LK_MEM && !self.escaped[pl.base as usize] && pl.base >= b.returns + b.args {
                     v = self.li[pl.base as usize].addr;
                 } else {
                     v = self.new_slot(ti);
@@ -14778,8 +15200,8 @@ extend Lower {
             let pid = a.list(f.params)[k as usize];
             let pt = a.type_of(a.at_const(pid).as_data.parameter.ty);
             let mut ti = TyI { cls: 0 };
-            if Lower::is_array(c, m, pt) {
-                // An array parameter is a pointer to the caller's array (`param_sig`).
+            if Lower::is_array(c, m, pt) || Lower::is_sysv_valist(c, m, pt) {
+                // An array parameter (or SysV `va_list`) is a pointer to the caller's storage (`param_sig`).
                 let pb = self.pkg.ptr_bytes;
                 ti = TyI { cls: VC_SCALAR, mty: T_PTR, size: pb, align: pb };
             } else {

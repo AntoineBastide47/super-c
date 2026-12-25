@@ -666,6 +666,56 @@ pub(package) const fn libm1(name: str, x: f64) DblRes {
     return DblRes { ok: true, v: v };
 }
 
+const fn ieee_fminmax(x: f64, y: f64, is_min: bool) f64 {
+    if x != x && y != y {
+        return f64_from_bits(x.to_bits() | 1u64 << 51);
+    }
+    if x != x {
+        return y;
+    }
+    if y != y {
+        return x;
+    }
+    if x == 0.0 && y == 0.0 {
+        let xn = x.to_bits() >> 63 != 0;
+        return if is_min {
+            pick(xn, x, y)
+        } else {
+            pick(xn, y, x)
+        };
+    }
+    return if is_min {
+        pick(x < y, x, y)
+    } else {
+        pick(x > y, x, y)
+    };
+}
+
+const fn ieee_fminmaxf(x: f32, y: f32, is_min: bool) f32 {
+    if x != x && y != y {
+        return f32_from_bits(x.to_bits() | 1u32 << 22);
+    }
+    if x != x {
+        return y;
+    }
+    if y != y {
+        return x;
+    }
+    if x == 0.0f32 && y == 0.0f32 {
+        let xn = x.to_bits() >> 31 != 0;
+        return if is_min {
+            pick(xn, x, y)
+        } else {
+            pick(xn, y, x)
+        };
+    }
+    return if is_min {
+        pick(x < y, x, y)
+    } else {
+        pick(x > y, x, y)
+    };
+}
+
 pub(package) const fn libm2(name: str, x: f64, y: f64) DblRes {
     let k = libm_idx(LIBM2_NAMES[0..7], name);
     if k < 0 {
@@ -677,8 +727,8 @@ pub(package) const fn libm2(name: str, x: f64, y: f64) DblRes {
         2 => math::atan2(x, y),
         3 => math::fmod(x, y),
         4 => math::copysign(x, y),
-        5 => math::fmin(x, y),
-        _ => math::fmax(x, y),
+        5 => ieee_fminmax(x, y, true),
+        _ => ieee_fminmax(x, y, false),
     };
     return DblRes { ok: true, v: v };
 }
@@ -733,8 +783,8 @@ pub(package) const fn libm2f(name: str, x: f32, y: f32) DblRes {
         2 => math::atan2f(x, y),
         3 => math::fmodf(x, y),
         4 => math::copysignf(x, y),
-        5 => math::fminf(x, y),
-        _ => math::fmaxf(x, y),
+        5 => ieee_fminmaxf(x, y, true),
+        _ => ieee_fminmaxf(x, y, false),
     };
     return DblRes { ok: true, v: v };
 }
@@ -8867,6 +8917,9 @@ extend Interp {
             let mut j: u64 = 0;
             for i in 0..n {
                 let ln = self.vlane(x0, i, em, et);
+                if ln.kind == IV_NONE {
+                    return self.bail();
+                }
                 if self.pa_on && fl && ln.f != ln.f {
                     return self.bail(); // a NaN's bits: `repun`
                 }
@@ -8905,6 +8958,13 @@ extend Interp {
             };
             let a = self.vlane(pick(second, x1, v0), li, em, et);
             let cv = pick(x1.kind == IV_OBJ, self.vlane(x1, i, em, et), x1);
+            let need_cv = c != ir::SIMD_IOTA && c != ir::SIMD_CONCAT && c != ir::SIMD_LOW_HALF && c != ir::SIMD_HIGH_HALF && c != ir::SIMD_CAST_CHANGED && (c != 255u8 || rv.kind == ir::RV_BINARY);
+            if c != ir::SIMD_IOTA && a.kind == IV_NONE || need_cv && x1.kind == IV_OBJ && cv.kind == IV_NONE {
+                return self.bail();
+            }
+            if c == 255u8 && rv.kind == ir::RV_BINARY && cv.kind == IV_NONE {
+                return self.bail();
+            }
             let mut r = a;
             if c == 255u8 && rv.kind == ir::RV_CAST {
                 r = self.cast(a, rem, ret);
@@ -8930,25 +8990,51 @@ extend Interp {
             } else if c == ir::SIMD_IOTA {
                 r = pick(fl, iv_float(rem, ret, i as f64), iv_int(rem, ret, i as i64));
             } else if c >= ir::SIMD_CMP_EQ && c <= ir::SIMD_CMP_GE {
+                if cv.kind == IV_NONE {
+                    return self.bail();
+                }
                 r = self.binary(a, cv, CMP_TOKS[(c - ir::SIMD_CMP_EQ) as usize] as u8, tm, TYPE_NONE);
             } else if c == ir::SIMD_CHOOSE {
-                r = pick((x0.i as u64 >> i & 1) != 0, a, self.vlane(x2, i, em, et));
+                let alt = self.vlane(x2, i, em, et);
+                if x0.kind != IV_INT || alt.kind == IV_NONE {
+                    return self.bail();
+                }
+                r = pick((x0.i as u64 >> i & 1) != 0, a, alt);
             } else if c == ir::SIMD_LOW_HALF || c == ir::SIMD_HIGH_HALF || c == ir::SIMD_CONCAT {
                 // `a` is the lane already.
             } else if c == ir::SIMD_CAST_CHANGED {
-                r = iv_bool(tm, TYPE_NONE, self.lane_changed(a, bt, self.vlane(x1, i, om, ot), obt));
+                let ov = self.vlane(x1, i, om, ot);
+                if ov.kind == IV_NONE {
+                    return self.bail();
+                }
+                r = iv_bool(tm, TYPE_NONE, self.lane_changed(a, bt, ov, obt));
             } else if fl && c >= ir::SIMD_MIN && c <= ir::SIMD_MAX && a.f != a.f && cv.f != cv.f {
+                if cv.kind == IV_NONE {
+                    return self.bail();
+                }
                 // `min_num`, `max_num` of two NaNs: `a` with its quiet bit set (IEEE 754 minimumNumber).
                 let q = pick(bt == BuiltinType::BT_F32, 1u64 << 22, 1u64 << 51);
                 r = Interp::bits_lane(Interp::lane_bits(a, bt, pw) | q, bt, rem, ret, pw);
-            } else if fl && c >= ir::SIMD_MIN && c <= ir::SIMD_MAX || fl && (c == ir::SIMD_MINIMUM || c == ir::SIMD_MAXIMUM) {
+            } else if fl && (c == ir::SIMD_MINIMUM || c == ir::SIMD_MAXIMUM) {
+                if cv.kind == IV_NONE {
+                    return self.bail();
+                }
+                // IEEE 754-2019 minimum/maximum: propagate NaN and quiet signaling NaN.
+                r = pick(Interp::fminmax(a.f, cv.f, c == ir::SIMD_MINIMUM, true), a, cv);
+                if r.f != r.f {
+                    let q = pick(bt == BuiltinType::BT_F32, 1u64 << 22, 1u64 << 51);
+                    r = Interp::bits_lane(Interp::lane_bits(r, bt, pw) | q, bt, rem, ret, pw);
+                }
+            } else if fl && c >= ir::SIMD_MIN && c <= ir::SIMD_MAX {
+                if cv.kind == IV_NONE {
+                    return self.bail();
+                }
                 // The chosen operand itself, its NaN bits included, as the C picks it.
-                r = pick(
-                    Interp::fminmax(a.f, cv.f, c == ir::SIMD_MIN || c == ir::SIMD_MINIMUM, c >= ir::SIMD_MINIMUM),
-                    a,
-                    cv,
-                );
+                r = pick(Interp::fminmax(a.f, cv.f, c == ir::SIMD_MIN, false), a, cv);
             } else if fl && (c == ir::SIMD_ABS || c == ir::SIMD_COPYSIGN) {
+                if c == ir::SIMD_COPYSIGN && cv.kind == IV_NONE {
+                    return self.bail();
+                }
                 if self.pa_on && c == ir::SIMD_COPYSIGN && cv.f != cv.f {
                     return self.bail(); // a NaN's sign: `repun`
                 }
@@ -8958,7 +9044,11 @@ extend Interp {
                     return self.bail(); // a NaN's sign: `repun`
                 }
                 let mut bit = none();
-                let fv = self.lane_float(c, a.f, cv.f, self.vlane(x2, i, em, et).f, bt, &mut bit);
+                let x2l = self.vlane(x2, i, em, et);
+                if x2.kind == IV_OBJ && x2l.kind == IV_NONE {
+                    return self.bail();
+                }
+                let fv = self.lane_float(c, a.f, cv.f, x2l.f, bt, &mut bit);
                 r = pick(mask, bit, iv_float(rem, ret, Interp::fround(fv, bt)));
             } else {
                 r = self.lane_simd_int(c, a.i, cv.i, bt, rbt, i, rem, ret);

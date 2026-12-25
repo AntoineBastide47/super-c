@@ -3,12 +3,13 @@
 // returns predictable bytes. Unstable, internal to std and the compiler.
 import std::platform::error;
 
-@platform(linux | android)
+@platform(linux)
 extern "C" "sys/random.h" {
     fn getrandom(buf: *mut void, n: usize, flags: u32) isize;
 }
 
-@platform(macos | ios)
+// Bionic exposes `arc4random_buf` on every Android API level (whereas `getrandom` is API 28+).
+@platform(macos | ios | android)
 extern "C" {
     fn arc4random_buf(buf: *mut void, n: usize);
 }
@@ -30,10 +31,10 @@ extern "C" "wasi/api.h" {
     fn wasi_random_get(buf: *mut u8, n: usize) u16;
 }
 
-/// Fill all of `buf` with bytes of the operating system's cryptographic generator: `getrandom` (Linux,
-/// Android), `arc4random_buf` (macOS, iOS), `BCryptGenRandom` (Windows) or WASI `random_get`. On error the
+/// Fill all of `buf` with bytes of the operating system's cryptographic generator: `getrandom` (Linux),
+/// `arc4random_buf` (macOS, iOS, Android), `BCryptGenRandom` (Windows) or WASI `random_get`. On error the
 /// contents of `buf` are unspecified and must not be used.
-@platform(linux | android)
+@platform(linux)
 pub fn fill(buf: []mut u8) Result<Unit, IoError>
     panics if false
 {
@@ -59,10 +60,10 @@ pub fn fill(buf: []mut u8) Result<Unit, IoError>
     }
     return Ok(Unit {});
 }
-/// Fill all of `buf` with bytes of the operating system's cryptographic generator: `getrandom` (Linux,
-/// Android), `arc4random_buf` (macOS, iOS), `BCryptGenRandom` (Windows) or WASI `random_get`. On error the
+/// Fill all of `buf` with bytes of the operating system's cryptographic generator: `getrandom` (Linux),
+/// `arc4random_buf` (macOS, iOS, Android), `BCryptGenRandom` (Windows) or WASI `random_get`. On error the
 /// contents of `buf` are unspecified and must not be used.
-@platform(macos | ios)
+@platform(macos | ios | android)
 pub fn fill(buf: []mut u8) Result<Unit, IoError>
     panics if false
 {

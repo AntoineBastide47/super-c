@@ -131,7 +131,7 @@ extend Hash128 as Hasher {
 // The hashes below take every field of these records: a field added to one is added there. A body's size
 // is a 64-bit host's (its tables hold pointers).
 static_assert(sizeof(Sym) == 64, "sym_hash hashes every field of a symbol");
-static_assert(sizeof(usize) != 8 || sizeof(Body) == 536, "body_hash hashes every field of a body");
+static_assert(sizeof(usize) != 8 || sizeof(Body) == 544, "body_hash hashes every field of a body");
 static_assert(sizeof(DataDef) == 24, "data_hash hashes every field of a data definition");
 static_assert(sizeof(Reloc) == 16, "data_hash hashes every field of a relocation");
 static_assert(sizeof(Slot) == 8, "body_hash hashes every field of a slot");
@@ -249,6 +249,7 @@ pub(package) fn body_hash(h: &mut Hash128, pk: &Package, b: &Body, facts: bool, 
     h.u32s(b.refs.as_ptr(), b.refs.len());
     h.u64s(&b.owned);
     h.w(b.bools);
+    h.w(b.sec_params);
     h.u64s(&b.ranges);
     h.u64s(&b.rels);
     h.u64s(&b.field_ranges);

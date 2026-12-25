@@ -18975,10 +18975,10 @@ int back(i128 x) { return (s5(1, 2, 3, 4, 5, x) == x * 2 + 15) | (s9(1, 2, 3, 4,
 typedef u128 (*f9)(i64, i64, i64, i64, i64, i64, i64, i64, int, u128);
 u128 via9(f9 f, u128 x) { return f(1, 2, 3, 4, 5, 6, 7, 8, 9, x); }
 f9 get_c9(void) { return c9; }
-typedef struct { unsigned long long lo, hi; } w2;
-i64 wa(i64 a, w2 w) { return a + (i64)w.lo * 3 + (i64)w.hi * 5; }
-i64 wb(i64 a, i64 b, i64 c, i64 d, i64 e, i64 f, i64 g, w2 w) { return a + b + c + d + e + f + g + (i64)w.lo * 3 + (i64)w.hi * 5; }
-w2 wmk(i64 a) { w2 r = { (unsigned long long)a, (unsigned long long)a * 2 }; return r; }
+typedef struct { i128 x; } w2;
+i64 wa(i64 a, w2 w) { return a + (i64)(unsigned long long)w.x * 3 + (i64)(unsigned long long)((u128)w.x >> 64) * 5; }
+i64 wb(i64 a, i64 b, i64 c, i64 d, i64 e, i64 f, i64 g, w2 w) { return a + b + c + d + e + f + g + (i64)(unsigned long long)w.x * 3 + (i64)(unsigned long long)((u128)w.x >> 64) * 5; }
+w2 wmk(i64 a) { w2 r = { (i128)((u128)(unsigned long long)a | (u128)(unsigned long long)(a * 2) << 64) }; return r; }
 )",
     );
     assert(p.c_lib("h", "h.c"), "the C library builds");
@@ -18999,7 +18999,7 @@ extern "C" {{
     fn wmk(a: i64) W;
 }}
 
-// A struct of one `i128` passes as C's struct of its two words, not as its `__int128`.
+// A struct of one `i128` passes as C's `struct { __int128 x; }` (16-byte aligned).
 struct W {{
     x: i128,
 }}
@@ -19032,8 +19032,8 @@ fn main() i32 {{
     // pointer, and the program calls a C function through one (16).
     let f = unsafe get_c9();
     let mut bad = (unsafe via9(s9, u) != u - 18) as i32 * 4 + (unsafe via9(n9, u) != u - 18) as i32 * 8 + (f(1, 2, 3, 4, 5, 6, 7, 8, 9, u) != u - 18) as i32 * 16;
-    // A struct of one `i128` after an odd count of words (AAPCS64's next register, not an even pair), on the
-    // stack after a word (8 bytes on, not 16), and returned (Microsoft x64's memory, not xmm0): 32, 64, 128.
+    // A struct of one `i128` after an odd count of words (AAPCS64 even register pair), on the stack
+    // (16-byte aligned), and returned (Microsoft x64's memory, not xmm0): 32, 64, 128.
     let w = W {{ x: 7i128 << 64 | 11 }};
     bad += (unsafe wa(1, w) != 1 + 33 + 35) as i32 * 32 + (unsafe wb(1, 2, 3, 4, 5, 6, 7, w) != 28 + 33 + 35) as i32 * 64;
     bad += (unsafe wmk(9).x != (18i128 << 64 | 9)) as i32 * 128;

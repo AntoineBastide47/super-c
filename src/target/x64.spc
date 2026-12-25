@@ -956,6 +956,18 @@ extend Code {
         }
     }
 
+    /// `dst` = the `sz` (1 or 2) bytes at `m`, sign-extended to 32 bits (zero-extending the upper 32 bits).
+    pub(package) fn load_sx32(self: &mut Self, sz: u32, dst: u8, m: Mem) {
+        let at = self.len();
+        self.wgp(dst);
+        self.rm_raw(0, ast::pick(sz == 1, 0x0FBEu32, 0x0FBF), false, dst, m, false);
+        if self.rec_ops {
+            let is_sp = m.base == RSP && m.index == NOREG;
+            let fl = ast::pick(is_sp, XOP_SP_LD | XOP_SX, 0u16);
+            self.rec_push(at, mem_rd(m), gbit(dst), 0, m.disp, fl, dst, 0xFF, sz as u8);
+        }
+    }
+
     /// The low `sz` bytes of `src` to `m`.
     pub(package) fn store(self: &mut Self, sz: u32, src: u8, m: Mem) {
         let at = self.len();

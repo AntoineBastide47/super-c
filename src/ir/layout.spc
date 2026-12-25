@@ -1428,6 +1428,23 @@ extend Svc {
         if !ok {
             return Layout { ok: false, unbound: acc.unbound, big: acc.big };
         }
+        // `std::int::Int<128>` and `UInt<128>` match C's `__int128` 16-byte natural alignment.
+        if !acc.packed && env != null {
+            let ev = unsafe &*env;
+            if ev.n == 1 {
+                let pth = self.p().modules.at(dm as usize).path.as_str();
+                if pth == "__std::int" || pth == "std::int" {
+                    let sp = ast.at_const(ast.ext_name(dn)).as_data.name.text;
+                    let nm = self.p().modules.at(dm as usize).source.as_str().slice(sp.start as usize, sp.end as usize);
+                    if nm == "Int" || nm == "UInt" {
+                        let mut bits = i128::zero();
+                        if self.cval_of(ev.argm, ev.args[0], ev.penv, depth + 1, &mut bits) && len_count(bits) == 128 && acc.align < 16 {
+                            acc.align = 16;
+                        }
+                    }
+                }
+            }
+        }
         if let Some(al) = ast.attr_ref(dn, AttrKind::ATTR_ALIGN) {
             let mut v = al.arg as u64;
             if al.expr {

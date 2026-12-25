@@ -64,7 +64,7 @@ extern "C" "sys/stat.h" {
         pub st_qspare: [i64; 2],
     }
 }
-@platform(linux | android)
+@platform(linux)
 @arch(x86_64)
 extern "C" "sys/stat.h" {
     struct stat {
@@ -87,7 +87,30 @@ extern "C" "sys/stat.h" {
         pub reserved: [i64; 3],
     }
 }
-@platform(linux | android)
+@platform(android)
+@arch(x86_64)
+extern "C" "sys/stat.h" {
+    struct stat {
+        pub st_dev: u64,
+        pub st_ino: u64,
+        pub st_nlink: u64,
+        pub st_mode: u32,
+        pub st_uid: u32,
+        pub st_gid: u32,
+        @import("__pad0")
+        pub pad0: u32,
+        pub st_rdev: u64,
+        pub st_size: i64,
+        pub st_blksize: i64,
+        pub st_blocks: i64,
+        pub st_atim: timespec,
+        pub st_mtim: timespec,
+        pub st_ctim: timespec,
+        @import("__pad3")
+        pub pad3: [i64; 3],
+    }
+}
+@platform(linux)
 @arch(aarch64)
 extern "C" "sys/stat.h" {
     struct stat {
@@ -110,6 +133,33 @@ extern "C" "sys/stat.h" {
         pub st_ctim: timespec,
         @import("__glibc_reserved")
         pub reserved: [i32; 2],
+    }
+}
+@platform(android)
+@arch(aarch64)
+extern "C" "sys/stat.h" {
+    struct stat {
+        pub st_dev: u64,
+        pub st_ino: u64,
+        pub st_mode: u32,
+        pub st_nlink: u32,
+        pub st_uid: u32,
+        pub st_gid: u32,
+        pub st_rdev: u64,
+        @import("__pad1")
+        pub pad1: u64,
+        pub st_size: i64,
+        pub st_blksize: i32,
+        @import("__pad2")
+        pub pad2: i32,
+        pub st_blocks: i64,
+        pub st_atim: timespec,
+        pub st_mtim: timespec,
+        pub st_ctim: timespec,
+        @import("__unused4")
+        pub unused4: u32,
+        @import("__unused5")
+        pub unused5: u32,
     }
 }
 @platform(wasm)

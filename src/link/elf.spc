@@ -56,8 +56,13 @@ const SHT_GNU_VERSYM: u32 = 0x6FFFFFFF;
 const SHF_LINK_ORDER: u64 = 0x80;
 
 const SHN_UNDEF: u32 = 0;
-const SHN_ABS: u32 = 0xFFF1;
-const SHN_COMMON: u32 = 0xFFF2;
+const SHN_LORESERVE: u32 = 0xFF00;
+const SHN_ABS_RAW: u32 = 0xFFF1;
+const SHN_COMMON_RAW: u32 = 0xFFF2;
+const SHN_XINDEX: u32 = 0xFFFF;
+const SHN_SPECIAL: u32 = 0xFFFF0000;
+const SHN_ABS: u32 = SHN_SPECIAL | SHN_ABS_RAW;
+const SHN_COMMON: u32 = SHN_SPECIAL | SHN_COMMON_RAW;
 
 const STB_LOCAL: u8 = 0;
 const STB_GLOBAL: u8 = 1;
@@ -115,8 +120,11 @@ const X_GLOB_DAT: u32 = 6;
 const X_RELATIVE: u32 = 8;
 const X_GOTPCREL: u32 = 9;
 const X_32S: u32 = 11;
-const X_PC64: u32 = 24;
+const X_DTPOFF64: u32 = 17;
 const X_TPOFF64: u32 = 18;
+const X_TLSLD: u32 = 20;
+const X_DTPOFF32: u32 = 21;
+const X_PC64: u32 = 24;
 
 // arm64 relocation types.
 const A_PREL64: u32 = 260;
@@ -225,6 +233,7 @@ struct GSym {
     pub(package) used: bool, // a kept relocation refers to it
     pub(package) strong: bool, // an object references it with a global (not weak) undefined symbol
     pub(package) func: bool,
+    pub(package) tls: bool,
 }
 
 extend GSym as lu::LinkGlobal {
@@ -244,6 +253,7 @@ extend GSym as lu::LinkGlobal {
             used: false,
             strong: false,
             func: false,
+            tls: false,
         };
     }
 }
@@ -284,6 +294,12 @@ struct DRel {
     pub(package) addend: i64,
 }
 
+// A TLS initial-exec GOT slot: target key (`tls_key`) and addend.
+struct TlsSlot {
+    pub(package) key: u64,
+    pub(package) addend: i64,
+}
+
 extend IFile as Copy {}
 extend ISec as Copy {}
 extend EhRec as Copy {}
@@ -291,6 +307,7 @@ extend ISym as Copy {}
 extend GSym as Copy {}
 extend OSec as Copy {}
 extend DRel as Copy {}
+extend TlsSlot as Copy {}
 
 struct L {
     pub(package) a64: bool,
@@ -322,8 +339,8 @@ struct L {
     pub(package) shared: bool, // a shared library: no entry, exported symbols, thread-locals as initial-exec
     pub(package) lgot: Vector<u32>, // the GOT slots of local symbols (after `got`): their input symbols
     pub(package) lgot_slot: Map<u32, u32>, // input symbol -> its `lgot` slot
-    pub(package) tls_keys: Vector<u64>, // a shared library's thread-local GOT slots (after `lgot`): their symbols
-    pub(package) tls_slot: Map<u64, u32>, // symbol key (`tls_key`) -> slot
+    pub(package) tls_keys: Vector<TlsSlot>, // initial-exec thread-local GOT slots (after `lgot`)
+    pub(package) tls_slot: Map<u64, u32>, // zero-addend symbol key (`tls_key`) -> slot
     pub(package) seq: Vector<u32>, // the input sections in the order the layout places them (`code_order`)
     pub(package) err: String,
 }
@@ -461,11 +478,22 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
     l.paths.push(String::from_str(path));
     let fi = l.files.len() as u32;
     let shoff = at + lu::r64(b, at + 0x28) as usize;
-    let shnum = lu::r16(b, at + 0x3C) as usize;
-    let shstr = lu::r16(b, at + 0x3E) as usize;
+    let raw_shnum = lu::r16(b, at + 0x3C) as usize;
+    let shnum = if raw_shnum == 0 {
+        lu::r64(b, shoff + 32) as usize
+    } else {
+        raw_shnum
+    };
+    let raw_shstr = lu::r16(b, at + 0x3E) as usize;
+    let shstr = if raw_shstr == SHN_XINDEX as usize {
+        lu::r32(b, shoff + 40) as usize
+    } else {
+        raw_shstr
+    };
     let strs_at = at + lu::r64(b, shoff + 64 * shstr + 24) as usize;
     let sec0 = l.secs.len() as u32;
     let mut symtab: usize = 0;
+    let mut symtab_shndx: usize = 0;
     for k in 0..shnum {
         let h = shoff + 64 * k;
         let ty = lu::r32(b, h + 4);
@@ -491,6 +519,8 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
         );
         if ty == SHT_SYMTAB {
             symtab = h;
+        } else if ty == SHT_SYMTAB_SHNDX {
+            symtab_shndx = h;
         }
     }
     // Each relocation section to the section it applies to.
@@ -508,14 +538,23 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
         let n = lu::r64(b, symtab + 32) as usize / 24;
         let strh = shoff + 64 * lu::r32(b, symtab + 40) as usize;
         let st = at + lu::r64(b, strh + 24) as usize;
+        let xoff = ast::pick(symtab_shndx != 0, at + lu::r64(b, symtab_shndx + 24) as usize, 0usize);
         for k in 0..n {
             let e = so + 24 * k;
+            let raw_sh = lu::r16(b, e + 6);
+            let sh = if raw_sh == SHN_XINDEX && symtab_shndx != 0 {
+                lu::r32(b, xoff + 4 * k)
+            } else if raw_sh >= SHN_LORESERVE {
+                SHN_SPECIAL | raw_sh
+            } else {
+                raw_sh
+            };
             l.syms.push(
                 ISym {
                     name: l.st.names.intern(lu::cstr(b[st..b.len()], lu::r32(b, e) as usize)),
                     info: b[e + 4],
                     other: b[e + 5],
-                    shndx: lu::r16(b, e + 6),
+                    shndx: sh,
                     value: lu::r64(b, e + 8),
                     size: lu::r64(b, e + 16),
                     file: fi,
@@ -550,6 +589,7 @@ fn resolve_objects(l: &mut L, from: usize) bool {
             let mut gy = l.st.gs[g as usize];
             if y.shndx == SHN_UNDEF {
                 gy.strong = gy.strong || bind_of(y) == STB_GLOBAL;
+                gy.tls = gy.tls || type_of(y) == STT_TLS;
                 l.st.gs[g as usize] = gy;
                 continue;
             }
@@ -579,6 +619,7 @@ fn resolve_objects(l: &mut L, from: usize) bool {
             gy.kind = lu::G_DEF;
             gy.sym = k;
             gy.func = type_of(y) == STT_FUNC;
+            gy.tls = type_of(y) == STT_TLS;
             l.st.gs[g as usize] = gy;
         }
     }
@@ -873,6 +914,7 @@ fn load_so(l: &mut L, path: str) bool {
         y.lib = lib;
         y.ver = ver;
         y.func = (b[e + 4] & 15) == STT_FUNC || (b[e + 4] & 15) == STT_GNU_IFUNC;
+        y.tls = (b[e + 4] & 15) == STT_TLS;
     }
     return true;
 }
@@ -951,7 +993,7 @@ const fn alloc(s: ISec) bool {
 // Whether input section `s` is kept at all: loaded (and reached, under garbage collection), or debug
 // information.
 const fn kept(l: &L, s: ISec) bool {
-    if s.ty == SHT_RELA || s.ty == SHT_SYMTAB || s.ty == SHT_STRTAB || s.ty == SHT_GROUP || s.ty == 0 {
+    if s.ty == SHT_RELA || s.ty == SHT_SYMTAB || s.ty == SHT_SYMTAB_SHNDX || s.ty == SHT_STRTAB || s.ty == SHT_GROUP || s.ty == 0 {
         return false;
     }
     return alloc(s) && s.live || l.sn.spell(s.name).starts_with(".debug_");
@@ -1242,7 +1284,7 @@ const fn def_section(l: &L, k: u32) u32 {
         d = l.st.gs[g as usize].sym;
     }
     let y = l.syms[d as usize];
-    if y.shndx == SHN_UNDEF || y.shndx >= 0xFF00 {
+    if y.shndx == SHN_UNDEF || y.shndx >= SHN_SPECIAL {
         return lu::NONE;
     }
     return l.files[y.file as usize].sec0 + y.shndx;
@@ -1396,6 +1438,14 @@ fn mark_used(l: &mut L, b: []u8) {
                 if r.ty == R_X86_64_TLSGD {
                     // data16 lea x@tlsgd(%rip), %rdi; data16 data16 rex.W call __tls_get_addr@PLT (+8).
                     skip_rel(l, s as u32, r.off + 8);
+                } else if r.ty == X_TLSLD && !l.shared {
+                    // lea x@tlsld(%rip), %rdi; call __tls_get_addr@PLT (+5) or call *__tls_get_addr@GOTPCREL (+6).
+                    let p = sc.off + r.off as usize + 4;
+                    if p + 2 <= b.len() && (b[p] == 0xFF && b[p + 1] == 0x15 || b[p] == 0x67 && b[p + 1] == 0xE8) {
+                        skip_rel(l, s as u32, r.off + 6);
+                    } else if p < b.len() && b[p] == 0xE8 {
+                        skip_rel(l, s as u32, r.off + 5);
+                    }
                 }
             }
         }
@@ -1438,9 +1488,27 @@ fn scan(l: &mut L, b: []u8, lsm: u32) bool {
             }
             let k = f.sym0 + r.sym;
             let g = gof(l, k);
-            if g == lu::NONE && tls_ie(l, r.ty) {
-                tls_slot(l, g, k);
+            if tls_desc_nop(l, r.ty) {
                 continue;
+            }
+            if tls_uses_ie(l, g, r.ty) {
+                let add = ast::pick(!l.a64 && r.ty == R_X86_64_TLSGD, r.addend + 4, r.addend);
+                tls_slot(l, g, k, add);
+                continue;
+            }
+            if !l.a64 && r.ty == X_TLSLD && l.shared {
+                l.err.format_into(
+                    "'{}': x86-64 local-dynamic TLS (TLSLD) is not supported in a shared library",
+                    l.paths[f.path as usize].as_str(),
+                );
+                return false;
+            }
+            if !l.a64 && r.ty == R_X86_64_TPOFF32 && l.shared {
+                l.err.format_into(
+                    "'{}': a local-exec thread-local access in a shared library",
+                    l.paths[f.path as usize].as_str(),
+                );
+                return false;
             }
             let op = if r.off >= 2 {
                 b[sc.off + r.off as usize - 2] as u16 << 8 | b[sc.off + r.off as usize - 1] as u16
@@ -1452,7 +1520,15 @@ fn scan(l: &mut L, b: []u8, lsm: u32) bool {
             }
             let abs64 = r.ty == R_X86_64_64 && !l.a64 || r.ty == R_AARCH64_ABS64 && l.a64;
             if g == lu::NONE {
-                if alloc(sc) && (sc.flags & SHF_WRITE) != 0 && abs64 {
+                if alloc(sc) && abs64 {
+                    if (sc.flags & SHF_WRITE) == 0 {
+                        l.err.format_into(
+                            "'{}': an absolute address in read-only section {}",
+                            l.paths[f.path as usize].as_str(),
+                            l.sn.spell(sc.name),
+                        );
+                        return false;
+                    }
                     l.drels.push(DRel { at: 0, ty: 0, sym: 0, addend: 0 });
                 } else if is_got(l, r.ty) && l.lgot_slot.get(&k).is_none() {
                     let n = l.lgot.len() as u32;
@@ -1462,9 +1538,8 @@ fn scan(l: &mut L, b: []u8, lsm: u32) bool {
                 continue;
             }
             let shared = l.st.gs[g as usize].kind == lu::G_IMPORT;
-            if tls_ie(l, r.ty) {
-                tls_slot(l, g, k);
-            } else if is_got(l, r.ty) {
+            let undef_weak = l.st.gs[g as usize].kind == lu::G_UNDEF;
+            if is_got(l, r.ty) {
                 need_got(l, g);
             } else if call_rel(l, r.ty) && shared {
                 if l.st.gs[g as usize].plt == lu::NONE {
@@ -1481,7 +1556,9 @@ fn scan(l: &mut L, b: []u8, lsm: u32) bool {
                     );
                     return false;
                 }
-                l.drels.push(DRel { at: 0, ty: 0, sym: 0, addend: 0 });
+                if !undef_weak {
+                    l.drels.push(DRel { at: 0, ty: 0, sym: 0, addend: 0 });
+                }
             } else if shared && alloc(sc) {
                 l.err.format_into(
                     "'{}': relocation type {} to '{}', which a library defines",
@@ -1509,9 +1586,19 @@ fn scan(l: &mut L, b: []u8, lsm: u32) bool {
     return true;
 }
 
-// Whether relocation `ty` starts a thread-local sequence a shared library relaxes to initial-exec.
-const fn tls_ie(l: &L, ty: u32) bool {
-    return l.shared && (ty == R_X86_64_TLSGD && !l.a64 || (ty == R_AARCH64_TLSDESC_ADR_PAGE21 || ty == A_TLSIE_ADR_GOTTPREL_PAGE21) && l.a64);
+// Whether arm64 relocation `ty` is a TLSDESC instruction always relaxed to NOP.
+const fn tls_desc_nop(l: &L, ty: u32) bool {
+    return l.a64 && (ty == R_AARCH64_TLSDESC_ADD_LO12 || ty == R_AARCH64_TLSDESC_CALL);
+}
+
+// Whether relocation `ty` against global `g` uses an initial-exec TLS GOT slot (in a shared library
+// or for an external `G_IMPORT` TLS symbol in a PIE executable).
+const fn tls_uses_ie(l: &L, g: u32, ty: u32) bool {
+    let ie = l.shared || g != lu::NONE && l.st.gs[g as usize].kind == lu::G_IMPORT;
+    if !ie {
+        return false;
+    }
+    return !l.a64 && ty == R_X86_64_TLSGD || l.a64 && (ty == R_AARCH64_TLSDESC_ADR_PAGE21 || ty == R_AARCH64_TLSDESC_LD64_LO12 || ty == A_TLSIE_ADR_GOTTPREL_PAGE21 || ty == A_TLSIE_LD64_GOTTPREL_LO12_NC);
 }
 
 // The key of thread-local symbol `k` (global `g`, or NONE for a local one).
@@ -1519,18 +1606,38 @@ const fn tls_key(g: u32, k: u32) u64 {
     return ast::pick(g != lu::NONE, 1u64 << 63 | g as u64, k);
 }
 
-fn tls_slot(l: &mut L, g: u32, k: u32) {
+fn tls_slot(l: &mut L, g: u32, k: u32, addend: i64) {
     let key = tls_key(g, k);
-    if l.tls_slot.get(&key).is_none() {
-        let n = l.tls_keys.len() as u32;
-        let _ = l.tls_slot.insert(key, n);
-        l.tls_keys.push(key);
+    if addend == 0 {
+        if l.tls_slot.get(&key).is_none() {
+            let n = l.tls_keys.len() as u32;
+            let _ = l.tls_slot.insert(key, n);
+            l.tls_keys.push(TlsSlot { key: key, addend: 0 });
+        }
+        return;
     }
+    for i in 0..l.tls_keys.len() {
+        if l.tls_keys[i].key == key && l.tls_keys[i].addend == addend {
+            return;
+        }
+    }
+    l.tls_keys.push(TlsSlot { key: key, addend: addend });
 }
 
-// The address of the GOT slot that holds the thread pointer offset of thread-local symbol `k`.
-fn tls_got_addr(l: &L, k: u32) u64 {
-    let slot = *l.tls_slot.get(&tls_key(gof(l, k), k)).unwrap();
+// The address of the GOT slot that holds the thread pointer offset of thread-local symbol `k` + `addend`.
+fn tls_got_addr(l: &L, k: u32, addend: i64) u64 {
+    let key = tls_key(gof(l, k), k);
+    let mut slot: u32 = 0;
+    if addend == 0 {
+        slot = *l.tls_slot.get(&key).unwrap();
+    } else {
+        for i in 0..l.tls_keys.len() {
+            if l.tls_keys[i].key == key && l.tls_keys[i].addend == addend {
+                slot = i as u32;
+                break;
+            }
+        }
+    }
     return l.osecs[l.o[O_GOT] as usize].addr + 8 * (l.got.len() + l.lgot.len() + slot as usize) as u64;
 }
 
@@ -1546,7 +1653,7 @@ fn slot_addr(l: &L, g: u32, k: u32) u64 {
 // `call *x@GOTPCREL(%rip)` (`op` its two opcode bytes), of a function the output defines and no library
 // may replace: it becomes `addr32 call x` (the psABI's relaxation), which needs no slot.
 const fn call_relaxes(l: &L, g: u32, r: Rel, op: u16) bool {
-    if l.a64 || r.ty != R_X86_64_GOTPCRELX || op != 0xFF15 {
+    if l.a64 || r.ty != R_X86_64_GOTPCRELX || op != 0xFF15 || r.addend != -4 {
         return false;
     }
     return g == lu::NONE || l.st.gs[g as usize].kind == lu::G_DEF && !(l.shared && exported(l, g));
@@ -1621,7 +1728,7 @@ const fn out_name<'a>(l: &'a L, s: ISec, rank: &mut u32) str<'a> {
         *rank = 421;
         return ".fini_array";
     }
-    if s.ty == SHT_PREINIT_ARRAY {
+    if s.ty == SHT_PREINIT_ARRAY || n.starts_with(".preinit_array") {
         *rank = 419;
         return ".preinit_array";
     }
@@ -1708,6 +1815,7 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     let mut prev = String::new();
     let mut prev_o = lu::NONE;
     l.seq = code_order(l, b);
+    sort_init_fini(l);
     for i in 0..l.seq.len() {
         let s = l.seq[i] as usize;
         let sc = l.secs[s];
@@ -1763,6 +1871,21 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
         l.o[r] = lu::remap(l.o[r], &newix);
     }
     l.nph = nphdrs(l);
+    // Propagate the maximum TLS alignment onto the first TLS output section so `PT_TLS.p_vaddr`
+    // is aligned to `PT_TLS.p_align`.
+    let mut max_tls_al: u64 = 0;
+    let mut first_tls: usize = n;
+    for i in 0..n {
+        if (l.osecs[i].flags & SHF_TLS) != 0 {
+            if first_tls == n {
+                first_tls = i;
+            }
+            max_tls_al = max_tls_al.max(l.osecs[i].align);
+        }
+    }
+    if first_tls != n && l.osecs[first_tls].align < max_tls_al {
+        l.osecs.index_mut(first_tls).align = max_tls_al;
+    }
     // Addresses: the headers, then each segment from a new page in memory, its file offset congruent to
     // its address.
     let hdr = 64 + 56 * l.nph as u64;
@@ -1827,6 +1950,45 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
             let ms = l.secs.index_mut(s);
             ms.out = c.out;
             ms.at = c.at;
+        }
+    }
+}
+
+// Numeric priority suffix of `.init_array.<N>`, `.fini_array.<N>`, or `.preinit_array.<N>` (65536 when absent).
+const fn array_prio(name: str, base: str) u64 {
+    if name.len() > base.len() + 1 && name.starts_with(base) && name.byte_at(base.len()) == b'.' {
+        if let Some(v) = lu::parse_dec(name.slice(base.len() + 1, name.len())) {
+            return v;
+        }
+    }
+    return 65536;
+}
+
+// Stably sort `.init_array.<priority>`, `.fini_array.<priority>`, and `.preinit_array.<priority>`
+// input sections in `l.seq` by ascending numeric priority before laying them out.
+fn sort_init_fini(l: &mut L) {
+    let bases: [str; 3] = [".init_array", ".fini_array", ".preinit_array"];
+    let tys: [u32; 3] = [SHT_INIT_ARRAY, SHT_FINI_ARRAY, SHT_PREINIT_ARRAY];
+    for kind in 0..3usize {
+        let mut pos = Vector::<usize>::new();
+        let mut items = Vector::<(u64, usize, u32)>::new();
+        for i in 0..l.seq.len() {
+            let s = l.seq[i];
+            let sc = l.secs[s as usize];
+            if !kept(l, sc) {
+                continue;
+            }
+            let n = l.sn.spell(sc.name);
+            if sc.ty == tys[kind] || n.starts_with(bases[kind]) {
+                pos.push(i);
+                items.push((array_prio(n, bases[kind]), i, s));
+            }
+        }
+        if items.len() > 1 {
+            items.sort();
+            for j in 0..items.len() {
+                l.seq[pos[j]] = items[j].2;
+            }
         }
     }
 }
@@ -2078,8 +2240,15 @@ fn dyn_tables(l: &mut L, o: &Opts) {
         }
     }
     set(l, O_VERNEED, 16 * nvlib + 16 * nver, 8, 0);
-    // A dynamic relocation per pointer in writable data and per GOT slot (one already per pointer).
-    let nrel = l.drels.len() as u64 + l.got.len() as u64 + l.lgot.len() as u64 + l.tls_keys.len() as u64;
+    // A dynamic relocation per pointer in writable data and per resolved GOT slot (unresolved weak
+    // undefined symbols stay zero with no dynamic relocation).
+    let mut ngot_rel: u64 = 0;
+    for i in 0..l.got.len() {
+        if l.st.gs[l.got[i] as usize].kind != lu::G_UNDEF {
+            ngot_rel += 1;
+        }
+    }
+    let nrel = l.drels.len() as u64 + ngot_rel + l.lgot.len() as u64 + l.tls_keys.len() as u64;
     set(l, O_RELA, 24 * nrel, 8, 24);
     let mut ndyn: u64 = nneed + 18;
     for i in 0..l.osecs.len() {
@@ -2153,7 +2322,7 @@ const fn sym_addr(l: &L, k: u32) u64 {
     if y.shndx == SHN_ABS {
         return y.value;
     }
-    if y.shndx == SHN_UNDEF || y.shndx >= 0xFF00 {
+    if y.shndx == SHN_UNDEF || y.shndx >= SHN_SPECIAL {
         return 0;
     }
     let s = l.secs[(l.files[y.file as usize].sec0 + y.shndx) as usize];
@@ -2190,13 +2359,16 @@ const fn got_addr(l: &L, g: u32) u64 {
     return l.osecs[l.o[O_GOT] as usize].addr + 8 * l.st.gs[g as usize].got as u64;
 }
 
-// The thread pointer offset of thread-local address `a`: x86-64 places the block below the thread
-// pointer, arm64 after a 16-byte control block.
+// The thread pointer offset of thread-local address `a`, honoring ELF TLS `p_vaddr % p_align`
+// congruence (Variant I on arm64 after the 16-byte TCB, Variant II on x86-64 below TP).
 const fn tpoff(l: &L, a: u64) i64 {
+    let al = l.tls_align.max(1);
     if l.a64 {
-        return (lu::align_up(16, l.tls_align) + a - l.tls_start) as i64;
+        let mis = l.tls_start.wrapping_sub(16) & al - 1;
+        return (16 + mis + (a - l.tls_start)) as i64;
     }
-    return (a - l.tls_start) as i64 - lu::align_up(l.tls_size, l.tls_align) as i64;
+    let mis = 0u64.wrapping_sub(l.tls_size).wrapping_sub(l.tls_start) & al - 1;
+    return (a - l.tls_start) as i64 - (l.tls_size + mis) as i64;
 }
 
 // ---- section bytes and relocations ----------------------------------------------------------------------
@@ -2307,16 +2479,21 @@ fn reloc(
     let sv = target(l, k);
     let g = gof(l, k);
     let shared = g != lu::NONE && l.st.gs[g as usize].kind == lu::G_IMPORT;
+    let undef_weak = g != lu::NONE && l.st.gs[g as usize].kind == lu::G_UNDEF;
+    let interpose = l.shared && g != lu::NONE && exported(l, g) && l.st.gs[g as usize].dynix != 0;
     let sa = sv.wrapping_add(r.addend as u64);
     let path = l.paths[f.path as usize].as_str();
     if !l.a64 && r.ty == R_X86_64_64 || l.a64 && r.ty == R_AARCH64_ABS64 {
         if writable {
-            if shared {
+            if shared || interpose {
                 drel(drels, pa, r.ty, l.st.gs[g as usize].dynix, r.addend);
+                img.p64(p, 0);
+            } else if undef_weak {
+                img.p64(p, r.addend as u64);
             } else {
                 drel(drels, pa, ast::pick(l.a64, A_RELATIVE, X_RELATIVE), 0, sa as i64);
+                img.p64(p, 0);
             }
-            img.p64(p, 0);
         } else {
             img.p64(p, sa);
         }
@@ -2356,18 +2533,41 @@ fn reloc(
         }
         if r.ty == R_X86_64_TLSGD {
             let st = p - 4;
+            let ie = l.shared || shared;
             let seq: []u8 = ast::pick(
-                l.shared,
+                ie,
                 [0x64u8, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0, 0x48, 0x03, 0x05],
                 [0x64u8, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0, 0x48, 0x8D, 0x80],
             );
             img.put(st, seq);
-            let v = if l.shared {
-                tls_got_addr(l, k).wrapping_sub(pa - 4 + 16)
+            let add = r.addend + 4;
+            let v = if ie {
+                tls_got_addr(l, k, add).wrapping_sub(pa - 4 + 16)
             } else {
-                tpoff(l, sv) as u64
+                tpoff(l, sv).wrapping_add(add) as u64
             };
             img.p32(st + 12, v as u32);
+            return true;
+        }
+        if r.ty == X_TLSLD {
+            if l.shared {
+                err.format_into("'{}': x86-64 local-dynamic TLS (TLSLD) is not supported in a shared library", path);
+                return false;
+            }
+            let st = p - 3;
+            let is13 = img.r8(p + 4) == 0xFF && img.r8(p + 5) == 0x15 || img.r8(p + 4) == 0x67 && img.r8(p + 5) == 0xE8;
+            img.put(st, [0x66u8, 0x66, 0x66, 0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0]);
+            if is13 {
+                img.p8(st + 12, 0x90);
+            }
+            return true;
+        }
+        if r.ty == X_DTPOFF32 {
+            img.p32(p, tpoff(l, sv).wrapping_add(r.addend) as u32);
+            return true;
+        }
+        if r.ty == X_DTPOFF64 {
+            img.p64(p, tpoff(l, sv).wrapping_add(r.addend) as u64);
             return true;
         }
         if r.ty == R_X86_64_TPOFF32 {
@@ -2401,16 +2601,29 @@ fn reloc(
     }
     if r.ty == A_CONDBR19 || r.ty == A_LD_PREL_LO19 {
         let d = sa.wrapping_sub(pa) as i64;
+        if !lu::fits(d, 21) || (d & 3) != 0 {
+            err.format_into("'{}': a 19-bit PC-relative target out of range", path);
+            return false;
+        }
         img.p32(p, insn & 0xFF00001F | ((d >> 2) as u32 & 0x7FFFF) << 5);
         return true;
     }
     if r.ty == A_TSTBR14 {
         let d = sa.wrapping_sub(pa) as i64;
+        if !lu::fits(d, 16) || (d & 3) != 0 {
+            err.format_into("'{}': a 14-bit test-and-branch target out of range", path);
+            return false;
+        }
         img.p32(p, insn & 0xFFF8001F | ((d >> 2) as u32 & 0x3FFF) << 5);
         return true;
     }
     if r.ty == A_ADR_PREL_LO21 {
-        img.p32(p, lu::a64_adrp(insn, sa.wrapping_sub(pa) as i64));
+        let d = sa.wrapping_sub(pa) as i64;
+        if !lu::fits(d, 21) {
+            err.format_into("'{}': a 21-bit ADR target out of range", path);
+            return false;
+        }
+        img.p32(p, lu::a64_adrp(insn, d));
         return true;
     }
     if r.ty == R_AARCH64_ADR_PREL_PG_HI21 || r.ty == R_AARCH64_ADR_GOT_PAGE {
@@ -2455,15 +2668,22 @@ fn reloc(
     let is_desc = r.ty == R_AARCH64_TLSDESC_ADR_PAGE21 || r.ty == R_AARCH64_TLSDESC_LD64_LO12;
     let is_hi = r.ty == R_AARCH64_TLSDESC_ADR_PAGE21 || r.ty == A_TLSIE_ADR_GOTTPREL_PAGE21;
     let is_lo = r.ty == R_AARCH64_TLSDESC_LD64_LO12 || r.ty == A_TLSIE_LD64_GOTTPREL_LO12_NC;
-    if is_hi && l.shared {
-        img.p32(p, lu::a64_adrp(0x90000000 | ast::pick(is_desc, 0u32, rd), lu::a64_page_delta(tls_got_addr(l, k), pa)));
+    let ie = l.shared || shared;
+    if is_hi && ie {
+        img.p32(
+            p,
+            lu::a64_adrp(
+                0x90000000 | ast::pick(is_desc, 0u32, rd),
+                lu::a64_page_delta(tls_got_addr(l, k, r.addend), pa),
+            ),
+        );
         return true;
     }
-    if is_lo && l.shared {
-        img.p32(p, lu::a64_lo12(ast::pick(is_desc, 0xF9400000u32, insn), tls_got_addr(l, k), 3));
+    if is_lo && ie {
+        img.p32(p, lu::a64_lo12(ast::pick(is_desc, 0xF9400000u32, insn), tls_got_addr(l, k, r.addend), 3));
         return true;
     }
-    let tp = tpoff(l, sv).wrapping_add(ast::pick(is_desc, 0i64, r.addend)) as u64;
+    let tp = tpoff(l, sv).wrapping_add(r.addend) as u64;
     let le = r.ty >= A_TLSLE_MOVW_TPREL_G2 && r.ty <= A_TLSLE_LDST64_TPREL_LO12_NC || r.ty == A_TLSLE_LDST128_TPREL_LO12 || r.ty == A_TLSLE_LDST128_TPREL_LO12_NC;
     if le && l.shared {
         err.format_into("'{}': a local-exec thread-local access in a shared library", path);
@@ -2524,7 +2744,7 @@ const fn apply_debug(l: &L, b: []u8, img: &mut Vector<u8>) {
             let mut v = target(l, k).wrapping_add(r.addend as u64);
             let dn = l.sn.spell(sc.name);
             if dropped_target(l, k, dn == ".debug_line") {
-                v = (dn == ".debug_ranges" || dn == ".debug_loc") as u64;
+                v = ast::pick(dn == ".debug_ranges" || dn == ".debug_loc", 0xFFFFFFFFFFFFFFFEu64, 0xFFFFFFFFFFFFFFFFu64);
             }
             if type_of(y) == STT_SECTION {
                 let ts = l.secs[(f.sec0 + y.shndx) as usize];
@@ -2545,6 +2765,13 @@ const fn apply_debug(l: &L, b: []u8, img: &mut Vector<u8>) {
 // identical code folding did and the reference is no line table's (`line`): as LLD's, a folded function's
 // debug information describes no code, while its lines stay on its copy, for breakpoints.
 const fn dropped_target(l: &L, k: u32, line: bool) bool {
+    let y = l.syms[k as usize];
+    if y.shndx != SHN_UNDEF && y.shndx < SHN_SPECIAL {
+        let ls = l.secs[(l.files[y.file as usize].sec0 + y.shndx) as usize];
+        if alloc(ls) && !ls.live && (ls.fold == lu::NONE || !line) {
+            return true;
+        }
+    }
     let x = def_section(l, k);
     if x == lu::NONE {
         return false;
@@ -2688,8 +2915,12 @@ fn write_synthetic(l: &mut L, _b: []u8, img: &mut Vector<u8>) {
     for i in 0..l.got.len() {
         let g = l.got[i];
         let a = gos.addr + 8 * i as u64;
-        if l.st.gs[g as usize].kind == lu::G_IMPORT {
-            drel(&mut l.drels, a, glob_ty, l.st.gs[g as usize].dynix, 0);
+        let gy = l.st.gs[g as usize];
+        if gy.kind == lu::G_UNDEF {
+            continue;
+        }
+        if gy.kind == lu::G_IMPORT || l.shared && exported(l, g) && gy.dynix != 0 {
+            drel(&mut l.drels, a, glob_ty, gy.dynix, 0);
         } else {
             drel(&mut l.drels, a, rel_ty, 0, g_addr(l, g) as i64);
         }
@@ -2697,15 +2928,23 @@ fn write_synthetic(l: &mut L, _b: []u8, img: &mut Vector<u8>) {
     for i in 0..l.lgot.len() {
         drel(&mut l.drels, gos.addr + 8 * (l.got.len() + i) as u64, rel_ty, 0, sym_addr(l, l.lgot[i]) as i64);
     }
+    let tpoff_ty = ast::pick(l.a64, A_TLS_TPREL64, X_TPOFF64);
     for i in 0..l.tls_keys.len() {
-        let key = l.tls_keys[i];
+        let ts = l.tls_keys[i];
         let a = gos.addr + 8 * (l.got.len() + l.lgot.len() + i) as u64;
-        let va = if key >> 63 != 0 {
-            g_addr(l, (key & 0xFFFFFFFF) as u32)
+        if ts.key >> 63 != 0 {
+            let g = (ts.key & 0xFFFFFFFF) as u32;
+            let gy = l.st.gs[g as usize];
+            if gy.kind == lu::G_IMPORT {
+                drel(&mut l.drels, a, tpoff_ty, gy.dynix, ts.addend);
+                continue;
+            }
+            let va = g_addr(l, g);
+            drel(&mut l.drels, a, tpoff_ty, 0, (va - l.tls_start) as i64 + ts.addend);
         } else {
-            sym_addr(l, key as u32)
-        };
-        drel(&mut l.drels, a, ast::pick(l.a64, A_TLS_TPREL64, X_TPOFF64), 0, (va - l.tls_start) as i64);
+            let va = sym_addr(l, ts.key as u32);
+            drel(&mut l.drels, a, tpoff_ty, 0, (va - l.tls_start) as i64 + ts.addend);
+        }
     }
     if l.o[O_EH] != lu::NONE {
         write_eh_hdr(l, img);
@@ -2863,7 +3102,12 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
                 (STB_GLOBAL << 4 | STT_OBJECT, l.o[O_BSS] + 1, gy.size)
             } else {
                 let y = l.syms[gy.sym as usize];
-                (y.info, l.secs[(l.files[y.file as usize].sec0 + y.shndx) as usize].out + 1, y.size)
+                let sh = if y.shndx == SHN_ABS {
+                    SHN_ABS_RAW
+                } else {
+                    l.secs[(l.files[y.file as usize].sec0 + y.shndx) as usize].out + 1
+                };
+                (y.info, sh, y.size)
             };
             img[e + 4] = info;
             lu::p16(img, e + 6, shndx);
@@ -2872,7 +3116,14 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
             lu::p16(img, ovs.off as usize + 2 * (i + 1), 1);
             continue;
         }
-        img[e + 4] = ast::pick(gy.lib == lu::NONE, STB_WEAK, STB_GLOBAL) << 4 | ast::pick(gy.func, STT_FUNC, STT_OBJECT);
+        let sym_ty = if gy.tls {
+            STT_TLS
+        } else if gy.func {
+            STT_FUNC
+        } else {
+            STT_OBJECT
+        };
+        img[e + 4] = ast::pick(gy.lib == lu::NONE, STB_WEAK, STB_GLOBAL) << 4 | sym_ty;
         lu::p16(
             img,
             ovs.off as usize + 2 * (i + 1),
@@ -3025,7 +3276,7 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
     if !o.strip {
         for k in 0..l.syms.len() {
             let y = l.syms[k];
-            if bind_of(y) != STB_LOCAL || type_of(y) == STT_SECTION || type_of(y) == STT_FILE || y.shndx == SHN_UNDEF || y.shndx >= 0xFF00 {
+            if bind_of(y) != STB_LOCAL || type_of(y) == STT_SECTION || type_of(y) == STT_FILE || y.shndx == SHN_UNDEF || y.shndx >= SHN_SPECIAL {
                 continue;
             }
             let s = l.secs[(l.files[y.file as usize].sec0 + y.shndx) as usize];
@@ -3062,7 +3313,7 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
                     continue;
                 }
                 let sh = if y.shndx == SHN_ABS {
-                    SHN_ABS
+                    SHN_ABS_RAW
                 } else {
                     l.secs[(f.sec0 + y.shndx) as usize].out + 1
                 };
@@ -3192,13 +3443,14 @@ fn write_headers(l: &L, img: &mut Vector<u8>, shoff: u64, nsh: u32) {
                 flo = os.off;
                 any = true;
             }
-            if (os.flags & SHF_TLS) == 0 || os.ty != SHT_NOBITS {
+            let nobits_tls = (os.flags & SHF_TLS) != 0 && os.ty == SHT_NOBITS;
+            if !nobits_tls {
                 hi = hi.max(os.addr + os.size);
             }
             if os.ty != SHT_NOBITS {
                 fhi = fhi.max(os.off + os.size);
             }
-            if seg == 2 {
+            if seg == 2 && !nobits_tls {
                 if rlo == 0 {
                     rlo = os.addr;
                     rfo = os.off;
@@ -3213,6 +3465,9 @@ fn write_headers(l: &L, img: &mut Vector<u8>, shoff: u64, nsh: u32) {
         if !any && seg != 0 {
             continue;
         }
+        if seg == 2 && rhi > rlo {
+            hi = hi.max(lu::align_up(rhi, l.page));
+        }
         let flags: u32 = ast::pick(seg == 0, 4u32, ast::pick(seg == 1, 5u32, 6u32));
         phdr(&mut h, PT_LOAD, flags, flo, lo, fhi.max(flo) - flo, hi - lo, l.page);
     }
@@ -3226,7 +3481,8 @@ fn write_headers(l: &L, img: &mut Vector<u8>, shoff: u64, nsh: u32) {
         phdr(&mut h, PT_GNU_EH_FRAME, 4, hh.off, hh.addr, hh.size, hh.size, 4);
     }
     phdr(&mut h, PT_GNU_STACK, 6, 0, 0, 0, 0, 16);
-    phdr(&mut h, PT_GNU_RELRO, 4, rfo, rlo, rhi - rlo, rhi - rlo, 1);
+    let rend = ast::pick(rhi > rlo, lu::align_up(rhi, l.page), rhi);
+    phdr(&mut h, PT_GNU_RELRO, 4, rfo, rlo, rhi - rlo, rend - rlo, 1);
     assert(h.len() as u64 == 64 + 56 * nph, "elf: the program headers' size");
     img[0..h.len()].copy_from_slice(&h);
 }

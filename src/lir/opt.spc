@@ -3303,31 +3303,30 @@ extend Opt {
         self.seen = seen;
     }
 
-    // Propagate `BLOCK_COLD` / `BLOCK_UNLIKELY` to a fixed point: a block whose every successor is rare is
-    // rare too, and so is a block reached from entry only through rare blocks.
+    // Propagate `BLOCK_COLD` / `BLOCK_UNLIKELY` to a fixed point: a block whose every successor is
+    // `BLOCK_COLD` (terminating cold/noreturn) is `BLOCK_COLD` too, and a block reached from entry only
+    // through rare blocks is rare (`unreached`). `BLOCK_UNLIKELY` is never propagated backwards across
+    // rejoining branches so warm entry blocks and warm continuations are not poisoned.
     fn settle_rare(self: &mut Self, b: &mut Body, seen: &mut Vector<bool>) {
         let n = self.order.len();
         // Each round but the last adds a mark to a block: at most two per block.
         for _ in 0..2 * n + 1 {
             let mut changed = false;
-            // The successors, in postorder.
+            // The successors, in postorder (`BLOCK_COLD` only).
             for i in 0..n {
                 let k = self.order[n - 1 - i] as usize;
                 if self.succ_at[k] == self.succ_at[k + 1] {
                     continue;
                 }
-                let mut all = BLOCK_RARE;
+                let mut all_cold = true;
                 for e in self.succ_at[k]..self.succ_at[k + 1] {
-                    let f = b.blocks[self.succs[e as usize] as usize].flags;
-                    all &= if (f & BLOCK_COLD) != 0 {
-                        BLOCK_RARE
-                    } else {
-                        f & BLOCK_UNLIKELY
-                    };
+                    if (b.blocks[self.succs[e as usize] as usize].flags & BLOCK_COLD) == 0 {
+                        all_cold = false;
+                        break;
+                    }
                 }
-                let add = ast::pick(all == BLOCK_RARE, BLOCK_COLD, all);
-                if (b.blocks[k].flags | add) != b.blocks[k].flags {
-                    b.blocks.index_mut(k).flags |= add;
+                if all_cold && (b.blocks[k].flags & BLOCK_COLD) == 0 {
+                    b.blocks.index_mut(k).flags |= BLOCK_COLD;
                     changed = true;
                 }
             }
@@ -10084,7 +10083,11 @@ extend Opt {
                     }
                 }
             } else if wr {
-                imp |= class_bit(CL_OTHER) | other | self.arg_bits(pk, b, i, t);
+                imp |= if t.op == O_ASM {
+                    class_bit(CL_MANY)
+                } else {
+                    class_bit(CL_OTHER) | other | self.arg_bits(pk, b, i, t)
+                };
             }
         }
         self.bw.push(w);
@@ -10094,10 +10097,14 @@ extend Opt {
     }
 
     // The alias classes write `i` of `b` touches (`class_bit`): a store's, a copy's or a fill's access
-    // class (`acc`); CL_OTHER for any other write, which reaches no exclusive parameter's referent; and,
-    // outside a scope's copy, the scope's class too. A free writes none.
+    // class (`acc`); CL_MANY for inline assembly (may clobber any referent, including `CL_NOALIAS`);
+    // CL_OTHER for any other write, which reaches no exclusive parameter's referent; and, outside a
+    // scope's copy, the scope's class too. A free writes none.
     const fn write_bits(self: &Self, pk: &Package, b: &Body, i: u32) u64 {
         let t = b.insts[i as usize];
+        if t.op == O_ASM {
+            return class_bit(CL_MANY);
+        }
         if t.op == O_CALL {
             if call_alloc(pk, b, t) == ALLOC_FREE {
                 return 0;
@@ -11141,8 +11148,8 @@ extend Opt {
             return false;
         }
         if self.aggload[slot] == NONE {
-            // The aggregate's alignment, no type tag (the chunk holds several values).
-            let al = b.pool[lay + 1] as u16 & 15;
+            // The aggregate's alignment, capped to the chunk's own alignment so odd 8-byte offsets stay valid.
+            let al = (b.pool[lay + 1] as u16 & 15).min(cs.trailing_zeros() as u16);
             self.aggload[slot] = self.placed(
                 b,
                 0,
@@ -11298,7 +11305,7 @@ extend Opt {
             // At the call's own address of the result, which dominates its next instruction; the
             // aggregate's alignment, no type tag (the chunk holds several values).
             let rv = b.pool[(t.c + b.pool[t.b as usize]) as usize];
-            let al = b.pool[lay + 1] as u16 & 15;
+            let al = (b.pool[lay + 1] as u16 & 15).min(cs.trailing_zeros() as u16);
             let ld = Inst { op: O_LOAD, ty: ct, aux: al, a: rv, b: VNONE, c: 8 * c };
             // Before the instruction after the call, or at the block's end when that is the terminator.
             let cbk = b.blocks[cb as usize];
@@ -35425,7 +35432,7 @@ extend Opt {
         let delta_load = load && tbaa(t) == TBAA_COUNT_DELTA as usize;
         loop {
             let h = self.inner[target as usize];
-            if h == NONE || self.preh[h as usize] == NONE || !self.invariant(t, h) || load && !self.dom_latches(
+            if h == NONE || self.preh[h as usize] == NONE || !self.invariant(b, t, h) || load && !self.dom_latches(
                 b,
                 target,
                 h,
@@ -35743,8 +35750,16 @@ extend Opt {
     }
 
     // Whether every operand of `t` is defined outside loop `h`.
-    const fn invariant(self: &Self, t: Inst, h: u32) bool {
+    const fn invariant(self: &Self, b: &Body, t: Inst, h: u32) bool {
         let f = op_form(t.op);
+        if f == F_VOP {
+            for q in 0..t.b {
+                if !self.outside(b.pool[(t.a + q) as usize], h) {
+                    return false;
+                }
+            }
+            return true;
+        }
         return (!lv::operand_a(f) || self.outside(t.a, h)) && (!lv::operand_b(f) || self.outside(t.b, h)) && (!lv::operand_c(
             f,
         ) || self.outside(t.c, h));
@@ -44366,6 +44381,18 @@ const fn speculable(pk: &Package, b: &Body, t: Inst) bool {
         let c = int_bits(b, t.b);
         return c.is_some() && c.unwrap() < type_bits(t.ty, pk.ptr_bytes) as u64;
     }
+    if op == O_VOP {
+        let code = (t.aux & VOP_CODE) as u32;
+        if code == core::OP_DIV || code == core::OP_REM || code == core::OP_SHL_SCALAR || code == core::OP_SHR_SCALAR {
+            return false;
+        }
+        if code >= core::OP_SIMD {
+            let sc = code - core::OP_SIMD;
+            if sc >= core::SIMD_GATHER as u32 && sc <= core::SIMD_STORE_MASKED_PTR as u32 {
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -47737,12 +47764,19 @@ fn drop_params(b: &mut Body, mask: u64, cs: &Vector<Inst>) {
     }
     b.owned = os;
     let mut bs: u64 = 0;
+    let mut sp: u64 = 0;
     for q in 0..64u64 {
-        if (mask >> q & 1) == 0 && (b.bools >> q & 1) != 0 {
-            bs |= 1u64 << below(q);
+        if (mask >> q & 1) == 0 {
+            if (b.bools >> q & 1) != 0 {
+                bs |= 1u64 << below(q);
+            }
+            if (b.sec_params >> q & 1) != 0 {
+                sp |= 1u64 << below(q);
+            }
         }
     }
     b.bools = bs;
+    b.sec_params = sp;
     let mut rs = Vector::<u64>::with_capacity(b.ranges.len());
     for x in 0..b.ranges.len() / 3 {
         let q = b.ranges[3 * x] >> 1;
@@ -48028,12 +48062,19 @@ fn strip_dead_params(b: &mut Body, mask: u64) {
     }
     b.owned = os;
     let mut bs: u64 = 0;
+    let mut sp: u64 = 0;
     for q in 0..64u64 {
-        if (mask >> q & 1) == 0 && (b.bools >> q & 1) != 0 {
-            bs |= 1u64 << below(q);
+        if (mask >> q & 1) == 0 {
+            if (b.bools >> q & 1) != 0 {
+                bs |= 1u64 << below(q);
+            }
+            if (b.sec_params >> q & 1) != 0 {
+                sp |= 1u64 << below(q);
+            }
         }
     }
     b.bools = bs;
+    b.sec_params = sp;
     let mut rs = Vector::<u64>::with_capacity(b.ranges.len());
     for x in 0..b.ranges.len() / 3 {
         let q = b.ranges[3 * x] >> 1;
@@ -51761,7 +51802,7 @@ const fn same_code_body_nocpu(a: &Body, b: &Body, keep_debug: bool) bool {
     if keep_debug && (a.locs != b.locs || a.lines != b.lines) {
         return false;
     }
-    return a.insts == b.insts && a.blocks == b.blocks && a.params == b.params && a.pool == b.pool && a.words == b.words && a.slots == b.slots && a.syms == b.syms && a.msgs == b.msgs && a.sig == b.sig && a.fmath == b.fmath && a.ct == b.ct && a.naked == b.naked && a.tail_call == b.tail_call;
+    return a.insts == b.insts && a.blocks == b.blocks && a.params == b.params && a.pool == b.pool && a.words == b.words && a.slots == b.slots && a.syms == b.syms && a.msgs == b.msgs && a.sig == b.sig && a.fmath == b.fmath && a.ct == b.ct && a.sec_params == b.sec_params && a.naked == b.naked && a.tail_call == b.tail_call;
 }
 
 // Monotonic feature rank so lower-feature (wider-compatibility) bodies sort before higher-feature ones.
@@ -52239,7 +52280,7 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
                         }
                         let bo = &pk.bodies[o.def as usize];
                         let co = pk.cpu_of(bo);
-                        if same_code_body_nocpu(bo, ba, pk.debug) && (co == ca || co.within(ca) && !cpu_differs_for_body(
+                        if same_code_body_nocpu(bo, ba, false) && (co == ca || co.within(ca) && !cpu_differs_for_body(
                             ba,
                             co,
                             ca,
@@ -52284,9 +52325,6 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
         }
     }
     // Phase 2: 1-constant-diff parameterized function merging (`>= 3` bodies, or `>= 2` with `>= 40` insts).
-    if pk.debug {
-        return;
-    }
     let mut pel = Vector::<bool>::new();
     fill(&mut pel, ns, false);
     let mut npel: usize = 0;

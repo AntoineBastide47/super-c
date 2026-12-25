@@ -984,6 +984,7 @@ extend Inliner {
         o.field_rels.extend_copy(&c.field_rels);
         o.fmath = c.fmath;
         o.ct = c.ct;
+        o.sec_params = c.sec_params;
         o.tail_call = c.tail_call;
         o.cpu = c.cpu;
         o.pflags = c.pflags;
@@ -1525,6 +1526,7 @@ extend Inliner {
         o.field_rels.extend_copy(&c.field_rels);
         o.fmath = c.fmath;
         o.ct = c.ct;
+        o.sec_params = c.sec_params;
         o.tail_call = c.tail_call;
         o.cpu = c.cpu;
         o.pflags = c.pflags;

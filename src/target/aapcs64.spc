@@ -37,9 +37,15 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, apple: bool, vregs: u32, 
         let mut loc = none();
         loc.p0 = out.parts.len() as u32;
         if variadic && apple {
-            // Every variadic argument on the stack in 8-byte slots; one above 16 bytes by reference.
+            // Every variadic argument on the stack in 8-byte slots; non-HFA/HVA values above 16 bytes
+            // (both aggregates and >16B SIMD vectors) pass by reference.
             let (size, al) = size_align(b, pt, ptr);
-            if size > 16 && (pt & AGG) != 0 {
+            let hom = if (pt & AGG) != 0 {
+                homogeneous(b, pt & ~AGG, ptr)
+            } else {
+                T_NONE
+            };
+            if size > 16 && hom == T_NONE {
                 nsaa = align_up(nsaa, 8);
                 loc.kind = L_REF_STACK;
                 loc.off = nsaa;
@@ -219,7 +225,7 @@ fn place(
         *nsrn = 8;
         // On the stack at the element's alignment; Apple packs it, AAPCS64 rounds it to 8 bytes.
         let a = if apple {
-            al
+            type_align(hom, ptr)
         } else if al > 8 {
             al
         } else {

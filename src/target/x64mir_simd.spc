@@ -2060,16 +2060,31 @@ fn emit_vconv_zmm(c: &mut x::Code, op: u8, cv_aux: u16, fb: u32, tb: u32, sb: u3
         c.evex_k_rr(0x66, 1, 0x6F, tb == 8, dll, rd, 0, SV0, 1, false);
         return;
     }
-    // O_FPTOUI: vcvttps2udq (0F 78 W0), vcvttpd2udq (0F 78 W1), vcvttpd2uqq (66 0F 78 W1).
+    // O_FPTOUI: vcvttps2udq (0F 78 W0), vcvttpd2udq (0F 78 W1), vcvttpd2uqq (66 0F 78 W1), vcvttps2uqq (66 0F 78 W0).
     let pfx: u32 = ast::pick(tb == 8, 0x66u32, 0u32);
+    let cvt_ll = ast::pick(!d && tb == 8, dll, sll);
     if cv_aux == CV_UNCHECKED {
-        c.evex_r(pfx, 1, 0x78, d, sll, rd, 0, rx);
+        c.evex_r(pfx, 1, 0x78, d, cvt_ll, rd, 0, rx);
         return;
     }
     c.evex_r(0x66, 1, 0xEF, false, sll, SV0, SV0, SV0);
     c.evex_cmp_k(d as u32 * 0x66, 1, 0xC2, d, sll, 1, rx, SV0);
     c.byte(0x0D);
-    c.evex_k_rr(pfx, 1, 0x78, d, sll, rd, 0, rx, 1, true);
+    c.evex_k_rr(pfx, 1, 0x78, d, cvt_ll, rd, 0, rx, 1, true);
+    let bound = if tb == 8 && d {
+        0x43F0000000000000u64
+    } else if tb == 8 {
+        0x5F800000u64
+    } else if d {
+        0x41F0000000000000u64
+    } else {
+        0x4F800000u64
+    };
+    splat_imm(c, true, sb.max(16), fb, SV0, bound);
+    c.evex_cmp_k(d as u32 * 0x66, 1, 0xC2, d, sll, 1, rx, SV0);
+    c.byte(0x0D);
+    splat_imm(c, true, db.max(16), tb, SV0, ast::pick(tb == 8, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFu64));
+    c.evex_k_rr(0x66, 1, 0x6F, tb == 8, dll, rd, 0, SV0, 1, false);
 }
 
 fn emit_vconv(ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, c: &mut x::Code, cfg: &m::MirCfg) bool {
@@ -3003,7 +3018,7 @@ fn emit_vop_idiom(
     if sub_k == 5 {
         let pk = (ms.aux >> 24 & 0xFF) as u8;
         let parg = ms.imm0 as u32;
-        if pk == lv::PK_DUP {
+        if pk == lv::PK_DUP && ms.w_len == 0 {
             if nb >= 32 {
                 let boff = parg * eb;
                 let q = boff / 16;
@@ -3795,7 +3810,7 @@ fn emit_vcmp_mem(mf: &m::MirFn, ms: &m::MirSimd, ins: &m::MInst, cr: &mut place:
     }
     c.byte(imm);
     if has_rel {
-        cr.rels.push(place::CRel { at: c.len() - 5, kind: rkind, sym: rsym, addend: radd - 1 });
+        cr.rels.push(place::CRel { at: c.len() - 5, kind: rkind, sym: rsym, addend: radd - 5 });
     }
     return true;
 }

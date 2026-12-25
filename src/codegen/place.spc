@@ -1456,13 +1456,7 @@ extend Core {
     // A stack slot of `size` bytes aligned to `al` (memory values and spills); its sp offset.
     pub(package) const fn slot_alloc(self: &mut Self, size0: u32, al0: u32) u32 {
         let size = ast::pick(size0 < 8, 8u32, size0);
-        let al = if al0 < 8 {
-            8u32
-        } else if al0 > 16 {
-            16u32
-        } else {
-            al0
-        };
+        let al = ast::pick(al0 < 8, 8u32, al0);
         for k in 0..self.free_slots.len() {
             let e = self.free_slots[k];
             if (e >> 32) as u32 == size && e as u32 % al == 0 {
@@ -4248,6 +4242,25 @@ pub(package) fn slot_layout(cr: &mut Core, out: u32, a16: []bool) u32 {
             cr.max_align = al;
         }
         cr.lv.slot_al.set(k, al);
+    }
+    if b.sig != NONE {
+        let np = b.pool[b.sig as usize];
+        for k in 0..np {
+            let pt = b.pool[(b.sig + 3 + k) as usize];
+            if (pt & AGG) != 0 && k < cr.self_lay.locs.len() as u32 && cr.self_lay.locs[k as usize].kind == ab::L_REG {
+                let (_, al) = ab::size_align(b, pt, cr.ptr);
+                if al > cr.max_align {
+                    cr.max_align = al;
+                }
+            }
+        }
+        let rt = b.pool[b.sig as usize + 2];
+        if (rt & AGG) != 0 && cr.self_lay.ret.kind != ab::L_SRET {
+            let (_, al) = ab::size_align(b, rt, cr.ptr);
+            if al > cr.max_align {
+                cr.max_align = al;
+            }
+        }
     }
     let top = cr.lv.place_slots(cr.p(), cr.b(), out, &mut cr.slot_off);
     if cr.cg_verify {

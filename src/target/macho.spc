@@ -65,6 +65,7 @@ const ATTRS: [str; 7] = [
 ];
 
 const RT_UNSIGNED: u32 = 0;
+const RT_SUBTRACTOR: u32 = 1;
 const RT_BRANCH26: u32 = 2;
 const RT_PAGE21: u32 = 3;
 const RT_PAGEOFF12: u32 = 4;
@@ -78,9 +79,18 @@ const X64_RT_UNSIGNED: u32 = 0;
 const X64_RT_SIGNED: u32 = 1;
 const X64_RT_BRANCH: u32 = 2;
 const X64_RT_GOT_LOAD: u32 = 3;
+const X64_RT_SUBTRACTOR: u32 = 5;
 const X64_RT_SIGNED_1: u32 = 6;
 const X64_RT_SIGNED_2: u32 = 7;
 const X64_RT_SIGNED_4: u32 = 8;
+
+// Private object relocation kind emitted by `write_arch` for `__TEXT,__eh_frame` PC-relative pairs.
+const R_MACHO_SUB64: u8 = 250;
+const UNWIND_ARM64_MODE_DWARF: u32 = 0x03000000;
+
+// Mach-O `.eh_frame` CIEs: version 1, "zR" (0x7A 0x52), 8-byte PC-relative FDE pointers (0x10).
+const CIE_A64: [u8; 24] = [20, 0, 0, 0, 0, 0, 0, 0, 1, 0x7A, 0x52, 0, 4, 0x78, 30, 1, 0x10, 0x0C, 31, 0, 0, 0, 0, 0];
+const CIE_X64: [u8; 24] = [20, 0, 0, 0, 0, 0, 0, 0, 1, 0x7A, 0x52, 0, 1, 0x78, 16, 1, 0x10, 0x0C, 7, 8, 0x90, 1, 0, 0];
 
 // A Mach-O section: its object kind (or TV, the descriptors), names and flags.
 const TV: u8 = 254;
@@ -247,7 +257,16 @@ pub(package) fn write_x64_with(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut M
 
 fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x64: bool) {
     // The functions' compact unwind entries, which the linker turns into `__unwind_info`: each one's
-    // address, size and encoding, no personality and no language data.
+    // address, size and encoding, no personality and no language data. Frames without a compact encoding
+    // (such as module-level `asm` `.cfi_*` procedures) receive `UNWIND_ARM64_MODE_DWARF` and an FDE in
+    // `__TEXT,__eh_frame`.
+    let mut need_eh = false;
+    for f in 0..o.frames.len() {
+        if is_x64 || o.frames[f].compact == 0 {
+            need_eh = true;
+            break;
+        }
+    }
     if !is_x64 && o.frames.len() != 0 {
         let cu = o.own_section("__LD,__compact_unwind,regular,debug");
         let _ = o.align(cu, 3);
@@ -255,18 +274,51 @@ fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x
         e.reserve(32);
         for f in 0..o.frames.len() {
             let fr = o.frames[f];
-            if fr.compact == 0 {
-                continue;
-            }
             let at = o.secs[cu as usize].bytes.len() as u32;
             e.truncate(0);
             ob::w64(e, 0);
             ob::w32(e, fr.size);
-            ob::w32(e, fr.compact);
+            ob::w32(e, ast::pick(fr.compact != 0, fr.compact, UNWIND_ARM64_MODE_DWARF));
             ob::w64(e, 0);
             ob::w64(e, 0);
             o.put(cu, e.as_slice());
             o.reloc(cu, a::R_ABS64, at, fr.sym, fr.off);
+        }
+    }
+    if need_eh {
+        let eh = o.own_section("__TEXT,__eh_frame,coalesced,no_toc+strip_static_syms+live_support");
+        let _ = o.align(eh, 3);
+        let eh_base = o.sym(".Lsc_eh_frame_base");
+        let eby = o.syms.index_mut(eh_base as usize);
+        eby.sec = eh;
+        eby.off = 0;
+        eby.size = 0;
+        eby.flags = ob::SF_TEMP;
+        let cie: []u8 = ast::pick(is_x64, CIE_X64, CIE_A64);
+        o.put(eh, cie);
+        let abs64 = ast::pick(is_x64, x64::R_ABS64, a::R_ABS64);
+        let e = &mut sc.e;
+        for f in 0..o.frames.len() {
+            let fr = o.frames[f];
+            if !is_x64 && fr.compact != 0 {
+                continue;
+            }
+            let fde_at = o.secs[eh as usize].bytes.len() as u32;
+            let flen = fde_len64(fr.cfi_len);
+            e.truncate(0);
+            ob::w32(e, flen);
+            ob::w32(e, fde_at + 4);
+            ob::w64(e, 0);
+            ob::w64(e, fr.size);
+            e.push(0);
+            e.extend_from_slice(o.cfi[fr.cfi_at as usize..(fr.cfi_at + fr.cfi_len) as usize]);
+            for _ in 4 + 8 + 8 + 1 + fr.cfi_len..flen {
+                e.push(0);
+            }
+            o.put(eh, e.as_slice());
+            let pc_off = fde_at + 8;
+            o.reloc(eh, R_MACHO_SUB64, pc_off, eh_base, 0);
+            o.reloc(eh, abs64, pc_off, fr.sym, fr.off as i64 - pc_off as i64);
         }
     }
     // The calls between functions (`ob::OCall`), which no image keeps (a debug section): their symbols'
@@ -702,6 +754,9 @@ fn put_rel(out: &mut Vector<u8>, r: ob::ORel, symix: &Vector<u32>) {
         pcrel = 1;
     } else if r.kind == a::R_TLV_PAGEOFF12 {
         ty = RT_TLVP_PAGEOFF12;
+    } else if r.kind == R_MACHO_SUB64 {
+        ty = RT_SUBTRACTOR;
+        len = 3;
     } else {
         len = 3;
     }
@@ -736,9 +791,18 @@ fn put_rel_x64(out: &mut Vector<u8>, r: ob::ORel, symix: &Vector<u32>) {
             X64_RT_SIGNED
         };
         pcrel = 1;
+    } else if r.kind == R_MACHO_SUB64 {
+        ty = X64_RT_SUBTRACTOR;
+        len = 3;
     } else {
         len = 3;
     }
     ob::w32(out, r.off);
     ob::w32(out, symix[r.sym as usize] | pcrel << 24 | len << 25 | 1u32 << 27 | ty << 28);
+}
+
+// Bytes after the 4-byte length field of an 8-byte-pointer Mach-O FDE, padded to an 8-byte boundary.
+const fn fde_len64(cfi: u32) u32 {
+    let n = 4 + 8 + 8 + 1 + cfi;
+    return (n + 4 + 7 & ~7u32) - 4;
 }

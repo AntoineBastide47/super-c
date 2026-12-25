@@ -82,6 +82,8 @@ const R_ADDEND: u32 = 10;
 
 const DYLD_CHAINED_PTR_64_OFFSET: u32 = 6;
 const DYLD_CHAINED_IMPORT_ADDEND: u32 = 2;
+const DYLD_CHAINED_IMPORT_ADDEND64: u32 = 3;
+const UNWIND_ARM64_MODE_DWARF: u32 = 0x03000000;
 
 /// What a link produces.
 pub(package) const K_EXE: u8 = 0;
@@ -1346,15 +1348,26 @@ fn out_section_of(l: &mut L, sg: u32, st: u32, flags: u32) u32 {
     let segname = l.sn.spell(sg);
     let sect = l.sn.spell(st);
     let rk = rank(segname, sect, flags);
-    let seg = if segname == "__TEXT" {
+    let mut seg = if segname == "__TEXT" {
         SEG_TEXT
     } else if segname == "__DATA_CONST" {
         SEG_DCONST
     } else if segname == "__DATA" {
         SEG_DATA
     } else {
-        3 + l.osecs.len() as u32
+        lu::NONE
     };
+    if seg == lu::NONE {
+        for i in 0..l.osecs.len() {
+            if l.osecs[i].segname == sg {
+                seg = l.osecs[i].seg;
+                break;
+            }
+        }
+        if seg == lu::NONE {
+            seg = 3 + l.osecs.len() as u32;
+        }
+    }
     l.osecs.push(OSec { seg: seg, segname: sg, sect: st, flags: flags, align: 0, rank: rk, size: 0, addr: 0, off: 0 });
     return (l.osecs.len() - 1) as u32;
 }
@@ -1515,6 +1528,30 @@ fn layout(l: &mut L, b: []u8) bool {
         l.segs.push(seg_new(name, first as u32, (i - first) as u32, 0, prot, flags));
     }
     l.segs.push(seg_new("__LINKEDIT", n as u32, 0, 0, 1, 0));
+    // `dyld` allocates each thread's TLV block aligned to the maximum alignment across all TLS
+    // sections and uses the total template span from `__thread_data` through `__thread_bss`.
+    // Propagate the maximum TLS alignment to every TLS section and pad the final TLS section to it.
+    let mut max_tls_al: u8 = 0;
+    let mut first_tls: usize = n;
+    let mut last_tls: usize = n;
+    for q in 0..n {
+        let t = l.osecs[q].flags & S_TYPE;
+        if t == S_THREAD_LOCAL_REGULAR || t == S_THREAD_LOCAL_ZEROFILL {
+            if first_tls == n {
+                first_tls = q;
+            }
+            last_tls = q;
+            if l.osecs[q].align > max_tls_al {
+                max_tls_al = l.osecs[q].align;
+            }
+        }
+    }
+    for q in 0..n {
+        let t = l.osecs[q].flags & S_TYPE;
+        if (t == S_THREAD_LOCAL_REGULAR || t == S_THREAD_LOCAL_ZEROFILL) && l.osecs[q].align < max_tls_al {
+            l.osecs.index_mut(q).align = max_tls_al;
+        }
+    }
     // Addresses: __TEXT holds the header and load commands; each segment starts on a page.
     let hdr = 32 + cmds_size(l);
     let mut va: u64 = 0;
@@ -1544,6 +1581,15 @@ fn layout(l: &mut L, b: []u8) bool {
             os.off = ast::pick(zf, 0u64, seg_fo + at);
             os.size = size;
             at += size;
+            if q == last_tls && max_tls_al != 0 {
+                let al = 1u64 << max_tls_al as u64;
+                let span = l.osecs[q].addr + l.osecs[q].size - l.osecs[first_tls].addr;
+                let pad = lu::align_up(span, al) - span;
+                if pad != 0 {
+                    l.osecs.index_mut(q).size += pad;
+                    at += pad;
+                }
+            }
             if !zf {
                 fend = at;
             }
@@ -1886,14 +1932,18 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, ptrs: &mut Vector<Ptr>, err:
         let p = (os.off + sc.at + off) as usize;
         let mut g = lu::NONE;
         let mut target: u64 = 0;
+        let mut is_abs = false;
         if ext {
             let k = f.sym0 + symnum;
             let y = l.syms[k as usize];
             g = gof(l, y);
             if g == lu::NONE {
                 target = sym_addr(l, k);
+                is_abs = (y.ty & N_TYPE) == N_ABS;
             } else if l.st.gs[g as usize].kind != lu::G_IMPORT {
                 target = g_addr(l, g);
+                let gy = l.st.gs[g as usize];
+                is_abs = gy.kind == lu::G_DEF && (l.syms[gy.sym as usize].ty & N_TYPE) == N_ABS;
                 g = lu::NONE;
             }
         } else if ty != R_UNSIGNED && ty != R_SUBTRACTOR {
@@ -1929,6 +1979,14 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, ptrs: &mut Vector<Ptr>, err:
                 }
                 continue;
             }
+            if is_abs {
+                if len == 3 {
+                    img.p64(p, v);
+                } else {
+                    img.p32(p, v as u32);
+                }
+                continue;
+            }
             if len != 3 || pcrel {
                 err.format_into("'{}': a 32-bit absolute address", path);
                 return false;
@@ -1948,6 +2006,10 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, ptrs: &mut Vector<Ptr>, err:
             }
             if (p_addr & 3) != 0 {
                 err.format_into("'{}': a pointer at an address not a multiple of 4", path);
+                return false;
+            }
+            if (p_addr & PAGE - 1) > PAGE - 8 {
+                err.format_into("'{}': a pointer straddles a 16 KiB page boundary", path);
                 return false;
             }
             img.p64(p, 0);
@@ -2041,8 +2103,11 @@ fn write_synthetic(l: &mut L, img: &mut Vector<u8>) bool {
         for i in 0..l.got.len() {
             let g = l.got[i];
             let a = os.addr + 8 * i as u64;
-            if l.st.gs[g as usize].kind == lu::G_IMPORT {
+            let gy = l.st.gs[g as usize];
+            if gy.kind == lu::G_IMPORT {
                 pointer(l, a, 0, g, 0);
+            } else if gy.kind == lu::G_DEF && (l.syms[gy.sym as usize].ty & N_TYPE) == N_ABS {
+                lu::p64(img, (os.off + 8 * i as u64) as usize, g_addr(l, g));
             } else {
                 let v = g_addr(l, g);
                 pointer(l, a, v, lu::NONE, 0);
@@ -2117,6 +2182,76 @@ fn collect_unwind(l: &mut L, b: []u8) bool {
             l.unw.push(Unw { sec: sec, v: v, enc: lu::r32(b, e + 12) });
             keys.push(sec as u64 << 40 | v);
             lens.push(lu::r32(b, e + 8));
+        }
+    }
+    // Resolve `UNWIND_ARM64_MODE_DWARF` entries to their FDE offsets in output `__TEXT,__eh_frame`.
+    let mut need_dwarf_fde = false;
+    for i in 0..l.unw.len() {
+        if l.unw[i].enc == UNWIND_ARM64_MODE_DWARF {
+            need_dwarf_fde = true;
+            break;
+        }
+    }
+    if need_dwarf_fde {
+        let mut fde_map = Map::<u64, u32>::new();
+        for s in 0..l.secs.len() {
+            let sc = l.secs[s];
+            if sc.out == lu::NONE || l.sn.spell(sc.seg) != "__TEXT" || l.sn.spell(sc.sect) != "__eh_frame" {
+                continue;
+            }
+            let f = l.files[sc.file as usize];
+            let mut has_sub = false;
+            let mut sub_off: u64 = 0;
+            for r in 0..sc.nreloc as usize {
+                let w0 = rel_r32(l, b, sc, sc.reloff + 8 * r);
+                let w1 = rel_r32(l, b, sc, sc.reloff + 8 * r + 4);
+                let ty = w1 >> 28;
+                let ext = (w1 >> 27 & 1) != 0;
+                let symnum = w1 & 0xFFFFFF;
+                if ty == R_SUBTRACTOR {
+                    has_sub = true;
+                    sub_off = 0;
+                    if ext {
+                        let k = defining(l, f.sym0 + symnum);
+                        if k != lu::NONE {
+                            sub_off = l.syms[k as usize].value.wrapping_sub(sc.addr);
+                        }
+                    }
+                    continue;
+                }
+                if ty == R_UNSIGNED && has_sub {
+                    has_sub = false;
+                    let off = w0 as usize;
+                    if off < 8 || off + 8 > sc.size as usize {
+                        continue;
+                    }
+                    let stored = lu::r64(b, sc.off + off);
+                    let adj = stored.wrapping_add(off as u64).wrapping_sub(sub_off);
+                    let mut tsec = lu::NONE;
+                    let mut tv: u64 = 0;
+                    if ext {
+                        let k = defining(l, f.sym0 + symnum);
+                        if k != lu::NONE {
+                            let y = l.syms[k as usize];
+                            let yf = l.files[y.file as usize];
+                            tsec = part(l, yf.sec0 + y.sect as u32 - 1, y.value);
+                            tv = y.value.wrapping_add(adj);
+                        }
+                    }
+                    if tsec != lu::NONE && l.secs[tsec as usize].out != lu::NONE {
+                        fde_map.insert(tsec as u64 << 40 | tv, (sc.at + (off - 8) as u64) as u32);
+                    }
+                }
+            }
+        }
+        for i in 0..l.unw.len() {
+            let u = l.unw[i];
+            if u.enc == UNWIND_ARM64_MODE_DWARF {
+                let key = u.sec as u64 << 40 | u.v;
+                if let Some(fde_off) = fde_map.get(&key) {
+                    l.unw.index_mut(i).enc = UNWIND_ARM64_MODE_DWARF | *fde_off & 0x00FFFFFF;
+                }
+            }
         }
     }
     let mut order = Vector::<(u64, u64)>::with_capacity(keys.len());
@@ -2312,14 +2447,38 @@ fn chained_fixups(l: &mut L, img: &mut Vector<u8>) Vector<u8> {
             lu::p64(img, file_off(l, at) as usize, v);
         }
     }
-    lu::pad_align(&mut o, 4);
-    let imports = o.len();
     let mut syms = Vector::<u8>::new();
+    let mut sym_offs = Map::<u32, u32>::new();
+    let mut offs = Vector::<u32>::with_capacity(l.imps.len());
+    let mut need64 = false;
     for i in 0..l.imps.len() {
         let im = l.imps[i];
         let ord = l.st.gs[l.st.of(im.name) as usize].lib;
-        let off = ob::put_str(&mut syms, l.st.spell(im.name));
-        lu::w32s(&mut o, [ord & 0xFF | ast::pick(im.weak, 1u32, 0u32) << 8 | off << 9, im.addend as u32]);
+        let off = if let Some(p) = sym_offs.get(&im.name) {
+            *p
+        } else {
+            let o0 = ob::put_str(&mut syms, l.st.spell(im.name));
+            sym_offs.insert(im.name, o0);
+            o0
+        };
+        offs.push(off);
+        if im.addend < -(1i64 << 31) || im.addend > 0x7FFFFFFFi64 || ord > 127 || off >= 1u32 << 23 {
+            need64 = true;
+        }
+    }
+    lu::pad_align(&mut o, ast::pick(need64, 8u64, 4u64));
+    let imports = o.len();
+    for i in 0..l.imps.len() {
+        let im = l.imps[i];
+        let ord = l.st.gs[l.st.of(im.name) as usize].lib;
+        let off = offs[i];
+        if need64 {
+            let w0 = (ord & 0xFFFF) as u64 | ast::pick(im.weak, 1u64, 0u64) << 16 | off as u64 << 32;
+            ob::w64(&mut o, w0);
+            ob::w64(&mut o, im.addend as u64);
+        } else {
+            lu::w32s(&mut o, [ord & 0xFF | ast::pick(im.weak, 1u32, 0u32) << 8 | off << 9, im.addend as u32]);
+        }
     }
     let symbols = o.len();
     o.extend_from_slice(&syms);
@@ -2327,7 +2486,13 @@ fn chained_fixups(l: &mut L, img: &mut Vector<u8>) Vector<u8> {
     lu::p32s(
         &mut o,
         4,
-        [starts as u32, imports as u32, symbols as u32, l.imps.len() as u32, DYLD_CHAINED_IMPORT_ADDEND],
+        [
+            starts as u32,
+            imports as u32,
+            symbols as u32,
+            l.imps.len() as u32,
+            ast::pick(need64, DYLD_CHAINED_IMPORT_ADDEND64, DYLD_CHAINED_IMPORT_ADDEND),
+        ],
     );
     return o;
 }
@@ -2662,8 +2827,8 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
         let ty = ast::pick(abs, N_ABS | N_EXT, N_SECT | N_EXT);
         exts.push(OSym { name: ob::put_str(&mut st, l.st.spell(gy.name)), ty: ty, sect: sect, desc: desc, value: a });
         enames.push(gy.name);
-        eflags.push(ast::pick(gy.tlv, 1u64, 0u64) | ast::pick(gy.weak, 4u64, 0u64));
-        eaddrs.push(a - l.base);
+        eflags.push(ast::pick(abs, 2u64, ast::pick(gy.tlv, 1u64, 0u64)) | ast::pick(gy.weak, 4u64, 0u64));
+        eaddrs.push(ast::pick(abs, a, a - l.base));
     }
     let mut undix = Vector::<u32>::new();
     undix.resize_default(l.st.gs.len());

@@ -96,6 +96,7 @@ const BM_NAKED: u32 = 1 << 26;
 const BM_PFLAGS: u32 = 1 << 27;
 const BM_SEED_RET: u32 = 1 << 28;
 const BM_TAIL_CALL: u32 = 1 << 29;
+const BM_SEC_PARAMS: u32 = 1 << 30;
 
 const fn locs_nonzero(locs: &Vector<u32>) bool {
     for i in 0..locs.len() {
@@ -184,6 +185,9 @@ extend Body as Persist {
         if self.ct {
             m |= BM_CT;
         }
+        if self.sec_params != 0 {
+            m |= BM_SEC_PARAMS;
+        }
         if cpu_plain_zero(&self.cpu) {
             if self.cpu.half == HALF_NONE {
                 m |= BM_CPU_NONE;
@@ -254,6 +258,9 @@ extend Body as Persist {
         }
         if (m & BM_BOOLS) != 0 {
             self.bools.save(w);
+        }
+        if (m & BM_SEC_PARAMS) != 0 {
+            self.sec_params.save(w);
         }
         if (m & BM_RANGES) != 0 {
             save_pvec(&self.ranges, w);
@@ -352,6 +359,9 @@ extend Body as Persist {
         }
         if (m & BM_BOOLS) != 0 {
             self.bools = load_new::<u64>(r);
+        }
+        if (m & BM_SEC_PARAMS) != 0 {
+            self.sec_params = load_new::<u64>(r);
         }
         if (m & BM_RANGES) != 0 {
             load_pvec(&mut self.ranges, r);

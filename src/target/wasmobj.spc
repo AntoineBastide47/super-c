@@ -23,6 +23,7 @@ pub(package) const F_WEAK: u32 = 1;
 pub(package) const F_LOCAL: u32 = 2;
 pub(package) const F_HIDDEN: u32 = 4;
 pub(package) const F_UNDEFINED: u32 = 0x10;
+pub(package) const F_EXPORTED: u32 = 0x20;
 pub(package) const F_EXPLICIT_NAME: u32 = 0x40;
 pub(package) const F_NO_STRIP: u32 = 0x80;
 
@@ -86,6 +87,8 @@ pub(package) struct WObj {
     pub(package) funcs: Vector<WFunc>,
     pub(package) segs: Vector<WSeg>,
     pub(package) simd: bool, // a body uses v128
+    pub(package) relaxed_simd: bool, // a body uses relaxed-simd opcodes (0xFD 0x100..)
+    pub(package) nontrapping_fptoint: bool, // a body uses `trunc_sat` opcodes (0xFC 0..7)
     pub(package) bulk: bool, // a body uses `memory.fill` or `memory.copy`
     pub(package) tail_call: bool, // a body uses `return_call` or `return_call_indirect`
     pub(package) multivalue: bool, // a body or call uses multi-value returns
@@ -441,6 +444,12 @@ pub(package) fn write(o: &WObj, out: &mut Vector<u8>) {
     }
     if o.simd {
         feats.push("simd128");
+    }
+    if o.relaxed_simd {
+        feats.push("relaxed-simd");
+    }
+    if o.nontrapping_fptoint {
+        feats.push("nontrapping-fptoint");
     }
     if o.bulk {
         feats.push("bulk-memory");

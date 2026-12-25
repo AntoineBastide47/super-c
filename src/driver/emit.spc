@@ -2187,6 +2187,8 @@ pub(package) struct CemitOut {
     pub(package) asm_text: Vector<String>,
     /// `--emit-c`: the object of the checked constant-time bodies (`ct_object`), empty for none.
     pub(package) ct_obj: Vector<u8>,
+    /// Whether any module declares a `@constant_time` function (captured before `release_syntax`).
+    pub(package) has_ct: bool,
 }
 
 extend CemitOut {
@@ -6714,6 +6716,7 @@ fn syntax_done(p: &mut loader::Package, testing: bool, wms: &Vector<facts::Facts
         o.asm_has.push(module_has_asm(p, m));
         o.asm_text.push(module_asm(p, m));
     }
+    o.has_ct = has_ct_attr(p);
     let cir = p.cir as *const iri::Interp;
     let folds = cir != null && unsafe (*cir).fold_errs.len() != 0;
     if testing || !p.ok || folds || o.skips != 0 || o.refused.len() != 0 || p.lib_build || ext::hooks() != null || ct {
@@ -6800,10 +6803,14 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             nks.push(tuc.keys[m] ^ base);
         }
     }
+    let is_wasm = switch tgt::target_of(p.build_target, p.arch) {
+        Some(r) => r.obj == tgt::OBJ_WASM,
+        None => false,
+    };
     // A `-fblock-counts` build's registry of its counters, once every body is lowered. Its writer runs
-    // in the native code alone.
+    // in the native code alone (not wasm32).
     if (p.cg & bman::CG_BLOCK_COUNTS) != 0 && p.ok {
-        if !p.native || p.rt_counts < 0 || o.lir.is_none() {
+        if !p.native || is_wasm || p.rt_counts < 0 || o.lir.is_none() {
             eprintln("error: -fblock-counts needs a native build with std's `rt/counts.spc`");
             p.ok = false;
         } else {
@@ -6815,7 +6822,7 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
     }
     // A `-fbranch-hint-check` build's registry of its `likely`/`unlikely` sites, once every body is lowered.
     if (p.cg & bman::CG_BRANCH_HINTS) != 0 && p.ok {
-        if !p.native || p.rt_branch_hints < 0 || o.lir.is_none() {
+        if !p.native || is_wasm || p.rt_branch_hints < 0 || o.lir.is_none() {
             eprintln("error: -fbranch-hint-check needs a native build with std's `rt/branch_hints.spc`");
             p.ok = false;
         } else {
@@ -6826,7 +6833,7 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         }
     }
     if (p.cg & bman::CG_SAMPLE_PROFILE) != 0 && p.ok {
-        if !p.native || p.rt_sampler < 0 || o.lir.is_none() {
+        if !p.native || is_wasm || p.rt_sampler < 0 || o.lir.is_none() {
             eprintln("error: -fsample-profile needs a native build with std's `rt/sampler.spc`");
             p.ok = false;
         }
@@ -10141,7 +10148,7 @@ fn cemit_assemble(
                 " };\n__attribute__((constructor)) static void __sc_reflect_init(void) { __sc_reflect_register(__sc_reflect_roots, sizeof(__sc_reflect_roots) / sizeof(__sc_reflect_roots[0])); }\n",
             );
         }
-        if dit_byte(p) {
+        if dit_byte(p, has_ct_attr(p)) {
             rg.push_str(
                 "unsigned long getauxval(unsigned long);\nunsigned char __sc_dit;\n__attribute__((constructor)) static void __sc_dit_init(void) { __sc_dit = (getauxval(16) & ",
             );
@@ -23946,7 +23953,7 @@ pub(package) fn run_package(
         if nat_all && !err {
             let mut bytes = Vector::<u8>::new();
             let mut op = build_out_path(root, NAT_REGISTRY, ".o");
-            if native_registry(p, &co.zst, &co.reg_inputs, &mut bytes) && publish_out(
+            if native_registry(p, &co.zst, &co.reg_inputs, co.has_ct, &mut bytes) && publish_out(
                 osink,
                 &mut co.pr,
                 &mut op,
@@ -24150,7 +24157,7 @@ const fn ctor_section(p: &loader::Package) str<'static> {
 // The registry of a build whose modules are all native, as an object of the target: the ZST sentinels
 // of alignments `zst`, and with reflection roots `roots` (space-separated, sorted) their table and the
 // constructor that registers it, as the C registry has them.
-fn native_registry(p: &loader::Package, zst: &Vector<u64>, roots: str, out: &mut Vector<u8>) bool {
+fn native_registry(p: &loader::Package, zst: &Vector<u64>, roots: str, has_ct: bool, out: &mut Vector<u8>) bool {
     let ptr = lay::target_for(p.arch).ptr as u32;
     let int = pick(ptr == 4, "i32", "i64");
     let al: u32 = if ptr == 4 {
@@ -24221,7 +24228,7 @@ fn native_registry(p: &loader::Package, zst: &Vector<u64>, roots: str, out: &mut
     }
     // `getauxval`'s symbol, once.
     let mut auxv = levels && p.simd_hwcap.len() != 0 && p.find("sc_cpu") < 0;
-    if dit_byte(p) {
+    if dit_byte(p, has_ct) {
         // The byte the constant-time bodies read (`Target.dit`): HWCAP_DIT of AT_HWCAP (16).
         let sec = ctor_section(p);
         if !auxv {
@@ -24265,14 +24272,30 @@ fn native_registry(p: &loader::Package, zst: &Vector<u64>, roots: str, out: &mut
     return compile_lir_obj(p, &t, "the registry", out);
 }
 
+fn has_ct_attr(p: &loader::Package) bool {
+    for m in 0..p.modules.len() {
+        if !p.modules.at(m).has_ast {
+            continue;
+        }
+        let a = p.module_ast_const(m as ModuleId);
+        for i in 0..a.attrs.len() {
+            if a.attrs.at(i).kind == AttrKind::ATTR_CONSTANT_TIME as u8 {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Whether the program's start-up sets `__sc_dit`, the byte its arm64 constant-time bodies read: on a
-// target whose kernel reports FEAT_DIT (`Target.dit`), for a program that may have such bodies (`lct::loaded`).
-fn dit_byte(p: &loader::Package) bool {
+// target whose kernel reports FEAT_DIT (`Target.dit`), for a program that imports `std::crypto::secret`
+// (`lct::loaded`) or defines any `@constant_time` function.
+fn dit_byte(p: &loader::Package, has_ct: bool) bool {
     let d = switch tgt::target_of(p.build_target, p.arch) {
         Some(r) => r.dit,
         None => tgt::DIT_NONE,
     };
-    return d == tgt::DIT_HWCAP && lct::loaded(p);
+    return d == tgt::DIT_HWCAP && (lct::loaded(p) || has_ct);
 }
 
 // The level the native copies of a program with run-time copies run at (`simd_levels`; the C tree's

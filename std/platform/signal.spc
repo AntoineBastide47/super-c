@@ -11,12 +11,15 @@ type sigset_t = u32;
 
 @platform(macos | ios | linux | android)
 extern "C" "signal.h" {
-    @platform(linux | android)
+    @platform(linux)
     @import("sigset_t")
     struct sigset_t {
         @import("__val")
         pub val: [u64; 16],
     }
+    @platform(android)
+    @layout(8, 8)
+    type sigset_t;
     // `sa_handler` is the header's macro over the handler union's first member.
     @platform(macos | ios)
     struct sigaction {
@@ -25,12 +28,21 @@ extern "C" "signal.h" {
         pub sa_mask: sigset_t,
         pub sa_flags: i32,
     }
-    @platform(linux | android)
+    @platform(linux)
     struct sigaction {
         @import("sa_handler")
         pub handler: fn(i32),
         pub sa_mask: sigset_t,
         pub sa_flags: i32,
+        pub sa_restorer: fn(),
+    }
+    // Bionic LP64 orders `sa_flags` before the handler union and uses an 8-byte `sigset_t`.
+    @platform(android)
+    struct sigaction {
+        pub sa_flags: u32,
+        @import("sa_handler")
+        pub handler: fn(i32),
+        pub sa_mask: sigset_t,
         pub sa_restorer: fn(),
     }
     @import("sigaction")
@@ -47,8 +59,10 @@ extern "C" "signal.h" {
     const SIGUSR2: i32;
     @platform(macos | ios)
     const SA_RESTART: i32 = 2;
-    @platform(linux | android)
+    @platform(linux)
     const SA_RESTART: i32 = 0x10000000;
+    @platform(android)
+    const SA_RESTART: u32 = 0x10000000;
 }
 
 // SIGWINCH is outside POSIX: the headers define it only above the build's feature level. Darwin and Linux

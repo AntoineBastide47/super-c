@@ -83,7 +83,12 @@ pub(package) fn run_script(o: &ScriptOpts) i32 {
     p.simd_width = pick(simd_width != 0, simd_width, 256);
     let mut bi = bman::builtins_only();
     bi.override_profiles(opt, cg_on, cg_off);
-    p.simd_dispatch = String::from_str(bsys::dispatch_for(&bi, profile, simd_dispatch));
+    let disp = if profile.len() == 0 && simd_dispatch.len() == 0 && opt >= 2 && opt != bman::OPT_Z {
+        ""
+    } else {
+        bsys::dispatch_for(&bi, profile, simd_dispatch)
+    };
+    p.simd_dispatch = String::from_str(disp);
     bsys::apply_profile(&bi, profile, &mut p);
     if profile.len() == 0 {
         bsys::apply_flags(opt, cg_on, cg_off, &mut p);

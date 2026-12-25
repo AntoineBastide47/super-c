@@ -17,7 +17,10 @@ pub(package) const SHT_NOBITS: u32 = 8;
 pub(package) const SHT_INIT_ARRAY: u32 = 14;
 pub(package) const SHT_FINI_ARRAY: u32 = 15;
 pub(package) const SHT_PREINIT_ARRAY: u32 = 16;
+pub(package) const SHT_SYMTAB_SHNDX: u32 = 18;
 pub(package) const SHT_X86_64_UNWIND: u32 = 0x70000001;
+const SHN_LORESERVE: u32 = 0xFF00;
+const SHN_XINDEX: u32 = 0xFFFF;
 
 pub(package) const SHF_WRITE: u64 = 1;
 pub(package) const SHF_ALLOC: u64 = 2;
@@ -233,6 +236,7 @@ pub(package) struct ElfScratch {
     parts: Vector<ob::Part>,
     first: Vector<u32>,
     retain: Vector<bool>,
+    has_tls: Vector<bool>,
     pfirst: Vector<u32>,
     rpart: Vector<u32>,
     byp: Vector<u32>,
@@ -243,6 +247,7 @@ pub(package) struct ElfScratch {
     strtab: Vector<u8>,
     symix: Vector<u32>,
     syms: Vector<u8>,
+    shndx_tab: Vector<u32>,
     secsym: Vector<u32>,
 }
 
@@ -268,15 +273,23 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
     first.clear_copy();
     ob::parts_of(o, split, parts, first);
     let np = parts.len();
-    // A part with a symbol the link must keep stays through garbage collection.
+    // A part with a symbol the link must keep stays through garbage collection; one with a TLS symbol
+    // keeps `SHF_TLS` even when placed in a custom `@unsafe(link_section = ...)`.
     let retain = &mut sc.retain;
     retain.assign_fill(np, false);
+    let has_tls = &mut sc.has_tls;
+    has_tls.assign_fill(np, false);
     for y in 0..o.syms.len() {
         let sy = o.syms[y];
-        if (sy.flags & ob::SF_USED) != 0 && sy.sec != ob::NOSEC {
+        if sy.sec != ob::NOSEC && ((sy.flags & ob::SF_USED) != 0 || (sy.flags & ob::SF_TLS) != 0) {
             let q = ob::part_at(parts, first, sy.sec, sy.off);
             if q != ob::NONE32 {
-                retain[q as usize] = true;
+                if (sy.flags & ob::SF_USED) != 0 {
+                    retain[q as usize] = true;
+                }
+                if (sy.flags & ob::SF_TLS) != 0 {
+                    has_tls[q as usize] = true;
+                }
             }
         }
     }
@@ -329,11 +342,16 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
             nsh += ".rela".len() + n;
         }
     }
+    let mut nhdr = 1 + np + 1 + eh as usize + cg as usize + nrela as usize + 3;
+    let xindex = nhdr >= SHN_LORESERVE as usize;
+    if xindex {
+        nhdr += 1;
+        nsh += ".symtab_shndx".len() + 1;
+    }
     let shstr = &mut sc.shstr;
     shstr.clear_copy();
     shstr.reserve(nsh);
     shstr.push(0);
-    let nhdr = 1 + np + 1 + eh as usize + cg as usize + nrela as usize + 3;
     let hdrs = &mut sc.hdrs;
     hdrs.clear_copy();
     hdrs.reserve(nhdr);
@@ -344,7 +362,11 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
         let pt = parts[q];
         let mut name: str = "";
         let mut ty: u32 = 0;
-        let fl = sec_info(o, pt.k, &mut name, &mut ty) | ast::pick(retain[q], SHF_GNU_RETAIN, 0u64);
+        let fl = sec_info(o, pt.k, &mut name, &mut ty) | ast::pick(retain[q], SHF_GNU_RETAIN, 0u64) | ast::pick(
+            has_tls[q],
+            SHF_TLS,
+            0u64,
+        );
         let al = 1u64 << pt.al as u64;
         let mut off: u64 = 0;
         if ty != SHT_NOBITS {
@@ -455,6 +477,12 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
     syms.clear_copy();
     syms.reserve(24 * (1 + np + o.syms.len()));
     syms.assign_fill(24, 0);
+    let shndx_tab = &mut sc.shndx_tab;
+    shndx_tab.clear_copy();
+    if xindex {
+        shndx_tab.reserve(1 + np + o.syms.len());
+        shndx_tab.push(0);
+    }
     let mut nsym: u32 = 1;
     // A section symbol per part with frames or a relocation through it (`ob::ORel.part`): `.eh_frame` and
     // the jump tables refer to a function through it, as a relocation against a global symbol would make
@@ -477,7 +505,16 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
             ob::w32(syms, 0);
             syms.push((STB_LOCAL << 4 | STT_SECTION) as u8);
             syms.push(0);
-            ob::w16(syms, parts[q].hdr);
+            let sh = parts[q].hdr;
+            if sh >= SHN_LORESERVE {
+                ob::w16(syms, SHN_XINDEX);
+                shndx_tab.push(sh);
+            } else {
+                ob::w16(syms, sh);
+                if xindex {
+                    shndx_tab.push(0);
+                }
+            }
             ob::w64(syms, 0);
             ob::w64(syms, 0);
         }
@@ -521,9 +558,21 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
             };
             if q == ob::NONE32 {
                 ob::w16(syms, 0);
+                if xindex {
+                    shndx_tab.push(0);
+                }
                 ob::w64(syms, y.off);
             } else {
-                ob::w16(syms, parts[q as usize].hdr);
+                let sh = parts[q as usize].hdr;
+                if sh >= SHN_LORESERVE {
+                    ob::w16(syms, SHN_XINDEX);
+                    shndx_tab.push(sh);
+                } else {
+                    ob::w16(syms, sh);
+                    if xindex {
+                        shndx_tab.push(0);
+                    }
+                }
                 ob::w64(syms, y.off - parts[q as usize].lo);
             }
             ob::w64(syms, y.size);
@@ -604,6 +653,25 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
         },
     );
     pos += strtab.len() as u64;
+    let mut shndx_sec: u32 = 0;
+    if xindex {
+        pos = up(pos, 4);
+        shndx_sec = hdrs.len() as u32;
+        hdrs.push(
+            Shdr {
+                name: ob::put_str(shstr, ".symtab_shndx"),
+                ty: SHT_SYMTAB_SHNDX,
+                flags: 0,
+                off: pos,
+                size: 4 * shndx_tab.len() as u64,
+                link: symtab,
+                info: 0,
+                align: 4,
+                entsize: 4,
+            },
+        );
+        pos += 4 * shndx_tab.len() as u64;
+    }
     let shstrndx = hdrs.len() as u32;
     let shname = ob::put_str(shstr, ".shstrtab");
     hdrs.push(
@@ -625,6 +693,14 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
         shstr.len() == nsh && hdrs.len() == nhdr,
         "elf: the section names or headers counted differ from those laid out",
     );
+    let shnum_ovf = hdrs.len() >= SHN_LORESERVE as usize;
+    if shnum_ovf {
+        hdrs.index_mut(0).size = hdrs.len() as u64;
+    }
+    let shstr_ovf = shstrndx >= SHN_LORESERVE;
+    if shstr_ovf {
+        hdrs.index_mut(0).link = shstrndx;
+    }
     // The header, the data at offset 64, then the section headers.
     let size = 64 + pos as usize + 64 * hdrs.len();
     out.truncate(0);
@@ -643,8 +719,8 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
     ob::w16(out, 0);
     ob::w16(out, 0);
     ob::w16(out, 64);
-    ob::w16(out, hdrs.len() as u32);
-    ob::w16(out, shstrndx);
+    ob::w16(out, ast::pick(shnum_ovf, 0u32, hdrs.len() as u32));
+    ob::w16(out, ast::pick(shstr_ovf, SHN_XINDEX, shstrndx));
     for q in 0..np {
         let pt = parts[q];
         let h = hdrs[pt.hdr as usize];
@@ -723,6 +799,12 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
     ob::pad(out, 64 + hdrs[symtab as usize].off);
     out.extend_from_slice(syms.as_slice());
     out.extend_from_slice(strtab.as_slice());
+    if xindex {
+        ob::pad(out, 64 + hdrs[shndx_sec as usize].off);
+        for i in 0..shndx_tab.len() {
+            ob::w32(out, shndx_tab[i]);
+        }
+    }
     out.extend_from_slice(shstr.as_slice());
     ob::pad(out, 64 + pos);
     for i in 0..hdrs.len() {

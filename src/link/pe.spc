@@ -279,6 +279,10 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
         return false;
     }
     bind_weak(l);
+    if !ar::take_members(l, &mut ars, blob) {
+        return false;
+    }
+    bind_weak(l);
     if !resolve_imports(l, o) || !finish_symbols(l, main) || !no_dtors(l) {
         return false;
     }
@@ -534,11 +538,23 @@ fn drop_section(l: &mut L, s: u32) {
     }
 }
 
-// A weak external no object defines: its default.
+// A weak external no object defines: alias it to its external fallback target (which may live in
+// another object, an archive, or an import library), or bind directly to a static fallback symbol.
 fn bind_weak(l: &mut L) {
     for g in 0..l.st.gs.len() {
         let gy = l.st.gs[g];
-        if gy.kind == lu::G_UNDEF && gy.wdef != lu::NONE {
+        if gy.kind == lu::G_UNDEF && gy.alias == lu::NONE && gy.wdef != lu::NONE {
+            let wy = l.syms[gy.wdef as usize];
+            if wy.class == CLASS_EXTERNAL || wy.class == CLASS_WEAK {
+                let target = l.st.of(wy.name);
+                if target != lu::NONE && target != g as u32 {
+                    l.st.gs.index_mut(g).alias = target;
+                    if gy.strong {
+                        l.st.gs.index_mut(target as usize).strong = true;
+                    }
+                    continue;
+                }
+            }
             let m = l.st.gs.index_mut(g);
             m.kind = lu::G_DEF;
             m.sym = gy.wdef;
@@ -1039,12 +1055,15 @@ fn bind_export(l: &mut L, lib: u32, name: str, hint: u32) {
 }
 
 // The global `g` stands for.
-fn res(l: &L, g: u32) u32 {
-    let a = l.st.gs[g as usize].alias;
-    if a == lu::NONE {
-        return g;
+const fn res(l: &L, mut g: u32) u32 {
+    for _ in 0..16u32 {
+        let a = l.st.gs[g as usize].alias;
+        if a == lu::NONE {
+            break;
+        }
+        g = a;
     }
-    return res(l, a);
+    return g;
 }
 
 // The linker's own symbols, then every strong reference must be defined; mark the imports the image
@@ -1104,6 +1123,11 @@ fn out_section(l: &mut L, name: str, flags: u32) u32 {
     return (l.osecs.len() - 1) as u32;
 }
 
+// Whether `name` is a DWARF or CodeView debug section.
+const fn is_debug_sec(name: str) bool {
+    return name.starts_with(".debug_") || name == ".debug" || name.starts_with(".debug$");
+}
+
 // The output section an input section of name `n` and flags `f` joins: grouped sections (`X$Y`) join
 // X's; code joins `.text`, read-only data `.rdata`, writable data `.data`, zero-filled data `.bss`. A
 // section of another name keeps it, as GNU ld and link.exe keep one (`@unsafe(link_section)`).
@@ -1113,7 +1137,7 @@ const fn out_name<'a>(n: str<'a>, f: u32) str<'a> {
     if d > 0 {
         base = n.slice(0, d as usize);
     }
-    if base == ".tls" || base == ".pdata" || base.starts_with(".debug_") || !std_section(base) {
+    if base == ".tls" || base == ".pdata" || is_debug_sec(base) || !std_section(base) {
         return base;
     }
     // The initializer and terminator tables are read-only once relocated.
@@ -1154,7 +1178,7 @@ const fn out_flags(name: str) u32 {
     if name == ".data" || name == ".idata" || name == ".tls" {
         return SCN_IDATA | SCN_READ | SCN_WRITE;
     }
-    if name.starts_with(".debug_") || name == ".reloc" {
+    if is_debug_sec(name) || name == ".reloc" {
         return SCN_IDATA | SCN_DISCARDABLE | SCN_READ;
     }
     return SCN_IDATA | SCN_READ;
@@ -1191,7 +1215,7 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
             continue;
         }
         let n = l.sn.spell(sc.name);
-        if o.strip && n.starts_with(".debug_") {
+        if o.strip && is_debug_sec(n) {
             continue;
         }
         keyed.push((init_key(n), rank[s], s as u32));
@@ -1213,16 +1237,17 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
         }
         if prev_o == lu::NONE || on != prev {
             let mut fl = out_flags(on);
-            if on != ".text" && on != ".rdata" && on != ".data" && on != ".bss" && on != ".tls" && on != ".pdata" && !on.starts_with(
-                ".debug_",
+            if on != ".text" && on != ".rdata" && on != ".data" && on != ".bss" && on != ".tls" && on != ".pdata" && !is_debug_sec(
+                on,
             ) {
-                fl = sc.flags & (SCN_CODE | SCN_IDATA | SCN_UDATA | SCN_EXEC | SCN_READ | SCN_WRITE);
+                fl = sc.flags & (SCN_CODE | SCN_IDATA | SCN_UDATA | SCN_DISCARDABLE | SCN_EXEC | SCN_READ | SCN_WRITE);
             }
             prev_o = out_section(l, on, fl);
             prev = on;
         }
         let out = prev_o;
-        let at = grow(l, out, sc.size, sc.align);
+        let al = ast::pick(out == l.o_pdata, sc.align.min(4), sc.align);
+        let at = grow(l, out, sc.size, al);
         let m = l.secs.index_mut(s as usize);
         m.out = out;
         m.at = at;
@@ -1573,7 +1598,7 @@ const fn import_tables(l: &L) (u64, u64) {
 }
 
 // The relative address of global `g` (`__imp_X`: X's slot; an import: its thunk).
-fn g_rva(l: &L, g0: u32) u64 {
+const fn g_rva(l: &L, g0: u32) u64 {
     let g = res(l, g0);
     let gy = l.st.gs[g as usize];
     if l.st.gs[g0 as usize].iat {
@@ -1601,7 +1626,7 @@ fn g_rva(l: &L, g0: u32) u64 {
     return 0;
 }
 
-fn target_rva(l: &L, k: u32) u64 {
+const fn target_rva(l: &L, k: u32) u64 {
     let g = gof(l, k);
     if g == lu::NONE {
         return sym_rva(l, k);
@@ -1678,9 +1703,29 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, rels: &mut Vector<u32>, err:
         let ty = lu::r16(b, e + 8);
         let p = (os_off + sc.at + at) as usize;
         let pr = os_rva + sc.at + at;
-        if debug && target_osec(l, k) == lu::NONE && in_section(l, k) {
-            // Debug information on a dropped section's code: left unapplied, as lld-link leaves it.
-            continue;
+        if debug {
+            let y = l.syms[k as usize];
+            let local_sec = if y.sec > 0 {
+                l.files[y.file as usize].sec0 + (y.sec - 1) as u32
+            } else {
+                lu::NONE
+            };
+            let dropped = local_sec != lu::NONE && (l.secs[local_sec as usize].out == lu::NONE || l.secs[local_sec as usize].fold != lu::NONE) || target_osec(
+                l,
+                k,
+            ) == lu::NONE && in_section(l, k);
+            if dropped {
+                if ty == REL_ADDR64 {
+                    let on = l.sn.spell(l.osecs[sc.out as usize].name);
+                    let tomb = ast::pick(
+                        on == ".debug_ranges" || on == ".debug_loc",
+                        0xFFFFFFFFFFFFFFFEu64,
+                        0xFFFFFFFFFFFFFFFFu64,
+                    );
+                    img.p64(p, tomb);
+                }
+                continue;
+            }
         }
         let t = target_rva(l, k);
         if ty == REL_ADDR64 {
@@ -1942,7 +1987,7 @@ const DLL_ATEXIT: u64 = 96;
 const DLL_ATEXIT_CODE: []u8 = [0x48, 0x89, 0xCA, 0x48, 0x8D, 0x0D, 0, 0, 0, 0, 0xFF, 0x25, 0, 0, 0, 0];
 
 // The import slot of entry function `name`.
-fn entry_slot(l: &L, name: str) u64 {
+const fn entry_slot(l: &L, name: str) u64 {
     return iat_rva(l, res(l, l.st.find(name)));
 }
 
@@ -1980,7 +2025,7 @@ fn write_dll_entry(l: &mut L, img: &mut Vector<u8>) {
 
 // A DLL's export directory: its name, then the addresses, the names and their ordinals, all exports
 // named and ordered by name.
-fn write_exports(l: &L, o: &Opts, img: &mut Vector<u8>) {
+const fn write_exports(l: &L, o: &Opts, img: &mut Vector<u8>) {
     let rd = l.osecs[l.o_rdata as usize];
     let d = (rd.off + l.edata_at) as usize;
     let dr = rd.rva + l.edata_at;

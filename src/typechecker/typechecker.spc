@@ -24895,9 +24895,6 @@ extend TypeChecker {
         if op == TokenType::Minus && self.ast_ref().at_const(operand).kind == NodeKind::NODE_LITERAL && self.ast_ref().at_const(
             operand,
         ).as_literal().token_type == TokenType::IntegerLiteral {
-            if self.tc_wide_literal(operand, id, true, expected) {
-                return self.ast_ref().type_of(id);
-            }
             let lr = self.ast_ref().at_const(operand).as_data.literal.raw;
             let mut ws: u32 = 0;
             let wt = self.tc_lit_wide_suffix(lr, &mut ws);
@@ -24906,6 +24903,8 @@ extend TypeChecker {
                 if self.tc_wide_target(wt, &mut wb) == 2 && self.tc_wide_literal_at(operand, id, true, wt, ws, true) {
                     return self.ast_ref().type_of(id);
                 }
+            } else if self.tc_wide_literal(operand, id, true, expected) {
+                return self.ast_ref().type_of(id);
             }
             // `-128i8`: the magnitude of a suffixed signed MIN is past its type's MAX, the negation is not.
             let mut sfx = lr.end;
@@ -36230,6 +36229,10 @@ extend TypeChecker {
                 // A suffix names a BUILTIN type; it cannot also mean UInt<N>.
                 return false;
             }
+            let mut ws: u32 = 0;
+            if self.tc_lit_wide_suffix(lr, &mut ws) != TYPE_NONE {
+                return false;
+            }
         }
         let b0 = self.source.slice(lr.start as usize, sfx as usize);
         let (base, skip) = lit_base_prefix(b0);
@@ -36244,7 +36247,13 @@ extend TypeChecker {
             if ch == b'_' {
                 continue;
             }
+            if !(ch >= b'0' && ch <= b'9' || ch >= b'a' && ch <= b'f' || ch >= b'A' && ch <= b'F') {
+                return false;
+            }
             let d = hex_digit(ch) as u64;
+            if d >= base {
+                return false;
+            }
             // `limbs = limbs * base + d`, multi-precision: each limb splits so the partials stay in 64 bits.
             let mut carry = d;
             for j in 0..nl {

@@ -384,6 +384,7 @@ pub(package) struct MirFn {
     pub(package) slot_off: Vector<u32>, // per RA spill slot, byte offset from spill_base
     pub(package) used_csr: u64, // callee-saved regs written by RA
     pub(package) shrink_split: bool, // warm/after partition split for CSR-free warm region
+    pub(package) max_slot_align: u32, // max alignment requested by ISel/RA stack slots
 }
 
 extend MirFn {
@@ -415,6 +416,7 @@ extend MirFn {
             slot_off: Vector::<u32>::new(),
             used_csr: 0,
             shrink_split: false,
+            max_slot_align: 8,
         };
     }
 
@@ -445,6 +447,7 @@ extend MirFn {
         self.slot_off.truncate(0);
         self.used_csr = 0;
         self.shrink_split = false;
+        self.max_slot_align = 8;
     }
 
     @inline
@@ -524,6 +527,7 @@ pub(package) struct MirOut {
     pub(package) warm_csr: u64,
     pub(package) spill_top: u32,
     pub(package) frame_bytes: u32,
+    pub(package) max_slot_align: u32,
 }
 
 extend MirOut as Copy {}
@@ -560,7 +564,7 @@ pub(package) const fn build_ra_config(mf: &MirFn, cfg: &MirCfg) gra::RaConfig {
     } else {
         no_rsp & ~(1u64 << 5) // exclude rbp(5)
     };
-    if cfg.win && cfg.max_align > 16 {
+    if cfg.win && (cfg.max_align > 16 || mf.asms.len() != 0) {
         gp_alloc &= ~(1u64 << 15);
     }
     // Win64: caller-saved GP = rax(0), rcx(1), rdx(2), r8(8), r9(9), r10(10), r11(11) = 7 regs.

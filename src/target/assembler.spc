@@ -178,6 +178,7 @@ pub(package) struct Asm {
     sec: u8,
     labels: Vector<Label>,
     refs: Vector<Ref>,
+    parts: Vector<(u8, u64, u64)>,
     globals: Vector<String>,
     hidden: Vector<String>,
     alts: Vector<String>, // `.alt_entry`: global labels inside the code before them (`ob::SF_ALT`)
@@ -311,7 +312,12 @@ extend Asm {
     // or for `<n>f` / `<n>b` the next or the last definition of local label n. -1 when none.
     const fn find(self: &Self, name: str, stmt: u32) i64 {
         let last = name.byte_at(name.len() - 1);
-        if name.len() > 1 && numeric(name.slice(0, name.len() - 1)) && (last == b'f' || last == b'b') {
+        let low = if last >= b'A' && last <= b'Z' {
+            last + 32
+        } else {
+            last
+        };
+        if name.len() > 1 && numeric(name.slice(0, name.len() - 1)) && (low == b'f' || low == b'b') {
             let n = name.slice(0, name.len() - 1);
             let mut best: i64 = -1;
             for i in 0..self.labels.len() {
@@ -319,10 +325,10 @@ extend Asm {
                 if l.name.as_str() != n {
                     continue;
                 }
-                if last == b'b' && l.stmt <= stmt {
+                if low == b'b' && l.stmt <= stmt {
                     best = i as i64;
                 }
-                if last == b'f' && l.stmt > stmt {
+                if low == b'f' && l.stmt > stmt {
                     return i as i64;
                 }
             }
@@ -339,6 +345,9 @@ extend Asm {
     // Resolve every reference: in place for a label of the same section, else a relocation of the
     // label's symbol (a local one for a label nothing makes global) or of an external symbol.
     fn resolve(self: &mut Self, o: &mut ob::Obj) bool {
+        for i in 0..self.parts.len() {
+            self.one_part(o, self.parts[i].0, self.parts[i].1, self.parts[i].2);
+        }
         for i in 0..self.refs.len() {
             let r = Ref {
                 sec: self.refs[i].sec,
@@ -497,6 +506,7 @@ extend Asm {
                 if !xa::assemble(body, tgt, &mut b, &mut fx, &mut e) {
                     return self.fail(&e);
                 }
+                self.parts.push((self.sec, off, self.labels[li as usize].off));
                 o.put(self.sec, b[0..b.len()]);
                 return true;
             }

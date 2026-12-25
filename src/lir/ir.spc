@@ -2033,6 +2033,8 @@ pub(package) struct Body {
     pub(package) scopes: Vector<Scope>,
     /// A `@constant_time` function's body (`lir::ct` checks it): only a constant-time caller inlines a copy.
     pub(package) ct: bool,
+    /// Per entry parameter of the first 64 in a `@constant_time` body, whether its type contains `Secret<T>`.
+    pub(package) sec_params: u64,
     /// The processor facts of a body compiled for more features than the build (`Cpu.own`): only a caller
     /// whose facts hold them inlines a copy.
     pub(package) cpu: Cpu,
@@ -2149,6 +2151,7 @@ extend Body {
         self.scopes.truncate(0);
         self.counts.truncate(0);
         self.ct = false;
+        self.sec_params = 0;
         self.cpu = Cpu::none();
         self.naked = false;
         self.tail_call = false;
@@ -2162,7 +2165,7 @@ extend Body {
 
     /// Whether `o` is the same body: every table and fact equal (the emission cursor aside).
     pub(package) const fn same(self: &Self, o: &Body) bool {
-        return self.insts == o.insts && self.blocks == o.blocks && self.params == o.params && self.pool == o.pool && self.words == o.words && self.slots == o.slots && self.syms == o.syms && self.msgs == o.msgs && self.locs == o.locs && self.lines == o.lines && self.inl == o.inl && self.sig == o.sig && self.refs == o.refs && self.owned == o.owned && self.bools == o.bools && self.ranges == o.ranges && self.rels == o.rels && self.field_ranges == o.field_ranges && self.field_rels == o.field_rels && self.counts == o.counts && self.fmath == o.fmath && self.scopes == o.scopes && self.ct == o.ct && self.cpu == o.cpu && self.naked == o.naked && self.tail_call == o.tail_call && self.pflags == o.pflags && self.seed_ret_flags == o.seed_ret_flags && self.seed_ret_rel == o.seed_ret_rel && self.seed_ret_lo == o.seed_ret_lo && self.seed_ret_hi == o.seed_ret_hi;
+        return self.insts == o.insts && self.blocks == o.blocks && self.params == o.params && self.pool == o.pool && self.words == o.words && self.slots == o.slots && self.syms == o.syms && self.msgs == o.msgs && self.locs == o.locs && self.lines == o.lines && self.inl == o.inl && self.sig == o.sig && self.refs == o.refs && self.owned == o.owned && self.bools == o.bools && self.ranges == o.ranges && self.rels == o.rels && self.field_ranges == o.field_ranges && self.field_rels == o.field_rels && self.counts == o.counts && self.fmath == o.fmath && self.scopes == o.scopes && self.ct == o.ct && self.sec_params == o.sec_params && self.cpu == o.cpu && self.naked == o.naked && self.tail_call == o.tail_call && self.pflags == o.pflags && self.seed_ret_flags == o.seed_ret_flags && self.seed_ret_rel == o.seed_ret_rel && self.seed_ret_lo == o.seed_ret_lo && self.seed_ret_hi == o.seed_ret_hi;
     }
 
     /// Copy the body-level metadata tables and flags into a cleared `o` (keeping `o`'s instructions,
@@ -2187,6 +2190,7 @@ extend Body {
         o.counts.extend_copy(&self.counts);
         o.fmath = self.fmath;
         o.ct = self.ct;
+        o.sec_params = self.sec_params;
         o.cpu = self.cpu;
         o.naked = self.naked;
         o.tail_call = self.tail_call;
@@ -2222,6 +2226,7 @@ extend Body {
         assign(&mut o.scopes, &self.scopes);
         assign(&mut o.counts, &self.counts);
         o.ct = self.ct;
+        o.sec_params = self.sec_params;
         o.cpu = self.cpu;
         o.naked = self.naked;
         o.tail_call = self.tail_call;
@@ -2259,6 +2264,7 @@ extend Body {
             scopes: exact(&self.scopes),
             counts: exact(&self.counts),
             ct: self.ct,
+            sec_params: self.sec_params,
             cpu: self.cpu,
             naked: self.naked,
             tail_call: self.tail_call,
@@ -2296,6 +2302,7 @@ extend Body {
             scopes: settle(&mut self.scopes),
             counts: settle(&mut self.counts),
             ct: self.ct,
+            sec_params: self.sec_params,
             cpu: self.cpu,
             naked: self.naked,
             tail_call: self.tail_call,

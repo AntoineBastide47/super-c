@@ -46,8 +46,9 @@ pub(package) const NAMES: [str; 4] = [".debug_abbrev", ".debug_info", ".debug_li
 const AB_CU: u8 = 1;
 const AB_SUB: u8 = 2;
 const AB_SUB_EXT: u8 = 3;
+const AB_CU_EMPTY: u8 = 10;
 const DW_CC_NOCALL: u8 = 0x03;
-const ABBREVS: [u8; 140] = [
+const ABBREVS: [u8; 159] = [
     // The unit: producer, language, name, line table, compile directory, base address 0, ranges.
     AB_CU,
     0x11,
@@ -192,6 +193,26 @@ const ABBREVS: [u8; 140] = [
     0x0B,
     0,
     0,
+    // Empty compile unit (DW_CHILDREN_no).
+    AB_CU_EMPTY,
+    0x11,
+    0,
+    0x25,
+    0x08,
+    0x13,
+    0x05,
+    0x03,
+    0x08,
+    0x10,
+    0x17,
+    0x1B,
+    0x08,
+    0x11,
+    0x01,
+    0x55,
+    0x17,
+    0,
+    0,
     0,
 ];
 
@@ -274,7 +295,7 @@ extend Dwarf {
         ob::w16(&mut info, 4);
         fix(&mut info, &mut fx, D_INFO, FX_SECOFF, D_ABBREV, 4);
         info.push(ptr as u8);
-        ob::uleb(&mut info, AB_CU);
+        ob::uleb(&mut info, ast::pick(funcs.len() != 0, AB_CU, AB_CU_EMPTY));
         cstr(&mut info, "super-c");
         ob::w16(&mut info, DW_LANG_C11);
         cstr(&mut info, name);
@@ -307,7 +328,9 @@ extend Dwarf {
             // The range's end: one past the function's last byte.
             fx.index_mut(fx.len() - 1).addend = f.size;
         }
-        info.push(0);
+        if funcs.len() != 0 {
+            info.push(0);
+        }
         let n = info.len() as u32;
         patch32(&mut info, 0, n - 4);
         for _ in 0..2 * ptr {

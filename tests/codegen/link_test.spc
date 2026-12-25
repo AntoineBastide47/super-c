@@ -1671,30 +1671,30 @@ fn wasm_reactor_exports_zero_imports_and_dts() {
     let p = cli::proj_new();
     p.mkfile(
         "lib.spc",
-        M"(type Handle = u32;
+        M"(pub type Handle = u32;
 
-struct Pair {
+pub struct Pair {
     a: i32,
     b: i32,
 }
 
-struct Wrap {
+pub struct Wrap {
     v: i32,
 }
 
 @export("add")
 pub fn add(a: i32, b: i32) i32 {
-    return a + b;
+    return a.wrapping_add(b);
 }
 
 @export("mul64")
 pub fn mul64(a: i64, b: i64) i64 {
-    return a * b;
+    return a.wrapping_mul(b);
 }
 
 @export("handle_inc")
 pub fn handle_inc(h: Handle) Handle {
-    return h + 1;
+    return h.wrapping_add(1);
 }
 
 @export("wrap_id")
@@ -1704,7 +1704,7 @@ pub fn wrap_id(w: Wrap) Wrap {
 
 @export("pair_sum")
 pub fn pair_sum(p: Pair) i32 {
-    return p.a + p.b;
+    return p.a.wrapping_add(p.b);
 }
 
 @export("pair_make")
@@ -1864,12 +1864,12 @@ fn wasm_no_entry_explicit_export_and_single_file_dts() {
         "mod.spc",
         M"(@export("only_this")
 pub fn only_this(x: i32) i32 {
-    return x + 10;
+    return x.wrapping_add(10);
 }
 
 @export("other_fn")
 pub fn other_fn(x: i32) i32 {
-    return x + 20;
+    return x.wrapping_add(20);
 }
 
 fn main() i32 {
@@ -1938,7 +1938,7 @@ fn main() i32 {
         ctor_code.push(0);
     }
     ctor_code.push(tw::I32_CONST);
-    ctor_code.push(77);
+    ob::sleb(&mut ctor_code, 77);
     ctor_code.push(tw::I32_STORE);
     ctor_code.push(2);
     ctor_code.push(0);

@@ -831,6 +831,7 @@ const PF_PIN: u8 = 2;
 const PF_FIXUP: u8 = 4;
 const PF_NORET: u8 = 32;
 const PF_NO_LDP: u8 = 64;
+const PF_VOL: u8 = 128;
 // A compact jump table entry targeting a code word offset rather than a block index (`Gen.cjt_ent`).
 const CJT_CODE: u32 = 0x80000000;
 // Flag bit in `Gen.noret_rels`: the call itself never returns (may terminate control flow in `PF_NORET` / `merge_tails`),
@@ -2116,7 +2117,7 @@ extend Gen {
         if self.cr.lv.rcall.len() != 0 {
             let mut w: usize = 0;
             let nq = self.cr.lv.order.len();
-            let rc_mask = self.xscr_leaf();
+            let rc_mask = self.xscr_leaf() | vscr() | 0xFFu64 << 32 | vfix();
             for p in 0..nq {
                 let a = self.cr.lv.rat[p] as usize;
                 let e = self.cr.lv.rat[p + 1] as usize;
@@ -3734,7 +3735,7 @@ extend Gen as gc::NativeGen {
             ir::O_VOP => self.vop(i, t),
             ir::O_VAARG => self.va_arg(i, t),
             ir::O_SYS => self.sys(i, t),
-            _ => false,
+            _ => self.cr.refuse("an instruction the arm64 generator does not compile"),
         };
     }
 
@@ -4585,6 +4586,9 @@ extend Gen {
             return gc::naked(self, s);
         }
         self.frame_layout();
+        if self.cr.shrink && self.cr.max_align > 16 {
+            return self.unshrunk(s, local);
+        }
         gc::pass_parts(self, Gen::clobbers, 0, 0);
         self.cr.bucket_ends();
         self.call_tables();
@@ -4627,7 +4631,7 @@ extend Gen {
         if self.cr.shrink && (self.cr.shrink_bad || self.warm_calls() || self.warm_sp && warm_local > 32768) {
             return self.unshrunk(s, local);
         }
-        if self.sp_args && (self.cr.spill_base + self.cr.spill_top != 0 || self.cr.csr != 0 || self.calls_before(
+        if self.sp_args && (self.cr.spill_base + self.cr.spill_top != 0 || self.cr.csr != 0 || self.used_fp_retaddr || self.calls_before(
             self.code.len() as u32,
         )) {
             return self.fp_args(s, local);
@@ -7995,36 +7999,8 @@ extend Gen {
             ws.push(a::RET);
             let slow_at = ws.len() as u32;
             ws[b_slow as usize] = a::repatch(ws[b_slow as usize], ((slow_at - b_slow) * 4) as i32);
-            let mut slow_rel = slow_at;
-            if kind == 0 {
-                // Preserve `x1..x15` (and `x18` on ELF) across the rare `> MEM_FAST_SET` libc `memset`
-                // fallback so callers keep live GP scratch registers across `__sc_out.mset0`.
-                let r_hi: u8 = ast::pick(self.elf, 18u8, 16u8);
-                ws.push(a::ldstp(a::M_X, false, 3, 29, 30, a::SP, -144));
-                ws.push(a::ldstp(a::M_X, false, 2, 1, 2, a::SP, 16));
-                ws.push(a::ldstp(a::M_X, false, 2, 3, 4, a::SP, 32));
-                ws.push(a::ldstp(a::M_X, false, 2, 5, 6, a::SP, 48));
-                ws.push(a::ldstp(a::M_X, false, 2, 7, 8, a::SP, 64));
-                ws.push(a::ldstp(a::M_X, false, 2, 9, 10, a::SP, 80));
-                ws.push(a::ldstp(a::M_X, false, 2, 11, 12, a::SP, 96));
-                ws.push(a::ldstp(a::M_X, false, 2, 13, 14, a::SP, 112));
-                ws.push(a::ldstp(a::M_X, false, 2, 15, r_hi, a::SP, 128));
-                ws.push(a::mov_reg(false, 1, a::ZR));
-                slow_rel = ws.len() as u32;
-                ws.push(a::bl(0));
-                ws.push(a::ldstp(a::M_X, true, 2, 15, r_hi, a::SP, 128));
-                ws.push(a::ldstp(a::M_X, true, 2, 13, 14, a::SP, 112));
-                ws.push(a::ldstp(a::M_X, true, 2, 11, 12, a::SP, 96));
-                ws.push(a::ldstp(a::M_X, true, 2, 9, 10, a::SP, 80));
-                ws.push(a::ldstp(a::M_X, true, 2, 7, 8, a::SP, 64));
-                ws.push(a::ldstp(a::M_X, true, 2, 5, 6, a::SP, 48));
-                ws.push(a::ldstp(a::M_X, true, 2, 3, 4, a::SP, 32));
-                ws.push(a::ldstp(a::M_X, true, 2, 1, 2, a::SP, 16));
-                ws.push(a::ldstp(a::M_X, true, 1, 29, 30, a::SP, 144));
-                ws.push(a::RET);
-            } else {
-                ws.push(a::b(0));
-            }
+            let slow_rel = slow_at;
+            ws.push(a::b(0));
             let sname = switch kind {
                 0 => "__sc_out.mset0",
                 1 => "__sc_out.mset",
@@ -8034,10 +8010,57 @@ extend Gen {
             let o_e = self.cr.obj();
             let esym = o_e.sym(sname);
             let ext = o_e.sym(name);
+            let mut target_sym = ext;
+            if kind == 0 {
+                // Split the rare `> MEM_FAST_SET` libc `memset` fallback into its own framed helper
+                // so `__sc_out.mset0` stays genuinely frameless while `__sc_out.mset0.slow` carries
+                // exact frame-record unwind metadata across `bl memset`.
+                let mut sws = Vector::<u32>::new();
+                let r_hi: u8 = ast::pick(self.elf, 18u8, 16u8);
+                sws.push(a::ldstp(a::M_X, false, 3, a::FP, a::LR, a::SP, -16));
+                sws.push(a::mov_sp(a::FP, a::SP));
+                sws.push(a::sub_imm(true, a::SP, a::SP, 128));
+                sws.push(a::ldstp(a::M_X, false, 2, 1, 2, a::SP, 0));
+                sws.push(a::ldstp(a::M_X, false, 2, 3, 4, a::SP, 16));
+                sws.push(a::ldstp(a::M_X, false, 2, 5, 6, a::SP, 32));
+                sws.push(a::ldstp(a::M_X, false, 2, 7, 8, a::SP, 48));
+                sws.push(a::ldstp(a::M_X, false, 2, 9, 10, a::SP, 64));
+                sws.push(a::ldstp(a::M_X, false, 2, 11, 12, a::SP, 80));
+                sws.push(a::ldstp(a::M_X, false, 2, 13, 14, a::SP, 96));
+                sws.push(a::ldstp(a::M_X, false, 2, 15, r_hi, a::SP, 112));
+                sws.push(a::mov_reg(false, 1, a::ZR));
+                let bl_at = sws.len() as u32;
+                sws.push(a::bl(0));
+                sws.push(a::ldstp(a::M_X, true, 2, 15, r_hi, a::SP, 112));
+                sws.push(a::ldstp(a::M_X, true, 2, 13, 14, a::SP, 96));
+                sws.push(a::ldstp(a::M_X, true, 2, 11, 12, a::SP, 80));
+                sws.push(a::ldstp(a::M_X, true, 2, 9, 10, a::SP, 64));
+                sws.push(a::ldstp(a::M_X, true, 2, 7, 8, a::SP, 48));
+                sws.push(a::ldstp(a::M_X, true, 2, 5, 6, a::SP, 32));
+                sws.push(a::ldstp(a::M_X, true, 2, 3, 4, a::SP, 16));
+                sws.push(a::ldstp(a::M_X, true, 2, 1, 2, a::SP, 0));
+                sws.push(a::mov_sp(a::SP, a::FP));
+                sws.push(a::ldstp(a::M_X, true, 1, a::FP, a::LR, a::SP, 16));
+                sws.push(a::RET);
+                let slow_sym = o_e.sym("__sc_out.mset0.slow");
+                let slow_sz = (sws.len() * 4) as u32;
+                let slow_off = o_e.define(slow_sym, ob::S_TEXT, 4, slow_sz, ob::SF_FUNC);
+                o_e.put_words(ob::S_TEXT, &sws);
+                o_e.reloc(ob::S_TEXT, a::R_BRANCH26, slow_off as u32 + bl_at * 4, ext, 0);
+                if self.elf {
+                    let empty = Vector::<u32>::new();
+                    frame_rules(o_e, slow_sym, slow_sz, &empty, &empty);
+                } else {
+                    o_e.frames.push(
+                        ob::OFrame { sym: slow_sym, size: slow_sz, cfi_at: 0, cfi_len: 0, compact: 0x04000000, off: 0 },
+                    );
+                }
+                target_sym = slow_sym;
+            }
             let sz = (ws.len() * 4) as u32;
             let at = o_e.define(esym, ob::S_TEXT, 4, sz, ob::SF_FUNC);
             o_e.put_words(ob::S_TEXT, &ws);
-            o_e.reloc(ob::S_TEXT, a::R_BRANCH26, at as u32 + slow_rel * 4, ext, 0);
+            o_e.reloc(ob::S_TEXT, a::R_BRANCH26, at as u32 + slow_rel * 4, target_sym, 0);
             if self.elf {
                 let empty = Vector::<u32>::new();
                 leaf_rules(o_e, esym, sz, &empty, &empty, 0, 0);
@@ -8471,6 +8494,16 @@ extend Gen {
         let al16 = type_align(ty, self.cr.ptr) == 16;
         if self.apple {
             self.mem(a::M_X, true, ap, ra, 0);
+            if sz > 16 {
+                // Non-HFA/HVA values above 16 bytes (including >16B SIMD vectors) pass by reference in an
+                // 8-byte slot on Apple arm64.
+                let next = self.tmp(false);
+                self.emit(a::add_imm(true, next, ap, 8));
+                self.mem(a::M_X, false, next, ra, 0);
+                self.mem(a::M_X, true, ap, ap, 0);
+                gc::load_result_at(self, i, ty, ap, 0);
+                return true;
+            }
             if al16 {
                 self.emit(a::add_imm(true, ap, ap, 15));
                 self.emit(a::logic_imm(true, 0, ap, ap, a::logical_imm(~15u64, true)));
@@ -8502,7 +8535,7 @@ extend Gen {
         self.mem(a::M_SW, true, off, ra, field);
         let w_stack = self.code.len() as u32;
         self.emit(a::tbz(false, off, 63, 0));
-        if !vr && type_align(ty, self.cr.ptr) == 16 {
+        if !vr && !byref && type_align(ty, self.cr.ptr) == 16 {
             self.emit(a::add_imm(true, off, off, 15));
             self.emit(a::logic_imm(true, 0, off, off, a::logical_imm(~15u64, true)));
         }
@@ -8565,10 +8598,12 @@ extend Gen {
         let ord = t.aux & 7;
         let acq = ord == MO_ACQUIRE || ord == MO_ACQ_REL || ord == MO_SEQ_CST;
         let rel = ord == MO_RELEASE || ord == MO_ACQ_REL || ord == MO_SEQ_CST;
-        // Relaxed loads and stores use normal addressing modes (`[base, #off]` or `adrp` + `pageoff`).
+        // Relaxed loads and stores use normal addressing modes (`[base, #off]` or `adrp` + `pageoff`)
+        // and are recorded in `vol_ranges` so MIR passes never CSE/DSE/forward/reorder them.
         if op == O_ALOAD && !acq {
             let mut s: u32 = 0;
             let mut add: i64 = 0;
+            let start = self.code.len() as u32;
             if self.sym_mem(t.a, t.c as i32, 1u32 << size, &mut s, &mut add) {
                 let rd = self.def(i);
                 self.mem_sym(size_kind(1u32 << size), true, rd, s, add);
@@ -8577,6 +8612,9 @@ extend Gen {
                 let rd = self.def_step(i);
                 self.mem(size_kind(1u32 << size), true, rd, base, off);
             }
+            if self.code.len() as u32 > start {
+                self.vol_ranges.push(start as u64 << 32 | self.code.len() as u64);
+            }
             self.cr.va.index_mut(i as usize).clean = size < 3;
             return true;
         }
@@ -8584,11 +8622,15 @@ extend Gen {
             let mut s: u32 = 0;
             let mut add: i64 = 0;
             let rv = self.reg(t.b);
+            let start = self.code.len() as u32;
             if self.sym_mem(t.a, t.c as i32, 1u32 << size, &mut s, &mut add) {
                 self.mem_sym(size_kind(1u32 << size), false, rv, s, add);
             } else {
                 let (base, off) = self.addr(t.a, t.c as i32);
                 self.mem(size_kind(1u32 << size), false, rv, base, off);
+            }
+            if self.code.len() as u32 > start {
+                self.vol_ranges.push(start as u64 << 32 | self.code.len() as u64);
             }
             return true;
         }
@@ -9165,7 +9207,7 @@ extend Gen {
                 };
                 if ld != NONE {
                     self.code[ld as usize] = self.code[ld as usize] & ~0x1Fu32 | a::IP0;
-                } else if tmov != NONE && !writes_x16(&self.code, tmov as usize + 1, n) {
+                } else if tmov != NONE && !touches_r_or_x16(&self.code, tmov as usize + 1, n, target) {
                     self.code[tmov as usize] = self.code[tmov as usize] & ~0x1Fu32 | a::IP0;
                 } else if target != a::IP0 as u8 {
                     self.emit(a::mov_reg(true, a::IP0 as u8, target));
@@ -10294,7 +10336,7 @@ extend Gen {
             let hi = (r & 0xFFFFFFFF) as usize;
             let mut j = lo;
             while j < hi && j < n {
-                self.p_flags[j] |= PF_PIN;
+                self.p_flags[j] |= PF_PIN | PF_VOL;
                 j += 1;
             }
         }
@@ -10751,7 +10793,7 @@ extend Gen {
             let hi = (r & 0xFFFFFFFF) as usize;
             let mut j = lo;
             while j < hi && j < n {
-                self.p_flags[j] |= PF_PIN;
+                self.p_flags[j] |= PF_PIN | PF_VOL;
                 j += 1;
             }
         }
@@ -13714,8 +13756,10 @@ extend Gen {
         }
         let pm_bytes: u32 = 16 * pm_pairs.len() as u32;
         // A leaf body keeps its return address in x30: no frame record, and its frame from sp. The
-        // compact unwind encoding's frameless form holds frames up to 65520 bytes.
-        let leaf = !csr_sw && self.frameless && !self.used_fp_retaddr && local + pm_bytes <= 32768 && self.cr.canary < 0 && !has_calls;
+        // compact unwind encoding's frameless form holds frames up to 65520 bytes, but Darwin's
+        // `UNWIND_ARM64_MODE_FRAMELESS` cannot encode saved callee-saved registers.
+        let has_csr = (self.cr.csr & (0x3FFu64 << 19 | 0xFFu64 << 40)) != 0;
+        let leaf = !csr_sw && self.frameless && !self.used_fp_retaddr && local + pm_bytes <= 32768 && self.cr.canary < 0 && !has_calls && (self.elf || !has_csr && pm_bytes == 0);
         // The callee-saved registers in the pairs compact unwind names (x19/x20 to x27/x28, d8/d9 to
         // d14/d15), both of a pair when the body uses one: each pair below the last, its lower register 8
         // bytes higher (x19 at x29 - 8), as libunwind reads a frame. `xs` and `vs` hold each pair's lower
@@ -13981,8 +14025,16 @@ extend Gen {
                         let o_e = self.cr.obj();
                         let enm = format("__sc_out.epi.{}", hit.stub_id);
                         esym = o_e.sym(&enm);
-                        let _ = o_e.define(esym, esec, 2, (epi.len() * 4) as u32, ob::SF_FUNC);
+                        let esz = (epi.len() * 4) as u32;
+                        let _ = o_e.define(esym, esec, 2, esz, ob::SF_FUNC);
                         o_e.put_words(esec, epi[0..epi.len()]);
+                        if self.elf {
+                            epi_stub_rules(o_e, esym, esz, leaf, xs, vs, local + pm_bytes);
+                        } else {
+                            o_e.frames.push(
+                                ob::OFrame { sym: esym, size: esz, cfi_at: 0, cfi_len: 0, compact: enc, off: 0 },
+                            );
+                        }
                         self.outliner.bind_sym(hit.stub_id, esym);
                     }
                 }
@@ -14216,9 +14268,11 @@ extend Gen {
             0u32
         };
         // Shrink-wrapped: per target word, its entry or exit stub (NONE: none yet); the warm code's `ret`, and
-        // the framed code's copy of the epilogue when the code holds none.
+        // the framed code's copy of the epilogue when the code holds none. Each appended stub's span is
+        // recorded in `stub_spans` (`off_w << 32 | len_w << 8 | kind`) for exact Mach-O and ELF unwind.
         let mut wret = NONE;
         let mut fret = NONE;
+        let mut stub_spans = Vector::<u64>::new();
         for q in 0..self.cr.fix.len() {
             let w = (self.cr.fix[q] >> 32) as u32;
             let mut to = self.cr.blk_at[(self.cr.fix[q] as u32) as usize];
@@ -14251,12 +14305,14 @@ extend Gen {
                 let base = body_n + elen;
                 to = if to >= body_n || epi_target != body_n && to == epi_target {
                     if wret == NONE {
-                        wret = base + stubs.len() as u32;
+                        let s0 = stubs.len() as u32;
+                        wret = base + s0;
                         if csr_sw || per_csr_sw {
                             stubs.extend_copy(epi_warm);
                         } else {
                             stubs.push(a::RET);
                         }
+                        stub_spans.push(wret as u64 << 32 | (stubs.len() as u32 - s0) as u64 << 8 | 0u64);
                     }
                     wret
                 } else if inlined_pro && to == ra {
@@ -14265,7 +14321,8 @@ extend Gen {
                     switch enter.get(&to) {
                         Some(x) => *x,
                         None => {
-                            let at = base + stubs.len() as u32;
+                            let s0 = stubs.len() as u32;
+                            let at = base + s0;
                             if csr_sw || per_csr_sw {
                                 stubs.extend_copy(pro_csr);
                             } else {
@@ -14273,6 +14330,7 @@ extend Gen {
                             }
                             let bw = base + stubs.len() as u32;
                             stubs.push(a::b(((to as i64 - bw as i64) * 4) as i32));
+                            stub_spans.push(at as u64 << 32 | (stubs.len() as u32 - s0) as u64 << 8 | 1u64);
                             enter.insert(to, at);
                             at
                         },
@@ -14281,8 +14339,10 @@ extend Gen {
             } else if sw && w >= ra && to >= body_n && !used && epi_target == body_n {
                 // From the framed code to the epilogue, which is not in the code: a copy of it.
                 if fret == NONE {
-                    fret = body_n + elen + stubs.len() as u32;
+                    let s0 = stubs.len() as u32;
+                    fret = body_n + elen + s0;
                     stubs.extend_copy(epi);
+                    stub_spans.push(fret as u64 << 32 | (stubs.len() as u32 - s0) as u64 << 8 | 3u64);
                 }
                 to = fret;
             } else if (sw || per_csr_sw) && w >= ra && to < ra {
@@ -14292,7 +14352,8 @@ extend Gen {
                 to = (switch leave.get(&to) {
                     Some(x) => *x,
                     None => {
-                        let at = base + stubs.len() as u32;
+                        let s0 = stubs.len() as u32;
+                        let at = base + s0;
                         if per_csr_sw {
                             per_csr_plan.emit_fp_cold_restore(stubs);
                         } else if csr_sw {
@@ -14308,6 +14369,7 @@ extend Gen {
                         }
                         let bw = base + stubs.len() as u32;
                         stubs.push(a::b(((to as i64 - bw as i64) * 4) as i32));
+                        stub_spans.push(at as u64 << 32 | (stubs.len() as u32 - s0) as u64 << 8 | 2u64);
                         leave.insert(to, at);
                         at
                     },
@@ -14353,12 +14415,14 @@ extend Gen {
                     let base = body_n + elen;
                     to = if to >= body_n || epi_target != body_n && to == epi_target {
                         if wret == NONE {
-                            wret = base + stubs.len() as u32;
+                            let s0 = stubs.len() as u32;
+                            wret = base + s0;
                             if csr_sw || per_csr_sw {
                                 stubs.extend_copy(epi_warm);
                             } else {
                                 stubs.push(a::RET);
                             }
+                            stub_spans.push(wret as u64 << 32 | (stubs.len() as u32 - s0) as u64 << 8 | 0u64);
                         }
                         wret
                     } else if inlined_pro && to == ra {
@@ -14367,7 +14431,8 @@ extend Gen {
                         switch enter.get(&to) {
                             Some(nx) => *nx,
                             None => {
-                                let at = base + stubs.len() as u32;
+                                let s0 = stubs.len() as u32;
+                                let at = base + s0;
                                 if csr_sw || per_csr_sw {
                                     stubs.extend_copy(pro_csr);
                                 } else {
@@ -14375,6 +14440,7 @@ extend Gen {
                                 }
                                 let bw = base + stubs.len() as u32;
                                 stubs.push(a::b(((to as i64 - bw as i64) * 4) as i32));
+                                stub_spans.push(at as u64 << 32 | (stubs.len() as u32 - s0) as u64 << 8 | 1u64);
                                 enter.insert(to, at);
                                 at
                             },
@@ -14382,8 +14448,10 @@ extend Gen {
                     };
                 } else if sw && adr_w >= ra && to >= body_n && !used && epi_target == body_n {
                     if fret == NONE {
-                        fret = body_n + elen + stubs.len() as u32;
+                        let s0 = stubs.len() as u32;
+                        fret = body_n + elen + s0;
                         stubs.extend_copy(epi);
+                        stub_spans.push(fret as u64 << 32 | (stubs.len() as u32 - s0) as u64 << 8 | 3u64);
                     }
                     to = fret;
                 } else if (sw || per_csr_sw) && adr_w >= ra && to < ra {
@@ -14391,7 +14459,8 @@ extend Gen {
                     to = (switch leave.get(&to) {
                         Some(nx) => *nx,
                         None => {
-                            let at = base + stubs.len() as u32;
+                            let s0 = stubs.len() as u32;
+                            let at = base + s0;
                             if per_csr_sw {
                                 per_csr_plan.emit_fp_cold_restore(stubs);
                             } else if csr_sw {
@@ -14407,6 +14476,7 @@ extend Gen {
                             }
                             let bw = base + stubs.len() as u32;
                             stubs.push(a::b(((to as i64 - bw as i64) * 4) as i32));
+                            stub_spans.push(at as u64 << 32 | (stubs.len() as u32 - s0) as u64 << 8 | 2u64);
                             leave.insert(to, at);
                             at
                         },
@@ -14437,8 +14507,10 @@ extend Gen {
             let is_uncond = (self.code[w as usize] & 0xFC000000) == 0x14000000;
             if (csr_sw || per_csr_sw) && w < ra {
                 if wret == NONE {
-                    wret = body_n + elen + stubs.len() as u32;
+                    let s0 = stubs.len() as u32;
+                    wret = body_n + elen + s0;
                     stubs.extend_copy(epi_warm);
+                    stub_spans.push(wret as u64 << 32 | (stubs.len() as u32 - s0) as u64 << 8 | 0u64);
                 }
                 let off = (wret as i64 - w as i64) * 4;
                 if !a::reaches(self.code[w as usize], off) {
@@ -14519,7 +14591,8 @@ extend Gen {
                     self.code[w as usize] = a::repatch(self.code[w as usize], ((found_at as i64 - w as i64) * 4) as i32);
                     continue;
                 }
-                let stub_start = self.code.len() as u32 + elen + stubs.len() as u32;
+                let s0 = stubs.len() as u32;
+                let stub_start = self.code.len() as u32 + elen + s0;
                 tail_stub_k.push(tk);
                 tail_stub_os.push(os);
                 tail_stub_at.push(stub_start);
@@ -14546,6 +14619,16 @@ extend Gen {
                 self.code[w as usize] = word;
             } else {
                 stubs.push(word);
+                if sw || per_csr_sw {
+                    let slen = if is_warm {
+                        epi_warm.len() as u32
+                    } else {
+                        epi.len() as u32
+                    };
+                    let stub_start = self.code.len() as u32 + elen + stubs.len() as u32 - slen;
+                    let sk: u64 = ast::pick(is_warm, 0u64, 3u64);
+                    stub_spans.push(stub_start as u64 << 32 | slen as u64 << 8 | sk);
+                }
             }
         }
         // Into the object.
@@ -14600,50 +14683,50 @@ extend Gen {
                 &mut self.cr.ctmp,
             );
         }
+        let pro_fp_w: u32 = if csr_sw || per_csr_sw {
+            pro_csr.len() as u32
+        } else {
+            np + 2
+        };
         if sw && self.elf {
-            shrink_rules(o, k2, size, pl, ra, ast::pick(csr_sw, total, 0u32), xs, vs);
+            shrink_rules(
+                o,
+                k2,
+                size,
+                pl,
+                ra,
+                inlined_pro,
+                ins_ra,
+                pro_fp_w,
+                ast::pick(csr_sw, total, 0u32),
+                xs,
+                vs,
+                &stub_spans,
+            );
         } else if sw {
             // The warm code: frameless (no frame, or `total`-byte stack frame under `csr_sw`), RA in x30.
-            // The rest: the frame record at x29 with callee-saved pairs.
+            // The rest: the frame record at x29 with callee-saved pairs; stubs split per warm/framed state.
             let warm_enc = if csr_sw {
                 0x02000000u32 | total / 16 << 12
             } else {
                 0x02000000u32
             };
-            o.frames.push(ob::OFrame { sym: k2, size: (pl + ra) * 4, cfi_at: 0, cfi_len: 0, compact: warm_enc, off: 0 });
-            o.frames.push(
-                ob::OFrame {
-                    sym: k2,
-                    size: size - (pl + ra) * 4,
-                    cfi_at: 0,
-                    cfi_len: 0,
-                    compact: enc,
-                    off: (pl + ra) * 4,
-                },
-            );
+            let warm_end_w = if inlined_pro {
+                ins_ra + pro_fp_w
+            } else {
+                ra
+            };
+            let body_end_w = pl + body_n + elen;
+            push_cu_span(o, k2, 0, pl + warm_end_w, warm_enc);
+            push_cu_span(o, k2, pl + warm_end_w, body_end_w - (pl + warm_end_w), enc);
+            emit_stub_cu_spans(o, k2, pl, pro_fp_w, warm_enc, enc, &stub_spans);
         } else if per_csr_sw && self.elf {
-            per_csr_rules(o, k2, size, pl, ra, top, xs, vs, per_csr_plan.warm_pairs());
+            per_csr_rules(o, k2, size, pl, ra, inlined_pro, ins_ra, top, xs, vs, per_csr_plan.warm_pairs(), &stub_spans);
         } else if per_csr_sw {
-            o.frames.push(
-                ob::OFrame {
-                    sym: k2,
-                    size: (pl + ra) * 4,
-                    cfi_at: 0,
-                    cfi_len: 0,
-                    compact: per_csr_plan.warm_enc,
-                    off: 0,
-                },
-            );
-            o.frames.push(
-                ob::OFrame {
-                    sym: k2,
-                    size: size - (pl + ra) * 4,
-                    cfi_at: 0,
-                    cfi_len: 0,
-                    compact: enc,
-                    off: (pl + ra) * 4,
-                },
-            );
+            let body_end_w = pl + body_n + elen;
+            push_cu_span(o, k2, 0, pl + ra, per_csr_plan.warm_enc);
+            push_cu_span(o, k2, pl + ra, body_end_w - (pl + ra), enc);
+            emit_stub_cu_spans(o, k2, pl, pro_fp_w, per_csr_plan.warm_enc, enc, &stub_spans);
         } else if self.elf && leaf {
             leaf_rules(o, k2, size, xs, vs, pl, local + pm_bytes);
         } else if self.elf {
@@ -14666,9 +14749,9 @@ extend Gen {
     }
 
     // The word of `code[from..to]` that loads register `r` (`ldr x`, unsigned offset) last, when no later
-    // word writes `r` or x16 (`writes_x16`, which counts `r`'s reads too): a sibling call's callee, which
-    // that load can put in x16 itself. NONE else.
+    // word reads or writes `r` or writes x16: a sibling call's callee, which that load can put in x16 itself.
     const fn target_load(self: &Self, r: u8, from: usize, to: usize) u32 {
+        let rbit = 1u64 << r as u64;
         let mut k = to;
         // Each step looks one word back: at most the block's words.
         while k > from {
@@ -14677,7 +14760,8 @@ extend Gen {
             if (w & 0xFFC0001F) == (0xF9400000 | r as u32) {
                 return ast::pick(writes_x16(&self.code, k + 1, to), NONE, k as u32);
             }
-            if (w & 0x1F) == r as u32 || (w >> 10 & 0x1F) == r as u32 {
+            let mi = mir::decode_minst(w, 0, false);
+            if (mi.fl & (mir::MF_CALL | mir::MF_BRANCH | mir::MF_VOL)) != 0 || mi.op == mir::MO_OTHER || ((mi.rd | mi.wr) & rbit) != 0 {
                 return NONE;
             }
         }
@@ -14887,30 +14971,92 @@ fn pair_rules(o: &mut ob::Obj, xs: &Vector<u32>, vs: &Vector<u32>) {
     }
 }
 
-// The unwind rules of shrink-wrapped function `sym` (`size` bytes) for `.eh_frame`: the common entry's
-// (no frame, or `sp + total` after the `pl`-word warm stack allocation under CSR-only shrink-wrap, with
-// RA in x30) to its framed code's first word `pl + ra`; from there the frame record (CFA = x29 + 16, x29
-// and x30 saved below it) and the callee-saved pairs below it (`pair_rules`).
-fn shrink_rules(o: &mut ob::Obj, sym: u32, size: u32, pl: u32, ra: u32, total: u32, xs: &Vector<u32>, vs: &Vector<u32>) {
-    let c0 = o.cfi.len() as u32;
-    if pl != 0 {
-        if pl < 64 {
-            o.cfi.push((0x40 | pl) as u8);
-        } else {
-            o.cfi.push(0x04);
-            ob::w32(&mut o.cfi, pl);
+// Append a Mach-O compact unwind range `[off_w * 4, (off_w + len_w) * 4)`, coalescing with the
+// preceding range when contiguous and identical in encoding.
+fn push_cu_span(o: &mut ob::Obj, sym: u32, off_w: u32, len_w: u32, compact: u32) {
+    if len_w == 0 {
+        return;
+    }
+    let off = off_w * 4;
+    let sz = len_w * 4;
+    let n = o.frames.len();
+    if n != 0 {
+        let prev = o.frames[n - 1];
+        if prev.sym == sym && prev.compact == compact && prev.off + prev.size == off {
+            o.frames.index_mut(n - 1).size += sz;
+            return;
         }
-        o.cfi.push(0x0E);
-        ob::uleb(&mut o.cfi, total);
     }
-    if ra < 64 {
-        o.cfi.push((0x40 | ra) as u8);
+    o.frames.push(ob::OFrame { sym: sym, size: sz, cfi_at: 0, cfi_len: 0, compact: compact, off: off });
+}
+
+fn emit_stub_cu_spans(
+    o: &mut ob::Obj,
+    sym: u32,
+    pl: u32,
+    pro_fp_w: u32,
+    warm_enc: u32,
+    enc: u32,
+    stub_spans: &Vector<u64>,
+) {
+    for q in 0..stub_spans.len() {
+        let sp = stub_spans[q];
+        let off_w = pl + (sp >> 32) as u32;
+        let len_w = (sp >> 8 & 0xFFFFFF) as u32;
+        let kind = sp & 0xFF;
+        if kind == 0 {
+            push_cu_span(o, sym, off_w, len_w, warm_enc);
+        } else if kind == 1 {
+            let w0 = pro_fp_w.min(len_w);
+            push_cu_span(o, sym, off_w, w0, warm_enc);
+            push_cu_span(o, sym, off_w + w0, len_w - w0, enc);
+        } else if kind == 2 {
+            let c0 = ast::pick(len_w > 1, len_w - 1, 0u32);
+            push_cu_span(o, sym, off_w, c0, enc);
+            push_cu_span(o, sym, off_w + c0, len_w - c0, warm_enc);
+        } else {
+            push_cu_span(o, sym, off_w, len_w, enc);
+        }
+    }
+}
+
+fn cfa_adv(cfi: &mut Vector<u8>, cur_w: &mut u32, target_w: u32) {
+    if target_w <= *cur_w {
+        return;
+    }
+    let d = target_w - *cur_w;
+    if d < 64 {
+        cfi.push((0x40 | d) as u8);
     } else {
-        // DW_CFA_advance_loc4.
-        o.cfi.push(0x04);
-        ob::w32(&mut o.cfi, ra);
+        cfi.push(0x04);
+        ob::w32(cfi, d);
     }
-    // DW_CFA_def_cfa x29, 16; x29 at CFA - 16, x30 at CFA - 8.
+    *cur_w = target_w;
+}
+
+fn emit_sw_warm_cfa(o: &mut ob::Obj, total: u32, xs: &Vector<u32>, vs: &Vector<u32>) {
+    o.cfi.push(0x0C);
+    o.cfi.push(a::SP as u8);
+    ob::uleb(&mut o.cfi, total);
+    o.cfi.push(0x08);
+    o.cfi.push(a::FP as u8);
+    o.cfi.push(0x08);
+    o.cfi.push(a::LR as u8);
+    let nx = xs.len() as u32;
+    for k in 0..nx + vs.len() as u32 {
+        let lo = if k < nx {
+            xs[k as usize]
+        } else {
+            64 + vs[(k - nx) as usize]
+        };
+        o.cfi.push(0x08);
+        ob::uleb(&mut o.cfi, lo);
+        o.cfi.push(0x08);
+        ob::uleb(&mut o.cfi, lo + 1);
+    }
+}
+
+fn emit_sw_framed_cfa(o: &mut ob::Obj, xs: &Vector<u32>, vs: &Vector<u32>) {
     o.cfi.push(0x0C);
     o.cfi.push(a::FP as u8);
     o.cfi.push(16);
@@ -14919,40 +15065,211 @@ fn shrink_rules(o: &mut ob::Obj, sym: u32, size: u32, pl: u32, ra: u32, total: u
     o.cfi.push(0x80 | a::LR as u8);
     o.cfi.push(1);
     pair_rules(o, xs, vs);
+}
+
+fn emit_sw_pro_cfa(
+    o: &mut ob::Obj,
+    cur_w: &mut u32,
+    start_w: u32,
+    pro_fp_w: u32,
+    total: u32,
+    xs: &Vector<u32>,
+    vs: &Vector<u32>,
+) {
+    if total == 0 {
+        let npush = (xs.len() + vs.len()) as u32;
+        cfa_adv(&mut o.cfi, cur_w, start_w + 1);
+        o.cfi.push(0x0E);
+        ob::uleb(&mut o.cfi, 16 + 16 * npush);
+        if npush != 0 {
+            cfa_adv(&mut o.cfi, cur_w, start_w + 1 + npush);
+        }
+        o.cfi.push(0x80 | a::FP as u8);
+        o.cfi.push(2);
+        o.cfi.push(0x80 | a::LR as u8);
+        o.cfi.push(1);
+        pair_rules(o, xs, vs);
+        cfa_adv(&mut o.cfi, cur_w, start_w + pro_fp_w);
+        o.cfi.push(0x0C);
+        o.cfi.push(a::FP as u8);
+        o.cfi.push(16);
+    } else {
+        cfa_adv(&mut o.cfi, cur_w, start_w + pro_fp_w);
+        emit_sw_framed_cfa(o, xs, vs);
+    }
+}
+
+// The unwind rules of an outlined epilogue stub `__sc_out.epi.*` for `.eh_frame`: the caller's frame
+// is already active at offset 0.
+fn epi_stub_rules(o: &mut ob::Obj, sym: u32, size: u32, leaf: bool, xs: &Vector<u32>, vs: &Vector<u32>, local: u32) {
+    let c0 = o.cfi.len() as u32;
+    if !leaf {
+        emit_sw_framed_cfa(o, xs, vs);
+    } else {
+        let nx = xs.len() as u32;
+        let npush = nx + vs.len() as u32;
+        if 16 * npush + local != 0 {
+            o.cfi.push(0x0E);
+            ob::uleb(&mut o.cfi, 16 * npush + local);
+        }
+        for k in 0..npush {
+            let lo = if k < nx {
+                xs[k as usize]
+            } else {
+                64 + vs[(k - nx) as usize]
+            };
+            o.cfi.push(0x05);
+            ob::uleb(&mut o.cfi, lo);
+            ob::uleb(&mut o.cfi, 2 * k + 1);
+            o.cfi.push(0x05);
+            ob::uleb(&mut o.cfi, lo + 1);
+            ob::uleb(&mut o.cfi, 2 * k + 2);
+        }
+    }
     o.frames.push(ob::OFrame { sym: sym, size: size, cfi_at: c0, cfi_len: o.cfi.len() as u32 - c0, compact: 0, off: 0 });
 }
 
+// The unwind rules of shrink-wrapped function `sym` (`size` bytes) for `.eh_frame`: the common entry's
+// (no frame, or `sp + total` after the `pl`-word warm stack allocation under CSR-only shrink-wrap, with
+// RA in x30) to its framed code's first word `pl + ra` (or step-by-step across an inlined prologue),
+// then transitions across warm/enter/leave/cold stubs in `stub_spans`.
+fn shrink_rules(
+    o: &mut ob::Obj,
+    sym: u32,
+    size: u32,
+    pl: u32,
+    ra: u32,
+    inlined_pro: bool,
+    ins_ra: u32,
+    pro_fp_w: u32,
+    total: u32,
+    xs: &Vector<u32>,
+    vs: &Vector<u32>,
+    stub_spans: &Vector<u64>,
+) {
+    let c0 = o.cfi.len() as u32;
+    let mut cur_w: u32 = 0;
+    if pl != 0 {
+        cfa_adv(&mut o.cfi, &mut cur_w, pl);
+        o.cfi.push(0x0E);
+        ob::uleb(&mut o.cfi, total);
+    }
+    if inlined_pro {
+        emit_sw_pro_cfa(o, &mut cur_w, pl + ins_ra, pro_fp_w, total, xs, vs);
+    } else {
+        cfa_adv(&mut o.cfi, &mut cur_w, pl + ra);
+        emit_sw_framed_cfa(o, xs, vs);
+    }
+    let mut in_framed = true;
+    for q in 0..stub_spans.len() {
+        let sp = stub_spans[q];
+        let off_w = pl + (sp >> 32) as u32;
+        let len_w = (sp >> 8 & 0xFFFFFF) as u32;
+        let kind = sp & 0xFF;
+        if kind == 0 {
+            if in_framed {
+                cfa_adv(&mut o.cfi, &mut cur_w, off_w);
+                emit_sw_warm_cfa(o, total, xs, vs);
+                in_framed = false;
+            }
+        } else if kind == 1 {
+            if in_framed {
+                cfa_adv(&mut o.cfi, &mut cur_w, off_w);
+                emit_sw_warm_cfa(o, total, xs, vs);
+            }
+            emit_sw_pro_cfa(o, &mut cur_w, off_w, pro_fp_w.min(len_w), total, xs, vs);
+            in_framed = true;
+        } else if kind == 2 {
+            if !in_framed {
+                cfa_adv(&mut o.cfi, &mut cur_w, off_w);
+                emit_sw_framed_cfa(o, xs, vs);
+            }
+            if len_w > 1 {
+                cfa_adv(&mut o.cfi, &mut cur_w, off_w + len_w - 1);
+            } else {
+                cfa_adv(&mut o.cfi, &mut cur_w, off_w);
+            }
+            emit_sw_warm_cfa(o, total, xs, vs);
+            in_framed = false;
+        } else if !in_framed {
+            cfa_adv(&mut o.cfi, &mut cur_w, off_w);
+            emit_sw_framed_cfa(o, xs, vs);
+            in_framed = true;
+        }
+    }
+    o.frames.push(ob::OFrame { sym: sym, size: size, cfi_at: c0, cfi_len: o.cfi.len() as u32 - c0, compact: 0, off: 0 });
+}
+
+fn emit_per_csr_cold_same(o: &mut ob::Obj, xs: &Vector<u32>, vs: &Vector<u32>, w_np: u32) {
+    let nx = xs.len() as u32;
+    let np = nx + vs.len() as u32;
+    for k in w_np..np {
+        let lo = if k < nx {
+            xs[k as usize]
+        } else {
+            64 + vs[(k - nx) as usize]
+        };
+        o.cfi.push(0x08);
+        ob::uleb(&mut o.cfi, lo);
+        o.cfi.push(0x08);
+        ob::uleb(&mut o.cfi, lo + 1);
+    }
+}
+
+fn emit_per_csr_cold_save(o: &mut ob::Obj, xs: &Vector<u32>, vs: &Vector<u32>, w_np: u32) {
+    let nx = xs.len() as u32;
+    let np = nx + vs.len() as u32;
+    for k in w_np..np {
+        let lo = if k < nx {
+            xs[k as usize]
+        } else {
+            64 + vs[(k - nx) as usize]
+        };
+        o.cfi.push(0x05);
+        ob::uleb(&mut o.cfi, lo);
+        ob::uleb(&mut o.cfi, 3 + 2 * k);
+        o.cfi.push(0x05);
+        ob::uleb(&mut o.cfi, lo + 1);
+        ob::uleb(&mut o.cfi, 4 + 2 * k);
+    }
+}
+
 // The unwind rules of a per-CSR shrink-wrapped function `sym` (`size` bytes) for `.eh_frame`:
-// prologue saves `fp`/`lr` and `w_np` warm pairs (CFA = x29 + 16), then at `pl + ra` the remaining
-// `w_np..np` cold pairs are saved below them (`pair_rules` offsets `3 + 2*k`, `4 + 2*k`).
+// prologue saves `fp`/`lr` and `w_np` warm pairs (CFA = x29 + 16), then at `pl + ra` (or step-by-step
+// across an inlined `pro_csr`) the remaining `w_np..np` cold pairs are saved below them, with exact
+// warm/cold transitions across `stub_spans`.
 fn per_csr_rules(
     o: &mut ob::Obj,
     sym: u32,
     size: u32,
     pl: u32,
     ra: u32,
+    inlined_pro: bool,
+    ins_ra: u32,
     top: u32,
     xs: &Vector<u32>,
     vs: &Vector<u32>,
     w_np: u32,
+    stub_spans: &Vector<u64>,
 ) {
     let c0 = o.cfi.len() as u32;
     let nx = xs.len() as u32;
     let np = nx + vs.len() as u32;
-    o.cfi.push(0x40 | 1);
+    let mut cur_w: u32 = 0;
+    cfa_adv(&mut o.cfi, &mut cur_w, 1);
     o.cfi.push(0x0E);
     ob::uleb(&mut o.cfi, top);
-    o.cfi.push(0x40 | 1);
+    cfa_adv(&mut o.cfi, &mut cur_w, 2);
     o.cfi.push(0x80 | a::FP as u8);
     o.cfi.push(2);
     o.cfi.push(0x80 | a::LR as u8);
     o.cfi.push(1);
-    o.cfi.push(0x40 | 1);
+    cfa_adv(&mut o.cfi, &mut cur_w, 3);
     o.cfi.push(0x0C);
     o.cfi.push(a::FP as u8);
     o.cfi.push(16);
     if w_np != 0 {
-        o.cfi.push((0x40 | w_np) as u8);
+        cfa_adv(&mut o.cfi, &mut cur_w, 3 + w_np);
         for k in 0..w_np {
             let lo = if k < nx {
                 xs[k as usize]
@@ -14967,40 +15284,93 @@ fn per_csr_rules(
             ob::uleb(&mut o.cfi, 4 + 2 * k);
         }
     }
-    let adv = pl + ra - (3 + w_np);
-    if adv < 64 {
-        o.cfi.push((0x40 | adv) as u8);
+    if inlined_pro {
+        for k in w_np..np {
+            cfa_adv(&mut o.cfi, &mut cur_w, pl + ins_ra + (k - w_np) + 1);
+            let lo = if k < nx {
+                xs[k as usize]
+            } else {
+                64 + vs[(k - nx) as usize]
+            };
+            o.cfi.push(0x05);
+            ob::uleb(&mut o.cfi, lo);
+            ob::uleb(&mut o.cfi, 3 + 2 * k);
+            o.cfi.push(0x05);
+            ob::uleb(&mut o.cfi, lo + 1);
+            ob::uleb(&mut o.cfi, 4 + 2 * k);
+        }
     } else {
-        o.cfi.push(0x04);
-        ob::w32(&mut o.cfi, adv);
+        cfa_adv(&mut o.cfi, &mut cur_w, pl + ra);
+        emit_per_csr_cold_save(o, xs, vs, w_np);
     }
-    for k in w_np..np {
-        let lo = if k < nx {
-            xs[k as usize]
-        } else {
-            64 + vs[(k - nx) as usize]
-        };
-        o.cfi.push(0x05);
-        ob::uleb(&mut o.cfi, lo);
-        ob::uleb(&mut o.cfi, 3 + 2 * k);
-        o.cfi.push(0x05);
-        ob::uleb(&mut o.cfi, lo + 1);
-        ob::uleb(&mut o.cfi, 4 + 2 * k);
+    let mut in_cold = true;
+    for q in 0..stub_spans.len() {
+        let sp = stub_spans[q];
+        let off_w = pl + (sp >> 32) as u32;
+        let len_w = (sp >> 8 & 0xFFFFFF) as u32;
+        let kind = sp & 0xFF;
+        if kind == 0 {
+            if in_cold {
+                cfa_adv(&mut o.cfi, &mut cur_w, off_w);
+                emit_per_csr_cold_same(o, xs, vs, w_np);
+                in_cold = false;
+            }
+        } else if kind == 1 {
+            if in_cold {
+                cfa_adv(&mut o.cfi, &mut cur_w, off_w);
+                emit_per_csr_cold_same(o, xs, vs, w_np);
+            }
+            for k in w_np..np {
+                cfa_adv(&mut o.cfi, &mut cur_w, off_w + (k - w_np) + 1);
+                let lo = if k < nx {
+                    xs[k as usize]
+                } else {
+                    64 + vs[(k - nx) as usize]
+                };
+                o.cfi.push(0x05);
+                ob::uleb(&mut o.cfi, lo);
+                ob::uleb(&mut o.cfi, 3 + 2 * k);
+                o.cfi.push(0x05);
+                ob::uleb(&mut o.cfi, lo + 1);
+                ob::uleb(&mut o.cfi, 4 + 2 * k);
+            }
+            in_cold = true;
+        } else if kind == 2 {
+            if !in_cold {
+                cfa_adv(&mut o.cfi, &mut cur_w, off_w);
+                emit_per_csr_cold_save(o, xs, vs, w_np);
+            }
+            cfa_adv(&mut o.cfi, &mut cur_w, off_w + ast::pick(len_w > 1, len_w - 1, 0u32));
+            emit_per_csr_cold_same(o, xs, vs, w_np);
+            in_cold = false;
+        } else if !in_cold {
+            cfa_adv(&mut o.cfi, &mut cur_w, off_w);
+            emit_per_csr_cold_save(o, xs, vs, w_np);
+            in_cold = true;
+        }
     }
     o.frames.push(ob::OFrame { sym: sym, size: size, cfi_at: c0, cfi_len: o.cfi.len() as u32 - c0, compact: 0, off: 0 });
 }
 
-// The unwind rules of leaf function `sym` (`size` bytes, a prologue of `pl` words) for `.eh_frame`: the
-// return address stays in x30; the CFA is sp plus the bytes of the callee-saved pairs whose lower
-// registers are `xs` and `vs` (the lower register at the pair's top, its upper one 8 bytes below) after the
-// first store, which moves sp past all of them, then plus the `local` bytes the prologue's end has
-// allocated.
-// Whether a word of `code[from..to]` may write x16: one whose register field at bit 0 or at bit 10 is 16
-// (each destination field; a store or a source there counts too, which only keeps the move).
+// Whether a word of `code[from..to]` may write x16 (or is a call, branch, barrier, or undecoded op).
 const fn writes_x16(code: &Vector<u32>, from: usize, to: usize) bool {
+    let x16 = 1u64 << a::IP0 as u64;
     for k in from..to {
-        let w = code[k];
-        if (w & 0x1F) == a::IP0 || (w >> 10 & 0x1F) == a::IP0 {
+        let mi = mir::decode_minst(code[k], 0, false);
+        if (mi.fl & (mir::MF_CALL | mir::MF_BRANCH | mir::MF_VOL)) != 0 || mi.op == mir::MO_OTHER || (mi.wr & x16) != 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether a word of `code[from..to]` reads or writes `r`, or may write x16.
+const fn touches_r_or_x16(code: &Vector<u32>, from: usize, to: usize, r: u8) bool {
+    let x16 = 1u64 << a::IP0 as u64;
+    let rbit = 1u64 << r as u64;
+    for k in from..to {
+        let mi = mir::decode_minst(code[k], 0, false);
+        if (mi.fl & (mir::MF_CALL | mir::MF_BRANCH | mir::MF_VOL)) != 0 || mi.op == mir::MO_OTHER || (mi.wr & x16) != 0 || ((mi.rd | mi.wr) & rbit) != 0 {
             return true;
         }
     }
@@ -15430,6 +15800,9 @@ extend Gen {
                 self.ld_lane(fb, t.b, k, lt, false, false);
                 self.emit(a::fcmp(dd, fa - V0, fb - V0));
                 self.emit(a::csel(true, 1, 0, x, a::ZR, a::ZR, a::invert(cond)));
+                if c2 != NONE {
+                    self.emit(a::csel(true, 1, 0, x, x, a::ZR, a::invert(c2)));
+                }
                 self.st_lane(x, d, k, ml, false);
             }
             return;

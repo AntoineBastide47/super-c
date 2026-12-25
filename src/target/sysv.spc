@@ -160,12 +160,22 @@ pub(package) fn sc_arg_differs(b: &Body, sig: u32, ptr: u32, vregs: u32) bool {
     let rt = b.pool[sig as usize + 2];
     let mut gp: u32 = 0;
     let mut vr: u32 = 0;
-    if rt != T_NONE as u32 && classify_type(b, rt, ptr, vregs, 16, &mut cls) == 0 {
+    if rt != T_NONE as u32 && ((rt & AGG) == 0 || size_align(b, rt, ptr).0 != 0) && classify_type(
+        b,
+        rt,
+        ptr,
+        vregs,
+        16,
+        &mut cls,
+    ) == 0 {
         gp = 1;
     }
     let np = b.pool[sig as usize];
     for k in 0..np {
         let pt = b.pool[(sig + 3 + k) as usize];
+        if (pt & AGG) != 0 && size_align(b, pt, ptr).0 == 0 {
+            continue;
+        }
         let n16 = classify_type(b, pt, ptr, vregs, 16, &mut cls);
         if n16 == 0 && (pt & AGG) != 0 {
             let n32 = classify_type(b, pt, ptr, vregs, 32, &mut cls);
@@ -229,17 +239,21 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, vregs: u32, sc_ret: bool,
     let rt = b.pool[sig as usize + 2];
     let mut r = none();
     if rt != T_NONE as u32 {
-        let rmax: u32 = ast::pick(sc_ret && (fixed & SIG_VARIADIC) == 0 && (rt & AGG) != 0, 32, 16);
-        let n = classify_type(b, rt, ptr, vregs, rmax, &mut cls);
-        r.p0 = out.parts.len() as u32;
-        if n == 0 {
-            r.kind = L_SRET;
-            gp = 1;
+        if (rt & AGG) != 0 && size_align(b, rt, ptr).0 == 0 {
+            // Zero-sized aggregate return takes no registers and no hidden sret pointer.
         } else {
-            r.kind = L_REG;
-            let mut g: u32 = 0;
-            let mut v: u32 = 0;
-            put_parts(b, rt, ptr, cls, n, &mut g, &mut v, true, &mut r, &mut out.parts);
+            let rmax: u32 = ast::pick(sc_ret && (fixed & SIG_VARIADIC) == 0 && (rt & AGG) != 0, 32, 16);
+            let n = classify_type(b, rt, ptr, vregs, rmax, &mut cls);
+            r.p0 = out.parts.len() as u32;
+            if n == 0 {
+                r.kind = L_SRET;
+                gp = 1;
+            } else {
+                r.kind = L_REG;
+                let mut g: u32 = 0;
+                let mut v: u32 = 0;
+                put_parts(b, rt, ptr, cls, n, &mut g, &mut v, true, &mut r, &mut out.parts);
+            }
         }
     }
     for k in 0..np {
@@ -252,6 +266,11 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, vregs: u32, sc_ret: bool,
         let (size, al) = size_align(b, pt, ptr);
         let mut loc = none();
         loc.p0 = out.parts.len() as u32;
+        if (pt & AGG) != 0 && size == 0 {
+            loc.kind = L_REG;
+            out.locs.push(loc);
+            continue;
+        }
         let amax: u32 = ast::pick(sc_ret && (fixed & SIG_VARIADIC) == 0 && (pt & AGG) != 0, 32, 16);
         let n = classify_type(b, pt, ptr, vregs, amax, &mut cls);
         let mut ng: u32 = 0;

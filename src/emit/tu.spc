@@ -370,7 +370,18 @@ extend TuEmit {
         let ms = da.ext(it.decl).aggregate.members;
         let la = self.layout_attrs(it.m, it.decl);
         let packed = (la & 1) != 0;
-        let align_attr = la >> 1;
+        let mut align_attr = la >> 1;
+        // `std::int::Int<128>` and `UInt<128>` match C's `__int128` 16-byte natural alignment.
+        if !packed && align_attr < 16 {
+            let pth = self.p().modules.at(it.m as usize).path.as_str();
+            if pth == "__std::int" || pth == "std::int" {
+                let sp = da.at_const(da.ext_name(it.decl)).as_data.name.text;
+                let dnm = self.p().modules.at(it.m as usize).source.as_str().slice(sp.start as usize, sp.end as usize);
+                if (dnm == "Int" || dnm == "UInt") && nm.ends_with("__128") {
+                    align_attr = 16;
+                }
+            }
+        }
         // Field plan: a zero-sized field takes no C member (storage is a function of final layout,
         // and strict C11 has no zero-sized object). `keep`: 1 = stored, 0 = elided, 2 = not a
         // field node. A struct with no stored field is itself zero-sized: no C definition exists
