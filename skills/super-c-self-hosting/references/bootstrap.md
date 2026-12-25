@@ -10,12 +10,12 @@ runs every later step of the gate: the one-worker and every-core C emissions und
 seed (`--emit-c`), which must give byte-identical trees, type tables and item indexes; the one-worker
 and every-core debug builds, whose native objects must be byte-identical; the readability rules of
 the emitted C; and, when `SC_TEST_CC` names a C compiler, the strict C warnings over every unit of the
-tree (its `__cflags` plus `CONTRACT_STRICT_CFLAGS`, `-fsyntax-only`). `check.sh` (the commit hook)
-auto-detects `WASI_SDK_PATH` when `wasmtime` is installed, runs `ci/cross_gate.sh` (cross-target
-release lowering under `SC_CG_VERIFY=1` over `ci/cross_lowering_corpus.spc` and compiler builds for
-`windows/x86_64` and `wasm/wasm32`, plus local `wasmtime` and Rosetta 2 `x86_64` Mach-O execution),
-and ends with `sh ci/gate.sh --core` over the compiler its bootstrap step rebuilt: every step but
-check.sh itself. The release workflow runs `sh ci/gate.sh --core` on macOS, Linux and Windows, and
+tree (its `__cflags` plus `CONTRACT_STRICT_CFLAGS`, `-fsyntax-only`). `check.sh` (the commit hook) auto-detects `WASI_SDK_PATH` when `wasmtime` is installed, runs
+`ci/cross_gate.sh` (cross-target release lowering under `SC_CG_VERIFY=1` over
+`ci/cross_lowering_corpus.spc` and compiler builds for `windows/x86_64` and `wasm/wasm32`,
+precompiled `super-c.wasm` `cli_fmt_test` execution under `wasmtime`, local `wasmtime` SIMD and
+Rosetta 2 `x86_64` Mach-O execution, and the `SC_TEST_CC` `compare` C-emission lane), and ends with
+`sh ci/gate.sh --core` over the compiler its bootstrap step rebuilt: every step but check.sh itself. The release workflow runs `sh ci/gate.sh --core` on macOS, Linux and Windows, and
 `sh ci/gate.sh --strict-c` in the Linux clang compare job (one `--emit-c` pass plus readability
 and strict C warnings without repeating fixpoint, worker-identity, or optimizer-cache checks).
 

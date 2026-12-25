@@ -40,8 +40,9 @@ Tests live under `tests/` (`tests/harness.spc`, `tests/cli_harness.spc`).
   `check.sh` also runs `ci/cross_gate.sh` under `SC_CG_VERIFY=1`: release lowering over
   `ci/cross_lowering_corpus.spc` (`linux/x86_64` baseline/`x86-64-v3`/`x86-64-v4`,
   `windows/x86_64` baseline/`x86-64-v3`, `linux/aarch64`, `wasm/wasm32` `+relaxed-simd`),
-  compiler release lowering for `windows/x86_64` and `wasm/wasm32`, plus local `wasmtime` SIMD
-  conformance and Rosetta 2 `x86_64` Mach-O execution when available.
+  compiler release lowering for `windows/x86_64` and `wasm/wasm32`, precompiled `super-c.wasm`
+  `cli_fmt_test` execution under `wasmtime`, local `wasmtime` SIMD conformance, Rosetta 2 `x86_64`
+  Mach-O execution, and the `SC_TEST_CC` `compare` C-emission lane when available.
   `tests/codegen/lir_test.spc` tests LIR parser/verifier/evaluator; `lir_eval_test.spc` checks
   unoptimized and optimized LIR against CTFE in one build via `SC_LIR_EVAL=both` (debug via
   `SC_LIR_RUN=<sym> SC_LIR_TRACE=1`).

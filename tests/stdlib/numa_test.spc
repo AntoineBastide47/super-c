@@ -24,7 +24,9 @@ fn numa_topology_and_sysfs_parser() {
     assert((bits[1] & 1u64 << 1) != 0, "bit 65 set");
     assert((bits[1] & 1u64 << 2) != 0, "bit 66 set");
 
+    assert_eq(numa::node_count(), nc);
     assert(numa::pin_thread_to_node(0), "pin_thread_to_node(0) succeeds");
+    assert(numa::pin_thread_to_node(0), "pin_thread_to_node(0) cached hit succeeds");
     assert(!numa::pin_thread_to_node(9999), "pin_thread_to_node(out-of-range) fails");
 }
 

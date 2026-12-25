@@ -3379,6 +3379,9 @@ fn build_scheduler() *mut Scheduler
     // Line-aligned: see Worker.pad for why the alignment matters.
     let deques = (unsafe g.alloc(array_bytes::<Worker>(nw), LINE)) as *mut Worker;
     let parkers = (unsafe g.alloc(array_bytes::<Parker>(nw), LINE)) as *mut Parker;
+    // Preload NUMA topology before spawning workers so worker startup never opens sysfs descriptors
+    // concurrently with user code (e.g. lowest-free-fd reuse after close).
+    pnuma::warm_topology();
     if pnuma::node_count() > 1 {
         let dq_bytes = array_bytes::<Worker>(nw);
         if dq_bytes >= 4096 {

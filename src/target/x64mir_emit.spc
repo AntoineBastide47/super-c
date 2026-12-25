@@ -7615,7 +7615,7 @@ fn emit_saturate_indefinite(c: &mut x::Code, d: bool, sz: u32, rd: u8, xs: u8) {
     c.land(ok, c.len());
 }
 
-fn emit_fp_cvt(cr: &mut place::Core, c: &mut x::Code, ins: &m::MInst) bool {
+fn emit_fp_cvt(cr: &mut place::Core, c: &mut x::Code, ins: &m::MInst, vw: u32) bool {
     if ins.sub == m::CVT_SI2F {
         if !is_fp(ins.dst) || !is_gp(ins.src0) {
             return false;
@@ -7784,8 +7784,8 @@ fn emit_fp_cvt(cr: &mut place::Core, c: &mut x::Code, ins: &m::MInst) bool {
         } else {
             0
         };
-        c.alu_ri(x::SUB, 8, x::RSP, 16);
-        c.vstore(16, tx, x::at(x::RSP, 0));
+        c.alu_ri(x::SUB, 8, x::RSP, vw as i32);
+        c.vstore(vw, tx, x::at(x::RSP, 0));
         c.vmov(tx, xs);
         c.rm(
             if d {
@@ -7801,8 +7801,8 @@ fn emit_fp_cvt(cr: &mut place::Core, c: &mut x::Code, ins: &m::MInst) bool {
         );
         reloc_rip(cr, c, x::R_PC32, k, 0);
         c.cvtf2si(d, 8, gp, tx);
-        c.vload(16, tx, x::at(x::RSP, 0));
-        c.alu_ri(x::ADD, 8, x::RSP, 16);
+        c.vload(vw, tx, x::at(x::RSP, 0));
+        c.alu_ri(x::ADD, 8, x::RSP, vw as i32);
         if checked {
             c.alu_ri(x::CMP, 8, gp, 1);
             let ok = c.jcc32(x::CC_NO);
@@ -7961,6 +7961,13 @@ pub(package) fn emit(
     out: &mut m::MirOut,
 ) bool {
     let nblk = mf.blocks.len();
+    let scratch_vw: u32 = if mf.uses_zmm {
+        64
+    } else if mf.uses_ymm {
+        32
+    } else {
+        16
+    };
     c.vex = cfg.avx;
     out.uses_ymm = mf.uses_ymm;
     let blk_cap = if cr.blk_at.len() > nblk {
@@ -9072,8 +9079,8 @@ pub(package) fn emit(
                         } else {
                             0
                         };
-                        c.alu_ri(x::SUB, 8, x::RSP, 16);
-                        c.vstore(16, tx, x::at(x::RSP, 0));
+                        c.alu_ri(x::SUB, 8, x::RSP, scratch_vw as i32);
+                        c.vstore(scratch_vw, tx, x::at(x::RSP, 0));
                         let ks = cr.const_sym("__sc_tab.", [sb, sb]);
                         c.vload(16, tx, x::rip());
                         reloc_rip(cr, c, x::R_PC32, ks, 0);
@@ -9093,8 +9100,8 @@ pub(package) fn emit(
                             tx,
                         );
                         c.byte(11);
-                        c.vload(16, tx, x::at(x::RSP, 0));
-                        c.alu_ri(x::ADD, 8, x::RSP, 16);
+                        c.vload(scratch_vw, tx, x::at(x::RSP, 0));
+                        c.alu_ri(x::ADD, 8, x::RSP, scratch_vw as i32);
                     } else if ins.sub == m::FP_SQRT {
                         if !is_fp(ins.src0) {
                             return false;
@@ -9264,7 +9271,7 @@ pub(package) fn emit(
                     }
                 },
                 m::MI_FP_CVT => {
-                    if !emit_fp_cvt(cr, c, &ins) {
+                    if !emit_fp_cvt(cr, c, &ins, scratch_vw) {
                         return false;
                     }
                 },

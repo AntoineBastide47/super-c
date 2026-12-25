@@ -4151,11 +4151,13 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     };
     // Waiting test parents transfer their slots to nested compilers. One process-tree slot per core keeps
     // independent tests parallel while nested compilers run serially instead of competing for the same cores.
-    // WASI has no processes, so no jobserver.
-    if PLATFORM != Platform::Wasm {
+    // WASI has no processes or OS threads, so no jobserver and always run serially.
+    let jobs = if PLATFORM == Platform::Wasm {
+        1u32
+    } else {
         unsafe shim::sc_jobserver_init(jobs_wanted as i32);
-    }
-    let jobs = (unsafe shim::sc_jobserver_claim(jobs_wanted as i32)) as u32;
+        (unsafe shim::sc_jobserver_claim(jobs_wanted as i32)) as u32
+    };
     // Fmt/lint take any number of paths; with none, the project discovers itself.
     let mut paths = Vector::<String>::new();
     if mode == Mode::MODE_FMT || mode == Mode::MODE_LINT || mode == Mode::MODE_AUDIT {

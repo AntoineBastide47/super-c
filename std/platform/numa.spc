@@ -6,6 +6,8 @@
 // Windows: `GetCurrentProcessorNumber` / `SetThreadAffinityMask`; honest single-node placement.
 // Android/WASI: honest single-node fallback.
 
+@platform(linux)
+import atomic;
 import sc_runtime;
 import stdlib;
 import string as cstring;
@@ -247,27 +249,120 @@ fn read_sysfs_text(path: str) Option<String> {
 }
 
 @platform(linux)
+const MAX_CACHED_NODES: usize = 16;
+@platform(linux)
+static mut G_NODE_COUNT: usize = 0;
+@platform(linux)
+static mut G_NODE_MASK_STATE: [i32; 16] = [0; 16];
+@platform(linux)
+static mut G_NODE_MASKS: [u64; 256] = [0; 256];
+
+@platform(linux)
 pub fn node_count() usize {
-    switch read_sysfs_text("/sys/devices/system/node/online") {
+    let cached = unsafe atomic::load_usize(&mut G_NODE_COUNT, 1);
+    if cached != 0 {
+        return cached;
+    }
+    let n = switch read_sysfs_text("/sys/devices/system/node/online") {
         Some(txt) => {
             let mut empty: [u64; 4] = [0; 4];
-            let n = parse_sysfs_list(&txt, &mut empty[0..4]);
-            return if n > 0 {
-                n
+            let k = parse_sysfs_list(&txt, &mut empty[0..4]);
+            if k > 0 {
+                k
             } else {
                 1
-            };
+            }
         },
-        None => {
-            return 1;
-        },
-    }
+        None => 1,
+    };
+    unsafe atomic::store_usize(&mut G_NODE_COUNT, n, 2);
+    return n;
 }
 
 @platform(!linux)
 pub fn node_count() usize {
     return 1;
 }
+
+@platform(linux)
+fn node_cpumask(node: usize, out: &mut [u64; 16]) bool {
+    if node < MAX_CACHED_NODES {
+        let sp = (unsafe &mut G_NODE_MASK_STATE[node]) as *mut i32;
+        loop {
+            let st = unsafe atomic::load_i32(sp, 1);
+            if st == 2 {
+                let base = node * 16;
+                for i in 0..16usize {
+                    out[i] = unsafe G_NODE_MASKS[base + i];
+                }
+                return true;
+            }
+            if st == 3 {
+                return false;
+            }
+            if st == 0 && unsafe atomic::cas_i32(sp, 0, 1, false, 4, 0) {
+                let path = format("/sys/devices/system/node/node{}/cpulist", node);
+                let ok = switch read_sysfs_text(&path) {
+                    Some(txt) => {
+                        let mut mask: [u64; 16] = [0; 16];
+                        if parse_sysfs_list(&txt, &mut mask[0..16]) > 0 {
+                            let base = node * 16;
+                            for i in 0..16usize {
+                                unsafe G_NODE_MASKS[base + i] = mask[i];
+                                out[i] = mask[i];
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    None => false,
+                };
+                unsafe atomic::store_i32(
+                    sp,
+                    if ok {
+                        2
+                    } else {
+                        3
+                    },
+                    2,
+                );
+                return ok;
+            }
+            sc_runtime::sc_rt_thread_yield();
+        }
+    }
+    let path = format("/sys/devices/system/node/node{}/cpulist", node);
+    let txt = switch read_sysfs_text(&path) {
+        Some(s) => s,
+        None => {
+            return false;
+        },
+    };
+    return parse_sysfs_list(&txt, &mut out[0..16]) > 0;
+}
+
+/// Preload cached NUMA topology and per-node CPU masks synchronously so worker threads never open sysfs
+/// files concurrently with caller descriptor reuse.
+@platform(linux)
+pub fn warm_topology() {
+    let n = node_count();
+    if n <= 1 {
+        return;
+    }
+    let lim = if n < MAX_CACHED_NODES {
+        n
+    } else {
+        MAX_CACHED_NODES
+    };
+    let mut tmp: [u64; 16] = [0; 16];
+    for node in 0..lim {
+        let _ = node_cpumask(node, &mut tmp);
+    }
+}
+
+@platform(!linux)
+pub fn warm_topology() {}
 
 @platform(linux)
 pub fn node_of(ptr: *const void) i32 {
@@ -362,16 +457,8 @@ pub fn pin_thread_to_node(node: usize) bool {
     if node >= node_count() {
         return false;
     }
-    let path = format("/sys/devices/system/node/node{}/cpulist", node);
-    let txt = switch read_sysfs_text(&path) {
-        Some(s) => s,
-        None => {
-            return false;
-        },
-    };
     let mut mask: [u64; 16] = [0; 16];
-    let ncpus = parse_sysfs_list(&txt, &mut mask[0..16]);
-    if ncpus == 0 {
+    if !node_cpumask(node, &mut mask) {
         return false;
     }
     let rc = unsafe syscall(SYS_SCHED_SETAFFINITY, 0i32, 128usize, (&mask[0]) as *const u64);

@@ -1047,7 +1047,7 @@ extend Mangler {
                     bb = by.cbt();
                     got = true;
                 } else if by.kind == TypeKind::TYPE_CONST_EXPR {
-                    if self.fold_cexpr_d(rm, rt, &mut bv, &mut bb, depth + 1, kl) {
+                    if self.fold_cexpr_d(rm, rt, &mut bv, &mut bb, depth + 1, env) {
                         got = true;
                     }
                 }

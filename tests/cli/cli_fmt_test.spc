@@ -145,20 +145,27 @@ fn fmt_jobs_flag_matches_serial() {
     p.mkfile("src/sub/d.spc", UGLY);
     p.mkfile("src/sub/e.spc", "   \n");
     let root = p.dir();
-    let r1 = cli::superc_in(root, "fmt --check --jobs=1 src");
-    let r4 = cli::superc_env_in(root, "SC_JOBSERVER", "none", "fmt --check --jobs=4 src");
+    // Absolute path so the wasm guest (`wasmtime --dir=/`, no host cwd) opens the directory too.
+    let src = format("\"{}/src\"", root);
+    let chk1 = format("fmt --check --jobs=1 {}", src.as_str());
+    let chk4 = format("fmt --check --jobs=4 {}", src.as_str());
+    let chk0 = format("fmt --check --jobs=0 {}", src.as_str());
+    let run4 = format("fmt --jobs=4 {}", src.as_str());
+    let r1 = cli::superc_in(root, &chk1);
+    let r4 = cli::superc_env_in(root, "SC_JOBSERVER", "none", &chk4);
     assert_eq(r1.exit, 1);
     assert_eq(r4.exit, 1);
+    assert(r1.out_has("a.spc"), "--check reports unformatted files, not a missing path");
     // Parallel --check prints the same unformatted paths in the exact same order.
     assert(r1.text() == r4.text(), "--jobs=4 --check matches --jobs=1 output");
     // Invalid --jobs=0 is rejected.
-    assert_eq(cli::superc_in(root, "fmt --check --jobs=0 src").exit, 1);
+    assert_eq(cli::superc_in(root, &chk0).exit, 1);
     // Parallel in-place formatting formats every file, including whitespace-only files.
-    assert_eq(cli::superc_env_in(root, "SC_JOBSERVER", "none", "fmt --jobs=4 src").exit, 0);
+    assert_eq(cli::superc_env_in(root, "SC_JOBSERVER", "none", &run4).exit, 0);
     assert(read(root, "src/a.spc").as_str() == CLEAN, "a.spc formatted");
     assert(read(root, "src/b.spc").as_str() == CLEAN, "b.spc unchanged");
     assert(read(root, "src/c.spc").as_str() == CLEAN, "c.spc formatted");
     assert(read(root, "src/sub/d.spc").as_str() == CLEAN, "sub/d.spc formatted");
     assert(read(root, "src/sub/e.spc").as_str() == "", "whitespace-only file emptied");
-    assert_eq(cli::superc_env_in(root, "SC_JOBSERVER", "none", "fmt --check --jobs=4 src").exit, 0);
+    assert_eq(cli::superc_env_in(root, "SC_JOBSERVER", "none", &chk4).exit, 0);
 }

@@ -7815,6 +7815,7 @@ fn main() i32 {
     );
     let root = p.dir();
     assert(cli::superc_in(root, "run").exit == 221, "the native program");
+    assert(cli::superc_in(root, "run -fno-prove").exit == 221, "the native program without prove");
     if !cli::has_cc() {
         return; // the C compiler builds the C tree
     }
@@ -11466,6 +11467,7 @@ fn test_filter_cache_and_index() {
     if cli::on_wasm() {
         return;
     }
+    let _tcache = cli::set_env("SC_TEST_CACHE_DIR", "");
     let p = cli::proj_new();
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
     p.mkfile("src/main.spc", "fn main() i32 {\n    return 0;\n}\n");

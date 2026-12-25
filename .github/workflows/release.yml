@@ -13,11 +13,11 @@ name: Release
 #            |                        +-> linux-test-build -> linux-{test(x3),levels,avx512(x2),compare}, wasm-target
 #            |                        +-> wasm-compile     -> wasm-{checks+package,test(x2)}
 #            +-> linux-arm64-compile -+-> linux-arm64-{gate,package}
-#            |                        +-> linux-arm64-test-build -> linux-arm64-test(x1)
+#            |                        +-> linux-arm64-test-build -> linux-arm64-test(x2)
 #            +-> windows-compile     -+-> windows-{gate,gate-extra,package,counts}
 #            |                        +-> windows-test-build -> windows-{test(x3),levels}
-#            +-> macos-compile       -+-> macos-{gate,package+counts}
-#                                     +-> macos-test-build -> macos-test(x2)
+#            +-> macos-compile       -+-> macos-gate -> macos-package+counts
+#                                     +-> macos-test(x1)
 #                                     all checks, packages, build-counts + counts-approval -> release
 #
 # `commit` is what keeps a run of untagged commits from being all-or-nothing. Left empty the tag lands on the
@@ -385,8 +385,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - test_shard: "1/1"
+          - test_shard: "1/2"
             shard_index: 1
+          - test_shard: "2/2"
+            shard_index: 2
     uses: ./.github/workflows/_release-test.yml
     with:
       target: linux_arm64
@@ -518,8 +520,10 @@ jobs:
       sha: ${{ needs.resolve.outputs.sha }}
 
   # --- macOS (arm64) ----------------------------------------------------------------------------------
-  # GitHub Free caps concurrent macOS jobs at 5. After `macos-compile`, `macos-gate` and `macos-package`
-  # (+ counts) start alongside `macos-test-build` (3 jobs), then 2 test shards join them (peak = 4 jobs).
+  # Keep peak concurrent `macos-latest` runners at 2 so queued macOS jobs never hit the 900s runner
+  # acquisition timeout: `macos-compile` also builds `build/test/__tests`, then `macos-gate` and
+  # `macos-test` run in parallel (2 runners), followed by `macos-package` (+ counts) once `macos-gate`
+  # finishes (still at most 2 concurrent macOS runners).
   macos-compile:
     needs: resolve
     if: github.actor == github.repository_owner
@@ -529,29 +533,18 @@ jobs:
       target: macos
       runs-on: macos-latest
       sha: ${{ needs.resolve.outputs.sha }}
-
-  macos-test-build:
-    needs: [resolve, macos-compile]
-    if: github.actor == github.repository_owner
-    name: macos
-    uses: ./.github/workflows/_release-test-build.yml
-    with:
-      target: macos
-      runs-on: macos-latest
-      sha: ${{ needs.resolve.outputs.sha }}
+      build-tests: true
 
   macos-test:
-    needs: [resolve, macos-compile, macos-test-build]
+    needs: [resolve, macos-compile]
     if: github.actor == github.repository_owner
     name: macos (${{ matrix.test_shard }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - test_shard: "1/2"
+          - test_shard: "1/1"
             shard_index: 1
-          - test_shard: "2/2"
-            shard_index: 2
     uses: ./.github/workflows/_release-test.yml
     with:
       target: macos
@@ -571,7 +564,7 @@ jobs:
       sha: ${{ needs.resolve.outputs.sha }}
 
   macos-package:
-    needs: [resolve, macos-compile]
+    needs: [resolve, macos-compile, macos-gate]
     if: github.actor == github.repository_owner
     name: macos
     uses: ./.github/workflows/_release-package.yml
@@ -832,7 +825,7 @@ jobs:
 
       - uses: ./.github/actions/test-durations-save
         with:
-          shards: macos=2 linux=3 linux_compare=1 linux_avx512=2 linux_arm64=1 windows=3 wasm_target=1 wasm=2
+          shards: macos=1 linux=3 linux_compare=1 linux_avx512=2 linux_arm64=2 windows=3 wasm_target=1 wasm=2
           store: ${{ inputs.publish != false }}
 
   # Every platform's table in one summary, and whether the release waits for an approval. Runs only after

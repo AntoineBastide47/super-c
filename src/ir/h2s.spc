@@ -2085,7 +2085,9 @@ extend H2s {
     // Rewrite one promoted `Box<T, Global>` local into a stack `slot: T`.
     fn rewrite_box(self: &Self, lw: &mut irl::Lowerer, pkg: &loader::Package, c: &Cand) {
         let da = unsafe &mut *pkg.module_ast_ptr(lw.body.module);
-        let ptr_ty = da.intern_type(Ty { kind: TYPE_POINTER, qualifier: 1, as_data: TyAs { elem: c.elem_ty } });
+        let ptr_ty = da.intern_type(
+            Ty { kind: TYPE_POINTER, qualifier: TypeQualifier::TYPE_QUAL_MUT as u8, as_data: TyAs { elem: c.elem_ty } },
+        );
         let b = &mut lw.body;
         let sp = b.local(c.local).span;
         let box_ty = b.local(c.local).ty;
@@ -2172,8 +2174,12 @@ extend H2s {
         let usize_ty = Ast::builtin(BuiltinType::BT_USIZE);
         let len_ty = da.const_value(c.max_cap as i64, BuiltinType::BT_USIZE);
         let arr_ty = da.intern_array(TypeKind::TYPE_ARRAY, c.elem_ty, len_ty);
-        let ptr_ty = da.intern_type(Ty { kind: TYPE_POINTER, qualifier: 1, as_data: TyAs { elem: c.elem_ty } });
-        let ref_mut_vec_ty = da.intern_type(Ty { kind: TYPE_REFERENCE, qualifier: 1, as_data: TyAs { elem: vec_ty } });
+        let ptr_ty = da.intern_type(
+            Ty { kind: TYPE_POINTER, qualifier: TypeQualifier::TYPE_QUAL_MUT as u8, as_data: TyAs { elem: c.elem_ty } },
+        );
+        let ref_mut_vec_ty = da.intern_type(
+            Ty { kind: TYPE_REFERENCE, qualifier: TypeQualifier::TYPE_QUAL_MUT as u8, as_data: TyAs { elem: vec_ty } },
+        );
         let b = &mut lw.body;
 
         // Pre-populate `targ_pool` for `Vector::clear` if `T` needs drop.
@@ -2381,7 +2387,9 @@ extend H2s {
         let usize_ty = Ast::builtin(BuiltinType::BT_USIZE);
         let len_ty = da.const_value(c.max_cap as i64, BuiltinType::BT_USIZE);
         let arr_ty = da.intern_array(TypeKind::TYPE_ARRAY, u8_ty, len_ty);
-        let ptr_ty = da.intern_type(Ty { kind: TYPE_POINTER, qualifier: 1, as_data: TyAs { elem: u8_ty } });
+        let ptr_ty = da.intern_type(
+            Ty { kind: TYPE_POINTER, qualifier: TypeQualifier::TYPE_QUAL_MUT as u8, as_data: TyAs { elem: u8_ty } },
+        );
         let lg_ty = da.intern_type(
             Ty { kind: TYPE_STRUCT, module: self.def_str_large.module, as_data: TyAs { decl: self.def_str_large.node } },
         );

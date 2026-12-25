@@ -261,7 +261,7 @@ if [ -z "$mode" ]; then
         GIT_INDEX_FILE="$idx_tmp" git add -A >/dev/null 2>&1
         wt=$(GIT_INDEX_FILE="$idx_tmp" git write-tree 2>/dev/null || true)
         rm -f "$idx_tmp"
-        sb=$((shasum -a 256 ./super-c 2>/dev/null || sha256sum ./super-c 2>/dev/null) | awk '{print $1}' || true)
+        sb=$( (shasum -a 256 ./super-c 2>/dev/null || sha256sum ./super-c 2>/dev/null) | awk '{print $1}' || true)
         if [ -n "$wt" ] && [ -n "$sb" ]; then
             printf '%s %s\n' "$wt" "$sb" >"$git_dir/.check-stamp" 2>/dev/null || true
         fi

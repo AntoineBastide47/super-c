@@ -7215,3 +7215,119 @@ b0:
     assert_eq(bs[ev + 3] & 7u8, 1u8); // opmask k1
     assert_eq(bs[ev + 4], 0x64u8); // vpblendmd
 }
+
+@test
+fn mir_cvt_f2ui_preserves_full_ymm_zmm_scratch() {
+    // Regression test: `CVT_F2UI` 64-bit slow path spills temporary `xmm0`/`xmm1` across a VEX
+    // `vsubsd` + `vcvttsd2si`. When `uses_ymm` or `uses_zmm` is set, the save/restore must cover
+    // the full 32B/64B vector width so the upper lanes of a live `ymm`/`zmm` are not zeroed.
+    let src = M"(lir ptr 8
+sym @f2ui_dummy fn global
+fn @f2ui_dummy
+  sig () -> i64
+b0:
+  v0 = iconst.i64 0
+  ret v0
+)";
+    let widths: [u32; 2] = [32, 64];
+    for wi in 0..2usize {
+        let vw = widths[wi];
+        let mut pk = parse_and_verify(src);
+        pk.cpu.vector = vw as u8;
+        pk.cpu.sse41 = true;
+        let sym = pk.find_symbol("f2ui_dummy");
+        let mut obj = ob::Obj::new();
+        let mut cr = place::Core::new(&pk, &mut obj, 48);
+        let b = &pk.bodies[pk.syms[sym as usize].def as usize];
+        cr.bp = b;
+
+        let mut mf = m::MirFn::new();
+        mf.uses_ymm = true;
+        mf.uses_zmm = vw == 64;
+        let mut ins = m::minit(m::MI_FP_CVT, 8);
+        ins.sub = m::CVT_F2UI;
+        ins.scale = 8;
+        ins.dst = x::R8;
+        ins.src0 = m::FP_BASE + 3;
+        ins.disp = 1;
+        mf.insts.push(ins);
+        mf.insts.push(m::minit(m::MI_RET, 0));
+        mf.blocks.push(
+            m::MBlock {
+                lo: 0,
+                hi: 2,
+                succ0: m::NONE_BLK,
+                succ1: m::NONE_BLK,
+                lir_blk: 0,
+                freq: 1,
+                loop_depth: 0,
+                flags: 0,
+            },
+        );
+
+        let cfg = m::MirCfg {
+            sym: sym,
+            win: true,
+            sc_self: false,
+            sc_wide_self: false,
+            pm: false,
+            omit_fp: true,
+            avx: true,
+            cpu: pk.cpu,
+            fb: x::IN,
+            max_align: 16,
+            out_size: 0,
+            tail_ok: false,
+            opt_tail: false,
+            verify: false,
+        };
+        let mut code = x::Code::new();
+        let mut calls = Vector::<ob::OCall>::new();
+        let mut jt = Vector::<(u32, u32, u32, u32)>::new();
+        let mut cjt = Vector::<(u32, u32, u32, u32, u32, u32)>::new();
+        let mut mem_stubs: [u32; 5] = [0; 5];
+        let mut noret_rels = Vector::<u32>::new();
+        let mut out = m::MirOut {
+            called: false,
+            has_ind_call: false,
+            uses_ymm: false,
+            warm_fall: false,
+            stop: NONE,
+            used_csr: 0,
+            warm_csr: 0,
+            spill_top: 0,
+            frame_bytes: 0,
+        };
+        assert(
+            emit::emit(
+                &mf,
+                &mut cr,
+                &mut code,
+                &mut calls,
+                &mut jt,
+                &mut cjt,
+                &mut mem_stubs,
+                &mut noret_rels,
+                &cfg,
+                &mut out,
+            ),
+            "CVT_F2UI emission failed",
+        );
+        let bs = code.b[0..code.b.len()];
+        // Scan for `sub $vw, %rsp` (`48 83 EC <vw>`) and `add $vw, %rsp` (`48 83 C4 <vw>`).
+        let mut saw_sub = false;
+        let mut saw_add = false;
+        let mut off: usize = 0;
+        while off + 4 <= bs.len() {
+            if bs[off] == 0x48u8 && bs[off + 1] == 0x83u8 && bs[off + 2] == 0xECu8 && bs[off + 3] == vw as u8 {
+                saw_sub = true;
+            }
+            if bs[off] == 0x48u8 && bs[off + 1] == 0x83u8 && bs[off + 2] == 0xC4u8 && bs[off + 3] == vw as u8 {
+                saw_add = true;
+            }
+            off += 1;
+        }
+        assert(saw_sub, "expected full-width sub rsp for CVT_F2UI scratch spill");
+        assert(saw_add, "expected full-width add rsp for CVT_F2UI scratch restore");
+    }
+}
