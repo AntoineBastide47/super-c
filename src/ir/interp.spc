@@ -932,6 +932,12 @@ struct Iso {
     pub(package) memo: CallMemo,
 }
 
+struct BlanketExt {
+    ext: DefId,
+    iface: DefId,
+    bp: i32,
+}
+
 pub(package) struct Interp {
     pub(package) pkg: *const loader::Package,
     pub(package) steps: u32,
@@ -1018,10 +1024,12 @@ pub(package) struct Interp {
     pub(package) conf_memo: Map<MKey, u64>, // conf_ext_scan results per (interface, declaration) once every module is typed: start << 32 | count in `conf_pool`
     pub(package) conf_pool: Vector<DefId>,
     // Every extend with an interface and a target, per interface (module << 32 | node), in module and
-    // item order: start << 32 | count in `ext_pool`. Built once every module is typed (`iface_exts`).
+    // item order: start << 32 | count in `ext_pool`. Built on demand (`ensure_ext_index`), keyed on
+    // `(modules.len() << 32) | gen_synth_items.len()`.
     pub(package) ext_ix: Map<u64, u64>,
     pub(package) ext_pool: Vector<DefId>,
-    pub(package) ext_built: bool,
+    ext_ver: u64,
+    blanket_exts: Vector<BlanketExt>,
     // `std::rt::libm`'s exports (a target whose C library comes from std): the symbol's hash -> its
     // function. Built on first use (`libm_def`).
     pub(package) libm_ix: Map<u64, u32>,
@@ -1210,6 +1218,7 @@ pub(package) fn interp_new(pkg: *const loader::Package) Interp {
         pun_slot: -1,
         trap_kind: IT_TRAP_NONE,
         lsvc: lay::Svc::new(pkg),
+        ext_ver: u64::MAX,
         call_memo: CallMemo::new(),
         bc_tab: vm_dispatch_tab(),
         pa_bc_owner: DefId { module: 0, node: NODE_NONE },
@@ -10567,35 +10576,23 @@ extend Interp {
         depth: u32,
         out: &mut Vector<DefId>,
     ) {
-        for xm in 0..self.p().modules.len() {
-            let xa = self.p().module_syntax(xm as ModuleId);
-            if xa.nodes.len() == 0 {
+        self.ensure_ext_index();
+        let nb = self.blanket_exts.len();
+        for bi in 0..nb {
+            let b = *self.blanket_exts.at(bi);
+            if iface.node != NODE_NONE && (b.iface.module != iface.module || b.iface.node != iface.node) {
                 continue;
             }
-            let items = xa.at_const(xa.root).as_data.program.items;
-            for i in 0..items.len {
-                let iid = xa.list(items)[i as usize];
-                if xa.at_const(iid).kind != NodeKind::NODE_EXTEND {
-                    continue;
-                }
-                let ed = xa.ext_extend(iid);
-                if ed.interface_type == NODE_NONE || ed.target_type == NODE_NONE {
-                    continue;
-                }
-                let ir0 = xa.resolution_def(ed.interface_type);
-                let bp = ext_blanket_syn(xa, xm as ModuleId, iid);
-                if bp < 0 || iface.node != NODE_NONE && (ir0.module != iface.module || ir0.node != iface.node) {
-                    continue;
-                }
-                if !self.ext_readable(xm as ModuleId, iid) {
-                    out.clear();
-                    return;
-                }
-                let mut list = Vector::<ISub>::new();
-                list.push(ISub { pmod: xm as ModuleId, pnode: xa.list(ed.generics)[bp as usize], am: m, at: t });
-                if self.rt_bounds_hold(own, DefId { module: xm as ModuleId, node: iid }, &list, depth) {
-                    out.push(DefId { module: xm as ModuleId, node: iid });
-                }
+            if !self.ext_readable(b.ext.module, b.ext.node) {
+                out.clear();
+                return;
+            }
+            let xa = self.p().module_syntax(b.ext.module);
+            let ed = xa.ext_extend(b.ext.node);
+            let mut list = Vector::<ISub>::new();
+            list.push(ISub { pmod: b.ext.module, pnode: xa.list(ed.generics)[b.bp as usize], am: m, at: t });
+            if self.rt_bounds_hold(own, b.ext, &list, depth) {
+                out.push(b.ext);
             }
         }
     }
@@ -10700,60 +10697,30 @@ extend Interp {
         }
     }
 
-    // Every extend with an interface and a target whose interface is `iface`, in module and item order,
-    // into `out`: from the index once every module is typed, else from a scan of the modules' items.
-    fn iface_exts(self: &mut Self, iface: DefId, out: &mut Vector<DefId>) {
-        let key = iface.module as u64 << 32 | iface.node as u64;
-        if !self.all_typed {
-            self.ext_scan(key, out);
+    // Index every extend with an interface and a target (and separately every blanket conformance),
+    // rebuilt only when new modules or generative-struct items are added.
+    fn ensure_ext_index(self: &mut Self) {
+        let p = self.p();
+        let ver = p.modules.len() as u64 << 32 | p.gen_synth_items.len() as u64;
+        if self.ext_ver == ver {
             return;
         }
-        if !self.ext_built {
-            self.ext_built = true;
-            let mut all = Vector::<DefId>::new();
-            self.ext_scan(0xFFFFFFFFFFFFFFFFu64, &mut all);
-            // Grouped per interface, each group in scan order: a stable sort by the interface's key.
-            let mut keyed = Vector::<u128>::with_capacity(all.len());
-            for i in 0..all.len() {
-                let c = *all.at(i);
-                let a = self.p().module_syntax(c.module);
-                let r = a.resolution_def(a.ext(c.node).extend_def.interface_type);
-                keyed.push((r.module as u64 << 32 | r.node as u64) as u128 << 32 | i as u64);
-            }
-            keyed.sort();
-            for k in 0..keyed.len() {
-                let ik = (keyed[k] >> 32) as u64;
-                let c = *all.at((keyed[k] & 0xFFFFFFFF) as usize);
-                let at = self.ext_pool.len() as u64;
-                let v = switch self.ext_ix.get(&ik) {
-                    Some(x) => *x + 1,
-                    None => at << 32 | 1,
-                };
-                self.ext_ix.insert(ik, v);
-                self.ext_pool.push(c);
-            }
-        }
-        if let Some(v) = self.ext_ix.get(&key) {
-            let start = (*v >> 32) as usize;
-            for i in start..start + (*v & 0xFFFFFFFFu64) as usize {
-                out.push(*self.ext_pool.at(i));
-            }
-        }
-    }
-
-    // Every extend with an interface and a target whose interface's key is `key` (all of them for
-    // u64::MAX), in module and item order, into `out`.
-    fn ext_scan(self: &Self, key: u64, out: &mut Vector<DefId>) {
-        for mi in 0..self.p().modules.len() {
+        self.ext_ver = ver;
+        self.ext_ix.clear();
+        self.ext_pool.clear();
+        self.blanket_exts.clear();
+        let mut all = Vector::<DefId>::new();
+        let mut keyed = Vector::<u128>::new();
+        for mi in 0..p.modules.len() {
             let mm = mi as ModuleId;
-            let a = self.p().module_syntax(mm);
+            let a = p.module_syntax(mm);
             if a.nodes.len() == 0 {
                 continue;
             }
             let items = a.at_const(a.root).as_data.program.items;
             for i in 0..items.len {
                 let iid = a.list(items)[i as usize];
-                if a.at_const(iid).kind != NodeKind::NODE_EXTEND || self.p().is_gen_tmpl_ext(mm, iid) {
+                if a.at_const(iid).kind != NodeKind::NODE_EXTEND {
                     continue;
                 }
                 let ed = a.ext_extend(iid);
@@ -10761,9 +10728,42 @@ extend Interp {
                     continue;
                 }
                 let ir = a.resolution_def(ed.interface_type);
-                if key == 0xFFFFFFFFFFFFFFFFu64 || (ir.module as u64 << 32 | ir.node as u64) == key {
-                    out.push(DefId { module: mm, node: iid });
+                let def = DefId { module: mm, node: iid };
+                let bp = ext_blanket_syn(a, mm, iid);
+                if bp >= 0 {
+                    self.blanket_exts.push(BlanketExt { ext: def, iface: ir, bp: bp });
                 }
+                if !p.is_gen_tmpl_ext(mm, iid) {
+                    let idx = all.len() as u64;
+                    all.push(def);
+                    keyed.push((ir.module as u64 << 32 | ir.node as u64) as u128 << 32 | idx);
+                }
+            }
+        }
+        keyed.sort();
+        self.ext_pool.reserve(keyed.len());
+        for k in 0..keyed.len() {
+            let ik = (keyed[k] >> 32) as u64;
+            let c = *all.at((keyed[k] & 0xFFFFFFFF) as usize);
+            let at = self.ext_pool.len() as u64;
+            let v = switch self.ext_ix.get(&ik) {
+                Some(x) => *x + 1,
+                None => at << 32 | 1,
+            };
+            self.ext_ix.insert(ik, v);
+            self.ext_pool.push(c);
+        }
+    }
+
+    // Every extend with an interface and a target whose interface is `iface`, in module and item order,
+    // into `out`.
+    fn iface_exts(self: &mut Self, iface: DefId, out: &mut Vector<DefId>) {
+        self.ensure_ext_index();
+        let key = iface.module as u64 << 32 | iface.node as u64;
+        if let Some(v) = self.ext_ix.get(&key) {
+            let start = (*v >> 32) as usize;
+            for i in start..start + (*v & 0xFFFFFFFFu64) as usize {
+                out.push(*self.ext_pool.at(i));
             }
         }
     }

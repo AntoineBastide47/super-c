@@ -5666,7 +5666,76 @@ extend Ast {
         return Some(unsafe &mut *self.gt.p);
     }
 
+    // Whether `t` references any module-local provisional TypeId/record (cannot be resolved in `gt` alone).
+    const fn ty_has_prov(t: &Ty) bool {
+        if t.has_pat() && (t.pat() & TYPE_PROV) != 0 {
+            return true;
+        }
+        let k = t.kind;
+        if k == TypeKind::TYPE_POINTER || k == TypeKind::TYPE_REFERENCE || k == TypeKind::TYPE_SLICE {
+            return (t.as_data.elem & TYPE_PROV) != 0;
+        }
+        if t.arr_like() || k == TypeKind::TYPE_PATTERN {
+            if (t.as_data.arr.elem & TYPE_PROV) != 0 {
+                return true;
+            }
+            if (t.arr_sym() || k == TypeKind::TYPE_SIMD || k == TypeKind::TYPE_MASK || k == TypeKind::TYPE_PATTERN) && (t.as_data.arr.len & TYPE_PROV) != 0 {
+                return true;
+            }
+            return false;
+        }
+        if k == TypeKind::TYPE_INSTANCE || k == TypeKind::TYPE_FUNCTION || k == TypeKind::TYPE_DYN {
+            let r = t.rec();
+            return r != NO_REC && (r & TYPE_PROV) != 0;
+        }
+        if k == TypeKind::TYPE_CONST_EXPR {
+            return (t.as_data.inst & TYPE_PROV) != 0;
+        }
+        return false;
+    }
+
+    // Lock-free lookup of `t` in the immutable package type table (`!g.open`) when `self.used_bits`
+    // already records the hit (pre-sized by `set_stage_locks`, monotonic `0 -> 1` while locked).
+    fn try_find_global_ty(self: &Self, t: &Ty) i64 {
+        let go = self.gt_ref();
+        if go.is_none() {
+            return -1;
+        }
+        let g = go.unwrap();
+        if g.open || Ast::ty_has_prov(t) {
+            return -1;
+        }
+        let mut nt = Ast::ty_canon(t);
+        nt.concrete = self.tc_decide(*t);
+        let hit = g.find_ty(&nt);
+        if hit < 0 {
+            return -1;
+        }
+        let w = hit as usize >> 6;
+        if w >= self.used_bits.len() {
+            return -1;
+        }
+        let word = unsafe atomic::load_u64(self.used_bits.as_ptr() + w, 0);
+        if (word & 1u64 << (hit & 63) as u64) == 0 {
+            return -1;
+        }
+        return hit;
+    }
+
     pub(package) fn intern_type(self: &mut Self, t: Ty) TypeId {
+        if self.ilock_on {
+            let k = t.kind;
+            if (k == TypeKind::TYPE_POINTER || k == TypeKind::TYPE_REFERENCE || k == TypeKind::TYPE_SLICE) && t.as_data.elem == TYPE_ERROR || t.arr_like() && (t.as_data.arr.elem == TYPE_ERROR || t.arr_sym() && t.as_data.arr.len == TYPE_ERROR) {
+                return TYPE_ERROR;
+            }
+            let hit = self.try_find_global_ty(&t);
+            if hit >= 0 {
+                if unsafe TS_ON {
+                    ts_add(TS_INTERN, 1);
+                }
+                return hit as TypeId;
+            }
+        }
         self.ilock_enter();
         let r = self.intern_type_i(t);
         self.ilock_leave();
@@ -5681,6 +5750,53 @@ extend Ast {
     }
 
     pub(package) fn intern_instance(self: &mut Self, module: ModuleId, decl: NodeId, args: []TypeId) TypeId {
+        if self.ilock_on {
+            if let Some(g) = self.gt_ref() {
+                if !g.open {
+                    let mut m = args.len();
+                    if m > 8 {
+                        m = 8;
+                    }
+                    let mut it = TyInstance { module: module, decl: decl, n: m as u8 };
+                    let mut prov = false;
+                    for j in 0..m {
+                        let a = args[j];
+                        if a == TYPE_ERROR {
+                            return TYPE_ERROR;
+                        }
+                        if (a & TYPE_PROV) != 0 {
+                            prov = true;
+                        }
+                        it.args[j] = a;
+                    }
+                    if !prov {
+                        let v = g.vec_of(module, decl, args);
+                        if v.kind != TypeKind::TYPE_ERROR {
+                            let hit = self.try_find_global_ty(&v);
+                            if hit >= 0 {
+                                if unsafe TS_ON {
+                                    ts_add(TS_INTERN, 1);
+                                }
+                                return hit as TypeId;
+                            }
+                        } else {
+                            let idx = g.find_inst(&it);
+                            if idx >= 0 {
+                                let ty = Ty { kind: TYPE_INSTANCE, module: module, as_data: TyAs { inst: idx as u32 } };
+                                let hit = self.try_find_global_ty(&ty);
+                                if hit >= 0 {
+                                    if unsafe TS_ON {
+                                        ts_add(TS_INST, 1);
+                                        ts_add(TS_INTERN, 1);
+                                    }
+                                    return hit as TypeId;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.ilock_enter();
         let r = self.intern_instance_i(module, decl, args);
         self.ilock_leave();
@@ -5688,6 +5804,47 @@ extend Ast {
     }
 
     pub(package) fn intern_dyn(self: &mut Self, module: ModuleId, decl: NodeId, args: []TypeId, qual: u8) TypeId {
+        if self.ilock_on && decl != NODE_NONE {
+            if let Some(g) = self.gt_ref() {
+                if !g.open {
+                    let mut m = args.len();
+                    if m > 8 {
+                        m = 8;
+                    }
+                    let mut it = TyInstance { module: module, decl: decl, n: m as u8 };
+                    let mut prov = false;
+                    for j in 0..m {
+                        let a = args[j];
+                        if a == TYPE_ERROR {
+                            return TYPE_ERROR;
+                        }
+                        if (a & TYPE_PROV) != 0 {
+                            prov = true;
+                        }
+                        it.args[j] = a;
+                    }
+                    if !prov {
+                        let idx = g.find_inst(&it);
+                        if idx >= 0 {
+                            let ty = Ty {
+                                kind: TYPE_DYN,
+                                qualifier: qual,
+                                module: module,
+                                as_data: TyAs { inst: idx as u32 },
+                            };
+                            let hit = self.try_find_global_ty(&ty);
+                            if hit >= 0 {
+                                if unsafe TS_ON {
+                                    ts_add(TS_INST, 1);
+                                    ts_add(TS_INTERN, 1);
+                                }
+                                return hit as TypeId;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.ilock_enter();
         let r = self.intern_dyn_i(module, decl, args, qual);
         self.ilock_leave();
@@ -5740,7 +5897,7 @@ extend Ast {
         if (self.used_bits[w] & bit) != 0 {
             return;
         }
-        self.used_bits[w] = self.used_bits[w] | bit;
+        unsafe atomic::store_u64(self.used_bits.as_mut_ptr() + w, self.used_bits[w] | bit, 0);
         self.used.push(id);
         if let Some(g) = self.gt_ref() {
             let y = *g.at(id as usize);

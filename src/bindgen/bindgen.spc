@@ -20,6 +20,9 @@
 // preprocessor has already expanded them away by the time anything here runs.
 
 import stdio;
+import std::parallel::atomics as atm;
+import std::parallel::runtime as prt;
+import std::parallel::sync as psy;
 import std::platform::fs;
 import module::loader as loader;
 import driver::util as *;
@@ -2599,6 +2602,95 @@ fn walk_headers(dir: str, rel: str, out_dir: str, jobs: &mut Vector<Job>) bool {
     return ok;
 }
 
+struct BgJobResult {
+    rc: i32,
+    out_msg: String,
+    err_msg: String,
+}
+
+fn run_one_buf(
+    header: str,
+    out_path: str,
+    link: str,
+    spelling_in: str,
+    incs: &Vector<String>,
+    froms: &Vector<String>,
+    env: &ct::CTarget,
+) BgJobResult {
+    let mut hdr = String::from_str(header);
+    if let Ok(abs) = fs::realpath(header) {
+        hdr = abs;
+    }
+    let mut spelling = String::from_str(spelling_in);
+    if spelling.len() == 0 {
+        spelling.push_str(header);
+    }
+
+    let mut c = Collected::new();
+    let mut text = String::new();
+    let mut mdump = String::new();
+    let mut read = Vector::<String>::new();
+    if !preprocess(env, &hdr, incs, Vector::<cpp::VFile>::new(), &mut text, &mut mdump, &mut read, false) {
+        return BgJobResult {
+            rc: 1,
+            out_msg: String::new(),
+            err_msg: format("super-c: the preprocessor failed on '{}'\n", header),
+        };
+    }
+    c.index_macros(&mdump);
+    c.widths = read_widths(&c, &mdump);
+    let win = String::from_str("_WIN32");
+    c.ms_bitfields = c.macros.contains_key(&win);
+    let mut lx = Lexer::new(&text);
+    lx.parse_unit(&mut c, &hdr, froms, &mdump);
+    c.collect_consts(&hdr, &mdump);
+    c.demote_opaque_holders();
+    let mut out = String::new();
+    c.emit(&spelling, link, &mut out);
+    if !write_file_atomic(out_path, &out) {
+        return BgJobResult { rc: 1, out_msg: String::new(), err_msg: format("super-c: cannot write '{}'\n", out_path) };
+    }
+    let mut err_msg = String::new();
+    if c.skipped != 0 {
+        err_msg = format(
+            "bindgen: {} function(s) skipped -- a parameter or return type has no Super-C form\n",
+            c.skipped as i32,
+        );
+    }
+    return BgJobResult {
+        rc: 0,
+        out_msg: format("bindgen: {} function(s) -> {}\n", c.fns.len() as i32, out_path),
+        err_msg: err_msg,
+    };
+}
+
+struct BgParCtx {
+    jobs: *const Vector<Job>,
+    link: *const String,
+    incs: *const Vector<String>,
+    froms: *const Vector<String>,
+    env: *const ct::CTarget,
+    out: *mut BgJobResult,
+    next: atm::Atomic<usize>,
+    n: usize,
+}
+
+fn bg_worker(ctx: *const BgParCtx) {
+    let link = unsafe (*(*ctx).link).as_str();
+    loop {
+        let i = unsafe (*ctx).next.fetch_add(1, atm::MemoryOrder::Relaxed);
+        if i >= unsafe (*ctx).n {
+            return;
+        }
+        let jb = unsafe (*(*ctx).jobs).at(i);
+        let incs = unsafe &*(*ctx).incs;
+        let froms = unsafe &*(*ctx).froms;
+        let env = unsafe &*(*ctx).env;
+        let res = run_one_buf(&jb.path, &jb.out, link, &jb.spelling, incs, froms, env);
+        unsafe *((*ctx).out + i) = res;
+    }
+}
+
 /// `super-c bindgen <header.h|dir>... [-o out]`. A directory is walked recursively for `.h` files, so a
 /// whole library's include tree converts in one call: `-o` then names a DIRECTORY, and the tree under it
 /// mirrors the headers'. A single header with no `-o` still writes to stdout.
@@ -2613,6 +2705,7 @@ pub(package) fn run(
     target: i32,
     arch: i32,
     sysroot: str,
+    worker_jobs: u32,
 ) i32 {
     let mut env = ct::CTarget::new();
     if !ct::c_target(target, arch, sysroot, &mut env) {
@@ -2683,6 +2776,67 @@ pub(package) fn run(
             stdio::stderr(),
         );
         rc = 1;
+    } else if jobs.len() > 1 && worker_jobs > 1 {
+        let n = jobs.len();
+        for i in 0..n {
+            let od = dir_part(&jobs[i].out);
+            if od.len() != 0 {
+                let _ = fs::mkdir_all(od);
+            }
+        }
+        let mut nw = worker_jobs as usize;
+        if nw > n {
+            nw = n;
+        }
+        let mut results = Vector::<BgJobResult>::with_capacity(n);
+        for _ in 0..n {
+            results.push(BgJobResult { rc: 0, out_msg: String::new(), err_msg: String::new() });
+        }
+        let link_s = String::from_str(link);
+        let ctx = BgParCtx {
+            jobs: &jobs,
+            link: &link_s,
+            incs: incs,
+            froms: froms,
+            env: &env,
+            out: results.index_mut(0),
+            next: atm::Atomic::<usize>::new(0),
+            n: n,
+        };
+        prt::set_stack_size(8usize << 20);
+        prt::set_worker_count(nw);
+        let wg = psy::WaitGroup::new();
+        let ctx_addr = ((&ctx) as *const BgParCtx) as usize;
+        for _ in 1..nw {
+            wg.add(1);
+            let wgc = wg.clone();
+            launch || {
+                bg_worker(ctx_addr as *const BgParCtx);
+                wgc.done();
+            };
+        }
+        bg_worker(&ctx);
+        wg.wait_masked();
+        prt::shutdown();
+        for i in 0..n {
+            let r = results.at(i);
+            if r.out_msg.len() != 0 {
+                let _ = unsafe stdio::fwrite(r.out_msg.as_ptr(), 1, r.out_msg.len(), stdio::stdout());
+            }
+            if r.err_msg.len() != 0 {
+                let _ = unsafe stdio::fwrite(r.err_msg.as_ptr(), 1, r.err_msg.len(), stdio::stderr());
+            }
+            if r.rc != 0 {
+                rc = 1;
+            }
+        }
+        unsafe stdio::fprintf(
+            stdio::stdout(),
+            "bindgen: %d header(s) -> %.*s\n".ptr() as *const char,
+            jobs.len() as i32,
+            out_dir.len() as i32,
+            out_dir.ptr(),
+        );
     } else {
         for i in 0..jobs.len() {
             // Each header is its own module, so one that cannot be read or preprocessed fails alone.

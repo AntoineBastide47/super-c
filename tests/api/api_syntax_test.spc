@@ -154,8 +154,8 @@ fn formats_as_super_c_fmt() {
     let messy = "fn   main( )i32{return 0;}\n";
     let out = format_file("m.spc", messy, 120).unwrap();
     let mut want = String::new();
-    let src = String::from_str(messy);
-    assert(dutil::format_source(&src, "m.spc", 120, &mut want), "the CLI formatter formats it");
+    let mut src = String::from_str(messy);
+    assert(dutil::format_source(&mut src, "m.spc", 120, &mut want), "the CLI formatter formats it");
     assert_eq(out.as_str(), want.as_str());
     let e = format_file("m.spc", "fn main( {", 120).unwrap_err();
     assert(e.code == Code::ParseFailed, "unparsable text does not format");

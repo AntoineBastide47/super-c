@@ -607,3 +607,31 @@ fn update_check_tag_parsing_and_ttl_cache() {
     assert(n5.as_str().find("v0.17.58 -> v0.17.59") >= 0, "cached tag preserved while refreshing");
     assert(!r5, "re-stamped cache prevents concurrent refresh storm");
 }
+
+@test
+fn bindgen_jobs_flag_matches_serial() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile("hdrs/a.h", "int add_a(int x, int y);\n");
+    p.mkfile("hdrs/b.h", "int add_b(int x, int y);\n");
+    p.mkfile("hdrs/c.h", "int add_c(int x, int y);\n");
+    p.mkfile("hdrs/sub/d.h", "int add_d(int x, int y);\n");
+    let root = p.dir();
+    let r1 = cli::superc_in(root, "bindgen hdrs -o out1 --jobs=1");
+    let r4 = cli::superc_env_in(root, "SC_JOBSERVER", "none", "bindgen hdrs -o out4 --jobs=4");
+    assert(r1.ok(), "bindgen --jobs=1 succeeds");
+    assert(r4.ok(), "bindgen --jobs=4 succeeds");
+    // Same per-header summary order modulo output directory name.
+    assert(r1.out_has("bindgen: 4 header(s) -> out1"), "serial header summary");
+    assert(r4.out_has("bindgen: 4 header(s) -> out4"), "parallel header summary");
+    for rel in ["a.spc", "b.spc", "c.spc", "sub/d.spc"] {
+        let p1 = format("{}/out1/{}", root, rel);
+        let p4 = format("{}/out4/{}", root, rel);
+        let f1 = loader::read_file(&p1).unwrap_or(String::new());
+        let f4 = loader::read_file(&p4).unwrap_or(String::new());
+        assert(f1.len() != 0 && f1 == f4, "parallel bindgen matches serial output byte for byte");
+    }
+    assert_eq(cli::superc_in(root, "bindgen hdrs -o out0 --jobs=0").exit, 1);
+}

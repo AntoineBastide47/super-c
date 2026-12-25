@@ -5,6 +5,9 @@
 
 import ast::ast as ast;
 import module::loader as loader;
+import std::parallel::atomics as atm;
+import std::parallel::runtime as prt;
+import std::parallel::sync as psy;
 import std::platform::fs as pfs;
 
 pub(package) const BUMP_NONE: u8 = 0;
@@ -217,9 +220,8 @@ fn simple_cmp(a: &ApiSimple, b: &ApiSimple) i32 {
     return a.key.cmp(&b.key);
 }
 
-/// Extract a deterministic public API snapshot from all project modules in `p`.
-pub(package) fn extract_package(p: &loader::Package) ApiSnapshot {
-    let mut snap = ApiSnapshot {
+fn empty_snapshot() ApiSnapshot {
+    return ApiSnapshot {
         fns: Vector::<ApiFn>::new(),
         structs: Vector::<ApiStruct>::new(),
         enums: Vector::<ApiEnum>::new(),
@@ -228,217 +230,314 @@ pub(package) fn extract_package(p: &loader::Package) ApiSnapshot {
         consts: Vector::<ApiSimple>::new(),
         conformances: Vector::<ApiSimple>::new(),
     };
-    let mut proj_mods: usize = 0;
-    for mi in 0..p.modules.len() {
-        if p.modules.at(mi).pkg == loader::PKG_PROJECT {
-            proj_mods += 1;
-        }
+}
+
+fn extract_module(p: &loader::Package, mi: usize, proj_mods: usize, snap: &mut ApiSnapshot) {
+    let m = p.modules.at(mi);
+    if m.pkg != loader::PKG_PROJECT {
+        return;
     }
-    for mi in 0..p.modules.len() {
-        let m = p.modules.at(mi);
-        if m.pkg != loader::PKG_PROJECT {
-            continue;
-        }
-        let a = m.ast.get_ref();
-        let src = m.source.as_str();
-        let mp = if proj_mods == 1 {
-            ""
-        } else {
-            m.path.as_str()
-        };
-        if a.root == ast::NODE_NONE {
-            continue;
-        }
-        let decls = a.at_const(a.root).as_data.program.items;
-        for di in 0..decls.len {
-            let id = a.list(decls)[di as usize];
-            let n = a.at_const(id);
-            switch n.kind {
-                ast::NodeKind::NODE_FUNCTION => {
-                    let fd = a.ext(id).function;
-                    if fd.vis == ast::VIS_PUB && !fd.is_ghost() {
-                        let nm = node_text(a, src, fd.name);
-                        snap.fns.push(extract_fn(a, src, id, qual_name(mp, &nm)));
-                    }
-                },
-                ast::NodeKind::NODE_STRUCT => {
-                    let agg = a.ext_agg(id);
-                    if agg.vis == ast::VIS_PUB {
-                        let nm = node_text(a, src, agg.name);
-                        let mut fields = Vector::<ApiField>::new();
-                        let mut non_pub = false;
-                        for fi in 0..agg.members.len {
-                            let fid = a.list(agg.members)[fi as usize];
-                            let fn2 = a.at_const(fid);
-                            if fn2.kind != ast::NodeKind::NODE_FIELD {
-                                continue;
-                            }
-                            let fd = fn2.as_data.field;
-                            if fd.vis != ast::VIS_PUB {
-                                non_pub = true;
-                            }
-                            if fd.vis == ast::VIS_PUB || fd.vis == ast::VIS_PUB_READ {
-                                let vtxt = if fd.vis == ast::VIS_PUB {
-                                    "pub"
-                                } else {
-                                    "pub(read)"
-                                };
-                                fields.push(
-                                    ApiField {
-                                        name: node_text(a, src, fd.name),
-                                        vis: String::from_str(vtxt),
-                                        ty: node_text(a, src, fd.ty),
-                                    },
-                                );
-                            }
+    let a = m.ast.get_ref();
+    let src = m.source.as_str();
+    let mp = if proj_mods == 1 {
+        ""
+    } else {
+        m.path.as_str()
+    };
+    if a.root == ast::NODE_NONE {
+        return;
+    }
+    let decls = a.at_const(a.root).as_data.program.items;
+    for di in 0..decls.len {
+        let id = a.list(decls)[di as usize];
+        let n = a.at_const(id);
+        switch n.kind {
+            ast::NodeKind::NODE_FUNCTION => {
+                let fd = a.ext(id).function;
+                if fd.vis == ast::VIS_PUB && !fd.is_ghost() {
+                    let nm = node_text(a, src, fd.name);
+                    snap.fns.push(extract_fn(a, src, id, qual_name(mp, &nm)));
+                }
+            },
+            ast::NodeKind::NODE_STRUCT => {
+                let agg = a.ext_agg(id);
+                if agg.vis == ast::VIS_PUB {
+                    let nm = node_text(a, src, agg.name);
+                    let mut fields = Vector::<ApiField>::new();
+                    let mut non_pub = false;
+                    for fi in 0..agg.members.len {
+                        let fid = a.list(agg.members)[fi as usize];
+                        let fn2 = a.at_const(fid);
+                        if fn2.kind != ast::NodeKind::NODE_FIELD {
+                            continue;
                         }
-                        let attr_m = a.attr_of(id, ast::AttrKind::ATTR_ATTRIBUTE);
-                        let is_attr = attr_m != null;
-                        let attr_arg = if attr_m != null {
-                            unsafe (*attr_m).arg
-                        } else {
-                            0u32
-                        };
-                        snap.structs.push(
-                            ApiStruct {
-                                key: qual_name(mp, &nm),
-                                is_union: agg.is_union,
-                                generics: list_text(a, src, agg.generics),
-                                has_non_pub_fields: non_pub,
-                                fields: fields,
-                                invariants: extract_contracts(a, src, id, ast::CT_INVARIANT),
-                                is_attribute: is_attr,
-                                attr_targets: attr_arg & ast::ATTR_TGT_ALL,
-                                attr_repeatable: (attr_arg & ast::ATTR_FLAG_REPEATABLE) != 0,
-                            },
-                        );
-                    }
-                },
-                ast::NodeKind::NODE_ENUM => {
-                    let agg = a.ext_agg(id);
-                    if agg.vis == ast::VIS_PUB {
-                        let nm = node_text(a, src, agg.name);
-                        let mut vars = Vector::<ApiVariant>::new();
-                        for vi in 0..agg.members.len {
-                            let vid = a.list(agg.members)[vi as usize];
-                            let vn = a.at_const(vid);
-                            if vn.kind != ast::NodeKind::NODE_VARIANT {
-                                continue;
-                            }
-                            let vd = vn.as_variant();
-                            vars.push(
-                                ApiVariant { name: node_text(a, src, vd.name), payload: list_text(a, src, vd.payload) },
+                        let fd = fn2.as_data.field;
+                        if fd.vis != ast::VIS_PUB {
+                            non_pub = true;
+                        }
+                        if fd.vis == ast::VIS_PUB || fd.vis == ast::VIS_PUB_READ {
+                            let vtxt = if fd.vis == ast::VIS_PUB {
+                                "pub"
+                            } else {
+                                "pub(read)"
+                            };
+                            fields.push(
+                                ApiField {
+                                    name: node_text(a, src, fd.name),
+                                    vis: String::from_str(vtxt),
+                                    ty: node_text(a, src, fd.ty),
+                                },
                             );
                         }
-                        snap.enums.push(
-                            ApiEnum {
-                                key: qual_name(mp, &nm),
-                                generics: list_text(a, src, agg.generics),
-                                variants: vars,
-                            },
-                        );
                     }
-                },
-                ast::NodeKind::NODE_INTERFACE => {
-                    let itf = a.ext(id).interface_def;
-                    if itf.vis == ast::VIS_PUB {
-                        let nm = node_text(a, src, itf.name);
-                        let mut meths = Vector::<ApiIfaceMethod>::new();
-                        for ii in 0..itf.items.len {
-                            let iid = a.list(itf.items)[ii as usize];
-                            let in2 = a.at_const(iid);
-                            if in2.kind == ast::NodeKind::NODE_FUNCTION {
-                                let fd = a.ext(iid).function;
-                                let mn = node_text(a, src, fd.name);
-                                let mut sig = String::new();
-                                if fd.is_unsafe() {
-                                    sig.push_str("unsafe ");
-                                }
-                                sig.push_str("fn(");
-                                for pi in 0..fd.params.len {
-                                    if pi != 0 {
-                                        sig.push_str(", ");
-                                    }
-                                    let pid = a.list(fd.params)[pi as usize];
-                                    let pt = node_text(a, src, a.at_const(pid).as_data.parameter.ty);
-                                    sig.push_string(&pt);
-                                }
-                                sig.push_str(") ");
-                                let rt = list_text(a, src, fd.returns);
-                                sig.push_string(&rt);
-                                meths.push(
-                                    ApiIfaceMethod { name: mn, has_default: fd.body != ast::NODE_NONE, sig: sig },
-                                );
-                            }
-                        }
-                        snap.ifaces.push(
-                            ApiInterface {
-                                key: qual_name(mp, &nm),
-                                is_sealed: itf.is_sealed != 0,
-                                generics: list_text(a, src, itf.generics),
-                                bounds: list_text(a, src, itf.bounds),
-                                methods: meths,
-                            },
-                        );
-                    }
-                },
-                ast::NodeKind::NODE_TYPE_ALIAS => {
-                    let td = n.as_data.type_alias;
-                    if td.vis == ast::VIS_PUB {
-                        let nm = node_text(a, src, td.name);
-                        snap.aliases.push(ApiSimple { key: qual_name(mp, &nm), body: node_text(a, src, td.ty) });
-                    }
-                },
-                ast::NodeKind::NODE_CONST => {
-                    let cd = n.as_const_def();
-                    if cd.vis == ast::VIS_PUB {
-                        let nm = node_text(a, src, cd.name);
-                        let mut b = node_text(a, src, cd.ty);
-                        if b.len() == 0 {
-                            b = node_text(a, src, cd.value);
-                        }
-                        snap.consts.push(ApiSimple { key: qual_name(mp, &nm), body: b });
-                    }
-                },
-                ast::NodeKind::NODE_EXTEND => {
-                    let ed = a.ext_extend(id);
-                    let tgt = node_text(a, src, ed.target_type);
-                    if ed.interface_type != ast::NODE_NONE {
-                        let it = node_text(a, src, ed.interface_type);
-                        let mut ckey = qual_name(mp, &tgt);
-                        ckey.push_str(" as ");
-                        ckey.push_string(&it);
-                        snap.conformances.push(
-                            ApiSimple {
-                                key: ckey,
-                                body: String::from_str(
-                                    if ed.is_unsafe {
-                                        "unsafe"
-                                    } else {
-                                        "safe"
-                                    },
-                                ),
-                            },
-                        );
+                    let attr_m = a.attr_of(id, ast::AttrKind::ATTR_ATTRIBUTE);
+                    let is_attr = attr_m != null;
+                    let attr_arg = if attr_m != null {
+                        unsafe (*attr_m).arg
                     } else {
-                        for ii in 0..ed.items.len {
-                            let iid = a.list(ed.items)[ii as usize];
-                            if a.at_const(iid).kind == ast::NodeKind::NODE_FUNCTION {
-                                let fd = a.ext(iid).function;
-                                if fd.vis == ast::VIS_PUB && !fd.is_ghost() {
-                                    let mn = node_text(a, src, fd.name);
-                                    let mut mk = qual_name(mp, &tgt);
-                                    mk.push_str("::");
-                                    mk.push_string(&mn);
-                                    snap.fns.push(extract_fn(a, src, iid, mk));
+                        0u32
+                    };
+                    snap.structs.push(
+                        ApiStruct {
+                            key: qual_name(mp, &nm),
+                            is_union: agg.is_union,
+                            generics: list_text(a, src, agg.generics),
+                            has_non_pub_fields: non_pub,
+                            fields: fields,
+                            invariants: extract_contracts(a, src, id, ast::CT_INVARIANT),
+                            is_attribute: is_attr,
+                            attr_targets: attr_arg & ast::ATTR_TGT_ALL,
+                            attr_repeatable: (attr_arg & ast::ATTR_FLAG_REPEATABLE) != 0,
+                        },
+                    );
+                }
+            },
+            ast::NodeKind::NODE_ENUM => {
+                let agg = a.ext_agg(id);
+                if agg.vis == ast::VIS_PUB {
+                    let nm = node_text(a, src, agg.name);
+                    let mut vars = Vector::<ApiVariant>::new();
+                    for vi in 0..agg.members.len {
+                        let vid = a.list(agg.members)[vi as usize];
+                        let vn = a.at_const(vid);
+                        if vn.kind != ast::NodeKind::NODE_VARIANT {
+                            continue;
+                        }
+                        let vd = vn.as_variant();
+                        vars.push(
+                            ApiVariant { name: node_text(a, src, vd.name), payload: list_text(a, src, vd.payload) },
+                        );
+                    }
+                    snap.enums.push(
+                        ApiEnum { key: qual_name(mp, &nm), generics: list_text(a, src, agg.generics), variants: vars },
+                    );
+                }
+            },
+            ast::NodeKind::NODE_INTERFACE => {
+                let itf = a.ext(id).interface_def;
+                if itf.vis == ast::VIS_PUB {
+                    let nm = node_text(a, src, itf.name);
+                    let mut meths = Vector::<ApiIfaceMethod>::new();
+                    for ii in 0..itf.items.len {
+                        let iid = a.list(itf.items)[ii as usize];
+                        let in2 = a.at_const(iid);
+                        if in2.kind == ast::NodeKind::NODE_FUNCTION {
+                            let fd = a.ext(iid).function;
+                            let mn = node_text(a, src, fd.name);
+                            let mut sig = String::new();
+                            if fd.is_unsafe() {
+                                sig.push_str("unsafe ");
+                            }
+                            sig.push_str("fn(");
+                            for pi in 0..fd.params.len {
+                                if pi != 0 {
+                                    sig.push_str(", ");
                                 }
+                                let pid = a.list(fd.params)[pi as usize];
+                                let pt = node_text(a, src, a.at_const(pid).as_data.parameter.ty);
+                                sig.push_string(&pt);
+                            }
+                            sig.push_str(") ");
+                            let rt = list_text(a, src, fd.returns);
+                            sig.push_string(&rt);
+                            meths.push(ApiIfaceMethod { name: mn, has_default: fd.body != ast::NODE_NONE, sig: sig });
+                        }
+                    }
+                    snap.ifaces.push(
+                        ApiInterface {
+                            key: qual_name(mp, &nm),
+                            is_sealed: itf.is_sealed != 0,
+                            generics: list_text(a, src, itf.generics),
+                            bounds: list_text(a, src, itf.bounds),
+                            methods: meths,
+                        },
+                    );
+                }
+            },
+            ast::NodeKind::NODE_TYPE_ALIAS => {
+                let td = n.as_data.type_alias;
+                if td.vis == ast::VIS_PUB {
+                    let nm = node_text(a, src, td.name);
+                    snap.aliases.push(ApiSimple { key: qual_name(mp, &nm), body: node_text(a, src, td.ty) });
+                }
+            },
+            ast::NodeKind::NODE_CONST => {
+                let cd = n.as_const_def();
+                if cd.vis == ast::VIS_PUB {
+                    let nm = node_text(a, src, cd.name);
+                    let mut b = node_text(a, src, cd.ty);
+                    if b.len() == 0 {
+                        b = node_text(a, src, cd.value);
+                    }
+                    snap.consts.push(ApiSimple { key: qual_name(mp, &nm), body: b });
+                }
+            },
+            ast::NodeKind::NODE_EXTEND => {
+                let ed = a.ext_extend(id);
+                let tgt = node_text(a, src, ed.target_type);
+                if ed.interface_type != ast::NODE_NONE {
+                    let it = node_text(a, src, ed.interface_type);
+                    let mut ckey = qual_name(mp, &tgt);
+                    ckey.push_str(" as ");
+                    ckey.push_string(&it);
+                    snap.conformances.push(
+                        ApiSimple {
+                            key: ckey,
+                            body: String::from_str(
+                                if ed.is_unsafe {
+                                    "unsafe"
+                                } else {
+                                    "safe"
+                                },
+                            ),
+                        },
+                    );
+                } else {
+                    for ii in 0..ed.items.len {
+                        let iid = a.list(ed.items)[ii as usize];
+                        if a.at_const(iid).kind == ast::NodeKind::NODE_FUNCTION {
+                            let fd = a.ext(iid).function;
+                            if fd.vis == ast::VIS_PUB && !fd.is_ghost() {
+                                let mn = node_text(a, src, fd.name);
+                                let mut mk = qual_name(mp, &tgt);
+                                mk.push_str("::");
+                                mk.push_string(&mn);
+                                snap.fns.push(extract_fn(a, src, iid, mk));
                             }
                         }
                     }
-                },
-                _ => {},
-            }
+                }
+            },
+            _ => {},
         }
+    }
+}
+
+struct ApiParCtx {
+    p: *const loader::Package,
+    mods: *const usize,
+    n: usize,
+    out: *mut ApiSnapshot,
+    next: atm::Atomic<usize>,
+}
+
+fn api_extract_worker(ctx: *const ApiParCtx) {
+    loop {
+        let k = unsafe (*ctx).next.fetch_add(1, atm::MemoryOrder::Relaxed);
+        if k >= unsafe (*ctx).n {
+            return;
+        }
+        let p = unsafe &*(*ctx).p;
+        let mi = unsafe *((*ctx).mods + k);
+        let slot = unsafe &mut *((*ctx).out + k);
+        extract_module(p, mi, unsafe (*ctx).n, slot);
+    }
+}
+
+fn merge_snapshot(dst: &mut ApiSnapshot, src: &mut ApiSnapshot) {
+    while let Some(x) = src.fns.pop() {
+        dst.fns.push(x);
+    }
+    while let Some(x) = src.structs.pop() {
+        dst.structs.push(x);
+    }
+    while let Some(x) = src.enums.pop() {
+        dst.enums.push(x);
+    }
+    while let Some(x) = src.ifaces.pop() {
+        dst.ifaces.push(x);
+    }
+    while let Some(x) = src.aliases.pop() {
+        dst.aliases.push(x);
+    }
+    while let Some(x) = src.consts.pop() {
+        dst.consts.push(x);
+    }
+    while let Some(x) = src.conformances.pop() {
+        dst.conformances.push(x);
+    }
+}
+
+/// Extract a deterministic public API snapshot from all project modules in `p`.
+pub(package) fn extract_package(p: &loader::Package) ApiSnapshot {
+    let mut snap = empty_snapshot();
+    let mut pmods = Vector::<usize>::new();
+    for mi in 0..p.modules.len() {
+        if p.modules.at(mi).pkg == loader::PKG_PROJECT {
+            pmods.push(mi);
+        }
+    }
+    let proj_mods = pmods.len();
+    if p.jobs != 1 && proj_mods > 1 {
+        let mut nw = if p.jobs == 0 {
+            1usize
+        } else {
+            p.jobs as usize
+        };
+        if nw > proj_mods {
+            nw = proj_mods;
+        }
+        if nw > 1 {
+            let mut slots = Vector::<ApiSnapshot>::with_capacity(proj_mods);
+            for _ in 0..proj_mods {
+                slots.push(empty_snapshot());
+            }
+            let ctx = ApiParCtx {
+                p: p,
+                mods: pmods.as_ptr(),
+                n: proj_mods,
+                out: slots.index_mut(0),
+                next: atm::Atomic::<usize>::new(0),
+            };
+            prt::set_stack_size(8usize << 20);
+            prt::set_worker_count(nw);
+            let wg = psy::WaitGroup::new();
+            let ctx_addr = ((&ctx) as *const ApiParCtx) as usize;
+            for _ in 1..nw {
+                wg.add(1);
+                let wgc = wg.clone();
+                launch || {
+                    api_extract_worker(ctx_addr as *const ApiParCtx);
+                    wgc.done();
+                };
+            }
+            api_extract_worker(&ctx);
+            wg.wait_masked();
+            for k in 0..proj_mods {
+                merge_snapshot(&mut snap, slots.index_mut(k));
+            }
+            snap.fns.sort_by(fn_cmp);
+            snap.structs.sort_by(struct_cmp);
+            snap.enums.sort_by(enum_cmp);
+            snap.ifaces.sort_by(iface_cmp);
+            snap.aliases.sort_by(simple_cmp);
+            snap.consts.sort_by(simple_cmp);
+            snap.conformances.sort_by(simple_cmp);
+            return snap;
+        }
+    }
+    for k in 0..proj_mods {
+        extract_module(p, pmods[k], proj_mods, &mut snap);
     }
     snap.fns.sort_by(fn_cmp);
     snap.structs.sort_by(struct_cmp);

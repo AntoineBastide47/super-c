@@ -59,10 +59,13 @@ Each declaration's type slot has one writer (its owning item, `decl_is_own`); fo
 lower privately and memoize without emitting duplicate diagnostics.
 
 Parallel memory safety uses per-module write locks (`Ast::wl_state` CAS fast path backed by
-`Ast::wl_sem` when `Package.wl_on`): a checker releases its module lock before acquiring the
-engine lock (`Interp::eng_enter`/`eng_leave`, `elock_state` CAS fast path) and yields on
-`Ast::wl_want` to prevent deadlock. Foreign checker reads use only frozen `SplitVec` arrays or
-copy out under the intern lock (`Ast::ilock_state` CAS fast path).
+`Ast::wl_sem` when `Package.wl_on`): a checker releases its module lock via worker-indexed slots
+(`wl_slot_tok`/`wl_slot_mid`) before acquiring the engine lock (`Interp::eng_enter`/`eng_leave`,
+`elock_state` CAS fast path), releases acquired module locks from a compact `wl_got` list, and
+yields on `Ast::wl_want` to prevent deadlock. Foreign checker reads use only frozen `SplitVec`
+arrays or copy out under the intern lock (`Ast::ilock_state` CAS fast path); `Ast::intern_type`,
+`intern_instance`, and `intern_dyn` take a lock-free fast path against the immutable global
+`TypePool` when `used_bits` is already set.
 
 ## Scheduler (`driver::sched::Jobs`)
 
@@ -70,8 +73,9 @@ copy out under the intern lock (`Ast::ilock_state` CAS fast path).
 fixed worker pool on the coroutine runtime (lockless queues in independent, level-aware DAG, and
 grouped DAG modes; bounded by `SC_BUILD_MEM_BUDGET`, staggered by `SC_TASK_DELAY`):
 
-- **Type check (`typecheck_stage`)**: one job per SCC in grouped DAG mode (module-grouped to
-  avoid per-module lease contention) with a virtual gate after prelude components. Diagnostics
+- **Type check (`typecheck_stage`)**: one job per SCC in grouped DAG mode (`run_jobs_workers`,
+  module-grouped so single-module-only modules skip `lease[m]` completely and only multi-module
+  SCC modules take a mutex lease) with a virtual gate after prelude components. Diagnostics
   and method marks publish in declaration order after the stage.
 - **Borrow check (`borrowck_all`)**: splits large modules into 64-item chunks using worker-pinned
   `BcSlot`s (`run_jobs_workers`) with zero pool locks; merges private keeps after the stage.

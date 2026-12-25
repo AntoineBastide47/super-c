@@ -12,8 +12,8 @@ prelude_stage             -- the std prelude alone: load, filter, resolve, typec
 load_user                 -- the root's module closure after the prelude (Package.root_module);
   |                          its files read and parse while the prelude checks (--jobs)
   |
-platform_filter           -- @platform/@arch/@when gating: compact items by target mask; then
-  |                          index_append indexes the new modules
+platform_filter           -- @platform/@arch/@when gating: compact items by target mask
+  |                          (parallel under --jobs); then index_append indexes new modules
   |
 resolve + HIR, per module -- resolver::resolve, then hir::lower_module immediately after
   |                          (parallel frontier under --jobs; HIR = the sugar-keyword desugar)
@@ -36,11 +36,12 @@ check_package_wide        -- cross-module reflection-bound obligations (`dischar
 borrowck_all              -- lowers every body to Core IR (kept in irl::Keep, viewed by the
   |                          evaluator from here), replays the event tape, runs the loan
   |                          analysis, then elaborates each kept body's drops over the same
-  |                          facts (the keep holds elaborated bodies); one independent job
-  |                          per module on the same runner (a body split contends on the
-  |                          module's type-pool lock, item-index.md); body syntax stays
-  |                          until cemit_package releases it (syntax-ownership.md). In a
-  |                          build (Package::lazy_std, not a lint) a std prelude module or
+  |                          facts (the keep holds elaborated bodies); splits large modules into
+  |                          64-item chunks (`BC_CHUNK`, worker-pinned `BcSlot`s via
+  |                          `run_jobs_workers`, item-index.md); body syntax stays
+  |                          until cemit_package releases it (syntax-ownership.md). With
+  |                          `Package::lazy_std` (builds and non-std lints reusing the prelude
+  |                          image), a std prelude module or
   |                          prelude-only dependency (Package::prelude_dep) other than a
   |                          runtime one (Package::bc_lazy) has no job: bc_std_closure then
   |                          runs the same pass, serially and in item order, over its bodies

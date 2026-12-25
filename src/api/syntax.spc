@@ -898,10 +898,10 @@ pub fn tree_of(s: &mut ses::Session, path: str) Result<SyntaxTree, ApiError> {
 /// `text`, the contents of file `path`, in the canonical format at line width `width` (120 for `super-c
 /// fmt`). `ParseFailed` when it does not lex or parse.
 pub fn format_file(path: str, text: str, width: u32) Result<String, ApiError> {
-    let src = String::from_str(text);
+    let mut src = String::from_str(text);
     let mut out = String::new();
     let mut errs = diag::Errors::new();
-    if !dutil::format_quiet(&src, path, width as i32, &mut out, &mut errs) {
+    if !dutil::format_quiet(&mut src, path, width as i32, &mut out, &mut errs) {
         let mut e = ApiError::at(Code::ParseFailed, "the text does not format", path, 0, 0);
         if errs.errors.len() != 0 {
             let d = errs.errors.at(0);

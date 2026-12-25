@@ -32,6 +32,7 @@ import borrowck::flow_ir as bfi;
 import sc_runtime;
 import std::parallel::runtime as prt;
 import std::parallel::sync as psync;
+import std::parallel::atomics as atm;
 import ir::core as irc;
 import ir::chash as irch;
 import ir::contracts as ir_ct;
@@ -651,6 +652,61 @@ fn resolve_all_par(p: &mut loader::Package, lint: bool) {
     }
 }
 
+// Parallel resolution + HIR lowering + item-schedule build for `lint_package` / `check_package`
+// across modules `p.root_module..n`, gated per module by `want`.
+fn resolve_lint_par(p: &mut loader::Package, want: &Vector<bool>) {
+    let n = p.modules.len();
+    let from = p.root_module as usize;
+    p.ensure_index();
+    for i in 0..n {
+        let _ = p.module_closure(i as ModuleId);
+    }
+    for i in 0..n {
+        p.modules[i].ast.get_mut().freeze_nodes();
+    }
+    let mut outs = Vector::<RsOut>::with_capacity(n);
+    for _ in 0..n {
+        outs.push(RsOut { ok: true, warns: 0, errors: diag::Errors::new(), edges: Vector::<u64>::new() });
+    }
+    prt::set_stack_size(8usize << 20);
+    gitems::open(p);
+    let spans = gitems::spans_all(p);
+    if from < n {
+        let mut g = sch::Jobs::independent(n - from);
+        for j in 0..n - from {
+            g.cost.set(j, p.modules[from + j].source.len() as u64);
+        }
+        g.sort_cost = true;
+        let mut ctx = RsCtx {
+            p: p,
+            outs: outs.index_mut(0),
+            from: from,
+            lint: false,
+            lint_mask: want.as_ptr(),
+            spans: &spans,
+        };
+        sch::run_jobs(&mut g, p.jobs, rs_job, &mut ctx, null);
+    }
+    for i in 0..n {
+        p.modules[i].ast.get_mut().thaw_nodes();
+    }
+    let mut edges = replace(&mut p.carry.rs_edges, Vector::<u64>::new());
+    for i in from..n {
+        let o = outs.index_mut(i);
+        if !o.ok || o.errors.has_warnings() {
+            o.errors.log();
+        }
+        p.lint_warnings = p.lint_warnings + o.warns;
+        p.ok = o.ok && p.ok;
+        for k in 0..o.edges.len() {
+            edges.push(o.edges[k]);
+        }
+    }
+    if p.ok {
+        gitems::build(p, &edges);
+    }
+}
+
 /// LSP resolution + HIR lowering + item-schedule build for modules `p.root_module..n` (parallel
 /// when `p.jobs != 1`), collecting per-module diagnostics into `out_errs` instead of logging them.
 pub(package) fn lsp_resolve_stage(
@@ -767,7 +823,9 @@ struct TcStage {
     pub(package) tail: *mut diag::Errors, // per module: the close step's diagnostics (the whole-module lints)
     pub(package) orphans: *mut Vector<diag::Errors>, // per module: the non-item nodes' diagnostics, declaration order
     pub(package) chk: *mut Vector<Box<tc::TypeChecker>>, // per module: its checker while it has items left (one at most)
-    pub(package) lease: *mut psync::Mutex<u8>, // per module: one job checks a module at a time
+    pub(package) lease: *mut psync::Mutex<u8>, // per module: only needed for modules in a multi-module SCC
+    pub(package) has_multi: *const bool, // per module: true iff module participates in a multi-module SCC
+    pub(package) par: bool,
     pub(package) left: *mut u32, // per module: top-level items not yet checked (atomic)
     pub(package) edges: *mut Vector<u64>, // per module: the post-typecheck item edges, written at its close
     pub(package) spans: *const Vector<gitems::Spans>,
@@ -775,7 +833,7 @@ struct TcStage {
 }
 
 // One component: its top-level items in index order (members go with their extend).
-fn tc_job(ctx: *mut void, j: u32) {
+fn tc_job(ctx: *mut void, j: u32, wid: usize) {
     let st = unsafe &*(ctx as *const TcStage);
     let p = unsafe &mut *st.p;
     if j as usize >= p.sched.ncomp as usize {
@@ -785,27 +843,74 @@ fn tc_job(ctx: *mut void, j: u32) {
         // id, the same in every module) instead of lowering its syntax again.
         let tg0 = ticks_ms();
         publish_checkpoint(p, null);
+        presize_used_bits(p);
         if stdlib::getenv("SC_CEMIT_STATS") != null {
             eprint("typecheck-stage gate publication: {} ms\n", ticks_ms() - tg0);
         }
         return;
     }
-    for k in p.sched.citem_off[j as usize] as usize..p.sched.citem_off[j as usize + 1] as usize {
-        let it = p.sched.citem[k];
-        let meta = *p.idx().items.at(it as usize);
-        // A member goes with its extend; the prelude stage checked the items before `root_module`.
-        if meta.owner != loader::ITEM_NONE || meta.module as u32 < p.root_module {
+    let lo = p.sched.citem_off[j as usize] as usize;
+    let hi = p.sched.citem_off[j as usize + 1] as usize;
+    if !st.par {
+        for k in lo..hi {
+            let it = p.sched.citem[k];
+            let meta = *p.idx().items.at(it as usize);
+            if meta.owner != loader::ITEM_NONE || meta.module as u32 < p.root_module {
+                continue;
+            }
+            tc_item(st, it, meta);
+        }
+        return;
+    }
+    let mut k = lo;
+    while k < hi {
+        let it0 = p.sched.citem[k];
+        let meta0 = *p.idx().items.at(it0 as usize);
+        if meta0.owner != loader::ITEM_NONE || meta0.module as u32 < p.root_module {
+            k += 1;
             continue;
         }
-        if p.jobs != 1 {
-            let _g = (unsafe &*(st.lease + meta.module as usize)).lock();
-            let a = p.modules[meta.module as usize].ast.get_mut() as *mut Ast;
+        let m = meta0.module as usize;
+        let mut end = k + 1;
+        while end < hi {
+            let itn = p.sched.citem[end];
+            let metan = *p.idx().items.at(itn as usize);
+            if metan.owner == loader::ITEM_NONE && metan.module as u32 >= p.root_module && metan.module as usize != m {
+                break;
+            }
+            end += 1;
+        }
+        let a = p.modules[m].ast.get_mut() as *mut Ast;
+        if unsafe st.has_multi[m] {
+            let _g = (unsafe &*(st.lease + m)).lock();
             unsafe (*a).wl_enter();
-            tc_item(st, it, meta);
+            p.wl_set_slot(wid, m as i64);
+            for r in k..end {
+                let it = p.sched.citem[r];
+                let meta = *p.idx().items.at(it as usize);
+                if meta.owner != loader::ITEM_NONE || meta.module as u32 < p.root_module {
+                    continue;
+                }
+                tc_item(st, it, meta);
+            }
+            p.wl_set_slot(wid, -1);
             unsafe (*a).wl_leave();
         } else {
-            tc_item(st, it, meta);
+            // Single-module-only module: Mode C grouped DAG (`grp_busy`) guarantees exclusive ownership.
+            unsafe (*a).wl_enter();
+            p.wl_set_slot(wid, m as i64);
+            for r in k..end {
+                let it = p.sched.citem[r];
+                let meta = *p.idx().items.at(it as usize);
+                if meta.owner != loader::ITEM_NONE || meta.module as u32 < p.root_module {
+                    continue;
+                }
+                tc_item(st, it, meta);
+            }
+            p.wl_set_slot(wid, -1);
+            unsafe (*a).wl_leave();
         }
+        k = end;
     }
 }
 
@@ -921,7 +1026,7 @@ fn tc_push_module(p: &loader::Package, m: usize, pre: &mut Vector<bool>, stack: 
 
 // The job graph over the components: their dependency graph plus the prelude gate (a virtual
 // job after every prelude component and before every other one).
-fn tc_jobs(p: &loader::Package) sch::Jobs {
+fn tc_jobs(p: &loader::Package, has_multi: &mut Vector<bool>) sch::Jobs {
     let s = &p.sched;
     let nc = s.ncomp as usize;
     let gate = nc as u64;
@@ -1028,6 +1133,7 @@ fn tc_jobs(p: &loader::Package) sch::Jobs {
         mod_grp.set((mod_ord[r] & 0xFFFFFFFFu64) as usize, r as u32);
     }
     g.group.reserve(nc + 1);
+    has_multi.assign_fill(nm, false);
     // The memory gate's estimate and the work's: the component's module-arena nodes, its pinned bodies'
     // past the declarations included.
     for c in 0..nc {
@@ -1046,6 +1152,13 @@ fn tc_jobs(p: &loader::Package) sch::Jobs {
                 nodes += p.idx().items.at(it).node - s.top_lo[it];
             }
             nodes += s.pin_n[it];
+        }
+        if multi {
+            for k in s.citem_off[c] as usize..s.citem_off[c + 1] as usize {
+                let it = s.citem[k] as usize;
+                let im = p.idx().items.at(it).module as usize;
+                has_multi.set(im, true);
+            }
         }
         g.est.set(c, nodes * 96);
         g.cost.set(c, nodes);
@@ -1098,7 +1211,7 @@ fn typecheck_stage_into(
     let par = p.jobs != 1 && n > 1;
     if par {
         set_stage_locks(p, true);
-        p.wl_init();
+        p.wl_init(p.jobs as usize);
         for i in 0..n {
             // Pin the syntax arrays: a checker synthesizes nodes while other tasks read
             // pre-existing ones.
@@ -1133,6 +1246,16 @@ fn typecheck_stage_into(
         left.push(tops);
     }
     let spans = gitems::spans_all(p);
+    let tstat = stdlib::getenv("SC_CEMIT_STATS") != null;
+    let tg9 = ticks_ms();
+    let mut has_multi = Vector::<bool>::new();
+    let mut g = tc_jobs(p, &mut has_multi);
+    if g.succ.len() == 0 {
+        has_multi.assign_fill(n, true);
+    }
+    if tstat {
+        eprint("typecheck-stage graph: {} ms\n", ticks_ms() - tg9);
+    }
     let mut st = TcStage {
         p: p,
         outs: outs.index_mut(0),
@@ -1141,20 +1264,16 @@ fn typecheck_stage_into(
         orphans: orphans.index_mut(0),
         chk: chk.index_mut(0),
         lease: lease.index_mut(0),
+        has_multi: has_multi.as_ptr(),
+        par: par,
         left: left.index_mut(0),
         edges: edges.index_mut(0),
         spans: &spans,
         lint: lint.as_ptr(),
     };
-    let tstat = stdlib::getenv("SC_CEMIT_STATS") != null;
-    let tg9 = ticks_ms();
-    let mut g = tc_jobs(p);
-    if tstat {
-        eprint("typecheck-stage graph: {} ms\n", ticks_ms() - tg9);
-    }
     let ctl = tctl::Ctl::new(tctl::budget_from_env());
     let tj0 = ticks_ms();
-    sch::run_jobs(&mut g, p.jobs, tc_job, &mut st, &ctl);
+    sch::run_jobs_workers(&mut g, p.jobs, tc_job, &mut st, &ctl);
     if tstat {
         eprint("typecheck-stage jobs: {} ms over {} components\n", ticks_ms() - tj0, g.n - 1);
     }
@@ -1664,10 +1783,23 @@ fn feature_err(
 }
 
 // Turn the evaluator lock and every module's interner lock on or off around a parallel stage.
-const fn set_stage_locks(p: &mut loader::Package, on: bool) {
+fn presize_used_bits(p: &mut loader::Package) {
+    let nw_bits = (p.tt.deref().get_ref().len() + 63) / 64;
+    for i in 0..p.modules.len() {
+        let a = p.modules[i].ast.get_mut();
+        if a.used_bits.len() < nw_bits {
+            a.used_bits.resize_default(nw_bits);
+        }
+    }
+}
+
+fn set_stage_locks(p: &mut loader::Package, on: bool) {
     let cirp = p.cir as *mut iri::Interp;
     if cirp != null {
         unsafe (*cirp).elock_on = on;
+    }
+    if on {
+        presize_used_bits(p);
     }
     for i in 0..p.modules.len() {
         p.modules[i].ast.get_mut().ilock_on = on;
@@ -16886,27 +17018,37 @@ fn import_removed_use(p: &loader::Package, a: &Ast, src: str, iid: NodeId, mid: 
 
 fn lint_unused_imports(p: &mut loader::Package, only_mod: i32, fixes: *mut Vector<diag::LintFix>) {
     let nm = p.modules.len();
+    p.ensure_index();
+    let mut imported = Vector::<bool>::new();
+    imported.resize_default(nm);
+    for k in 0..p.idx().imports.len() {
+        imported.set(p.idx().imports[k] as usize, true);
+    }
     for m in 0..nm {
         if !p.modules[m].has_ast || p.modules[m].prelude || !lint_reported(p, m, only_mod) {
             continue;
         }
-        let mut unused = Vector::<NodeId>::new();
-        unused_imports(p, m, &mut unused);
-        let a = p.module_ast_const(m as ModuleId);
-        let src = p.modules[m].source.as_str();
         let mut errs = diag::Errors::new();
-        for k in 0..unused.len() {
-            let iid = unused[k];
-            let path = loader::join_parts(a, src, a.at_const(iid).as_data.import_decl.path, "::");
-            let sp = a.at_const(iid).span;
-            errs.warn_span(dc::UNUSED_IMPORT, sp, format("unused import '{}'", path.as_str()));
-            let mut fe = sp.end;
-            if fe as usize < src.len() && src[fe as usize] == b'\n' {
-                fe = fe + 1;
-            }
-            errs.fix(sp.start, fe, 0);
-        }
+        lint_unused_imports_mod(p, m, &imported, &mut errs);
         lint_flush(p, m, &mut errs, fixes);
+    }
+}
+
+fn lint_unused_imports_mod(p: &loader::Package, m: usize, imported: &Vector<bool>, errs: &mut diag::Errors) {
+    let mut unused = Vector::<NodeId>::new();
+    unused_imports_with(p, m, imported, &mut unused);
+    let a = p.module_ast_const(m as ModuleId);
+    let src = p.modules[m].source.as_str();
+    for k in 0..unused.len() {
+        let iid = unused[k];
+        let path = loader::join_parts(a, src, a.at_const(iid).as_data.import_decl.path, "::");
+        let sp = a.at_const(iid).span;
+        errs.warn_span(dc::UNUSED_IMPORT, sp, format("unused import '{}'", path.as_str()));
+        let mut fe = sp.end;
+        if fe as usize < src.len() && src[fe as usize] == b'\n' {
+            fe = fe + 1;
+        }
+        errs.fix(sp.start, fe, 0);
     }
 }
 
@@ -16922,6 +17064,11 @@ pub(package) fn unused_imports(p: &mut loader::Package, m: usize, out: &mut Vect
     for k in 0..p.idx().imports.len() {
         imported.set(p.idx().imports[k] as usize, true);
     }
+    unused_imports_with(p, m, &imported, out);
+}
+
+fn unused_imports_with(p: &loader::Package, m: usize, imported: &Vector<bool>, out: &mut Vector<NodeId>) {
+    let nm = p.modules.len();
     let a = p.module_ast_const(m as ModuleId);
     if module_platform_gated(a) {
         return;
@@ -17093,6 +17240,155 @@ fn lint_discarded_results(p: &mut loader::Package, only_mod: i32) {
     }
 }
 
+fn lint_unused_members_mod(
+    p: &loader::Package,
+    m: usize,
+    starts: &Vector<usize>,
+    used: &Vector<atm::Atomic<u64>>,
+    read: &Vector<atm::Atomic<u64>>,
+    removed: &Vector<u64>,
+    errs: &mut diag::Errors,
+) {
+    let a = p.module_ast_const(m as ModuleId);
+    if module_platform_gated(a) {
+        return;
+    }
+    let src = p.modules[m].source.as_str();
+    let items = a.at_const(a.root).as_data.program.items;
+    for i in 0..items.len {
+        let iid = a.list(items)[i as usize];
+        let it = a.at_const(iid);
+        if it.kind != NodeKind::NODE_STRUCT && it.kind != NodeKind::NODE_ENUM {
+            continue;
+        }
+        if vis_exported(a.ext(iid).aggregate.vis) || a.ext_agg(iid).is_union {
+            continue;
+        }
+        let keep = attr_bit(AttrKind::ATTR_EXPORT) | attr_bit(AttrKind::ATTR_USED) | attr_bit(AttrKind::ATTR_EMIT_MACRO);
+        if attr_any(a, iid, keep | attr_bit(AttrKind::ATTR_PACKED) | attr_bit(AttrKind::ATTR_ALIGN)) {
+            continue;
+        }
+        if it.kind == NodeKind::NODE_ENUM && !a.enum_has_payload(iid) {
+            continue;
+        }
+        let ms = a.ext(iid).aggregate.members;
+        for j in 0..ms.len {
+            let mid2 = a.list(ms)[j as usize];
+            let mn = a.at_const(mid2);
+            let mut nsp = tok::Span::empty();
+            if it.kind == NodeKind::NODE_STRUCT {
+                if mn.kind != NodeKind::NODE_FIELD || vis_exported(mn.as_data.field.vis) {
+                    continue;
+                }
+                nsp = a.at_const(mn.as_data.field.name).as_data.name.text;
+            } else {
+                if mn.kind != NodeKind::NODE_VARIANT {
+                    continue;
+                }
+                nsp = a.at_const(mn.as_data.variant.name).as_data.name.text;
+            }
+            let slot = starts[m] + mid2 as usize;
+            let bit = 1u64 << (slot & 63) as u64;
+            let hit = if it.kind == NodeKind::NODE_STRUCT {
+                (read.at(slot >> 6).load(atm::MemoryOrder::Relaxed) & bit) != 0
+            } else {
+                (used.at(slot >> 6).load(atm::MemoryOrder::Relaxed) & bit) != 0
+            };
+            // Code the platform filter removed may hold the only use.
+            if nsp.end <= nsp.start || src[nsp.start as usize] == b'_' || hit || removed.binary_search(
+                &fnv(src.slice(nsp.start as usize, nsp.end as usize)),
+            ).is_ok() {
+                continue;
+            }
+            if it.kind == NodeKind::NODE_STRUCT {
+                errs.warn_span(
+                    dc::FIELD_NEVER_READ,
+                    nsp,
+                    format("field '{}' is never read", diag::span_str(src, nsp.start, nsp.end)),
+                );
+            } else {
+                errs.warn_span(
+                    dc::UNUSED_VARIANT,
+                    nsp,
+                    format("unused variant '{}'", diag::span_str(src, nsp.start, nsp.end)),
+                );
+            }
+        }
+    }
+}
+
+fn lint_unused_members_scan_mod(
+    p: &loader::Package,
+    m: usize,
+    starts: &Vector<usize>,
+    used: &Vector<atm::Atomic<u64>>,
+    read: &Vector<atm::Atomic<u64>>,
+) {
+    let nm = p.modules.len();
+    let a = p.module_ast_const(m as ModuleId);
+    // Struct-literal initializer names resolve to the field decl but only WRITE it: exclude
+    // them from the read set (fields warn on never-READ, Rust semantics).
+    let an = a.nnodes();
+    let mut init_src = Vector::<bool>::new();
+    init_src.resize_default(an);
+    for k in 1..an {
+        let kid = a.nth_id(k);
+        if a.at_const(kid).kind == NodeKind::NODE_FIELD_INITIALIZER {
+            let fnn = a.at_const(kid).as_data.field_initializer.name;
+            if a.valid(fnn) {
+                init_src.set(a.dense(fnn), true);
+            }
+        }
+    }
+    for k in 0..an {
+        let d = a.resolution_def(a.nth_id(k));
+        if d.node != NODE_NONE && d.module as usize < nm && p.modules[d.module as usize].has_ast && p.modules[d.module as usize].ast.get_ref().valid(
+            d.node,
+        ) {
+            let slot = starts[d.module as usize] + p.modules[d.module as usize].ast.get_ref().dense(d.node);
+            let w = slot >> 6;
+            let bit = 1u64 << (slot & 63) as u64;
+            if (used.at(w).load(atm::MemoryOrder::Relaxed) & bit) == 0 {
+                let _ = used.at(w).fetch_or(bit, atm::MemoryOrder::Relaxed);
+            }
+            if !init_src[k] && (read.at(w).load(atm::MemoryOrder::Relaxed) & bit) == 0 {
+                let _ = read.at(w).fetch_or(bit, atm::MemoryOrder::Relaxed);
+            }
+        }
+    }
+}
+
+struct LumCtx {
+    p: *const loader::Package,
+    rmods: *const Vector<usize>,
+    starts: *const Vector<usize>,
+    used: *const Vector<atm::Atomic<u64>>,
+    read: *const Vector<atm::Atomic<u64>>,
+    removed: *const Vector<u64>,
+    outs: *mut Option<Box<diag::Errors>>,
+    next: *const atm::Atomic<usize>,
+    nrm: usize,
+}
+
+struct LcuCtx {
+    p: *const loader::Package,
+    rmods: *const Vector<usize>,
+    conc: *mut Option<Box<diag::Errors>>,
+    unsf: *mut Option<Box<diag::Errors>>,
+    next: *const atm::Atomic<usize>,
+    nrm: usize,
+}
+
+struct LifCtx {
+    p: *const loader::Package,
+    rmods: *const Vector<usize>,
+    imported: *const Vector<bool>,
+    imp_outs: *mut Option<Box<diag::Errors>>,
+    feat_outs: *mut Option<Box<diag::Errors>>,
+    next: *const atm::Atomic<usize>,
+    nrm: usize,
+}
+
 // --lint: private struct fields and tagged-enum variants no resolution anywhere targets. Fields of
 // pub/attributed/union/tuple structs are exempt (FFI layout, positional access); plain enums are
 // exempt entirely (int casts materialize variants without naming them).
@@ -17107,114 +17403,274 @@ fn lint_unused_members(p: &mut loader::Package, only_mod: i32) {
             total = total + p.modules[m].ast.get_ref().nnodes();
         }
     }
-    let mut used = Vector::<bool>::new();
-    used.resize_default(total);
-    let mut read = Vector::<bool>::new();
-    read.resize_default(total);
-    for m in 0..nm {
-        if !p.modules[m].has_ast {
-            continue;
-        }
-        let a = p.module_ast_const(m as ModuleId);
-        // Struct-literal initializer names resolve to the field decl but only WRITE it: exclude
-        // them from the read set (fields warn on never-READ, Rust semantics).
-        let an = a.nnodes();
-        let mut init_src = Vector::<bool>::new();
-        init_src.resize_default(an);
-        for k in 1..an {
-            let kid = a.nth_id(k);
-            if a.at_const(kid).kind == NodeKind::NODE_FIELD_INITIALIZER {
-                let fnn = a.at_const(kid).as_data.field_initializer.name;
-                if a.valid(fnn) {
-                    init_src.set(a.dense(fnn), true);
+    let nw_bits = (total + 63) / 64;
+    let mut used = Vector::<atm::Atomic<u64>>::with_capacity(nw_bits);
+    let mut read = Vector::<atm::Atomic<u64>>::with_capacity(nw_bits);
+    for _ in 0..nw_bits {
+        used.push(atm::Atomic::<u64>::new(0));
+        read.push(atm::Atomic::<u64>::new(0));
+    }
+    if p.jobs != 1 && nm > 1 {
+        let nw = (p.jobs as usize).min(nm);
+        let next = atm::Atomic::<usize>::new(0);
+        let p_addr = (p as *const loader::Package) as usize;
+        let st_addr = ((&starts) as *const Vector<usize>) as usize;
+        let u_addr = ((&used) as *const Vector<atm::Atomic<u64>>) as usize;
+        let r_addr = ((&read) as *const Vector<atm::Atomic<u64>>) as usize;
+        let nx_addr = ((&next) as *const atm::Atomic<usize>) as usize;
+        let wg = psync::WaitGroup::new();
+        wg.add(nw as i32);
+        for _ in 0..nw {
+            let wgc = wg.clone();
+            launch || {
+                let pk = unsafe &*(p_addr as *const loader::Package);
+                let sts = unsafe &*(st_addr as *const Vector<usize>);
+                let us = unsafe &*(u_addr as *const Vector<atm::Atomic<u64>>);
+                let rs = unsafe &*(r_addr as *const Vector<atm::Atomic<u64>>);
+                let nx = unsafe &*(nx_addr as *const atm::Atomic<usize>);
+                loop {
+                    let m = nx.fetch_add(1, atm::MemoryOrder::Relaxed);
+                    if m >= nm {
+                        break;
+                    }
+                    if pk.modules[m].has_ast {
+                        lint_unused_members_scan_mod(pk, m, sts, us, rs);
+                    }
                 }
-            }
+                wgc.done();
+            };
         }
-        for k in 0..an {
-            let d = a.resolution_def(a.nth_id(k));
-            if d.node != NODE_NONE && d.module as usize < nm && p.modules[d.module as usize].has_ast && p.modules[d.module as usize].ast.get_ref().valid(
-                d.node,
-            ) {
-                let slot = starts[d.module as usize] + p.modules[d.module as usize].ast.get_ref().dense(d.node);
-                used.set(slot, true);
-                if !init_src[k] {
-                    read.set(slot, true);
-                }
+        wg.wait_masked();
+    } else {
+        for m in 0..nm {
+            if p.modules[m].has_ast {
+                lint_unused_members_scan_mod(p, m, &starts, &used, &read);
             }
         }
     }
+    let mut rmods = Vector::<usize>::new();
     for m in 0..nm {
-        if !p.modules[m].has_ast || p.modules[m].prelude || !lint_reported(p, m, only_mod) {
-            continue;
+        if p.modules[m].has_ast && !p.modules[m].prelude && lint_reported(p, m, only_mod) {
+            rmods.push(m);
         }
-        let a = p.module_ast_const(m as ModuleId);
-        if module_platform_gated(a) {
-            continue;
+    }
+    let nrm = rmods.len();
+    if p.jobs != 1 && nrm > 1 {
+        let mut outs = Vector::<Option<Box<diag::Errors>>>::with_capacity(nrm);
+        for _ in 0..nrm {
+            outs.push(Option::<Box<diag::Errors>>::None);
         }
-        let src = p.modules[m].source.as_str();
+        let nw = (p.jobs as usize).min(nrm);
+        let next = atm::Atomic::<usize>::new(0);
+        let ctx = LumCtx {
+            p: p,
+            rmods: &rmods,
+            starts: &starts,
+            used: &used,
+            read: &read,
+            removed: &removed,
+            outs: outs.as_mut_ptr(),
+            next: &next,
+            nrm: nrm,
+        };
+        let ctx_addr = ((&ctx) as *const LumCtx) as usize;
+        let wg = psync::WaitGroup::new();
+        wg.add(nw as i32);
+        for _ in 0..nw {
+            let wgc = wg.clone();
+            launch || {
+                let c = unsafe &*(ctx_addr as *const LumCtx);
+                let pk = unsafe &*c.p;
+                let rms = unsafe &*c.rmods;
+                let sts = unsafe &*c.starts;
+                let us = unsafe &*c.used;
+                let rs = unsafe &*c.read;
+                let rem = unsafe &*c.removed;
+                let nx = unsafe &*c.next;
+                loop {
+                    let i = nx.fetch_add(1, atm::MemoryOrder::Relaxed);
+                    if i >= c.nrm {
+                        break;
+                    }
+                    let mut errs = diag::Errors::new();
+                    lint_unused_members_mod(pk, rms[i], sts, us, rs, rem, &mut errs);
+                    if errs.has_warnings() || errs.has_errors() {
+                        *unsafe &mut *(c.outs + i) = Some(Box::new(errs));
+                    }
+                }
+                wgc.done();
+            };
+        }
+        wg.wait_masked();
+        for i in 0..nrm {
+            if let Some(mut e) = replace(outs.index_mut(i), Option::<Box<diag::Errors>>::None) {
+                lint_flush(p, rmods[i], e.deref_mut(), null);
+            }
+        }
+        return;
+    }
+    for i in 0..nrm {
+        let m = rmods[i];
         let mut errs = diag::Errors::new();
-        let items = a.at_const(a.root).as_data.program.items;
-        for i in 0..items.len {
-            let iid = a.list(items)[i as usize];
-            let it = a.at_const(iid);
-            if it.kind != NodeKind::NODE_STRUCT && it.kind != NodeKind::NODE_ENUM {
-                continue;
-            }
-            if vis_exported(a.ext(iid).aggregate.vis) || a.ext_agg(iid).is_union {
-                continue;
-            }
-            let keep = attr_bit(AttrKind::ATTR_EXPORT) | attr_bit(AttrKind::ATTR_USED) | attr_bit(
-                AttrKind::ATTR_EMIT_MACRO,
-            );
-            if attr_any(a, iid, keep | attr_bit(AttrKind::ATTR_PACKED) | attr_bit(AttrKind::ATTR_ALIGN)) {
-                continue;
-            }
-            if it.kind == NodeKind::NODE_ENUM && !a.enum_has_payload(iid) {
-                continue;
-            }
-            let ms = a.ext(iid).aggregate.members;
-            for j in 0..ms.len {
-                let mid2 = a.list(ms)[j as usize];
-                let mn = a.at_const(mid2);
-                let mut nsp = tok::Span::empty();
-                if it.kind == NodeKind::NODE_STRUCT {
-                    if mn.kind != NodeKind::NODE_FIELD || vis_exported(mn.as_data.field.vis) {
-                        continue;
-                    }
-                    nsp = a.at_const(mn.as_data.field.name).as_data.name.text;
-                } else {
-                    if mn.kind != NodeKind::NODE_VARIANT {
-                        continue;
-                    }
-                    nsp = a.at_const(mn.as_data.variant.name).as_data.name.text;
-                }
-                let hit = if it.kind == NodeKind::NODE_STRUCT {
-                    read[starts[m] + mid2 as usize]
-                } else {
-                    used[starts[m] + mid2 as usize]
-                };
-                // Code the platform filter removed may hold the only use.
-                if nsp.end <= nsp.start || src[nsp.start as usize] == b'_' || hit || removed.binary_search(
-                    &fnv(src.slice(nsp.start as usize, nsp.end as usize)),
-                ).is_ok() {
-                    continue;
-                }
-                if it.kind == NodeKind::NODE_STRUCT {
-                    errs.warn_span(
-                        dc::FIELD_NEVER_READ,
-                        nsp,
-                        format("field '{}' is never read", diag::span_str(src, nsp.start, nsp.end)),
-                    );
-                } else {
-                    errs.warn_span(
-                        dc::UNUSED_VARIANT,
-                        nsp,
-                        format("unused variant '{}'", diag::span_str(src, nsp.start, nsp.end)),
-                    );
-                }
-            }
-        }
+        lint_unused_members_mod(p, m, &starts, &used, &read, &removed, &mut errs);
         lint_flush(p, m, &mut errs, null);
+    }
+}
+
+// Parallel per-module concurrency + unsafe-pattern lints, flushing in exact pass then module order.
+fn lint_conc_and_unsafe_par(p: &mut loader::Package, only_mod: i32) {
+    let mut rmods = Vector::<usize>::new();
+    for m in 0..p.modules.len() {
+        if p.modules[m].has_ast && !p.modules[m].prelude && lint_reported(p, m, only_mod) {
+            rmods.push(m);
+        }
+    }
+    let nrm = rmods.len();
+    if p.jobs == 1 || nrm <= 1 {
+        lint_concurrency(p, only_mod);
+        lint_unsafe_patterns(p, only_mod);
+        return;
+    }
+    let mut conc_outs = Vector::<Option<Box<diag::Errors>>>::with_capacity(nrm);
+    let mut unsf_outs = Vector::<Option<Box<diag::Errors>>>::with_capacity(nrm);
+    for _ in 0..nrm {
+        conc_outs.push(Option::<Box<diag::Errors>>::None);
+        unsf_outs.push(Option::<Box<diag::Errors>>::None);
+    }
+    let nw = (p.jobs as usize).min(nrm);
+    let next = atm::Atomic::<usize>::new(0);
+    let ctx = LcuCtx {
+        p: p,
+        rmods: &rmods,
+        conc: conc_outs.as_mut_ptr(),
+        unsf: unsf_outs.as_mut_ptr(),
+        next: &next,
+        nrm: nrm,
+    };
+    let ctx_addr = ((&ctx) as *const LcuCtx) as usize;
+    let wg = psync::WaitGroup::new();
+    wg.add(nw as i32);
+    for _ in 0..nw {
+        let wgc = wg.clone();
+        launch || {
+            let c = unsafe &*(ctx_addr as *const LcuCtx);
+            let pk = unsafe &*c.p;
+            let rms = unsafe &*c.rmods;
+            let nx = unsafe &*c.next;
+            loop {
+                let i = nx.fetch_add(1, atm::MemoryOrder::Relaxed);
+                if i >= c.nrm {
+                    break;
+                }
+                let m = rms[i];
+                let mut ec = diag::Errors::new();
+                lconc::check_module(pk, m, &mut ec);
+                if ec.has_warnings() || ec.has_errors() {
+                    *unsafe &mut *(c.conc + i) = Some(Box::new(ec));
+                }
+                let mut eu = diag::Errors::new();
+                lunsafe::check_module(pk, m, &mut eu);
+                if eu.has_warnings() || eu.has_errors() {
+                    *unsafe &mut *(c.unsf + i) = Some(Box::new(eu));
+                }
+            }
+            wgc.done();
+        };
+    }
+    wg.wait_masked();
+    for i in 0..nrm {
+        if let Some(mut e) = replace(conc_outs.index_mut(i), Option::<Box<diag::Errors>>::None) {
+            lint_flush(p, rmods[i], e.deref_mut(), null);
+        }
+    }
+    for i in 0..nrm {
+        if let Some(mut e) = replace(unsf_outs.index_mut(i), Option::<Box<diag::Errors>>::None) {
+            lint_flush(p, rmods[i], e.deref_mut(), null);
+        }
+    }
+}
+
+// Parallel per-module unused-imports + feature-unsafe lints, flushing in exact pass then module order.
+fn lint_imports_and_feature_par(p: &mut loader::Package, only_mod: i32, fixes: *mut Vector<diag::LintFix>) {
+    let nm = p.modules.len();
+    let mut rmods = Vector::<usize>::new();
+    for m in 0..nm {
+        if p.modules[m].has_ast && lint_reported(p, m, only_mod) {
+            rmods.push(m);
+        }
+    }
+    let nrm = rmods.len();
+    if p.jobs == 1 || nrm <= 1 {
+        lint_unused_imports(p, only_mod, fixes);
+        lint_feature_unsafe(p, only_mod, fixes);
+        return;
+    }
+    p.ensure_index();
+    let mut imported = Vector::<bool>::new();
+    imported.resize_default(nm);
+    for k in 0..p.idx().imports.len() {
+        imported.set(p.idx().imports[k] as usize, true);
+    }
+    let mut imp_outs = Vector::<Option<Box<diag::Errors>>>::with_capacity(nrm);
+    let mut feat_outs = Vector::<Option<Box<diag::Errors>>>::with_capacity(nrm);
+    for _ in 0..nrm {
+        imp_outs.push(Option::<Box<diag::Errors>>::None);
+        feat_outs.push(Option::<Box<diag::Errors>>::None);
+    }
+    let nw = (p.jobs as usize).min(nrm);
+    let next = atm::Atomic::<usize>::new(0);
+    let ctx = LifCtx {
+        p: p,
+        rmods: &rmods,
+        imported: &imported,
+        imp_outs: imp_outs.as_mut_ptr(),
+        feat_outs: feat_outs.as_mut_ptr(),
+        next: &next,
+        nrm: nrm,
+    };
+    let ctx_addr = ((&ctx) as *const LifCtx) as usize;
+    let wg = psync::WaitGroup::new();
+    wg.add(nw as i32);
+    for _ in 0..nw {
+        let wgc = wg.clone();
+        launch || {
+            let c = unsafe &*(ctx_addr as *const LifCtx);
+            let pk = unsafe &*c.p;
+            let rms = unsafe &*c.rmods;
+            let imps = unsafe &*c.imported;
+            let nx = unsafe &*c.next;
+            loop {
+                let i = nx.fetch_add(1, atm::MemoryOrder::Relaxed);
+                if i >= c.nrm {
+                    break;
+                }
+                let m = rms[i];
+                if !pk.modules[m].prelude {
+                    let mut ei = diag::Errors::new();
+                    lint_unused_imports_mod(pk, m, imps, &mut ei);
+                    if ei.has_warnings() || ei.has_errors() {
+                        *unsafe &mut *(c.imp_outs + i) = Some(Box::new(ei));
+                    }
+                }
+                let mut ef = diag::Errors::new();
+                feature_lints(pk, m, &mut ef);
+                if ef.has_warnings() || ef.has_errors() {
+                    *unsafe &mut *(c.feat_outs + i) = Some(Box::new(ef));
+                }
+            }
+            wgc.done();
+        };
+    }
+    wg.wait_masked();
+    for i in 0..nrm {
+        if let Some(mut e) = replace(imp_outs.index_mut(i), Option::<Box<diag::Errors>>::None) {
+            lint_flush(p, rmods[i], e.deref_mut(), fixes);
+        }
+    }
+    for i in 0..nrm {
+        if let Some(mut e) = replace(feat_outs.index_mut(i), Option::<Box<diag::Errors>>::None) {
+            lint_flush(p, rmods[i], e.deref_mut(), fixes);
+        }
     }
 }
 
@@ -21394,15 +21850,22 @@ pub(package) fn check_package(p: &mut loader::Package, target: i32) bool {
         return false;
     }
     let n = p.modules.len();
-    for i in 0..n {
-        p.ok = resolve_module(p, i, false, null) && p.ok;
-    }
-    if !p.ok {
-        return false;
-    }
-    gitems::build_serial(p);
     let mut want = Vector::<bool>::new();
     want.resize_default(n);
+    if p.jobs != 1 && n > 1 {
+        resolve_lint_par(p, &want);
+        if !p.ok {
+            return false;
+        }
+    } else {
+        for i in 0..n {
+            p.ok = resolve_module(p, i, false, null) && p.ok;
+        }
+        if !p.ok {
+            return false;
+        }
+        gitems::build_serial(p);
+    }
     p.ok = typecheck_stage(p, &want, null, null) && p.ok;
     if p.ok {
         gs::materialize_caller_locations(p);
@@ -21521,28 +21984,37 @@ pub(package) fn lint_package(
         }
     }
     p.platform_filter(target);
+    if p.root_module != 0 {
+        p.index_append();
+    }
     if !audit::check_no_trusted_code(p) || !audit::check_forbid_capabilities(p) {
         return 1;
     }
     let n = p.modules.len();
+    let from = p.root_module as usize;
+    let mut want = Vector::<bool>::with_capacity(n);
     for i in 0..n {
-        let sel = lint_reported(p, i, lint_mod as i32);
-        let fx = pick(sel, fixes, null);
-        let ok = resolve_module(p, i, sel, fx);
-        p.ok = ok && p.ok;
+        want.push(lint_reported(p, i, lint_mod as i32));
     }
-    if !p.ok {
-        return 1;
-    }
-    gitems::build_serial(p);
-    {
-        let mut want = Vector::<bool>::with_capacity(n);
-        for i in 0..n {
-            want.push(lint_reported(p, i, lint_mod as i32));
+    if fixes == null && p.jobs != 1 && n - from > 1 {
+        resolve_lint_par(p, &want);
+        if !p.ok {
+            return 1;
         }
-        // Fixes are collected only for the selected modules: the others lint nothing.
-        p.ok = typecheck_stage(p, &want, fixes, ftexts) && p.ok;
+    } else {
+        for i in from..n {
+            let sel = want[i];
+            let fx = pick(sel, fixes, null);
+            let ok = resolve_module(p, i, sel, fx);
+            p.ok = ok && p.ok;
+        }
+        if !p.ok {
+            return 1;
+        }
+        gitems::build_serial(p);
     }
+    // Fixes are collected only for the selected modules: the others lint nothing.
+    p.ok = typecheck_stage(p, &want, fixes, ftexts) && p.ok;
     if p.ok {
         gs::materialize_caller_locations(p);
     }
@@ -21559,7 +22031,7 @@ pub(package) fn lint_package(
     facts_snapshot(p, &mut wms);
     // Kept so the report-only passes execute the checked bodies instead of lowering their own.
     let mut lkeep = irl::Keep::new();
-    p.ok = borrowck_all(p, &mut lkeep, false, false) && p.ok;
+    p.ok = borrowck_all(p, &mut lkeep, p.test_build, false) && p.ok;
     Global::trim();
     if !p.ok {
         return 1;
@@ -21583,15 +22055,13 @@ pub(package) fn lint_package(
         let mut comp = Vector::<u32>::new();
         p.ok = check_recursion(p, &lkeep, lint_mod as i32, &mut comp) && p.ok;
         lint_discarded_results(p, lint_mod as i32);
-        lint_concurrency(p, lint_mod as i32);
-        lint_unsafe_patterns(p, lint_mod as i32);
+        lint_conc_and_unsafe_par(p, lint_mod as i32);
         lint_unused_members(p, lint_mod as i32);
         if p.lint_proofs && p.ok {
             lint_proofs(p, &lkeep, &comp, lint_mod as i32);
         }
     }
-    lint_unused_imports(p, lint_mod as i32, fixes);
-    lint_feature_unsafe(p, lint_mod as i32, fixes);
+    lint_imports_and_feature_par(p, lint_mod as i32, fixes);
     if suggest_const {
         lint_const_suggest(p, lint_mod as i32, fixes);
     }
@@ -21954,7 +22424,7 @@ pub(package) fn analyze_package_hotspot(
         syntax_done(p, false, &wms, &mut co);
         lir_stage(p, &mut co);
         if p.ok && co.lir.is_some() {
-            let post = hotspot::summarize_post_opt(&co.lir.as_ref().unwrap().deref().pkg, p.opt);
+            let post = hotspot::summarize_post_opt(&co.lir.as_ref().unwrap().deref().pkg, p.opt, p.jobs);
             hotspot::apply_post_opt(&mut rep, &post);
         }
     } else if cirf != null {

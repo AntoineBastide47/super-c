@@ -5,6 +5,9 @@ import ast::ast as ast;
 import lexer::token as tok;
 import lexer::token_type as tt;
 import module::loader as loader;
+import std::parallel::atomics as atm;
+import std::parallel::runtime as prt;
+import std::parallel::sync as psy;
 import utils::errors as diag;
 import utils::diag_codes as dc;
 
@@ -464,10 +467,91 @@ const fn entry_cmp(a: &AuditEntry, b: &AuditEntry) i32 {
     return ad.cmp(&bd);
 }
 
+struct AuditParCtx {
+    p: *const loader::Package,
+    out: *mut Vector<AuditEntry>,
+    next: atm::Atomic<usize>,
+    n: usize,
+}
+
+fn audit_worker(ctx: *const AuditParCtx) {
+    loop {
+        let mi = unsafe (*ctx).next.fetch_add(1, atm::MemoryOrder::Relaxed);
+        if mi >= unsafe (*ctx).n {
+            return;
+        }
+        let p = unsafe &*(*ctx).p;
+        let slot = unsafe &mut *((*ctx).out + mi);
+        collect_module(p, mi, slot);
+    }
+}
+
 /// Collect and deterministically sort every trusted-code site across all loaded modules of `p`.
 pub(package) fn collect_package(p: &loader::Package) Vector<AuditEntry> {
+    let n = p.modules.len();
     let mut out = Vector::<AuditEntry>::new();
-    for mi in 0..p.modules.len() {
+    if p.jobs != 1 && n > 1 {
+        let mut nw = if p.jobs == 0 {
+            1usize
+        } else {
+            p.jobs as usize
+        };
+        if nw > n {
+            nw = n;
+        }
+        if nw > 1 {
+            let mut buckets = Vector::<Vector<AuditEntry>>::with_capacity(n);
+            for _ in 0..n {
+                buckets.push(Vector::<AuditEntry>::new());
+            }
+            let ctx = AuditParCtx { p: p, out: buckets.index_mut(0), next: atm::Atomic::<usize>::new(0), n: n };
+            prt::set_stack_size(8usize << 20);
+            prt::set_worker_count(nw);
+            let wg = psy::WaitGroup::new();
+            let ctx_addr = ((&ctx) as *const AuditParCtx) as usize;
+            for _ in 1..nw {
+                wg.add(1);
+                let wgc = wg.clone();
+                launch || {
+                    audit_worker(ctx_addr as *const AuditParCtx);
+                    wgc.done();
+                };
+            }
+            audit_worker(&ctx);
+            wg.wait_masked();
+            let mut total: usize = 0;
+            for mi in 0..n {
+                total += buckets.at(mi).len();
+            }
+            out.reserve(total);
+            for mi in 0..n {
+                let b = buckets.index_mut(mi);
+                let mut tmp = replace(b, Vector::<AuditEntry>::new());
+                for k in 0..tmp.len() {
+                    out.push(
+                        replace(
+                            tmp.index_mut(k),
+                            AuditEntry {
+                                file: String::new(),
+                                line: 0,
+                                col: 0,
+                                offset: 0,
+                                len: 0,
+                                kind: "",
+                                pkg: String::new(),
+                                pkg_kind: 0,
+                                detail: String::new(),
+                                module_idx: 0,
+                            },
+                        ),
+                    );
+                }
+            }
+            out.sort_by(|a: &AuditEntry, b: &AuditEntry| entry_cmp(a, b));
+            return out;
+        }
+    }
+    for mi in 0..n {
         collect_module(p, mi, &mut out);
     }
     out.sort_by(|a: &AuditEntry, b: &AuditEntry| entry_cmp(a, b));

@@ -9,7 +9,9 @@ import std::platform::fs;
 import std::platform::env;
 import std::platform::path;
 import std::platform::process;
+import std::parallel::atomics as atm;
 import std::parallel::runtime as prt;
+import std::parallel::sync as psync;
 import module::loader as loader;
 import resolver::resolver as resolver;
 import target::table as tgt;
@@ -223,6 +225,7 @@ fn lint_project(
     std_dir: str,
     fix: bool,
     sc: bool,
+    jobs: u32,
 ) i32 {
     // The instruction set's gates and the features' rules apply as in a build: build.toml's, when
     // there is one, then the command line's.
@@ -308,11 +311,16 @@ fn lint_project(
         // `super-c build <file>` resolves them, so its directory, the siblings it imports included,
         // lints as its own batch.
         let mut alone_dirs = Vector::<String>::new();
+        let mut alone_ix = Map::<String, usize>::new();
+        let resolved = loader::imports_resolve_batch(&files, ".", lint_alt(), std_dir, jobs);
         for k in 0..files.len() {
-            let f = files.at(k).as_str();
-            let d = String::from_str(loader::dirname_of(f));
-            if !loader::imports_resolve(f, ".", lint_alt(), std_dir) && !alone_dirs.contains(&d) {
-                alone_dirs.push(d);
+            if !resolved[k] {
+                let d = String::from_str(loader::dirname_of(files.at(k).as_str()));
+                if !alone_ix.contains_key(&d) {
+                    let idx = alone_dirs.len();
+                    alone_ix.insert(d.clone(), idx);
+                    alone_dirs.push(d);
+                }
             }
         }
         let mut rooted = Vector::<String>::new();
@@ -329,16 +337,11 @@ fn lint_project(
                 tools.push(String::from_str(f));
                 continue;
             }
-            let mut g = alone_dirs.len();
-            for j in 0..alone_dirs.len() {
-                if alone_dirs.at(j).as_str() == loader::dirname_of(f) {
-                    g = j;
-                }
-            }
-            if g == alone_dirs.len() {
-                rooted.push(String::from_str(f));
+            let dk = String::from_str(loader::dirname_of(f));
+            if let Some(g) = alone_ix.get(&dk) {
+                alone.index_mut(*g).push(String::from_str(f));
             } else {
-                alone.index_mut(g).push(String::from_str(f));
+                rooted.push(String::from_str(f));
             }
         }
         if rooted.len() != 0 && lint_batch(
@@ -352,6 +355,7 @@ fn lint_project(
             fix,
             sc,
             lpub,
+            jobs,
         ) != 0 {
             rc = 1;
         }
@@ -366,6 +370,7 @@ fn lint_project(
             fix,
             sc,
             false,
+            jobs,
         ) != 0 {
             rc = 1;
         }
@@ -381,6 +386,7 @@ fn lint_project(
                 fix,
                 sc,
                 lpub,
+                jobs,
             ) != 0 {
                 rc = 1;
             }
@@ -397,10 +403,10 @@ fn lint_project(
                 if spc_collect_in(pa, "lint", &mut files, &mut nested) != 0 {
                     rc = 1;
                 }
-                if lint_batch(&files, pa, "", std_dir, co.ce_steps, co.ce_mem, co.target, fix, sc, false) != 0 {
+                if lint_batch(&files, pa, "", std_dir, co.ce_steps, co.ce_mem, co.target, fix, sc, false, jobs) != 0 {
                     rc = 1;
                 }
-            } else if lint_one(pa, "", std_dir, co.ce_steps, co.ce_mem, co.target, fix, sc) != 0 {
+            } else if lint_one(pa, "", std_dir, co.ce_steps, co.ce_mem, co.target, fix, sc, jobs) != 0 {
                 rc = 1;
             }
         }
@@ -415,7 +421,7 @@ fn lint_project(
             continue;
         }
         let np = project_paths();
-        if lint_project(&np, true, co, bo, cpu_set, std_dir, fix, sc) != 0 {
+        if lint_project(&np, true, co, bo, cpu_set, std_dir, fix, sc, jobs) != 0 {
             eprintln("lint: the findings above are in the project '{}'", nd.as_str());
             rc = 1;
         }
@@ -424,16 +430,145 @@ fn lint_project(
     return rc;
 }
 
-// Format every .spc under `dir` (spc_collect order). Returns 1 if a directory could not be read, a
-// file failed, or (--check) a file needs formatting, else 0.
-fn fmt_dir(dir: str, write: bool, check: bool) i32 {
-    let mut files = Vector::<String>::new();
-    let mut rc = spc_collect(dir, "fmt", &mut files);
-    for i in 0..files.len() {
-        if fmt_one(files.at(i).as_str(), false, write, check) != 0 {
+struct FmtFileResult {
+    pub(package) rc: i32,
+    pub(package) print_path: bool,
+    pub(package) read_err: bool,
+    pub(package) needs_write: bool,
+    pub(package) out: String, // populated only when `write && !same`
+    pub(package) errs: diag::Errors,
+}
+
+struct FmtWork {
+    pub(package) files: *const String,
+    pub(package) results: *mut FmtFileResult,
+    pub(package) next: *const atm::Atomic<usize>,
+    pub(package) n: usize,
+    pub(package) write: bool,
+    pub(package) check: bool,
+}
+
+// Workers claim disjoint indices through `next` and write only to `results[idx]`; the caller keeps
+// `files`, `results`, and `next` alive until `wg.wait_masked()` returns.
+unsafe extend FmtWork as Send {}
+
+fn fmt_worker(w: FmtWork) {
+    let next = unsafe &*w.next;
+    loop {
+        let idx = next.fetch_add(1, atm::MemoryOrder::Relaxed);
+        if idx >= w.n {
+            break;
+        }
+        let path = unsafe (*(w.files + idx)).as_str();
+        let res = unsafe &mut *(w.results + idx);
+        let r = loader::read_file(path);
+        if r.is_none() {
+            res.read_err = true;
+            res.rc = 1;
+            continue;
+        }
+        let mut src = r.unwrap();
+        let mut out = String::new();
+        if !format_quiet(&mut src, path, 120, &mut out, &mut res.errs) {
+            res.errs.finalize(&src, path);
+            res.rc = 1;
+            continue;
+        }
+        let same = out.len() == src.len() && out.as_str() == src.as_str();
+        if w.check {
+            if !same {
+                res.print_path = true;
+                res.rc = 1;
+            }
+        } else if w.write && !same {
+            res.needs_write = true;
+            res.out = out;
+        }
+    }
+}
+
+// Format `files` across up to `jobs` workers (serial when `jobs <= 1` or at most one file), replaying
+// stdout, stderr, and file writes in `files` order so `--jobs=1` and `--jobs=N` match byte for byte.
+fn fmt_files(files: &Vector<String>, write: bool, check: bool, jobs: u32) i32 {
+    let n = files.len();
+    if n == 0 {
+        return 0;
+    }
+    if jobs <= 1 || n == 1 {
+        let mut rc = 0;
+        for i in 0..n {
+            if fmt_one(files.at(i).as_str(), false, write, check) != 0 {
+                rc = 1;
+            }
+        }
+        return rc;
+    }
+    let mut results = Vector::<FmtFileResult>::with_capacity(n);
+    for _ in 0..n {
+        results.push(
+            FmtFileResult {
+                rc: 0,
+                print_path: false,
+                read_err: false,
+                needs_write: false,
+                out: String::new(),
+                errs: diag::Errors::new(),
+            },
+        );
+    }
+    let nw = if jobs as usize < n {
+        jobs as usize
+    } else {
+        n
+    };
+    prt::set_stack_size(8usize << 20);
+    prt::set_worker_count(nw - 1);
+    let next = atm::Atomic::<usize>::new(0);
+    let work = FmtWork {
+        files: files.as_ptr(),
+        results: results.as_mut_ptr(),
+        next: &next,
+        n: n,
+        write: write,
+        check: check,
+    };
+    let wg = psync::WaitGroup::new();
+    for _ in 1..nw {
+        wg.add(1);
+        let wgc = wg.clone();
+        launch || {
+            fmt_worker(work);
+            wgc.done();
+        };
+    }
+    fmt_worker(work);
+    wg.wait_masked();
+    let mut rc = 0;
+    for i in 0..n {
+        let p = files.at(i).as_str();
+        let r = results.index_mut(i);
+        if r.read_err {
+            eprintln("fmt: cannot read '{}'", p);
+            rc = 1;
+            continue;
+        }
+        if r.errs.has_errors() {
+            r.errs.log();
+            rc = 1;
+            continue;
+        }
+        if r.print_path {
+            print("{}\n", p);
+            rc = 1;
+        } else if r.needs_write && !write_source(p, &r.out) {
+            eprintln("fmt: cannot write '{}'", p);
+            rc = 1;
+        }
+        if r.rc != 0 {
             rc = 1;
         }
     }
+    prt::shutdown();
     return rc;
 }
 
@@ -561,15 +696,28 @@ fn lint_pass(
     fix: bool,
     apply: bool,
     sc: bool,
+    jobs: u32,
 ) i32 {
-    // Parallel analysis; resolves to 1 on wasm.
-    p.jobs = bsys::cpu_count();
+    let mut cirv = iri::interp_master(p as *mut loader::Package, ce_steps, ce_mem);
+    return lint_pass_with_cir(p, &mut cirv, target, lint_mod, fix, apply, sc, jobs);
+}
+
+fn lint_pass_with_cir(
+    p: &mut loader::Package,
+    cirv: &mut iri::Interp,
+    target: i32,
+    lint_mod: usize,
+    fix: bool,
+    apply: bool,
+    sc: bool,
+    jobs: u32,
+) i32 {
+    p.jobs = jobs;
     if p.jobs == 1 {
         prt::shutdown(); // parallel loading may have started the pool
     }
     lint_settings(p);
-    let mut cirv = iri::interp_master(p as *mut loader::Package, ce_steps, ce_mem);
-    p.cir = &mut cirv;
+    p.cir = cirv;
     let mut rc = 0;
     let mut fixes = Vector::<diag::LintFix>::new();
     let mut ftexts = Vector::<String>::new();
@@ -616,7 +764,26 @@ fn lint_pass(
     return rc;
 }
 
-fn lint_one(path: str, root: str, std_dir: str, ce_steps: u32, ce_mem: u64, target: i32, fix: bool, sc: bool) i32 {
+// Whether a lint batch can reuse the cached checked std prelude image: true when std is present
+// and none of the linted files live under std/ or ffi/ (those must load and lint in full).
+fn lint_can_use_prelude(files: &Vector<String>, std_dir: str) bool {
+    if std_dir.len() == 0 || files.len() == 0 {
+        return false;
+    }
+    let std_root = loader::dirname_of(std_dir);
+    let std_real = loader::real_path_of(std_root);
+    if std_real.len() == 0 {
+        return false;
+    }
+    for k in 0..files.len() {
+        if loader::std_tree_file(files.at(k).as_str(), std_root, &std_real).len() != 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn lint_one(path: str, root: str, std_dir: str, ce_steps: u32, ce_mem: u64, target: i32, fix: bool, sc: bool, jobs: u32) i32 {
     if unsafe FMT_SIMPLIFY {
         let mut one = Vector::<String>::new();
         one.push(String::from_str(path));
@@ -629,6 +796,7 @@ fn lint_one(path: str, root: str, std_dir: str, ce_steps: u32, ce_mem: u64, targ
             ce_mem,
             target,
             false,
+            jobs,
         );
     }
     // A std/ffi file must keep its prelude identity (module path, builtin seeding, load order):
@@ -651,49 +819,85 @@ fn lint_one(path: str, root: str, std_dir: str, ce_steps: u32, ce_mem: u64, targ
             ce_mem,
             target,
             false,
+            jobs,
         ) != 0 {
             return 1;
         }
     }
+    let mut one_f = Vector::<String>::new();
+    one_f.push(String::from_str(path));
+    let use_pre = lint_can_use_prelude(&one_f, std_dir);
     let mut pass = 0;
     loop {
-        let mut p = loader::package_from_source("", std_dir, target);
-        let mut lint_mod = p.modules.len(); // the appended empty root; replaced below
-        let mut found = false;
-        for m in 0..p.modules.len() {
-            if p.modules[m].has_ast && same_file(path, &p.modules[m].file) {
-                lint_mod = m;
-                found = true;
-                break;
+        let mut p = loader::Package::new();
+        let mut cirv = iri::interp_master((&mut p) as *mut loader::Package, ce_steps, ce_mem);
+        let mut lint_mod: usize = 0;
+        let mut has_cir = false;
+        if use_pre {
+            let eff_root = pick(root.len() != 0, root, loader::dirname_of(path));
+            let eff_alt = pick(root.len() != 0, lint_alt(), "");
+            p = loader::package_new(eff_root, eff_alt, std_dir);
+            lint_settings(&mut p);
+            loader::set_load_jobs(jobs);
+            let cdir = ocache::prelude_dir();
+            if prelude_stage(&mut p, &mut cirv, std_dir, "", target, jobs, &cdir) {
+                p.root = -1;
+                p.root_module = p.modules.len() as u32;
+                let mids = p.load_modules_batch(&one_f, eff_root, eff_alt, target);
+                p.load_backend(std_dir, target, false);
+                p.init_full_std();
+                if mids.len() != 0 && mids[0] >= 0 {
+                    lint_mod = mids[0] as usize;
+                    p.root = mids[0];
+                }
+                has_cir = true;
             }
-        }
-        if !found {
-            let sr = loader::real_path_of(&p.std_root);
-            let mf = loader::std_tree_file(path, &p.std_root, &sr);
-            if mf.len() != 0 {
-                let mp = loader::batch_mod_path(&mf, &p.std_root, "");
-                let mid = p.load_module(&mp, &mf, false, target);
-                if mid >= 0 {
-                    lint_mod = mid as usize;
+            loader::set_load_jobs(1);
+        } else {
+            loader::set_load_jobs(jobs);
+            p = loader::package_from_source("", std_dir, target);
+            lint_mod = p.modules.len(); // the appended empty root; replaced below
+            let mut found = false;
+            for m in 0..p.modules.len() {
+                if p.modules[m].has_ast && same_file(path, &p.modules[m].file) {
+                    lint_mod = m;
                     found = true;
+                    break;
                 }
             }
-        }
-        if !found {
-            p = if root.len() != 0 {
-                loader::package_load_rooted(path, root, lint_alt(), std_dir, false, target)
-            } else {
-                loader::package_load(path, std_dir, false, target)
-            };
-            lint_mod = 0;
+            if !found {
+                let sr = loader::real_path_of(&p.std_root);
+                let mf = loader::std_tree_file(path, &p.std_root, &sr);
+                if mf.len() != 0 {
+                    let mp = loader::batch_mod_path(&mf, &p.std_root, "");
+                    let mid = p.load_module(&mp, &mf, false, target);
+                    if mid >= 0 {
+                        lint_mod = mid as usize;
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                p = if root.len() != 0 {
+                    loader::package_load_rooted(path, root, lint_alt(), std_dir, false, target)
+                } else {
+                    loader::package_load(path, std_dir, false, target)
+                };
+                lint_mod = 0;
+            }
+            loader::set_load_jobs(1);
         }
         if !p.ok {
             return 1;
         }
-        let rc = lint_pass(&mut p, target, lint_mod, ce_steps, ce_mem, fix, pass < 8, sc);
+        let rc = if has_cir {
+            lint_pass_with_cir(&mut p, &mut cirv, target, lint_mod, fix, pass < 8, sc, jobs)
+        } else {
+            lint_pass(&mut p, target, lint_mod, ce_steps, ce_mem, fix, pass < 8, sc, jobs)
+        };
         if !fix && unsafe LINT_PROOFS && p.ok {
             let r = pick(root.len() != 0, root, loader::dirname_of(path));
-            return rc.max(proof_hints(&p, r, "", std_dir, ce_steps, ce_mem, target, false));
+            return rc.max(proof_hints(&p, r, "", std_dir, ce_steps, ce_mem, target, false, jobs));
         }
         if rc == 1 || !fix {
             return rc;
@@ -703,7 +907,7 @@ fn lint_one(path: str, root: str, std_dir: str, ce_steps: u32, ce_mem: u64, targ
         }
         pass = pass + 1;
     }
-    return lint_one(path, root, std_dir, ce_steps, ce_mem, target, false, sc);
+    return lint_one(path, root, std_dir, ce_steps, ce_mem, target, false, sc, jobs);
 }
 
 // Collect every .spc under `dir` recursively, in dir_entries order (dot-entries skipped). Returns 1
@@ -766,7 +970,7 @@ fn spc_collect_in(dir: str, cmd: str, files: &mut Vector<String>, nested: *mut V
 
 // One-package load for the batch: prelude first (so std/ffi files keep their prelude identity), then
 // each listed file joins the closure once, marked in lint_set.
-fn lint_load_batch(files: &Vector<String>, root: str, alt: str, std_dir: str, target: i32, test_build: bool) loader::Package {
+fn lint_load_batch(files: &Vector<String>, root: str, alt: str, std_dir: str, target: i32, test_build: bool, jobs: u32) loader::Package {
     return lint_load_over(
         files,
         root,
@@ -776,6 +980,7 @@ fn lint_load_batch(files: &Vector<String>, root: str, alt: str, std_dir: str, ta
         test_build,
         Vector::<String>::new(),
         Vector::<String>::new(),
+        jobs,
     );
 }
 
@@ -789,31 +994,14 @@ fn lint_load_over(
     test_build: bool,
     overlay_files: Vector<String>,
     overlay_texts: Vector<String>,
+    jobs: u32,
 ) loader::Package {
-    let mut p = loader::package_load_prelude_as(root, alt, std_dir, target, test_build, overlay_files, overlay_texts);
-    let mut mids = Vector::<i32>::new();
-    let std_real = loader::real_path_of(&p.std_root);
-    for k in 0..files.len() {
-        let fc = files.at(k).as_str();
-        let base = loader::basename_of(fc);
-        // Already present? (a prelude module, or pulled in by an earlier file's imports). The basename
-        // compare needs no syscall, so the file-identity check runs only on the rare collisions.
-        let mut mid: i32 = -1;
-        for m in 0..p.modules.len() {
-            if p.modules[m].has_ast && loader::basename_of(&p.modules[m].file) == base && same_file(
-                fc,
-                &p.modules[m].file,
-            ) {
-                mid = m as i32;
-                break;
-            }
-        }
-        if mid < 0 {
-            let (mp, mf) = loader::batch_module(fc, root, alt, &p.std_root, &std_real);
-            mid = p.load_module(&mp, &mf, false, target);
-        }
-        mids.push(mid);
+    loader::set_load_jobs(jobs);
+    defer {
+        loader::set_load_jobs(1);
     }
+    let mut p = loader::package_load_prelude_as(root, alt, std_dir, target, test_build, overlay_files, overlay_texts);
+    let mids = p.load_modules_batch(files, root, alt, target);
     let mut set = Vector::<bool>::new();
     set.resize_default(p.modules.len());
     for k in 0..mids.len() {
@@ -841,6 +1029,7 @@ fn lint_batch(
     fix: bool,
     sc: bool,
     lint_pub: bool,
+    jobs: u32,
 ) i32 {
     // A batch with a file of the test suite lints as `super-c test` builds it: with TEST set.
     let mut test_build = false;
@@ -856,21 +1045,54 @@ fn lint_batch(
         test_build = test_build || in_dir(rel, &td);
     }
     if unsafe FMT_SIMPLIFY {
-        return simplify_batch(files, root, alt, std_dir, ce_steps, ce_mem, target, test_build);
+        return simplify_batch(files, root, alt, std_dir, ce_steps, ce_mem, target, test_build, jobs);
     }
-    if fix && unsafe LINT_PROOFS && proof_fix(files, root, alt, std_dir, ce_steps, ce_mem, target, test_build) != 0 {
+    if fix && unsafe LINT_PROOFS && proof_fix(files, root, alt, std_dir, ce_steps, ce_mem, target, test_build, jobs) != 0 {
         return 1;
     }
+    let use_pre = lint_can_use_prelude(files, std_dir);
     let mut pass = 0;
     loop {
-        let mut p = lint_load_batch(files, root, alt, std_dir, target, test_build);
+        let mut p = loader::Package::new();
+        let mut cirv = iri::interp_master((&mut p) as *mut loader::Package, ce_steps, ce_mem);
+        let mut has_cir = false;
+        if use_pre {
+            p = loader::package_new(root, alt, std_dir);
+            p.test_build = test_build;
+            lint_settings(&mut p);
+            loader::set_load_jobs(jobs);
+            let cdir = ocache::prelude_dir();
+            if prelude_stage(&mut p, &mut cirv, std_dir, "", target, jobs, &cdir) {
+                p.root = -1;
+                p.root_module = p.modules.len() as u32;
+                let mids = p.load_modules_batch(files, root, alt, target);
+                p.load_backend(std_dir, target, false);
+                p.init_full_std();
+                let mut set = Vector::<bool>::new();
+                set.resize_default(p.modules.len());
+                for k in 0..mids.len() {
+                    if mids[k] >= 0 {
+                        set.set(mids[k] as usize, true);
+                    }
+                }
+                p.lint_set = set;
+                has_cir = true;
+            }
+            loader::set_load_jobs(1);
+        } else {
+            p = lint_load_batch(files, root, alt, std_dir, target, test_build, jobs);
+        }
         p.lint_pub = lint_pub;
         if !p.ok {
             return 1;
         }
-        let rc = lint_pass(&mut p, target, 0, ce_steps, ce_mem, fix, pass < 8, sc);
+        let rc = if has_cir {
+            lint_pass_with_cir(&mut p, &mut cirv, target, 0, fix, pass < 8, sc, jobs)
+        } else {
+            lint_pass(&mut p, target, 0, ce_steps, ce_mem, fix, pass < 8, sc, jobs)
+        };
         if !fix && unsafe LINT_PROOFS && p.ok {
-            return rc.max(proof_hints(&p, root, alt, std_dir, ce_steps, ce_mem, target, test_build));
+            return rc.max(proof_hints(&p, root, alt, std_dir, ce_steps, ce_mem, target, test_build, jobs));
         }
         if rc == 1 || !fix {
             return rc;
@@ -881,7 +1103,7 @@ fn lint_batch(
         pass = pass + 1;
     }
     // A final plain pass prints what remains and sets the exit code.
-    return lint_batch(files, root, alt, std_dir, ce_steps, ce_mem, target, false, sc, lint_pub);
+    return lint_batch(files, root, alt, std_dir, ce_steps, ce_mem, target, false, sc, lint_pub, jobs);
 }
 
 /// `fmt -s` (`--simplify`): the lint batches remove the turbofish lists and `let` annotations their
@@ -914,6 +1136,7 @@ fn proof_fix(
     ce_mem: u64,
     target: i32,
     test_build: bool,
+    jobs: u32,
 ) i32 {
     let mut rc = 0;
     for k in 0..files.len() {
@@ -942,6 +1165,7 @@ fn proof_fix(
             0,
             &mut cands,
             &mut claims,
+            jobs,
         );
         if base.is_none() || base.unwrap() < PROOF_FIX_MIN {
             continue;
@@ -966,6 +1190,7 @@ fn proof_fix(
                 0,
                 &mut none,
                 &mut none2,
+                jobs,
             ) {
                 if st <= base.unwrap() {
                     eprintln(
@@ -1004,6 +1229,7 @@ fn proof_fix(
                 0,
                 &mut none,
                 &mut none2,
+                jobs,
             ) {
                 if st <= base.unwrap() {
                     best = st;
@@ -1057,6 +1283,7 @@ fn proof_hints(
     ce_mem: u64,
     target: i32,
     test_build: bool,
+    jobs: u32,
 ) i32 {
     let hs = &p.proof_lint.hints;
     let mut rc = 0;
@@ -1125,6 +1352,7 @@ fn proof_hints(
                 cap,
                 &mut none,
                 &mut none2,
+                jobs,
             ) {
                 if st <= cap {
                     errs.warn(h.code, h.start, h.end - h.start, h.msg.clone());
@@ -1245,6 +1473,7 @@ fn proof_probe(
     cap: u64,
     cands: &mut Vector<u64>,
     claims: &mut Vector<u64>,
+    jobs: u32,
 ) Option<u64> {
     let mut ovf = Vector::<String>::new();
     let mut ovt = Vector::<String>::new();
@@ -1261,9 +1490,9 @@ fn proof_probe(
         ovt.push(String::from_str(text));
     }
     unsafe diag::SILENT = true;
-    let mut q = lint_load_over(files, root, alt, std_dir, target, test_build, ovf, ovt);
+    let mut q = lint_load_over(files, root, alt, std_dir, target, test_build, ovf, ovt, jobs);
     if q.ok {
-        q.jobs = bsys::cpu_count();
+        q.jobs = jobs;
         if q.jobs == 1 {
             prt::shutdown();
         }
@@ -1686,8 +1915,8 @@ const fn simp_same(want: &Vector<SimpRec>, now: &Vector<SimpRec>, f: u32) bool {
 }
 
 // Resolve and type-check `p` as a lint pass does, nothing after: whether it found no error.
-fn simp_check(p: &mut loader::Package, target: i32, ce_steps: u32, ce_mem: u64) bool {
-    p.jobs = bsys::cpu_count();
+fn simp_check(p: &mut loader::Package, target: i32, ce_steps: u32, ce_mem: u64, jobs: u32) bool {
+    p.jobs = jobs;
     if p.jobs == 1 {
         prt::shutdown();
     }
@@ -1713,8 +1942,9 @@ fn simp_probe(
     target: i32,
     test_build: bool,
     mods: &mut Vector<SimpMod>,
+    jobs: u32,
 ) i32 {
-    let mut p = lint_load_batch(files, root, alt, std_dir, target, test_build);
+    let mut p = lint_load_batch(files, root, alt, std_dir, target, test_build, jobs);
     if !p.ok {
         return 1;
     }
@@ -1730,7 +1960,7 @@ fn simp_probe(
         return 0;
     }
     unsafe tc::SIMPLIFY = true;
-    let ok = simp_check(&mut p, target, ce_steps, ce_mem);
+    let ok = simp_check(&mut p, target, ce_steps, ce_mem, jobs);
     unsafe tc::SIMPLIFY = false;
     if !ok {
         eprintln("fmt: '-s' needs a program without errors (above)");
@@ -1784,9 +2014,10 @@ fn simplify_batch(
     ce_mem: u64,
     target: i32,
     test_build: bool,
+    jobs: u32,
 ) i32 {
     let mut mods = Vector::<SimpMod>::new();
-    if simp_probe(files, root, alt, std_dir, ce_steps, ce_mem, target, test_build, &mut mods) != 0 {
+    if simp_probe(files, root, alt, std_dir, ce_steps, ce_mem, target, test_build, &mut mods, jobs) != 0 {
         return 1;
     }
     let mut left: usize = 0;
@@ -1808,8 +2039,8 @@ fn simplify_batch(
         }
         unsafe diag::SILENT = true;
         unsafe tc::SIMP_CONFIRM = true;
-        let mut q = lint_load_over(files, root, alt, std_dir, target, test_build, ovf, ovt);
-        let ok = q.ok && simp_check(&mut q, target, ce_steps, ce_mem);
+        let mut q = lint_load_over(files, root, alt, std_dir, target, test_build, ovf, ovt, jobs);
+        let ok = q.ok && simp_check(&mut q, target, ce_steps, ce_mem, jobs);
         unsafe tc::SIMP_CONFIRM = false;
         unsafe diag::SILENT = false;
         // A batch that fails outside every function gives every candidate back.
@@ -1870,15 +2101,31 @@ fn simplify_batch(
 // changed); --check writes nothing, prints the path, and exits 1 when a file is not already formatted.
 // `-` reads stdin and formats to stdout. A directory recurses over its .spc files. A file the compiler
 // cannot lex or parse is never rewritten: diagnostics are printed and the exit code is 1.
-fn run_fmt(path: str, check: bool) i32 {
-    let is_stdin = path == "-";
-    if is_stdin {
-        return fmt_one(path, true, false, check);
+fn run_fmt_paths(paths: &Vector<String>, check: bool, jobs: u32) i32 {
+    let mut files = Vector::<String>::new();
+    let mut rc = 0;
+    for k in 0..paths.len() {
+        let p = paths.at(k).as_str();
+        if p == "-" {
+            if fmt_files(&files, !check, check, jobs) != 0 {
+                rc = 1;
+            }
+            files.clear();
+            if fmt_one(p, true, false, check) != 0 {
+                rc = 1;
+            }
+        } else if is_dir(p) {
+            if spc_collect(p, "fmt", &mut files) != 0 {
+                rc = 1;
+            }
+        } else {
+            files.push(String::from_str(p));
+        }
     }
-    if is_dir(path) {
-        return fmt_dir(path, !check, check);
+    if fmt_files(&files, !check, check, jobs) != 0 {
+        rc = 1;
     }
-    return fmt_one(path, false, !check, check);
+    return rc;
 }
 
 // Replace a source file through a temp file and a rename, so a failed write leaves it intact. The link
@@ -1904,7 +2151,7 @@ fn fmt_one(path: str, is_stdin: bool, write: bool, check: bool) i32 {
     }
 
     let mut out = String::new();
-    if !format_source(&src, path, 120, &mut out) {
+    if !format_source(&mut src, path, 120, &mut out) {
         return 1;
     }
     let src_view = src.as_str();
@@ -1936,7 +2183,13 @@ fn audit_run(
     std_dir: str,
     include_std: bool,
     json: bool,
+    jobs: u32,
 ) i32 {
+    defer {
+        if jobs != 1 {
+            prt::shutdown();
+        }
+    }
     let mut lf = cpu_set;
     let mut lerr = String::new();
     let mut ntc = Vector::<String>::new();
@@ -2022,6 +2275,7 @@ fn audit_run(
     }
     let alt = lint_alt();
     let mut p = if files.len() == 1 && !has_man && alt.len() == 0 {
+        loader::set_load_jobs(jobs);
         let f = files.at(0).as_str();
         let mut pk = loader::package_load_prelude(
             loader::dirname_of(f),
@@ -2035,6 +2289,7 @@ fn audit_run(
         pk.features = cf::close(lf);
         pk.bootstrap = co.bootstrap_tags;
         pk.load_user(f, std_dir, co.target);
+        loader::set_load_jobs(1);
         pk
     } else {
         let mut pk = lint_load_over(
@@ -2046,6 +2301,7 @@ fn audit_run(
             false,
             Vector::<String>::new(),
             Vector::<String>::new(),
+            jobs,
         );
         pk.arch = co.arch;
         pk.features = cf::close(lf);
@@ -2055,6 +2311,7 @@ fn audit_run(
     if !p.ok {
         return 1;
     }
+    p.jobs = jobs;
     p.platform_filter(co.target);
     for k in 0..ntc.len() {
         p.no_trusted_code.push(ntc.at(k).clone());
@@ -2491,7 +2748,7 @@ fn hotspot_run(
     return 0;
 }
 
-fn api_load_snapshot(target_path: str, co: &CommonOpts, cpu_set: cf::CpuFeatureSet, std_dir: &String) Option<
+fn api_load_snapshot(target_path: str, co: &CommonOpts, cpu_set: cf::CpuFeatureSet, std_dir: &String, jobs: u32) Option<
     apidiff::ApiSnapshot
 > {
     if target_path.ends_with(".json") {
@@ -2508,8 +2765,14 @@ fn api_load_snapshot(target_path: str, co: &CommonOpts, cpu_set: cf::CpuFeatureS
     let mut files = Vector::<String>::new();
     let mut nested = Vector::<String>::new();
     let mut root_dir = String::from_str(".");
+    let mut alt_dir = String::new();
     if is_dir(target_path) {
         root_dir = String::from_str(target_path);
+        let mut src_sub = String::from_str(target_path);
+        src_sub.push_str("/src");
+        if is_dir(&src_sub) {
+            alt_dir = src_sub;
+        }
         let mut btoml = String::from_str(target_path);
         btoml.push_str("/build.toml");
         if has_manifest(target_path) {
@@ -2539,6 +2802,7 @@ fn api_load_snapshot(target_path: str, co: &CommonOpts, cpu_set: cf::CpuFeatureS
         return None;
     }
     let mut p = if files.len() == 1 && !is_dir(target_path) {
+        loader::set_load_jobs(jobs);
         let f = files.at(0).as_str();
         let mut pk = loader::package_load_prelude(
             loader::dirname_of(f),
@@ -2552,17 +2816,19 @@ fn api_load_snapshot(target_path: str, co: &CommonOpts, cpu_set: cf::CpuFeatureS
         pk.features = cf::close(lf);
         pk.bootstrap = co.bootstrap_tags;
         pk.load_user(f, std_dir.as_str(), co.target);
+        loader::set_load_jobs(1);
         pk
     } else {
         let mut pk = lint_load_over(
             &files,
             &root_dir,
-            "",
+            &alt_dir,
             std_dir.as_str(),
             co.target,
             false,
             Vector::<String>::new(),
             Vector::<String>::new(),
+            jobs,
         );
         pk.arch = co.arch;
         pk.features = cf::close(lf);
@@ -2572,6 +2838,7 @@ fn api_load_snapshot(target_path: str, co: &CommonOpts, cpu_set: cf::CpuFeatureS
     if !p.ok {
         return None;
     }
+    p.jobs = jobs;
     p.platform_filter(co.target);
     return Some(apidiff::extract_package(&p));
 }
@@ -2586,14 +2853,20 @@ fn api_run(
     co: &CommonOpts,
     cpu_set: cf::CpuFeatureSet,
     std_dir: &String,
+    jobs: u32,
 ) i32 {
+    defer {
+        if jobs != 1 {
+            prt::shutdown();
+        }
+    }
     if sub == "dump" {
         let src = if arg1.len() == 0 {
             "."
         } else {
             arg1
         };
-        let so = api_load_snapshot(src, co, cpu_set, std_dir);
+        let so = api_load_snapshot(src, co, cpu_set, std_dir, jobs);
         if so.is_none() {
             return 1;
         }
@@ -2614,11 +2887,11 @@ fn api_run(
             eprintln("usage: super-c api diff <old> <new> [--json] [--fail-on-breaking]");
             return 1;
         }
-        let old_o = api_load_snapshot(arg1, co, cpu_set, std_dir);
+        let old_o = api_load_snapshot(arg1, co, cpu_set, std_dir, jobs);
         if old_o.is_none() {
             return 1;
         }
-        let new_o = api_load_snapshot(arg2, co, cpu_set, std_dir);
+        let new_o = api_load_snapshot(arg2, co, cpu_set, std_dir, jobs);
         if new_o.is_none() {
             return 1;
         }
@@ -3319,6 +3592,13 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     fmt_check = true;
                 } else if arg == "-s" || arg == "--simplify" {
                     fmt_simplify = true;
+                } else if arg.starts_with("--jobs=") {
+                    let v = arg[7..].parse_i32().unwrap_or(0);
+                    if v < 1 {
+                        co.bad = true;
+                    } else {
+                        bo.jobs = v as u32;
+                    }
                 } else if arg.starts_with("--") {
                     co.reject(arg);
                 } else if file.len() == 0 {
@@ -3342,6 +3622,8 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     lint_sc = true;
                 } else if arg == "--proofs" {
                     lint_proofs = true;
+                } else if arg.starts_with("--jobs=") {
+                    let _ = bo.build_flag(&mut co, arg);
                 } else if arg.starts_with("--") {
                     co.reject(arg);
                 } else if file.len() == 0 {
@@ -3575,6 +3857,8 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     bg_incs.push(String::from_str(argv[i]));
                 } else if arg.starts_with("--sysroot=") {
                     bg_sysroot = arg[10..];
+                } else if arg.starts_with("--jobs=") {
+                    let _ = bo.build_flag(&mut co, arg);
                 } else if arg.starts_with("--target=") || arg.starts_with("--arch=") {
                     let _ = co.common_flag(arg);
                 } else if !arg.starts_with("-") {
@@ -3601,6 +3885,8 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     audit_std = true;
                 } else if arg == "--json" {
                     audit_json = true;
+                } else if arg.starts_with("--jobs=") {
+                    let _ = bo.build_flag(&mut co, arg);
                 } else if arg.starts_with("--") {
                     co.reject(arg);
                 } else if file.len() == 0 {
@@ -3621,6 +3907,8 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     api_json = true;
                 } else if arg == "--fail-on-breaking" {
                     api_fail_breaking = true;
+                } else if arg.starts_with("--jobs=") {
+                    let _ = bo.build_flag(&mut co, arg);
                 } else if arg == "-o" && i + 1 < argc {
                     i = i + 1;
                     api_out = argv[i];
@@ -3907,6 +4195,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             co.target,
             co.arch,
             bg_sysroot,
+            jobs,
         );
         return rc;
     }
@@ -3940,19 +4229,16 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 return 1;
             }
             unsafe FMT_SIMPLIFY = true;
-            let src = lint_project(&paths, file.len() == 0, &co, &bo, cpu_set, &std_dir, false, false);
+            let src = lint_project(&paths, file.len() == 0, &co, &bo, cpu_set, &std_dir, false, false, jobs);
             unsafe FMT_SIMPLIFY = false;
             if src != 0 {
+                if jobs != 1 {
+                    prt::shutdown();
+                }
                 return 1;
             }
         }
-        let mut rc = 0;
-        for k in 0..paths.len() {
-            if run_fmt(paths.at(k).as_str(), fmt_check) != 0 {
-                rc = 1;
-            }
-        }
-        return rc;
+        return run_fmt_paths(&paths, fmt_check, jobs);
     }
     if mode == Mode::MODE_LINT {
         let whole = file.len() == 0;
@@ -3994,7 +4280,10 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         unsafe LINT_PROOFS = lint_proofs;
         unsafe LINT_NTC = &co.no_trusted_code;
         unsafe LINT_FCAP = &co.forbid_capabilities;
-        let rc = lint_project(&paths, whole, &co, &bo, cpu_set, &std_dir, lint_fix, lint_sc);
+        let rc = lint_project(&paths, whole, &co, &bo, cpu_set, &std_dir, lint_fix, lint_sc, jobs);
+        if jobs != 1 {
+            prt::shutdown();
+        }
         unsafe LINT_NTC = null;
         unsafe LINT_FCAP = null;
         if whole {
@@ -4009,10 +4298,10 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         return rc;
     }
     if mode == Mode::MODE_AUDIT {
-        return audit_run(&paths, file.len() == 0, &co, &bo, cpu_set, &std_dir, audit_std, audit_json);
+        return audit_run(&paths, file.len() == 0, &co, &bo, cpu_set, &std_dir, audit_std, audit_json, jobs);
     }
     if mode == Mode::MODE_API {
-        return api_run(api_sub, api_arg1, api_arg2, api_out, api_json, api_fail_breaking, &co, cpu_set, &std_dir);
+        return api_run(api_sub, api_arg1, api_arg2, api_out, api_json, api_fail_breaking, &co, cpu_set, &std_dir, jobs);
     }
     if mode == Mode::MODE_HOTSPOT {
         return hotspot_run(
@@ -4043,7 +4332,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             file,
             out_bin,
             &co,
-            bo.jobs,
+            jobs,
             lir_emit_lir,
             lir_verify_only,
             lir_check_axioms,

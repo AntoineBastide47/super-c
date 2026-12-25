@@ -15,6 +15,9 @@ import ir::lower as irl;
 import lir::ir as lir_ir;
 import emit::mangle as mangle;
 import module::loader as loader;
+import std::parallel::atomics as atm;
+import std::parallel::runtime as prt;
+import std::parallel::sync as psy;
 import utils::errors as diag;
 
 const PKG_PROJECT: u8 = 0;
@@ -4295,6 +4298,163 @@ fn apply_runtime_profile(
 // Master Analysis Entrypoint: Static Complexity + Optional Runtime Profile Link
 // ============================================================================
 
+struct ModLinesCtx {
+    p: *const loader::Package,
+    out: *mut Vector<u32>,
+    next: atm::Atomic<usize>,
+    n: usize,
+}
+
+fn mod_lines_worker(ctx: *const ModLinesCtx) {
+    loop {
+        let m = unsafe (*ctx).next.fetch_add(1, atm::MemoryOrder::Relaxed);
+        if m >= unsafe (*ctx).n {
+            return;
+        }
+        let p = unsafe &*(*ctx).p;
+        unsafe *((*ctx).out + m) = diag::line_starts_of(&p.modules.at(m).source);
+    }
+}
+
+struct BodyParCtx {
+    p: *const loader::Package,
+    keep: *const irl::Keep,
+    mod_lines: *const Vector<Vector<u32>>,
+    bas: *mut Option<BodyAnalysis>,
+    next: atm::Atomic<usize>,
+    n: usize,
+}
+
+fn analyze_body_kept(p: &loader::Package, keep: &irl::Keep, mod_lines: &Vector<Vector<u32>>, ki: usize) Option<
+    BodyAnalysis
+> {
+    let nmods = p.modules.len();
+    let kb = keep.kept.at(ki);
+    let b = &kb.body;
+    if b.blocks_len() == 0 || b.owner.node == ast::NODE_NONE || b.owner.module as usize >= nmods {
+        return None;
+    }
+    let m = b.owner.module;
+    let node = b.owner.node;
+    let md = p.modules.at(m as usize);
+    if !md.has_ast {
+        return None;
+    }
+    let a = p.module_ast_const(m);
+    if node as usize >= a.nodes.len() {
+        return None;
+    }
+    let sp = a.at_const(node).span;
+    let line = span_line(mod_lines.at(m as usize), md.source.len(), sp);
+    let (_, pkg_kind) = pkg_info(p, md.pkg);
+    let is_fixed_int = pkg_kind == PKG_STD && is_fixed_width_int_file(&md.file);
+    return Some(analyze_body(b, &md.source, mod_lines.at(m as usize), line, is_fixed_int));
+}
+
+fn body_par_worker(ctx: *const BodyParCtx) {
+    let p = unsafe &*(*ctx).p;
+    let keep = unsafe &*(*ctx).keep;
+    let mod_lines = unsafe &*(*ctx).mod_lines;
+    loop {
+        let ki = unsafe (*ctx).next.fetch_add(1, atm::MemoryOrder::Relaxed);
+        if ki >= unsafe (*ctx).n {
+            return;
+        }
+        unsafe *((*ctx).bas + ki) = analyze_body_kept(p, keep, mod_lines, ki);
+    }
+}
+
+fn finish_kept_record(
+    p: &loader::Package,
+    keep: &irl::Keep,
+    mod_lines: &Vector<Vector<u32>>,
+    iface_methods: &Set<u64>,
+    mg: &mut mangle::Mangler,
+    ki: usize,
+    ba: BodyAnalysis,
+    fns: &mut Vector<FnRecord>,
+    def_to_fn: &mut Map<u64, usize>,
+    analyses: &mut Vector<BodyAnalysis>,
+) {
+    let kb = keep.kept.at(ki);
+    let b = &kb.body;
+    let m = b.owner.module;
+    let node = b.owner.node;
+    let md = p.modules.at(m as usize);
+    let a = p.module_ast_const(m);
+    let sp = a.at_const(node).span;
+    let line = span_line(mod_lines.at(m as usize), md.source.len(), sp);
+    let (pkg_name, pkg_kind) = pkg_info(p, md.pkg);
+    let name = fn_display_name(p, mg, m, node, line);
+    let mut sym = String::new();
+    let nkind = a.at_const(node).kind;
+    let mut is_const_fn = false;
+    let dkey = m as u64 << 32 | node as u64;
+    let is_iface_default = iface_methods.contains(&dkey);
+    if nkind == ast::NodeKind::NODE_FUNCTION {
+        let tgt = mg.method_target(m, node);
+        let _ = mg.fn_sym(m, node, tgt, &mut sym);
+        is_const_fn = a.ext(node).function.is_const();
+    }
+    let bare = String::from_str(strip_first_mod_prefix(&sym));
+
+    let mut lheaders = Vector::<u32>::with_capacity(ba.loops.len());
+    let mut lmembers = Vector::<Vector<bool>>::with_capacity(ba.loops.len());
+    for li in 0..ba.loops.len() {
+        lheaders.push(ba.loops.at(li).header);
+        lmembers.push(ba.loops.at(li).members.clone());
+    }
+    let fi = fns.len();
+    def_to_fn.insert(dkey, fi);
+    fns.push(
+        FnRecord {
+            kept_idx: ki,
+            name: name,
+            symbol: sym,
+            bare_symbol: bare,
+            file: md.file.clone(),
+            line: line,
+            pkg_name: pkg_name,
+            pkg_kind: pkg_kind,
+            nb: ba.nb,
+            max_loop_depth: ba.max_depth,
+            recursion: REC_NONE,
+            rec_branch_factor: 0,
+            rec_has_bitmask: false,
+            is_pure: false,
+            is_const_fn: is_const_fn,
+            is_iface_default: is_iface_default,
+            allocs_in_loops: 0,
+            indirect_in_loops: 0,
+            self_poly: ba.self_poly.clone_poly(),
+            incl_poly: ba.self_poly.clone_poly(),
+            post_opt_seen: false,
+            post_opt_insts: 0,
+            post_opt_loop_depth: ba.max_depth,
+            blk_ops: ba.blk_ops.clone(),
+            blk_line: ba.blk_line.clone(),
+            preds_off: ba.preds_off.clone(),
+            preds: ba.preds.clone(),
+            loop_headers: lheaders,
+            loop_members: lmembers,
+            rt_matched: false,
+            rt_exact_blocks: false,
+            rt_calls: 0,
+            rt_blocks: 0,
+            rt_self_ops: 0,
+            rt_incl_ops: 0,
+            rt_hottest_line: line,
+            rt_hottest_execs: 0,
+            rt_hot_pc_off: 0,
+            rt_obs_max_trips: 0,
+            rt_block_counts: Vector::<u64>::new(),
+            out_edges: Vector::<usize>::new(),
+            in_edges: Vector::<usize>::new(),
+        },
+    );
+    analyses.push(ba);
+}
+
 pub(package) fn analyze(
     p: &loader::Package,
     keep: &irl::Keep,
@@ -4305,11 +4465,45 @@ pub(package) fn analyze(
 ) HotspotReport {
     let nmods = p.modules.len();
     let mut mod_lines = Vector::<Vector<u32>>::with_capacity(nmods);
-    for m in 0..nmods {
-        mod_lines.push(diag::line_starts_of(&p.modules.at(m).source));
+    if p.jobs != 1 && nmods > 1 {
+        let mut nw = if p.jobs == 0 {
+            1usize
+        } else {
+            p.jobs as usize
+        };
+        if nw > nmods {
+            nw = nmods;
+        }
+        if nw > 1 {
+            for _ in 0..nmods {
+                mod_lines.push(Vector::<u32>::new());
+            }
+            let ml_ctx = ModLinesCtx { p: p, out: mod_lines.index_mut(0), next: atm::Atomic::<usize>::new(0), n: nmods };
+            prt::set_stack_size(8usize << 20);
+            prt::set_worker_count(nw);
+            let wg = psy::WaitGroup::new();
+            let ctx_addr = ((&ml_ctx) as *const ModLinesCtx) as usize;
+            for _ in 1..nw {
+                wg.add(1);
+                let wgc = wg.clone();
+                launch || {
+                    mod_lines_worker(ctx_addr as *const ModLinesCtx);
+                    wgc.done();
+                };
+            }
+            mod_lines_worker(&ml_ctx);
+            wg.wait_masked();
+        } else {
+            for m in 0..nmods {
+                mod_lines.push(diag::line_starts_of(&p.modules.at(m).source));
+            }
+        }
+    } else {
+        for m in 0..nmods {
+            mod_lines.push(diag::line_starts_of(&p.modules.at(m).source));
+        }
     }
 
-    let mut mg = mangle::Mangler::new(p);
     let mut fns = Vector::<FnRecord>::new();
     let mut def_to_fn = Map::<u64, usize>::new();
     let mut analyses = Vector::<BodyAnalysis>::new();
@@ -4344,97 +4538,92 @@ pub(package) fn analyze(
         }
     }
 
-    // 1. Analyze every kept Core IR body individually.
-    for ki in 0..keep.kept.len() {
-        let kb = keep.kept.at(ki);
-        let b = &kb.body;
-        if b.blocks_len() == 0 || b.owner.node == ast::NODE_NONE || b.owner.module as usize >= nmods {
-            continue;
+    // 1. Analyze every kept Core IR body individually, then assemble in canonical `(module, node)`
+    // order so parallel `borrowck_all` worker completion order never affects `fns`, `callers`,
+    // or suggestion ordering (`--jobs=1` == `--jobs=N`).
+    let nk = keep.kept.len();
+    let mut order = Vector::<u128>::with_capacity(nk);
+    for ki in 0..nk {
+        let o = keep.kept.at(ki).body.owner;
+        order.push((o.module as u64 << 32 | o.node as u64) as u128 << 32 | ki as u64);
+    }
+    order.sort();
+    let par_k = p.jobs != 1 && nk > 1;
+    let mut nw_k = if p.jobs == 0 {
+        1usize
+    } else {
+        p.jobs as usize
+    };
+    if nw_k > nk {
+        nw_k = nk;
+    }
+    let mut mg = mangle::Mangler::new(p);
+    if par_k && nw_k > 1 {
+        let mut bas = Vector::<Option<BodyAnalysis>>::with_capacity(nk);
+        for _ in 0..nk {
+            bas.push(None);
         }
-        let m = b.owner.module;
-        let node = b.owner.node;
-        let md = p.modules.at(m as usize);
-        if !md.has_ast {
-            continue;
+        let ctx = BodyParCtx {
+            p: p,
+            keep: keep,
+            mod_lines: &mod_lines,
+            bas: bas.index_mut(0),
+            next: atm::Atomic::<usize>::new(0),
+            n: nk,
+        };
+        prt::set_stack_size(8usize << 20);
+        prt::set_worker_count(nw_k);
+        let wg = psy::WaitGroup::new();
+        let ctx_addr = ((&ctx) as *const BodyParCtx) as usize;
+        for _ in 1..nw_k {
+            wg.add(1);
+            let wgc = wg.clone();
+            launch || {
+                body_par_worker(ctx_addr as *const BodyParCtx);
+                wgc.done();
+            };
         }
-        let a = p.module_ast_const(m);
-        if node as usize >= a.nodes.len() {
-            continue;
+        body_par_worker(&ctx);
+        wg.wait_masked();
+        fns.reserve(nk);
+        analyses.reserve(nk);
+        for oi in 0..nk {
+            let ki = (order[oi] & 0xFFFFFFFF) as usize;
+            let bo = replace(bas.index_mut(ki), Option::<BodyAnalysis>::None);
+            if bo.is_some() {
+                finish_kept_record(
+                    p,
+                    keep,
+                    &mod_lines,
+                    &iface_methods,
+                    &mut mg,
+                    ki,
+                    bo.unwrap(),
+                    &mut fns,
+                    &mut def_to_fn,
+                    &mut analyses,
+                );
+            }
         }
-        let sp = a.at_const(node).span;
-        let line = span_line(mod_lines.at(m as usize), md.source.len(), sp);
-        let (pkg_name, pkg_kind) = pkg_info(p, md.pkg);
-        let name = fn_display_name(p, &mut mg, m, node, line);
-        let mut sym = String::new();
-        let nkind = a.at_const(node).kind;
-        let mut is_const_fn = false;
-        let dkey = m as u64 << 32 | node as u64;
-        let is_iface_default = iface_methods.contains(&dkey);
-        if nkind == ast::NodeKind::NODE_FUNCTION {
-            let tgt = mg.method_target(m, node);
-            let _ = mg.fn_sym(m, node, tgt, &mut sym);
-            is_const_fn = a.ext(node).function.is_const();
+    } else {
+        for oi in 0..nk {
+            let ki = (order[oi] & 0xFFFFFFFF) as usize;
+            let bo = analyze_body_kept(p, keep, &mod_lines, ki);
+            if bo.is_some() {
+                finish_kept_record(
+                    p,
+                    keep,
+                    &mod_lines,
+                    &iface_methods,
+                    &mut mg,
+                    ki,
+                    bo.unwrap(),
+                    &mut fns,
+                    &mut def_to_fn,
+                    &mut analyses,
+                );
+            }
         }
-        let bare = String::from_str(strip_first_mod_prefix(&sym));
-
-        let is_fixed_int = pkg_kind == PKG_STD && is_fixed_width_int_file(&md.file);
-        let ba = analyze_body(b, &md.source, mod_lines.at(m as usize), line, is_fixed_int);
-        let mut lheaders = Vector::<u32>::with_capacity(ba.loops.len());
-        let mut lmembers = Vector::<Vector<bool>>::with_capacity(ba.loops.len());
-        for li in 0..ba.loops.len() {
-            lheaders.push(ba.loops.at(li).header);
-            lmembers.push(ba.loops.at(li).members.clone());
-        }
-
-        let fi = fns.len();
-        def_to_fn.insert(dkey, fi);
-        fns.push(
-            FnRecord {
-                kept_idx: ki,
-                name: name,
-                symbol: sym,
-                bare_symbol: bare,
-                file: md.file.clone(),
-                line: line,
-                pkg_name: pkg_name,
-                pkg_kind: pkg_kind,
-                nb: ba.nb,
-                max_loop_depth: ba.max_depth,
-                recursion: REC_NONE,
-                rec_branch_factor: 0,
-                rec_has_bitmask: false,
-                is_pure: false,
-                is_const_fn: is_const_fn,
-                is_iface_default: is_iface_default,
-                allocs_in_loops: 0,
-                indirect_in_loops: 0,
-                self_poly: ba.self_poly.clone_poly(),
-                incl_poly: ba.self_poly.clone_poly(),
-                post_opt_seen: false,
-                post_opt_insts: 0,
-                post_opt_loop_depth: ba.max_depth,
-                blk_ops: ba.blk_ops.clone(),
-                blk_line: ba.blk_line.clone(),
-                preds_off: ba.preds_off.clone(),
-                preds: ba.preds.clone(),
-                loop_headers: lheaders,
-                loop_members: lmembers,
-                rt_matched: false,
-                rt_exact_blocks: false,
-                rt_calls: 0,
-                rt_blocks: 0,
-                rt_self_ops: 0,
-                rt_incl_ops: 0,
-                rt_hottest_line: line,
-                rt_hottest_execs: 0,
-                rt_hot_pc_off: 0,
-                rt_obs_max_trips: 0,
-                rt_block_counts: Vector::<u64>::new(),
-                out_edges: Vector::<usize>::new(),
-                in_edges: Vector::<usize>::new(),
-            },
-        );
-        analyses.push(ba);
     }
 
     // 2. Build call graph edges + detect allocations/indirect calls inside loops.
@@ -8210,8 +8399,171 @@ fn lir_block_is_trap(pkg: &lir_ir::Package, b: &lir_ir::Body, bi: usize) bool {
     return false;
 }
 
+struct PostOptParCtx {
+    pkg: *const lir_ir::Package,
+    syms: *const usize,
+    names: *mut String,
+    pfs: *mut Option<PostOptFn>,
+    divs: *mut Vector<String>,
+    panics: *mut Vector<String>,
+    callees: *mut Vector<String>,
+    next: atm::Atomic<usize>,
+    n: usize,
+}
+
+fn summarize_one_lir_fn(
+    pkg: &lir_ir::Package,
+    s: usize,
+    depths: &mut Vector<u32>,
+    succ_e: &mut Vector<u32>,
+    out_name: &mut String,
+    out_pf: &mut Option<PostOptFn>,
+    div_sites: &mut Vector<String>,
+    panic_sites: &mut Vector<String>,
+    callees: &mut Vector<String>,
+) {
+    let sym = pkg.syms[s];
+    let b = pkg.bodies.at(sym.def as usize);
+    let max_d = lir_body_loop_depths(b, depths);
+    let mut pf = PostOptFn {
+        insts: b.insts.len() as u32,
+        blocks: b.blocks.len() as u32,
+        max_loop_depth: max_d,
+        has_div_rem_in_loop: false,
+        has_panic_in_loop: false,
+        has_indirect_in_loop: false,
+        loop_callees: Set::<String>::new(),
+        loop_div_lines: Set::<u32>::new(),
+        loop_panic_lines: Set::<u32>::new(),
+        loop_call_lines: Set::<u32>::new(),
+    };
+
+    for bi in 0..b.blocks.len() {
+        if (*depths)[bi] == 0 {
+            continue;
+        }
+        let bk = b.blocks[bi];
+        if (bk.flags & lir_ir::BLOCK_COLD) != 0 || bk.len == 0 {
+            continue;
+        }
+        for idx in bk.start as usize..(bk.start + bk.len) as usize {
+            let inst = b.insts[idx];
+            let mut line: u32 = 0;
+            let mut file_tail: str = "";
+            if idx < b.locs.len() {
+                let lid = b.locs[idx] as usize;
+                if lid != 0 && lid < b.lines.len() {
+                    let loc = b.lines[lid];
+                    line = loc.line;
+                    if loc.file as usize < pkg.files.len() {
+                        file_tail = path_tail(pkg.spell(pkg.files[loc.file as usize]));
+                    }
+                }
+            }
+            if inst.op == lir_ir::O_SDIV || inst.op == lir_ir::O_UDIV || inst.op == lir_ir::O_SREM || inst.op == lir_ir::O_UREM {
+                pf.has_div_rem_in_loop = true;
+                if line != 0 {
+                    pf.loop_div_lines.insert(line);
+                    if file_tail.len() != 0 {
+                        div_sites.push(format("{}:{}", file_tail, line));
+                    }
+                }
+            } else if inst.op == lir_ir::O_PANIC {
+                pf.has_panic_in_loop = true;
+                if line != 0 {
+                    pf.loop_panic_lines.insert(line);
+                    if file_tail.len() != 0 {
+                        panic_sites.push(format("{}:{}", file_tail, line));
+                    }
+                }
+            } else if inst.op == lir_ir::O_CALL {
+                if inst.a as usize < b.syms.len() {
+                    let ps = b.syms[inst.a as usize] as usize;
+                    if ps < pkg.syms.len() {
+                        let cname = pkg.spell(pkg.syms[ps].name);
+                        if is_panic_sym_name(cname) {
+                            pf.has_panic_in_loop = true;
+                            if line != 0 {
+                                pf.loop_panic_lines.insert(line);
+                                if file_tail.len() != 0 {
+                                    panic_sites.push(format("{}:{}", file_tail, line));
+                                }
+                            }
+                        } else {
+                            pf.loop_callees.insert(String::from_str(cname));
+                            callees.push(String::from_str(cname));
+                            if line != 0 {
+                                pf.loop_call_lines.insert(line);
+                            }
+                        }
+                    }
+                }
+            } else if inst.op == lir_ir::O_CALLIND {
+                pf.has_indirect_in_loop = true;
+            }
+        }
+        // Check whether the loop block's branch targets a cold trap/panic block (bounds check!).
+        let term_idx = (bk.start + bk.len - 1) as usize;
+        let term = b.insts[term_idx];
+        if term.op == lir_ir::O_BR || term.op == lir_ir::O_SWITCH {
+            b.succ_edges(term, succ_e);
+            for si in 0..succ_e.len() {
+                let tgt = b.edge_target((*succ_e)[si]) as usize;
+                if tgt < b.blocks.len() && lir_block_is_trap(pkg, b, tgt) {
+                    pf.has_panic_in_loop = true;
+                    let mut pline: u32 = 0;
+                    let mut pfile: str = "";
+                    if term_idx < b.locs.len() {
+                        let lid = b.locs[term_idx] as usize;
+                        if lid != 0 && lid < b.lines.len() {
+                            let loc = b.lines[lid];
+                            pline = loc.line;
+                            if loc.file as usize < pkg.files.len() {
+                                pfile = path_tail(pkg.spell(pkg.files[loc.file as usize]));
+                            }
+                        }
+                    }
+                    if pline != 0 {
+                        pf.loop_panic_lines.insert(pline);
+                        if pfile.len() != 0 {
+                            panic_sites.push(format("{}:{}", pfile, pline));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    *out_name = String::from_str(pkg.spell(sym.name));
+    *out_pf = Some(pf);
+}
+
+fn post_opt_worker(ctx: *const PostOptParCtx) {
+    let pkg = unsafe &*(*ctx).pkg;
+    let mut depths = Vector::<u32>::new();
+    let mut succ_e = Vector::<u32>::with_capacity(8);
+    loop {
+        let k = unsafe (*ctx).next.fetch_add(1, atm::MemoryOrder::Relaxed);
+        if k >= unsafe (*ctx).n {
+            return;
+        }
+        let s = unsafe *((*ctx).syms + k);
+        summarize_one_lir_fn(
+            pkg,
+            s,
+            &mut depths,
+            &mut succ_e,
+            unsafe &mut *((*ctx).names + k),
+            unsafe &mut *((*ctx).pfs + k),
+            unsafe &mut *((*ctx).divs + k),
+            unsafe &mut *((*ctx).panics + k),
+            unsafe &mut *((*ctx).callees + k),
+        );
+    }
+}
+
 /// Extract compact post-optimization LIR facts from `pkg` right after `lir::opt` finishes.
-pub(package) fn summarize_post_opt(pkg: &lir_ir::Package, opt_level: i32) PostOptSummary {
+pub(package) fn summarize_post_opt(pkg: &lir_ir::Package, opt_level: i32, jobs: u32) PostOptSummary {
     let mut sum = PostOptSummary {
         active: true,
         opt_level: opt_level,
@@ -8220,131 +8572,112 @@ pub(package) fn summarize_post_opt(pkg: &lir_ir::Package, opt_level: i32) PostOp
         live_loop_div_sites: Set::<String>::new(),
         live_loop_panic_sites: Set::<String>::new(),
     };
-    let mut depths = Vector::<u32>::new();
-    let mut succ_e = Vector::<u32>::with_capacity(8);
-
+    let mut work = Vector::<usize>::new();
     for s in 0..pkg.syms.len() {
         let sym = pkg.syms[s];
-        if sym.kind != lir_ir::SK_FUNC || sym.def == lir_ir::NONE {
-            continue;
+        if sym.kind == lir_ir::SK_FUNC && sym.def != lir_ir::NONE && sym.def as usize < pkg.bodies.len() {
+            work.push(s);
         }
-        let def_i = sym.def as usize;
-        if def_i >= pkg.bodies.len() {
-            continue;
+    }
+    let nw_tot = work.len();
+    let mut nw = if jobs == 0 {
+        1usize
+    } else {
+        jobs as usize
+    };
+    if nw > nw_tot {
+        nw = nw_tot;
+    }
+    if jobs != 1 && nw > 1 {
+        let mut names = Vector::<String>::with_capacity(nw_tot);
+        let mut pfs = Vector::<Option<PostOptFn>>::with_capacity(nw_tot);
+        let mut divs = Vector::<Vector<String>>::with_capacity(nw_tot);
+        let mut panics = Vector::<Vector<String>>::with_capacity(nw_tot);
+        let mut callees = Vector::<Vector<String>>::with_capacity(nw_tot);
+        for _ in 0..nw_tot {
+            names.push(String::new());
+            pfs.push(None);
+            divs.push(Vector::<String>::new());
+            panics.push(Vector::<String>::new());
+            callees.push(Vector::<String>::new());
         }
-        let b = pkg.bodies.at(def_i);
-        let max_d = lir_body_loop_depths(b, &mut depths);
-        let mut pf = PostOptFn {
-            insts: b.insts.len() as u32,
-            blocks: b.blocks.len() as u32,
-            max_loop_depth: max_d,
-            has_div_rem_in_loop: false,
-            has_panic_in_loop: false,
-            has_indirect_in_loop: false,
-            loop_callees: Set::<String>::new(),
-            loop_div_lines: Set::<u32>::new(),
-            loop_panic_lines: Set::<u32>::new(),
-            loop_call_lines: Set::<u32>::new(),
+        let ctx = PostOptParCtx {
+            pkg: pkg,
+            syms: work.as_ptr(),
+            names: names.index_mut(0),
+            pfs: pfs.index_mut(0),
+            divs: divs.index_mut(0),
+            panics: panics.index_mut(0),
+            callees: callees.index_mut(0),
+            next: atm::Atomic::<usize>::new(0),
+            n: nw_tot,
         };
-
-        for bi in 0..b.blocks.len() {
-            if depths[bi] == 0 {
-                continue;
-            }
-            let bk = b.blocks[bi];
-            if (bk.flags & lir_ir::BLOCK_COLD) != 0 || bk.len == 0 {
-                continue;
-            }
-            for idx in bk.start as usize..(bk.start + bk.len) as usize {
-                let inst = b.insts[idx];
-                let mut line: u32 = 0;
-                let mut file_tail: str = "";
-                if idx < b.locs.len() {
-                    let lid = b.locs[idx] as usize;
-                    if lid != 0 && lid < b.lines.len() {
-                        let loc = b.lines[lid];
-                        line = loc.line;
-                        if loc.file as usize < pkg.files.len() {
-                            file_tail = path_tail(pkg.spell(pkg.files[loc.file as usize]));
-                        }
-                    }
+        prt::set_stack_size(8usize << 20);
+        prt::set_worker_count(nw);
+        let wg = psy::WaitGroup::new();
+        let ctx_addr = ((&ctx) as *const PostOptParCtx) as usize;
+        for _ in 1..nw {
+            wg.add(1);
+            let wgc = wg.clone();
+            launch || {
+                post_opt_worker(ctx_addr as *const PostOptParCtx);
+                wgc.done();
+            };
+        }
+        post_opt_worker(&ctx);
+        wg.wait_masked();
+        for k in 0..nw_tot {
+            let pfo = replace(pfs.index_mut(k), Option::<PostOptFn>::None);
+            if pfo.is_some() {
+                while let Some(v) = divs.index_mut(k).pop() {
+                    sum.live_loop_div_sites.insert(v);
                 }
-                if inst.op == lir_ir::O_SDIV || inst.op == lir_ir::O_UDIV || inst.op == lir_ir::O_SREM || inst.op == lir_ir::O_UREM {
-                    pf.has_div_rem_in_loop = true;
-                    if line != 0 {
-                        pf.loop_div_lines.insert(line);
-                        if file_tail.len() != 0 {
-                            sum.live_loop_div_sites.insert(format("{}:{}", file_tail, line));
-                        }
-                    }
-                } else if inst.op == lir_ir::O_PANIC {
-                    pf.has_panic_in_loop = true;
-                    if line != 0 {
-                        pf.loop_panic_lines.insert(line);
-                        if file_tail.len() != 0 {
-                            sum.live_loop_panic_sites.insert(format("{}:{}", file_tail, line));
-                        }
-                    }
-                } else if inst.op == lir_ir::O_CALL {
-                    if inst.a as usize < b.syms.len() {
-                        let ps = b.syms[inst.a as usize] as usize;
-                        if ps < pkg.syms.len() {
-                            let cname = pkg.spell(pkg.syms[ps].name);
-                            if is_panic_sym_name(cname) {
-                                pf.has_panic_in_loop = true;
-                                if line != 0 {
-                                    pf.loop_panic_lines.insert(line);
-                                    if file_tail.len() != 0 {
-                                        sum.live_loop_panic_sites.insert(format("{}:{}", file_tail, line));
-                                    }
-                                }
-                            } else {
-                                pf.loop_callees.insert(String::from_str(cname));
-                                sum.live_loop_callees.insert(String::from_str(cname));
-                                if line != 0 {
-                                    pf.loop_call_lines.insert(line);
-                                }
-                            }
-                        }
-                    }
-                } else if inst.op == lir_ir::O_CALLIND {
-                    pf.has_indirect_in_loop = true;
+                while let Some(v) = panics.index_mut(k).pop() {
+                    sum.live_loop_panic_sites.insert(v);
                 }
-            }
-            // Check whether the loop block's branch targets a cold trap/panic block (bounds check!).
-            let term_idx = (bk.start + bk.len - 1) as usize;
-            let term = b.insts[term_idx];
-            if term.op == lir_ir::O_BR || term.op == lir_ir::O_SWITCH {
-                b.succ_edges(term, &mut succ_e);
-                for si in 0..succ_e.len() {
-                    let tgt = b.edge_target(succ_e[si]) as usize;
-                    if tgt < b.blocks.len() && lir_block_is_trap(pkg, b, tgt) {
-                        pf.has_panic_in_loop = true;
-                        let mut pline: u32 = 0;
-                        let mut pfile: str = "";
-                        if term_idx < b.locs.len() {
-                            let lid = b.locs[term_idx] as usize;
-                            if lid != 0 && lid < b.lines.len() {
-                                let loc = b.lines[lid];
-                                pline = loc.line;
-                                if loc.file as usize < pkg.files.len() {
-                                    pfile = path_tail(pkg.spell(pkg.files[loc.file as usize]));
-                                }
-                            }
-                        }
-                        if pline != 0 {
-                            pf.loop_panic_lines.insert(pline);
-                            if pfile.len() != 0 {
-                                sum.live_loop_panic_sites.insert(format("{}:{}", pfile, pline));
-                            }
-                        }
-                        break;
-                    }
+                while let Some(v) = callees.index_mut(k).pop() {
+                    sum.live_loop_callees.insert(v);
                 }
+                let sname = replace(names.index_mut(k), String::new());
+                sum.fns.insert(sname, pfo.unwrap());
             }
         }
-        let sname = String::from_str(pkg.spell(sym.name));
-        sum.fns.insert(sname, pf);
+        return sum;
+    }
+    let mut depths = Vector::<u32>::new();
+    let mut succ_e = Vector::<u32>::with_capacity(8);
+    let mut div_sites = Vector::<String>::new();
+    let mut panic_sites = Vector::<String>::new();
+    let mut callees = Vector::<String>::new();
+    for k in 0..nw_tot {
+        let mut sname = String::new();
+        let mut pfo = Option::<PostOptFn>::None;
+        div_sites.clear();
+        panic_sites.clear();
+        callees.clear();
+        summarize_one_lir_fn(
+            pkg,
+            work[k],
+            &mut depths,
+            &mut succ_e,
+            &mut sname,
+            &mut pfo,
+            &mut div_sites,
+            &mut panic_sites,
+            &mut callees,
+        );
+        while let Some(v) = div_sites.pop() {
+            sum.live_loop_div_sites.insert(v);
+        }
+        while let Some(v) = panic_sites.pop() {
+            sum.live_loop_panic_sites.insert(v);
+        }
+        while let Some(v) = callees.pop() {
+            sum.live_loop_callees.insert(v);
+        }
+        if pfo.is_some() {
+            sum.fns.insert(sname, pfo.unwrap());
+        }
     }
     return sum;
 }

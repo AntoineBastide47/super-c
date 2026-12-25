@@ -57,8 +57,8 @@ prebuild `bench/simd_baseline` via `sh bench/simd_baseline/kernels.sh`. Details:
 ## Formatting (`fmt`) and Linting (`lint`)
 
 ```sh
-super-c fmt [--check] [-s] [path|-]       # Wadler width 120; @fmt.skip exempts; -s (--simplify) strips unneeded turbofish/let annotations
-super-c lint [--fix] [--const] [--proofs] [--target=T --arch=A --target-cpu=C]
+super-c fmt [--check] [-s] [--jobs=N] [path|-]       # Wadler width 120; @fmt.skip exempts; -s (--simplify) strips unneeded turbofish/let annotations
+super-c lint [--fix] [--const] [--proofs] [--jobs=N] [--target=T --arch=A --target-cpu=C]
 ```
 
 - `fmt` preserves trailing `;` (value vs statement blocks) and `return a, b;` vs `return (a, b);`.
@@ -69,7 +69,8 @@ super-c lint [--fix] [--const] [--proofs] [--target=T --arch=A --target-cpu=C]
   `missing-free` (error), bare variant/slice-arg simplifications, redundant `@target_feature`
   `unsafe`, and concurrency hazards (unbounded blocking waits in `Free::free`, loop arms matching
   close/cancel outcomes without exiting or mutating the loop condition; `src/driver/lint_conc.spc`).
-  Nested subdirectories with `build.toml` lint as nested projects.
+  Nested subdirectories with `build.toml` lint as nested projects. Reuses the cached prelude
+  image (`<base>/.prelude/`) when no linted input lies under `std/` or `ffi/`.
 - `--const` suggests `const fn` (skips `@no_const` and `@platform`/`@arch`/`@when`-gated items).
 - `--proofs` flags costly `assert`s with proved lemma rewrites (`--fix` trims unneeded proof steps).
 
@@ -95,15 +96,15 @@ prints the server version and exits.
 ## Auditing, API Diff, Hotspot Profiling, Tool Server, Scaffolding, Custom Commands, Bindgen, Vendor, and Update
 
 ```sh
-super-c audit [--std] [--json]            # TCB inventory (unsafe, extern, @trusted, @unsafe, asm, volatile) per package
-super-c api dump [path] [-o out.json]     # contract-aware public API snapshot (types, fields, @attribute schemas, sealed, contracts)
-super-c api diff old.json new.json [--json] [--fail-on-breaking] # semver diff (BREAKING/MINOR/PATCH; exit 1 on breaking)
-super-c hotspot [<file>] [-o out] [--profile=P] [-O0..-O3] [--sample[=HZ]|--block-counts|--static] [--profile-file=P] [--sort=self|incl|calls] [--top=N] [--std] [--cold] [--suggest] [--verbose] [--json] [-- <args>...] # post-opt release Big-O complexity, native statistical CPU sampling (or exact -fblock-counts), and rewrite suggestions
+super-c audit [--std] [--json] [--jobs=N] # TCB inventory (unsafe, extern, @trusted, @unsafe, asm, volatile) per package
+super-c api dump [path] [-o out.json] [--jobs=N] # contract-aware public API snapshot (types, fields, @attribute schemas, sealed, contracts)
+super-c api diff old.json new.json [--json] [--fail-on-breaking] [--jobs=N] # semver diff (BREAKING/MINOR/PATCH; exit 1 on breaking)
+super-c hotspot [<file>] [-o out] [--profile=P] [-O0..-O3] [--jobs=N] [--sample[=HZ]|--block-counts|--static] [--profile-file=P] [--sort=self|incl|calls] [--top=N] [--std] [--cold] [--suggest] [--verbose] [--json] [-- <args>...] # post-opt release Big-O complexity, native statistical CPU sampling (or exact -fblock-counts), and rewrite suggestions
 super-c lir <file.lir> [-o out] [-O0..-O3|-Os|-Oz] [--target=T --arch=A --target-cpu=C --target-feature=F] [--verify-only] [--check-axioms] [--emit-lir] [--whole-program] [--pic] [--jobs=N]
 super-c tool-server --stdio|--socket=PATH [--grant=CAPS] [--root=DIR] [--max-frame=N] [--max-workspaces=N]
 super-c new <dir> | super-c init
 super-c command <name>                    # runs [command.<name>] from build.toml (built-ins reserved)
-super-c bindgen header.h -o out.spc       # flags: --link=, --header=, -I, --from=, --cflag=, --sysroot=
+super-c bindgen header.h -o out.spc       # flags: --link=, --header=, -I, --from=, --cflag=, --sysroot=, --jobs=
 super-c vendor <source>                   # copies into vendor/<name> (--dir=, --ref=, --force); strips .git, writes .vendor
 super-c update [--check]                  # download latest host release and replace binary (+ std and ffi in installs)
 ```

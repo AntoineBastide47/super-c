@@ -1434,3 +1434,81 @@ fn main() i32 {
     assert(rtxt_hot.ok(), "text --suggest with profile succeeds");
     assert(rtxt_hot.out_has("pass --cold to include"), "text report prints --cold hint");
 }
+
+@test
+fn hotspot_static_jobs_flag_matches_serial() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
+    p.mkfile(
+        "src/a.spc",
+        M"(pub fn sum_a(n: i64) i64 {
+    let mut s: i64 = 0;
+    for i in 0..n {
+        s += i;
+    }
+    return s;
+}
+
+pub fn quad_a(n: i64) i64 {
+    let mut t: i64 = 0;
+    for i in 0..n {
+        t += sum_a(n) + i;
+    }
+    return t;
+}
+)",
+    );
+    p.mkfile(
+        "src/b.spc",
+        M"(pub fn sum_b(n: i64) i64 {
+    let mut s: i64 = 0;
+    for i in 0..n {
+        s += i * 2;
+    }
+    return s;
+}
+
+pub fn fib_b(n: i64) i64 {
+    if n <= 1 {
+        return n;
+    }
+    return fib_b(n - 1) + fib_b(n - 2);
+}
+)",
+    );
+    p.mkfile(
+        "src/c.spc",
+        M"(pub fn collect_c(xs: &Vector<i64>) usize {
+    let mut out = Vector::<i64>::new();
+    for i in 0..xs.len() {
+        out.push(xs[i] + 1);
+    }
+    return out.len();
+}
+)",
+    );
+    p.mkfile(
+        "src/main.spc",
+        M"(import a;
+import b;
+import c;
+
+fn main() i32 {
+    let mut v = Vector::<i64>::new();
+    v.push(1);
+    let r = a::quad_a(5) + b::sum_b(5) + b::fib_b(5) + c::collect_c(&v) as i64;
+    return if r > 0 { 0 } else { 1 };
+}
+)",
+    );
+    let root = p.dir();
+    let r1 = cli::superc_in(root, "hotspot --static -O1 --json --jobs=1");
+    let r4 = cli::superc_env_in(root, "SC_JOBSERVER", "none", "hotspot --static -O1 --json --jobs=4");
+    assert(r1.ok(), "hotspot --static --jobs=1 succeeds");
+    assert(r4.ok(), "hotspot --static --jobs=4 succeeds");
+    assert(r1.text() == r4.text(), "hotspot --static --jobs=4 matches --jobs=1 output");
+    assert_eq(cli::superc_in(root, "hotspot --static --jobs=0").exit, 1);
+}

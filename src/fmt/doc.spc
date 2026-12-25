@@ -42,11 +42,26 @@ pub(package) struct DocPool<'a> {
     pub(package) src: *const u8, // backing bytes for DOC_TEXT_SPAN
 }
 
-// The shared break nodes every pool creates after Nil (id 0).
+// The shared break and punctuation nodes every pool creates after Nil (id 0).
 const LINE_ID: DocId = 1;
 const SOFTLINE_ID: DocId = 2;
 const HARDLINE_ID: DocId = 3;
 const BLANKLINE_ID: DocId = 4;
+const SPACE_ID: DocId = 5;
+const COMMA_ID: DocId = 6;
+const SEMI_ID: DocId = 7;
+const LPAREN_ID: DocId = 8;
+const RPAREN_ID: DocId = 9;
+const LBRACE_ID: DocId = 10;
+const RBRACE_ID: DocId = 11;
+const LBRACK_ID: DocId = 12;
+const RBRACK_ID: DocId = 13;
+const DOT_ID: DocId = 14;
+const COLON_ID: DocId = 15;
+const EQ_ID: DocId = 16;
+const IFBREAK_COMMA_ID: DocId = 17;
+
+const INDENT_SPACES: str<'static> = "                                                                ";
 
 /// Columns added per DOC_INDENT level.
 pub(package) const INDENT_WIDTH: i32 = 4;
@@ -79,10 +94,15 @@ extend Renderer {
         if blank {
             o.push_byte(b'\n');
         }
-        let mut i: i32 = 0;
-        while i < indent {
-            o.push_byte(b' ');
-            i = i + 1;
+        let mut rem = indent;
+        while rem > 0 {
+            let chunk = if rem > 64 {
+                64
+            } else {
+                rem
+            };
+            o.push_str(INDENT_SPACES.slice(0, chunk as usize));
+            rem = rem - chunk;
         }
         self.col = indent;
     }
@@ -91,19 +111,44 @@ extend Renderer {
 extend<'a> DocPool<'a> {
     /// An empty pool over `src`, the byte buffer DOC_TEXT_SPAN nodes slice. `src` must outlive the pool.
     pub(package) fn new(src: *const u8) DocPool<'a> {
+        return DocPool::with_capacity(src, 0);
+    }
+
+    /// An empty pool over `src`, pre-sized for a source of `src_len` bytes.
+    pub(package) fn with_capacity(src: *const u8, src_len: usize) DocPool<'a> {
         let mut p = DocPool {
-            docs: Vector::<DocNode>::new(),
-            kids: Vector::<DocId>::new(),
-            strs: Vector::<str>::new(),
+            docs: Vector::<DocNode>::with_capacity(src_len / 3 + 32),
+            kids: Vector::<DocId>::with_capacity(src_len / 2 + 32),
+            strs: Vector::<str>::with_capacity(src_len / 12 + 32),
             src: src,
         };
-        // Index 0 is the shared Nil, then the shared break nodes (LINE_ID..BLANKLINE_ID).
+        // Index 0 is the shared Nil, then the shared break nodes (LINE_ID..BLANKLINE_ID), then
+        // shared single-byte punctuation and the trailing-comma ifbreak node.
         p.docs.push(DocNode { kind: DocKind::DOC_NIL as u8, a: 0, b: 0, w: 0 });
         p.docs.push(DocNode { kind: DocKind::DOC_LINE as u8, a: 0, b: 0, w: 1 });
         p.docs.push(DocNode { kind: DocKind::DOC_SOFTLINE as u8, a: 0, b: 0, w: 0 });
         p.docs.push(DocNode { kind: DocKind::DOC_HARDLINE as u8, a: 0, b: 0, w: W_INF });
         p.docs.push(DocNode { kind: DocKind::DOC_BLANKLINE as u8, a: 0, b: 0, w: W_INF });
+        let _ = p.push_str_node(" ");
+        let comma_s = p.intern(",");
+        p.docs.push(DocNode { kind: DocKind::DOC_TEXT_STR as u8, a: comma_s, b: 0, w: 1 });
+        let _ = p.push_str_node(";");
+        let _ = p.push_str_node("(");
+        let _ = p.push_str_node(")");
+        let _ = p.push_str_node("{");
+        let _ = p.push_str_node("}");
+        let _ = p.push_str_node("[");
+        let _ = p.push_str_node("]");
+        let _ = p.push_str_node(".");
+        let _ = p.push_str_node(":");
+        let _ = p.push_str_node("=");
+        p.docs.push(DocNode { kind: DocKind::DOC_IFBREAK as u8, a: 0, b: comma_s, w: 0 });
         return p;
+    }
+
+    fn push_str_node(self: &mut Self, s: str<'a>) DocId {
+        let i = self.intern(s);
+        return self.push(DocNode { kind: DocKind::DOC_TEXT_STR as u8, a: i, b: 0, w: s.len() as u32 });
     }
 
     fn push(self: &mut Self, n: DocNode) DocId {
@@ -125,8 +170,27 @@ extend<'a> DocPool<'a> {
 
     /// Static text (keywords, punctuation). The str must outlive the pool (string literals do).
     pub(package) fn txt(self: &mut Self, s: str<'a>) DocId {
-        let i = self.intern(s);
-        return self.push(DocNode { kind: DocKind::DOC_TEXT_STR as u8, a: i, b: 0, w: s.len() as u32 });
+        if s.len() == 1 {
+            let shared: DocId = switch s.byte_at(0) {
+                b' ' => SPACE_ID,
+                b',' => COMMA_ID,
+                b';' => SEMI_ID,
+                b'(' => LPAREN_ID,
+                b')' => RPAREN_ID,
+                b'{' => LBRACE_ID,
+                b'}' => RBRACE_ID,
+                b'[' => LBRACK_ID,
+                b']' => RBRACK_ID,
+                b'.' => DOT_ID,
+                b':' => COLON_ID,
+                b'=' => EQ_ID,
+                _ => 0,
+            };
+            if shared != 0 {
+                return shared;
+            }
+        }
+        return self.push_str_node(s);
     }
 
     /// A byte range of the source (identifiers, literals, comments).
@@ -168,6 +232,9 @@ extend<'a> DocPool<'a> {
 
     /// `s` when the enclosing group broke; nothing when flat (trailing comma: ifbreak(",")).
     pub(package) fn ifbreak(self: &mut Self, s: str<'a>) DocId {
+        if s.len() == 1 && s.byte_at(0) == b',' {
+            return IFBREAK_COMMA_ID;
+        }
         let i = self.intern(s);
         return self.push(DocNode { kind: DocKind::DOC_IFBREAK as u8, a: 0, b: i, w: 0 });
     }

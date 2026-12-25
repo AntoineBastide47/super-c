@@ -2704,15 +2704,15 @@ extend Server {
 
     // Formatting / semantic tokens / completion.
 
-    fn on_formatting(self: &Self, req: &json::JSON, f: *mut stdio::FILE) {
+    fn on_formatting(self: &mut Self, req: &json::JSON, f: *mut stdio::FILE) {
         let di = self.find_doc(doc_uri(req));
         if di < 0 {
             respond_null(f, req);
             return;
         }
-        let doc = self.docs.at(di as usize);
+        let doc = self.docs.index_mut(di as usize);
         let mut formatted = String::new();
-        if !dutil::format_source(&doc.txt, &doc.path, 120, &mut formatted) {
+        if !dutil::format_source(&mut doc.txt, &doc.path, 120, &mut formatted) {
             // Unparseable or comment-check tripped: never destructive.
             respond_null(f, req);
             return;

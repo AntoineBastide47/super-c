@@ -62,8 +62,8 @@ fn stats_switches_report_in_one_build() {
     assert(probe_calls(t, "tail") > 1, "the tail-call conversion is timed");
 }
 
-// A build lowers only the std bodies it reaches (`Package::bc_lazy`): an empty program lowers a small part
-// of what a lint lowers, which checks every std body.
+// Builds and non-std lints lower only the std bodies they reach (`Package::bc_lazy`): an empty program
+// lowers a small part of what `SC_PROVE_FULL_STD=1` lowers, which checks every std body.
 @test
 fn a_build_lowers_only_the_std_bodies_it_reaches() {
     // The wasm guest has no stable cwd: the lint of the working directory runs on native and Windows only.
@@ -78,9 +78,13 @@ fn a_build_lowers_only_the_std_bodies_it_reaches() {
     assert(b.ok(), "the build succeeds");
     let l = cli::superc_env_in(root, "SC_BORROW_STATS", "1", "lint");
     assert(l.ok(), "the lint succeeds");
+    let f = cli::superc_env_in(root, "SC_BORROW_STATS", "1 SC_PROVE_FULL_STD=1", "lint");
+    assert(f.ok(), "the full-std lint succeeds");
     let built = probe_calls(b.text(), "lower");
     let linted = probe_calls(l.text(), "lower");
-    assert(built != 0 && built * 4 < linted, "the build lowers a small part of the std bodies");
+    let full = probe_calls(f.text(), "lower");
+    assert(built != 0 && built * 4 < full, "the build lowers a small part of the std bodies");
+    assert(linted != 0 && linted * 4 < full, "a non-std lint also lowers only reached std bodies");
 }
 
 // The calls column of the borrow probe's row `name` in output `t`; 0 when the row is absent.

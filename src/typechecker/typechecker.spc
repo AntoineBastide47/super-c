@@ -538,6 +538,8 @@ pub(package) struct TypeChecker<'a> {
     pub(package) cur_lo: NodeId,
     pub(package) scope_depth: u32,
     pub(package) loop_depth: u32,
+    // Per-checker layout cache: avoids taking the global CTFE lock on repeat queries.
+    tc_lay_cache: Map<TypeId, lay::Layout>,
     // The depth of ghost code around the check (a spec function or a lemma, a contract clause, an
     // `assert .. by` block): only ghost code calls a spec function.
     ghost: u32,
@@ -2190,6 +2192,19 @@ extend<'a> TypeChecker<'a> {
             if !div && !shift && op != TokenType::Plus && op != TokenType::Minus && op != TokenType::Star {
                 return 1;
             }
+            // Fast path for two non-negative decimal literals that cannot trap: skips acquiring
+            // the global CTFE lock and lowering a throwaway Core IR body.
+            if l != NODE_NONE {
+                let ln = self.ast_ref().at_const(l);
+                let rn = self.ast_ref().at_const(r);
+                if ln.kind == NodeKind::NODE_LITERAL && rn.kind == NodeKind::NODE_LITERAL {
+                    let lv = bc_decimal(self.source, ln.as_data.literal.raw);
+                    let rv = bc_decimal(self.source, rn.as_data.literal.raw);
+                    if lv >= 0 && rv >= 0 && self.tc_ct_safe_lit(lb, op, lv as u64, rv as u64) {
+                        return 1;
+                    }
+                }
+            }
             let err0 = self.ev_err;
             self.ev_err = false;
             let v = self.ev(self.cur_module(), id);
@@ -2231,6 +2246,41 @@ extend<'a> TypeChecker<'a> {
             return 2;
         }
         return 0;
+    }
+
+    // Whether non-negative decimal operands `lv op rv` in integer builtin `lb` are guaranteed not to trap.
+    const fn tc_ct_safe_lit(self: &Self, lb: BuiltinType, op: TokenType, lv: u64, rv: u64) bool {
+        let bits = bt_int_width(lb, self.tc_ptr32()) as u64;
+        if bits == 0 || bits > 64 {
+            return false;
+        }
+        let signed = lb == BuiltinType::BT_I8 || lb == BuiltinType::BT_I16 || lb == BuiltinType::BT_I32 || lb == BuiltinType::BT_I64 || lb == BuiltinType::BT_ISIZE;
+        let max_v: u64 = if signed {
+            (1u64 << bits - 1) - 1
+        } else if bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        if lv > max_v || rv > max_v {
+            return false;
+        }
+        if op == TokenType::Slash || op == TokenType::Percent || op == TokenType::SlashEqual || op == TokenType::PercentEqual {
+            return rv != 0;
+        }
+        if op == TokenType::LeftShift || op == TokenType::RightShift || op == TokenType::LeftShiftEqual || op == TokenType::RightShiftEqual {
+            return rv < bits;
+        }
+        if op == TokenType::Plus {
+            return lv <= max_v - rv;
+        }
+        if op == TokenType::Minus {
+            return signed || lv >= rv;
+        }
+        if op == TokenType::Star {
+            return rv == 0 || lv <= max_v / rv;
+        }
+        return false;
     }
 
     // A constant trap at operation `id`; in a constant initializer the message names the item, as a
@@ -19633,13 +19683,42 @@ extend<'a> TypeChecker<'a> {
         return self.tc_packed_misaligned(n.as_data.member.object, depth + 1);
     }
 
-    // The layout of `ty` (current module) from the package's shared layout service, under the
-    // engine's lock: typecheck jobs run concurrently and the service caches.
+    // The layout of `ty` (current module) from primitive rules, this checker's cache, or the
+    // package's shared layout service under the engine's lock.
     fn tc_layout(self: &mut Self, ty: TypeId) lay::Layout {
+        let y = *self.type_at(ty);
+        let p_sz = lay::target_for(self.pkg().arch).ptr;
+        if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE {
+            return lay::Layout { ok: true, size: p_sz, align: p_sz, unbound: false, big: false };
+        }
+        if y.kind == TypeKind::TYPE_SLICE {
+            return lay::Layout { ok: true, size: p_sz * 2, align: p_sz, unbound: false, big: false };
+        }
+        if y.kind == TypeKind::TYPE_NEVER {
+            return lay::Layout { ok: true, size: 0, align: 1, unbound: false, big: false };
+        }
+        if y.kind == TypeKind::TYPE_BUILTIN {
+            let (sz, al): (u64, u64) = switch y.builtin() {
+                BT_VOID => (0, 1),
+                BT_BOOL | BT_I8 | BT_U8 => (1, 1),
+                BT_I16 | BT_U16 => (2, 2),
+                BT_I32 | BT_U32 | BT_F32 | BT_CHAR => (4, 4),
+                BT_I64 | BT_U64 | BT_F64 => (8, 8),
+                BT_ISIZE | BT_USIZE => (p_sz, p_sz),
+                BT_STR => (p_sz * 2, p_sz),
+            };
+            return lay::Layout { ok: true, size: sz, align: al, unbound: false, big: false };
+        }
+        if let Some(hit) = self.tc_lay_cache.get(&ty) {
+            return *hit;
+        }
         self.eng_hold(true);
         let cm = self.cur_module();
         let l = self.cir_mut().lsvc.layout(cm, ty);
         self.eng_hold(false);
+        if l.ok || l.big {
+            self.tc_lay_cache.insert(ty, l);
+        }
         return l;
     }
 

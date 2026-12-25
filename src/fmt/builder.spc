@@ -35,6 +35,8 @@ pub(package) struct Builder<'a> {
     pub(package) st: Vector<d::DocId>,
     pub(package) bin_spine: Vector<NodeId>, // `b_expr`'s stack of left-nested binary nodes (shared by nested calls)
     pub(package) cond_lits: Vector<NodeId>, // struct literals `b_cond` parenthesizes: outside every delimiter of a condition
+    cond_work: Vector<NodeId>, // reusable worklist for `b_cond`
+    trivia: Vector<TriviaSeg>, // reusable stack of trivia segments across gap scans (mark/truncate)
 }
 
 struct TriviaSeg {
@@ -65,7 +67,7 @@ pub(package) fn format_program(ast: &Ast, source: str, width: i32, out: &mut Str
     skipped.sort();
     attr_args.sort();
     let mut b = Builder {
-        p: d::DocPool::new(source.ptr()),
+        p: d::DocPool::with_capacity(source.ptr(), source.len()),
         ast: ast,
         src: source,
         emitted_trivia: 0,
@@ -74,6 +76,8 @@ pub(package) fn format_program(ast: &Ast, source: str, width: i32, out: &mut Str
         st: Vector::<d::DocId>::with_capacity(256),
         bin_spine: Vector::<NodeId>::new(),
         cond_lits: Vector::<NodeId>::new(),
+        cond_work: Vector::<NodeId>::with_capacity(16),
+        trivia: Vector::<TriviaSeg>::with_capacity(16),
     };
     let items = b.nd(root).as_data.program.items;
     let mut prev_end = 0u32;
@@ -90,6 +94,7 @@ pub(package) fn format_program(ast: &Ast, source: str, width: i32, out: &mut Str
     }
     b.emit_tail_list(prev_end, source.len() as u32);
     let doc = b.cat(0);
+    out.reserve(source.len());
     b.p.render(doc, width, out);
     return b.emitted_trivia;
 }
@@ -152,7 +157,6 @@ extend Builder {
         let mut any = false;
         // The end of the clause before: the comments between two clauses keep their lines.
         let mut prev: u32 = 0;
-        let mut segs = Vector::<TriviaSeg>::new();
         for i in cs..ce {
             let c = *self.ast.contracts.at(i as usize);
             if c.kind == CT_OLD || c.kind == CT_OLD_RUN {
@@ -160,13 +164,16 @@ extend Builder {
             }
             any = true;
             if prev != 0 {
-                segs.clear();
-                self.scan_gap(prev, c.at, &mut segs);
-                let i0 = self.push_trailing(&segs);
-                for k in i0..segs.len() {
+                let tmark = self.trivia.len();
+                let _ = self.scan_gap(prev, c.at);
+                let tend = self.trivia.len();
+                let i0 = self.push_trailing(tmark, tend);
+                for k in i0..tend {
                     self.st.push(self.p.hardline());
-                    self.push_seg(segs.at(k));
+                    let sg = *self.trivia.at(k);
+                    self.push_seg(&sg);
                 }
+                self.trivia.truncate(tmark);
             }
             prev = self.nd(c.expr).span.end;
             self.st.push(self.p.hardline());
@@ -199,18 +206,21 @@ extend Builder {
         return self.p.span(s.start, s.end);
     }
 
-    // Scan src[from..to) for comment and @attribute segments. Everything else in an inter-element gap is
-    // whitespace or separator punctuation and is ignored.
-    fn scan_gap(self: &Self, from: u32, to: u32, out: &mut Vector<TriviaSeg>) {
+    // Scan src[from..to) for comment and @attribute segments, appending them to `self.trivia`.
+    // Returns the number of `\n` bytes seen outside segments (exact gap newline count when no
+    // segments are appended).
+    fn scan_gap(self: &mut Self, from: u32, to: u32) i32 {
         let s = self.src;
         let mut i = from as usize;
         let mut seen_nl = false;
         let mut nl_run = 0;
+        let mut total_nls: i32 = 0;
         while i < to as usize {
             let c = s.byte_at(i);
             if c == b'\n' {
                 seen_nl = true;
                 nl_run = nl_run + 1;
+                total_nls = total_nls + 1;
                 i = i + 1;
                 continue;
             }
@@ -300,7 +310,7 @@ extend Builder {
                     while e2 > st && (s.byte_at(e2 - 1) == b' ' || s.byte_at(e2 - 1) == b'\t') {
                         e2 = e2 - 1;
                     }
-                    out.push(
+                    self.trivia.push(
                         TriviaSeg {
                             start: st as u32,
                             end: e2 as u32,
@@ -317,6 +327,7 @@ extend Builder {
             }
             i = i + 1;
         }
+        return total_nls;
     }
 
     const fn count_gap_newlines(self: &Self, from: u32, to: u32) i32 {
@@ -335,12 +346,15 @@ extend Builder {
     // on the previous line, then a hard/blank separation, then leading comments/attrs each on their own
     // line. Pushes onto `parts`; the caller emits the next element right after.
     fn emit_gap_vertical(self: &mut Self, from: u32, to: u32) {
-        let mut segs = Vector::<TriviaSeg>::new();
-        self.scan_gap(from, to, &mut segs);
-        let i = self.push_trailing(&segs);
+        let mark = self.trivia.len();
+        let nls = self.scan_gap(from, to);
+        let end = self.trivia.len();
+        let i = self.push_trailing(mark, end);
         // Separation after the previous element (before the first leading seg or the next element).
-        let blank = if i < segs.len() {
-            segs.at(i).blank_before
+        let blank = if i < end {
+            self.trivia.at(i).blank_before
+        } else if end == mark {
+            nls >= 2
         } else {
             self.count_gap_newlines(from, to) >= 2
         };
@@ -349,15 +363,18 @@ extend Builder {
         } else {
             self.st.push(self.p.hardline());
         }
-        self.push_leading(&segs, i, to);
+        self.push_leading(i, end, to);
+        self.trivia.truncate(mark);
     }
 
     // Leading trivia at the start of a braced body or file: each segment on its own line, followed by
     // its separation to whatever comes next.
     fn emit_lead_list(self: &mut Self, from: u32, to: u32) {
-        let mut segs = Vector::<TriviaSeg>::new();
-        self.scan_gap(from, to, &mut segs);
-        self.push_leading(&segs, 0, to);
+        let mark = self.trivia.len();
+        let _ = self.scan_gap(from, to);
+        let end = self.trivia.len();
+        self.push_leading(mark, end, to);
+        self.trivia.truncate(mark);
     }
 
     // Push trivia segment `sg`; a comment (not an attribute) counts toward `emitted_trivia`. An
@@ -398,28 +415,30 @@ extend Builder {
         self.st.push(self.p.span(cur, sg.end));
     }
 
-    // Push the trailing segments that open `segs`, each after a space; the index of the first other one.
-    fn push_trailing(self: &mut Self, segs: &Vector<TriviaSeg>) usize {
-        let mut i: usize = 0;
-        while i < segs.len() && segs.at(i).trailing {
+    // Push the trailing segments that open `self.trivia[start..end]`, each after a space; the index of
+    // the first other one.
+    fn push_trailing(self: &mut Self, start: usize, end: usize) usize {
+        let mut i = start;
+        while i < end && self.trivia.at(i).trailing {
             self.st.push(self.p.txt(" "));
-            self.push_seg(segs.at(i));
+            let sg = *self.trivia.at(i);
+            self.push_seg(&sg);
             i = i + 1;
         }
         return i;
     }
 
-    // Push segs[i..] each on its own line, each followed by its separation (a blank line or a line
-    // break) from what comes next, up to `to`.
-    fn push_leading(self: &mut Self, segs: &Vector<TriviaSeg>, i: usize, to: u32) {
-        for k in i..segs.len() {
-            let sg = *segs.at(k);
-            self.push_seg(&sg);
-            let nb = if k + 1 < segs.len() {
-                segs.at(k + 1).blank_before
+    // Push `self.trivia[i..end]` each on its own line, each followed by its separation (a blank line or
+    // a line break) from what comes next, up to `to`.
+    fn push_leading(self: &mut Self, i: usize, end: usize, to: u32) {
+        for k in i..end {
+            let sg = *self.trivia.at(k);
+            let nb = if k + 1 < end {
+                self.trivia.at(k + 1).blank_before
             } else {
                 self.count_gap_newlines(sg.end, to) >= 2
             };
+            self.push_seg(&sg);
             if nb {
                 self.st.push(self.p.blankline());
             } else {
@@ -430,11 +449,12 @@ extend Builder {
 
     // Dangling/trailing trivia before a closing brace or end of file.
     fn emit_tail_list(self: &mut Self, from: u32, to: u32) {
-        let mut segs = Vector::<TriviaSeg>::new();
-        self.scan_gap(from, to, &mut segs);
-        for k in 0..segs.len() {
-            let sg = *segs.at(k);
-            if from == 0 && k == 0 {
+        let mark = self.trivia.len();
+        let _ = self.scan_gap(from, to);
+        let end = self.trivia.len();
+        for k in mark..end {
+            let sg = *self.trivia.at(k);
+            if from == 0 && k == mark {
                 // A file without items: its first comment starts the output.
             } else if sg.trailing {
                 self.st.push(self.p.txt(" "));
@@ -445,6 +465,7 @@ extend Builder {
             }
             self.push_seg(&sg);
         }
+        self.trivia.truncate(mark);
     }
 
     const fn expr_prec(self: &Self, id: NodeId) i32 {
@@ -485,10 +506,10 @@ extend Builder {
     // prints parenthesized.
     fn b_cond(self: &mut Self, id: NodeId) d::DocId {
         let mark = self.cond_lits.len();
-        let mut work = Vector::<NodeId>::new();
-        work.push(id);
+        self.cond_work.clear();
+        self.cond_work.push(id);
         // each node of the operator spine enters once
-        while let Some(x) = work.pop() {
+        while let Some(x) = self.cond_work.pop() {
             if x == NODE_NONE {
                 continue;
             }
@@ -496,19 +517,19 @@ extend Builder {
             switch n.kind {
                 NODE_STRUCT_INITIALIZER => self.cond_lits.push(x),
                 NODE_BINARY => {
-                    work.push(n.as_data.binary.left);
-                    work.push(n.as_data.binary.right);
+                    self.cond_work.push(n.as_data.binary.left);
+                    self.cond_work.push(n.as_data.binary.right);
                 },
-                NODE_UNARY => work.push(n.as_data.unary.operand),
+                NODE_UNARY => self.cond_work.push(n.as_data.unary.operand),
                 NODE_RANGE => {
-                    work.push(n.as_data.pattern_range.start);
-                    work.push(n.as_data.pattern_range.end);
+                    self.cond_work.push(n.as_data.pattern_range.start);
+                    self.cond_work.push(n.as_data.pattern_range.end);
                 },
-                NODE_CALL => work.push(n.as_data.call.callee),
-                NODE_INDEX => work.push(n.as_data.index.object),
-                NODE_MEMBER => work.push(n.as_data.member.object),
-                NODE_CAST => work.push(n.as_data.cast.expression),
-                NODE_GENERIC_SPECIALIZATION => work.push(n.as_data.specialization.expression),
+                NODE_CALL => self.cond_work.push(n.as_data.call.callee),
+                NODE_INDEX => self.cond_work.push(n.as_data.index.object),
+                NODE_MEMBER => self.cond_work.push(n.as_data.member.object),
+                NODE_CAST => self.cond_work.push(n.as_data.cast.expression),
+                NODE_GENERIC_SPECIALIZATION => self.cond_work.push(n.as_data.specialization.expression),
                 _ => {},
             }
         }
@@ -576,24 +597,41 @@ extend Builder {
     }
 
     // Does src[from..to) hold a comment or attribute? Decides up front whether a list must print broken.
-    fn gap_has_trivia(self: &Self, from: u32, to: u32) bool {
-        let mut segs = Vector::<TriviaSeg>::new();
-        self.scan_gap(from, to, &mut segs);
-        return segs.len() != 0;
+    const fn gap_has_trivia(self: &Self, from: u32, to: u32) bool {
+        let s = self.src;
+        let hi = to as usize;
+        let mut i = from as usize;
+        while i < hi {
+            let c = s.byte_at(i);
+            if c == b'@' {
+                return true;
+            }
+            if c == b'/' && i + 1 < hi {
+                let n = s.byte_at(i + 1);
+                if n == b'/' || n == b'*' {
+                    return true;
+                }
+            }
+            i = i + 1;
+        }
+        return false;
     }
 
     // Push the segments of one inter-element gap, splitting them around the element separator: a segment that
     // began before the gap's first newline trails the PREVIOUS element (`a, // note`), the rest lead the next
     // one, each on its own line. `sep` is emitted between the two halves.
     fn push_gap_inline(self: &mut Self, from: u32, to: u32, sep: d::DocId) {
-        let mut segs = Vector::<TriviaSeg>::new();
-        self.scan_gap(from, to, &mut segs);
-        let i = self.push_trailing(&segs);
+        let mark = self.trivia.len();
+        let _ = self.scan_gap(from, to);
+        let end = self.trivia.len();
+        let i = self.push_trailing(mark, end);
         self.st.push(sep);
-        for k in i..segs.len() {
-            self.push_seg(segs.at(k));
+        for k in i..end {
+            let sg = *self.trivia.at(k);
+            self.push_seg(&sg);
             self.st.push(self.p.hardline());
         }
+        self.trivia.truncate(mark);
     }
 
     // The byte offset of the delimiter closing a list, scanning from `from` (the last element's end) and
@@ -710,10 +748,11 @@ extend Builder {
             self.st.push(self.p.txt(","));
         }
         // Anything left before the closing delimiter: a trailing comment stays on the last element's line.
-        let mut tsegs = Vector::<TriviaSeg>::new();
-        self.scan_gap(prev, close_pos, &mut tsegs);
-        for k in 0..tsegs.len() {
-            let sg = *tsegs.at(k);
+        let tmark = self.trivia.len();
+        let _ = self.scan_gap(prev, close_pos);
+        let tend = self.trivia.len();
+        for k in tmark..tend {
+            let sg = *self.trivia.at(k);
             if sg.trailing {
                 self.st.push(self.p.txt(" "));
             } else {
@@ -721,6 +760,7 @@ extend Builder {
             }
             self.push_seg(&sg);
         }
+        self.trivia.truncate(tmark);
         let ic = self.cat(inner);
         return self.b_wrap_list(open, elems, ic, self.p.hardline(), close);
     }
@@ -2110,10 +2150,10 @@ extend Builder {
         if stmts.len == 1 {
             let sid = self.list_at(stmts, 0);
             let sn = self.nd(sid);
-            let mut segs = Vector::<TriviaSeg>::new();
-            self.scan_gap(n.span.start + 1, sn.span.start, &mut segs);
-            self.scan_gap(sn.span.end, n.span.end - 1, &mut segs);
-            if sn.kind == NodeKind::NODE_EXPRESSION_STATEMENT && !sn.as_single().semi && segs.len() == 0 {
+            if sn.kind == NodeKind::NODE_EXPRESSION_STATEMENT && !sn.as_single().semi && !self.gap_has_trivia(
+                n.span.start + 1,
+                sn.span.start,
+            ) && !self.gap_has_trivia(sn.span.end, n.span.end - 1) {
                 let v = self.st.len();
                 self.st.push(self.p.txt("{"));
                 let body = self.st.len();
@@ -2216,13 +2256,14 @@ extend Builder {
             self.st.push(self.p.indent(ic));
             self.st.push(self.p.hardline());
         } else {
-            let mut segs = Vector::<TriviaSeg>::new();
-            self.scan_gap(prev_end, n.span.end - 1, &mut segs);
-            if segs.len() > 0 {
+            let tmark = self.trivia.len();
+            let _ = self.scan_gap(prev_end, n.span.end - 1);
+            let tend = self.trivia.len();
+            if tend > tmark {
                 let inner = self.st.len();
-                for k in 0..segs.len() {
-                    let sg = *segs.at(k);
-                    if sg.blank_before && k > 0 {
+                for k in tmark..tend {
+                    let sg = *self.trivia.at(k);
+                    if sg.blank_before && k > tmark {
                         self.st.push(self.p.blankline());
                     } else {
                         self.st.push(self.p.hardline());
@@ -2233,6 +2274,7 @@ extend Builder {
                 self.st.push(self.p.indent(ic));
                 self.st.push(self.p.hardline());
             }
+            self.trivia.truncate(tmark);
         }
         self.st.push(self.p.txt("}"));
         return self.cat(v);

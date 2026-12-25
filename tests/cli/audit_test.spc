@@ -114,3 +114,40 @@ fn main() i32 {
     assert_eq(bad_man.exit, 1);
     assert(bad_man.out_has("package 'risky' forbids trusted code"), "manifest ban diagnostic");
 }
+
+@test
+fn audit_and_lint_jobs_flag_matches_serial() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/a.spc", "pub unsafe fn f_a(x: i32) i32 {\n    return x + 1;\n}\n");
+    p.mkfile("src/b.spc", "pub unsafe fn f_b(x: i32) i32 {\n    return x + 2;\n}\n");
+    p.mkfile("src/c.spc", "static mut G_C: i32 = 0;\npub fn f_c() i32 {\n    return unsafe G_C;\n}\n");
+    p.mkfile(
+        "src/main.spc",
+        M"(import a;
+import b;
+import c;
+
+fn main() i32 {
+    return unsafe a::f_a(0) + unsafe b::f_b(0) + c::f_c();
+}
+)",
+    );
+    let root = p.dir();
+    let a1 = cli::superc_in(root, "audit --json --jobs=1");
+    let a4 = cli::superc_env_in(root, "SC_JOBSERVER", "none", "audit --json --jobs=4");
+    assert(a1.ok(), "audit --jobs=1 succeeds");
+    assert(a4.ok(), "audit --jobs=4 succeeds");
+    assert(a1.text() == a4.text(), "audit --jobs=4 matches --jobs=1 output");
+    assert_eq(cli::superc_in(root, "audit --jobs=0").exit, 1);
+
+    let l1 = cli::superc_in(root, "lint --jobs=1");
+    let l4 = cli::superc_env_in(root, "SC_JOBSERVER", "none", "lint --jobs=4");
+    assert(l1.ok(), "lint --jobs=1 succeeds");
+    assert(l4.ok(), "lint --jobs=4 succeeds");
+    assert(l1.text() == l4.text(), "lint --jobs=4 matches --jobs=1 output");
+    assert_eq(cli::superc_in(root, "lint --jobs=0").exit, 1);
+}

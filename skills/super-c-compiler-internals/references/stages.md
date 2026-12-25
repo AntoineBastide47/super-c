@@ -19,14 +19,16 @@ no-ops in normal builds.
   `__std::build` module (keyed by target/arch/profile/`build_cfg`) once, persists/loads it via
   `driver::prelude_image` (`<base>/.prelude/`), then loads user modules starting at
   `Package.root_module`. Later stages skip prelude work via `Package.carry` and `index_append`.
+  `lint` reuses this same prelude image when no linted input lies under `std/` or `ffi/`.
 
 ## 2. Platform Filter (`platform_filter`)
 
 `Package::platform_filter` (`src/module/loader.spc`) compacts out `@platform`/`@arch`/`@when`
-items before resolution (at most one of each per item; `--target`, `--arch`, `--bootstrap-tags`
-feed the mask). Also runs `prune_build_sites` (rewrites compile-time decided `if`/`switch` on
-build constants in place and records `Ast.bc_cuts`/`Ast.bc_names` so unused-item/unsafe/diverge
-lints ignore pruned branches). `PROFILE` conditions fold during Core IR lowering.
+items in parallel across `--jobs` workers over `root_module..n` before resolution (at most one of
+each per item; `--target`, `--arch`, `--bootstrap-tags` feed the mask). Also runs
+`prune_build_sites` (rewrites compile-time decided `if`/`switch` on build constants in place and
+records `Ast.bc_cuts`/`Ast.bc_names` so unused-item/unsafe/diverge lints ignore pruned branches).
+`PROFILE` conditions fold during Core IR lowering.
 
 ## 3. Resolve + HIR (`src/resolver/`, `src/hir/lower.spc`)
 
@@ -37,8 +39,10 @@ in place by move. Downstream stages never see sugar nodes.
 ## 4. Typecheck (`typecheck_stage`, `src/typechecker/`)
 
 - Runs per-item jobs over the schedule graph (`driver::sched`, [item-index.md](item-index.md)),
-  prelude components first, one checker per module lease, enforcing static visibility
-  (`graph::items::visible`) so `--jobs=1` and `--jobs=N` see identical facts.
+  prelude components first, one checker per module (single-module-only modules run exclusively
+  under Mode C grouped DAG without a mutex lease; only multi-module SCC modules take `lease`),
+  enforcing static visibility (`graph::items::visible`) so `--jobs=1` and `--jobs=N` see identical
+  facts.
 - Records read-only typed facts (`ast::facts`): types, resolutions, `call_info`, `op_method`,
   coercions, captures, integer pattern values, format/compound-assign/string-switch lowerings,
   and constant attribute args. Rejected nodes carry `TYPE_ERROR` (suppressed downstream;
@@ -60,7 +64,8 @@ in place by move. Downstream stages never see sugar nodes.
 
 ## 5. Borrow Check (`borrowck_all`, `src/borrowck/`)
 
-One job per module (per-body splitting was refused due to type-pool lock contention). Sets
+Splits large modules into 64-item chunks (`BC_CHUNK`, worker-pinned `BcSlot`s via
+`run_jobs_workers`; [item-index.md](item-index.md)). Sets
 `cir.all_typed` and `record_folds` because this stage produces the `irl::Keep` lowerings reused
 by emission. Per function (`bc_fn`):
 1. `bc_ir_lower`: lowers to Core IR and records the borrowck replay tape (`TP_*`).

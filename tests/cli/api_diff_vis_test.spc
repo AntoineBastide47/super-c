@@ -282,3 +282,37 @@ pub fn divide(a: i32, b: i32) i32
     assert(diff_major.out_shows("precondition added or strengthened"), "detects strengthened requires");
     assert(diff_major.out_shows("postcondition removed or weakened"), "detects weakened ensures");
 }
+
+@test
+fn api_dump_jobs_flag_and_src_layout() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/a.spc", "pub fn alpha(x: i32) i32 {\n    return x + 1;\n}\n");
+    p.mkfile("src/b.spc", "pub struct Beta {\n    pub val: i32,\n}\n");
+    p.mkfile(
+        "src/main.spc",
+        M"(import a;
+import b;
+
+pub fn entry(x: i32) b::Beta {
+    return b::Beta { val: a::alpha(x) };
+}
+
+fn main() i32 {
+    return entry(0).val;
+}
+)",
+    );
+    let root = p.dir();
+    let d1 = cli::superc_in(root, "api dump --jobs=1");
+    let d4 = cli::superc_env_in(root, "SC_JOBSERVER", "none", "api dump --jobs=4");
+    assert(d1.ok(), "api dump --jobs=1 succeeds on src/ manifest project");
+    assert(d4.ok(), "api dump --jobs=4 succeeds on src/ manifest project");
+    assert(d1.text() == d4.text(), "api dump --jobs=4 matches --jobs=1 output");
+    assert(d1.out_shows("alpha"), "snapshot contains src/a.spc public fn");
+    assert(d1.out_shows("Beta"), "snapshot contains src/b.spc public struct");
+    assert_eq(cli::superc_in(root, "api dump --jobs=0").exit, 1);
+}

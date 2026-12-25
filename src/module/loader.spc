@@ -15,6 +15,7 @@ import lexer::lexer as lexer;
 import lexer::token_type as tt;
 import ast::ast as *;
 import ast::parser as parser;
+import std::parallel::atomics as atm;
 import std::parallel::sync as psy;
 import std::parallel::runtime as prt;
 import graph::items as gitems;
@@ -410,7 +411,9 @@ pub(package) struct Package {
     /// locks it took (`wl_got`) with the engine lock (`wl_eng_end`).
     pub(package) wl_on: bool,
     pub(package) wl_eng: UnsafeCell<usize>,
-    pub(package) wl_got: UnsafeCell<Vector<u8>>,
+    pub(package) wl_got: UnsafeCell<Vector<u32>>,
+    pub(package) wl_slot_tok: Vector<atm::Atomic<usize>>,
+    pub(package) wl_slot_mid: UnsafeCell<Vector<i64>>,
     /// The emission's inline-candidate store (`ir::inline::InlineStore`), set for the emission's
     /// lifetime by `cemit_package`; null outside it.
     pub(package) inl_store: *const void,
@@ -2365,10 +2368,153 @@ fn resolve_import_file(
     return root_rel;
 }
 
-/// Whether every import of the module in file `path` names a file a load rooted at `root_dir` (alt
-/// root `alt_root`, std/ in `std_dir`) finds, as `resolve_import_file` searches; true when the file
-/// does not read, lex or parse (the load reports it).
-pub(package) fn imports_resolve(path: str, root_dir: str, alt_root: str, std_dir: str) bool {
+const fn is_import_ident(k: tt::TokenType) bool {
+    return k == tt::TokenType::Identifier || k == tt::TokenType::Underscore || k == tt::TokenType::Static || k == tt::TokenType::StaticAssert || k == tt::TokenType::VaStart || k == tt::TokenType::VaArg || k == tt::TokenType::VaEnd;
+}
+
+fn import_rel_resolves(dc: &mut DirCache, root_dir: str, alt_root: str, std_root: str, rel: str, last: str) bool {
+    let mut p = String::with_capacity(root_dir.len() + rel.len() + last.len() + 8);
+    p.push_str(root_dir);
+    p.push_byte(b'/');
+    p.push_str(rel);
+    p.push_str(".spc");
+    if dc.exists(&p) {
+        return true;
+    }
+    p.clear();
+    p.push_str(root_dir);
+    p.push_byte(b'/');
+    p.push_str(rel);
+    p.push_byte(b'/');
+    p.push_str(last);
+    p.push_str(".spc");
+    if dc.exists(&p) {
+        return true;
+    }
+    if !alt_root.is_empty() {
+        p.clear();
+        p.push_str(alt_root);
+        p.push_byte(b'/');
+        p.push_str(rel);
+        p.push_str(".spc");
+        if dc.exists(&p) {
+            return true;
+        }
+    }
+    if !std_root.is_empty() {
+        p.clear();
+        p.push_str(std_root);
+        p.push_byte(b'/');
+        p.push_str(rel);
+        p.push_str(".spc");
+        if dc.exists(&p) {
+            return true;
+        }
+        p.clear();
+        p.push_str(std_root);
+        p.push_byte(b'/');
+        p.push_str(rel);
+        p.push_byte(b'/');
+        p.push_str(last);
+        p.push_str(".spc");
+        if dc.exists(&p) {
+            return true;
+        }
+        p.clear();
+        p.push_str(std_root);
+        p.push_str("/ffi/");
+        p.push_str(rel);
+        p.push_str(".spc");
+        if dc.exists(&p) {
+            return true;
+        }
+    }
+    for r in [root_dir, alt_root, std_root] {
+        if !r.is_empty() {
+            p.clear();
+            p.push_str(r);
+            p.push_byte(b'/');
+            p.push_str(rel);
+            if dc.listed(&p) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Lex `path` and extract top-level (brace-depth 0) `import` paths as `(rel, last)` pairs. Returns
+// true when the file cannot be read or fails to lex (matching `imports_resolve`'s true-on-error).
+fn extract_file_imports(
+    path: str,
+    recycled: &mut Vector<tok::Token>,
+    out_rels: &mut Vector<String>,
+    out_lasts: &mut Vector<String>,
+) bool {
+    let r = read_file(path);
+    if r.is_none() {
+        return true;
+    }
+    let mut src = r.unwrap();
+    let mut lx = lexer::Lexer::new(&mut src, path);
+    recycled.clear();
+    lx.tokens = replace(recycled, Vector::<tok::Token>::new());
+    lx.scan_tokens();
+    let has_err = lx.has_errors();
+    *recycled = lx.take_tokens();
+    if has_err {
+        return true;
+    }
+    let s = src.as_str();
+    let n = recycled.len();
+    let mut depth: i32 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let k = recycled[i].kind();
+        if k == tt::TokenType::LeftBrace {
+            depth += 1;
+            i += 1;
+        } else if k == tt::TokenType::RightBrace {
+            if depth > 0 {
+                depth -= 1;
+            }
+            i += 1;
+        } else if depth == 0 && k == tt::TokenType::Import {
+            i += 1;
+            if i < n && is_import_ident(recycled[i].kind()) {
+                let mut rel = String::new();
+                let mut last = String::new();
+                loop {
+                    let t = recycled[i];
+                    let seg = s.slice(t.start() as usize, t.end() as usize);
+                    if rel.len() != 0 {
+                        rel.push_byte(b'/');
+                    }
+                    rel.push_str(seg);
+                    last.clear();
+                    last.push_str(seg);
+                    i += 1;
+                    if i + 1 < n && recycled[i].kind() == tt::TokenType::PathSeparator && is_import_ident(
+                        recycled[i + 1].kind(),
+                    ) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                out_rels.push(rel);
+                out_lasts.push(last);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    return false;
+}
+
+// Exact parser fallback for `imports_resolve` sharing `dc`: called only when the fast lex scan
+// sees an unresolved import, so parse errors still return true identically.
+fn imports_resolve_parse(dc: &mut DirCache, path: str, root_dir: str, alt_root: str, std_root: str) bool {
     let r = read_file(path);
     if r.is_none() {
         return true;
@@ -2379,23 +2525,124 @@ pub(package) fn imports_resolve(path: str, root_dir: str, alt_root: str, std_dir
         return true;
     }
     let a = &pr.ast;
-    let mut dc = DirCache {};
     let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
         let n = a.at_const(a.list(items)[i as usize]);
         if n.kind == NodeKind::NODE_IMPORT {
-            let f = resolve_import_file(
-                &mut dc,
-                root_dir,
-                alt_root,
-                dirname_of(std_dir),
-                a,
-                &src,
-                n.as_data.import_decl.path,
-            );
+            let f = resolve_import_file(dc, root_dir, alt_root, std_root, a, &src, n.as_data.import_decl.path);
             if !f.as_str().ends_with("/") && !dc.exists(&f) {
                 return false;
             }
+        }
+    }
+    return true;
+}
+
+struct ImpScanItem {
+    skip: bool,
+    rels: Vector<String>,
+    lasts: Vector<String>,
+}
+
+struct ImpScanCtx {
+    files: *const Vector<String>,
+    out: *mut ImpScanItem,
+    next: atm::Atomic<usize>,
+    n: usize,
+}
+
+fn imp_scan_worker(ctx: *const ImpScanCtx) {
+    let mut recycled = Vector::<tok::Token>::new();
+    loop {
+        let k = unsafe (*ctx).next.fetch_add(1, atm::MemoryOrder::Relaxed);
+        if k >= unsafe (*ctx).n {
+            return;
+        }
+        let f = unsafe (*(*ctx).files).at(k).as_str();
+        let slot = unsafe &mut *((*ctx).out + k);
+        slot.skip = extract_file_imports(f, &mut recycled, &mut slot.rels, &mut slot.lasts);
+    }
+}
+
+/// Batch version of `imports_resolve`: lex-extracts top-level imports across `jobs` workers and
+/// resolves them against one shared directory cache, falling back to full parsing only on a miss.
+pub(package) fn imports_resolve_batch(files: &Vector<String>, root_dir: str, alt_root: str, std_dir: str, jobs: u32) Vector<
+    bool
+> {
+    let n = files.len();
+    let mut ok = Vector::<bool>::with_capacity(n);
+    if n == 0 {
+        return ok;
+    }
+    let mut items = Vector::<ImpScanItem>::with_capacity(n);
+    for _ in 0..n {
+        items.push(ImpScanItem { skip: false, rels: Vector::<String>::new(), lasts: Vector::<String>::new() });
+    }
+    let mut nw = if jobs == 0 {
+        1usize
+    } else {
+        jobs as usize
+    };
+    if nw > n {
+        nw = n;
+    }
+    let ctx = ImpScanCtx { files: files, out: items.index_mut(0), next: atm::Atomic::<usize>::new(0), n: n };
+    if nw > 1 {
+        prt::set_stack_size(8usize << 20);
+        prt::set_worker_count(nw);
+        let wg = psy::WaitGroup::new();
+        let ctx_addr = ((&ctx) as *const ImpScanCtx) as usize;
+        for _ in 1..nw {
+            wg.add(1);
+            let wgc = wg.clone();
+            launch || {
+                imp_scan_worker(ctx_addr as *const ImpScanCtx);
+                wgc.done();
+            };
+        }
+        imp_scan_worker(&ctx);
+        wg.wait_masked();
+    } else {
+        imp_scan_worker(&ctx);
+    }
+    let mut dc = DirCache {};
+    let std_root = dirname_of(std_dir);
+    for k in 0..n {
+        let it = items.at(k);
+        if it.skip {
+            ok.push(true);
+            continue;
+        }
+        let mut all_ok = true;
+        for j in 0..it.rels.len() {
+            if !import_rel_resolves(&mut dc, root_dir, alt_root, std_root, &it.rels[j], &it.lasts[j]) {
+                all_ok = false;
+                break;
+            }
+        }
+        if !all_ok {
+            all_ok = imports_resolve_parse(&mut dc, files.at(k).as_str(), root_dir, alt_root, std_root);
+        }
+        ok.push(all_ok);
+    }
+    return ok;
+}
+
+/// Whether every import of the module in file `path` names a file a load rooted at `root_dir` (alt
+/// root `alt_root`, std/ in `std_dir`) finds, as `resolve_import_file` searches; true when the file
+/// does not read, lex or parse (the load reports it).
+pub(package) fn imports_resolve(path: str, root_dir: str, alt_root: str, std_dir: str) bool {
+    let mut recycled = Vector::<tok::Token>::new();
+    let mut rels = Vector::<String>::new();
+    let mut lasts = Vector::<String>::new();
+    if extract_file_imports(path, &mut recycled, &mut rels, &mut lasts) {
+        return true;
+    }
+    let mut dc = DirCache {};
+    let std_root = dirname_of(std_dir);
+    for j in 0..rels.len() {
+        if !import_rel_resolves(&mut dc, root_dir, alt_root, std_root, &rels[j], &lasts[j]) {
+            return imports_resolve_parse(&mut dc, path, root_dir, alt_root, std_root);
         }
     }
     return true;
@@ -2592,12 +2839,13 @@ extend PUnits {
     }
 
     // The parse task of unit `k`, which reports to `done`.
-    const fn task(self: &mut Self, k: usize, tags: bool, done: *const PDone) PParse {
+    const fn task(self: &mut Self, k: usize, tags: bool, done: *const PDone, toks: *mut Vector<tok::Token>) PParse {
         return PParse {
             u: self.units.index_mut(k).deref_mut(),
             k: k as u32,
             tags: tags,
             done: done,
+            toks: toks,
             ov_ptr: null,
             ov_len: 0,
             has_ov: false,
@@ -2605,11 +2853,17 @@ extend PUnits {
     }
 }
 
+struct PfCtx {
+    p: *mut Package,
+    next: *const atm::Atomic<usize>,
+    n: usize,
+    target: i32,
+}
+
 // The units whose parse tasks finished, in the order they finished, for the discovery's coordinator.
 struct PDone {
     pub(package) m: psy::Mutex<Vector<u32>>,
     pub(package) cv: psy::Condvar,
-    pub(package) toks: psy::Mutex<Vector<Vector<tok::Token>>>,
 }
 
 // One module on the serial loader's depth-first stack: its unloaded imports and the next to load.
@@ -2629,6 +2883,7 @@ struct PParse {
     pub(package) k: u32,
     pub(package) tags: bool,
     pub(package) done: *const PDone,
+    pub(package) toks: *mut Vector<tok::Token>,
     pub(package) ov_ptr: *const u8,
     pub(package) ov_len: usize,
     pub(package) has_ov: bool,
@@ -2697,19 +2952,12 @@ fn par_parse_one(t: PParse) {
             },
         }
     }
-    let d = unsafe &*t.done;
-    let mut recycled = {
-        let mut g = d.toks.lock();
-        g.get_mut().pop().unwrap_or(Vector::<tok::Token>::new())
-    };
+    let mut recycled = replace(unsafe &mut *t.toks, Vector::<tok::Token>::new());
     recycled.clear();
     let mut parsed = parse_source_q(&mut u.source, &u.file, t.tags, recycled, true);
     let mut ret_toks = replace(&mut parsed.tokens, Vector::<tok::Token>::new());
     ret_toks.clear();
-    {
-        let mut g = d.toks.lock();
-        g.get_mut().push(ret_toks);
-    }
+    *unsafe &mut *t.toks = ret_toks;
     if !parsed.ok {
         u.ok = false;
         return;
@@ -3566,10 +3814,37 @@ extend Package {
     /// It also prunes every module's build-constant sites.
     pub(package) fn platform_filter(self: &mut Self, target: i32) {
         let n = self.modules.len();
+        let from = self.root_module as usize;
         // The prelude stage filtered its modules.
-        for mi in self.root_module as usize..n {
-            self.platform_filter_module(mi, target);
+        if self.jobs == 1 || n <= from + 1 {
+            for mi in from..n {
+                self.platform_filter_module(mi, target);
+            }
+            return;
         }
+        let nw = (self.jobs as usize).min(n - from);
+        let next = atm::Atomic::<usize>::new(from);
+        let ctx = PfCtx { p: self, next: &next, n: n, target: target };
+        let ctx_addr = ((&ctx) as *const PfCtx) as usize;
+        let wg = psy::WaitGroup::new();
+        wg.add(nw as i32);
+        for _ in 0..nw {
+            let wgc = wg.clone();
+            launch || {
+                let c = unsafe &*(ctx_addr as *const PfCtx);
+                let p = unsafe &mut *c.p;
+                let nx = unsafe &*c.next;
+                loop {
+                    let mi = nx.fetch_add(1, atm::MemoryOrder::Relaxed);
+                    if mi >= c.n {
+                        break;
+                    }
+                    p.platform_filter_module(mi, c.target);
+                }
+                wgc.done();
+            };
+        }
+        wg.wait_masked();
     }
 
     /// A package with this one's search roots and build settings and nothing loaded: the package the
@@ -4630,7 +4905,9 @@ extend Package {
             index: UnsafeCell::<PkgIndex>::new(PkgIndex {}),
             clo_lists: UnsafeCell::<Vector<Vector<ModuleId>>>::new(Vector::<Vector<ModuleId>>::new()),
             clo_built: UnsafeCell::<Vector<bool>>::new(Vector::<bool>::new()),
-            wl_got: UnsafeCell::<Vector<u8>>::new(Vector::<u8>::new()),
+            wl_got: UnsafeCell::<Vector<u32>>::new(Vector::<u32>::new()),
+            wl_slot_tok: Vector::<atm::Atomic<usize>>::new(),
+            wl_slot_mid: UnsafeCell::<Vector<i64>>::new(Vector::<i64>::new()),
             src_cache: UnsafeCell::<SourceCache>::new(
                 SourceCache { mods: Vector::<u32>::new(), texts: Vector::<Box<String>>::new() },
             ),
@@ -5972,9 +6249,26 @@ extend Package {
         return self.modules[mid as usize].ast.get_ref();
     }
 
-    pub(package) fn wl_init(self: &mut Self) {
-        self.wl_got.get_mut().assign_fill(self.modules.len(), 0);
+    pub(package) fn wl_init(self: &mut Self, nworkers: usize) {
+        self.wl_got.get_mut().clear();
+        let nw = nworkers.max(1);
+        self.wl_slot_tok.clear();
+        self.wl_slot_tok.reserve(nw);
+        for _ in 0..nw {
+            self.wl_slot_tok.push(atm::Atomic::<usize>::new(0));
+        }
+        self.wl_slot_mid.get_mut().assign_fill(nw, -1);
         self.wl_on = true;
+    }
+
+    pub(package) fn wl_set_slot(self: &Self, wid: usize, mid: i64) {
+        if wid >= self.wl_slot_tok.len() {
+            return;
+        }
+        unsafe (*self.wl_slot_mid.get()).set(wid, mid);
+        if mid >= 0 {
+            self.wl_slot_tok.at(wid).store(Ast::itok(), atm::MemoryOrder::Relaxed);
+        }
     }
 
     // Take module `mid`'s write lock when the running task holds the engine lock and not yet the
@@ -5990,9 +6284,7 @@ extend Package {
         }
         a.wl_wait();
         let got = unsafe &mut *self.wl_got.get();
-        if mid as usize < got.len() {
-            got.set(mid as usize, 1);
-        }
+        got.push(mid);
     }
 
     /// Before the running task waits for the engine lock: release the module write lock it holds
@@ -6000,10 +6292,13 @@ extend Package {
     /// for the engine lock, so the engine's wait for a write lock ends.
     pub(package) fn wl_eng_begin(self: &Self) i64 {
         let tok = Ast::itok();
-        for m in 0..self.modules.len() {
-            if unsafe atomic::load_usize(&self.modules[m].ast.get_ref().wl_owner, 0) == tok {
-                unsafe (*self.modules[m].ast.get()).wl_leave();
-                return m as i64;
+        for k in 0..self.wl_slot_tok.len() {
+            if self.wl_slot_tok.at(k).load(atm::MemoryOrder::Relaxed) == tok {
+                let m = unsafe (*self.wl_slot_mid.get())[k];
+                if m >= 0 {
+                    unsafe (*self.modules[m as usize].ast.get()).wl_leave();
+                }
+                return m;
             }
         }
         return -1;
@@ -6018,13 +6313,11 @@ extend Package {
     pub(package) fn wl_eng_end(self: &Self) {
         unsafe atomic::store_usize(self.wl_eng.get(), 0, 0);
         let got = unsafe &mut *self.wl_got.get();
-        let n = got.len().min(self.modules.len());
-        for i in 0..n {
-            if got[i] != 0 {
-                got.set(i, 0);
-                unsafe (*self.modules[i].ast.get()).wl_leave();
-            }
+        for i in 0..got.len() {
+            let mid = got[i] as usize;
+            unsafe (*self.modules[mid].ast.get()).wl_leave();
         }
+        got.clear();
     }
 
     /// Whether interface method `f`'s first parameter is of type `Self` (behind references or
@@ -6993,20 +7286,151 @@ extend Package {
         return self.par_replay(&mut us, 0, bootstrap_tags, target);
     }
 
+    /// Load every file of `files` into `self` in deterministic order, reusing already-loaded modules
+    /// (including prelude modules) by physical file identity. When parallel load jobs are set, all
+    /// unseen batch files and their transitive imports parse in one parallel wave before serial DFS
+    /// replay assigns the exact same module ids as calling `load_module` per file.
+    pub(package) fn load_modules_batch(self: &mut Self, files: &Vector<String>, root: str, alt: str, target: i32) Vector<
+        i32
+    > {
+        let mut by_base = Map::<String, Vector<usize>>::new();
+        for m in 0..self.modules.len() {
+            if self.modules[m].has_ast {
+                let k = String::from_str(basename_of(&self.modules[m].file));
+                if let Some(v) = by_base.get_mut(&k) {
+                    v.push(m);
+                } else {
+                    let mut v = Vector::<usize>::new();
+                    v.push(m);
+                    by_base.insert(k, v);
+                }
+            }
+        }
+        let std_real = real_path_of(&self.std_root);
+        let n = files.len();
+        let mut mids = Vector::<i32>::with_capacity(n);
+        let par = unsafe G_LOAD_JOBS != 1 && !files_set() && n > 1;
+        if par {
+            let mut us = PUnits {};
+            let mut unit_idx = Vector::<usize>::with_capacity(n);
+            for k in 0..n {
+                let fc = files.at(k).as_str();
+                let bk = String::from_str(basename_of(fc));
+                let mut found: i32 = -1;
+                if let Some(v) = by_base.get(&bk) {
+                    for j in 0..v.len() {
+                        let m = v[j];
+                        if self.modules[m].has_ast && dutil::same_file(fc, &self.modules[m].file) {
+                            found = m as i32;
+                            break;
+                        }
+                    }
+                }
+                if found >= 0 {
+                    unit_idx.push(usize::MAX);
+                } else {
+                    let (mp, mf) = batch_module(fc, root, alt, &self.std_root, &std_real);
+                    let ex = us.find(&mp);
+                    if ex < us.units.len() {
+                        unit_idx.push(ex);
+                    } else {
+                        unit_idx.push(us.units.len());
+                        us.push(&mp, &mf, false);
+                    }
+                }
+            }
+            if us.units.len() != 0 {
+                self.par_discover(&mut us, false, target);
+            }
+            for k in 0..n {
+                let fc = files.at(k).as_str();
+                let bk = String::from_str(basename_of(fc));
+                let mut mid: i32 = -1;
+                if let Some(v) = by_base.get(&bk) {
+                    for j in 0..v.len() {
+                        let m = v[j];
+                        if self.modules[m].has_ast && dutil::same_file(fc, &self.modules[m].file) {
+                            mid = m as i32;
+                            break;
+                        }
+                    }
+                }
+                if mid < 0 {
+                    let ui = unit_idx[k];
+                    if ui != usize::MAX {
+                        let prev = self.modules.len();
+                        mid = self.par_replay(&mut us, ui, false, target);
+                        for m in prev..self.modules.len() {
+                            if self.modules[m].has_ast {
+                                let mk = String::from_str(basename_of(&self.modules[m].file));
+                                if let Some(v) = by_base.get_mut(&mk) {
+                                    v.push(m);
+                                } else {
+                                    let mut v = Vector::<usize>::new();
+                                    v.push(m);
+                                    by_base.insert(mk, v);
+                                }
+                            }
+                        }
+                    }
+                }
+                mids.push(mid);
+            }
+            return mids;
+        }
+        for k in 0..n {
+            let fc = files.at(k).as_str();
+            let bk = String::from_str(basename_of(fc));
+            let mut mid: i32 = -1;
+            if let Some(v) = by_base.get(&bk) {
+                for j in 0..v.len() {
+                    let m = v[j];
+                    if self.modules[m].has_ast && dutil::same_file(fc, &self.modules[m].file) {
+                        mid = m as i32;
+                        break;
+                    }
+                }
+            }
+            if mid < 0 {
+                let prev = self.modules.len();
+                let (mp, mf) = batch_module(fc, root, alt, &self.std_root, &std_real);
+                mid = self.load_module(&mp, &mf, false, target);
+                for m in prev..self.modules.len() {
+                    if self.modules[m].has_ast {
+                        let mk = String::from_str(basename_of(&self.modules[m].file));
+                        if let Some(v) = by_base.get_mut(&mk) {
+                            v.push(m);
+                        } else {
+                            let mut v = Vector::<usize>::new();
+                            v.push(m);
+                            by_base.insert(mk, v);
+                        }
+                    }
+                }
+            }
+            mids.push(mid);
+        }
+        return mids;
+    }
+
     // Parse the units of `us` and, transitively, the imports they name that are neither loaded nor
     // queued, as units of their own: a unit's imports start parsing as soon as it is parsed. The dir
     // cache is sorted at the end, so its order does not depend on the order the tasks finish in. The
     // replay's serial loads use the dir cache again: it is out of `self` until then.
     fn par_discover(self: &mut Self, us: &mut PUnits, bootstrap_tags: bool, target: i32) {
         let mut dc = replace(&mut self.dir_cache, DirCache {});
-        let done = PDone {
-            m: psy::Mutex::<Vector<u32>>::new(Vector::<u32>::new()),
-            cv: psy::Condvar::new(),
-            toks: psy::Mutex::<Vector<Vector<tok::Token>>>::new(Vector::<Vector<tok::Token>>::new()),
-        };
+        let done = PDone { m: psy::Mutex::<Vector<u32>>::new(Vector::<u32>::new()), cv: psy::Condvar::new() };
         let wg = psy::WaitGroup::new();
         let mut started: usize = 0; // the units before it are parsing or parsed
         let mut busy: usize = 0; // the tasks not reported yet
+        let max_busy = (unsafe G_LOAD_JOBS).max(1) as usize * 2;
+        let mut tok_pool = Vector::<Box<Vector<tok::Token>>>::with_capacity(max_busy);
+        let mut free_slots = Vector::<usize>::with_capacity(max_busy);
+        for s in 0..max_busy {
+            tok_pool.push(Box::<Vector<tok::Token>>::new(Vector::<tok::Token>::new()));
+            free_slots.push(s);
+        }
+        let mut unit_slot = Vector::<usize>::new();
         let mut ready = Vector::<u32>::new(); // the units parsed and not yet resolved
         // Each pass starts the units queued since the last one, or takes at least one finished unit:
         // every unit starts and finishes once.
@@ -7014,7 +7438,7 @@ extend Package {
             if busy == 0 && us.units.len() - started == 1 {
                 // A lone unit (the root of a load, mostly) parses inline: a task could overlap with
                 // nothing and would start the worker pool for it.
-                let mut t = us.task(started, bootstrap_tags, &done);
+                let mut t = us.task(started, bootstrap_tags, &done, tok_pool.index_mut(0).deref_mut());
                 if self.overlay_files.len() != 0 {
                     let ovi = self.overlay_index(&us.units.at(started).file);
                     if ovi >= 0 {
@@ -7025,11 +7449,13 @@ extend Package {
                     }
                 }
                 par_parse_one(t);
+                unit_slot.push(usize::MAX);
                 ready.push(started as u32);
                 started += 1;
             }
-            while started < us.units.len() {
-                let mut t = us.task(started, bootstrap_tags, &done);
+            while started < us.units.len() && busy < max_busy {
+                let sid = free_slots.pop().unwrap();
+                let mut t = us.task(started, bootstrap_tags, &done, tok_pool.index_mut(sid).deref_mut());
                 if self.overlay_files.len() != 0 {
                     let ovi = self.overlay_index(&us.units.at(started).file);
                     if ovi >= 0 {
@@ -7039,6 +7465,7 @@ extend Package {
                         t.has_ov = true;
                     }
                 }
+                unit_slot.push(sid);
                 wg.add(1);
                 let wgc = wg.clone();
                 launch || {
@@ -7061,6 +7488,11 @@ extend Package {
             }
             for r in 0..ready.len() {
                 let k = ready[r] as usize;
+                let sid = unit_slot[k];
+                if sid != usize::MAX {
+                    free_slots.push(sid);
+                    unit_slot.set(k, usize::MAX);
+                }
                 if !us.units.at(k).ok {
                     continue;
                 }

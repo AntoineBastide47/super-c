@@ -370,7 +370,7 @@ pub(package) type Buf64 = Array<char, 64>;
 
 /// Format `src` into `out` at `width` columns. Returns false on lex/parse errors or a
 /// comment-count mismatch; callers must not use `out` after failure.
-pub(package) fn format_source(src: &String, path: str, width: i32, out: &mut String) bool {
+pub(package) fn format_source(src: &mut String, path: str, width: i32, out: &mut String) bool {
     let mut errs = diag::Errors::new();
     if format_quiet(src, path, width, out, &mut errs) {
         return true;
@@ -382,28 +382,34 @@ pub(package) fn format_source(src: &String, path: str, width: i32, out: &mut Str
 
 /// `format_source` with the lexer and parser errors, and the formatter's own refusal, recorded in `errs`
 /// against `src` instead of printed.
-pub(package) fn format_quiet(src: &String, path: str, width: i32, out: &mut String, errs: &mut diag::Errors) bool {
-    let mut vsrc = src.clone();
-    let mut lx = lex::Lexer::new(&mut vsrc, path);
-    lx.keep_trivia = true;
-    lx.scan_tokens();
-    if lx.has_errors() {
-        errs.append(&mut lx.errors);
-        return false;
+pub(package) fn format_quiet(src: &mut String, path: str, width: i32, out: &mut String, errs: &mut diag::Errors) bool {
+    let mut toks = Vector::<tok::Token>::new();
+    {
+        let mut lx = lex::Lexer::new(src, path);
+        lx.keep_trivia = true;
+        lx.scan_tokens();
+        if lx.has_errors() {
+            errs.append(&mut lx.errors);
+            return false;
+        }
+        toks = lx.take_tokens();
     }
-    let toks = lx.take_tokens();
     let mut ncomments: usize = 0;
-    let mut sig = Vector::<tok::Token>::new();
+    let mut w: usize = 0;
     for i in 0..toks.len() {
         let t = *toks.at(i);
         let k = t.kind();
         if k == ltt::TokenType::LineComment || k == ltt::TokenType::BlockComment || k == ltt::TokenType::DocLineComment || k == ltt::TokenType::DocBlockComment {
             ncomments = ncomments + 1;
         } else {
-            sig.push(t);
+            if w != i {
+                toks[w] = t;
+            }
+            w = w + 1;
         }
     }
-    let mut ps = par::Parser::new(sig, &vsrc, path);
+    toks.truncate(w);
+    let mut ps = par::Parser::new(toks, src.as_str(), path);
     // The formatter prints `@derive` as attribute text and reprints the source items 1:1, so the
     // synthesized extends must not exist in its AST.
     ps.expand_derive = false;

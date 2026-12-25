@@ -135,3 +135,30 @@ fn fmt_rewrites_through_a_symlink() {
     real.push_str("/real");
     assert_eq(cli::dir_count_suffix(&real, ".tmp"), 0);
 }
+
+@test
+fn fmt_jobs_flag_matches_serial() {
+    let p = cli::proj_new();
+    p.mkfile("src/a.spc", UGLY);
+    p.mkfile("src/b.spc", CLEAN);
+    p.mkfile("src/c.spc", UGLY);
+    p.mkfile("src/sub/d.spc", UGLY);
+    p.mkfile("src/sub/e.spc", "   \n");
+    let root = p.dir();
+    let r1 = cli::superc_in(root, "fmt --check --jobs=1 src");
+    let r4 = cli::superc_env_in(root, "SC_JOBSERVER", "none", "fmt --check --jobs=4 src");
+    assert_eq(r1.exit, 1);
+    assert_eq(r4.exit, 1);
+    // Parallel --check prints the same unformatted paths in the exact same order.
+    assert(r1.text() == r4.text(), "--jobs=4 --check matches --jobs=1 output");
+    // Invalid --jobs=0 is rejected.
+    assert_eq(cli::superc_in(root, "fmt --check --jobs=0 src").exit, 1);
+    // Parallel in-place formatting formats every file, including whitespace-only files.
+    assert_eq(cli::superc_env_in(root, "SC_JOBSERVER", "none", "fmt --jobs=4 src").exit, 0);
+    assert(read(root, "src/a.spc").as_str() == CLEAN, "a.spc formatted");
+    assert(read(root, "src/b.spc").as_str() == CLEAN, "b.spc unchanged");
+    assert(read(root, "src/c.spc").as_str() == CLEAN, "c.spc formatted");
+    assert(read(root, "src/sub/d.spc").as_str() == CLEAN, "sub/d.spc formatted");
+    assert(read(root, "src/sub/e.spc").as_str() == "", "whitespace-only file emptied");
+    assert_eq(cli::superc_env_in(root, "SC_JOBSERVER", "none", "fmt --check --jobs=4 src").exit, 0);
+}
